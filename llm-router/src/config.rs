@@ -32,6 +32,8 @@ pub struct GatewayConfig {
     pub platform_gemini_api_key: String,
     /// Platform-owned OpenRouter key, used for the `openrouter` provider.
     pub platform_openrouter_api_key: String,
+    /// Platform-owned DeepSeek key, used for the `deepseek` provider.
+    pub platform_deepseek_api_key: String,
 
     /// Whether platform keys fall back to the generic provider env var (e.g.
     /// `OPENAI_API_KEY`) when the `PLATFORM_*` name is unset. Default `true`
@@ -121,6 +123,7 @@ pub struct GatewayConfig {
     /// Vertex location, env `GOOGLE_CLOUD_LOCATION` (default `global`).
     pub vertex_location: String,
     pub openrouter_api_base: String,
+    pub deepseek_api_base: String,
 
     /// Optional OpenRouter attribution headers (`HTTP-Referer` / `X-Title`) — affect
     /// openrouter.ai app rankings only, harmless to leave empty.
@@ -268,6 +271,7 @@ impl Default for GatewayConfig {
             platform_anthropic_api_key: String::new(),
             platform_gemini_api_key: String::new(),
             platform_openrouter_api_key: String::new(),
+            platform_deepseek_api_key: String::new(),
             generic_key_fallback: true,
             service_openai_api_key: String::new(),
             service_anthropic_api_key: String::new(),
@@ -292,6 +296,7 @@ impl Default for GatewayConfig {
             vertex_project: String::new(),
             vertex_location: "global".into(),
             openrouter_api_base: "https://openrouter.ai/api/v1".into(),
+            deepseek_api_base: "https://api.deepseek.com/v1".into(),
             openrouter_http_referer: String::new(),
             openrouter_x_title: String::new(),
             llm_gateway_base_url: String::new(),
@@ -389,6 +394,10 @@ impl GatewayConfig {
                 generic_key_fallback,
                 &d.platform_openrouter_api_key,
             ),
+            platform_deepseek_api_key: env_first(
+                &["PLATFORM_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"],
+                &d.platform_deepseek_api_key,
+            ),
             generic_key_fallback,
             // The platform's own keys always take the generic name too: turning agents' platform
             // key off must not take the platform's own model calls down with it.
@@ -422,65 +431,11 @@ impl GatewayConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d.router_decision_ttl_secs),
-            attribution_window_secs: std::env::var("LLM_ATTRIBUTION_WINDOW_SECS")
-                .or_else(|_| std::env::var("NASIKO_FLOW_TIMEOUT_SECS"))
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(d.attribution_window_secs),
-            // Zero would fail every provider call on its first read.
-            provider_timeout_secs: parse_or_warn(
-                "LLM_PROVIDER_TIMEOUT_SECS",
-                |raw| match raw.trim().parse::<u64>() {
-                    Ok(0) => Err("must be at least 1".to_string()),
-                    Ok(secs) => Ok(secs),
-                    Err(e) => Err(e.to_string()),
-                },
-                provider_timeout_below_agent(d.provider_timeout_secs),
-            ),
-            max_body_bytes: env_usize("LLM_ROUTER_MAX_BODY_BYTES", d.max_body_bytes),
-            max_inflight_body_bytes: env_usize(
-                "LLM_ROUTER_MAX_INFLIGHT_BODY_BYTES",
-                d.max_inflight_body_bytes,
-            ),
-            attachment_cache_bytes: env_usize(
-                "LLM_ROUTER_ATTACHMENT_CACHE_BYTES",
-                d.attachment_cache_bytes,
-            ),
-            attachment_max_bytes: env_usize(
-                "LLM_ROUTER_ATTACHMENT_MAX_BYTES",
-                d.attachment_max_bytes,
-            ),
-            model_catalog_sync_interval_secs: std::env::var("MODEL_CATALOG_SYNC_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(d.model_catalog_sync_interval_secs),
-            pricing_sync_interval_secs: env_parse_first(
-                &[
-                    "PRICING_SYNC_INTERVAL_SECS",
-                    "MODEL_PRICING_SYNC_INTERVAL_SECS",
-                ],
-                d.pricing_sync_interval_secs,
-            ),
-            price_gate_mode: env_parse_first(&["PRICE_GATE_MODE"], d.price_gate_mode),
-            openai_api_base: normalize_openai_base(&env_or_first(
-                &["OPENAI_BASE_URL", "OPENAI_API_BASE"],
-                &d.openai_api_base,
-            )),
-            openai_max_tools: env_parse_first(&["OPENAI_MAX_TOOLS"], d.openai_max_tools),
-            anthropic_api_base: env_or_first(
-                &["ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"],
-                &d.anthropic_api_base,
-            ),
-            gemini_api_base: env_or_first(
-                &["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE"],
-                &d.gemini_api_base,
-            ),
-            vertex_project: env_or("GOOGLE_CLOUD_PROJECT", &d.vertex_project),
-            vertex_location: env_or("GOOGLE_CLOUD_LOCATION", &d.vertex_location),
             openrouter_api_base: env_or_first(
                 &["OPENROUTER_BASE_URL", "OPENROUTER_API_BASE"],
                 &d.openrouter_api_base,
             ),
+            deepseek_api_base: env_or("DEEPSEEK_API_BASE", &d.deepseek_api_base),
             openrouter_http_referer: env_or("OPENROUTER_HTTP_REFERER", &d.openrouter_http_referer),
             openrouter_x_title: env_or("OPENROUTER_X_TITLE", &d.openrouter_x_title),
             llm_gateway_base_url: env_or("LLM_GATEWAY_BASE_URL", &d.llm_gateway_base_url),
@@ -615,6 +570,7 @@ impl GatewayConfig {
             // Vertex authenticates with ADC, not a key; a non-empty marker means "configured".
             "vertex" if !self.vertex_project.is_empty() => "adc",
             "openrouter" => &self.platform_openrouter_api_key,
+            "deepseek" => &self.platform_deepseek_api_key,
             _ => "",
         }
     }

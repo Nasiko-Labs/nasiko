@@ -112,6 +112,10 @@ fn custom_provider_client(
             BedrockConverseProvider::new(http.clone(), endpoint.base_url.clone())
                 .with_cache_markers(cfg.cache_markers_enabled),
         )),
+        "deepseek" => Ok(Box::new(OpenAiProvider::new(
+            http.clone(),
+            cfg.deepseek_api_base.clone(),
+        ))),
         // Other custom providers carry OpenAI-shaped bodies; the dialect
         // supplies the envelope (URL layout + credential header).
         _ => Ok(Box::new(OpenAiProvider::with_dialect(
