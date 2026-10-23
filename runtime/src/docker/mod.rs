@@ -1,11 +1,7 @@
-pub mod batch;
-pub mod sandbox;
 mod stats;
 pub use stats::DockerStatsProvider;
 
 use std::collections::HashMap;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,17 +20,16 @@ use bollard::models::{
 };
 use bollard::network::ConnectNetworkOptions;
 use bollard::volume::CreateVolumeOptions;
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, ReadBuf};
 use tracing::{info, instrument, warn};
 
 use crate::{
-    ContainerRuntime, ImageSource, SessionAttach, StdioHandle,
+    ContainerRuntime, ImageSource,
     error::{Result, RuntimeError},
     types::{
-        BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, RuntimeState,
-        WorkspaceEntry, WorkspaceFile, WorkspaceRef, validate_build_inputs,
+        ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, RuntimeState, WorkspaceEntry,
+        WorkspaceFile, WorkspaceRef, validate_build_inputs,
     },
 };
 
@@ -332,27 +327,6 @@ fn is_conflict(err: &bollard::errors::Error) -> bool {
     )
 }
 
-/// Prepend the build steps that ran before a mid-stream failure to the error, keeping its variant,
-/// so a failed build's log is the whole story (steps + reason), not just the final line. A no-op when
-/// nothing was captured yet.
-fn prepend_build_steps(logs: &str, err: RuntimeError) -> RuntimeError {
-    let steps = logs.trim_end();
-    if steps.is_empty() {
-        return err;
-    }
-    match err {
-        RuntimeError::Internal(m) => RuntimeError::Internal(format!("{steps}\n{m}")),
-        RuntimeError::ImageNotFound(m) => RuntimeError::ImageNotFound(format!("{steps}\n{m}")),
-        RuntimeError::BackendUnreachable(m) => {
-            RuntimeError::BackendUnreachable(format!("{steps}\n{m}"))
-        }
-        RuntimeError::ResourceConflict(m) => {
-            RuntimeError::ResourceConflict(format!("{steps}\n{m}"))
-        }
-        other => RuntimeError::Internal(format!("{steps}\n{other}")),
-    }
-}
-
 fn map_bollard_err(err: bollard::errors::Error) -> RuntimeError {
     warn!(error = %err, "bollard API error");
     match &err {
@@ -483,21 +457,6 @@ fn run_as_user(spec: &DeploymentSpec) -> Option<String> {
     spec.harden.then(|| "65534:65534".to_owned())
 }
 
-/// A named-volume mount of `volume`'s `subpath` at `target` (Docker's `volume-subpath`).
-/// Shared with the sandbox provider so both lay the workspace mount out identically.
-fn volume_subpath_mount(target: &str, volume: &str, subpath: &str) -> Mount {
-    Mount {
-        target: Some(target.to_owned()),
-        source: Some(volume.to_owned()),
-        typ: Some(MountTypeEnum::VOLUME),
-        volume_options: Some(MountVolumeOptions {
-            subpath: Some(subpath.to_owned()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
 /// Builds the `HostConfig` for a container. `spec.harden` or `spec.writable`
 /// both get **filesystem** hardening — read-only rootfs plus a `/tmp` tmpfs;
 /// only full `spec.harden` additionally drops capabilities and sets
@@ -525,11 +484,16 @@ fn build_host_config(
     // subdirectory itself is pre-created by `ensure_agent_memory_subdir` before
     // this container is created; Docker (unlike Kubernetes) does not create it.
     let mounts = spec.writable.then(|| {
-        vec![volume_subpath_mount(
-            spec.writable_mount_path(),
-            agent_memory_volume,
-            &agent_memory_subpath(spec),
-        )]
+        vec![Mount {
+            target: Some(spec.writable_mount_path().to_owned()),
+            source: Some(agent_memory_volume.to_owned()),
+            typ: Some(MountTypeEnum::VOLUME),
+            volume_options: Some(MountVolumeOptions {
+                subpath: Some(agent_memory_subpath(spec)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]
     });
     let base = HostConfig {
         port_bindings: Some(port_bindings),
@@ -545,7 +509,6 @@ fn build_host_config(
         // ordinary agent deploys (which never set it) are unaffected.
         network_mode: spec.network_override.clone(),
         mounts,
-        runtime: spec.overrides.runtime_class.clone(),
         ..Default::default()
     };
     if !spec.harden && !spec.writable {
@@ -630,16 +593,6 @@ fn parse_memory_bytes(s: &str) -> i64 {
     }
 }
 
-/// The container's non-empty IP address on the named network, if it is attached to it.
-/// Shared with the sandbox provider's `attach`.
-fn network_ip<'a>(ns: &'a bollard::models::NetworkSettings, network: &str) -> Option<&'a str> {
-    ns.networks
-        .as_ref()
-        .and_then(|nets| nets.get(network))
-        .and_then(|n| n.ip_address.as_deref())
-        .filter(|ip| !ip.is_empty())
-}
-
 /// Resolve the endpoint URL for a running container.
 ///
 /// When `network` is `Some(name)`, looks up the container's IP on that network
@@ -657,7 +610,12 @@ fn extract_endpoint(
 
     // Try the named network first: use container IP + lowest container port
     if let Some(net_name) = network {
-        let ip = network_ip(ns, net_name);
+        let ip = ns
+            .networks
+            .as_ref()
+            .and_then(|nets| nets.get(net_name))
+            .and_then(|n| n.ip_address.as_deref())
+            .filter(|ip| !ip.is_empty());
 
         if let Some(ip) = ip {
             // Pick the lowest container port from exposed bindings
@@ -725,36 +683,6 @@ fn extract_endpoint(
 /// "changed" on every deploy. Recording exactly what we asked for, and diffing
 /// against that, avoids the false positive.
 const ENV_VARS_LABEL: &str = "nasiko.com/env-vars";
-
-/// The [`WorkloadOverrides`](crate::WorkloadOverrides) a container was created with, as JSON,
-/// so a later deploy recreates it when its command or runtime changed. A container created before
-/// this label carries none, which reads as the defaults it was in fact created with.
-const OVERRIDES_LABEL: &str = "nasiko.com/workload-overrides";
-
-/// Whether the overrides recorded on a container ([`OVERRIDES_LABEL`]) differ from `wanted`.
-/// Only what Docker applies counts: the command and the runtime.
-fn overrides_changed(
-    config: Option<&bollard::models::ContainerConfig>,
-    wanted: &crate::WorkloadOverrides,
-) -> bool {
-    let recorded: crate::WorkloadOverrides = config
-        .and_then(|c| c.labels.as_ref())
-        .and_then(|l| l.get(OVERRIDES_LABEL))
-        .and_then(|v| serde_json::from_str(v).ok())
-        .unwrap_or_default();
-    recorded.command != wanted.command || recorded.runtime_class != wanted.runtime_class
-}
-
-/// The container's `Entrypoint` and `Cmd` for `command`: none of either for an empty one (the
-/// image's own), else `command` with an empty `Cmd`, so the image's `CMD` is dropped as
-/// Kubernetes drops it when a pod names a `command`.
-fn process_argv(command: &[String]) -> (Option<Vec<String>>, Option<Vec<String>>) {
-    if command.is_empty() {
-        (None, None)
-    } else {
-        (Some(command.to_vec()), Some(Vec::new()))
-    }
-}
 
 /// Read back the env vars recorded in [`ENV_VARS_LABEL`] on a running container.
 /// Returns `None` if the label is missing (pre-fix container) or fails to parse —
@@ -830,19 +758,12 @@ async fn create_and_start(
     // later deploy() can detect changes without being confused by image-baked-in vars
     // (e.g. PATH) that `inspect_container` reports as part of the merged env.
     let env_json = serde_json::to_string(&spec.env_vars).unwrap_or_default();
-    let overrides_json = serde_json::to_string(&spec.overrides).unwrap_or_default();
-    let labels = HashMap::from([
-        (ENV_VARS_LABEL.to_owned(), env_json),
-        (OVERRIDES_LABEL.to_owned(), overrides_json),
-    ]);
+    let labels = HashMap::from([(ENV_VARS_LABEL.to_owned(), env_json)]);
 
     let user = run_as_user(spec);
-    let (entrypoint, cmd) = process_argv(&spec.overrides.command);
 
     let config = Config {
         image: Some(spec.image.clone()),
-        entrypoint,
-        cmd,
         env: Some(env_vec),
         exposed_ports: Some(exposed_ports),
         host_config: Some(host_config),
@@ -1298,91 +1219,6 @@ async fn exec_stream(
         .boxed())
 }
 
-/// Adapts bollard's demultiplexed exec-output stream into an [`AsyncRead`] over
-/// the process's **stdout only**.
-///
-/// Docker frames a non-TTY exec's output as tagged `StdOut`/`StdErr` chunks. For
-/// an ACP session only stdout carries JSON-RPC; stderr is the agent's
-/// diagnostics and would corrupt the protocol stream if interleaved, so it is
-/// logged and dropped here. `leftover` holds bytes from a stdout frame that did
-/// not fit the caller's buffer in a single `poll_read`.
-struct AttachStdout {
-    inner:
-        Pin<Box<dyn Stream<Item = std::result::Result<LogOutput, bollard::errors::Error>> + Send>>,
-    leftover: bytes::Bytes,
-}
-
-impl AsyncRead for AttachStdout {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        // The job of this method: fill `buf` with the next bytes of the agent's
-        // stdout. Docker hands us that output as a stream of tagged chunks, so we
-        // pull chunks until we have stdout bytes to give back. Anything that does
-        // not fit `buf` right now is parked in `leftover` for the next call.
-        //
-        // `get_mut` is safe because `AttachStdout` is `Unpin` (a boxed stream and
-        // `Bytes` both are), letting us use plain field access instead of pin
-        // projection.
-        let this = self.get_mut();
-        loop {
-            // Step 1: if we parked leftover stdout bytes last time, hand those
-            // back first before pulling anything new.
-            if !this.leftover.is_empty() {
-                let n = this.leftover.len().min(buf.remaining());
-                if n == 0 {
-                    // The caller's buffer has no room; return without copying so
-                    // we don't busy-loop. The leftover stays for the next call.
-                    return Poll::Ready(Ok(()));
-                }
-                let chunk = this.leftover.split_to(n);
-                buf.put_slice(&chunk);
-                return Poll::Ready(Ok(()));
-            }
-            // Step 2: no leftovers — ask Docker for the next output chunk.
-            match this.inner.as_mut().poll_next(cx) {
-                // A stdout chunk: this is the JSON-RPC the agent is sending us.
-                // Park it in `leftover` and loop to copy it into `buf`.
-                Poll::Ready(Some(Ok(LogOutput::StdOut { message }))) => {
-                    if message.is_empty() {
-                        continue;
-                    }
-                    this.leftover = message;
-                }
-                // A stderr chunk: the agent's own log output, NOT protocol. Send
-                // it to our logs and keep looping — never mix it into the stream
-                // the ACP client reads, or it would corrupt the JSON.
-                //
-                // Note: Docker drains stderr *inline* here (stdout and stderr
-                // share one demuxed stream, and the ACP client reads stdout
-                // continuously, which pumps it). The K8s backend instead drains
-                // stderr in a dedicated task — intentional: there the two are
-                // separate channels on a connection that must be kept alive
-                // independently. See `KubeRuntime::attach_stdio`.
-                Poll::Ready(Some(Ok(LogOutput::StdErr { message }))) => {
-                    let text = String::from_utf8_lossy(&message);
-                    let text = text.trim_end();
-                    if !text.is_empty() {
-                        tracing::debug!(target: "nasiko_runtime::acp", stderr = %text, "coding-agent stderr");
-                    }
-                }
-                // Other frame kinds (`Console`/`StdIn`) never occur on a non-TTY
-                // stdout attach; ignore them and keep looping.
-                Poll::Ready(Some(Ok(_))) => {}
-                // Docker reported a stream error — surface it as an I/O error.
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(std::io::Error::other(e))),
-                // The stream ended: the agent closed stdout, which means the
-                // process finished. Return with `buf` unfilled — that is EOF.
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                // Nothing available yet; the runtime will wake us when there is.
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
 /// Parses `find … -exec stat -c '%s %n'` output into entries whose paths are
 /// relative to `dir`. Malformed lines are skipped rather than failing the whole
 /// listing — one odd filename should not hide every other file from the user.
@@ -1704,9 +1540,8 @@ impl ContainerRuntime for DockerRuntime {
                 // — recreating once is safe; silently keeping stale env is not.
                 let env_changed = stored_env_vars(existing.config.as_ref())
                     .is_none_or(|stored| stored != spec.env_vars);
-                let process_changed = overrides_changed(existing.config.as_ref(), &spec.overrides);
 
-                if existing_image == spec.image && !env_changed && !process_changed {
+                if existing_image == spec.image && !env_changed {
                     // Same image, same env: ensure the container is running (idempotent).
                     // `spec.force_pull` is NOT consulted here — this branch never touches
                     // the image cache at all. A caller that wants a fresh pull of a mutable
@@ -1732,8 +1567,7 @@ impl ContainerRuntime for DockerRuntime {
                         })?;
                     }
                 } else {
-                    // Different image, changed env/secrets, or a changed command or runtime:
-                    // stop → remove → recreate.
+                    // Different image or changed env/secrets: stop → remove → recreate.
                     // Same container name is reused, so nothing else in the system (which
                     // addresses the agent by ContainerId → container name) needs to know
                     // the container was recreated rather than left running.
@@ -2099,100 +1933,6 @@ impl ContainerRuntime for DockerRuntime {
         })
     }
 
-    #[instrument(skip(self, attach), fields(session_id = %attach.session_id))]
-    async fn attach_stdio(
-        &self,
-        container_id: &ContainerId,
-        attach: SessionAttach,
-    ) -> Result<StdioHandle> {
-        // Reject a bad container id or session request before touching Docker.
-        container_id.validate()?;
-        attach.validate()?;
-
-        let name = DockerRuntime::container_name(container_id);
-
-        // The agent works out of its writable mount root. That folder is already
-        // scoped on the shared volume (to `<owner_id>/<container_id>`) by the
-        // mount set up at deploy time, so from inside the container it is simply
-        // `<mount>`. How on-disk state is partitioned per session is internal to
-        // the ACP agent, so we do not carve a per-session subdirectory here.
-        let workdir = DeploymentSpec::DEFAULT_WRITABLE_PATH.to_owned();
-
-        // Build the command Docker will run. We want to: ensure the workspace
-        // dir exists, move into it, then launch the agent — all in one go, so we
-        // avoid a second round-trip to Docker. A tiny shell script does the
-        // mkdir+cd+launch; the folder path and the agent's command are passed as
-        // *arguments* to that script (`$1`, then the rest), never pasted into the
-        // script text, so they can never be run as code.
-        let mut argv = vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "d=\"$1\"; shift; mkdir -p \"$d\" && cd \"$d\" && exec \"$@\"".to_owned(),
-            "nasiko-acp".to_owned(),
-            workdir,
-        ];
-        argv.extend(attach.command.iter().cloned());
-
-        // Per-session environment variables (e.g. the session credential) as the
-        // `KEY=VALUE` strings Docker expects.
-        let env: Vec<String> = attach.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-
-        // Create the exec: run our command as a NEW process inside the already
-        // running container (one process per session). We attach stdin+stdout so
-        // we can talk to it, and `tty: false` keeps the pipe raw — a fake
-        // terminal would mangle the line-by-line JSON-RPC.
-        let exec = self
-            .client
-            .create_exec(
-                &name,
-                CreateExecOptions {
-                    attach_stdin: Some(true),
-                    attach_stdout: Some(true),
-                    attach_stderr: Some(true),
-                    tty: Some(false),
-                    cmd: Some(argv),
-                    env: (!env.is_empty()).then_some(env),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|e| {
-                // A missing container is a specific, expected error (the caller
-                // should deploy first); anything else is a generic Docker error.
-                if is_not_found(&e) {
-                    RuntimeError::ContainerNotFound(container_id.clone())
-                } else {
-                    map_bollard_err(e)
-                }
-            })?;
-
-        // Start the exec and grab the live pipes. `input` is the agent's stdin
-        // (we write to it); `output` is its combined stdout/stderr stream (we
-        // wrap it so only stdout reaches the caller — see `AttachStdout`).
-        let StartExecResults::Attached { input, output } = self
-            .client
-            .start_exec(&exec.id, None)
-            .await
-            .map_err(map_bollard_err)?
-        else {
-            // We asked to attach, so Docker should always give us an attached
-            // stream; a detached result means something is wrong.
-            return Err(RuntimeError::Internal(
-                "coding-agent exec detached unexpectedly".to_owned(),
-            ));
-        };
-
-        // Hand back the two-way pipe. The caller (the ACP client) writes
-        // JSON-RPC to `stdin` and reads the agent's replies from `stdout`.
-        Ok(StdioHandle {
-            stdin: input,
-            stdout: Box::pin(AttachStdout {
-                inner: output,
-                leftover: bytes::Bytes::new(),
-            }),
-        })
-    }
-
     #[instrument(skip(self))]
     async fn logs(&self, container_id: &ContainerId, tail: u32) -> Result<Vec<String>> {
         container_id.validate()?;
@@ -2313,7 +2053,7 @@ impl ContainerRuntime for DockerRuntime {
     }
 
     #[instrument(skip(self, tar_context), fields(image_tag))]
-    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport> {
+    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<String> {
         validate_build_inputs(tar_context, image_tag)?;
 
         let options = BuildImageOptions {
@@ -2326,62 +2066,33 @@ impl ContainerRuntime for DockerRuntime {
         let body = tar_context.to_vec().into();
 
         let build_fut = async {
-            // Accumulate the daemon's step output so the control plane can show the
-            // user what the build did (success) or where it stopped (failure); every
-            // line is still traced for operators.
-            let mut logs = String::new();
             let mut stream = self.client.build_image(options, None, Some(body));
             while let Some(msg) = stream.next().await {
-                match msg {
-                    Ok(info) => {
-                        if let Some(err) = info.error {
-                            let detail = info
-                                .error_detail
-                                .and_then(|d| d.message)
-                                .unwrap_or_default();
-                            let reason = if detail.is_empty() {
-                                err
-                            } else {
-                                format!("{err}: {detail}")
-                            };
-                            // Classify on the error text only, never on the step output below it:
-                            // a step that prints "not found" must not relabel an unrelated failure
-                            // as ImageNotFound (the reported summary is wrong, the log is fine).
-                            let not_found = reason.contains("pull access denied")
-                                || reason.contains("not found")
-                                || reason.contains("does not exist");
-                            // Carry the steps that ran before the failure alongside the reason, so
-                            // the error message is the whole build log (steps + reason), not just
-                            // the final line.
-                            let full = if logs.trim().is_empty() {
-                                reason
-                            } else {
-                                format!("{}\n{reason}", logs.trim_end())
-                            };
-                            return if not_found {
-                                Err(RuntimeError::ImageNotFound(full))
-                            } else {
-                                Err(RuntimeError::Internal(full))
-                            };
-                        }
-                        if let Some(line) = info.stream {
-                            let line = line.trim_end();
-                            tracing::debug!(target: "agent_runtime::build", "{line}");
-                            logs.push_str(line);
-                            logs.push('\n');
-                        }
-                    }
-                    // A mid-stream daemon failure (e.g. "COPY failed: …") arrives as a
-                    // stream Error, *not* in `info.error`. Carry the steps that already ran,
-                    // the same as the `info.error` path, or the user sees only the final
-                    // line with no build context (the whole point of capturing logs).
-                    Err(e) => return Err(prepend_build_steps(&logs, map_bollard_err(e))),
+                let info = msg.map_err(map_bollard_err)?;
+                if let Some(err) = info.error {
+                    let detail = info
+                        .error_detail
+                        .and_then(|d| d.message)
+                        .unwrap_or_default();
+                    let full = if detail.is_empty() {
+                        err
+                    } else {
+                        format!("{err}: {detail}")
+                    };
+                    return if full.contains("pull access denied")
+                        || full.contains("not found")
+                        || full.contains("does not exist")
+                    {
+                        Err(RuntimeError::ImageNotFound(full))
+                    } else {
+                        Err(RuntimeError::Internal(full))
+                    };
+                }
+                if let Some(line) = info.stream {
+                    tracing::debug!(target: "agent_runtime::build", "{}", line.trim_end());
                 }
             }
-            Ok(BuildReport {
-                image_tag: image_tag.to_owned(),
-                logs,
-            })
+            Ok(image_tag.to_owned())
         };
 
         tokio::time::timeout(self.config.build_timeout, build_fut)
@@ -2414,8 +2125,6 @@ mod hardening_tests {
             writable_path: None,
             owner_id: uuid::Uuid::nil(),
             force_pull: false,
-            parkable: false,
-            overrides: Default::default(),
         }
     }
 
@@ -2443,71 +2152,6 @@ mod hardening_tests {
         assert_eq!(hc.tmpfs, None);
         assert_eq!(hc.cap_drop, None);
         assert_eq!(hc.security_opt, None);
-    }
-
-    #[test]
-    fn runtime_class_selects_the_container_runtime_and_defaults_to_none() {
-        let (bindings, _) = build_port_config(&[8080], "127.0.0.1");
-        let hc = build_host_config(&spec(false), bindings.clone(), "nasiko-agent-memory");
-        assert_eq!(hc.runtime, None);
-        let mut gvisor = spec(true);
-        gvisor.overrides.runtime_class = Some("runsc".to_owned());
-        let hc = build_host_config(&gvisor, bindings, "nasiko-agent-memory");
-        assert_eq!(hc.runtime.as_deref(), Some("runsc"));
-    }
-
-    #[test]
-    fn a_command_replaces_the_entrypoint_and_drops_the_images_cmd() {
-        assert_eq!(process_argv(&[]), (None, None));
-        let command = vec!["/usr/bin/tini".to_owned(), "--".to_owned()];
-        assert_eq!(
-            process_argv(&command),
-            (Some(command.clone()), Some(Vec::new()))
-        );
-    }
-
-    fn labelled(overrides: Option<&crate::WorkloadOverrides>) -> bollard::models::ContainerConfig {
-        let labels = overrides.map(|o| {
-            HashMap::from([(
-                OVERRIDES_LABEL.to_owned(),
-                serde_json::to_string(o).unwrap(),
-            )])
-        });
-        bollard::models::ContainerConfig {
-            labels,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn a_changed_command_or_runtime_recreates_the_container() {
-        let defaults = crate::WorkloadOverrides::default();
-        let supervisor = crate::WorkloadOverrides {
-            command: vec!["harness-supervisor".to_owned()],
-            ..crate::WorkloadOverrides::default()
-        };
-        let gvisor = crate::WorkloadOverrides {
-            runtime_class: Some("runsc".to_owned()),
-            ..crate::WorkloadOverrides::default()
-        };
-        // An unlabelled container was created with the defaults.
-        assert!(!overrides_changed(Some(&labelled(None)), &defaults));
-        assert!(overrides_changed(Some(&labelled(None)), &supervisor));
-        assert!(!overrides_changed(
-            Some(&labelled(Some(&supervisor))),
-            &supervisor
-        ));
-        assert!(overrides_changed(
-            Some(&labelled(Some(&supervisor))),
-            &gvisor
-        ));
-        // Scratch and shutdown are not Docker's to apply, so they never recreate.
-        let scratch = crate::WorkloadOverrides {
-            scratch_bytes: Some(1 << 30),
-            shutdown: crate::Shutdown::Prompt,
-            ..crate::WorkloadOverrides::default()
-        };
-        assert!(!overrides_changed(Some(&labelled(None)), &scratch));
     }
 }
 
@@ -2537,8 +2181,6 @@ mod writable_tests {
             writable_path: None,
             owner_id: TEST_OWNER,
             force_pull: false,
-            parkable: false,
-            overrides: Default::default(),
         }
     }
 
@@ -2687,7 +2329,7 @@ mod credential_scope_tests {
         assert!(credentials_match(None, "docker.io/library/redis:7"));
         assert!(credentials_match(
             Some("index.docker.io"),
-            "example/infra-agent"
+            "akhilfolium/infra-agent"
         ));
         assert!(!credentials_match(None, "ghcr.io/org/agent:v1"));
     }
@@ -2849,77 +2491,5 @@ mod workspace_tests {
     #[test]
     fn empty_listing_for_an_agent_that_never_wrote_anything() {
         assert!(parse_workspace_listing("", DIR).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod attach_stdout_tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, ReadBuf};
-
-    fn out(s: &str) -> std::result::Result<LogOutput, bollard::errors::Error> {
-        Ok(LogOutput::StdOut {
-            message: bytes::Bytes::from(s.to_owned()),
-        })
-    }
-    fn err(s: &str) -> std::result::Result<LogOutput, bollard::errors::Error> {
-        Ok(LogOutput::StdErr {
-            message: bytes::Bytes::from(s.to_owned()),
-        })
-    }
-
-    fn reader(frames: Vec<std::result::Result<LogOutput, bollard::errors::Error>>) -> AttachStdout {
-        AttachStdout {
-            inner: futures_util::stream::iter(frames).boxed(),
-            leftover: bytes::Bytes::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn reads_stdout_and_drops_stderr() {
-        // stderr is diagnostics, not JSON-RPC — it must not appear in the read.
-        let mut r = reader(vec![
-            out("hel"),
-            err("a warning"),
-            out("lo\n"),
-            out("world"),
-        ]);
-        let mut buf = String::new();
-        r.read_to_string(&mut buf).await.unwrap();
-        assert_eq!(buf, "hello\nworld");
-    }
-
-    #[tokio::test]
-    async fn frame_larger_than_buffer_is_preserved_across_reads() {
-        // A stdout frame that doesn't fit one buffer must be handed back in full
-        // over successive reads via `leftover`, never truncated.
-        let mut r = reader(vec![out("abcdefghij")]);
-        let mut collected = Vec::new();
-        let mut one = [0u8; 1];
-        loop {
-            let n = r.read(&mut one).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            collected.extend_from_slice(&one[..n]);
-        }
-        assert_eq!(collected, b"abcdefghij");
-    }
-
-    #[tokio::test]
-    async fn zero_capacity_buffer_does_not_spin() {
-        // A read into an empty buffer returns immediately without losing the
-        // pending stdout frame (it is buffered, then delivered on the next read).
-        let mut r = reader(vec![out("data")]);
-        let mut empty: [u8; 0] = [];
-        let mut rb = ReadBuf::new(&mut empty);
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut r).poll_read(cx, &mut rb))
-            .await
-            .unwrap();
-        assert_eq!(rb.filled().len(), 0);
-        // The frame is still available on the next real read.
-        let mut buf = String::new();
-        r.read_to_string(&mut buf).await.unwrap();
-        assert_eq!(buf, "data");
     }
 }

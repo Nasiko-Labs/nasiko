@@ -37,11 +37,6 @@ const MAX_TOOL_TURNS: usize = 20;
 /// text.
 const COMPLETION_TEMPERATURE: f64 = 0.2;
 
-/// What a caller sees when this agent has no model key at all. At deploy the platform's LLM
-/// router puts the agent's gateway token in `OPENAI_API_KEY`, so an empty value means neither
-/// the router nor the agent's secrets supplied a key.
-const MISSING_KEY_MESSAGE: &str = "OPENAI_API_KEY is not set for this agent. Add it in the agent's secrets, or configure a platform key.";
-
 /// A live progress message per tool call, for callers that stream status back to a caller
 /// (the A2A path). `None` for callers that only want the final digest (the Slack scheduler).
 pub(crate) type ProgressSink = Option<tokio::sync::mpsc::UnboundedSender<String>>;
@@ -87,9 +82,6 @@ impl RepoWatchAgent {
         remote_cx: Option<&opentelemetry::Context>,
         progress: ProgressSink,
     ) -> Result<String, String> {
-        if self.api_key.is_empty() {
-            return Err(MISSING_KEY_MESSAGE.to_owned());
-        }
         // `CompletionsClient` (the classic `/chat/completions` shape), not the default
         // `openai::Client` (OpenAI's newer Responses API) — DeepSeek and other
         // OpenAI-compatible providers implement the former, not the latter.
@@ -434,7 +426,7 @@ diffs, and pull requests — since a point in time, and flag anything risky, acr
 more repos in a single request. You MUST use your tools; never answer from memory.\n\n\
 {default_line}\
 The window-survey tools (list_commits, compare_diff, search_prs) take `repos` as a list of \
-\"owner/name\" strings (e.g. [\"your-org/service-a\"]) — pass every repo the user \
+\"owner/name\" strings (e.g. [\"Nasiko-Labs/nasiko-cloud-rs\"]) — pass every repo the user \
 asked about in one call. The per-commit tools (get_commit, read_file, find_references) take a \
 single `repo` string.\n\n\
 The current UTC time is {now_str}. If the user doesn't give an explicit time window, report \

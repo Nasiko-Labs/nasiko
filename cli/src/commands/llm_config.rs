@@ -5,8 +5,7 @@
 //! `GET`/`PATCH /api/agents/{id}/llm-config` (attach/detach + resolved view), plus
 //! `GET /api/llm-router/providers` (the catalog of valid provider/model values).
 
-use anyhow::{Result, bail};
-use nasiko_utils::term;
+use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::EmbeddingArgs;
@@ -170,7 +169,7 @@ pub fn create(
         body[*field] = json!(value);
     }
     let _: Value = client.post_json("/llm-configs", &body)?;
-    term::print_success(&format!("Created LLM config '{name}' → {provider}/{model}"));
+    println!("Created LLM config '{name}' → {provider}/{model}");
     print_tier_note(&body);
     if let (Some(p), Some(m)) = (&embedding.embedding_provider, &embedding.embedding_model) {
         println!("  embeddings → {p}/{m}");
@@ -198,13 +197,7 @@ pub fn list(json_out: bool) -> Result<()> {
         return Ok(());
     }
     if configs.is_empty() {
-        term::print_info(&format!(
-            "No LLM configs in your library. Create one with `{}`.",
-            term::cyan(&format!(
-                "{} create",
-                crate::commands::local_agents::llm_config_hint()
-            ))
-        ));
+        println!("No LLM configs in your library. Create one with `nasiko llm-config create`.");
         return Ok(());
     }
     println!("Your LLM configs:");
@@ -216,11 +209,7 @@ pub fn list(json_out: bool) -> Result<()> {
             .get("is_default")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let marker = if is_default {
-            format!(" {}", term::green("(default)"))
-        } else {
-            String::new()
-        };
+        let marker = if is_default { " (default)" } else { "" };
         let embedding = match (
             c.get("embedding_provider").and_then(|v| v.as_str()),
             c.get("embedding_model").and_then(|v| v.as_str()),
@@ -229,9 +218,9 @@ pub fn list(json_out: bool) -> Result<()> {
             _ => String::new(),
         };
         let pinned = if c.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
-            format!(" {}", term::yellow("[pinned]"))
+            " [pinned]"
         } else {
-            String::new()
+            ""
         };
         let tiers = tier_summary(c)
             .map(|t| format!("  tiers: {t}"))
@@ -333,7 +322,7 @@ pub fn update(
 
     let p = body.get("provider").and_then(|v| v.as_str()).unwrap_or("?");
     let m = body.get("model").and_then(|v| v.as_str()).unwrap_or("?");
-    term::print_success(&format!("Updated LLM config '{config}' → {p}/{m}"));
+    println!("Updated LLM config '{config}' → {p}/{m}");
     print_tier_note(&body);
     if body
         .get("pinned")
@@ -448,7 +437,7 @@ pub fn delete(config: &str, force: bool) -> Result<()> {
         }
     }
     client.delete(&format!("/llm-configs/{id}"))?;
-    term::print_success(&format!("Deleted LLM config '{config}'"));
+    println!("Deleted LLM config '{config}'");
     Ok(())
 }
 
@@ -457,43 +446,18 @@ pub fn set_default(config: &str) -> Result<()> {
     let client = Client::from_active_cluster()?;
     let id = resolve_config_id(&client, config)?;
     client.post_void(&format!("/llm-configs/{id}/default"))?;
-    term::print_success(&format!("'{config}' is now your default LLM config"));
+    println!("'{config}' is now your default LLM config");
     Ok(())
-}
-
-/// Said when an LLM config is attached to a coding agent the LLM router can't route.
-pub(crate) const ROUTING_UNSUPPORTED: &str = "Sorry, the LLM router doesn't support Cursor. \
-     You can try Claude Code, Codex or OpenCode instead (nasiko connect claude|codex|opencode).";
-
-/// Why `agent` (its `GET /agents/{id}` record) can't take an LLM config, if it can't: Cursor's model
-/// calls never pass through the LLM router (it reports sessions only), so a config attached to its
-/// agent would be saved and never used.
-fn routing_refusal(agent: &Value) -> Option<&'static str> {
-    // The server's own field first (catalog `coding_agent_integration_id`), then the registration's metadata.
-    let integration = agent
-        .get("coding_agent_integration_id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            agent
-                .get("metadata")
-                .and_then(|m| m.get("integration_id"))
-                .and_then(Value::as_str)
-        });
-    (integration == Some("cursor")).then_some(ROUTING_UNSUPPORTED)
 }
 
 /// `nasiko llm-config attach <agent> <name|id>` — attach one of your configs to your agent.
 pub fn attach(agent: &str, config: &str, inbound_format: Option<String>) -> Result<()> {
     let client = Client::from_active_cluster()?;
     let agent_id = resolve_agent_id(agent)?;
-    let record: Value = unwrap_data(client.get_json(&format!("/agents/{agent_id}"))?)?;
-    if let Some(reason) = routing_refusal(&record) {
-        bail!(reason);
-    }
     let id = resolve_config_id(&client, config)?;
     let body = json!({ "llm_config_id": id, "inbound_format": inbound_format });
     let _: Value = client.patch_json(&format!("/agents/{agent_id}/llm-config"), &body)?;
-    term::print_success(&format!("Attached config '{config}' to agent '{agent}'"));
+    println!("Attached config '{config}' to agent '{agent}'");
     Ok(())
 }
 
@@ -504,9 +468,7 @@ pub fn detach(agent: &str) -> Result<()> {
     // Explicit JSON null ⇒ detach (vs. an absent field, which leaves it unchanged).
     let body = json!({ "llm_config_id": Value::Null });
     let _: Value = client.patch_json(&format!("/agents/{agent_id}/llm-config"), &body)?;
-    term::print_success(&format!(
-        "Detached the config from agent '{agent}' (now uses your default, if any)"
-    ));
+    println!("Detached the config from agent '{agent}' (now uses your default, if any)");
     Ok(())
 }
 
@@ -644,34 +606,6 @@ fn print_field(label: &str, value: Option<&Value>) {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn cursor_agents_cannot_take_an_llm_config() {
-        let field = json!({"coding_agent_integration_id": "cursor", "metadata": {}});
-        let metadata =
-            json!({"metadata": {"source": "nasiko-cli-integration", "integration_id": "cursor"}});
-        for agent in [field, metadata] {
-            let reason = routing_refusal(&agent).expect("Cursor is refused");
-            assert!(reason.contains("doesn't support Cursor"), "{reason}");
-            assert!(
-                reason.contains("Claude Code, Codex or OpenCode"),
-                "{reason}"
-            );
-        }
-    }
-
-    #[test]
-    fn routable_agents_take_an_llm_config() {
-        for id in ["claude", "codex", "opencode"] {
-            assert_eq!(
-                routing_refusal(&json!({"coding_agent_integration_id": id})),
-                None
-            );
-        }
-        // An ordinary agent: no integration at all.
-        assert_eq!(routing_refusal(&json!({"metadata": {}})), None);
-        assert_eq!(routing_refusal(&json!({})), None);
-    }
     use super::*;
 
     fn sample() -> Value {

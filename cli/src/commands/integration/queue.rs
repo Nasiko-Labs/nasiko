@@ -48,10 +48,6 @@ pub struct QueueRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub event: CodingAgentEventV1,
-    /// Whether the turn may carry its chat history: captured with the consent this CLI records.
-    /// A record queued without it (by an older CLI) is sent as usage only.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub chat_history: bool,
 }
 
 impl QueueRecord {
@@ -66,7 +62,6 @@ impl QueueRecord {
             attempts: 0,
             next_attempt_at: None,
             event,
-            chat_history: false,
         }
     }
 }
@@ -116,11 +111,6 @@ pub(super) fn enqueue_at(root: &Path, record: &QueueRecord) -> Result<PathBuf> {
     create_owner_dirs(&root.join("queue"))?;
     atomic_owner_write(&path, &serde_json::to_vec(record)?)?;
     Ok(path)
-}
-
-/// Every queued record file, whatever its retry time — without reading, moving or rewriting any.
-pub fn queued_count() -> Result<usize> {
-    queued_count_at(&super::state::integrations_dir(), None)
 }
 
 fn validate_record(record: &QueueRecord) -> Result<()> {
@@ -257,37 +247,6 @@ pub(super) fn records_at(root: &Path, backoff: Backoff) -> Result<Vec<(PathBuf, 
     }
     records.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(records)
-}
-
-/// Counts queued record files, stopping once `limit` are found (`None` counts them all).
-fn queued_count_at(root: &Path, limit: Option<usize>) -> Result<usize> {
-    let queue = root.join("queue");
-    if !queue.exists() {
-        return Ok(0);
-    }
-    let limit = limit.unwrap_or(usize::MAX);
-    let mut count = 0;
-    for cluster in std::fs::read_dir(queue)? {
-        let cluster = cluster?;
-        if !cluster.file_type()?.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(cluster.path())? {
-            let is_record = entry.is_ok_and(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-            });
-            if is_record {
-                count += 1;
-                if count >= limit {
-                    return Ok(count);
-                }
-            }
-        }
-    }
-    Ok(count)
 }
 
 fn quarantine_at(root: &Path, path: &Path, record: &QueueRecord) -> Result<PathBuf> {
@@ -447,7 +406,6 @@ mod tests {
                     source_id: "session".into(),
                     title: None,
                     parent: None,
-                    place: None,
                 },
                 turn: CodingAgentTurn {
                     id: "turn".into(),
@@ -621,25 +579,6 @@ mod tests {
         let records = records_at(dir.path(), Backoff::Honour).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].1.event.turn.id, "ready");
-        assert_eq!(queued_count_at(dir.path(), None).unwrap(), 2);
-        assert_eq!(queued_count_at(dir.path(), Some(1)).unwrap(), 1);
-    }
-
-    #[test]
-    fn counting_the_queue_moves_nothing_and_includes_records_waiting_to_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut deferred = record("one", "https://one.example");
-        deferred.next_attempt_at = Some(Utc::now() + chrono::Duration::hours(1));
-        enqueue_at(dir.path(), &deferred).unwrap();
-        let mut malformed = record("two", "https://two.example");
-        malformed.event.turn.id = "malformed".into();
-        malformed.event.event_id = coding_agent_event_id("claude", "session", "malformed");
-        let malformed = enqueue_at(dir.path(), &malformed).unwrap();
-        std::fs::write(&malformed, b"not-json").unwrap();
-
-        assert_eq!(queued_count_at(dir.path(), None).unwrap(), 2);
-        assert!(malformed.exists());
-        assert!(!dir.path().join("rejected").exists());
         assert_eq!(queued_ids_at(dir.path()).unwrap().len(), 2);
     }
 

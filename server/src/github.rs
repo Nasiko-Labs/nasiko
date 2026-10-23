@@ -14,7 +14,6 @@ use uuid::Uuid;
 
 use std::collections::HashMap;
 
-use crate::agent_scaling::{ParkingPolicy, save_parking_policy};
 use crate::agents::upload::BuildJobPayload;
 use crate::agents::utils::set_upload_status;
 use nasiko_secrets::SecretsCrypto;
@@ -97,10 +96,7 @@ const OAUTH_STATE_TTL_SECS: i64 = 600;
 ///
 /// Returns `Ok(true)` on first use (proceed), `Ok(false)` if already consumed
 /// (reject as a replay).
-async fn consume_oauth_state(
-    redis: &nasiko_redis::SharedRedis,
-    raw_state: &str,
-) -> redis::RedisResult<bool> {
+async fn consume_oauth_state(redis: &redis::Client, raw_state: &str) -> redis::RedisResult<bool> {
     let mut hasher = Sha256::new();
     hasher.update(raw_state.as_bytes());
     let key = format!(
@@ -108,7 +104,7 @@ async fn consume_oauth_state(
         URL_SAFE_NO_PAD.encode(hasher.finalize())
     );
 
-    let mut conn = redis.connection().await?;
+    let mut conn = redis.get_multiplexed_async_connection().await?;
     let set: Option<String> = redis::cmd("SET")
         .arg(&key)
         .arg("1")
@@ -125,21 +121,13 @@ async fn consume_oauth_state(
 
 /// `GET /api/github/login`
 ///
-/// What a caller is told when this server has no GitHub OAuth app configured.
-const GITHUB_NOT_CONFIGURED: &str =
-    "GitHub OAuth is not configured on this server (set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET)";
-
-/// What a caller is told when GitHub refuses this server's OAuth app credentials.
-const GITHUB_CREDENTIALS_REJECTED: &str = "GitHub rejected this server's OAuth client credentials. \
-     Ask your admin to check GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET.";
-
 /// Returns the GitHub OAuth authorization URL as JSON so the client can open
 /// it in a new tab/popup for the connect flow.
 async fn github_login(State(state): State<AppState>, claims: Claims) -> impl IntoResponse {
     let Some(svc) = state.github_svc.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": GITHUB_NOT_CONFIGURED})),
+            Json(serde_json::json!({"error": "GitHub OAuth not configured"})),
         )
             .into_response();
     };
@@ -178,7 +166,7 @@ async fn github_login_user(State(state): State<AppState>) -> impl IntoResponse {
     let Some(svc) = state.github_svc.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": GITHUB_NOT_CONFIGURED})),
+            Json(serde_json::json!({"error": "GitHub OAuth not configured"})),
         )
             .into_response();
     };
@@ -211,7 +199,7 @@ async fn github_token(State(state): State<AppState>, claims: Claims) -> impl Int
     let Some(svc) = state.github_svc.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"success": false, "message": GITHUB_NOT_CONFIGURED, "status": "disconnected"})),
+            Json(serde_json::json!({"success": false, "message": "GitHub OAuth not configured", "status": "disconnected"})),
         ).into_response();
     };
 
@@ -252,8 +240,7 @@ async fn github_token(State(state): State<AppState>, claims: Claims) -> impl Int
 /// GitHub redirects the browser here after the user grants access.
 /// Verifies the HMAC-signed state (extracts `user_id` without needing
 /// the auth header), exchanges the code, encrypts the token, and upserts
-/// it into `user_identities`.  On success, answers a page that closes the
-/// consent window (`connected_page`).
+/// it into `user_identities`.  Redirects to the import-agent view on success.
 #[derive(Deserialize)]
 struct CallbackQuery {
     code: String,
@@ -266,7 +253,11 @@ async fn github_callback(
     Query(params): Query<CallbackQuery>,
 ) -> impl IntoResponse {
     let Some(svc) = state.github_svc.as_ref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, GITHUB_NOT_CONFIGURED).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub OAuth not configured",
+        )
+            .into_response();
     };
 
     // Verify the HMAC-signed state — gives us the user_id without auth headers.
@@ -316,10 +307,6 @@ async fn github_callback(
     // Exchange the authorization code for an access token + user profile.
     let (token, github_user) = match svc.exchange_code(&params.code).await {
         Ok(t) => t,
-        Err(nasiko_github::Error::ClientCredentialsRejected) => {
-            warn!("GitHub code exchange: GitHub rejected this server's OAuth client credentials");
-            return (StatusCode::BAD_GATEWAY, GITHUB_CREDENTIALS_REJECTED).into_response();
-        }
         Err(e) => {
             warn!(%e, "GitHub code exchange failed");
             return (StatusCode::BAD_GATEWAY, "GitHub OAuth failed").into_response();
@@ -371,7 +358,9 @@ async fn github_callback(
     .execute(&state.db)
     .await
     {
-        Ok(r) if r.rows_affected() > 0 => connected_page(),
+        Ok(r) if r.rows_affected() > 0 => {
+            Redirect::temporary("/agents.html?view=import&github_connected=true").into_response()
+        }
         Ok(_) => {
             warn!(
                 user_id = %user_id,
@@ -450,30 +439,13 @@ async fn github_callback_login(
         .await
     {
         Ok(r) => r,
-        // A capacity gate declined to provision a new user. `reason` is a
-        // caller-facing code, not raw internal detail, so it's safe to carry
-        // straight into the redirect the same way OIDC's own preflight does
-        // for the identical condition.
-        Err(nasiko_auth::AuthError::Forbidden(reason)) => {
-            tracing::info!(
-                github_login = %github_user.login,
-                reason,
-                "GitHub SSO login refused by a capacity gate"
-            );
-            return login_error_redirect(&state, &reason);
-        }
         // Deactivated or deprovisioned: an expected rejection, so 403 and a
         // message the person can act on — not the 500 that every other failure
-        // here gets. The password login does not do this: it answers a deactivated
-        // account like any other refusal, so a name cannot be probed.
+        // here gets. Matches the password path, which answers `AuthError::Disabled`
+        // the same way.
         Err(nasiko_auth::AuthError::Disabled) => {
             tracing::warn!(github_login = %github_user.login, "GitHub SSO login rejected: account deactivated");
             return (StatusCode::FORBIDDEN, "account deactivated").into_response();
-        }
-        // Members-only workspace: only pre-existing users may sign in.
-        Err(nasiko_auth::AuthError::NotInvited) => {
-            tracing::info!(github_login = %github_user.login, "GitHub SSO login rejected: account not invited");
-            return login_error_redirect(&state, "not_invited");
         }
         Err(e) => {
             tracing::error!(%e, github_login = %github_user.login, "GitHub SSO login: upsert_oauth_user failed");
@@ -516,7 +488,7 @@ async fn github_callback_login(
     }
 
     // Multi-tenant: the dashboard authenticates to this control plane by its
-    // host-only session cookie — `app.nasiko.com` and `<sub>.app.nasiko.com` are
+    // host-only session cookie — `nasiko.dev` and `<sub>.nasiko.dev` are
     // same-site, so the `SameSite=Strict` host-only cookie rides the dashboard's
     // credentialed cross-origin fetch — NOT a URL token. Set the cookie on this
     // CP-origin response (the browser is on `<sub>` here, having been 302'd by
@@ -621,7 +593,7 @@ async fn github_status(State(state): State<AppState>, claims: Claims) -> impl In
 
 async fn github_repos(State(state): State<AppState>, claims: Claims) -> impl IntoResponse {
     let Some(svc) = state.github_svc.as_ref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, GITHUB_NOT_CONFIGURED).into_response();
+        return (StatusCode::NOT_FOUND, "GitHub OAuth not configured").into_response();
     };
 
     let user_id = match claims.user_uuid() {
@@ -703,10 +675,6 @@ struct CloneBody {
     /// (e.g. the UI's auto-suggested patch bump after a conflict).
     #[serde(default)]
     version_override: Option<String>,
-    /// `auto` (the platform parks the agent when idle) or `resident` (always running).
-    /// Omitted keeps an existing agent's stored policy; a new agent gets `auto`.
-    #[serde(default)]
-    parking_policy: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -724,7 +692,11 @@ async fn github_clone(
 ) -> impl IntoResponse {
     // GitHub service must be configured (needed by the build worker later).
     if state.github_svc.is_none() {
-        return (StatusCode::SERVICE_UNAVAILABLE, GITHUB_NOT_CONFIGURED).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub OAuth not configured",
+        )
+            .into_response();
     };
 
     let user_id = match claims.user_uuid() {
@@ -764,10 +736,6 @@ async fn github_clone(
         )
             .into_response();
     }
-    let parking_policy = match ParkingPolicy::from_request_field(body.parking_policy.as_deref()) {
-        Ok(policy) => policy,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
 
     // Determine agent name: explicit override → repo name.
     let agent_name = body.agent_name.clone().unwrap_or_else(|| {
@@ -785,24 +753,9 @@ async fn github_clone(
     let version_tag = "latest".to_string();
     let image_tag = crate::agents::build_image_tag(
         &state.config.agent_image_registry,
-        user_id,
         &agent_name,
         &version_tag,
     );
-
-    // Validate image namespace
-    if let Err((code, msg)) = crate::agents::validate_image_ref(
-        &state.db,
-        &state.config.agent_image_registry,
-        &state.config.agent_image_registry_aliases,
-        &image_tag,
-        user_id,
-        false,
-    )
-    .await
-    {
-        return (code, msg).into_response();
-    }
 
     // ── DB transaction: upsert agent + build record + job ────────────────────
     let mut tx = match state.db.begin().await {
@@ -833,47 +786,27 @@ async fn github_clone(
         None => (None, None, None),
     };
 
-    if let Err(refusal) = state
-        .agent_admission
-        .admit(&mut tx, user_id, &agent_name)
-        .await
-    {
-        return refusal.into_response();
-    }
-
     let agent_id = match sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO agents (name, owner_id, version, image, status) \
          VALUES ($1, $2, $3, $4, 'deploying') \
          ON CONFLICT (owner_id, name) WHERE deleted_at IS NULL \
          DO UPDATE SET version = EXCLUDED.version, image = EXCLUDED.image, \
                        status = 'deploying', updated_at = now() \
-         WHERE agents.workload_kind <> 'harness' \
          RETURNING id",
     )
     .bind(&agent_name)
     .bind(user_id)
     .bind(&version_tag)
     .bind(&image_tag)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     {
-        Ok(Some(id)) => id,
-        // The name is the caller's harness agent, which only the platform deploys.
-        Ok(None) => {
-            return (StatusCode::CONFLICT, crate::agents::HARNESS_AGENT_MANAGED).into_response();
-        }
+        Ok(id) => id,
         Err(e) => {
             tracing::error!(%e, agent_name = %agent_name, "github_clone: register agent db error");
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
     };
-    // Stored before the build is queued: the worker's deploy reads it from the row.
-    if let Some(policy) = parking_policy
-        && let Err(e) = save_parking_policy(&mut *tx, agent_id, policy).await
-    {
-        tracing::error!(%e, %agent_id, "github_clone: save parking policy db error");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-    }
 
     let build_id = match sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO agent_builds (agent_id, version_tag, image_reference) \
@@ -902,7 +835,7 @@ async fn github_clone(
         repo_full_name: body.repository_full_name.clone(),
         branch: branch.to_string(),
         image_tag,
-        ports: vec![crate::agents::DEFAULT_AGENT_PORT],
+        ports: vec![8000u16],
         env: HashMap::new(),
         version_override: body.version_override.clone(),
         prior_version,
@@ -936,7 +869,7 @@ async fn github_clone(
     }
 
     // Notify build worker and seed upload_status with the real agent_id immediately.
-    state.wake_build_worker().await;
+    let _ = state.build_tx.send(()).await;
     set_upload_status(
         &state.db,
         &upload_id,
@@ -970,56 +903,9 @@ async fn github_clone(
         .into_response()
 }
 
-/// Closes the window the connect flow opened. The page that started it (Deploy's GitHub tab,
-/// Evals) stays where it was and polls `/api/github/user` until the connection shows up.
-const CONNECTED_SCRIPT: &str = "window.close();";
-
-/// What the browser sees once GitHub is connected: the consent ran in a popup or a new tab,
-/// so close it, or, where the browser refuses to (a tab it did not open by script), say so.
-fn connected_page() -> axum::response::Response {
-    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(CONNECTED_SCRIPT));
-    let csp = format!("default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'");
-    let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>GitHub connected</title></head>\
-         <body style=\"font-family:system-ui,sans-serif;margin:3rem;text-align:center\">\
-         <p>GitHub is connected. You can close this tab and go back to Nasiko.</p>\
-         <p><a href=\"/\">Open Nasiko</a></p>\
-         <script>{CONNECTED_SCRIPT}</script></body></html>"
-    );
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
-            (header::CONTENT_SECURITY_POLICY, csp),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-        ],
-        body,
-    )
-        .into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn connected_page_closes_itself_under_its_own_policy() {
-        let response = connected_page();
-        assert_eq!(response.status(), StatusCode::OK);
-        let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap()
-            .to_string();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains(&format!("<script>{CONNECTED_SCRIPT}</script>")));
-        // The hash the policy allows is the hash of the script the page runs.
-        let hash =
-            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(CONNECTED_SCRIPT));
-        assert!(csp.contains(&format!("'sha256-{hash}'")), "{csp}");
-        assert!(!body.contains("agents.html"));
-    }
 
     /// Requires a live Redis (see module-level test infra requirements in
     /// oss/server/tests/*). Verifies the OAuth `state` single-use marker
@@ -1029,8 +915,7 @@ mod tests {
     async fn oauth_state_is_single_use() {
         let redis_url =
             std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-        let client =
-            nasiko_redis::SharedRedis::new(redis::Client::open(redis_url).expect("redis client"));
+        let client = redis::Client::open(redis_url).expect("redis client");
         let state_value = format!("test-replay-{}", Uuid::new_v4());
 
         let first = consume_oauth_state(&client, &state_value)

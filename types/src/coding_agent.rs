@@ -80,47 +80,7 @@ pub struct CodingAgentSession {
     /// Set when this session is a subagent another session of the same agent spawned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<CodingAgentSessionParent>,
-    /// Where the session ran: its folder, branch and repository. Only allowed with content
-    /// capture (it names local paths); replay evals read the repository from it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub place: Option<CodingAgentSessionPlace>,
 }
-
-/// Where a session ran, as the reporting client saw it on the developer's machine.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodingAgentSessionPlace {
-    /// The coding agent's working folder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_branch: Option<String>,
-    /// Every branch the session reported, first seen first (`git_branch` is the first): a session
-    /// that switches branches commits on them all. At most [`CODING_AGENT_PLACE_MAX_BRANCHES`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub git_branches: Vec<String>,
-    /// The git repository holding `cwd`, named by its `origin` remote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<CodingAgentRepo>,
-}
-
-/// A repository as its `origin` remote names it; credentials in the remote URL are never sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodingAgentRepo {
-    /// e.g. `github.com`.
-    pub host: String,
-    pub owner: String,
-    pub name: String,
-    /// The working tree's top folder (`git rev-parse --show-toplevel`), so edit paths can be made
-    /// repo-relative.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
-}
-
-/// Longest path or ref name a session place may carry.
-pub const CODING_AGENT_PLACE_MAX_BYTES: usize = 4096;
-
-/// Most branches a session place may list.
-pub const CODING_AGENT_PLACE_MAX_BRANCHES: usize = 64;
 
 /// The session that spawned a subagent session, as the coding agent identifies it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,39 +213,6 @@ pub struct CodingAgentEventV1 {
     pub capture_policy: CapturePolicy,
 }
 
-fn validate_place(place: &CodingAgentSessionPlace) -> Result<(), String> {
-    let repo = place.repo.as_ref();
-    let texts = [
-        ("session.place.cwd", place.cwd.as_deref()),
-        ("session.place.git_branch", place.git_branch.as_deref()),
-        ("session.place.repo.host", repo.map(|r| r.host.as_str())),
-        ("session.place.repo.owner", repo.map(|r| r.owner.as_str())),
-        ("session.place.repo.name", repo.map(|r| r.name.as_str())),
-        (
-            "session.place.repo.root",
-            repo.and_then(|r| r.root.as_deref()),
-        ),
-    ];
-    if place.git_branches.len() > CODING_AGENT_PLACE_MAX_BRANCHES {
-        return Err(format!(
-            "session.place.git_branches must list at most {CODING_AGENT_PLACE_MAX_BRANCHES} branches"
-        ));
-    }
-    let branches = place
-        .git_branches
-        .iter()
-        .map(|b| ("session.place.git_branches[]", Some(b.as_str())));
-    for (name, value) in texts.into_iter().chain(branches) {
-        let Some(value) = value else { continue };
-        if value.trim().is_empty() || value.len() > CODING_AGENT_PLACE_MAX_BYTES {
-            return Err(format!(
-                "{name} must be 1 to {CODING_AGENT_PLACE_MAX_BYTES} bytes"
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_parent(parent: &CodingAgentSessionParent, child_source_id: &str) -> Result<(), String> {
     if parent.source_id.trim().is_empty() {
         return Err("session.parent.source_id must not be empty".into());
@@ -320,40 +247,6 @@ fn validate_parent(parent: &CodingAgentSessionParent, child_source_id: &str) -> 
 }
 
 impl CodingAgentEventV1 {
-    /// The event with no conversation in it: the prompt, the response, the session title and
-    /// every tool call's arguments, output, raw transcript and error are dropped, and the policy
-    /// becomes [`CapturePolicy::MetadataOnly`]. What prices the turn — model, provider, token
-    /// counts, accounting, timestamps — and the identities are kept, so the event id still holds.
-    pub fn without_content(self) -> Self {
-        let turn = CodingAgentTurn {
-            prompt: None,
-            response: None,
-            tool_calls: self
-                .turn
-                .tool_calls
-                .into_iter()
-                .map(|tool| CodingAgentToolCall {
-                    arguments: None,
-                    output: None,
-                    raw: None,
-                    error: None,
-                    ..tool
-                })
-                .collect(),
-            ..self.turn
-        };
-        Self {
-            session: CodingAgentSession {
-                title: None,
-                place: None,
-                ..self.session
-            },
-            turn,
-            capture_policy: CapturePolicy::MetadataOnly,
-            ..self
-        }
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         if self.version != CODING_AGENT_EVENT_VERSION {
             return Err(format!(
@@ -398,12 +291,6 @@ impl CodingAgentEventV1 {
             if self.capture_policy == CapturePolicy::MetadataOnly {
                 return Err("metadata-only events must not contain session.title".into());
             }
-        }
-        if let Some(place) = &self.session.place {
-            if self.capture_policy == CapturePolicy::MetadataOnly {
-                return Err("metadata-only events must not contain session.place".into());
-            }
-            validate_place(place)?;
         }
         for (name, content) in [
             ("turn.prompt", self.turn.prompt.as_deref()),
@@ -653,7 +540,6 @@ mod tests {
                 source_id: "session".into(),
                 title: None,
                 parent: None,
-                place: None,
             },
             turn: CodingAgentTurn {
                 id: "turn".into(),
@@ -776,101 +662,6 @@ mod tests {
         event.turn.prompt = Some("question".into());
         event.turn.response = Some("answer".into());
         event
-    }
-
-    #[test]
-    fn a_place_travels_only_with_content_and_is_bounded() {
-        let mut event = content_event();
-        event.session.place = Some(CodingAgentSessionPlace {
-            cwd: Some("/src/app".into()),
-            git_branch: Some("main".into()),
-            git_branches: vec!["main".into(), "feat/x".into()],
-            repo: Some(CodingAgentRepo {
-                host: "github.com".into(),
-                owner: "acme".into(),
-                name: "app".into(),
-                root: Some("/src/app".into()),
-            }),
-        });
-        assert_eq!(event.validate(), Ok(()));
-        let mut too_many = event.clone();
-        if let Some(place) = too_many.session.place.as_mut() {
-            place.git_branches = (0..=CODING_AGENT_PLACE_MAX_BRANCHES)
-                .map(|i| format!("b{i}"))
-                .collect();
-        }
-        assert!(too_many.validate().is_err());
-        assert_eq!(event.clone().without_content().session.place, None);
-
-        let mut metadata = event.clone();
-        metadata.capture_policy = CapturePolicy::MetadataOnly;
-        metadata.turn.prompt = None;
-        metadata.turn.response = None;
-        assert!(metadata.validate().is_err());
-
-        let mut empty = event;
-        if let Some(repo) = empty.session.place.as_mut().and_then(|p| p.repo.as_mut()) {
-            repo.owner = " ".into();
-        }
-        assert!(empty.validate().is_err());
-    }
-
-    #[test]
-    fn without_content_drops_every_text_field_and_keeps_what_prices_the_turn() {
-        let mut captured = content_event();
-        captured.session.title = Some("refactor the billing module".into());
-        let at = captured.turn.started_at;
-        captured.turn.llm_calls.push(CodingAgentLlmCall {
-            id: "call".into(),
-            provider: "anthropic".into(),
-            model: "claude-sonnet".into(),
-            input_tokens: 10,
-            output_tokens: 20,
-            cache_read_tokens: 30,
-            cache_creation_tokens: 40,
-            accounting: None,
-            started_at: at,
-            ended_at: at,
-        });
-        captured.turn.tool_calls.push(CodingAgentToolCall {
-            id: "tool".into(),
-            name: "Read".into(),
-            kind: "read".into(),
-            model_call_id: None,
-            status: CodingAgentToolCallStatus::Failed,
-            arguments: Some(serde_json::json!({"path": "src/secret.rs"})),
-            output: Some(serde_json::json!("fn main() {}")),
-            raw: Some("raw transcript".into()),
-            error: Some("permission denied: src/secret.rs".into()),
-            started_at: Some(at),
-            ended_at: Some(at),
-            duration_ms: Some(5),
-            association: CodingAgentToolAssociation::Turn,
-            timestamp_quality: CodingAgentTimestampQuality::Unknown,
-        });
-
-        let stripped = captured.clone().without_content();
-
-        assert_eq!(stripped.capture_policy, CapturePolicy::MetadataOnly);
-        assert_eq!(stripped.session.title, None);
-        assert_eq!(
-            (&stripped.turn.prompt, &stripped.turn.response),
-            (&None, &None)
-        );
-        let tool = &stripped.turn.tool_calls[0];
-        assert_eq!(
-            (&tool.arguments, &tool.output, &tool.raw, &tool.error),
-            (&None, &None, &None, &None)
-        );
-        assert_eq!(tool.status, CodingAgentToolCallStatus::Failed);
-        assert_eq!(stripped.turn.llm_calls, captured.turn.llm_calls);
-        assert_eq!(stripped.event_id, captured.event_id);
-        assert!(stripped.validate().is_ok());
-    }
-
-    #[test]
-    fn without_content_leaves_a_metadata_only_event_unchanged() {
-        assert_eq!(event().without_content(), event());
     }
 
     #[test]

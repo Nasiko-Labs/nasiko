@@ -2,7 +2,7 @@
 //!
 //! Every rule compares a thing with its own recent past (the last 7 days against the 7 before, or
 //! its own 30-day baseline), never with a fleet-wide bar — the same stance as the Overview's fleet
-//! ratings (`ui/shared/features/src/overview/health.ts`), whose thresholds these mirror. A rule
+//! ratings (`ui/common/src/features/overview/health.ts`), whose thresholds these mirror. A rule
 //! only fires on enough data ([`MIN_BASE`]) to say so, and quotes the numbers it fired on.
 //!
 //! A problem's id is `<rule>:<entity id>`: stable across reads, so the decisions people record
@@ -743,14 +743,9 @@ fn agent_failing(f: &Facts, a: &AgentRow) -> Option<Problem> {
 
 fn agent_slow(f: &Facts, a: &AgentRow) -> Option<Problem> {
     let week = f.week.get(&a.id)?;
-    // The p95 is over `health_runs` (every caller's, on the caller's own agent), so that is the
-    // sample size, not the caller's own runs.
-    let prev = f
-        .prev_week
-        .get(&a.id)
-        .filter(|p| p.health_runs >= MIN_BASE)?;
+    let prev = f.prev_week.get(&a.id).filter(|p| p.runs >= MIN_BASE)?;
     let (now_ms, before_ms) = (week.p95_ms?, prev.p95_ms?);
-    if before_ms <= 0.0 || week.health_runs < MIN_BASE {
+    if before_ms <= 0.0 || week.runs < MIN_BASE {
         return None;
     }
     let rise = pct_change(now_ms, before_ms);
@@ -789,15 +784,15 @@ fn agent_slow(f: &Facts, a: &AgentRow) -> Option<Problem> {
             evidence: vec![format!(
                 "p95 {}s over {} runs in the last 7 days, {}s over {} the week before",
                 secs(now_ms),
-                week.health_runs,
+                week.runs,
                 secs(before_ms),
-                prev.health_runs
+                prev.runs
             )],
             fixed_when: format!("p95 back under {}s for a day", secs(bar)),
             action: action("Open the agent", Target::of("agent", a.id)),
             entities: agent_entities(f, a.id),
             flow_id: "agents-models",
-            count: week.health_runs,
+            count: week.runs,
             spend: week.spend,
         }
         .into_problem(f.today),
@@ -974,7 +969,7 @@ fn cost_per_run(f: &Facts, a: &AgentRow) -> Option<Problem> {
             action: action("Open the agent", Target::of("agent", a.id)),
             entities: agent_entities(f, a.id),
             flow_id: "agents-models",
-            count: week.health_runs,
+            count: week.runs,
             spend: week.spend,
         }
         .into_problem(f.today),
@@ -1367,7 +1362,7 @@ fn routers_using_model(f: &Facts, model: &str) -> Vec<String> {
         .collect()
 }
 
-/// A custom provider Open Runtime can't reach to list its models: calls routed to it are likely
+/// A custom provider OpenRuntime can't reach to list its models: calls routed to it are likely
 /// failing the same way, so it is inferred (medium), not measured.
 fn provider_sync(f: &Facts, p: &super::load::ProviderFailure) -> Problem {
     let routers: Vec<_> = f
@@ -1392,7 +1387,7 @@ fn provider_sync(f: &Facts, p: &super::load::ProviderFailure) -> Problem {
         id: format!("provider-sync:{}", p.label),
         kind: Kind::Errors,
         tier: Tier::Worse,
-        title: format!("Open Runtime can't reach {}", p.display_name),
+        title: format!("OpenRuntime can't reach {}", p.display_name),
         why: "Its model list stopped refreshing; calls routed to it may fail the same way.".into(),
         metric: Metric::higher("Reachable", 0.0, 1.0, "", 1.0),
         trend: vec![0.0; TREND_DAYS],
@@ -1586,7 +1581,7 @@ fn link_chains(f: &Facts, problems: &mut [Problem]) -> Vec<Chain> {
         chained.extend(links);
     }
 
-    // A provider Open Runtime can't reach, and the failing agents routed to it.
+    // A provider OpenRuntime can't reach, and the failing agents routed to it.
     for p in &f.snap.provider_failures {
         let root = format!("provider-sync:{}", p.label);
         let Some(&r) = ids.get(&root) else { continue };
@@ -1813,7 +1808,6 @@ mod tests {
             agent_id: Uuid::from_u128(id),
             stats: UsageStats {
                 runs,
-                health_runs: runs,
                 spend,
                 priced: runs,
                 checked: runs,

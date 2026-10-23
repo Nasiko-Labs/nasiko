@@ -5,23 +5,17 @@
 // Usage: node scripts/check-budgets.ts [dist…]   (default: every edition's dist/, scripts/editions.ts)
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { findEditions } from './editions.ts'
 import { gzipSync } from 'node:zlib'
-
-// Run as a script, not imported: compare URLs, because `file://${argv[1]}` never matches on Windows (D:\… paths).
-const isMain = () => !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
 
 type Chunk = { file: string; src?: string; isEntry?: boolean; imports?: string[]; css?: string[] }
 
 const KB = 1024
 // Shared 200 KB for every edition (EE's 205 KB override went with the zod/mini route schemas, 2026-10-06).
 export const BUDGET = { shellJs: 200 * KB, shellCss: 40 * KB, lazy: 120 * KB }
-/**
- * Chunks that never load in a live build (mock mode only). Manifest keys are relative to the app's own `src/`, so an
- * app's own `mocks/` has no `src/` prefix.
- */
-const MOCK_ONLY = /(^|\/)mocks\/|node_modules\/msw\//
+/** Chunks that never load in a live build (mock mode only). */
+const MOCK_ONLY = /src\/mocks\/|node_modules\/msw\//
 const SINGLETONS = [
   ['react', '__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE='],
   ['react-dom', '__DOM_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE='],
@@ -99,16 +93,7 @@ export function check(dist: string, log: (line: string) => void = console.log): 
       log(`FAIL ${copies} copies of ${name} in the bundle`)
     }
   }
-  // A build an app's config left out on purpose (it writes .vite/omitted-builds.json) has no budget to meet.
-  const omittedFile = join(dist, '.vite/omitted-builds.json')
-  const omitted = new Set<string>(
-    existsSync(omittedFile) ? (JSON.parse(readFileSync(omittedFile, 'utf8')) as string[]) : [],
-  )
   for (const [dir, kb] of Object.entries(builds)) {
-    if (omitted.has(dir)) {
-      log(`skip ${dir}: not in this build`)
-      continue
-    }
     const files = existsSync(join(dist, dir))
       ? readdirSync(join(dist, dir), { recursive: true, encoding: 'utf8' }).filter((f) =>
           f.endsWith('.js'),
@@ -151,7 +136,7 @@ export function findCycle(manifest: Record<string, Pick<Chunk, 'imports'>>): str
   return null
 }
 
-if (isMain()) {
+if (import.meta.url === `file://${process.argv[1]}`) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..')
   const dists =
     process.argv.length > 2

@@ -28,37 +28,63 @@ use crate::mcp::ApiResponse;
 use crate::state::AppState;
 
 /// Built-in providers the LLM router routes through a dedicated client. A config may
-/// also name a custom provider its owner may use — see [`resolve_provider_label`].
-const SUPPORTED_PROVIDERS: [&str; 5] = ["openai", "anthropic", "gemini", "openrouter", "vertex"];
+/// also name any admin-registered custom provider — see [`provider_is_supported`].
+const SUPPORTED_PROVIDERS: [&str; 4] = ["openai", "anthropic", "gemini", "openrouter"];
 
 /// Resolve a provider identifier to the internal label stored in `llm_configs.provider`.
-/// Built-in names pass through; a custom provider's id or label resolves to its label
-/// when `user` may use it (`custom_providers::usable_by`; `None` = the platform, for the
-/// organization-wide embedding default). Anything else is refused: a name no one has
-/// registered yet would otherwise be routed, once someone registers it, through their
-/// provider and on their key, since the router finds a provider by label.
-pub(crate) async fn resolve_provider_label(
-    db: &sqlx::PgPool,
-    provider: &str,
-    user: Option<Uuid>,
-) -> Result<String, String> {
+/// Built-in names pass through; a UUID is resolved to the custom provider's label;
+/// an existing label passes through (backward compat).
+async fn resolve_provider_label(db: &sqlx::PgPool, provider: &str) -> Result<String, String> {
     if SUPPORTED_PROVIDERS.contains(&provider) {
         return Ok(provider.to_string());
     }
-    // By id when it parses as one (in any case), else by label.
-    let id = Uuid::parse_str(provider).ok();
-    let label = sqlx::query_scalar::<_, String>(&format!(
-        "SELECT label FROM custom_providers \
-         WHERE (id = $2 OR ($2 IS NULL AND label = $3)) AND deleted_at IS NULL AND {}",
-        crate::llm_router::custom_providers::usable_by(1)
-    ))
-    .bind(user)
-    .bind(id)
-    .bind(provider)
-    .fetch_optional(db)
+    // Try as UUID first.
+    if let Ok(uuid) = uuid::Uuid::parse_str(provider) {
+        return match sqlx::query_scalar::<_, String>(
+            "SELECT label FROM custom_providers WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(uuid)
+        .fetch_optional(db)
+        .await
+        {
+            Ok(Some(label)) => Ok(label),
+            Ok(None) => Err(unsupported_provider_msg(provider)),
+            Err(_) => Err("failed to resolve provider".to_string()),
+        };
+    }
+    // Legacy: pass through as-is (label-based).
+    Ok(provider.to_string())
+}
+
+/// Like [`resolve_provider_label`], but a label that matches no registered custom provider
+/// is an error instead of passing through.
+///
+/// [`resolve_provider_label`]'s pass-through exists for `llm_configs.provider` rows written
+/// before custom providers were a table; those labels must keep resolving. The
+/// organization-wide embedding provider has no such history — it ships with this feature —
+/// so it can afford to be strict, and it should be: it is one row for the whole
+/// deployment, and a typo accepted here would sit unnoticed until some unrelated agent's
+/// next embedding call failed.
+pub(crate) async fn require_known_provider(
+    db: &sqlx::PgPool,
+    provider: &str,
+) -> Result<String, String> {
+    let label = resolve_provider_label(db, provider).await?;
+    if SUPPORTED_PROVIDERS.contains(&label.as_str()) {
+        return Ok(label);
+    }
+    let registered = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM custom_providers WHERE label = $1 AND deleted_at IS NULL)",
+    )
+    .bind(&label)
+    .fetch_one(db)
     .await
     .map_err(|_| "failed to resolve provider".to_string())?;
-    label.ok_or_else(|| unsupported_provider_msg(provider))
+    if registered {
+        Ok(label)
+    } else {
+        Err(unsupported_provider_msg(provider))
+    }
 }
 
 /// Client-facing message for a provider name that is neither a built-in nor a
@@ -209,97 +235,6 @@ pub struct UpdateLlmConfigRequest {
 ///
 /// `model` may be `None` when the user relies entirely on tier-based routing; it is required
 /// only when no tier model is set (otherwise the router has no fallback).
-/// How long one model check may take, so a slow provider never stalls saving a config.
-const MODEL_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Why the provider refuses `model`, or `None` when it serves it or the answer is inconclusive.
-///
-/// One 1-token chat call. Only a 404 counts as a refusal: that is how OpenAI answers both a model
-/// that does not exist and one it has retired ("has been deprecated"). Its model list still lists
-/// retired models, so a list lookup would not catch them. Any other outcome (timeout, network
-/// error, 401, 5xx) is not the model's fault and must never block a save.
-async fn openai_model_refusal(
-    http: &reqwest::Client,
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-) -> Option<String> {
-    let resp = http
-        .post(format!(
-            "{}/chat/completions",
-            base_url.trim_end_matches('/')
-        ))
-        .bearer_auth(api_key)
-        .timeout(MODEL_CHECK_TIMEOUT)
-        .json(&json!({
-            "model": model,
-            "messages": [{ "role": "user", "content": "ping" }],
-            "max_completion_tokens": 1,
-        }))
-        .send()
-        .await
-        .map_err(|e| tracing::warn!(%model, error = %e, "llm config: model check could not run"))
-        .ok()?;
-    if resp.status() != StatusCode::NOT_FOUND {
-        return None;
-    }
-    let body: Value = resp.json().await.unwrap_or_default();
-    let reason = body["error"]["message"]
-        .as_str()
-        .unwrap_or("the provider does not serve this model");
-    Some(format!("model '{model}' can't be used: {reason}"))
-}
-
-/// Refusals for the models a config names, checked against the provider it will call.
-///
-/// Built-in OpenAI only, with the key the router would use for a config without a stored
-/// secret: a key sent with this save, else the platform key, else the user's saved key. A
-/// config that points at a stored secret is not checked, so this never decrypts one.
-async fn unservable_models(
-    state: &AppState,
-    user_id: Uuid,
-    provider: &str,
-    stored_secret_name: Option<&str>,
-    secret_value: Option<&str>,
-    models: &[&str],
-) -> Vec<String> {
-    if provider != "openai" {
-        return Vec::new();
-    }
-    let api_key = match secret_value.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(key) => Some(key.to_string()),
-        None if stored_secret_name.is_some_and(|n| !n.trim().is_empty()) => None,
-        None => match state.config.openai_api_key.clone() {
-            Some(key) => Some(key),
-            None => nasiko_orchestrator::user_key::saved_openai_key(&state.db, user_id).await,
-        },
-    };
-    let Some(api_key) = api_key else {
-        return Vec::new();
-    };
-    let base_url = state
-        .config
-        .openai_base_url
-        .clone()
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-    let mut distinct: Vec<&str> = models
-        .iter()
-        .map(|m| m.trim())
-        .filter(|m| !m.is_empty())
-        .collect();
-    distinct.sort_unstable();
-    distinct.dedup();
-    futures::future::join_all(
-        distinct
-            .into_iter()
-            .map(|m| openai_model_refusal(&state.http_client, &base_url, &api_key, m)),
-    )
-    .await
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
 fn validate(
     provider: &str,
     provider_supported: bool,
@@ -352,7 +287,6 @@ async fn validate_embedding(
     db: &sqlx::PgPool,
     provider: Option<&str>,
     model: Option<&str>,
-    user: Uuid,
 ) -> Result<Option<String>, String> {
     let provider = provider.map(str::trim).filter(|p| !p.is_empty());
     let model = model.map(str::trim).filter(|m| !m.is_empty());
@@ -363,7 +297,7 @@ async fn validate_embedding(
              with no provider cannot be routed)"
                 .to_string(),
         ),
-        (Some(p), Some(_)) => resolve_provider_label(db, p, Some(user)).await.map(Some),
+        (Some(p), Some(_)) => resolve_provider_label(db, p).await.map(Some),
     }
 }
 
@@ -503,8 +437,7 @@ pub(crate) async fn create(
         return (StatusCode::BAD_REQUEST, "name must not be empty").into_response();
     }
     // Resolve provider identifier (built-in name or custom provider UUID → internal label).
-    let provider_label = match resolve_provider_label(&state.db, &req.provider, Some(user_id)).await
-    {
+    let provider_label = match resolve_provider_label(&state.db, &req.provider).await {
         Ok(label) => label,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
@@ -523,7 +456,6 @@ pub(crate) async fn create(
         &state.db,
         req.embedding_provider.as_deref(),
         req.embedding_model.as_deref(),
-        user_id,
     )
     .await
     {
@@ -536,30 +468,6 @@ pub(crate) async fn create(
             format!("an LLM config named '{}' already exists", req.name),
         )
             .into_response();
-    }
-    let named: Vec<&str> = [
-        &req.model,
-        &req.tier1_model,
-        &req.tier2_model,
-        &req.tier3_model,
-        &req.pinned_model,
-    ]
-    .into_iter()
-    .flatten()
-    .map(String::as_str)
-    .chain(req.fallback_models.iter().map(String::as_str))
-    .collect();
-    let refusals = unservable_models(
-        &state,
-        user_id,
-        &provider_label,
-        req.api_key_secret_name.as_deref(),
-        req.secret_value.as_deref(),
-        &named,
-    )
-    .await;
-    if !refusals.is_empty() {
-        return (StatusCode::BAD_REQUEST, refusals.join("; ")).into_response();
     }
     if let Err((code, msg)) = ensure_secret(
         &state.db,
@@ -636,7 +544,6 @@ pub(crate) async fn create(
     if let Err(e) = tx.commit().await {
         return db_error("commit", e);
     }
-    state.llm_configs_changed();
 
     match fetch_config(&state.db, id, user_id).await {
         Some(cfg) => ApiResponse::created(cfg, "LLM config created successfully").into_response(),
@@ -730,7 +637,7 @@ pub(crate) async fn update(
     };
     // Validate only the fields that are present; resolve UUID → internal label.
     let resolved_provider = if let Some(ref provider) = req.provider {
-        match resolve_provider_label(&state.db, provider, Some(user_id)).await {
+        match resolve_provider_label(&state.db, provider).await {
             Ok(label) => Some(label),
             Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
         }
@@ -765,7 +672,7 @@ pub(crate) async fn update(
     let embedding_model = blank_to_none(&req.embedding_model);
     let embedding_secret_name = blank_to_none(&req.embedding_api_key_secret_name);
     let embedding_provider = match blank_to_none(&req.embedding_provider) {
-        Some(p) => match resolve_provider_label(&state.db, &p, Some(user_id)).await {
+        Some(p) => match resolve_provider_label(&state.db, &p).await {
             Ok(label) => Some(label),
             Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
         },
@@ -824,39 +731,6 @@ pub(crate) async fn update(
             )
                 .into_response();
         }
-    }
-    // Only the models this change names; the row's other models were checked when written.
-    let named: Vec<&str> = [
-        &req.model,
-        &req.tier1_model,
-        &req.tier2_model,
-        &req.tier3_model,
-        &req.pinned_model,
-    ]
-    .into_iter()
-    .flatten()
-    .map(String::as_str)
-    .chain(req.fallback_models.iter().flatten().map(String::as_str))
-    .collect();
-    let provider = resolved_provider
-        .clone()
-        .or_else(|| current["provider"].as_str().map(str::to_string))
-        .unwrap_or_default();
-    let stored_secret = req
-        .api_key_secret_name
-        .clone()
-        .or_else(|| current["api_key_secret_name"].as_str().map(str::to_string));
-    let refusals = unservable_models(
-        &state,
-        user_id,
-        &provider,
-        stored_secret.as_deref(),
-        req.secret_value.as_deref(),
-        &named,
-    )
-    .await;
-    if !refusals.is_empty() {
-        return (StatusCode::BAD_REQUEST, refusals.join("; ")).into_response();
     }
     if let Err((code, msg)) = ensure_secret(
         &state.db,
@@ -929,7 +803,6 @@ pub(crate) async fn update(
     if let Err(e) = result {
         return db_error("update", e);
     }
-    state.llm_configs_changed();
     match fetch_config(&state.db, id, user_id).await {
         Some(cfg) => ApiResponse::ok(cfg, "LLM config updated successfully").into_response(),
         None => (StatusCode::NOT_FOUND, "llm config not found").into_response(),
@@ -991,10 +864,7 @@ pub(crate) async fn delete_config(
     .execute(&state.db)
     .await;
     match result {
-        Ok(_) => {
-            state.llm_configs_changed();
-            ApiResponse::ok(json!(null), "LLM config deleted successfully").into_response()
-        }
+        Ok(_) => ApiResponse::ok(json!(null), "LLM config deleted successfully").into_response(),
         Err(e) => db_error("delete", e),
     }
 }
@@ -1060,7 +930,6 @@ pub(crate) async fn set_default(
     if let Err(e) = tx.commit().await {
         return db_error("commit", e);
     }
-    state.llm_configs_changed();
     match fetch_config(&state.db, id, user_id).await {
         Some(cfg) => ApiResponse::ok(cfg, "LLM config set as default successfully").into_response(),
         None => (StatusCode::NOT_FOUND, "llm config not found").into_response(),
@@ -1115,7 +984,6 @@ pub(crate) async fn clear_default(
     {
         return db_error("clear default", e);
     }
-    state.llm_configs_changed();
     match fetch_config(&state.db, id, user_id).await {
         Some(cfg) => {
             ApiResponse::ok(cfg, "LLM config default cleared successfully").into_response()
@@ -1168,56 +1036,6 @@ fn db_error(op: &str, e: sqlx::Error) -> axum::response::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// BUG-5: OpenAI answers a retired model with 404 "has been deprecated".
-    #[tokio::test]
-    async fn a_retired_model_is_refused_with_the_providers_reason() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("POST", "/chat/completions")
-            .with_status(404)
-            .with_body(r#"{"error":{"message":"The model `gpt-4.1-nano` has been deprecated"}}"#)
-            .create_async()
-            .await;
-        let reason =
-            openai_model_refusal(&reqwest::Client::new(), &server.url(), "k", "gpt-4.1-nano").await;
-        assert_eq!(
-            reason.as_deref(),
-            Some(
-                "model 'gpt-4.1-nano' can't be used: The model `gpt-4.1-nano` has been deprecated"
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn only_a_404_blocks_a_save() {
-        for status in [200, 400, 401, 429, 500, 503] {
-            let mut server = mockito::Server::new_async().await;
-            let _m = server
-                .mock("POST", "/chat/completions")
-                .with_status(status)
-                .with_body("{}")
-                .create_async()
-                .await;
-            let reason =
-                openai_model_refusal(&reqwest::Client::new(), &server.url(), "k", "gpt-4o-mini")
-                    .await;
-            assert_eq!(reason, None, "status {status} must not block a save");
-        }
-    }
-
-    #[tokio::test]
-    async fn an_unreachable_provider_does_not_block_a_save() {
-        // Port 9 (discard) on loopback: the connection is refused immediately.
-        let reason = openai_model_refusal(
-            &reqwest::Client::new(),
-            "http://127.0.0.1:9",
-            "k",
-            "gpt-4o-mini",
-        )
-        .await;
-        assert_eq!(reason, None);
-    }
 
     #[test]
     fn accepts_supported_provider() {

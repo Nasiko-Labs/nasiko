@@ -1,47 +1,22 @@
-pub mod batch;
-#[cfg(feature = "testing")]
-pub mod conformance;
 mod error;
-pub mod harness_agent;
-mod sandbox;
-mod sandbox_routed;
-mod sandbox_unavailable;
 mod stats;
-mod stdio;
 mod types;
 
 #[cfg(feature = "docker")]
 mod docker;
-#[cfg(feature = "docker")]
-mod docker_sandbox_connect;
 
-#[cfg(feature = "simulated")]
-pub mod sandbox_fake;
 #[cfg(feature = "simulated")]
 mod simulated;
 
-pub use batch::{
-    BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchOutcome, BatchRunner, BatchStop,
-    UnavailableBatchRunner,
-};
 pub use error::{Result, RuntimeError};
-pub use sandbox::{
-    HARNESS_SCRATCH_DIR, SandboxHandle, SandboxInfo, SandboxKey, SandboxProvider,
-    SandboxProviderKind, SandboxSpec, SandboxState, SandboxStats, SandboxTransport, TransportKind,
-    TransportTls, WORKSPACE_MOUNT,
-};
-pub use sandbox_routed::KeyRoutedSandboxProvider;
-pub use sandbox_unavailable::UnavailableSandboxProvider;
 pub use stats::{
     AgentNameResolver, CachedStatsProvider, ContainerStats, DiskSource, HostStats, PlatformStats,
     ResourceStatsProvider, StatsGroup, UnsupportedStatsProvider,
 };
-pub use stdio::{SessionAttach, StdioHandle};
 pub use types::validate_build_inputs;
 pub use types::{
-    BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, ResourceLimits,
-    RuntimeState, Shutdown, WorkloadKind, WorkloadOverrides, WorkspaceEntry, WorkspaceFile,
-    WorkspaceRef,
+    ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, ResourceLimits, RuntimeState,
+    WorkloadKind, WorkspaceEntry, WorkspaceFile, WorkspaceRef,
 };
 pub use types::{
     WORKSPACE_CAT_SCRIPT, WORKSPACE_LIST_SCRIPT, WORKSPACE_SETUP_SCRIPT, WORKSPACE_STAT_SCRIPT,
@@ -76,14 +51,7 @@ pub struct NodeInfo {
 }
 
 #[cfg(feature = "docker")]
-pub use docker::{
-    DockerRuntime, DockerRuntimeConfig, DockerStatsProvider,
-    batch::{BATCH_LABEL, DockerBatchConfig, DockerBatchRunner},
-    sandbox::DockerSandboxProvider,
-};
-
-#[cfg(feature = "docker")]
-pub use docker_sandbox_connect::connect_docker_sandbox_provider;
+pub use docker::{DockerRuntime, DockerRuntimeConfig, DockerStatsProvider};
 
 #[cfg(feature = "simulated")]
 pub use simulated::SimulatedRuntime;
@@ -197,39 +165,6 @@ pub trait ContainerRuntime: Send + Sync {
     /// Returns `RuntimeError::ContainerNotFound` if no deployment exists for `container_id`.
     async fn endpoint(&self, container_id: &ContainerId) -> Result<String>;
 
-    /// Open a per-session, bidirectional stdio stream to a coding-agent
-    /// container (`WorkloadKind::AcpCodingAgent`).
-    ///
-    /// Unlike [`endpoint`](ContainerRuntime::endpoint) — a cheap lookup of a
-    /// long-lived HTTP address — this **execs a fresh agent process** for the
-    /// session named by `attach` and returns its live stdin/stdout as a
-    /// [`StdioHandle`]. The container is reused across sessions (a single
-    /// coding-agent container serves many sessions, one process each); the
-    /// caller ensures the container is deployed and running first, exactly as
-    /// with `endpoint()`.
-    ///
-    /// The stream is raw and newline-delimited (never a TTY), so the ACP client
-    /// can frame JSON-RPC directly. Each session's process runs in its own
-    /// workspace subdirectory under the agent's writable folder
-    /// (`<writable-mount>/<session_id>`), which the runtime creates if absent.
-    ///
-    /// Default: [`RuntimeError::Unsupported`] — correct for a backend with no
-    /// stdio-attach mechanism, and the signal for a caller to degrade to the
-    /// hook transport. Decorators MUST forward it explicitly (see RUN-1 in
-    /// `InstrumentedRuntime`).
-    ///
-    /// Returns [`RuntimeError::ContainerNotFound`] if no container exists for
-    /// `container_id`.
-    async fn attach_stdio(
-        &self,
-        _container_id: &ContainerId,
-        _attach: SessionAttach,
-    ) -> Result<StdioHandle> {
-        Err(RuntimeError::Unsupported(
-            "this runtime does not support stdio attach for coding agents".to_owned(),
-        ))
-    }
-
     /// Where a forward *to* this agent should actually be sent — distinct from
     /// [`endpoint`](ContainerRuntime::endpoint), which is the agent's real address and is also
     /// what gets persisted into `agents.url` at deploy time. Defaults to `endpoint()` with no
@@ -281,22 +216,16 @@ pub trait ContainerRuntime: Send + Sync {
     /// return Response::new(StatusCode::ACCEPTED, json!({ "build_id": build_id }));
     /// ```
     ///
-    /// Returns a [`BuildReport`] on success — `image_tag` verbatim (so the caller
-    /// can pass it directly to `deploy()`) plus whatever build-time log output the
-    /// runtime retained. The logs are best-effort: a backend that cannot capture
-    /// its builder's output returns them empty rather than failing the build. On a
-    /// failed build the diagnostic log travels the error channel (`RuntimeError`)
-    /// instead, so the caller can record build output for success and failure alike.
+    /// Returns `image_tag` verbatim on success so the caller can pass it directly to `deploy()`.
     ///
-    /// - Docker: streams tar to the Docker daemon via bollard, draining `BuildInfo`
-    ///   output into the report's `logs`.
+    /// - Docker: streams tar to the Docker daemon via bollard, drains `BuildInfo` output.
     ///   Timeout is `DockerRuntimeConfig::build_timeout` (default 30 min), separate from
     ///   `operation_timeout`.
     /// - K8s: uploads the tar context to object storage and runs a BuildKit build
     ///   Job (`buildctl` against a shared `buildkitd`), polling the Job to completion
-    ///   and pushing the image to the registry. The build pod's log is returned in
-    ///   `logs`. Timeout is `KubeRuntimeConfig::build_timeout` (default 30 min).
-    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport>;
+    ///   and pushing the image to the registry. Timeout is
+    ///   `KubeRuntimeConfig::build_timeout` (default 30 min).
+    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<String>;
 
     /// Whether this runtime can scale an agent between replica bounds on its own.
     ///
@@ -418,51 +347,6 @@ pub trait ContainerRuntime: Send + Sync {
         }
         Ok(instances)
     }
-
-    /// The agents whose instances look crashed or failed right now (a container
-    /// in back-off, an image that cannot be pulled), for a periodic sweep that
-    /// should not call [`status`](ContainerRuntime::status) on every agent: the
-    /// caller checks only these with `status()`, which stays the authority.
-    ///
-    /// Default: `None`, meaning the backend cannot tell cheaply and the caller
-    /// checks every agent. Decorators MUST forward it, or every sweep silently
-    /// falls back to checking every agent.
-    async fn troubled(&self) -> Result<Option<Vec<ContainerId>>> {
-        Ok(None)
-    }
-
-    /// Whether the agent has an instance that can take a request now, for a caller that asks on
-    /// every request and so must not pay for a full [`status`](ContainerRuntime::status).
-    ///
-    /// Default: `status()` reports [`RuntimeState::Running`]. A backend that learns of its
-    /// instances from events answers from them instead. Decorators MUST forward it, or every
-    /// request falls back to `status()`.
-    async fn is_serving(&self, container_id: &ContainerId) -> Result<bool> {
-        Ok(self.status(container_id).await?.state == RuntimeState::Running)
-    }
-
-    /// Wait until the agent can be reached, then return its [`endpoint`](ContainerRuntime::endpoint).
-    /// For a caller that needs the agent itself right after a deploy, which may take a long
-    /// time when the backend queues it behind many others. Gives up with the last error after
-    /// `timeout`.
-    ///
-    /// Default: asks [`endpoint`](ContainerRuntime::endpoint) every 3 seconds. A backend that
-    /// learns of readiness from events should answer from them instead, without polling.
-    /// Decorators MUST forward it, or every waiter falls back to polling.
-    async fn wait_routable(
-        &self,
-        container_id: &ContainerId,
-        timeout: std::time::Duration,
-    ) -> Result<String> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            match self.endpoint(container_id).await {
-                Ok(endpoint) => return Ok(endpoint),
-                Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
-                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
-            }
-        }
-    }
 }
 
 /// A [`BlobStore`] operation failure.
@@ -490,8 +374,7 @@ pub enum BlobStoreError {
 /// One implementation per storage protocol, selected once at the composition
 /// root and handed to `AppState` — exactly as [`ContainerRuntime`] is. This
 /// crate and `nasiko-oci` provide the S3-compatible one (RustFS/MinIO/AWS/any
-/// S3 API); an edition that offers more wires its own. Keys are digests, plus
-/// the OCI registry's staged upload chunks (`uploads:<upload>:<part>`); the
+/// S3 API); an edition that offers more wires its own. Keys are digests; the
 /// store never interprets them beyond a shared prefix, so the same bucket
 /// layout is readable by either backend and a migration is a plain object
 /// copy.
@@ -537,75 +420,6 @@ pub trait BlobStore: Send + Sync {
     /// that creates it, rather than surfacing later as an undiagnosable write
     /// failure.
     async fn ensure_bucket(&self, skip_create: bool) -> anyhow::Result<()>;
-
-    /// The object as a stream of pieces, so a caller can pass through an object
-    /// larger than it may hold in memory. Absence is `NotFound`, as for
-    /// [`get_blob`](Self::get_blob). The default reads the whole object first;
-    /// a backend that can stream overrides it.
-    async fn get_blob_stream(
-        &self,
-        digest: &str,
-    ) -> std::result::Result<BlobStream, BlobStoreError> {
-        let data = self.get_blob(digest).await?;
-        Ok(Box::pin(futures_util::stream::once(
-            async move { Ok(data) },
-        )))
-    }
-
-    /// A writer for an object written in pieces. Nothing is visible under
-    /// `digest` until [`BlobWriter::finish`]; [`BlobWriter::abort`] leaves the
-    /// key as it was, so a caller can verify the bytes before it commits them.
-    /// The default holds every piece and puts them at `finish`; a backend that
-    /// supports multipart writes overrides it.
-    async fn blob_writer<'a>(
-        &'a self,
-        digest: &str,
-    ) -> std::result::Result<Box<dyn BlobWriter + 'a>, BlobStoreError> {
-        Ok(Box::new(BufferedBlobWriter {
-            store: self,
-            digest: digest.to_owned(),
-            data: bytes::BytesMut::new(),
-        }))
-    }
-}
-
-/// An object's bytes in pieces, from [`BlobStore::get_blob_stream`].
-pub type BlobStream = std::pin::Pin<
-    Box<dyn futures_util::Stream<Item = std::result::Result<bytes::Bytes, BlobStoreError>> + Send>,
->;
-
-/// An object being written in pieces, from [`BlobStore::blob_writer`].
-#[async_trait]
-pub trait BlobWriter: Send {
-    async fn write(&mut self, data: bytes::Bytes) -> std::result::Result<(), BlobStoreError>;
-
-    /// Makes the object visible under its key; returns its size in bytes.
-    async fn finish(self: Box<Self>) -> std::result::Result<i64, BlobStoreError>;
-
-    /// Discards what was written. Best effort: a backend that keeps
-    /// uncommitted pieces for a while expires them on its own.
-    async fn abort(self: Box<Self>);
-}
-
-/// [`BlobStore::blob_writer`]'s default: one `put_blob` at `finish`.
-struct BufferedBlobWriter<'a, S: ?Sized> {
-    store: &'a S,
-    digest: String,
-    data: bytes::BytesMut,
-}
-
-#[async_trait]
-impl<S: BlobStore + ?Sized> BlobWriter for BufferedBlobWriter<'_, S> {
-    async fn write(&mut self, data: bytes::Bytes) -> std::result::Result<(), BlobStoreError> {
-        self.data.extend_from_slice(&data);
-        Ok(())
-    }
-
-    async fn finish(self: Box<Self>) -> std::result::Result<i64, BlobStoreError> {
-        self.store.put_blob(&self.digest, self.data.freeze()).await
-    }
-
-    async fn abort(self: Box<Self>) {}
 }
 
 /// Supplies image bytes for references the local container daemon doesn't have.

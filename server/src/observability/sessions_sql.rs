@@ -10,15 +10,15 @@
 //!
 //! | Field | Source | Written by |
 //! |---|---|---|
-//! | `num_traces` | `flows` | `flows` row by `session_id`, at turn start |
+//! | `num_traces` | `session_traces` | `agent_proxy`, at forward time |
 //! | tokens, cost, latency, window | `trace_usage` | `trace_materializer` |
 //! | `first_input` / `last_output` | `chat_messages` | the chat path |
 //! | `status`, `failed_flows` | `flows` | `agent_proxy`, `router::a2a_dispatch` |
-//! | `error_count` | `trace_usage.error_count` | `trace_materializer`; the LLM router adds its failed calls live |
+//! | `error_count` | `trace_usage.error_count` | `trace_materializer` |
 //!
 //! A **coding-agent session** (one with `coding_agent_telemetry_events`
 //! receipts) is the exception for turns, tokens, duration and status. Its
-//! turns never cross the proxy, so it has no `flows` rows,
+//! turns never cross the proxy, so it has no `session_traces` or `flows` rows,
 //! and its `trace_usage` arrives only as `receipt_materializer` works through
 //! a Tempo backlog. The receipts are exact and immediate, so for those
 //! sessions:
@@ -30,7 +30,7 @@
 //! | cost | `chat_messages.cost_usd` of the imported turns, else `trace_usage` |
 //! | `status` | `failed` if any turn had an erroring tool call, else `ok` |
 //!
-//! `flows` is the authoritative session-to-trace index rather than
+//! `session_traces` is the authoritative session-to-trace index rather than
 //! `trace_usage`, which only has rows for token-bearing traces: counting from
 //! it would hide every session whose agent never made an LLM call.
 //!
@@ -72,7 +72,6 @@ pub enum StatusFilter {
     Failed,
     Ok,
     Running,
-    TimedOut,
 }
 
 impl StatusFilter {
@@ -81,9 +80,8 @@ impl StatusFilter {
             "failed" => Ok(Self::Failed),
             "ok" => Ok(Self::Ok),
             "running" => Ok(Self::Running),
-            "timed_out" => Ok(Self::TimedOut),
             other => Err(ObservabilityError::BadRequest(format!(
-                "status '{other}' is not one of: failed, ok, running, timed_out"
+                "status '{other}' is not one of: failed, ok, running"
             ))),
         }
     }
@@ -129,10 +127,6 @@ impl ListLevel {
 #[derive(Debug, Clone)]
 pub struct SessionListQuery {
     pub caller: Option<uuid::Uuid>,
-    /// The signed-in caller, always — unlike `caller`, never `None` for a superuser. Rows a
-    /// superuser can list but does not own still get their content redacted (see `Row::into_summary`):
-    /// a session's own conversation belongs to the person who had it, not to whoever can see the row exists.
-    pub viewer: uuid::Uuid,
     pub start: DateTime<Utc>,
     pub end: Option<DateTime<Utc>>,
     pub status: Option<StatusFilter>,
@@ -163,7 +157,6 @@ pub fn decode_cursor(s: &str) -> Option<(DateTime<Utc>, String)> {
 #[derive(sqlx::FromRow)]
 struct Row {
     session_id: String,
-    user_id: uuid::Uuid,
     agent_name: Option<String>,
     created_at: DateTime<Utc>,
     trace_count: Option<i64>,
@@ -179,11 +172,9 @@ struct Row {
     flow_count: Option<i64>,
     failed_flow_count: Option<i64>,
     running_flow_count: Option<i64>,
-    timed_out_flow_count: Option<i64>,
     /// Coding-agent receipts, one per turn; 0 for every other session.
     turn_count: Option<i64>,
-    /// Whether the session's latest coding-agent turn ended with an erroring tool call.
-    last_turn_failed: Option<bool>,
+    failed_turn_count: Option<i64>,
     turn_tokens: Option<i64>,
     turn_cost: Option<f64>,
     turn_started: Option<DateTime<Utc>>,
@@ -205,19 +196,15 @@ struct Row {
 /// separately as `error_count`, and the two are never mixed.
 ///
 /// A coding-agent turn is the same kind of record — written at ingest, exact —
-/// so its outcome counts too, and any recorded turn makes the status known. Only
-/// the latest turn decides failure: an erroring tool call in an earlier turn was
-/// followed by more work, so the agent recovered and the session is not failed.
-/// Mirrored by [`status_predicate`].
+/// so its outcome counts too: a turn with an erroring tool call fails the
+/// session, and any recorded turn makes it known. Mirrored by
+/// [`status_predicate`].
 fn derive_status(row: &Row) -> Option<&'static str> {
-    let failed = row.failed_flow_count.unwrap_or(0) + i64::from(row.last_turn_failed == Some(true));
-    let timed_out = row.timed_out_flow_count.unwrap_or(0);
+    let failed = row.failed_flow_count.unwrap_or(0) + row.failed_turn_count.unwrap_or(0);
     let running = row.running_flow_count.unwrap_or(0);
     let total = row.flow_count.unwrap_or(0) + row.turn_count.unwrap_or(0);
     if failed > 0 {
         Some("failed")
-    } else if timed_out > 0 {
-        Some("timed_out")
     } else if running > 0 {
         Some("running")
     } else if total > 0 {
@@ -239,14 +226,7 @@ fn prefer_receipt<T>(is_coding: bool, receipt: Option<T>, traced: Option<T>) -> 
 }
 
 impl Row {
-    /// `viewer` decides only whether this row's own conversation content is readable — a
-    /// superuser still gets every row (ops/cost triage needs the whole fleet), but `first_input`/
-    /// `last_output` are what someone actually said, and that belongs to the session's own user,
-    /// not to anyone who can see the row exists. Non-superusers never reach this with someone
-    /// else's row (`scope_clause` already restricts them to `user_id = caller`), so this is a no-op
-    /// for them; it only ever redacts rows a superuser's unfiltered query pulled in.
-    fn into_summary(self, viewer: uuid::Uuid) -> SessionSummary {
-        let mine = self.user_id == viewer;
+    fn into_summary(self) -> SessionSummary {
         let status = derive_status(&self);
         let is_coding = self.turn_count.unwrap_or(0) > 0;
         let started = prefer_receipt(is_coding, self.turn_started, self.first_started)
@@ -269,8 +249,8 @@ impl Row {
             start_time: Some(super::service::fmt_ts(started)),
             end_time: Some(super::service::fmt_ts(ended)),
             duration_ms: (duration_ms > 0).then_some(duration_ms),
-            first_input: mine.then_some(self.first_input).flatten(),
-            last_output: mine.then_some(self.last_output).flatten(),
+            first_input: self.first_input,
+            last_output: self.last_output,
             token_usage: TokenUsageSummary {
                 total: total_tokens.filter(|&t| t > 0).map(|t| t as u64),
             },
@@ -283,7 +263,6 @@ impl Row {
             },
             status: status.map(str::to_owned),
             failed_flows: self.failed_flow_count.unwrap_or(0) as u32,
-            flow_count: u32::try_from(self.flow_count.unwrap_or(0).max(0)).unwrap_or(u32::MAX),
             // `null` while no trace in this session has been materialized yet:
             // "not yet known", never "zero errors". A materialized trace with no
             // unrecovered error span reports 0.
@@ -316,26 +295,18 @@ fn status_predicate(status: Option<StatusFilter>) -> String {
     // every filter below negates exactly what `derive_status` counts.
     const FAILED: &str = "(EXISTS (SELECT 1 FROM flows f \
                       WHERE f.session_id = s.session_id AND f.status = 'failed') \
-             OR COALESCE((SELECT e.turn_tool_errors > 0 \
-                            FROM coding_agent_telemetry_events e \
-                           WHERE e.session_id = s.session_id \
-                           ORDER BY e.turn_started_at DESC NULLS LAST, e.received_at DESC \
-                           LIMIT 1), FALSE))";
-    // A flow the sweeper closed after its request died (`flow_sweeper`). It reads
-    // below 'failed' and above 'running'.
-    const TIMED_OUT: &str = "EXISTS (SELECT 1 FROM flows f \
-                      WHERE f.session_id = s.session_id AND f.status = 'timed_out')";
+             OR EXISTS (SELECT 1 FROM coding_agent_telemetry_events e \
+                      WHERE e.session_id = s.session_id AND e.turn_tool_errors > 0))";
     match status {
         None => "TRUE".into(),
         Some(StatusFilter::Failed) => FAILED.into(),
-        Some(StatusFilter::TimedOut) => format!("{TIMED_OUT} AND NOT {FAILED}"),
-        // 'failed' and 'timed_out' win over 'running' in `derive_status`, so the
-        // filter has to exclude them — otherwise a `status=running` page lists
-        // rows whose own badge reads something else.
+        // 'failed' wins over 'running' in `derive_status`, so the filter has to
+        // exclude it — otherwise a `status=running` page lists rows whose own
+        // badge reads "failed".
         Some(StatusFilter::Running) => format!(
             "EXISTS (SELECT 1 FROM flows f \
                       WHERE f.session_id = s.session_id AND f.status IN ('running','paused')) \
-             AND NOT {FAILED} AND NOT {TIMED_OUT}"
+             AND NOT {FAILED}"
         ),
         // "ok" is "has a flow or a coding-agent turn, and nothing unfinished
         // or failed".
@@ -345,32 +316,13 @@ fn status_predicate(status: Option<StatusFilter>) -> String {
                           WHERE e.session_id = s.session_id)) \
              AND NOT EXISTS (SELECT 1 FROM flows f \
                       WHERE f.session_id = s.session_id AND f.status IN ('running','paused')) \
-             AND NOT {FAILED} AND NOT {TIMED_OUT}"
+             AND NOT {FAILED}"
         ),
     }
 }
 
 /// Shared WHERE clause for the page and for `matching_count`, so the two can
 /// never drift apart. Binds: `$1` caller, `$2`/`$3` window, `$4` parent.
-/// SQL for the name of the agent that did a session's work, for a session whose
-/// `chat_sessions.agent_id` is empty (an orchestrator-routed chat picks its agent per turn).
-///
-/// It is the agent with the most tokens in `trace_usage`. Rows with no `agent_id` are the
-/// orchestrator's own model calls (`nasiko-cp`), not an agent, so they are left out.
-/// `session_id` is the SQL expression holding the session's id.
-pub(super) fn ran_agent_name(session_id: &str) -> String {
-    format!(
-        "(SELECT u.agent_name
-            FROM trace_usage u
-           WHERE u.session_id = {session_id} AND u.agent_id IS NOT NULL
-           GROUP BY u.agent_name
-           ORDER BY sum(u.input_tokens + u.output_tokens
-                        + u.cache_read_tokens + u.cache_creation_tokens) DESC,
-                    u.agent_name
-           LIMIT 1)"
-    )
-}
-
 fn scope_clause(status: Option<StatusFilter>, level: &ListLevel) -> String {
     let window = match level {
         ListLevel::TopLevel => {
@@ -395,7 +347,6 @@ pub async fn list_sessions(
 ) -> Result<SessionListResponse, ObservabilityError> {
     let scope = scope_clause(q.status, &q.level);
     let subagents = subagent_totals_lateral("p");
-    let ran_agent = ran_agent_name("p.session_id");
     // One extra row answers "is there a next page?" without a second query.
     let fetch = q.limit + 1;
 
@@ -411,8 +362,7 @@ WITH page AS (
      LIMIT $7
 )
 SELECT p.session_id,
-       p.user_id,
-       COALESCE(a.name, {ran_agent}) AS agent_name,
+       a.name AS agent_name,
        p.created_at,
        tr.trace_count,
        tu.total_tokens,
@@ -427,9 +377,8 @@ SELECT p.session_id,
        fl.flow_count,
        fl.failed_flow_count,
        fl.running_flow_count,
-       fl.timed_out_flow_count,
        ct.turn_count,
-       ct.last_turn_failed,
+       ct.failed_turn_count,
        ct.turn_tokens,
        ct.turn_started,
        ct.turn_ended,
@@ -445,8 +394,8 @@ SELECT p.session_id,
   LEFT JOIN agents a ON a.id = p.agent_id
   LEFT JOIN LATERAL (
         SELECT count(*)::bigint AS trace_count
-          FROM flows f
-         WHERE f.session_id = p.session_id
+          FROM session_traces st
+         WHERE st.session_id = p.session_id
   ) tr ON TRUE
   LEFT JOIN LATERAL (
         -- trace_usage is keyed (trace_id, agent_name), so a multi-agent trace
@@ -469,7 +418,7 @@ SELECT p.session_id,
                        min(u.started_at) AS started,
                        max(u.latency_ms) AS latency,
                        sum(u.error_count)::bigint AS errors
-                  FROM (SELECT trace_id, session_id, input_tokens::bigint AS input_tokens, output_tokens::bigint AS output_tokens, cache_read_tokens::bigint AS cache_read_tokens, cache_creation_tokens::bigint AS cache_creation_tokens, cost_usd, started_at, latency_ms::bigint AS latency_ms, error_count FROM trace_usage UNION ALL SELECT trace_id, session_id, tokens, 0::bigint, 0::bigint, 0::bigint, cost_usd, first_at, max_latency_ms, errors::int FROM trace_totals) u
+                  FROM trace_usage u
                  WHERE u.session_id = p.session_id
                  GROUP BY u.trace_id
           ) t
@@ -491,8 +440,7 @@ SELECT p.session_id,
   LEFT JOIN LATERAL (
         SELECT count(*)::bigint AS flow_count,
                count(*) FILTER (WHERE f.status = 'failed')::bigint AS failed_flow_count,
-               count(*) FILTER (WHERE f.status IN ('running','paused'))::bigint AS running_flow_count,
-               count(*) FILTER (WHERE f.status = 'timed_out')::bigint AS timed_out_flow_count
+               count(*) FILTER (WHERE f.status IN ('running','paused'))::bigint AS running_flow_count
           FROM flows f
          WHERE f.session_id = p.session_id
   ) fl ON TRUE
@@ -502,13 +450,7 @@ SELECT p.session_id,
         -- One row per turn: event ids are derived from the turn, but a client
         -- that minted two for one turn must not count it twice.
         SELECT count(*)::bigint AS turn_count,
-               -- Only the latest turn decides failure (see `derive_status`). Same
-               -- ordering as `status_predicate`, so the badge and the filter agree.
-               (SELECT e.turn_tool_errors > 0
-                  FROM coding_agent_telemetry_events e
-                 WHERE e.session_id = p.session_id
-                 ORDER BY e.turn_started_at DESC NULLS LAST, e.received_at DESC
-                 LIMIT 1) AS last_turn_failed,
+               count(*) FILTER (WHERE r.turn_tool_errors > 0)::bigint AS failed_turn_count,
                -- LEAST ignores NULL, so an all-NULL sum (receipts the backfill has not
                -- reached) would read as the cap; keep it NULL instead.
                CASE WHEN count(r.turn_tokens) = 0 THEN NULL
@@ -543,11 +485,7 @@ SELECT p.session_id,
         None => (None, None),
     };
 
-    // Unprepared, as is the count below: a prepared statement gets Postgres's generic plan from its
-    // sixth run, which can't tell `$1 IS NULL` from a caller, never uses the user index, and walks
-    // every user's sessions.
     let mut rows: Vec<Row> = sqlx::query_as(&sql)
-        .persistent(false)
         .bind(q.caller)
         .bind(q.start)
         .bind(q.end)
@@ -572,10 +510,7 @@ SELECT p.session_id,
         .flatten();
 
     let matching_count = matching_count(db, q, &scope).await?;
-    let sessions: Vec<SessionSummary> = rows
-        .into_iter()
-        .map(|row| row.into_summary(q.viewer))
-        .collect();
+    let sessions: Vec<SessionSummary> = rows.into_iter().map(Row::into_summary).collect();
     let successful_agents = sessions.iter().filter(|s| s.num_traces.is_some()).count();
     let total_agents = total_agents(db).await;
 
@@ -613,7 +548,6 @@ async fn matching_count(
         )
     };
     sqlx::query_scalar(&sql)
-        .persistent(false)
         .bind(q.caller)
         .bind(q.start)
         .bind(q.end)
@@ -639,7 +573,6 @@ mod tests {
     fn row(flow: i64, failed: i64, running: i64) -> Row {
         Row {
             session_id: "s".into(),
-            user_id: uuid::Uuid::nil(),
             agent_name: None,
             created_at: Utc::now(),
             trace_count: None,
@@ -655,9 +588,8 @@ mod tests {
             flow_count: Some(flow),
             failed_flow_count: Some(failed),
             running_flow_count: Some(running),
-            timed_out_flow_count: Some(0),
             turn_count: Some(0),
-            last_turn_failed: Some(false),
+            failed_turn_count: Some(0),
             turn_tokens: None,
             turn_cost: None,
             turn_started: None,
@@ -672,60 +604,18 @@ mod tests {
         }
     }
 
-    fn coding_row(turns: i64, last_turn_failed: bool) -> Row {
+    fn coding_row(turns: i64, failed_turns: i64) -> Row {
         Row {
             turn_count: Some(turns),
-            last_turn_failed: Some(last_turn_failed),
+            failed_turn_count: Some(failed_turns),
             ..row(0, 0, 0)
         }
     }
 
     #[test]
     fn coding_session_status_comes_from_its_turns() {
-        assert_eq!(derive_status(&coding_row(3, false)), Some("ok"));
-        assert_eq!(derive_status(&coding_row(3, true)), Some("failed"));
-    }
-
-    #[test]
-    fn a_timed_out_flow_reads_below_failed_and_above_running() {
-        let timed_out = Row {
-            timed_out_flow_count: Some(1),
-            running_flow_count: Some(1),
-            ..row(2, 0, 1)
-        };
-        assert_eq!(derive_status(&timed_out), Some("timed_out"));
-        let failed_too = Row {
-            failed_flow_count: Some(1),
-            ..timed_out
-        };
-        assert_eq!(derive_status(&failed_too), Some("failed"));
-    }
-
-    #[test]
-    fn timed_out_filter_agrees_with_the_badge() {
-        assert_eq!(
-            StatusFilter::parse("timed_out").unwrap(),
-            StatusFilter::TimedOut
-        );
-        let timed_out = status_predicate(Some(StatusFilter::TimedOut));
-        assert!(timed_out.contains("f.status = 'timed_out'"));
-        assert!(timed_out.contains("AND NOT (EXISTS"));
-        for filter in [StatusFilter::Running, StatusFilter::Ok] {
-            let p = status_predicate(Some(filter));
-            assert!(
-                p.contains("AND NOT EXISTS") && p.contains("f.status = 'timed_out'"),
-                "{p}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_failed_flow_still_fails_a_session_whose_last_turn_is_clean() {
-        let row = Row {
-            failed_flow_count: Some(1),
-            ..coding_row(3, false)
-        };
-        assert_eq!(derive_status(&row), Some("failed"));
+        assert_eq!(derive_status(&coding_row(3, 0)), Some("ok"));
+        assert_eq!(derive_status(&coding_row(3, 1)), Some("failed"));
     }
 
     #[test]
@@ -742,9 +632,9 @@ mod tests {
             turn_cost: Some(1.25),
             turn_started: Some(start),
             turn_ended: Some(end),
-            ..coding_row(4, false)
+            ..coding_row(4, 0)
         }
-        .into_summary(uuid::Uuid::nil());
+        .into_summary();
         assert_eq!(summary.num_traces, Some(4));
         assert_eq!(summary.token_usage.total, Some(3000));
         assert_eq!(summary.cost_summary.total.cost, Some(1.25));
@@ -755,35 +645,10 @@ mod tests {
     fn coding_session_falls_back_to_traced_cost_when_turns_are_unpriced() {
         let summary = Row {
             total_cost: Some(0.5),
-            ..coding_row(2, false)
+            ..coding_row(2, 0)
         }
-        .into_summary(uuid::Uuid::nil());
+        .into_summary();
         assert_eq!(summary.cost_summary.total.cost, Some(0.5));
-    }
-
-    #[test]
-    fn content_is_redacted_for_a_viewer_who_is_not_the_sessions_own_user() {
-        let someone_elses = Row {
-            first_input: Some("secret question".into()),
-            last_output: Some("secret answer".into()),
-            ..row(1, 0, 0)
-        };
-        let summary = someone_elses.into_summary(uuid::Uuid::new_v4());
-        assert_eq!(summary.first_input, None);
-        assert_eq!(summary.last_output, None);
-    }
-
-    #[test]
-    fn content_stays_for_the_sessions_own_user() {
-        let mine = Row {
-            user_id: uuid::Uuid::nil(),
-            first_input: Some("secret question".into()),
-            last_output: Some("secret answer".into()),
-            ..row(1, 0, 0)
-        };
-        let summary = mine.into_summary(uuid::Uuid::nil());
-        assert_eq!(summary.first_input.as_deref(), Some("secret question"));
-        assert_eq!(summary.last_output.as_deref(), Some("secret answer"));
     }
 
     #[test]
@@ -794,7 +659,7 @@ mod tests {
             turn_tokens: Some(999),
             ..row(1, 0, 0)
         }
-        .into_summary(uuid::Uuid::nil());
+        .into_summary();
         assert_eq!(summary.num_traces, Some(2));
         assert_eq!(summary.token_usage.total, Some(10));
     }
@@ -901,9 +766,9 @@ mod tests {
             subagent_turns: Some(5),
             subagent_tokens: Some(700),
             subagent_cost: Some(3.5),
-            ..coding_row(1, false)
+            ..coding_row(1, 0)
         }
-        .into_summary(uuid::Uuid::nil());
+        .into_summary();
         assert_eq!(summary.token_usage.total, Some(100));
         assert_eq!(summary.cost_summary.total.cost, Some(1.0));
         assert_eq!(summary.parent_session_id.as_deref(), Some("p"));
