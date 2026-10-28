@@ -153,11 +153,15 @@ impl ProviderDialect {
     /// A parameter this dialect's error body reports as unaccepted, beyond the OpenAI
     /// `{"error":{"param":…,"code":"unsupported_parameter"}}` shape the caller already
     /// handles. Azure rejects a param the api-version doesn't know with a plain
-    /// message and no `param` field, so the field name is read out of the message.
+    /// message and no `param` field, so the field name is read out of the message. A plain
+    /// OpenAI-compatible server may instead be a strict Pydantic one (Mistral) that answers
+    /// an unknown field with an `extra_forbidden` validation error, which names the field in
+    /// `message.detail[].loc`.
     /// Feeds the same drop-and-retry path as the OpenAI shape.
     pub fn extra_droppable_param(&self, body: &str) -> Option<String> {
         match self {
-            Self::OpenAi | Self::BedrockConverse => None,
+            Self::OpenAi => extra_forbidden_field(body),
+            Self::BedrockConverse => None,
             Self::AzureOpenAi { .. } => {
                 let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
                 let message = parsed.get("error")?.get("message")?.as_str()?;
@@ -233,9 +237,42 @@ fn azure_unrecognized_argument(message: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// The Pydantic validation `type` for a field the request model does not declare.
+const EXTRA_FORBIDDEN: &str = "extra_forbidden";
+/// First element of a Pydantic `loc` that points into the request body.
+const BODY_LOC: &str = "body";
+
+/// The top-level request field a Pydantic `extra_forbidden` validation error rejects.
+///
+/// Mistral answers an unknown field with HTTP 422 and
+/// `{"object":"error","message":{"detail":[{"type":"extra_forbidden","loc":["body","<field>"],
+/// "msg":"Extra inputs are not permitted","input":…}]},…}`. Only a `loc` of exactly
+/// `["body", <field>]` names a field the retry can strip: a deeper path
+/// (`["body","messages",0,…]`) points inside a nested value, and removing its whole parent
+/// would throw away more than the server objected to, so it is skipped. As with the Azure
+/// reader, one name per call is enough — the executor drops it and retries, so a second
+/// rejected field is reported again on the next attempt.
+fn extra_forbidden_field(body: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    parsed
+        .get("message")?
+        .get("detail")?
+        .as_array()?
+        .iter()
+        .filter(|issue| issue.get("type").and_then(|t| t.as_str()) == Some(EXTRA_FORBIDDEN))
+        .find_map(|issue| match issue.get("loc")?.as_array()?.as_slice() {
+            [
+                serde_json::Value::String(root),
+                serde_json::Value::String(field),
+            ] if root == BODY_LOC => Some(field.clone()),
+            _ => None,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::test_support::{MISTRAL_BOTH_CAP_FIELDS, MISTRAL_UNKNOWN_FIELD};
 
     fn azure() -> ProviderDialect {
         ProviderDialect::AzureOpenAi {
@@ -401,5 +438,81 @@ mod tests {
         assert_eq!(d.extra_droppable_param("not json"), None);
         // The plain dialect never uses this path.
         assert_eq!(ProviderDialect::OpenAi.extra_droppable_param(body), None);
+    }
+
+    #[test]
+    fn mistral_extra_forbidden_names_the_rejected_top_level_field() {
+        let d = ProviderDialect::OpenAi;
+        assert_eq!(
+            d.extra_droppable_param(MISTRAL_UNKNOWN_FIELD).as_deref(),
+            Some("definitely_not_a_param")
+        );
+        assert_eq!(
+            d.extra_droppable_param(MISTRAL_BOTH_CAP_FIELDS).as_deref(),
+            Some("max_completion_tokens")
+        );
+    }
+
+    #[test]
+    fn only_the_plain_dialect_reads_the_pydantic_shape() {
+        // Azure and Bedrock have their own error shapes; a body that merely resembles
+        // Mistral's must not be claimed on their behalf.
+        assert_eq!(azure().extra_droppable_param(MISTRAL_UNKNOWN_FIELD), None);
+        assert_eq!(
+            ProviderDialect::BedrockConverse.extra_droppable_param(MISTRAL_UNKNOWN_FIELD),
+            None
+        );
+    }
+
+    #[test]
+    fn a_nested_location_is_not_a_top_level_field() {
+        let d = ProviderDialect::OpenAi;
+        let nested = r#"{"message":{"detail":[{"type":"extra_forbidden","loc":["body","messages",0,"unknown"],"msg":"Extra inputs are not permitted"}]}}"#;
+        assert_eq!(d.extra_droppable_param(nested), None);
+
+        // A nested issue is skipped, not fatal: the top-level one beside it is still named.
+        let mixed = r#"{"message":{"detail":[
+            {"type":"extra_forbidden","loc":["body","messages",0,"unknown"]},
+            {"type":"extra_forbidden","loc":["body","top_k"]}]}}"#;
+        assert_eq!(d.extra_droppable_param(mixed).as_deref(), Some("top_k"));
+    }
+
+    #[test]
+    fn one_rejected_field_is_named_per_call() {
+        let two = r#"{"message":{"detail":[
+            {"type":"extra_forbidden","loc":["body","top_k"]},
+            {"type":"extra_forbidden","loc":["body","min_p"]}]}}"#;
+        assert_eq!(
+            ProviderDialect::OpenAi
+                .extra_droppable_param(two)
+                .as_deref(),
+            Some("top_k")
+        );
+    }
+
+    #[test]
+    fn other_validation_errors_are_not_droppable() {
+        let d = ProviderDialect::OpenAi;
+        for body in [
+            // A different validation failure on a top-level field: dropping it is wrong.
+            r#"{"message":{"detail":[{"type":"missing","loc":["body","messages"]}]}}"#,
+            r#"{"message":{"detail":[{"type":"string_type","loc":["body","model"]}]}}"#,
+            // Not a request-body location.
+            r#"{"message":{"detail":[{"type":"extra_forbidden","loc":["query","x"]}]}}"#,
+            // Too shallow to name a field.
+            r#"{"message":{"detail":[{"type":"extra_forbidden","loc":["body"]}]}}"#,
+            // Non-string path elements.
+            r#"{"message":{"detail":[{"type":"extra_forbidden","loc":["body",0]}]}}"#,
+            // The plain FastAPI envelope and OpenAI's own shape are not this dialect's.
+            r#"{"detail":[{"type":"extra_forbidden","loc":["body","x"]}]}"#,
+            r#"{"error":{"message":"bad","param":"x","code":"unsupported_parameter"}}"#,
+            // `message` is a string, `detail` is not a list, the list is empty.
+            r#"{"message":"Extra inputs are not permitted"}"#,
+            r#"{"message":{"detail":"nope"}}"#,
+            r#"{"message":{"detail":[]}}"#,
+            "not json",
+        ] {
+            assert_eq!(d.extra_droppable_param(body), None, "body {body}");
+        }
     }
 }
