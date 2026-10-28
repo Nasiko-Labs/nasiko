@@ -42,16 +42,6 @@ const MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// Default Portkey pricing API base (no auth required).
 const DEFAULT_PRICING_BASE: &str = "https://configs.portkey.ai";
 
-/// Providers whose Portkey price book is fetched on every pass whether or not a
-/// platform key is configured for them: `(label, canonical base URL)`.
-const PUBLIC_PRICE_BOOKS: &[(&str, &str)] = &[
-    ("anthropic", "https://api.anthropic.com"),
-    ("openai", "https://api.openai.com"),
-    // The free plane has no platform Gemini key (users bring their own), so without
-    // this its Gemini picker showed only migration-seeded 1.5-era models.
-    ("gemini", "https://generativelanguage.googleapis.com"),
-];
-
 /// OpenRouter's own model catalog (public, no auth) — it publishes live per-token
 /// pricing directly, so unlike the other spokes this needs no Portkey slug lookup.
 const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
@@ -147,7 +137,10 @@ fn portkey_slug(label: &str, api_base: &str) -> String {
         "generativelanguage.googleapis.com" => "google",
         "api.mistral.ai" => "mistral-ai",
         "api.groq.com" => "groq",
-        "api.together.xyz" => "together-ai",
+        // Together answers on both its historical and current host; one book covers both.
+        "api.together.xyz" | "api.together.ai" => "together-ai",
+        "api.novita.ai" => "novita-ai",
+        "api.fireworks.ai" => "fireworks-ai",
         "api.x.ai" => "x-ai",
         "api.tokenfactory.nebius.com" => "nebius",
         _ => label,
@@ -215,43 +208,12 @@ async fn fetch_price_book(
             ModelPrices::from_pay_as_you_go(payg).map(|p| (model.clone(), p))
         })
         .collect();
-    let prices = with_bare_tier_names(prices);
     tracing::info!(
         target: "nasiko::llm_router::pricing_sync",
         slug = %slug, models = prices.len(),
         "pricing sync: fetched price book"
     );
     Some(prices)
-}
-
-/// Add each context-tiered model under its bare name too.
-///
-/// Portkey keys Google by prompt-length tier (`gemini-4-hydrogen-lte-128k`,
-/// `gemini-4-hydrogen-gt-128k`), while calls report the bare `gemini-4-hydrogen`, so no
-/// `model_pricing` row matched and every exact lookup (the savings view's among them)
-/// priced those calls at nothing. The bare name takes the smallest "up to" tier, the
-/// rate a prompt of ordinary length pays. A bare name the book lists itself is kept.
-fn with_bare_tier_names(mut prices: HashMap<String, ModelPrices>) -> HashMap<String, ModelPrices> {
-    let mut lowest: HashMap<String, (u32, ModelPrices)> = HashMap::new();
-    for (model, price) in &prices {
-        let Some((bare, limit)) = lte_tier(model) else {
-            continue;
-        };
-        if lowest.get(bare).is_none_or(|(seen, _)| limit < *seen) {
-            lowest.insert(bare.to_string(), (limit, *price));
-        }
-    }
-    for (bare, (_, price)) in lowest {
-        prices.entry(bare).or_insert(price);
-    }
-    prices
-}
-
-/// `("gemini-4-hydrogen", 128)` for `gemini-4-hydrogen-lte-128k`.
-fn lte_tier(model: &str) -> Option<(&str, u32)> {
-    let (bare, tier) = model.rsplit_once("-lte-")?;
-    let limit = tier.strip_suffix('k')?.parse().ok()?;
-    (!bare.is_empty()).then_some((bare, limit))
 }
 
 /// OpenRouter's `pricing` object is USD **per token** as decimal strings (e.g.
@@ -540,16 +502,8 @@ pub async fn sync_once(db: &PgPool, http: &reqwest::Client, cfg: &GatewayConfig)
     // relative to a pass: install it a minute after boot and every Claude call was
     // priced from the offline seed until the next tick, 24h later. Unconditional
     // matches how OpenRouter's book is already fetched below.
-    //
-    // OpenAI's book is ungated for the same reason, and its absence was more visible:
-    // the model picker lists every priced model, so a server with no platform OpenAI
-    // key (every desktop install — users add keys as LLM configs, which this pass
-    // never reads) offered only the dozen migration-seeded OpenAI models, none newer
-    // than o3. A label already configured keeps its own base URL and slug.
-    for (label, api_base) in PUBLIC_PRICE_BOOKS {
-        if !providers.iter().any(|(configured, _)| configured == label) {
-            providers.push((label.to_string(), api_base.to_string()));
-        }
+    if !providers.iter().any(|(label, _)| label == "anthropic") {
+        providers.push(("anthropic".into(), "https://api.anthropic.com".into()));
     }
     for (label, api_base) in providers {
         let slug = portkey_slug(&label, &api_base);
@@ -701,53 +655,6 @@ mod tests {
         }
     }
 
-    fn price(input: f64) -> ModelPrices {
-        ModelPrices {
-            input_per_1m: input,
-            output_per_1m: input * 5.0,
-            cache_creation_per_1m: None,
-            cache_creation_1h_per_1m: None,
-            cache_read_per_1m: None,
-        }
-    }
-
-    /// Portkey lists Google by context tier only; calls report the bare name.
-    #[test]
-    fn a_tiered_model_is_also_priced_under_its_bare_name_at_its_lowest_tier() {
-        let book = HashMap::from([
-            ("gemini-4-hydrogen-lte-128k".to_string(), price(1.5)),
-            ("gemini-4-hydrogen-gt-128k".to_string(), price(3.0)),
-            ("gemini-3.1-pro-lte-200k".to_string(), price(2.5)),
-            ("gemini-3.1-pro-lte-128k".to_string(), price(2.0)),
-        ]);
-
-        let out = with_bare_tier_names(book);
-
-        assert_eq!(out["gemini-4-hydrogen"], price(1.5));
-        assert_eq!(out["gemini-3.1-pro"], price(2.0), "the smallest tier wins");
-        assert!(
-            out.contains_key("gemini-4-hydrogen-gt-128k"),
-            "tiers are kept"
-        );
-    }
-
-    #[test]
-    fn a_bare_name_the_book_lists_itself_is_not_overwritten() {
-        let book = HashMap::from([
-            ("gemini-2.5-flash".to_string(), price(0.3)),
-            ("gemini-2.5-flash-lte-128k".to_string(), price(9.0)),
-            ("not-a-tier-lte-big".to_string(), price(1.0)),
-        ]);
-
-        let out = with_bare_tier_names(book);
-
-        assert_eq!(out["gemini-2.5-flash"], price(0.3));
-        assert!(
-            !out.contains_key("not-a-tier"),
-            "only `-lte-<n>k` is a tier"
-        );
-    }
-
     #[test]
     fn missing_input_or_output_price_skips_the_model() {
         assert!(
@@ -798,6 +705,130 @@ mod tests {
             ),
             "bedrock"
         );
+    }
+
+    #[test]
+    fn novita_resolves_by_host() {
+        assert_eq!(
+            portkey_slug("unrelated-label", "https://api.novita.ai/openai/v1"),
+            "novita-ai"
+        );
+    }
+
+    #[test]
+    fn fireworks_resolves_by_host() {
+        assert_eq!(
+            portkey_slug("unrelated-label", "https://api.fireworks.ai/inference/v1"),
+            "fireworks-ai"
+        );
+    }
+
+    #[test]
+    fn both_together_hosts_resolve_to_together_ai() {
+        for base in ["https://api.together.xyz/v1", "https://api.together.ai/v1"] {
+            assert_eq!(
+                portkey_slug("unrelated-label", base),
+                "together-ai",
+                "{base} did not resolve by host"
+            );
+        }
+    }
+
+    #[test]
+    fn display_name_does_not_change_host_based_resolution() {
+        // `slugify("Novita AI")` happens to equal Portkey's `novita-ai`, which used to be
+        // the only reason pricing worked. Any other name must resolve the same way.
+        let cases = [
+            ("https://api.novita.ai/openai/v1", "novita-ai"),
+            ("https://api.fireworks.ai/inference/v1", "fireworks-ai"),
+            ("https://api.together.xyz/v1", "together-ai"),
+            ("https://api.together.ai/v1", "together-ai"),
+        ];
+        let labels = [
+            "novita",
+            "novita-provider",
+            "fast-open-models",
+            "together",
+            "togetherai",
+            "x",
+        ];
+        for (base, expected) in cases {
+            for label in labels {
+                assert_eq!(
+                    portkey_slug(label, base),
+                    expected,
+                    "label {label} against {base} did not resolve by host"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_matching_ignores_path_port_case_and_lookalike_hosts() {
+        assert_eq!(
+            portkey_slug("x", "https://API.Novita.AI:443/openai/v1/"),
+            "novita-ai"
+        );
+        // An exact-host match: a host that merely contains or starts with a known one
+        // must not borrow its price book.
+        assert_eq!(
+            portkey_slug("x", "https://api.novita.ai.example.com/v1"),
+            "x"
+        );
+        assert_eq!(portkey_slug("x", "https://evil-api.fireworks.ai/v1"), "x");
+    }
+
+    #[test]
+    fn existing_host_mappings_are_unchanged() {
+        let cases = [
+            ("https://api.openai.com/v1", "openai"),
+            ("https://api.deepseek.com/v1", "deepseek"),
+            ("https://api.anthropic.com/v1", "anthropic"),
+            ("https://generativelanguage.googleapis.com/v1beta", "google"),
+            ("https://api.mistral.ai/v1", "mistral-ai"),
+            ("https://api.groq.com/openai/v1", "groq"),
+            ("https://api.together.xyz/v1", "together-ai"),
+            ("https://api.x.ai/v1", "x-ai"),
+            ("https://api.tokenfactory.nebius.com/v1", "nebius"),
+            (
+                "https://my-resource.openai.azure.com/openai",
+                "azure-openai",
+            ),
+            ("https://bedrock-runtime.us-east-1.amazonaws.com", "bedrock"),
+        ];
+        // A label that is no slug's spelling, so only the host can produce the answer.
+        for (base, expected) in cases {
+            assert_eq!(portkey_slug("unrelated-label", base), expected, "{base}");
+        }
+        // Unknown host still falls back to the label.
+        assert_eq!(
+            portkey_slug("unrelated-label", "https://llm.internal.example/v1"),
+            "unrelated-label"
+        );
+    }
+
+    #[test]
+    fn an_env_override_beats_the_new_host_mappings() {
+        // One label per provider: env vars are process-global, so a shared label
+        // would race the other slug tests when the suite runs in parallel.
+        let cases = [
+            ("spare-novita", "https://api.novita.ai/openai/v1"),
+            ("spare-fireworks", "https://api.fireworks.ai/inference/v1"),
+            ("spare-together", "https://api.together.ai/v1"),
+        ];
+        for (label, base) in cases {
+            let var = format!(
+                "PORTKEY_PROVIDER_{}",
+                label.to_ascii_uppercase().replace('-', "_")
+            );
+            unsafe { std::env::set_var(&var, "private-book") };
+            let overridden = portkey_slug(label, base);
+            unsafe { std::env::remove_var(&var) };
+            assert_eq!(overridden, "private-book", "{label} ignored its override");
+            // With the override gone the host mapping is back in charge.
+            assert_ne!(portkey_slug(label, base), "private-book");
+            assert_ne!(portkey_slug(label, base), label);
+        }
     }
 
     #[test]
