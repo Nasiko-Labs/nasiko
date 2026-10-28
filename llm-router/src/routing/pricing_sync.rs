@@ -16,7 +16,13 @@
 //! Rows are written under the router's own provider label (e.g. `openai` even when the
 //! upstream is DeepSeek) so exact `(provider, model)` cost lookups hit; the model-only
 //! fallback keeps them visible to the other pricing paths. Curated seed rows stay as
-//! the offline baseline — a failed sync changes nothing.
+//! the offline baseline — a failed sync changes nothing to the price rows.
+//!
+//! What a pass did is not left to the logs: every entry point records its outcome on
+//! the provider's `custom_providers` row (`last_pricing_sync_*` for the latest attempt,
+//! `last_pricing_success_*` for the latest book actually applied), so an admin can see
+//! a provider whose book could not be applied. A sync that finds nothing to change is
+//! `ok`; only a book that was not applied is `failed`.
 //!
 //! Unit conversion: Portkey prices are **cents per token**; `model_pricing` is USD
 //! per 1M tokens — multiply by 10,000.
@@ -163,13 +169,63 @@ fn slug_from_env(label: &str) -> Option<String> {
         .find(|slug| !slug.is_empty())
 }
 
-/// Fetch and convert one provider's price book. `None` on any failure (fail open —
-/// existing pricing rows stay).
+/// Why a provider's price book was not applied. Fail open: the existing price rows stay.
+///
+/// The `Display` text is what gets persisted to `custom_providers.last_pricing_sync_error`,
+/// which every signed-in user can read. It names the slug that was tried — what an admin
+/// needs to set a `PORTKEY_PROVIDER_<LABEL>` override — but never the pricing base URL,
+/// a response body or a database error.
+#[derive(Debug, thiserror::Error)]
+enum PricingSyncError {
+    /// No usable book came back: a transport failure, a non-2xx status (Portkey answers
+    /// 403 for a slug it has no book for), or a body that is not a JSON object.
+    #[error("price book '{slug}' could not be fetched: {reason}")]
+    Fetch { slug: String, reason: String },
+    /// A well-formed book in which no model carries a valid price.
+    #[error("price book '{slug}' contains no valid models")]
+    Empty { slug: String },
+    /// The book was fine but writing its rows failed.
+    #[error("price rows could not be written (database error)")]
+    Write(#[source] sqlx::Error),
+}
+
+/// What one applied price book amounted to.
+struct PriceSync {
+    /// Rows written. 0 when the book matched what was already stored — a success, so it
+    /// cannot stand in for one.
+    rows_inserted: usize,
+    /// Models in the book, whether or not their rows changed.
+    models_priced: usize,
+}
+
+/// A reason for a failed price-book request that is safe to persist. reqwest's own
+/// message carries the request URL, which can be an operator's internal
+/// `PORTKEY_PRICING_BASE_URL`.
+fn request_failure_reason(error: &reqwest::Error) -> String {
+    if let Some(status) = error.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if error.is_timeout() {
+        "timed out".into()
+    } else if error.is_connect() {
+        "connection failed".into()
+    } else if error.is_decode() {
+        "response was not valid JSON".into()
+    } else {
+        "request failed".into()
+    }
+}
+
+/// Fetch and convert one provider's price book. The book may be empty; deciding that
+/// is a failure is [`apply_price_book`]'s job.
 async fn fetch_price_book(
     http: &reqwest::Client,
     pricing_base: &str,
     slug: &str,
-) -> Option<HashMap<String, ModelPrices>> {
+) -> Result<HashMap<String, ModelPrices>, PricingSyncError> {
+    let fetch_failed = |reason: String| PricingSyncError::Fetch {
+        slug: slug.to_string(),
+        reason,
+    };
     let url = format!("{pricing_base}/pricing/{slug}.json");
     let body: serde_json::Value = http
         .get(&url)
@@ -183,9 +239,8 @@ async fn fetch_price_book(
                 slug = %slug, error = %e,
                 "pricing sync: fetch failed — keeping existing pricing"
             );
-            e
-        })
-        .ok()?
+            fetch_failed(request_failure_reason(&e))
+        })?
         .json()
         .await
         .map_err(|e| {
@@ -194,10 +249,11 @@ async fn fetch_price_book(
                 slug = %slug, error = %e,
                 "pricing sync: response parse failed — keeping existing pricing"
             );
-            e
-        })
-        .ok()?;
-    let map = body.as_object()?;
+            fetch_failed(request_failure_reason(&e))
+        })?;
+    let map = body
+        .as_object()
+        .ok_or_else(|| fetch_failed("response was not a JSON object".into()))?;
     let prices: HashMap<String, ModelPrices> = map
         .iter()
         // `default` is Portkey's per-provider fallback stanza, not a model anyone can
@@ -213,7 +269,7 @@ async fn fetch_price_book(
         slug = %slug, models = prices.len(),
         "pricing sync: fetched price book"
     );
-    Some(prices)
+    Ok(prices)
 }
 
 /// OpenRouter's `pricing` object is USD **per token** as decimal strings (e.g.
@@ -425,10 +481,108 @@ async fn sync_label(
     Ok(inserted)
 }
 
+/// `custom_providers.last_pricing_sync_status` values.
+const PRICING_STATUS_OK: &str = "ok";
+const PRICING_STATUS_FAILED: &str = "failed";
+
+/// A success refreshes both groups of columns and clears the error.
+const RECORD_PRICING_OK_SQL: &str = "UPDATE custom_providers \
+     SET last_pricing_sync_at = now(), last_pricing_sync_status = $2, \
+         last_pricing_sync_error = NULL, \
+         last_pricing_success_at = now(), last_pricing_success_models = $3 \
+     WHERE label = $1 AND deleted_at IS NULL";
+
+/// A failure leaves `last_pricing_success_*` alone: they describe the last book that
+/// was actually applied, which is what an admin needs to judge how stale pricing is.
+const RECORD_PRICING_FAILED_SQL: &str = "UPDATE custom_providers \
+     SET last_pricing_sync_at = now(), last_pricing_sync_status = $2, \
+         last_pricing_sync_error = $3 \
+     WHERE label = $1 AND deleted_at IS NULL";
+
+/// Fetch `slug`'s price book and apply it under `label`. A book with no valid models is
+/// a failure, not a no-op: it would otherwise look like a sync that found nothing to
+/// change.
+async fn apply_price_book(
+    db: &PgPool,
+    http: &reqwest::Client,
+    pricing_base: &str,
+    label: &str,
+    slug: &str,
+) -> Result<PriceSync, PricingSyncError> {
+    let book = fetch_price_book(http, pricing_base, slug).await?;
+    if book.is_empty() {
+        return Err(PricingSyncError::Empty {
+            slug: slug.to_string(),
+        });
+    }
+    let source = format!(
+        "portkey pricing sync: {pricing_base}/pricing/{slug}.json; fetched_at={}",
+        chrono::Utc::now().to_rfc3339()
+    );
+    let rows_inserted = sync_label(db, label, &book, &source).await.map_err(|e| {
+        tracing::warn!(
+            target: "nasiko::llm_router::pricing_sync",
+            label = %label, error = %e,
+            "pricing sync: DB write failed"
+        );
+        PricingSyncError::Write(e)
+    })?;
+    Ok(PriceSync {
+        rows_inserted,
+        models_priced: book.len(),
+    })
+}
+
+/// Record one pass's outcome on the provider's `custom_providers` row, so a failure is
+/// visible to an admin and not only in the logs. Fail-soft, like the catalog's own
+/// status write. A label with no such row (a built-in provider) matches nothing.
+async fn record_pricing_status(
+    db: &PgPool,
+    label: &str,
+    outcome: &Result<PriceSync, PricingSyncError>,
+) {
+    let update = match outcome {
+        Ok(sync) => sqlx::query(RECORD_PRICING_OK_SQL)
+            .bind(label)
+            .bind(PRICING_STATUS_OK)
+            // A book cannot approach i32::MAX models; saturate rather than lose the
+            // status write over it.
+            .bind(i32::try_from(sync.models_priced).unwrap_or(i32::MAX)),
+        Err(error) => sqlx::query(RECORD_PRICING_FAILED_SQL)
+            .bind(label)
+            .bind(PRICING_STATUS_FAILED)
+            .bind(error.to_string()),
+    };
+    if let Err(e) = update.execute(db).await {
+        tracing::warn!(
+            target: "nasiko::llm_router::pricing_sync",
+            label = %label, error = %e,
+            "failed to record custom provider pricing sync status"
+        );
+    }
+}
+
+/// [`apply_price_book`], then [`record_pricing_status`]. The one path every entry point
+/// takes, so none can drop a failure or disagree with another about what counts as one.
+async fn sync_and_record(
+    db: &PgPool,
+    http: &reqwest::Client,
+    pricing_base: &str,
+    label: &str,
+    slug: &str,
+) -> Result<PriceSync, PricingSyncError> {
+    let outcome = apply_price_book(db, http, pricing_base, label, slug).await;
+    record_pricing_status(db, label, &outcome).await;
+    outcome
+}
+
 /// Sync pricing for a single provider by label and base URL. Resolves the Portkey
 /// slug, fetches the price book, and upserts into `model_pricing`. Returns the
 /// number of rows inserted. Called at registration time so a newly added custom
 /// provider has prices immediately — without waiting for the 24h background loop.
+///
+/// The count is 0 both when nothing changed and when the sync failed; the difference
+/// is on the provider's row (`last_pricing_sync_status`), not in the return value.
 pub async fn sync_one_provider(
     db: &PgPool,
     http: &reqwest::Client,
@@ -452,16 +606,18 @@ pub async fn sync_one_provider(
         Err(e) => {
             tracing::warn!(
                 target: "nasiko::llm_router::pricing_sync",
-                label = %label, error = %e,
-                "pricing sync (on-register): DB write failed"
+                label = %label, slug = %slug, error = %e,
+                "pricing sync (on-register): price book not applied"
             );
             0
         }
     }
 }
 
-/// Sync a provider using an explicitly supplied public price-book endpoint.
-/// Returns an error on fetch failure so verification cannot mistake failure for a no-op.
+/// Sync a provider using an explicitly supplied public price-book endpoint, and record
+/// the outcome on its `custom_providers` row. Returns the rows inserted — 0 when the
+/// book matched what was stored, which is a success — or an error when the price book
+/// could not be applied, so verification cannot mistake failure for a no-op.
 pub async fn sync_provider_prices(
     db: &PgPool,
     http: &reqwest::Client,
@@ -470,18 +626,9 @@ pub async fn sync_provider_prices(
     pricing_base: &str,
 ) -> Result<usize, String> {
     let slug = portkey_slug(label, api_base);
-    let book = fetch_price_book(http, pricing_base, &slug)
+    sync_and_record(db, http, pricing_base, label, &slug)
         .await
-        .ok_or("price book fetch failed")?;
-    if book.is_empty() {
-        return Err("price book contains no valid models".into());
-    }
-    let source = format!(
-        "portkey pricing sync: {pricing_base}/pricing/{slug}.json; fetched_at={}",
-        chrono::Utc::now().to_rfc3339()
-    );
-    sync_label(db, label, &book, &source)
-        .await
+        .map(|sync| sync.rows_inserted)
         .map_err(|error| error.to_string())
 }
 
@@ -507,26 +654,20 @@ pub async fn sync_once(db: &PgPool, http: &reqwest::Client, cfg: &GatewayConfig)
     }
     for (label, api_base) in providers {
         let slug = portkey_slug(&label, &api_base);
-        let Some(book) = fetch_price_book(http, &pricing_base, &slug).await else {
-            continue;
-        };
-        let source = format!(
-            "portkey pricing sync: {pricing_base}/pricing/{slug}.json; fetched_at={}",
-            chrono::Utc::now().to_rfc3339()
-        );
-        match sync_label(db, &label, &book, &source).await {
-            Ok(n) => {
-                inserted += n;
+        match sync_and_record(db, http, &pricing_base, &label, &slug).await {
+            Ok(sync) => {
+                inserted += sync.rows_inserted;
                 tracing::info!(
                     target: "nasiko::llm_router::pricing_sync",
-                    label = %label, slug = %slug, rows_inserted = n,
+                    label = %label, slug = %slug, rows_inserted = sync.rows_inserted,
+                    models_priced = sync.models_priced,
                     "pricing sync: provider price book applied"
                 );
             }
             Err(e) => tracing::warn!(
                 target: "nasiko::llm_router::pricing_sync",
-                label = %label, error = %e,
-                "pricing sync: DB write failed"
+                label = %label, slug = %slug, error = %e,
+                "pricing sync: provider price book not applied"
             ),
         }
     }
@@ -942,6 +1083,112 @@ mod tests {
             fetch_openrouter_catalog(&http, &format!("{}/models", server.url()))
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_failure_names_the_slug_and_status_but_not_the_base_url() {
+        // Portkey answers 403 for a slug it has no book for (what `aws-bedrock` got).
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/pricing/no-such-book.json")
+            .with_status(403)
+            .create_async()
+            .await;
+        let error = fetch_price_book(&reqwest::Client::new(), &server.url(), "no-such-book")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "price book 'no-such-book' could not be fetched: HTTP 403"
+        );
+        assert!(!error.to_string().contains(&server.url()));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_pricing_base_is_reported_without_its_address() {
+        // Nothing listens on port 1; the persisted text must not echo the operator's
+        // `PORTKEY_PRICING_BASE_URL`, which reqwest's own message would.
+        let error = fetch_price_book(&reqwest::Client::new(), "http://127.0.0.1:1", "novita-ai")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "price book 'novita-ai' could not be fetched: connection failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_a_json_object_is_a_fetch_failure() {
+        for (body, reason) in [
+            ("not json at all", "response was not valid JSON"),
+            ("[]", "response was not a JSON object"),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", "/pricing/odd.json")
+                .with_status(200)
+                .with_body(body)
+                .create_async()
+                .await;
+            let error = fetch_price_book(&reqwest::Client::new(), &server.url(), "odd")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("price book 'odd' could not be fetched: {reason}"),
+                "body {body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_priced_models_count_towards_the_book() {
+        // The book's length is what is recorded as "models priced", so the `default`
+        // stanza and a model with no price must not inflate it.
+        let priced = json!({"pricing_config": {"pay_as_you_go": {
+            "request_token": {"price": 5e-6}, "response_token": {"price": 2.5e-5}
+        }}});
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/pricing/novita-ai.json")
+            .with_status(200)
+            .with_body(
+                json!({
+                    "default": priced,
+                    "openai/gpt-oss-120b": priced,
+                    "unpriced-model": {"pricing_config": {}}
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let book = fetch_price_book(&reqwest::Client::new(), &server.url(), "novita-ai")
+            .await
+            .unwrap();
+        assert_eq!(book.len(), 1);
+        assert_eq!(book["openai/gpt-oss-120b"].input_per_1m, 0.05);
+        assert_eq!(book["openai/gpt-oss-120b"].output_per_1m, 0.25);
+    }
+
+    #[test]
+    fn persisted_error_text_never_carries_database_detail() {
+        // `last_pricing_sync_error` is readable by every signed-in user.
+        let error = PricingSyncError::Write(sqlx::Error::PoolTimedOut);
+        assert_eq!(
+            error.to_string(),
+            "price rows could not be written (database error)"
+        );
+    }
+
+    #[test]
+    fn an_empty_book_is_a_failure_that_names_its_slug() {
+        let error = PricingSyncError::Empty {
+            slug: "novita-ai".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "price book 'novita-ai' contains no valid models"
         );
     }
 }
