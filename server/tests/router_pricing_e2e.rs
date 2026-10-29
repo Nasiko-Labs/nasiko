@@ -490,11 +490,11 @@ async fn two_providers_serving_the_same_model_are_each_charged_their_own_price()
 
 #[tokio::test]
 #[serial]
-async fn a_price_borrowed_from_another_provider_is_flagged_as_an_estimate() {
+async fn a_price_borrowed_from_another_provider_is_labelled_as_such() {
     // Two providers serve the same model id, but only one has a price book. The other's call
     // is still billed, and the price it is billed at is the engine's call (today it matches
     // the model by name alone, so it lands on the synced provider's row). What must hold is
-    // that the row says it is an estimate and is not presented as that provider's own price.
+    // that the row says so: not `Exact`, which would read as that provider's own price.
     let usage_body = json!({"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500});
     let synced_upstream = Upstream::start(usage_body.clone()).await;
     let unsynced_upstream = Upstream::start(usage_body).await;
@@ -532,8 +532,99 @@ async fn a_price_borrowed_from_another_provider_is_flagged_as_an_estimate() {
     assert_eq!(usage.provider, unsynced);
     assert_eq!(usage.model, MODEL);
     assert_eq!(
+        usage.pricing["source"], "ModelOnly",
+        "a rate matched by model name alone is not a lookup of this provider's price"
+    );
+    assert_eq!(
         usage.pricing["estimated"], true,
         "a call to a provider with no price book of its own must be recorded as an estimate"
     );
     server.cleanup().await;
+}
+
+/// A Portkey book for `MODEL` at [`CHEAP`]'s input and output prices, with cache reads priced
+/// only when `cache_read` is given and cache writes never — the two shapes the real books for
+/// Novita, Together and Fireworks take. (Across all three, no model carries both cache prices.)
+fn book_with_cache_read(cache_read: Option<f64>) -> String {
+    let mut payg = json!({
+        "request_token": {"price": CHEAP.input / 10_000.0},
+        "response_token": {"price": CHEAP.output / 10_000.0},
+    });
+    if let Some(rate) = cache_read {
+        payg["cache_read_input_token"] = json!({"price": rate / 10_000.0});
+    }
+    json!({ MODEL: {"pricing_config": {"pay_as_you_go": payg}} }).to_string()
+}
+
+/// One call to a freshly registered provider whose price book is `book`, and the row it billed.
+async fn billed_call(book: String, usage: Value) -> UsageRow {
+    let upstream = Upstream::start(usage).await;
+    let mut portkey = mockito::Server::new_async().await;
+    portkey
+        .mock("GET", "/pricing/acme-inference.json")
+        .with_status(200)
+        .with_body(book)
+        .create_async()
+        .await;
+    let _env = RouterEnv::point_pricing_at(&portkey.url());
+    let server = TestServer::start().await;
+    let admin = seed_user(&server, "pricing-admin", true).await;
+    let label = register_provider(&server, admin, "Acme Inference", &upstream.base_url()).await;
+    let caller = caller_configured_for(&server, &label, "billed-agent").await;
+    let res = chat(&server, &caller).await;
+    assert_eq!(res.status(), 200, "{:?}", res.text().await);
+    let row = wait_for_usage(&server, caller.agent).await;
+    server.cleanup().await;
+    row
+}
+
+#[tokio::test]
+#[serial]
+async fn an_inferred_cache_rate_only_marks_a_call_that_was_charged_at_it() {
+    // The real books for these providers publish few or no cache prices, so the cache rates
+    // are inferred. That must not turn every call into an estimate: input and output are
+    // looked up, and a rate nothing was charged at cannot make the figure uncertain.
+    let plain = json!({"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500});
+    let cached = json!({
+        "prompt_tokens": 1500, "completion_tokens": 500, "total_tokens": 2000,
+        "prompt_tokens_details": {"cached_tokens": 500}
+    });
+
+    // No cache prices at all (Novita, Together). A call that never touched the cache is exact.
+    let row = billed_call(book_with_cache_read(None), plain).await;
+    assert_cost(
+        row.cost_usd,
+        usd(CHEAP, 1000, 0, 500),
+        "input and output are looked up",
+    );
+    assert_eq!(row.pricing["source"], "Exact");
+    assert_eq!(
+        row.pricing["estimated"], false,
+        "an inferred cache rate must not mark a call that never used the cache"
+    );
+
+    // The same book, but the call read the cache: it was charged at an inferred rate.
+    let row = billed_call(book_with_cache_read(None), cached.clone()).await;
+    assert_eq!(row.pricing["cache_source"], "Ratio");
+    assert_eq!(
+        row.pricing["estimated"], true,
+        "a call charged at an inferred cache rate is an estimate"
+    );
+
+    // Cache reads priced but not writes (Fireworks). A cache hit is charged at a looked-up
+    // rate, and the unpriced write rate was never used.
+    let row = billed_call(book_with_cache_read(Some(CHEAP.cache_read)), cached).await;
+    assert_cost(
+        row.cost_usd,
+        usd(CHEAP, 1000, 500, 500),
+        "the cache hit is charged at the book's read rate",
+    );
+    assert_eq!(
+        row.pricing["cache_source"], "Ratio",
+        "the aggregate still names the weaker of the two cache rates"
+    );
+    assert_eq!(
+        row.pricing["estimated"], false,
+        "a call that only read the cache is not estimated for a write rate it never paid"
+    );
 }
