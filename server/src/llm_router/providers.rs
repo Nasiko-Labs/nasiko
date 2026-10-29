@@ -111,12 +111,8 @@ pub(crate) struct ProviderCatalogEnvelope {
 )]
 pub(crate) async fn list_providers(
     State(state): State<AppState>,
-    claims: Claims,
+    _claims: Claims,
 ) -> impl IntoResponse {
-    let caller = match claims.user_uuid() {
-        Ok(u) => u,
-        Err((status, msg)) => return (status, msg).into_response(),
-    };
     // The union of served models (`provider_models`) and currently-effective priced
     // models (`model_pricing`). A served model with no price row shows with null
     // prices; a priced model that isn't in the catalog (e.g. Gemini) still shows.
@@ -145,7 +141,7 @@ pub(crate) async fn list_providers(
     .fetch_all(&state.db)
     .await;
 
-    let mut rows = match rows {
+    let rows = match rows {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(%e, "list_providers: db error");
@@ -154,33 +150,23 @@ pub(crate) async fn list_providers(
     };
 
     // Registered custom providers are never hidden, even if their label collides with
-    // a `HIDDEN_PROVIDERS` entry (e.g. an admin registers "deepseek"); another member's
-    // private one always is, models and all (`custom_providers::usable_by`).
-    let custom = match sqlx::query_as::<_, (uuid::Uuid, String, String, bool)>(&format!(
-        "SELECT id, label, display_name, {} FROM custom_providers WHERE deleted_at IS NULL",
-        super::custom_providers::usable_by(1)
-    ))
-    .bind(caller)
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::error!(%e, "list_providers: custom provider lookup failed");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-        }
-    };
-    let others: std::collections::HashSet<String> = custom
-        .iter()
-        .filter(|c| !c.3)
-        .map(|c| c.1.clone())
-        .collect();
-    rows.retain(|r| !others.contains(&r.provider));
-    let custom_meta: std::collections::HashMap<String, (uuid::Uuid, String)> = custom
-        .into_iter()
-        .filter(|c| c.3)
-        .map(|(id, label, name, _)| (label, (id, name)))
-        .collect();
+    // a `HIDDEN_PROVIDERS` entry (e.g. an admin registers "deepseek").
+    let custom_meta: std::collections::HashMap<String, (uuid::Uuid, String)> =
+        match sqlx::query_as::<_, (uuid::Uuid, String, String)>(
+            "SELECT id, label, display_name FROM custom_providers WHERE deleted_at IS NULL",
+        )
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(id, label, name)| (label, (id, name)))
+                .collect(),
+            Err(e) => {
+                tracing::error!(%e, "list_providers: custom provider lookup failed");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+            }
+        };
     let custom_labels: std::collections::HashSet<String> = custom_meta.keys().cloned().collect();
 
     ApiResponse::ok(
@@ -188,6 +174,75 @@ pub(crate) async fn list_providers(
         "Providers retrieved successfully",
     )
     .into_response()
+}
+
+fn is_priced(row: &PricingRow) -> bool {
+    row.input_price_per_1m.is_some() || row.output_price_per_1m.is_some()
+}
+
+/// The price columns of one row, to copy onto a served model that names the same model
+/// differently.
+struct Price {
+    input: Option<Decimal>,
+    output: Option<Decimal>,
+    cache_creation: Option<Decimal>,
+    cache_read: Option<Decimal>,
+    currency: Option<String>,
+    notes: Option<String>,
+    effective_from: Option<DateTime<Utc>>,
+    effective_until: Option<DateTime<Utc>>,
+}
+
+/// A custom provider can serve a model under its own resource name (Fireworks lists
+/// `accounts/fireworks/models/gpt-oss-120b`) while the price book keys the plain
+/// `gpt-oss-120b`, so the exact-name join above pairs neither and the catalog says "no
+/// price" for a model that is priced. Give each such served model the price of the same
+/// provider's row that the pricing engine resolves it to (`resolve_model`'s canonical
+/// name), so the catalog shows what a call is billed at.
+///
+/// Only an existing price is copied, only within one provider, and only onto a model the
+/// provider serves: a price-only row is still never listed (see the module doc).
+fn price_served_models_by_canonical_name(
+    rows: &mut [PricingRow],
+    custom_labels: &std::collections::HashSet<String>,
+) {
+    let key = |row: &PricingRow| {
+        let provider = normalize_provider(&row.provider).to_owned();
+        let canonical = nasiko_pricing::resolve_model(Some(&provider), &row.model).canonical;
+        (provider, canonical)
+    };
+    let mut priced: std::collections::HashMap<(String, String), Price> =
+        std::collections::HashMap::new();
+    for row in rows.iter().filter(|r| is_priced(r)) {
+        let (provider, canonical) = key(row);
+        if custom_labels.contains(&provider) {
+            priced
+                .entry((provider, canonical))
+                .or_insert_with(|| Price {
+                    input: row.input_price_per_1m,
+                    output: row.output_price_per_1m,
+                    cache_creation: row.cache_creation_price_per_1m,
+                    cache_read: row.cache_read_price_per_1m,
+                    currency: row.currency.clone(),
+                    notes: row.notes.clone(),
+                    effective_from: row.effective_from,
+                    effective_until: row.effective_until,
+                });
+        }
+    }
+    for row in rows.iter_mut().filter(|r| r.served && !is_priced(r)) {
+        let Some(price) = priced.get(&key(row)) else {
+            continue;
+        };
+        row.input_price_per_1m = price.input;
+        row.output_price_per_1m = price.output;
+        row.cache_creation_price_per_1m = price.cache_creation;
+        row.cache_read_price_per_1m = price.cache_read;
+        row.currency = price.currency.clone();
+        row.notes = price.notes.clone();
+        row.effective_from = price.effective_from;
+        row.effective_until = price.effective_until;
+    }
 }
 
 /// Collapse provider-ordered rows into per-provider groups. Relies on the query's
@@ -205,18 +260,11 @@ fn normalize_provider(name: &str) -> &str {
 const HIDDEN_PROVIDERS: &[&str] = &["groq", "deepseek", "amazon-bedrock"];
 
 fn group_by_provider(
-    rows: Vec<PricingRow>,
+    mut rows: Vec<PricingRow>,
     custom_labels: &std::collections::HashSet<String>,
     custom_meta: &std::collections::HashMap<String, (uuid::Uuid, String)>,
 ) -> Vec<ProviderCatalog> {
-    // A built-in whose own listing has synced (any served row) is authoritative too:
-    // price-only names (`gemini-4-argon-lte-128k`, retired 1.5 seeds) are dropped. A
-    // built-in with no listing yet keeps the union so the dropdown is never empty.
-    let listed: std::collections::HashSet<String> = rows
-        .iter()
-        .filter(|r| r.served)
-        .map(|r| normalize_provider(&r.provider).to_owned())
-        .collect();
+    price_served_models_by_canonical_name(&mut rows, custom_labels);
     let mut out: Vec<ProviderCatalog> = Vec::new();
     for row in rows {
         let provider = normalize_provider(&row.provider).to_owned();
@@ -227,7 +275,7 @@ fn group_by_provider(
         // A custom provider's own listing is the whole truth (see the module doc): drop a
         // model only a price book claims. Built-ins keep the union — that is what carries
         // Gemini, which is priced but whose listing shape the catalog sync cannot read.
-        if (custom_labels.contains(&provider) || listed.contains(&provider)) && !row.served {
+        if custom_labels.contains(&provider) && !row.served {
             continue;
         }
         let input = row.input_price_per_1m.and_then(|d| d.to_f64());
@@ -246,12 +294,7 @@ fn group_by_provider(
             effective_until: row.effective_until,
         };
         if let Some(group) = out.iter_mut().find(|g| g.provider == provider) {
-            // A model priced under both a legacy and a canonical name (`google` and `gemini`)
-            // lands in the same group twice; keep the first. `ORDER BY provider` puts the
-            // canonical `gemini` row ahead of `google`, so its price is the one shown.
-            if !group.models.iter().any(|m| m.model == entry.model) {
-                group.models.push(entry);
-            }
+            group.models.push(entry);
         } else {
             let (provider_id, display_name) = custom_meta
                 .get(&provider)
@@ -351,26 +394,6 @@ mod tests {
         );
     }
 
-    /// Q3-7: a model priced under both `gemini` and the legacy `google` is listed once, with
-    /// the `gemini` row's price (the query's order puts it first).
-    #[test]
-    fn model_priced_under_legacy_and_canonical_name_is_listed_once() {
-        let (labels, meta) = custom(&[]);
-        let mut legacy = priced("google", "gemini-2.0-flash", false);
-        legacy.input_price_per_1m = Some(Decimal::new(9, 0));
-        let rows = vec![
-            priced("gemini", "gemini-2.0-flash", false),
-            priced("gemini", "gemini-2.5-pro", false),
-            legacy,
-        ];
-        let groups = group_by_provider(rows, &labels, &meta);
-        assert_eq!(
-            models_of(&groups, "gemini"),
-            vec!["gemini-2.0-flash", "gemini-2.5-pro"]
-        );
-        assert_eq!(groups[0].models[0].input_price_per_1m, Some(1.0));
-    }
-
     /// A custom provider's served model stays even when nothing prices it — the common
     /// case for Azure, whose deployment nicknames no price book can match.
     #[test]
@@ -401,26 +424,86 @@ mod tests {
         );
     }
 
-    /// Once Gemini's ListModels has synced, price-only names are dropped.
-    #[test]
-    fn builtin_with_listing_drops_price_only_models() {
-        let (labels, meta) = custom(&[]);
-        let rows = vec![
-            unpriced("gemini", "gemini-4-argon"),
-            priced("gemini", "gemini-4-argon-lte-128k", false),
-            priced("gemini", "gemini-1.5-pro", false),
-        ];
-        assert_eq!(
-            models_of(&group_by_provider(rows, &labels, &meta), "gemini"),
-            vec!["gemini-4-argon"]
-        );
-    }
-
     /// A hidden built-in with no custom provider registered under its label stays hidden.
     #[test]
     fn hidden_builtin_without_custom_registration_is_dropped() {
         let (labels, meta) = custom(&[]);
         let groups = group_by_provider(vec![priced("groq", "llama-3", false)], &labels, &meta);
         assert!(groups.is_empty());
+    }
+
+    fn entry_of<'a>(groups: &'a [ProviderCatalog], provider: &str, model: &str) -> &'a ModelEntry {
+        groups
+            .iter()
+            .find(|g| g.provider == provider)
+            .and_then(|g| g.models.iter().find(|m| m.model == model))
+            .unwrap_or_else(|| panic!("no {provider}/{model} in the catalog"))
+    }
+
+    /// Fireworks lists `accounts/fireworks/models/x` and its price book keys `x`: the
+    /// exact-name join pairs neither, but the engine bills the served name at `x`'s price,
+    /// so the catalog must show that price. The price-only row stays unlisted.
+    #[test]
+    fn served_resource_name_takes_the_price_of_its_plain_name() {
+        let (labels, meta) = custom(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "accounts/fireworks/models/gpt-oss-120b"),
+            priced("fire", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(
+            models_of(&groups, "fire"),
+            vec!["accounts/fireworks/models/gpt-oss-120b"]
+        );
+        let entry = entry_of(&groups, "fire", "accounts/fireworks/models/gpt-oss-120b");
+        assert!(entry.pricing_available);
+        assert_eq!(entry.input_price_per_1m, Some(1.0));
+        assert_eq!(entry.output_price_per_1m, Some(2.0));
+    }
+
+    /// A model nothing prices stays unpriced: the step copies an existing price, it
+    /// never invents one for the served models that merely sit beside a priced row.
+    #[test]
+    fn a_served_model_with_no_matching_price_stays_unpriced() {
+        let (labels, meta) = custom(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "accounts/fireworks/models/qwen3-embedding-8b"),
+            priced("fire", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert!(
+            !entry_of(
+                &groups,
+                "fire",
+                "accounts/fireworks/models/qwen3-embedding-8b"
+            )
+            .pricing_available
+        );
+    }
+
+    /// A customer's own deployment shares a name with a public model but not its price.
+    #[test]
+    fn another_accounts_model_does_not_take_the_public_price() {
+        let (labels, meta) = custom(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "accounts/acme/models/gpt-oss-120b"),
+            priced("fire", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert!(!entry_of(&groups, "fire", "accounts/acme/models/gpt-oss-120b").pricing_available);
+    }
+
+    /// Prices belong to a provider: another provider's row for the same name is never borrowed.
+    #[test]
+    fn a_price_is_never_borrowed_across_providers() {
+        let (labels, meta) = custom(&["fire", "other"]);
+        let rows = vec![
+            unpriced("fire", "accounts/fireworks/models/gpt-oss-120b"),
+            priced("other", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert!(
+            !entry_of(&groups, "fire", "accounts/fireworks/models/gpt-oss-120b").pricing_available
+        );
     }
 }

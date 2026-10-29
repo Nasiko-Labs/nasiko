@@ -540,4 +540,28 @@ mod tests {
             "the quote as a whole still holds an inferred rate"
         );
     }
+
+    #[tokio::test]
+    async fn a_fireworks_resource_name_finds_its_providers_own_row() {
+        // Fireworks serves `accounts/fireworks/models/<name>`; its price book keys `<name>`.
+        let db = FakeBook::new(&[("gpt-oss-120b", row(0.15, 0.60, None, None))]);
+        let q = quote_for(
+            &[&db],
+            Some("fire"),
+            "accounts/fireworks/models/gpt-oss-120b",
+        )
+        .await;
+        assert_eq!(q.input_per_1m, 0.15);
+        assert_eq!(q.output_per_1m, 0.60);
+        assert_eq!(q.source, PriceSource::Exact, "the provider's own row");
+        assert_eq!(q.resolved_as, "gpt-oss-120b");
+    }
+
+    #[tokio::test]
+    async fn another_accounts_model_does_not_borrow_the_public_models_price() {
+        let db = FakeBook::new(&[("llama-v3p1-8b", row(0.20, 0.20, None, None))]);
+        let q = quote_for(&[&db], Some("fire"), "accounts/acme/models/llama-v3p1-8b").await;
+        assert_eq!(q.source, PriceSource::Default);
+        assert_ne!(q.input_per_1m, 0.20);
+    }
 }

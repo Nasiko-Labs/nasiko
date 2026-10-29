@@ -64,7 +64,12 @@ const FALLBACK: Rates = Rates {
 /// divided by 10,000. Both cache prices are present: a book with only one leaves the other
 /// to be inferred, which marks the whole quote as an estimate.
 fn price_book(rates: Rates) -> String {
-    json!({ MODEL: {"pricing_config": {"pay_as_you_go": {
+    price_book_for(MODEL, rates)
+}
+
+/// [`price_book`] with the model keyed by `key`, as the book names it.
+fn price_book_for(key: &str, rates: Rates) -> String {
+    json!({ key: {"pricing_config": {"pay_as_you_go": {
         "request_token": {"price": rates.input / 10_000.0},
         "response_token": {"price": rates.output / 10_000.0},
         "cache_read_input_token": {"price": rates.cache_read / 10_000.0},
@@ -126,16 +131,21 @@ struct Upstream {
 
 impl Upstream {
     async fn start(usage: Value) -> Self {
+        Self::start_serving(MODEL, usage).await
+    }
+
+    /// A provider whose only model is `model`, under exactly that name.
+    async fn start_serving(model: &str, usage: Value) -> Self {
         let mut server = mockito::Server::new_async().await;
         let chat = server
             .mock("POST", "/v1/chat/completions")
-            .match_body(Matcher::PartialJson(json!({ "model": MODEL })))
+            .match_body(Matcher::PartialJson(json!({ "model": model })))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
                 json!({
                     "id": "chatcmpl-1", "object": "chat.completion", "created": 1,
-                    "model": MODEL,
+                    "model": model,
                     "choices": [{"index": 0, "finish_reason": "stop",
                                  "message": {"role": "assistant", "content": "hi"}}],
                     "usage": usage,
@@ -148,7 +158,7 @@ impl Upstream {
         server
             .mock("GET", "/v1/models")
             .with_status(200)
-            .with_body(json!({"data": [{"id": MODEL}]}).to_string())
+            .with_body(json!({"data": [{"id": model}]}).to_string())
             .create_async()
             .await;
         Self { server, chat }
@@ -202,6 +212,15 @@ struct Caller {
 }
 
 async fn caller_configured_for(server: &TestServer, label: &str, name: &str) -> Caller {
+    caller_configured_for_model(server, label, name, MODEL).await
+}
+
+async fn caller_configured_for_model(
+    server: &TestServer,
+    label: &str,
+    name: &str,
+    model: &str,
+) -> Caller {
     let owner = seed_user(server, &format!("{name}-owner"), false).await;
     let chatting_user = seed_user(server, &format!("{name}-user"), false).await;
     let agent: Uuid = sqlx::query_scalar(
@@ -221,7 +240,7 @@ async fn caller_configured_for(server: &TestServer, label: &str, name: &str) -> 
     )
     .bind(owner)
     .bind(label)
-    .bind(MODEL)
+    .bind(model)
     .execute(&server.db)
     .await
     .expect("seed llm config");
@@ -627,4 +646,87 @@ async fn an_inferred_cache_rate_only_marks_a_call_that_was_charged_at_it() {
         row.pricing["estimated"], false,
         "a call that only read the cache is not estimated for a write rate it never paid"
     );
+}
+
+/// Fireworks lists its models as `accounts/fireworks/models/<name>`, and its price book keys
+/// the plain `<name>`.
+const FIREWORKS_SERVED: &str = "accounts/fireworks/models/gpt-oss-120b";
+const FIREWORKS_BOOK_KEY: &str = "gpt-oss-120b";
+const FIREWORKS: Rates = Rates {
+    input: 0.15,
+    output: 0.60,
+    cache_read: 0.015,
+};
+
+#[tokio::test]
+#[serial]
+async fn a_fireworks_resource_name_is_priced_and_charged_at_its_plain_names_book_entry() {
+    let upstream = Upstream::start_serving(
+        FIREWORKS_SERVED,
+        json!({"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}),
+    )
+    .await;
+    let mut portkey = mockito::Server::new_async().await;
+    portkey
+        .mock("GET", "/pricing/acme-fireworks.json")
+        .with_status(200)
+        .with_body(price_book_for(FIREWORKS_BOOK_KEY, FIREWORKS))
+        .create_async()
+        .await;
+    let _env = RouterEnv::point_pricing_at(&portkey.url());
+    let server = TestServer::start().await;
+    let admin = seed_user(&server, "pricing-admin", true).await;
+    let label = register_provider(&server, admin, "Acme Fireworks", &upstream.base_url()).await;
+    assert_eq!(
+        label, "acme-fireworks",
+        "the price book above is served at this slug"
+    );
+
+    // What the Router page shows: the served name carries the price, and the price book's
+    // own spelling is not listed as a second model.
+    let catalog: Value = common::as_superuser(
+        server.client.get(server.url("/api/llm-router/providers")),
+        &admin.to_string(),
+        "pricing-admin",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let group = catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["provider"] == label.as_str())
+        .expect("the provider is in the catalog");
+    let models = group["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "{models:?}");
+    assert_eq!(models[0]["model"], FIREWORKS_SERVED);
+    assert_eq!(models[0]["pricing_available"], true);
+    assert_eq!(models[0]["input_price_per_1m"], FIREWORKS.input);
+    assert_eq!(models[0]["output_price_per_1m"], FIREWORKS.output);
+
+    // What a call is billed at: the same price, found as the provider's own row.
+    let caller =
+        caller_configured_for_model(&server, &label, "fireworks-agent", FIREWORKS_SERVED).await;
+    let res = chat(&server, &caller).await;
+    assert_eq!(res.status(), 200, "{:?}", res.text().await);
+    upstream.chat.assert_async().await;
+    let usage = wait_for_usage(&server, caller.agent).await;
+    assert_eq!(usage.provider, label);
+    assert_eq!(usage.model, FIREWORKS_SERVED);
+    assert_cost(
+        usage.cost_usd,
+        usd(FIREWORKS, 1000, 0, 500),
+        "charged at the price book's entry for the plain name",
+    );
+    assert!(
+        usage.cost_usd < usd(FALLBACK, 1000, 0, 500) / 10.0,
+        "not the default fallback"
+    );
+    assert_eq!(usage.pricing["source"], "Exact");
+    assert_eq!(usage.pricing["resolved_as"], FIREWORKS_BOOK_KEY);
+    server.cleanup().await;
 }

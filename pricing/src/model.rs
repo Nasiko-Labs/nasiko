@@ -48,6 +48,11 @@ pub struct ModelKey {
 /// routing noise: Bedrock genuinely calls its models `openai.gpt-6-astra` and
 /// `anthropic.claude-opus-4-6-v1:0`, and its price book is keyed that way. See
 /// [`crate::quote`], which probes the reported name before the stripped one.
+///
+/// Fireworks serves its own models as resource names, `accounts/fireworks/models/<name>`
+/// (and `.../routers/<name>`), while price books key them as `<name>`. Only the
+/// `fireworks` account is listed: a customer's own deployment or fine-tune lives under
+/// `accounts/<their-account>/…` and is not the public model of the same name.
 const VENDOR_PREFIXES: &[&str] = &[
     "us.anthropic.",
     "eu.anthropic.",
@@ -61,6 +66,8 @@ const VENDOR_PREFIXES: &[&str] = &[
     "meta-llama/",
     "deepseek/",
     "zai-org/",
+    "accounts/fireworks/models/",
+    "accounts/fireworks/routers/",
 ];
 
 /// Variant markers that never change the price basis we can look up.
@@ -218,6 +225,30 @@ mod tests {
         );
         assert_eq!(key("openai.gpt-6-astra").canonical, "gpt-6-astra");
         assert_eq!(key("zai-org/GLM-5.3").canonical, "glm-5.3");
+    }
+
+    #[test]
+    fn fireworks_resource_names_reduce_to_the_models_own_name() {
+        let served = key("accounts/fireworks/models/gpt-oss-120b");
+        assert_eq!(served.canonical, "gpt-oss-120b");
+        assert_eq!(
+            served.model, "accounts/fireworks/models/gpt-oss-120b",
+            "the reported name is kept for the first probe"
+        );
+        assert_eq!(
+            key("accounts/fireworks/routers/kimi-k3-fast").canonical,
+            "kimi-k3-fast"
+        );
+    }
+
+    #[test]
+    fn another_accounts_model_is_not_priced_as_the_public_one() {
+        // A customer's own deployment or fine-tune shares a name with a public model
+        // but not its price, so it must not reduce to it.
+        assert_eq!(
+            key("accounts/acme/models/llama-v3p1-8b").canonical,
+            "accounts/acme/models/llama-v3p1-8b"
+        );
     }
 
     #[test]
