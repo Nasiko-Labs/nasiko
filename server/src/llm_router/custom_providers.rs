@@ -342,16 +342,8 @@ async fn fetch_model_list(
                     .collect()
             })
             .unwrap_or_default(),
-        // OpenAI-compatible / Azure: {"data": [{"id": …}]}
-        _ => body
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        // OpenAI-compatible / Azure: {"data": [{"id": …}]} (or a bare array)
+        _ => nasiko_llm_router::routing::catalog::model_ids(&body),
     }
 }
 
@@ -841,6 +833,53 @@ mod tests {
             Ok(ProviderDialect::BedrockConverse)
         );
         assert!(validate_dialect("bedrock", None).is_err());
+    }
+
+    /// Serve `body` from `GET /v1/models` behind a bearer check and run the endpoint
+    /// test's model fetch against it, the way an admin's registered base URL ends in `/v1`.
+    async fn fetch_listed_models(body: serde_json::Value) -> Vec<String> {
+        let mut server = mockito::Server::new_async().await;
+        let listing = server
+            .mock("GET", "/v1/models")
+            .match_header("authorization", "Bearer test-key")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let models = fetch_model_list(
+            &reqwest::Client::new(),
+            &ProviderDialect::OpenAi,
+            &format!("{}/v1", server.url()),
+            "test-key",
+        )
+        .await;
+        listing.assert_async().await;
+        models
+    }
+
+    #[tokio::test]
+    async fn model_list_reads_a_bare_array_listing_in_order() {
+        // Together's shape: the model objects as the whole body, with no `data` wrapper.
+        let models = fetch_listed_models(json!([
+            {"id": "deepseek-ai/DeepSeek-V4.1-Flash", "object": "model", "type": "chat"},
+            {"id": "BAAI/bge-base-en-v1.5", "object": "model", "type": "embedding"}
+        ]))
+        .await;
+        assert_eq!(
+            models,
+            vec!["deepseek-ai/DeepSeek-V4.1-Flash", "BAAI/bge-base-en-v1.5"]
+        );
+    }
+
+    #[tokio::test]
+    async fn model_list_still_reads_the_data_envelope() {
+        let models = fetch_listed_models(json!({
+            "object": "list",
+            "data": [{"id": "gpt-5.4", "object": "model"}, {"id": "gpt-5.4-mini", "object": "model"}]
+        }))
+        .await;
+        assert_eq!(models, vec!["gpt-5.4", "gpt-5.4-mini"]);
     }
 
     #[test]

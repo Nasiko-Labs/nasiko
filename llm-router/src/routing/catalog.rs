@@ -15,10 +15,9 @@
 //! `model_registry`). A failed fetch leaves existing rows untouched — stale data
 //! beats no data.
 //!
-//! Gemini is listed through its own `ListModels` shape ([`fetch_gemini_models`]):
-//! `{"models": [{"name": "models/…"}], "nextPageToken": …}` with an
-//! `x-goog-api-key` header. Unknown/absent catalogs degrade to no tier routing (the
-//! request's own model passes through), never to a wrong model.
+//! Gemini is skipped: its list endpoint has a different shape/auth and the router
+//! has no Gemini tier routing today. Unknown/absent catalogs degrade to no tier
+//! routing (the request's own model passes through), never to a wrong model.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -41,9 +40,6 @@ pub(crate) struct CustomProviderEntry {
     pub api_key: String,
     pub default_model: Option<String>,
     pub catalog_sync_enabled: bool,
-    /// See [`crate::resolver::CustomEndpoint::public_only`]: its `/models` is fetched
-    /// through [`crate::public_only_client`].
-    pub public_only: bool,
 }
 
 /// The raw `custom_providers` columns the sweeps read.
@@ -55,17 +51,7 @@ type CustomProviderRow = (
     String,
     Option<String>,
     bool,
-    bool,
 );
-
-/// The `custom_providers` columns the sweeps read, in [`CustomProviderRow`] order.
-fn custom_provider_cols() -> String {
-    format!(
-        "label, base_url, kind, api_version, encrypted_api_key, default_model, \
-         catalog_sync_enabled, {}",
-        crate::resolver::PUBLIC_ONLY_SQL
-    )
-}
 
 fn row_to_entry(row: CustomProviderRow) -> Option<CustomProviderEntry> {
     let (
@@ -76,7 +62,6 @@ fn row_to_entry(row: CustomProviderRow) -> Option<CustomProviderEntry> {
         encrypted_api_key,
         default_model,
         catalog_sync_enabled,
-        public_only,
     ) = row;
     match SecretsCrypto::for_platform_settings().decrypt(&encrypted_api_key) {
         Ok(api_key) => Some(CustomProviderEntry {
@@ -86,7 +71,6 @@ fn row_to_entry(row: CustomProviderRow) -> Option<CustomProviderEntry> {
             api_key,
             default_model,
             catalog_sync_enabled,
-            public_only,
         }),
         Err(e) => {
             tracing::warn!(
@@ -102,10 +86,11 @@ fn row_to_entry(row: CustomProviderRow) -> Option<CustomProviderEntry> {
 /// Load every active custom provider (keys decrypted). Fail-soft: a DB error yields
 /// an empty list so the built-in sweep still runs.
 pub(crate) async fn load_custom_providers(db: &PgPool) -> Vec<CustomProviderEntry> {
-    let rows: Vec<CustomProviderRow> = match sqlx::query_as(&format!(
-        "SELECT {} FROM custom_providers WHERE deleted_at IS NULL",
-        custom_provider_cols()
-    ))
+    let rows: Vec<CustomProviderRow> = match sqlx::query_as(
+        "SELECT label, base_url, kind, api_version, encrypted_api_key, default_model, \
+                catalog_sync_enabled \
+         FROM custom_providers WHERE deleted_at IS NULL",
+    )
     .fetch_all(db)
     .await
     {
@@ -126,10 +111,11 @@ async fn load_custom_provider(
     db: &PgPool,
     label: &str,
 ) -> Result<Option<CustomProviderEntry>, sqlx::Error> {
-    let row: Option<CustomProviderRow> = sqlx::query_as(&format!(
-        "SELECT {} FROM custom_providers WHERE label = $1 AND deleted_at IS NULL",
-        custom_provider_cols()
-    ))
+    let row: Option<CustomProviderRow> = sqlx::query_as(
+        "SELECT label, base_url, kind, api_version, encrypted_api_key, default_model, \
+                catalog_sync_enabled \
+         FROM custom_providers WHERE label = $1 AND deleted_at IS NULL",
+    )
     .bind(label)
     .fetch_optional(db)
     .await?;
@@ -217,11 +203,14 @@ pub(crate) fn listable_providers(
     out
 }
 
-/// Both the OpenAI-compatible and Anthropic list endpoints answer
-/// `{"data": [{"id": "<model>", …}, …]}`.
-fn parse_models_response(body: &serde_json::Value) -> HashSet<String> {
+/// The model IDs of an OpenAI-compatible `/models` body, in listing order. Most servers
+/// (OpenAI, Anthropic, DeepSeek, Novita, …) answer `{"data": [{"id": "<model>", …}, …]}`;
+/// Together answers the same objects as a bare top-level array. Anything else — no list,
+/// or entries without a string `id` — contributes nothing.
+pub fn model_ids(body: &serde_json::Value) -> Vec<String> {
     body.get("data")
-        .and_then(|d| d.as_array())
+        .unwrap_or(body)
+        .as_array()
         .map(|arr| {
             arr.iter()
                 .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(str::to_string))
@@ -230,109 +219,8 @@ fn parse_models_response(body: &serde_json::Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Name fragments of Gemini models that list `generateContent` but are not chat
-/// models (speech, image generation, embeddings, live audio, computer use).
-const GEMINI_NON_CHAT_MARKERS: &[&str] = &[
-    "-tts",
-    "-image",
-    "imagen",
-    "embedding",
-    "-live",
-    "native-audio",
-    "computer-use",
-    "aqa",
-];
-
-/// One page of Gemini `ListModels`:
-/// `{"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent", …]}], "nextPageToken": "…"}`.
-/// Keeps chat-capable Gemini models only (`generateContent`, `gemini-` prefix, no
-/// non-chat marker) with the `models/` prefix stripped. Returns the next page token.
-fn parse_gemini_models(body: &serde_json::Value) -> (HashSet<String>, Option<String>) {
-    let models: HashSet<String> = body
-        .get("models")
-        .and_then(|m| m.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter(|m| {
-                    m.get("supportedGenerationMethods")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|methods| {
-                            methods
-                                .iter()
-                                .any(|x| x.as_str() == Some("generateContent"))
-                        })
-                })
-                .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
-                .map(|name| name.strip_prefix("models/").unwrap_or(name))
-                .filter(|name| {
-                    name.starts_with("gemini-")
-                        && !GEMINI_NON_CHAT_MARKERS
-                            .iter()
-                            .any(|mark| name.contains(mark))
-                })
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let next: Option<String> = body
-        .get("nextPageToken")
-        .and_then(|t| t.as_str())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
-    (models, next)
-}
-
-/// Upper bound on `ListModels` pages so a looping token can't stall the sync.
-const GEMINI_MAX_PAGES: usize = 20;
-
-/// Fetch every page of Gemini `ListModels` with `api_key`. `None` on any failure —
-/// callers keep existing rows. `pub` so the server can list models for a user's own
-/// key (BYOK on planes without a platform Gemini key).
-pub async fn fetch_gemini_models(
-    http: &reqwest::Client,
-    base: &str,
-    api_key: &str,
-) -> Option<HashSet<String>> {
-    let url = format!("{}/models", base.trim_end_matches('/'));
-    let mut all: HashSet<String> = HashSet::new();
-    let mut page_token: Option<String> = None;
-    for _ in 0..GEMINI_MAX_PAGES {
-        let mut req = http
-            .get(&url)
-            .timeout(FETCH_TIMEOUT)
-            .header("x-goog-api-key", api_key)
-            .query(&[("pageSize", "1000")]);
-        if let Some(token) = &page_token {
-            req = req.query(&[("pageToken", token.as_str())]);
-        }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(
-                    target: "nasiko::llm_router::catalog",
-                    provider = "gemini", error = %e,
-                    "model catalog sync: ListModels fetch failed — keeping existing rows"
-                );
-                return None;
-            }
-        };
-        if !resp.status().is_success() {
-            tracing::warn!(
-                target: "nasiko::llm_router::catalog",
-                provider = "gemini", status = %resp.status(),
-                "model catalog sync: ListModels returned non-success — keeping existing rows"
-            );
-            return None;
-        }
-        let body: serde_json::Value = resp.json().await.ok()?;
-        let (models, next) = parse_gemini_models(&body);
-        all.extend(models);
-        match next {
-            Some(token) => page_token = Some(token),
-            None => return Some(all),
-        }
-    }
-    Some(all)
+fn parse_models_response(body: &serde_json::Value) -> HashSet<String> {
+    model_ids(body).into_iter().collect()
 }
 
 /// Parse the Bedrock control-plane `ListFoundationModels` response:
@@ -533,13 +421,6 @@ async fn sync_and_record(
     http: &reqwest::Client,
     entry: &CustomProviderEntry,
 ) -> Result<usize, sqlx::Error> {
-    let guarded;
-    let http = if entry.public_only {
-        guarded = crate::public_only_client();
-        &guarded
-    } else {
-        http
-    };
     match fetch_and_sync(
         db,
         http,
@@ -613,26 +494,6 @@ pub async fn sync_once(db: &PgPool, http: &reqwest::Client, cfg: &GatewayConfig)
             ),
         }
     }
-    // Gemini: its own ListModels shape and credential header.
-    if !cfg.platform_gemini_api_key.is_empty() {
-        match fetch_gemini_models(http, &cfg.gemini_api_base, &cfg.platform_gemini_api_key).await {
-            Some(models) if !models.is_empty() => {
-                match sync_provider(db, "gemini", &models).await {
-                    Ok(()) => synced += 1,
-                    Err(e) => tracing::warn!(
-                        target: "nasiko::llm_router::catalog",
-                        provider = "gemini", error = %e, "model catalog sync: DB write failed"
-                    ),
-                }
-            }
-            Some(_) => tracing::warn!(
-                target: "nasiko::llm_router::catalog",
-                provider = "gemini",
-                "model catalog sync: provider listed zero models — keeping existing rows"
-            ),
-            None => {} // already logged by fetch_gemini_models
-        }
-    }
     // Custom providers: sync + record health + default_model check.
     for c in load_custom_providers(db).await {
         if !c.catalog_sync_enabled {
@@ -696,38 +557,63 @@ mod tests {
     }
 
     #[test]
-    fn parses_gemini_list_models_keeping_chat_models_only() {
-        let body = serde_json::json!({
-            "models": [
-                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent", "countTokens"]},
-                {"name": "models/gemini-4-argon", "supportedGenerationMethods": ["generateContent"]},
-                {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
-                {"name": "models/gemini-2.5-flash-image", "supportedGenerationMethods": ["generateContent"]},
-                {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
-                {"name": "models/gemma-4-26b-a4b-it", "supportedGenerationMethods": ["generateContent"]},
-                {"name": "models/gemini-x", "supportedGenerationMethods": ["countTokens"]}
-            ],
-            "nextPageToken": "abc"
-        });
-        let (models, next) = parse_gemini_models(&body);
-        let mut got: Vec<String> = models.into_iter().collect();
-        got.sort();
-        assert_eq!(got, vec!["gemini-2.5-flash", "gemini-4-argon"]);
-        assert_eq!(next.as_deref(), Some("abc"));
-    }
-
-    #[test]
-    fn gemini_last_page_has_no_token() {
-        let (models, next) =
-            parse_gemini_models(&serde_json::json!({"models": [], "nextPageToken": ""}));
-        assert!(models.is_empty());
-        assert!(next.is_none());
-    }
-
-    #[test]
     fn parse_garbage_yields_empty_set() {
         assert!(parse_models_response(&serde_json::json!({"nope": 1})).is_empty());
         assert!(parse_models_response(&serde_json::json!(null)).is_empty());
+    }
+
+    /// Together answers `GET /models` with the model objects as a bare top-level array,
+    /// not wrapped in `{"data": …}`; entries are trimmed from the live listing, and its
+    /// non-chat entries (embedding, image) carry the same `id`.
+    fn together_bare_array_body() -> serde_json::Value {
+        serde_json::json!([
+            {"id": "deepseek-ai/DeepSeek-V4.1-Flash", "object": "model", "type": "chat",
+             "display_name": "DeepSeek V4.1 Flash", "context_length": 1048576},
+            {"id": "BAAI/bge-base-en-v1.5", "object": "model", "type": "embedding",
+             "display_name": "BAAI-Bge-Base-1.5", "context_length": 512},
+            {"id": "black-forest-labs/FLUX.1-kontext-pro", "object": "model", "type": "image",
+             "display_name": "FLUX.1 Kontext [pro]", "context_length": 0}
+        ])
+    }
+
+    #[test]
+    fn parses_bare_array_list_shape() {
+        let models = parse_models_response(&together_bare_array_body());
+        assert_eq!(models.len(), 3);
+        assert!(models.contains("deepseek-ai/DeepSeek-V4.1-Flash"));
+        assert!(models.contains("BAAI/bge-base-en-v1.5"));
+        assert!(models.contains("black-forest-labs/FLUX.1-kontext-pro"));
+    }
+
+    #[test]
+    fn model_ids_keep_listing_order_in_both_shapes() {
+        let ids = ["z-model", "a-model", "m-model"];
+        let entries: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+        let enveloped = serde_json::json!({"data": entries});
+        let bare = serde_json::json!(entries);
+        assert_eq!(model_ids(&enveloped), ids);
+        assert_eq!(model_ids(&bare), ids);
+    }
+
+    #[test]
+    fn parse_unusable_list_bodies_yield_empty_set() {
+        for body in [
+            serde_json::json!([]),
+            serde_json::json!([1, "x", {"nope": 1}, {"id": 7}]),
+            serde_json::json!({"data": null}),
+            serde_json::json!({"data": {"id": "not-a-list"}}),
+            serde_json::json!("deepseek-v4-pro"),
+        ] {
+            assert!(parse_models_response(&body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn parse_skips_entries_without_a_string_id() {
+        let body = serde_json::json!([{"id": "a"}, {"nope": 1}, {"id": 7}, {"id": "b"}]);
+        let models = parse_models_response(&body);
+        assert_eq!(models.len(), 2);
+        assert!(models.contains("a") && models.contains("b"));
     }
 
     fn entry(label: &str, sync_enabled: bool) -> CustomProviderEntry {
@@ -738,7 +624,6 @@ mod tests {
             api_key: format!("sk-{label}"),
             default_model: Some("m".into()),
             catalog_sync_enabled: sync_enabled,
-            public_only: false,
         }
     }
 
