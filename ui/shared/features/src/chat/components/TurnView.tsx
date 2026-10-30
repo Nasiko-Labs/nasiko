@@ -1,11 +1,10 @@
 /**
- * One turn, top to bottom (plan §7.4, DS1): user message → saved replies and answered requests →
- * pending request → reply → file chips → activity → footer (Copy · usage · View trace) → notices.
- * Each notice has one primary action.
+ * One turn, top to bottom (plan §7.4, DS1): user message → pending request → reply → file chips
+ * → activity → footer (Copy · usage · View trace) → notices. Each notice has one primary action.
  * The transcript is a plain region: nothing here is a live region; StatusAnnouncer speaks (§8.1).
  */
 import { ChevronDown, ChevronUp, FileDown, Loader2, Wrench } from 'lucide-react'
-import { memo, useEffect, useId, useState } from 'react'
+import { memo, useId, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { apiUrl } from '@nasiko/data-access/client'
@@ -20,24 +19,14 @@ import { splitStopped } from '../normalize'
 import type { DisplayTurn, ReplyStatus } from '../turnModel'
 import { isLivePhase, type LiveTurn } from '../turnRegistry'
 import { tuning } from '../tuning'
-import { MessageAttachments } from './Attachments'
 import type { ChatMessage, FilePart, HitlDto } from '../types'
 import { Markdown } from './Markdown'
 import { KnownEmpty, RoutedLive, RoutedSavedReply, type RoutedContext } from './RoutedTurn'
-import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
+import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
 import { RequestCard, type RequestActions } from './RequestCard'
-import { CodingActivity } from './CodingActivity'
-import {
-  codingApprovalFor,
-  hasCodingContent,
-  type CodingApprovalView,
-  type CodingState,
-} from '../codingEvents'
-import { rememberCoding, useRecalledCoding } from '../codingMemory'
-import { ReplyConnect } from './AgentApps'
 import { useNow } from '../hooks'
 
 export interface TurnHandlers {
@@ -157,7 +146,15 @@ function Waiting({
   const now = useNow(1000, fixed)
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
   const label = live.phase === 'creating' ? copy.phaseStarting : copy.phaseWaiting(agentName)
-  return <WaitingLine label={label} secs={secs} />
+  return (
+    <div className="flex items-center gap-2 text-sm text-muted-foreground">
+      <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> {label}
+      {secs * 1000 >= tuning.SLOW_MS ? (
+        <span className="tabular-nums">{copy.elapsed(secs)}</span>
+      ) : null}
+      {secs * 1000 >= tuning.LONG_MS ? <span>{copy.phaseStillWorking}</span> : null}
+    </div>
+  )
 }
 
 /**
@@ -239,14 +236,11 @@ function PendingRequests({
   agentName,
   actions,
   focusRequestId,
-  codingFor,
 }: {
   requests: HitlDto[]
   agentName: (r: HitlDto) => string
   actions: RequestActions
   focusRequestId?: string
-  /** A harness session's approval joined to its call, by request id, when the live stream has it. */
-  codingFor?: (id: string) => CodingApprovalView | undefined
 }) {
   const [index, setIndex] = useState(0)
   // A Waiting row asked for this request (v1c E5): the pager shows it.
@@ -295,7 +289,6 @@ function PendingRequests({
         agentName={agentName(r)}
         actions={actions}
         label={requests.length > 1 ? copy.request.pager(i + 1, requests.length) : undefined}
-        coding={codingFor?.(r.id)}
       />
     </div>
   )
@@ -334,33 +327,12 @@ function TurnViewBody({
   const live = turn.live
   const liveNow = live ? isLivePhase(live.phase) : false
   const userText = turn.user?.content ?? live?.userText ?? ''
-  // The saved row once history has it (hydrated from `chat_message_files` by `list_messages`),
-  // the live turn's own parts until then — so an attachment shows from the moment it is sent.
-  const userFiles = turn.user
-    ? Array.isArray(turn.user.file_parts)
-      ? turn.user.file_parts
-      : []
-    : (live?.userFiles ?? [])
   const saved: ChatMessage[] = turn.replies
   const pending = turn.requests.filter((r) => r.status === 'pending')
   const liveRequest = live?.state.request
   const liveFrame =
     liveRequest && !turn.requests.some((r) => r.id === liveRequest.id) ? liveRequest : undefined
   const liveText = live ? replyText(live.state) : ''
-  // A harness session's approval joined to the call it is about, from the live stream (`codingEvents.ts`).
-  const codingFor = (requestId: string): CodingApprovalView | undefined =>
-    (live && codingApprovalFor(live.state.coding, requestId)) || undefined
-  // What a harness turn did: from the live stream, and kept in memory once the registry forgets the turn (the
-  // reply is saved) so the tool list, changed files and summary stay after it. Keyed by the turn's saved user message.
-  const liveCoding = live?.state.coding
-  const userMessageId = turn.user?.id
-  const remembered = useRecalledCoding(userMessageId)
-  useEffect(() => {
-    if (userMessageId && liveCoding && hasCodingContent(liveCoding))
-      rememberCoding(userMessageId, liveCoding)
-  }, [userMessageId, liveCoding])
-  const coding: CodingState | undefined =
-    liveCoding && hasCodingContent(liveCoding) ? liveCoding : remembered
   const liveUsage = live ? usageFromMeta(live.state.usage) : null
   // no_reply has nothing to show but its notice (E5), which lives in this block too.
   const showLive =
@@ -381,7 +353,7 @@ function TurnViewBody({
     !saved.length &&
     !!turn.user &&
     routed.endFor(turn.user.id)?.kind === 'empty'
-  // A routed request is asked by the agent Open Runtime called (its execution's agent), not Open Runtime.
+  // A routed request is asked by the agent OpenRuntime called (its execution's agent), not OpenRuntime.
   const requestAgent = (r: HitlDto) => {
     const a =
       routed && r.execution.agent_id
@@ -411,16 +383,10 @@ function TurnViewBody({
     key?: string,
   ) => {
     const refusal = refusalOf(error, chatRefusal)
-    // Run again would be refused the same way and the agent did nothing wrong: there is only the why to read, unless
-    // the refusal says the agent just wasn't ready yet.
-    const { actions, links } = refusal?.retry
-      ? {
-          actions: [{ label: copy.retry, onClick: handlers.runAgain, primary: true }],
-          links: undefined,
-        }
-      : refusal
-        ? { actions: [], links: undefined }
-        : errorActions(error, text, agentId, handlers)
+    // Run again would be refused the same way and the agent did nothing wrong: there is only the why to read.
+    const { actions, links } = refusal
+      ? { actions: [], links: undefined }
+      : errorActions(error, text, agentId, handlers)
     return (
       <ErrorNotice
         key={key}
@@ -466,14 +432,10 @@ function TurnViewBody({
       {turn.boundary ? (
         <div className="text-center text-xs text-muted-foreground">{copy.earlierMessages}</div>
       ) : null}
-      {userText || userFiles.length ? (
+      {userText ? (
         <div className="flex justify-end">
-          <div className="max-w-[85%] space-y-2 rounded-lg bg-muted px-3 py-2 text-sm whitespace-pre-wrap">
+          <div className="max-w-[85%] rounded-lg bg-muted px-3 py-2 text-sm whitespace-pre-wrap">
             {userText}
-            <MessageAttachments
-              files={userFiles}
-              pending={!turn.user && !!live?.userFilesPending}
-            />
             {(live?.phase === 'error' || live?.phase === 'not_started') &&
             live.error?.certainty === 'not-dispatched' ? (
               <div className="mt-1 text-xs text-destructive">{copy.notSent}</div>
@@ -482,7 +444,21 @@ function TurnViewBody({
         </div>
       ) : null}
 
-      {coding ? <CodingActivity coding={coding} turnOver={!liveNow} /> : null}
+      <PendingRequests
+        requests={pending}
+        agentName={requestAgent}
+        actions={handlers.requests}
+        focusRequestId={focusRequestId}
+      />
+      {/* A request history doesn't have yet; Go to request targets the first card only. */}
+      {liveFrame ? (
+        <RequestCard
+          id={`request-${liveFrame.id}`}
+          frame={liveFrame}
+          agentName={frameAgent}
+          actions={handlers.requests}
+        />
+      ) : null}
 
       {/* Replies and answered requests in the order they happened: a receipt sits where its
           question was asked, before the reply it unlocked (§6.8). */}
@@ -534,9 +510,6 @@ function TurnViewBody({
               <p className="text-xs text-muted-foreground">{copy.receivingStopped}</p>
             ) : null}
             <FileChips files={Array.isArray(m.file_parts) ? m.file_parts : []} />
-            {latest && agentId && m.role === 'assistant' ? (
-              <ReplyConnect agentId={agentId} text={text} />
-            ) : null}
             {(() => {
               const steps = handlers.stepsFor?.(m.id)
               return steps?.length ? <StepChips steps={steps} live={false} /> : null
@@ -570,25 +543,6 @@ function TurnViewBody({
           </div>
         )
       })}
-
-      {/* After what was already answered: an agent that asks again asks after its last answer. */}
-      <PendingRequests
-        requests={pending}
-        agentName={requestAgent}
-        actions={handlers.requests}
-        focusRequestId={focusRequestId}
-        codingFor={codingFor}
-      />
-      {/* A request history doesn't have yet; Go to request targets the first card only. */}
-      {liveFrame ? (
-        <RequestCard
-          id={`request-${liveFrame.id}`}
-          frame={liveFrame}
-          agentName={frameAgent}
-          actions={handlers.requests}
-          coding={codingFor(liveFrame.id)}
-        />
-      ) : null}
 
       {showLive && live ? (
         <div className="space-y-2">

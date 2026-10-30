@@ -1,13 +1,12 @@
 // The shared composites (plan §8 Phase 1), one story each. Every story runs as a browser test with axe
 // (`npm run test:stories`), in light and dark.
 import type { Meta, StoryObj } from '@storybook/react-vite'
-import { Bot, Database, ListChecks, Scale } from 'lucide-react'
+import { Bot } from 'lucide-react'
 import { useState } from 'react'
 import { expect, userEvent, within } from 'storybook/test'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
 import { ApiError } from '@nasiko/data-access/client'
-import type { Preset } from '@nasiko/ui/lib/search'
 import { CopyButton } from './copy-button'
 import { DataTable, type DataTableColumn } from './data-table'
 import { Delta } from './delta'
@@ -19,7 +18,6 @@ import { PrevNext } from './prev-next'
 import { Panel, PanelEmpty, PanelError, PanelSkeleton } from './panel'
 import { SearchInput } from './search-input'
 import { EmptyState, StateCard } from './state-card'
-import { Stepper } from './stepper'
 import { TimeControl } from './time-control'
 
 const meta: Meta = { title: 'Shared/Composites' }
@@ -174,12 +172,12 @@ export const Table: Story = {
 }
 
 function ControlsDemo() {
-  const [time, setTime] = useState<{ preset: Preset; from?: string; to?: string }>({
-    preset: '30d',
-  })
+  const [preset, setPreset] = useState<'24h' | '7d' | '30d' | 'mtd' | 'last-month' | 'custom'>(
+    '30d',
+  )
   return (
     <div className="flex flex-col gap-3">
-      <TimeControl {...time} today="2026-09-26" onChange={setTime} />
+      <TimeControl preset={preset} today="2026-09-26" onChange={(n) => setPreset(n.preset)} />
       <SearchInput aria-label="Filter agents" placeholder="Filter agents" />
       <span className="text-sm">
         Session id{' '}
@@ -206,37 +204,4 @@ export const PrevNextSteps: Story = {
       />
     </div>
   ),
-}
-
-// Next moves the current step on; the ones before it are checked.
-function StepperDemo() {
-  const [active, setActive] = useState(1)
-  const steps = [
-    { title: 'Pick sessions', icon: ListChecks, detail: '3 selected' },
-    { title: 'Build tasks and pick models', icon: Database, detail: 'About 10 min per session' },
-    { title: 'Results', icon: Scale, detail: 'Models compared on the same tasks' },
-  ]
-  return (
-    <div className="flex flex-col gap-6">
-      <Stepper label="Demo steps" steps={steps} active={active} />
-      <Button
-        className="self-end"
-        onClick={() => setActive((a) => Math.min(a + 1, steps.length - 1))}
-      >
-        Next
-      </Button>
-    </div>
-  )
-}
-
-export const StepperSteps: Story = {
-  render: () => <StepperDemo />,
-  play: async ({ canvasElement }) => {
-    const c = within(canvasElement)
-    const current = () =>
-      c.getAllByRole('listitem').find((li) => li.getAttribute('aria-current') === 'step')
-    await expect(current()).toHaveTextContent('Build tasks and pick models')
-    await userEvent.click(c.getByRole('button', { name: 'Next' }))
-    await expect(current()).toHaveTextContent('Results')
-  },
 }

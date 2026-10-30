@@ -81,6 +81,21 @@ describe('sign-in', () => {
     expect(got).toEqual([])
   })
 
+  it('a disabled account gets the same message as a wrong password', async () => {
+    configureMocks({ loggedIn: false })
+    const user = userEvent.setup()
+    server.use(
+      http.post('/api/auth/login', () =>
+        HttpResponse.json({ error: 'account disabled' }, { status: 401 }),
+      ),
+    )
+    renderApp('/login')
+    await user.type(await screen.findByLabelText('Username'), 'riley')
+    await user.type(screen.getByLabelText('Password'), 'x')
+    await user.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(await screen.findByText('Wrong username or password.')).toBeTruthy()
+  })
+
   it('bumps the sign-in generation; a failed sign-in does not', async () => {
     server.use(
       http.post(
@@ -313,12 +328,13 @@ describe('layout', () => {
     const panel = screen.getByTestId('login-showcase')
     expect(panel).toHaveAttribute('aria-hidden', 'true')
     expect(panel).toHaveClass('hidden', 'md:flex')
-    // The showcase leads the DOM (left column), the form follows; the form's lockup is the one named logo (the
-    // showcase's sits under its aria-hidden).
+    // The showcase leads the DOM (left column), the form follows; the form's lockup is the one named logo (the mark on
+    // the showcase's top plate is decorative).
     const form = screen.getByLabelText('Username').closest('form')!
     expect(panel.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(panel.querySelector('svg[role="img"]')).toBeNull()
     expect(panel.querySelector('svg')).not.toBeNull()
-    expect(screen.getAllByRole('img', { name: 'Nasiko' })).toHaveLength(1)
+    expect(screen.getByRole('img', { name: 'Nasiko' })).toBeInTheDocument()
   })
 
   it('offers no password reset or remember-me the server cannot honour', async () => {

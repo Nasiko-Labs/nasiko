@@ -35,13 +35,8 @@ pub fn load() -> Result<Config> {
     }
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "{} is not valid JSON ({e}) — fix or delete it, then run: {} connect <url>",
-            path.display(),
-            crate::commands::local_agents::cli_name()
-        )
-    })
+    let config: Config = serde_json::from_str(&content)?;
+    Ok(config)
 }
 
 pub fn save(config: &Config) -> Result<()> {
@@ -66,51 +61,9 @@ pub fn save(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// The control plane a fresh install talks to until another is connected, baked in at build
-/// time from `NASIKO_CLOUD_URL`. The published release sets it to the hosted Free plane
-/// (`just release-cli-oss`); a build from source leaves it unset, so that binary points at
-/// nothing until `connect`. `NASIKO_CLOUD_URL` at run time overrides it either way.
-const BUILT_IN_CLOUD_URL: Option<&str> = option_env!("NASIKO_CLOUD_URL");
-
-/// The name the default control plane is saved under.
-pub const DEFAULT_CLOUD_NAME: &str = "nasiko";
-
-static DEFAULT_CLOUD_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Lets [`active_cluster`] fall back to the default control plane, when there is one. The
-/// `nasiko` binary turns it on at startup; a CLI built on this library (an admin CLI, say)
-/// leaves it off and keeps the "no active cluster" error.
-pub fn enable_default_cloud() {
-    DEFAULT_CLOUD_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// `NASIKO_CLOUD_URL` from the environment, else the one built in; `None` when neither is set.
-fn default_cloud_url() -> Option<String> {
-    let runtime = std::env::var("NASIKO_CLOUD_URL").ok();
-    [runtime.as_deref(), BUILT_IN_CLOUD_URL]
-        .into_iter()
-        .flatten()
-        .map(|url| url.trim().trim_end_matches('/'))
-        .find(|url| !url.is_empty())
-        .map(str::to_string)
-}
-
 /// Get the active cluster entry.
-///
-/// With [`enable_default_cloud`] and a default control plane, a config with no control plane
-/// at all — a fresh install — is pointed at the default and saved, so the first command works
-/// without a `connect`. Once any control plane is saved, nothing is chosen on the user's behalf.
 pub fn active_cluster() -> Result<(String, ClusterEntry)> {
-    let mut config = load()?;
-    if config.active.is_none()
-        && config.clusters.is_empty()
-        && DEFAULT_CLOUD_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some(url) = default_cloud_url()
-    {
-        connect(DEFAULT_CLOUD_NAME, &url)?;
-        config = load()?;
-    }
+    let config = load()?;
     let name = config.active.ok_or_else(|| {
         // One plain line: callers wrap this error into their own messages and some print it to
         // stdout, so it must carry no line breaks or color codes. No `up` hint either: the error
@@ -123,7 +76,7 @@ pub fn active_cluster() -> Result<(String, ClusterEntry)> {
     let entry = config
         .clusters
         .get(&name)
-        .ok_or_else(|| missing_active_cluster(&name))?
+        .ok_or_else(|| anyhow::anyhow!("cluster '{}' not found in config", name))?
         .clone();
     Ok((name, entry))
 }
@@ -132,46 +85,6 @@ pub fn active_cluster() -> Result<(String, ClusterEntry)> {
 pub fn active_url() -> Result<String> {
     let (_, entry) = active_cluster()?;
     Ok(entry.url)
-}
-
-/// Whether `endpoint` is on the active control plane, the only place its token may go: the same
-/// scheme, host and port, at or under its path. A text-prefix test is not enough:
-/// `https://cp.example.com.evil.tld/` and `https://cp.example.com@evil.tld/` both begin with
-/// `https://cp.example.com`.
-pub fn is_active_server(endpoint: &str) -> bool {
-    active_url()
-        .ok()
-        .is_some_and(|base| same_server(endpoint, &base))
-}
-
-fn same_server(endpoint: &str, base: &str) -> bool {
-    use ureq::http::Uri;
-    // Scheme, host and port; none for a URL with credentials in it (`user@host`), whose real host
-    // is easy to misread.
-    fn origin(uri: &Uri) -> Option<(String, String, u16)> {
-        let authority = uri.authority()?;
-        if authority.as_str().contains('@') {
-            return None;
-        }
-        let scheme = uri.scheme_str()?.to_ascii_lowercase();
-        let port = match (uri.port_u16(), scheme.as_str()) {
-            (Some(port), _) => port,
-            (None, "https") => 443,
-            (None, "http") => 80,
-            _ => return None,
-        };
-        Some((scheme, authority.host().to_ascii_lowercase(), port))
-    }
-    let (Ok(endpoint), Ok(base)) = (endpoint.parse::<Uri>(), base.parse::<Uri>()) else {
-        return false;
-    };
-    match (origin(&endpoint), origin(&base)) {
-        (Some(e), Some(b)) if e == b => {}
-        _ => return false,
-    }
-    let base_path = base.path().trim_end_matches('/');
-    let path = endpoint.path();
-    base_path.is_empty() || path == base_path || path.starts_with(&format!("{base_path}/"))
 }
 
 /// Get the active cluster's token (if logged in).
@@ -287,31 +200,17 @@ pub fn connect(name: &str, url: &str) -> Result<()> {
     save(&config)
 }
 
-/// The active cluster names an entry the config file does not have (hand-edited, or removed).
-/// One plain line, like the other active-cluster errors.
-fn missing_active_cluster(name: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "active cluster '{name}' is not in {} — run: {} connect <url>, or {} use <name>",
-        config_path().display(),
-        crate::commands::local_agents::cli_name(),
-        crate::commands::local_agents::cli_name()
-    )
-}
-
-/// Save username + token for the active cluster after login. Fails rather than reporting a
-/// sign-in that saved nothing when the active cluster has no entry.
+/// Save username + token for the active cluster after login.
 pub fn save_login(username: &str, token: &str) -> Result<()> {
     let mut config = load()?;
     let name = config
         .active
         .clone()
         .ok_or_else(|| anyhow::anyhow!("no active cluster"))?;
-    let entry = config
-        .clusters
-        .get_mut(&name)
-        .ok_or_else(|| missing_active_cluster(&name))?;
-    entry.username = Some(username.to_string());
-    entry.token = Some(token.to_string());
+    if let Some(entry) = config.clusters.get_mut(&name) {
+        entry.username = Some(username.to_string());
+        entry.token = Some(token.to_string());
+    }
     save(&config)
 }
 
@@ -368,42 +267,6 @@ pub fn clear_registry_url() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_token_goes_only_to_the_active_server() {
-        let base = "https://free.app.nasiko.com";
-        for same in [
-            "https://free.app.nasiko.com",
-            "https://free.app.nasiko.com/",
-            "https://free.app.nasiko.com/api/orchestrator/a2a",
-            "https://FREE.app.nasiko.com:443/api/orchestrator/a2a",
-        ] {
-            assert!(same_server(same, base), "{same}");
-        }
-        for other in [
-            "https://free.app.nasiko.com.evil.tld/api/orchestrator/a2a",
-            "https://free.app.nasiko.com@evil.tld/api/orchestrator/a2a",
-            "https://user@free.app.nasiko.com/api/orchestrator/a2a",
-            "http://free.app.nasiko.com/api/orchestrator/a2a",
-            "https://free.app.nasiko.com:8443/api/orchestrator/a2a",
-            "https://evil.tld/https://free.app.nasiko.com",
-            "not a url",
-        ] {
-            assert!(!same_server(other, base), "{other}");
-        }
-    }
-
-    #[test]
-    fn a_server_under_a_path_keeps_its_token_under_that_path() {
-        let base = "http://127.0.0.1:8080/nasiko/";
-        assert!(same_server("http://127.0.0.1:8080/nasiko", base));
-        assert!(same_server("http://127.0.0.1:8080/nasiko/api/x", base));
-        assert!(!same_server(
-            "http://127.0.0.1:8080/nasiko-other/api/x",
-            base
-        ));
-        assert!(!same_server("http://127.0.0.1:8080/api/x", base));
-    }
 
     #[test]
     fn a_derived_name_never_replaces_another_control_plane() {

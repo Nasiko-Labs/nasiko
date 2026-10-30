@@ -47,8 +47,6 @@ export interface Service {
   connected: boolean
   /** A custom server someone else owns. */
   shared: boolean
-  /** Owned by the platform (a superuser); a shared server that isn't is community-made and unverified. */
-  official: boolean
   owner: string | null
   version: string | null
   status: ServerStatus | null
@@ -56,13 +54,6 @@ export interface Service {
 
 export const labelOf = (c: { name: string; display_name?: string | null }) =>
   c.display_name || c.name
-
-/**
- * A platform-run (`system`) server is on for every agent: the gateway adds it to each agent's enabled set
- * (`auto_enable`, `load_permission_context`) whatever the agent's access row says, so the agent list's
- * `enabled: false` for one is wrong. Workspace is the only one today.
- */
-export const isAlwaysOn = (c: { provider_type?: string }) => c.provider_type === 'system'
 
 /** Both kinds in one list, sorted by display name (legacy `#services`). */
 export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[]): Service[] {
@@ -78,7 +69,6 @@ export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[])
     toolCount: c.tool_count,
     connected: c.is_connected,
     shared,
-    official: c.official ?? false,
     owner: c.owner_username ?? null,
     version: c.version ?? null,
     status: serverStatus(c),
@@ -96,7 +86,6 @@ export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[])
       toolCount: t.tool_count,
       connected: t.is_connected,
       shared: false,
-      official: true,
       owner: null,
       version: null,
       status: null,
@@ -126,12 +115,6 @@ export function matchesQuery(s: Service, q: string): boolean {
   const term = q.trim().toLowerCase()
   if (!term) return true
   return [s.label, s.name, s.description ?? ''].join(' ').toLowerCase().includes(term)
-}
-
-/** A tool filter (a server's Overview, each server row on an agent): name or description, any case. */
-export function matchesTool(t: { name: string; description?: string | null }, q: string): boolean {
-  const term = q.trim().toLowerCase()
-  return !term || `${t.name} ${t.description ?? ''}`.toLowerCase().includes(term)
 }
 
 /** Custom servers only have a page; building and failed ones have no Connect (legacy card). */
@@ -168,20 +151,6 @@ export function nameFromFile(fileName: string): string {
     .slice(0, 128)
 }
 
-/** `oauth_send_resource`: Automatic leaves it to discovery (null), Always and Never force it on or off. */
-export const SEND_RESOURCES = ['auto', 'always', 'never'] as const
-export type SendResource = (typeof SEND_RESOURCES)[number]
-
-export function sendResourceValue(choice: SendResource): boolean | undefined {
-  if (choice === 'auto') return undefined
-  return choice === 'always'
-}
-
-export function sendResourceChoice(value: boolean | null | undefined): SendResource {
-  if (value == null) return 'auto'
-  return value ? 'always' : 'never'
-}
-
 export interface RegisterValues {
   name: string
   display_name: string
@@ -192,8 +161,6 @@ export interface RegisterValues {
   basic_password: string
   oauth_client_id: string
   oauth_client_secret: string
-  oauth_scopes: string
-  oauth_send_resource: SendResource
   url_param_name: string
   description: string
 }
@@ -203,44 +170,22 @@ const AUTH_FIELDS: Record<AuthType, (keyof RegisterValues)[]> = {
   none: [],
   bearer: ['credential_header_name'],
   basic: ['basic_username', 'basic_password'],
-  oauth2: ['oauth_client_id', 'oauth_client_secret', 'oauth_scopes', 'oauth_send_resource'],
+  oauth2: ['oauth_client_id', 'oauth_client_secret'],
   url_param: ['url_param_name'],
 }
 
 /** `CreateConnector`: required fields, then only non-empty optional ones for the chosen auth type (legacy). */
-export function registerBody(v: RegisterValues): Record<string, string | boolean> {
-  const body: Record<string, string | boolean> = {
+export function registerBody(v: RegisterValues): Record<string, string> {
+  const body: Record<string, string> = {
     name: v.name.trim(),
     url: v.url.trim(),
     auth_type: v.auth_type,
   }
   for (const key of ['display_name', 'description', ...AUTH_FIELDS[v.auth_type]] as const) {
-    if (key === 'oauth_send_resource') {
-      const send = sendResourceValue(v[key])
-      if (send !== undefined) body[key] = send
-      continue
-    }
     const value = v[key].trim()
     if (value) body[key] = value
   }
   return body
-}
-
-/**
- * The OAuth fields of an edit's PATCH: only those that changed. Cleared scopes send `""`, which the server reads as
- * "back to automatic". Automatic for the resource parameter is an explicit `null` (an omitted field means unchanged).
- */
-export function oauthPatch(
-  initial: { oauth_scopes: string; oauth_send_resource: SendResource },
-  v: { oauth_scopes: string; oauth_send_resource: SendResource },
-): Record<string, string | boolean | null> {
-  const patch: Record<string, string | boolean | null> = {}
-  const scopes = v.oauth_scopes.trim()
-  if (scopes !== initial.oauth_scopes) patch.oauth_scopes = scopes
-  if (v.oauth_send_resource !== initial.oauth_send_resource) {
-    patch.oauth_send_resource = sendResourceValue(v.oauth_send_resource) ?? null
-  }
-  return patch
 }
 
 export const authFields = (t: AuthType) => AUTH_FIELDS[t]

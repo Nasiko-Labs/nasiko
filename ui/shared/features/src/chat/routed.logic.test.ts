@@ -34,14 +34,7 @@ import { chatKind } from './format'
 import { disposeForHotReload } from './registry'
 import { chatSearchSchema, isAuto } from './search'
 import { dispatchBody } from './send'
-import {
-  CODING_PERMISSION_KIND,
-  isCodingApproval,
-  isTruncationMarker,
-  policyLimit,
-  POLICY_ENV,
-  TRUNCATION_PREFIX,
-} from './serverContract'
+import { isTruncationMarker, policyLimit, POLICY_ENV, TRUNCATION_PREFIX } from './serverContract'
 import { resolveAgentParam, resolveAskedAgent, resolveChatTarget } from './target'
 import { foldAgentName } from './agentName'
 import type { ChatSessionRow, HitlDto } from './types'
@@ -212,10 +205,9 @@ describe('dispatch body and errors (§2.2, §5.6)', () => {
       key: 'routedNoAgents',
       certainty: 'rejected-before-run',
     })
-    // An HTML error page is no reason: it is dropped, never shown.
     expect(dispatchError(502, '<html>', send)).toMatchObject({
       key: 'routedInternal',
-      serverDetail: undefined,
+      serverDetail: '<html>',
     })
     // Direct keeps v1a's mapping.
     expect(dispatchError(503, null)).toMatchObject({ key: 'noAgents' })
@@ -515,22 +507,10 @@ describe('server contract (§5.3, §5.6, NC-5)', () => {
       tokens: 'NASIKO_FLOW_MAX_TOKENS',
       timeout: 'NASIKO_FLOW_TIMEOUT_SECS',
     })
-    expect(policyCopy.stopped(policyCopy.fanOut)).toBe('Stopped by an Open Runtime limit: fan-out.')
+    expect(policyCopy.stopped(policyCopy.fanOut)).toBe('Stopped by an OpenRuntime limit: fan-out.')
     expect(policyCopy.raise(POLICY_ENV.fanOut!)).toBe(
       'Ask your admin to raise NASIKO_FLOW_MAX_FAN_OUT.',
     )
-  })
-
-  it('a coding agent approval is known by its row origin or by its question kind, nothing else', () => {
-    // A history row names its origin; a live frame has only the question.
-    expect(isCodingApproval('coding_agent', null)).toBe(true)
-    expect(isCodingApproval(undefined, { kind: CODING_PERMISSION_KIND })).toBe(true)
-    expect(isCodingApproval('coding_agent', { tool_name: 'bash' } as { kind?: unknown })).toBe(true)
-    // An MCP tool approval, a framework agent's pause and a frame with nothing to go on are not.
-    expect(isCodingApproval('mcp_tool', { kind: undefined })).toBe(false)
-    expect(isCodingApproval('direct_chat', { kind: 'input_required' })).toBe(false)
-    expect(isCodingApproval(undefined, null)).toBe(false)
-    expect(isCodingApproval(undefined, undefined)).toBe(false)
   })
 })
 

@@ -74,8 +74,7 @@ const MORE: KpiDef[] = [
   },
   {
     label: 'Active agents',
-    value: (d) =>
-      `${fmtInt(d.kpis.active_agents.current)} of ${fmtInt(d.summary.total_agents)} you can use`,
+    value: (d) => `${fmtInt(d.kpis.active_agents.current)} of ${fmtInt(d.summary.total_agents)}`,
     kpi: (d) => d.kpis.active_agents,
     polarity: POLARITY.agents,
   },

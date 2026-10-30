@@ -8,8 +8,6 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState, type HistoryState } from '@tanstack/react-router'
 import { Bot, MoreHorizontal } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import type { ParkedWords } from '@nasiko/app-core/edition/edition'
-import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
   DropdownMenu,
@@ -67,28 +65,24 @@ import { MINE_TABS, type DeletedNote, type MineSearch } from './search'
 import {
   actionsFor,
   displayStatus,
-  isExternal,
   isHarness,
   STATUS,
   TAB_STATUSES,
   type DisplayStatus,
 } from './status'
 import type { Agent } from './types'
-import { shownStatus } from './watch'
 
 type Tab = (typeof MINE_TABS)[number]
 
 /** Columns shown from 640 px; below it the row's summary line carries them. */
 const WIDE = 'hidden sm:table-cell'
 
-const tabLabel = (t: Tab, parked: ParkedWords | null) =>
+const tabLabel = (t: Tab) =>
   t === 'all'
     ? copy.tabAll
     : t === 'harnesses'
       ? copy.tabHarnesses
-      : t === 'parked' && parked
-        ? parked.tab
-        : STATUS[t as DisplayStatus].label
+      : STATUS[t as DisplayStatus].label
 
 export function MyAgentsPage({
   search,
@@ -99,8 +93,6 @@ export function MyAgentsPage({
 }) {
   const me = useQuery(meQuery).data
   const superuser = !!me?.is_superuser
-  // A layer whose plan meters compute names the Parked tab its own way (edition `useParkedWords`).
-  const parked = useSlots().useParkedWords()
   const owner = (superuser && search.owner) || me?.sub
   // Polling follows the watch store, and the page (not each row) steps them:
   // a row that leaves the visible tab or unmounts is still checked until its watch ends.
@@ -113,11 +105,7 @@ export function MyAgentsPage({
 
   const rows = useMemo(
     () =>
-      (q.data ?? []).map((a) => ({
-        a,
-        id: a.id,
-        display: displayStatus(a.status, isHarness(a), isExternal(a)),
-      })),
+      (q.data ?? []).map((a) => ({ a, id: a.id, display: displayStatus(a.status, isHarness(a)) })),
     [q.data],
   )
   const rowIds = rows.map((r) => r.id).join(',')
@@ -198,11 +186,9 @@ export function MyAgentsPage({
       {deletedNote}
       {rows.length === 0 ? (
         <>
-          <div data-tour="agents-empty">
-            <EmptyState icon={Bot} title={copy.noAgentsMine} action={<DeployAgentButton />}>
-              {copy.noAgentsMineHint}
-            </EmptyState>
-          </div>
+          <EmptyState icon={Bot} title={copy.noAgentsMine} action={<DeployAgentButton />}>
+            {copy.noAgentsMineHint}
+          </EmptyState>
           <div>
             <p className="mb-2 text-xs text-muted-foreground">{deployCopy.entry.orCli}</p>
             <FirstRunSteps />
@@ -212,7 +198,6 @@ export function MyAgentsPage({
         <>
           {attention.length ? (
             <section
-              data-tour="mine-needs"
               aria-label={copy.needsAttention}
               className="rounded-lg border border-warning/40 bg-warning/5"
             >
@@ -247,7 +232,7 @@ export function MyAgentsPage({
                 >
                   {(['all', ...TAB_STATUSES, 'harnesses'] as Tab[]).map((t) => (
                     <TabsTrigger key={t} value={t} aria-controls="your-agents-table">
-                      {tabLabel(t, parked)}{' '}
+                      {tabLabel(t)}{' '}
                       <span className="text-xs text-muted-foreground tabular-nums">{count(t)}</span>
                     </TabsTrigger>
                   ))}
@@ -310,7 +295,7 @@ export function MyAgentsPage({
             ) : (
               <EmptyState
                 icon={Bot}
-                title={copy.noAgentsInTab(tabLabel(tab, parked))}
+                title={copy.noAgentsInTab(tabLabel(tab))}
                 className="border-0"
                 action={
                   <Button size="sm" variant="outline" onClick={() => setSearch({ tab: undefined })}>
@@ -447,7 +432,6 @@ function AgentRow({
   linkState: () => HistoryState
 }) {
   const flow = useLifecycleFlow(agent.id)
-  const badge = shownStatus(display, flow.w.watch)
   const name = agent.display_name || agent.name
   const note = outcomeText(flow)
   const actions = actionsFor(display)
@@ -485,10 +469,10 @@ function AgentRow({
         </div>
       </TableCell>
       <TableCell>
-        {badge === 'attention' ? (
+        {display === 'attention' ? (
           <CrashReason agent={agent} />
         ) : (
-          <StatusBadge display={badge} raw={agent.status} />
+          <StatusBadge display={display} raw={agent.status} />
         )}
       </TableCell>
       <TableCell className={WIDE}>{agent.version}</TableCell>

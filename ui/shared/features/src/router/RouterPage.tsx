@@ -1,6 +1,6 @@
 /**
- * The LLM router page (plan §4). Order: title + "How routing works" → tabs: Your agents (then Shared with you, the
- * agents others own) · Your configs · Providers (`?tab=`, one at a time). The routing summary is the Agents table's own filter tabs, the only thing it filters. It shows configured routing and who pays, not observed calls (R-L5).
+ * The LLM router page (plan §4). Order: title + "How routing works" → tabs: Your agents · Your configs · Providers
+ * (`?tab=`, one at a time). The routing summary is the Agents table's own filter tabs, the only thing it filters. It shows configured routing and who pays, not observed calls (R-L5).
  *
  *   useOwnedAgents ─► ids ─► useRowReads (limiter, 4 at a time) ─► rows ─┬─► summary strip / counts / Affects N
  *   useConfigs · useSecrets · useCatalog · useCustomProviders ───────────┴─► sections and sheets
@@ -35,7 +35,6 @@ import { CustomProviderSheet, type CustomMode } from './components/CustomProvide
 import { DeleteConfigDialog } from './components/DeleteConfigDialog'
 import { ProvidersSection } from './components/ProvidersSection'
 import { RoutingSheet } from './components/RoutingSheet'
-import { SharedSection } from './components/SharedSection'
 import { copy } from './copy'
 import { routerError } from './errors'
 import {
@@ -140,7 +139,7 @@ function Page({
     let dropped = 0
     for (const u of usage.data ?? []) {
       if (u.agent_id && owned.has(u.agent_id)) byAgent.set(u.agent_id, u)
-      else dropped += u.traces
+      else dropped += u.request_count
     }
     return {
       byAgent,
@@ -148,7 +147,7 @@ function Page({
       failed: usage.isError,
       pending: usage.isPending && ids.length > 0,
       partial: (usage.data?.length ?? 0) >= SPEND_LIMIT,
-      anyUnpriced: [...byAgent.values()].some((u) => u.traces > 0 && u.total_cost_usd === 0),
+      anyUnpriced: [...byAgent.values()].some((u) => u.request_count > 0 && u.total_cost_usd === 0),
     }
   }, [usage.data, usage.isError, usage.isPending, ids])
 
@@ -273,10 +272,10 @@ function Page({
               data-tour="router-tabs"
               variant="line"
               aria-label={copy.anchorsLabel}
-              className="w-full max-w-full justify-start overflow-x-auto shadow-[inset_0_-1px_0_var(--color-border)]"
+              className="w-full max-w-full justify-start overflow-x-auto border-b border-border"
             >
               {ROUTER_TABS.filter((t) => t !== 'budgets' || hasBudgets).map((t) => (
-                <TabsTrigger key={t} value={t} className="flex-none px-3">
+                <TabsTrigger key={t} value={t} className="min-h-10 flex-none px-3">
                   {copy.anchors[t]}
                 </TabsTrigger>
               ))}
@@ -330,7 +329,6 @@ function Page({
                 onShowConfig={(id) => goTo('configs', () => focusEl(`config-${id}`))}
                 filterLabel={filterLabel}
               />
-              {me?.sub ? <SharedSection viewer={me.sub} configs={configs.data} /> : null}
             </TabsContent>
             <TabsContent value="configs" keepMounted hidden={tab !== 'configs'} className="pt-4">
               <ConfigsSection
@@ -365,7 +363,6 @@ function Page({
                 custom={custom}
                 registry={registry}
                 superuser={superuser}
-                viewer={me?.sub}
                 onAdd={() => setCustomMode({ kind: 'create' })}
                 onEdit={(p) => setCustomMode({ kind: 'edit', provider: p })}
               />

@@ -111,15 +111,6 @@ async fn patch(server: &common::TestServer, bearer: &str, id: &str, body: Value)
     (res.status().as_u16(), res.text().await.unwrap())
 }
 
-/// The `may_decide` flag of problem `id` in an estate response, `None` when it is not listed.
-fn may_decide(estate: &Value, id: &str) -> Option<bool> {
-    estate["data"]["problems"]
-        .as_array()?
-        .iter()
-        .find(|p| p["id"] == id)?["may_decide"]
-        .as_bool()
-}
-
 fn ids(list: &Value) -> Vec<String> {
     list.as_array()
         .unwrap()
@@ -169,14 +160,12 @@ async fn the_estate_draws_what_ran_and_finds_a_failing_agent() {
     .unwrap();
     // The gateway names an MCP server's tools `{first 16 hex of its id}__{tool}`.
     let tool = format!("{}__create_issue", &jira.simple().to_string()[..16]);
-    // Gateway tool calls, as the MCP gateway records them in `tool_calls`.
-    for (i, ok) in [true, false, true].into_iter().enumerate() {
+    for ok in [true, false, true] {
         sqlx::query(
-            "INSERT INTO tool_calls (trace_id, call_id, user_id, agent_id, agent_name, \
-                 tool_name, tool_kind, status, started_at) \
-             VALUES ('ov-trace', $1, $2, $3, 'pricing-engine', $4, 'mcp', $5, now())",
+            "INSERT INTO token_usage (user_id, agent_id, operation_type, provider, model, \
+                 input_tokens, output_tokens, total_tokens, cost_usd, finish_reason) \
+             VALUES ($1, $2, 'mcp_tool_call', 'mcp', $3, 0, 0, 0, 0, $4)",
         )
-        .bind(format!("call-{i}"))
         .bind(admin)
         .bind(pricing)
         .bind(&tool)
@@ -258,139 +247,6 @@ async fn a_member_sees_only_what_they_can_reach() {
 
 #[tokio::test]
 #[serial]
-async fn a_member_counts_only_their_own_calls_on_a_public_agent() {
-    let server = common::TestServer::start().await;
-    let owner = seed_user(&server, "ov-seed-owner").await;
-    let member = seed_user(&server, "ov-seed-member").await;
-    let stranger = seed_user(&server, "ov-seed-stranger").await;
-    let public = seed_agent(&server, owner, "public-seed-agent").await;
-    sqlx::query("UPDATE agents SET is_public = TRUE WHERE id = $1")
-        .bind(public)
-        .execute(&server.db)
-        .await
-        .unwrap();
-    seed_runs(&server, public, member, 3, 0).await;
-    seed_runs(&server, public, stranger, 40, 20).await;
-
-    let (status, body) = estate(&server, &token(member, "ov-seed-member", false), "7d").await;
-    assert_eq!(status, 200, "{body}");
-    let e = &body["data"];
-    let row = e["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["id"] == public.to_string())
-        .expect("a public agent is on a member's map");
-    assert_eq!(row["runs"], 3, "only the member's own calls count");
-    assert_eq!(row["success_pct"], 100.0);
-    assert!(
-        !e["problems"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == format!("agent-failing:{public}")),
-        "a stranger's failures aren't the member's problem"
-    );
-
-    let (status, body) = estate(&server, &token(owner, "ov-seed-owner", true), "7d").await;
-    assert_eq!(status, 200, "{body}");
-    let row = body["data"]["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["id"] == public.to_string())
-        .unwrap()
-        .clone();
-    assert_eq!(row["runs"], 43, "a superuser sees every caller");
-
-    server.cleanup().await;
-}
-
-/// An owner sees their agent failing for other callers (its health), but not those callers' runs or
-/// spend (their usage).
-#[tokio::test]
-#[serial]
-async fn an_owner_sees_their_agent_failing_for_others_without_seeing_their_usage() {
-    let server = common::TestServer::start().await;
-    let owner = seed_user(&server, "ov-health-owner").await;
-    let stranger = seed_user(&server, "ov-health-stranger").await;
-    let public = seed_agent(&server, owner, "ov-health-agent").await;
-    sqlx::query("UPDATE agents SET is_public = TRUE WHERE id = $1")
-        .bind(public)
-        .execute(&server.db)
-        .await
-        .unwrap();
-    seed_runs(&server, public, stranger, 40, 20).await;
-
-    let (status, body) = estate(&server, &token(owner, "ov-health-owner", false), "7d").await;
-    assert_eq!(status, 200, "{body}");
-    let e = &body["data"];
-    let row = e["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["id"] == public.to_string())
-        .expect("the owner's agent is on their map");
-    assert_eq!(
-        row["runs"], 0,
-        "a stranger's runs are not the owner's usage"
-    );
-    assert_eq!(row["spend_usd"], 0.0, "nor their spend");
-    assert_eq!(
-        row["success_pct"], 50.0,
-        "but the agent's health counts them"
-    );
-    assert!(
-        e["problems"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == format!("agent-failing:{public}")),
-        "the owner is told their agent is failing: {e}"
-    );
-
-    server.cleanup().await;
-}
-
-/// A user manager who is not a superuser (`role = 'admin'`) sees every caller's usage, as on the
-/// FinOps pages, so the two never disagree for the same person.
-#[tokio::test]
-#[serial]
-async fn a_user_manager_counts_every_callers_usage_like_finops() {
-    let server = common::TestServer::start().await;
-    let owner = seed_user(&server, "ov-um-owner").await;
-    let manager = seed_user(&server, "ov-um-manager").await;
-    let stranger = seed_user(&server, "ov-um-stranger").await;
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
-        .bind(manager)
-        .execute(&server.db)
-        .await
-        .unwrap();
-    let public = seed_agent(&server, owner, "ov-um-agent").await;
-    sqlx::query("UPDATE agents SET is_public = TRUE WHERE id = $1")
-        .bind(public)
-        .execute(&server.db)
-        .await
-        .unwrap();
-    seed_runs(&server, public, manager, 3, 0).await;
-    seed_runs(&server, public, stranger, 40, 0).await;
-
-    let (status, body) = estate(&server, &token(manager, "ov-um-manager", false), "7d").await;
-    assert_eq!(status, 200, "{body}");
-    let row = body["data"]["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["id"] == public.to_string())
-        .expect("a public agent is on the manager's map")
-        .clone();
-    assert_eq!(row["runs"], 43, "a user manager sees every caller");
-
-    server.cleanup().await;
-}
-
-#[tokio::test]
-#[serial]
 async fn a_problem_takes_an_owner_a_snooze_and_handled() {
     let server = common::TestServer::start().await;
     let admin = seed_user(&server, "ov-admin").await;
@@ -466,77 +322,6 @@ async fn a_patch_is_refused_for_an_unknown_problem_person_or_shape() {
     )
     .await;
     assert_eq!(status, 422, "one change at a time");
-
-    server.cleanup().await;
-}
-
-/// A decision on a problem is everyone's view of it, so on a shared agent only its owner (or a
-/// superuser) makes one, and a new owner must be someone the caller can see: anyone else could
-/// hide the problem from the owner, or probe whether a guessed id is a user.
-#[tokio::test]
-#[serial]
-async fn only_the_owner_decides_a_shared_agents_problem() {
-    let server = common::TestServer::start().await;
-    let owner = seed_user(&server, "ov-dec-owner").await;
-    let member = seed_user(&server, "ov-dec-member").await;
-    let stranger = seed_user(&server, "ov-dec-stranger").await;
-    let public = seed_agent(&server, owner, "ov-dec-agent").await;
-    sqlx::query("UPDATE agents SET is_public = TRUE WHERE id = $1")
-        .bind(public)
-        .execute(&server.db)
-        .await
-        .unwrap();
-    seed_runs(&server, public, member, 40, 20).await;
-    let id = format!("agent-failing:{public}");
-
-    let member_bearer = token(member, "ov-dec-member", false);
-    let (_, e) = estate(&server, &member_bearer, "7d").await;
-    assert_eq!(
-        may_decide(&e, &id),
-        Some(false),
-        "the member sees the problem but may not decide it: {e}"
-    );
-    for body in [
-        json!({"handled": true}),
-        json!({"snoozed_until": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339()}),
-        json!({"owner_id": member}),
-    ] {
-        let (status, text) = patch(&server, &member_bearer, &id, body).await;
-        assert_eq!(status, 403, "{text}");
-    }
-    let decided: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM overview_problem_state WHERE problem_id = $1")
-            .bind(&id)
-            .fetch_one(&server.db)
-            .await
-            .unwrap();
-    assert_eq!(decided, 0, "a refused patch records nothing");
-
-    let owner_bearer = token(owner, "ov-dec-owner", false);
-    let (_, e) = estate(&server, &owner_bearer, "7d").await;
-    assert_eq!(may_decide(&e, &id), Some(true), "{e}");
-    let (status, text) = patch(&server, &owner_bearer, &id, json!({"owner_id": stranger})).await;
-    assert_eq!(
-        (status, text.as_str()),
-        (422, "no such person"),
-        "someone the owner cannot see reads as no one"
-    );
-    let (status, text) = patch(&server, &owner_bearer, &id, json!({"owner_id": owner})).await;
-    assert_eq!(status, 200, "{text}");
-    let (status, text) = patch(&server, &owner_bearer, &id, json!({"handled": true})).await;
-    assert_eq!(status, 200, "{text}");
-
-    let superuser = seed_user(&server, "ov-dec-admin").await;
-    let (_, e) = estate(&server, &token(superuser, "ov-dec-admin", true), "7d").await;
-    assert_eq!(may_decide(&e, &id), Some(true), "{e}");
-    let (status, text) = patch(
-        &server,
-        &token(superuser, "ov-dec-admin", true),
-        &id,
-        json!({"owner_id": stranger}),
-    )
-    .await;
-    assert_eq!(status, 200, "{text}");
 
     server.cleanup().await;
 }

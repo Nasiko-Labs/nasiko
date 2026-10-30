@@ -2,8 +2,6 @@
  * A request that pauses a turn (plan §6.8, EN5, DS7). Buttons render only while the request is
  * pending: `allowed_actions` is static per kind (hitl.rs:256-262), so it can't tell a receipt
  * from a live request. Tool approvals carry no arguments on this server (protocol.rs:700-730).
- * A coding agent's permission request is answered once per call, so its card has no "Always
- * allow" (`isCodingApproval`).
  * The typed answer is react-hook-form + zod (plan §2.4). It has no leave guard: the card sits in a
  * live turn, not a page form, and leaving the chat keeps the request pending to answer later.
  */
@@ -22,11 +20,8 @@ import { ApiError } from '@nasiko/data-access/client'
 import { fmtLongDay, fmtUtcTime } from '@nasiko/ui/lib/format'
 import type { ResolveBody } from '../api'
 import { announce } from '../announce'
-import type { CodingApprovalView } from '../codingEvents'
 import { copy } from '../copy'
-import { isCodingApproval } from '../serverContract'
 import type { HitlDto, HitlFrame, HitlOption } from '../types'
-import { CodingAction } from './CodingAction'
 
 export interface RequestActions {
   resolve(id: string, body: ResolveBody): Promise<HitlDto>
@@ -65,7 +60,6 @@ export function RequestCard({
   actions,
   id,
   label,
-  coding,
 }: {
   request?: HitlDto
   /** The live stream's frame, used until history has the row. */
@@ -75,8 +69,6 @@ export function RequestCard({
   id?: string
   /** "Request i of N" when a pager shows one of several. */
   label?: string
-  /** A harness session's approval joined to its call, from the stream: what the call will do and its risk. */
-  coding?: CodingApprovalView
 }) {
   const kind = request?.kind ?? frame?.kind ?? 'input_required'
   const question = request?.question ?? frame?.question ?? null
@@ -86,7 +78,6 @@ export function RequestCard({
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const [authStarted, setAuthStarted] = useState(false)
-  const [feedbackOpen, setFeedbackOpen] = useState(false)
   const hintId = useId()
 
   if (status !== 'pending') {
@@ -165,9 +156,6 @@ export function RequestCard({
   const allowCustom =
     question?.allow_custom_input === true || (!options.length && kind === 'input_required')
   const tool = typeof question?.tool_name === 'string' ? question.tool_name : copy.request.thisTool
-  // An MCP tool's approval can be given for the chat; a coding agent's is answered one call at a time.
-  const isCoding = isCodingApproval(request?.execution.origin, question)
-  const offersAlwaysAllow = !isCoding
   const provider =
     typeof question?.provider === 'string' ? question.provider : copy.request.theService
   const agentId = request?.execution.agent_id ?? null
@@ -202,22 +190,18 @@ export function RequestCard({
                 {requestedBy}
                 {request?.created_at ? ` · ${fmtUtcTime(request.created_at)} UTC` : ''}
               </div>
-              {coding ? <CodingAction view={coding} /> : null}
-              {coding?.tool?.args
-                ? null
-                : (() => {
-                    // Coding approvals carry the action (file diff / shell command) so
-                    // the approver can judge it; orchestrator MCP approvals carry none.
-                    // The stream's richer view of the call, when it has one, replaces this.
-                    const preview = actionPreview(question?.action)
-                    return preview ? (
-                      <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap">
-                        {preview}
-                      </pre>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">{copy.request.noArguments}</p>
-                    )
-                  })()}
+              {(() => {
+                // Coding approvals carry the action (file diff / shell command) so
+                // the approver can judge it; orchestrator MCP approvals carry none.
+                const preview = actionPreview(question?.action)
+                return preview ? (
+                  <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap">
+                    {preview}
+                  </pre>
+                ) : (
+                  <p className="text-xs text-muted-foreground">{copy.request.noArguments}</p>
+                )
+              })()}
             </>
           ) : (
             <>
@@ -266,18 +250,16 @@ export function RequestCard({
               >
                 {copy.request.approveOnce}
               </Button>
-              {offersAlwaysAllow ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="pointer-coarse:min-h-11"
-                  disabled={!!busy}
-                  aria-describedby={hintId}
-                  onClick={() => void resolve('session', { decision: 'approve', scope: 'session' })}
-                >
-                  {copy.request.alwaysAllow(tool)}
-                </Button>
-              ) : null}
+              <Button
+                size="sm"
+                variant="outline"
+                className="pointer-coarse:min-h-11"
+                disabled={!!busy}
+                aria-describedby={hintId}
+                onClick={() => void resolve('session', { decision: 'approve', scope: 'session' })}
+              >
+                {copy.request.alwaysAllow(tool)}
+              </Button>
               <Button
                 size="sm"
                 variant="outline"
@@ -287,34 +269,10 @@ export function RequestCard({
               >
                 {copy.request.reject}
               </Button>
-              {isCoding ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="pointer-coarse:min-h-11"
-                  disabled={!!busy}
-                  aria-expanded={feedbackOpen}
-                  onClick={() => setFeedbackOpen((open) => !open)}
-                >
-                  {copy.request.rejectWithFeedback}
-                </Button>
-              ) : null}
-              {offersAlwaysAllow ? (
-                <span id={hintId} className="w-full text-xs text-muted-foreground">
-                  {copy.request.alwaysAllowHint}
-                </span>
-              ) : null}
+              <span id={hintId} className="w-full text-xs text-muted-foreground">
+                {copy.request.alwaysAllowHint}
+              </span>
             </div>
-          ) : null}
-
-          {kind === 'tool_approval' && isCoding && feedbackOpen ? (
-            <RejectFeedbackForm
-              busy={busy}
-              onReject={(feedback) =>
-                void resolve('reject-feedback', { decision: 'reject', note: feedback })
-              }
-              onCancel={() => setFeedbackOpen(false)}
-            />
           ) : null}
 
           {kind === 'auth_required' ? (
@@ -381,74 +339,6 @@ export function RequestCard({
         </div>
       </div>
     </section>
-  )
-}
-
-/**
- * What a person may tell the agent when rejecting. The server keeps up to 8 KB, but the agent is
- * shown the first 1,000 characters of each note, so the field stops there.
- */
-const FEEDBACK_MAX = 1000
-const feedbackSchema = z.object({ feedback: z.string().trim().min(1).max(FEEDBACK_MAX) })
-type Feedback = z.infer<typeof feedbackSchema>
-
-/** Why a coding agent's tool call was rejected: sent as the rejection's note. */
-function RejectFeedbackForm({
-  busy,
-  onReject,
-  onCancel,
-}: {
-  busy: string | null
-  onReject(feedback: string): void
-  onCancel(): void
-}) {
-  const hintId = useId()
-  const {
-    register,
-    handleSubmit,
-    formState: { isValid },
-  } = useForm<Feedback>({
-    resolver: zodResolver(feedbackSchema),
-    mode: 'onChange',
-    defaultValues: { feedback: '' },
-  })
-  const submit = handleSubmit(({ feedback }) => onReject(feedback.trim()))
-  return (
-    <form className="space-y-2" onSubmit={(e) => void submit(e)}>
-      <Field>
-        <Textarea
-          aria-label={copy.request.feedbackLabel}
-          aria-describedby={hintId}
-          placeholder={copy.request.feedbackPlaceholder}
-          rows={2}
-          maxLength={FEEDBACK_MAX}
-          {...register('feedback')}
-        />
-        <span id={hintId} className="text-xs text-muted-foreground">
-          {copy.request.feedbackHint}
-        </span>
-      </Field>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          size="sm"
-          type="submit"
-          className="pointer-coarse:min-h-11"
-          disabled={!!busy || !isValid}
-        >
-          {busy === 'reject-feedback' ? copy.loading : copy.request.feedbackSubmit}
-        </Button>
-        <Button
-          size="sm"
-          type="button"
-          variant="ghost"
-          className="pointer-coarse:min-h-11"
-          disabled={!!busy}
-          onClick={onCancel}
-        >
-          {copy.request.feedbackCancel}
-        </Button>
-      </div>
-    </form>
   )
 }
 

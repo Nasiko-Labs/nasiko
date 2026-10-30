@@ -48,13 +48,6 @@ export interface AgentRouting {
   pinned_model: string | null
 }
 
-/** GET and PUT /api/agents/{id}/my-llm-config `data`; both config fields are null with no choice (or a deleted one). */
-export interface MyLlmConfig {
-  agent_id: string
-  llm_config_id: string | null
-  llm_config: RoutingConfig | null
-}
-
 export type CreateConfigBody = S['CreateLlmConfigRequest']
 export type UpdateConfigBody = S['UpdateLlmConfigRequest']
 /** Double-option fields: absent leaves the value, null clears (detach / remove override), a value sets it. */
@@ -92,8 +85,6 @@ export interface CustomProvider {
   last_sync_status: string | null
   last_sync_error: string | null
   created_at: string
-  /** Who registered it (they and superusers may change it); absent on servers where only superusers could. */
-  created_by?: string
 }
 
 export interface CreateCustomProviderBody {

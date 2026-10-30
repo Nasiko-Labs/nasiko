@@ -1,5 +1,4 @@
-//! `/api/orchestrator/a2a` must not read or write a chat session that belongs to another user,
-//! superusers included.
+//! `/api/orchestrator/a2a` must not read or write a chat session that belongs to another user.
 mod common;
 
 use serde_json::json;
@@ -78,39 +77,9 @@ async fn another_users_session_is_refused_and_left_untouched() {
     .await
     .unwrap();
 
-    // A 404, as for a session that is not there: a 403 would confirm alice's session exists.
-    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(
         messages_in(&server, "sess-alice-1").await,
-        vec!["canary-A".to_string()]
-    );
-
-    server.cleanup().await;
-}
-
-/// A superuser is refused the same way: a message reads the session's history, and a superuser
-/// sees other users' spend, never their conversations.
-#[tokio::test]
-#[serial]
-async fn a_superuser_is_refused_another_users_session_too() {
-    let server = common::TestServer::start().await;
-    let alice = seed_user(&server, "dummy-alice3").await;
-    let root = seed_user(&server, "dummy-root").await;
-    seed_session(&server, "sess-alice-3", alice).await;
-
-    let resp = common::as_superuser(
-        server.client.post(server.url("/api/orchestrator/a2a")),
-        &root.to_string(),
-        "dummy-root",
-    )
-    .json(&send("sess-alice-3", "canary-R"))
-    .send()
-    .await
-    .unwrap();
-
-    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(
-        messages_in(&server, "sess-alice-3").await,
         vec!["canary-A".to_string()]
     );
 
@@ -134,7 +103,7 @@ async fn the_owner_can_still_continue_their_own_session() {
     .await
     .unwrap();
 
-    assert_ne!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_ne!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     let _ = resp.text().await;
     assert!(
         messages_in(&server, "sess-alice-2")

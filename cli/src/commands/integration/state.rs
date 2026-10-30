@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,12 +31,8 @@ pub struct InstallationBinding {
 pub struct AgentState {
     /// Name this agent is registered under in the control plane.
     pub agent_name: String,
-    /// Whether chat history (prompts, responses, tool output) is captured.
+    /// Whether prompt text may be attached to spans.
     pub capture_content: bool,
-    /// Whether that was agreed to with this CLI, for a control plane that keeps chat history: a
-    /// `capture_content` saved by an older CLI, under its default yes, doesn't count without it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub chat_history: bool,
     /// Version of the installed hook script.
     pub hook_version: u32,
     /// Immutable delivery destination selected by the explicit installation.
@@ -50,48 +46,13 @@ pub struct AgentState {
 pub struct IntegrationState {
     #[serde(default)]
     pub agents: HashMap<String, AgentState>,
-    /// Legacy: agents declined with no cluster recorded. A decline here once hid the offer on
-    /// every cluster, so moving to a new one never offered them; it is no longer read (each
-    /// is offered once more, then declined per cluster), only cleared, and kept so an older CLI
-    /// reading this file still parses it.
+    /// Agents whose user said no when session reporting was offered after logging in, so it
+    /// isn't offered again. Installing reporting (always an explicit request) clears the entry.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub declined: BTreeSet<String>,
-    /// Agents whose user said no to session reporting, per cluster and account ([`decline_key`]):
-    /// not offered again there after logging in, still offered on any other. Installing
-    /// reporting (always an explicit request) clears the agent's entries.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub declined_on: BTreeMap<String, BTreeSet<String>>,
-}
-
-/// Where a decline is kept: the cluster's URL (without a trailing slash) and the signed-in user.
-pub fn decline_key(cluster_url: &str, principal_id: &str) -> String {
-    format!("{}|{principal_id}", cluster_url.trim_end_matches('/'))
 }
 
 impl IntegrationState {
-    /// Whether `agent_id` was declined on the cluster and account `key`; never without a key.
-    pub fn is_declined(&self, agent_id: &str, key: Option<&str>) -> bool {
-        key.and_then(|key| self.declined_on.get(key))
-            .is_some_and(|ids| ids.contains(agent_id))
-    }
-
-    /// Records that reporting for `agent_id` was declined on `key`.
-    pub fn decline(&mut self, agent_id: &str, key: &str) {
-        self.declined_on
-            .entry(key.to_string())
-            .or_default()
-            .insert(agent_id.to_string());
-    }
-
-    /// Forgets every decline of `agent_id`, on any cluster (and the legacy one).
-    pub fn clear_declines(&mut self, agent_id: &str) {
-        self.declined.remove(agent_id);
-        for ids in self.declined_on.values_mut() {
-            ids.remove(agent_id);
-        }
-        self.declined_on.retain(|_, ids| !ids.is_empty());
-    }
-
     pub fn load() -> Result<Self> {
         let path = config_path();
         if !path.exists() {
@@ -131,7 +92,6 @@ pub struct SessionLock {
 pub struct SessionProgress {
     pub exported_turn_ids: HashSet<String>,
     pub uploaded_turn_ids: HashSet<String>,
-    /// Turns already queued for the destination progress was read for.
     pub captured_turn_ids: HashSet<String>,
     /// A count-only file cannot be mapped safely after transcript edits. Its
     /// first ID-aware run deliberately replays complete turns once.
@@ -195,7 +155,7 @@ impl SessionLock {
                     .map_or(legacy.uploaded_messages, Vec::len),
                 exported_turn_ids: None,
                 uploaded_turn_ids: None,
-                captured: BTreeMap::new(),
+                captured_turn_ids: None,
             };
             write_watermark_path(&watermark_path, &conservative)?;
         }
@@ -205,11 +165,10 @@ impl SessionLock {
         })
     }
 
-    /// Read progress, with the turns captured for `destination` (a [`destination_key`]). Legacy
-    /// counts are intentionally not assigned to current IDs: truncation or reordering makes that
-    /// mapping unknowable. Existing complete turns replay once, after which stable IDs govern all
-    /// progress.
-    pub fn progress(&self, destination: &str) -> Result<SessionProgress> {
+    /// Read progress. Legacy counts are intentionally not assigned to current
+    /// IDs: truncation or reordering makes that mapping unknowable. Existing
+    /// complete turns replay once, after which stable IDs govern all progress.
+    pub fn progress(&self) -> Result<SessionProgress> {
         let mut current = read_watermark_path(&self.watermark_path);
         let mut migrated = false;
         let mut migrated_legacy_counts = false;
@@ -221,6 +180,27 @@ impl SessionLock {
         if current.uploaded_turn_ids.is_none() {
             migrated_legacy_counts |= current.uploaded_messages > 0;
             current.uploaded_turn_ids = Some(Vec::new());
+            migrated = true;
+        }
+        if current.captured_turn_ids.is_none() {
+            // Only turns completed by both old delivery paths can safely be
+            // treated as captured by the replacement pipeline.
+            let exported: HashSet<_> = current
+                .exported_turn_ids
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .cloned()
+                .collect();
+            let captured = current
+                .uploaded_turn_ids
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|id| exported.contains(*id))
+                .cloned()
+                .collect();
+            current.captured_turn_ids = Some(captured);
             migrated = true;
         }
         if migrated {
@@ -238,8 +218,7 @@ impl SessionLock {
                 .into_iter()
                 .collect(),
             captured_turn_ids: current
-                .captured
-                .remove(destination)
+                .captured_turn_ids
                 .unwrap_or_default()
                 .into_iter()
                 .collect(),
@@ -247,13 +226,17 @@ impl SessionLock {
         })
     }
 
-    /// Records `turn_ids` as queued for `destination` (a [`destination_key`]).
-    pub fn mark_captured(&self, destination: &str, turn_ids: &[String]) -> Result<()> {
+    pub fn mark_captured(&self, turn_ids: &[String]) -> Result<()> {
+        self.mark(turn_ids, |watermark| &mut watermark.captured_turn_ids)
+    }
+
+    fn mark(
+        &self,
+        turn_ids: &[String],
+        field: impl FnOnce(&mut Watermark) -> &mut Option<Vec<String>>,
+    ) -> Result<()> {
         let mut watermark = read_watermark_path(&self.watermark_path);
-        let ids = watermark
-            .captured
-            .entry(destination.to_string())
-            .or_default();
+        let ids = field(&mut watermark).get_or_insert_with(Vec::new);
         let mut known: HashSet<String> = ids.iter().cloned().collect();
         for turn_id in turn_ids {
             if known.insert(turn_id.clone()) {
@@ -305,19 +288,8 @@ struct Watermark {
     exported_turn_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uploaded_turn_ids: Option<Vec<String>>,
-    /// Turn ids queued, per [`destination_key`]: moving reporting to another control plane or
-    /// account sends that destination every turn it doesn't have yet. The destination-less
-    /// `captured_turn_ids` of older files is no longer read, so those turns replay once to the
-    /// current destination — the server keeps one copy per event id.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    captured: BTreeMap<String, Vec<String>>,
-}
-
-/// Where captured turns go, for keeping capture progress apart per destination: the control
-/// plane's URL and the account. The local cluster name is left out, so renaming it resends
-/// nothing.
-pub fn destination_key(cluster_url: &str, principal_id: Uuid) -> String {
-    format!("{}#{principal_id}", cluster_url.trim_end_matches('/'))
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    captured_turn_ids: Option<Vec<String>>,
 }
 
 // ─── Paths ───────────────────────────────────────────────────────────────────
@@ -411,56 +383,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_decline_holds_on_its_own_cluster_and_account_only() {
-        let free = decline_key("https://free.nasiko.dev/", "u1");
-        let paid = decline_key("https://mine.nasiko.dev", "u1");
-        let other_user = decline_key("https://free.nasiko.dev", "u2");
-        let mut state = IntegrationState::default();
-        state.decline("claude", &free);
-        // The trailing slash doesn't make it another cluster.
-        assert!(state.is_declined(
-            "claude",
-            Some(&decline_key("https://free.nasiko.dev", "u1"))
-        ));
-        assert!(!state.is_declined("claude", Some(&paid)));
-        assert!(!state.is_declined("claude", Some(&other_user)));
-        assert!(!state.is_declined("codex", Some(&free)));
-        // Without a login there is nothing to have declined on.
-        assert!(!state.is_declined("claude", None));
-    }
-
-    #[test]
-    fn a_legacy_decline_no_longer_hides_the_offer_and_installing_clears_every_decline() {
-        let free = decline_key("https://free.nasiko.dev", "u1");
-        let mut state = IntegrationState::default();
-        state.declined.insert("claude".into());
-        assert!(!state.is_declined("claude", Some(&free)));
-        state.decline("claude", &free);
-        state.decline("codex", &free);
-        state.clear_declines("claude");
-        assert!(state.declined.is_empty());
-        assert!(!state.is_declined("claude", Some(&free)));
-        assert!(state.is_declined("codex", Some(&free)));
-        state.clear_declines("codex");
-        assert!(state.declined_on.is_empty());
-    }
-
-    #[test]
-    fn declines_round_trip_and_an_older_file_still_parses() {
-        let old: IntegrationState =
-            serde_json::from_str(r#"{"agents":{},"declined":["claude"]}"#).unwrap();
-        assert!(old.declined.contains("claude") && old.declined_on.is_empty());
-        let mut state = IntegrationState::default();
-        state.decline("cursor", &decline_key("https://free.nasiko.dev", "u1"));
-        let back: IntegrationState =
-            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        assert!(back.is_declined(
-            "cursor",
-            Some(&decline_key("https://free.nasiko.dev", "u1"))
-        ));
-    }
-
-    #[test]
     fn sanitises_a_traversing_session_id_into_one_filename() {
         let path = watermark_path("claude", "../../etc/passwd");
 
@@ -535,13 +457,13 @@ mod tests {
             r#"{"exported_turns":2,"uploaded_messages":1}"#,
         )
         .unwrap();
-        let progress = guard.progress(SERVER_1).unwrap();
+        let progress = guard.progress().unwrap();
         assert!(progress.exported_turn_ids.is_empty());
         assert!(progress.uploaded_turn_ids.is_empty());
         assert!(progress.captured_turn_ids.is_empty());
         assert!(progress.migrated_legacy_counts);
 
-        let second = guard.progress(SERVER_1).unwrap();
+        let second = guard.progress().unwrap();
         assert!(!second.migrated_legacy_counts);
     }
 
@@ -563,69 +485,29 @@ mod tests {
         )
         .unwrap();
 
-        let progress = guard.progress(SERVER_1).unwrap();
+        let progress = guard.progress().unwrap();
         assert!(progress.migrated_legacy_counts);
         assert!(progress.exported_turn_ids.is_empty());
         assert!(progress.uploaded_turn_ids.is_empty());
         assert!(progress.captured_turn_ids.is_empty());
     }
 
-    const SERVER_1: &str = "https://one.example#11111111-1111-1111-1111-111111111111";
-    const SERVER_2: &str = "https://two.example#22222222-2222-2222-2222-222222222222";
-
     #[test]
-    fn turns_captured_for_one_destination_are_still_pending_for_another() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = test_lock(dir.path());
-
-        guard.mark_captured(SERVER_1, &["a".to_string()]).unwrap();
-        guard.mark_captured(SERVER_2, &["b".to_string()]).unwrap();
-
-        assert_eq!(
-            guard.progress(SERVER_1).unwrap().captured_turn_ids,
-            HashSet::from(["a".to_string()])
-        );
-        assert_eq!(
-            guard.progress(SERVER_2).unwrap().captured_turn_ids,
-            HashSet::from(["b".to_string()])
-        );
-    }
-
-    #[test]
-    fn captured_ids_recorded_without_a_destination_replay_once_to_the_current_one() {
+    fn captured_ids_migrate_conservatively_from_completed_old_delivery() {
         let dir = tempfile::tempdir().unwrap();
         let guard = test_lock(dir.path());
         std::fs::write(
             dir.path().join("session.json"),
-            r#"{"exported_turn_ids":["a","b"],"uploaded_turn_ids":["b","c"],"captured_turn_ids":["b"]}"#,
+            r#"{"exported_turn_ids":["a","b"],"uploaded_turn_ids":["b","c"]}"#,
         )
         .unwrap();
 
-        assert!(
-            guard
-                .progress(SERVER_2)
-                .unwrap()
-                .captured_turn_ids
-                .is_empty()
-        );
-        guard.mark_captured(SERVER_2, &["b".to_string()]).unwrap();
+        let progress = guard.progress().unwrap();
+        assert_eq!(progress.captured_turn_ids, HashSet::from(["b".to_string()]));
+        guard.mark_captured(&["d".to_string()]).unwrap();
         assert_eq!(
-            guard.progress(SERVER_2).unwrap().captured_turn_ids,
-            HashSet::from(["b".to_string()])
-        );
-    }
-
-    #[test]
-    fn a_destination_key_ignores_a_trailing_slash_but_not_the_account() {
-        let principal = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
-
-        assert_eq!(
-            destination_key("https://one.example/", principal),
-            destination_key("https://one.example", principal)
-        );
-        assert_ne!(
-            destination_key("https://one.example", principal),
-            destination_key("https://one.example", Uuid::nil())
+            guard.progress().unwrap().captured_turn_ids,
+            HashSet::from(["b".to_string(), "d".to_string()])
         );
     }
 

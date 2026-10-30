@@ -12,26 +12,18 @@ export interface ErrorCopy {
 export const errorCopy = {
   createFailed: {
     problem: 'Not sent.',
-    cause: "Open Runtime couldn't start this chat.",
+    cause: "OpenRuntime couldn't start this chat.",
     action: 'Try again.',
   },
   saveUserFailed: {
     problem: "Couldn't save your message.",
-    cause: 'Open Runtime refused or lost the request, so nothing was sent to the agent.',
+    cause: 'OpenRuntime refused or lost the request, so nothing was sent to the agent.',
     action: 'Try again.',
   },
   badRequest: {
     problem: "The agent couldn't read this message.",
-    cause: 'Open Runtime rejected the request before running it.',
+    cause: 'OpenRuntime rejected the request before running it.',
     action: 'Edit the message and send it again.',
-  },
-  // The agent's own HTTP server refused the body — not an Open Runtime limit, so the composer
-  // accepted the file and the dispatch still bounced. Attachments are sent base64'd inside the
-  // message, which is what pushes a request past an agent's own cap (§7.7).
-  messageTooLarge: {
-    problem: 'The agent refused this message as too large.',
-    cause: 'Its server caps how big one request can be, and the attachment is over that cap.',
-    action: 'Remove the attachment or send a smaller one.',
   },
   forbidden: {
     problem: "You can't use this agent.",
@@ -40,30 +32,18 @@ export const errorCopy = {
   },
   agentGone: {
     problem: 'This agent is gone or you lost access.',
-    cause: 'Open Runtime no longer finds it for your account.',
+    cause: 'OpenRuntime no longer finds it for your account.',
     action: 'Pick another agent on Agents.',
   },
   rateLimited: {
     problem: 'Too many messages. Try again in a minute.',
-    cause: 'Open Runtime allows 30 chat requests per minute per person.',
+    cause: 'OpenRuntime allows 30 chat requests per minute per person.',
     action: 'Wait a minute, then retry.',
   },
   noAgents: {
-    problem: 'Open Runtime has no running agent for this.',
+    problem: 'OpenRuntime has no running agent for this.',
     cause: 'The agent is stopped or still deploying.',
     action: 'Open Agents to start it.',
-  },
-  // A 503 that isn't "not running" (an unreadable attachment, a refused session): its reason shows under it.
-  refusedWithReason: {
-    problem: "Open Runtime couldn't run this message.",
-    cause: 'It refused the request before the agent saw it.',
-    action: 'Fix what the reason says, then send it again.',
-  },
-  // A 5xx that came with a reason: the server answered, so the connection didn't drop.
-  serverError: {
-    problem: "Open Runtime couldn't finish this request.",
-    cause: 'It answered with an error, and the agent may already have started.',
-    action: 'Fix what the reason says, then refresh status before running it again.',
   },
   cutOff: {
     problem: 'The reply was cut off.',
@@ -92,12 +72,12 @@ export const errorCopy = {
   },
   saveDefinite: {
     problem: 'Reply not saved.',
-    cause: 'Open Runtime refused to store it.',
+    cause: 'OpenRuntime refused to store it.',
     action: 'Save again, or discard it.',
   },
   saveUnknown: {
     problem: 'This reply may already be saved.',
-    cause: 'The save request failed without an answer from Open Runtime.',
+    cause: 'The save request failed without an answer from OpenRuntime.',
     action: 'Refresh status before saving again.',
   },
   busy: {
@@ -146,7 +126,7 @@ export const errorCopy = {
   },
   routedMayStillArrive: {
     problem: 'The reply may still be arriving.',
-    cause: "Open Runtime couldn't replay the resumed reply.",
+    cause: "OpenRuntime couldn't replay the resumed reply.",
     action: 'Refresh status.',
   },
   routedRateLimited: {
@@ -155,7 +135,7 @@ export const errorCopy = {
     action: 'Wait a minute and try again.',
   },
   routedInternal: {
-    problem: 'Open Runtime hit an error.',
+    problem: 'OpenRuntime hit an error.',
     cause: 'The request may have started.',
     action: 'Refresh status before running it again.',
   },
@@ -172,63 +152,13 @@ export const errorCopy = {
   // The Waiting queue's poll (v1c §5.9, DX4).
   pendingFailed: {
     problem: "Couldn't load waiting requests",
-    cause: "Open Runtime didn't answer the pending-requests check.",
+    cause: "OpenRuntime didn't answer the pending-requests check.",
     action: 'Retry, or check the server logs with the correlation id.',
   },
   tooManyLive: {
     problem: 'Three replies are already in progress.',
     cause: 'A browser tab can keep only a few replies streaming at once.',
     action: 'Wait for one to finish.',
-  },
-  // The attachments failed to upload, so nothing was sent: the message is still in the box.
-  uploadFailed: {
-    problem: "Couldn't upload your attachments.",
-    cause: 'Open Runtime refused or lost the upload, so nothing was sent to the agent.',
-    action: 'Try again, or remove the attachment and send the message without it.',
-  },
-  // Dictation (docs/superpowers/specs/2026-11-13-chat-dictation-design.md). The draft is never touched.
-  // `navigator.mediaDevices` is undefined on an insecure origin, usually Open Runtime served over plain HTTP on an IP.
-  micInsecure: {
-    problem: "Couldn't use the microphone.",
-    cause: 'Browsers allow microphones only on HTTPS pages and localhost.',
-    action: 'Open Open Runtime over HTTPS, or ask your admin to set it up.',
-  },
-  micDenied: {
-    problem: "Couldn't use the microphone.",
-    cause: 'Microphone access is blocked for this site.',
-    action: 'Allow it in your browser’s site settings, then try again.',
-  },
-  micMissing: {
-    problem: "Couldn't use the microphone.",
-    cause: 'No microphone was found on this device.',
-    action: 'Connect one, then try again.',
-  },
-  micFailed: {
-    problem: "Couldn't start recording.",
-    cause: 'The browser refused to record from the microphone.',
-    action: 'Try again, or try another browser.',
-  },
-  transcribeUnconfigured: {
-    problem: "Couldn't transcribe your recording.",
-    cause: 'Speech-to-text needs an OpenAI API key, and this Open Runtime has none.',
-    action: 'Save an OpenAI key in the LLM router, or ask your admin to set OPENAI_API_KEY.',
-  },
-  // quirk: the server sends a provider failure as a 502 with a body; apiFetch's network error is a 502 without one.
-  transcribeRejected: {
-    problem: "Couldn't transcribe your recording.",
-    cause: 'The transcription provider refused it.',
-    action:
-      'Try again. If it keeps failing, ask your admin to check OPENAI_BASE_URL supports audio.',
-  },
-  transcribeUnreadable: {
-    problem: "Couldn't transcribe your recording.",
-    cause: "Open Runtime couldn't read it. It may be too long.",
-    action: 'Record a shorter message.',
-  },
-  transcribeFailed: {
-    problem: "Couldn't transcribe your recording.",
-    cause: "Open Runtime didn't answer.",
-    action: 'Try again.',
   },
 } satisfies Record<string, ErrorCopy>
 
@@ -240,42 +170,16 @@ export const policyCopy = {
   tokens: 'token budget',
   timeout: 'time limit',
   guard: 'limit check',
-  stopped: (limit: string) => `Stopped by an Open Runtime limit: ${limit}.`,
+  stopped: (limit: string) => `Stopped by an OpenRuntime limit: ${limit}.`,
   raise: (env: string) => `Ask your admin to raise ${env}.`,
   cycleFix: 'The request asked an agent that was already in the call chain.',
-  guardFix: "Open Runtime couldn't check its limits. Try again later.",
+  guardFix: "OpenRuntime couldn't check its limits. Try again later.",
 } as const
 
 export type ErrorKey = keyof typeof errorCopy
 
 export const copy = {
   receivingStopped: 'Receiving stopped. The agent may still be running tools.',
-  // Attachments (§7.7). `attach` names the control; the rejection lines each say which file and why.
-  attach: 'Attach files',
-  attachHint: (max: number, media: string, text: string, other: string) =>
-    `Up to ${max} files: images and PDFs ${media}, text files ${text}, other files ${other} each`,
-  attachKinds: { image: 'images', pdf: 'PDFs', text: 'text files', other: 'other files' },
-  attachedCount: (n: number) => `${n} attachment${n === 1 ? '' : 's'}`,
-  removeAttachment: (name: string) => `Remove ${name}`,
-  attachDrop: 'Drop files to attach',
-  uploading: 'Uploading attachments…',
-  attachTooMany: (name: string, max: number) =>
-    `${name} wasn't attached: a message can carry ${max} files.`,
-  attachTooLarge: (name: string, kind: string, size: string) =>
-    `${name} wasn't attached: ${kind} must be under ${size}.`,
-  attachOverBudget: (name: string, size: string) =>
-    `${name} wasn't attached: one message can carry ${size} of files in total.`,
-  attachEmpty: (name: string) => `${name} wasn't attached: it is empty, or it is a folder.`,
-  // Dictation: the mic's names per state, and what the live region says.
-  startDictation: 'Start dictation',
-  // Fixed, so a screen reader doesn't re-read the button every second; the elapsed time beside it is visual only.
-  stopDictation: 'Stop dictation',
-  transcribing: 'Transcribing…',
-  dictationHint: (altR: string) => `Dictate (F8 or ${altR}). Esc discards.`,
-  dictationListening: 'Recording. Press F8 to stop, Esc to discard.',
-  dictationDiscarded: 'Recording discarded.',
-  dictationInserted: 'Transcript added to the message box.',
-  dictationEmpty: 'No speech was heard.',
   checkingForReply: 'Checking for a reply…',
   runAgainConfirmTitle: 'Run this message again?',
   runAgainConfirmBody:
@@ -303,8 +207,6 @@ export const copy = {
   targetInvalid: (v: string) => `'${v}' isn't an agent you can use. Pick one on Agents.`,
   targetAmbiguous: (v: string) => `Several agents are called '${v}'. Pick one:`,
   targetNotRunning: (name: string) => `${name} isn't running, so it can't reply.`,
-  stoppedByOwner: (name: string) =>
-    `${name} was stopped by its owner. You can chat with it again once they start it.`,
   targetNotRunningAction: 'Open the agent',
   agentRemoved: "This chat's agent was removed.",
   recordedReadOnly: 'Recorded from a coding harness.',
@@ -327,7 +229,6 @@ export const copy = {
   deleteFailed: "Couldn't delete this chat.",
   cancel: 'Cancel',
   titleLabel: 'Chat title',
-  titlePlaceholder: 'Name this chat',
   titleEmpty: 'A title needs at least one character.',
   titleCounter: (n: number, max: number) => `${n}/${max}`,
   composerLabel: (agent?: string) => (agent ? `Message ${agent}` : 'Message'),
@@ -344,7 +245,7 @@ export const copy = {
   replace: 'Replace',
   chatsNav: 'Chat',
   moreChatActions: 'More chat actions',
-  /** The router, as a routed chat names it (v1c §5.1: "Open Runtime" stays the platform's name). */
+  /** The router, as a routed chat names it (v1c §5.1: "OpenRuntime" stays the platform's name). */
   orchestratorName: 'Orchestrator',
   /** "Ask the Orchestrator": composed strings take the article (v1c §5.1). */
   askOrchestrator: 'Ask the Orchestrator',
@@ -406,8 +307,6 @@ export const copy = {
   heroChooseTitle: 'Start a chat',
   heroChooseSubline: 'Pick an agent, or let the Orchestrator choose.',
   heroAgentSubline: 'Ask me anything',
-  heroDescriptionMore: 'More',
-  heroDescriptionLess: 'Less',
   chooseAnother: 'Choose another agent',
   heroOrchestratorTitle: 'Orchestrate a task',
   heroOrchestratorSubline: 'Describe a task and the Orchestrator picks the agents to run it.',
@@ -498,9 +397,8 @@ export const copy = {
   replaceDraft: 'Replace your draft?',
   phaseStarting: 'Starting chat…',
   phaseWaiting: (agent: string) => `Waiting for ${agent}…`,
-  phaseStillWorking: 'Still working',
-  phaseStillWorkingDetail:
-    'You can leave this page; the reply keeps coming while this tab is open.',
+  phaseStillWorking:
+    'Still working. You can leave this page; the reply keeps coming while this tab is open.',
   elapsed: (s: number) => `${s}s`,
   notSent: 'Not sent',
   tryAgain: 'Try again',
@@ -538,15 +436,6 @@ export const copy = {
   lockedForbidden: "You can't use this agent. Ask its owner for access.",
   theAgent: 'the agent',
   examples: 'Examples',
-  // The apps an agent can use (components/AgentApps.tsx): each runs on the viewer's own account.
-  worksWith: 'Works with',
-  worksWithHint:
-    'Try it now, or connect your apps so it can work with your own content, on your own account.',
-  worksWithHintConnected: 'Your apps are connected. Ask it to use them, or just send your text.',
-  appConnected: (app: string) => `${app}: connected`,
-  moreApps: (n: number) => `+${n} more`,
-  moreAppsLabel: (n: number) => `${n} more apps: see all toolkits on MCP servers`,
-  replyConnect: 'Connect it so the agent can use it here:',
   loading: 'Loading…',
   usageLoaded: 'Usage for loaded messages',
   turnsWithoutUsage: (n: number) => (n === 1 ? '1 turn without usage' : `${n} turns without usage`),
@@ -564,12 +453,6 @@ export const copy = {
     alwaysAllow: (tool: string) => `Always allow ${tool} in this chat`,
     alwaysAllowHint: "Future calls of this tool in this chat won't ask again.",
     reject: 'Tell the agent no',
-    rejectWithFeedback: 'Reject with feedback',
-    feedbackLabel: 'Why are you rejecting this?',
-    feedbackPlaceholder: 'What should the agent do instead?',
-    feedbackHint: 'Sent to the agent with your next message in this chat.',
-    feedbackSubmit: 'Reject and send feedback',
-    feedbackCancel: 'Cancel',
     dismiss: 'Dismiss request',
     dismissHint: "Ends the request without an answer; the agent won't continue this step.",
     noArguments: "This server doesn't send the tool's arguments.",
@@ -594,135 +477,5 @@ export const copy = {
     noCancel: (date: string) =>
       `This chat is paused until you answer or the request expires on ${date}.`,
     submitFailed: "Couldn't send your answer.",
-  },
-  /** A harness session's tool calls and plan (`components/CodingAction.tsx`, `PlanChecklist.tsx`). */
-  coding: {
-    toolCalls: 'Tool calls',
-    unnamedTool: 'Tool call',
-    status: {
-      pending: 'Pending',
-      awaiting_approval: 'Awaiting approval',
-      approved: 'Approved',
-      in_progress: 'In progress',
-      completed: 'Completed',
-      failed: 'Failed',
-      rejected: 'Rejected',
-      expired: 'Expired',
-      canceled: 'Canceled',
-    } as Record<string, string>,
-    kind: {
-      read: 'Read',
-      edit: 'Edit',
-      delete: 'Delete',
-      move: 'Move',
-      search: 'Search',
-      execute: 'Run',
-      think: 'Think',
-      fetch: 'Fetch',
-      switch_mode: 'Switch mode',
-      other: 'Other',
-    } as Record<string, string>,
-    diffLayout: 'Diff layout',
-    unified: 'Unified',
-    split: 'Split',
-    before: 'Before',
-    after: 'After',
-    changedFiles: 'Changed files',
-    changedFilesTotal: (n: number, added: number, removed: number) =>
-      `${n} ${n === 1 ? 'file' : 'files'} · +${added} −${removed}`,
-    timeline: 'Timeline',
-    timelineCount: (n: number) => `${n} tool ${n === 1 ? 'call' : 'calls'}`,
-    timelineFailed: (n: number) => `${n} failed`,
-    timelineRunning: (title: string) => `running: ${title}`,
-    summary: 'Turn summary',
-    summaryFiles: (n: number, added: number, removed: number) =>
-      n === 0
-        ? 'No files changed'
-        : `Changed ${n} ${n === 1 ? 'file' : 'files'} (+${added} −${removed})`,
-    summaryCommands: (n: number, failed: number) =>
-      n === 0
-        ? 'Ran no commands'
-        : `Ran ${n} ${n === 1 ? 'command' : 'commands'}${failed ? `, ${failed} failed` : ''}`,
-    summaryCalls: (n: number, failed: number) =>
-      `${n} tool ${n === 1 ? 'call' : 'calls'}${failed ? `, ${failed} failed` : ''}`,
-    summaryMore: (n: number) => `…and ${n} more`,
-    /** "Plan mode", "Ask mode", "Auto-edit mode", "Auto mode": the names the mode picker uses. */
-    modeLabel: (canonical: string) => {
-      const names: Record<string, string> = {
-        plan: 'Plan',
-        ask: 'Ask',
-        auto_edit: 'Auto-edit',
-        auto: 'Auto',
-      }
-      return `${names[canonical] ?? canonical} mode`
-    },
-    agentMode: (id: string) => `the agent's “${id}” mode`,
-    switchedNotice: (id: string) => `The agent switched to its “${id}” mode.`,
-    deniedNotice: (kind: string | undefined, reason: string) =>
-      `Refused ${kind ?? 'a call'}: ${reason}`,
-    thinking: 'Thinking',
-    statusPath: 'Status',
-    where: 'Where',
-    willDo: 'What it will do',
-    decision: 'Decision',
-    decisionText: (allowed: boolean, mode: string) =>
-      `${allowed ? 'Allowed' : 'Denied'} in ${mode} mode`,
-    decidedBy: { mode_gate: 'by the mode gate' } as Record<string, string>,
-    enforced: 'Nasiko enforces this.',
-    notEnforced: "Nasiko can't enforce this: the agent runs it itself.",
-    plan: 'Plan',
-    planProgress: (done: number, total: number) => `${done} of ${total} done`,
-    planStatus: {
-      completed: 'Done',
-      in_progress: 'In progress',
-      pending: 'To do',
-    } as Record<string, string>,
-    highPriority: 'High priority',
-    op: {
-      add: 'New file',
-      modify: 'Edit',
-      delete: 'Delete',
-      move: 'Move',
-    } as Record<string, string>,
-    paths: {
-      read: 'Reads',
-      search: 'Searches',
-      delete: 'Deletes',
-      move: 'Moves',
-    } as Record<string, string>,
-    pathCount: (shown: number, total: number) =>
-      shown < total ? `${shown} of ${total} paths` : `${total} ${total === 1 ? 'path' : 'paths'}`,
-    searchFor: (query: string) => `for “${query}”`,
-    matches: (n: number) => `${n} ${n === 1 ? 'match' : 'matches'}`,
-    movedFrom: (path: string) => `from ${path}`,
-    runsIn: (cwd: string) => `in ${cwd}`,
-    setsEnv: 'Sets',
-    approximatePosition: 'Approximate position: the agent gave no line numbers.',
-    changeCut: 'Part of this change is not shown.',
-    moreFiles: (n: number) => `${n} more ${n === 1 ? 'file' : 'files'} not shown`,
-    linesAdded: (n: number) => `${n} added`,
-    linesRemoved: (n: number) => `${n} removed`,
-    noChange: 'No changed lines to show.',
-    fetchTo: (domain: string) => `to ${domain}`,
-    defaultValue: (value: string) => `default ${value}`,
-    notGiven: 'not given',
-    formCut: 'Part of this form is not shown.',
-    rawCut: 'Cut to fit.',
-    binary: (size: string, mime: string) => `${size} of ${mime}`,
-    risk: {
-      none: 'No risk found',
-      low: 'Low risk',
-      medium: 'Medium risk',
-      high: 'High risk',
-    } as Record<string, string>,
-    riskReasons: 'Why',
-    mcpClass: {
-      read: 'Reads data',
-      write: 'Writes data',
-      destructive: 'Can destroy data',
-    } as Record<string, string>,
-    mcpExternal: 'Reaches outside the platform',
-    mcpUntrusted: 'Server not trusted',
-    mcpFrom: (server: string) => `from ${server}`,
   },
 } as const

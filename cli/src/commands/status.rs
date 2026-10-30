@@ -25,11 +25,7 @@ impl Health {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
         };
-        // A hosted workspace's edge does not serve `/metrics` (the counts are
-        // its users'), so its absence reads as zero rather than failing status.
-        let metrics: serde_json::Value = client
-            .get_public_json("/metrics")
-            .unwrap_or(serde_json::Value::Null);
+        let metrics: serde_json::Value = client.get_public_json("/metrics")?;
         let count = |key: &str| metrics.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
         Ok(Self {
             postgres_ok: ok("postgres"),

@@ -7,7 +7,7 @@
 import { Link, type HistoryState } from '@tanstack/react-router'
 import { m } from 'motion/react'
 import { ChevronDown, ScrollText } from 'lucide-react'
-import { memo, useState, type ReactNode } from 'react'
+import { memo, useState } from 'react'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
 import { AgentLink } from '@nasiko/features/agents/components/AgentLink'
@@ -32,7 +32,6 @@ const STATUS_TONE: Record<Status, string> = {
   failed: 'text-destructive',
   ok: 'text-success',
   running: 'text-muted-foreground',
-  timed_out: 'text-warning',
   unchecked: 'text-muted-foreground',
   unknown: 'text-muted-foreground',
   checking: 'text-muted-foreground',
@@ -58,8 +57,6 @@ export const SessionRow = memo(function SessionRow({
   linkState,
   fresh,
   harness,
-  pick,
-  evalLabel,
 }: {
   s: SessionSummary
   agentLabel: string
@@ -75,10 +72,6 @@ export const SessionRow = memo(function SessionRow({
   fresh: boolean
   /** The agent is a coding harness: its session counts turns, not traces. */
   harness: boolean
-  /** Evals' checkbox cell, ahead of the row (evals/EntryPoints.tsx). */
-  pick?: ReactNode
-  /** Evals' "Can it become a task?" label, after the first input. */
-  evalLabel?: ReactNode
 }) {
   const input = s.first_input ?? s.session_id
   const badges = [...(slow ? ['slow' as const] : []), ...(costly ? ['costly' as const] : [])]
@@ -108,7 +101,6 @@ export const SessionRow = memo(function SessionRow({
       className="border-b border-border last:border-b-0"
     >
       <div className="group relative flex items-stretch transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50">
-        {pick}
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: s.session_id }}
@@ -164,7 +156,6 @@ export const SessionRow = memo(function SessionRow({
                 <SubagentLine count={subs.count} inclCost={inclCost} />
               </span>
             ) : null}
-            {evalLabel ? <span className="ml-2 inline-flex align-middle">{evalLabel}</span> : null}
           </span>
           <span className="hidden text-right font-medium tabular-nums @[672px]:inline">
             {fmtMoney(sessionCost(s))}
@@ -274,7 +265,7 @@ function RowDetail({
         {/* Only while this detail is open (v1c §5.10). */}
         <OpenChatLink sessionId={s.session_id} className="mt-1 w-fit" />
         {/* The session's latest request, as a flow (plans/feat-flows.md F19). */}
-        {latest && s.flow_count > 0 ? (
+        {latest ? (
           <OpenFlowLink
             flowId={latest}
             latest={(d.data?.traces.length ?? 0) > 1}

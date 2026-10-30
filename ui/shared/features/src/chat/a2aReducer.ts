@@ -15,13 +15,6 @@
  */
 import { toNumber } from './normalize'
 import { foldAgentName } from './agentName'
-import {
-  applyCoding,
-  emptyCoding,
-  parseCodingEvent,
-  type CodingEvent,
-  type CodingState,
-} from './codingEvents'
 import { isTruncationMarker } from './serverContract'
 import { tuning } from './tuning'
 import type { HitlFrame, HitlKind, UsageMeta } from './types'
@@ -79,7 +72,6 @@ export type TypedEvent =
   | { type: 'awaiting'; agent?: string; message?: string }
   | { type: 'agentNote'; agent: string; field: 'status' | 'content'; text: string }
   | { type: 'activity'; text: string }
-  | { type: 'coding'; event: CodingEvent }
   | { type: 'error'; message: string; code?: number }
 
 export interface TurnState {
@@ -111,14 +103,9 @@ export interface TurnState {
    * How many artifacts existed when the first `trace_meta` arrived. A routed reconnect replays the
    * sub-agent's own resumed stream before the orchestrator's new turn, which starts with
    * `trace_meta` (hitl/mod.rs deliver → trigger_new_orchestrator_turn): only later artifacts are
-   * Open Runtime's reply.
+   * OpenRuntime's reply.
    */
   replyArtifactsFrom: number | null
-  /**
-   * A harness session's calls, the approvals about them and its plan (`codingEvents.ts`). Empty for
-   * every other turn.
-   */
-  coding: CodingState
 }
 
 export const emptyTurn = (): TurnState => ({
@@ -138,7 +125,6 @@ export const emptyTurn = (): TurnState => ({
   calls: {},
   agentNotes: {},
   replyArtifactsFrom: null,
-  coding: emptyCoding(),
 })
 
 /**
@@ -217,12 +203,6 @@ const HITL_KINDS: readonly HitlKind[] = ['input_required', 'auth_required', 'too
 
 /** Nasiko data parts → events. Unknown types are ignored. */
 function dataEvents(d: Json): TypedEvent[] {
-  // A harness session's events are tagged by `event` (most carry `schema_version` too; the mode frames do not);
-  // none of Nasiko's other data parts has an `event`.
-  if (typeof d.event === 'string') {
-    const event = parseCodingEvent(d)
-    return event ? [{ type: 'coding', event }] : []
-  }
   const type = str(d.type)
   switch (type) {
     case 'trace_meta': {
@@ -236,10 +216,6 @@ function dataEvents(d: Json): TypedEvent[] {
       if (str(d.trace_id)) usage.trace_id = str(d.trace_id)
       if (n('input_tokens') !== null) usage.input_tokens = n('input_tokens') as number
       if (n('output_tokens') !== null) usage.output_tokens = n('output_tokens') as number
-      if (n('cache_read_tokens') !== null)
-        usage.cache_read_tokens = n('cache_read_tokens') as number
-      if (n('cache_creation_tokens') !== null)
-        usage.cache_creation_tokens = n('cache_creation_tokens') as number
       if (n('total_tokens') !== null) usage.total_tokens = n('total_tokens') as number
       if (n('cost_usd') !== null) usage.cost_usd = n('cost_usd') as number
       if (typeof d.estimated === 'boolean') usage.estimated = d.estimated
@@ -512,8 +488,6 @@ export function applyEvent(s: TurnState, e: TypedEvent): TurnState {
     }
     case 'activity':
       return { ...s, activity: [...s.activity, e.text].slice(-tuning.MAX_ACTIVITY) }
-    case 'coding':
-      return { ...s, coding: applyCoding(s.coding, e.event) }
     case 'awaiting':
       return { ...s, awaiting: { agent: e.agent, message: e.message } }
     case 'agentNote': {

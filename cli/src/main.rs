@@ -4,8 +4,7 @@ use clap_complete::Shell;
 use nasiko::commands;
 use nasiko::commands::local_agents::{self, ConnectOptions, DisconnectOptions};
 use nasiko::{
-    AgentDevCommands, AgentOpsCommands, EvalSubCommands, IntegrationSubCommands, McpSubCommands,
-    RegistrySubCommands,
+    AgentDevCommands, AgentOpsCommands, IntegrationSubCommands, McpSubCommands, RegistrySubCommands,
 };
 
 /// Nasiko CLI — Build, deploy, and manage AI agents.
@@ -22,8 +21,8 @@ const HELP_TEXT: &str = "\
 \x1b[33mUsage:\x1b[0m nasiko <COMMAND>
 
 \x1b[33mSetup:\x1b[0m
-  up         Start Nasiko locally from a clone (Docker Compose)
-  down       Stop the local Nasiko stack
+  up         Start local Nasiko cluster (agent devs)
+  down       Stop local Nasiko cluster
   connect    Register a CP by URL, or connect local coding agents
   disconnect Disconnect local coding agents
   use        Switch active cluster
@@ -48,8 +47,6 @@ const HELP_TEXT: &str = "\
   create-session  Create a new session on the active cluster
   history    Show message history for a session
   delete-session  Delete a session
-  harnesses  List coding-agent harnesses
-  session    Harness sessions (new/show/mode/suspend); chat with `chat --session <id>`
   context-strategy  How your chat history is selected (pacms/topk/lastk)
   budget     How much chat history a request carries (low/medium/high)
 
@@ -80,9 +77,6 @@ const HELP_TEXT: &str = "\
 \x1b[33mRegistry:\x1b[0m
   registry   Connect to and browse the artifact registry
 
-\x1b[33mEvals:\x1b[0m
-  eval       Replay finished coding tasks on other models (sessions/new/show/run/report; `local` on this machine)
-
 \x1b[33mMCP:\x1b[0m
   mcp        MCP Gateway — connectors, connections, sharing, credentials, oauth, agent-tools
 
@@ -100,17 +94,14 @@ Coding agents get up to three things: LLM routing through the Nasiko LLM router,
 connectors through the Nasiko gateway, and session reporting to Nasiko observability.
 On a terminal, connect asks about each; flags answer the same questions in scripts.
 Without a terminal, new routing gets MCP and reporting is off unless --reporting, --content
-or --no-content is given. Reporting always syncs usage (tokens, cost, latency, models, tools
-and subagents). Chat history (prompts, responses, tool output) is synced only to a cluster that
-keeps it, after asking or with --content; one that doesn't (a hosted Nasiko) gets usage only.
+or --no-content is given; scripts report prompt and response text only with --content.
 
 Examples:
   nasiko connect                       pick from the coding agents on this machine
   nasiko connect claude                set up Claude Code, asking about each part
   nasiko connect codex --config team -y
   nasiko connect cursor --reporting    Cursor supports session reporting only
-  nasiko connect https://cp.example.com --name prod
-  nasiko connect prod --url https://cp.example.com --login=false";
+  nasiko connect https://cp.example.com --name prod";
 
 #[derive(Subcommand)]
 #[command(subcommand_help_heading = "Commands")]
@@ -127,8 +118,6 @@ enum Commands {
     Mcp(McpCommands),
     #[command(flatten)]
     Integration(IntegrationCommands),
-    #[command(flatten)]
-    Eval(EvalCommands),
 }
 
 #[derive(Subcommand)]
@@ -148,33 +137,20 @@ enum IntegrationCommands {
 #[derive(Subcommand)]
 #[command(next_help_heading = "Setup")]
 enum CpCommands {
-    /// Start Nasiko locally: builds and runs this checkout's Docker Compose stack
-    #[command(after_help = "Run from a clone of the repository. Config: .env in the checkout")]
+    /// Start local Nasiko cluster (pulls CP image from DockerHub)
+    #[command(after_help = "Config: ~/.nasiko/.env")]
     Up,
-    /// Stop the local Nasiko stack (data is kept)
+    /// Stop local Nasiko cluster
     Down,
     /// Register a CP by URL, or connect local coding agents
     #[command(after_help = CONNECT_HELP)]
     Connect {
-        /// Control-plane name (with --url), control-plane URL, or a coding agent: claude, codex,
-        /// opencode, cursor. Omit to pick from the coding agents installed on this machine
+        /// Control-plane URL, or a coding agent: claude, codex, opencode, cursor.
+        /// Omit to pick from the coding agents installed on this machine
         target: Option<String>,
-        /// Control-plane URL to register
-        #[arg(long, short = 'u')]
-        url: Option<String>,
-        /// Control-plane name when TARGET is a URL (defaults to the URL's first label)
+        /// Name for a control plane registered by URL
         #[arg(long)]
         name: Option<String>,
-        /// Log in after registering; pass --login=false to only register
-        /// (a bare `--login` still means true).
-        #[arg(
-            long = "login",
-            default_value_t = true,
-            action = clap::ArgAction::Set,
-            num_args = 0..=1,
-            default_missing_value = "true"
-        )]
-        do_login: bool,
         #[command(flatten)]
         coding_agent: ConnectOptions,
     },
@@ -247,16 +223,6 @@ enum RegistryCommands {
 }
 
 #[derive(Subcommand)]
-#[command(next_help_heading = "Evals")]
-enum EvalCommands {
-    /// Replay finished coding tasks on other models and compare quality and cost
-    Eval {
-        #[command(subcommand)]
-        command: EvalSubCommands,
-    },
-}
-
-#[derive(Subcommand)]
 #[command(next_help_heading = "MCP")]
 enum McpCommands {
     /// Manage MCP Gateway connectors, connections, and agent tool access
@@ -268,16 +234,8 @@ enum McpCommands {
 
 #[derive(Subcommand)]
 enum AuthCommands {
-    /// Sign in to the active control plane — in the browser through its SSO when it has one,
-    /// otherwise with a username and password
-    Login {
-        /// Sign in through the control plane's SSO in your browser
-        #[arg(long, conflicts_with = "password")]
-        sso: bool,
-        /// Sign in with a username and password instead of SSO
-        #[arg(long)]
-        password: bool,
-    },
+    /// Save API token for active cluster
+    Login,
     /// Show current auth status
     Status,
     /// Clear stored token
@@ -310,44 +268,33 @@ enum ContextStrategyCommands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    nasiko::config::enable_default_cloud();
 
     match cli.command {
         Commands::Agent(cmd) => nasiko::dispatch_agent_dev(cmd),
         Commands::Ops(cmd) => nasiko::dispatch_agent_ops(cmd),
         Commands::Cp(cmd) => match cmd {
-            CpCommands::Up => commands::dev::start(),
+            CpCommands::Up => commands::dev::start(false),
             CpCommands::Down => commands::dev::stop(),
             CpCommands::Connect {
                 target,
-                url,
                 name,
-                do_login,
                 coding_agent,
-            } => {
-                let agent_target = target.as_deref().is_none_or(local_agents::is_coding_agent);
-                if agent_target && url.is_none() && name.is_none() {
-                    return local_agents::connect(target.as_deref(), &coding_agent);
+            } => match target.as_deref() {
+                Some(url) if !local_agents::is_coding_agent(url) => {
+                    if coding_agent.is_set() {
+                        anyhow::bail!(
+                            "coding-agent flags apply only to `nasiko connect [claude|codex|opencode|cursor]`"
+                        );
+                    }
+                    commands::cluster::connect(url, name.as_deref())
                 }
-                // A name that is not a coding agent may be an A2A agent running on this machine.
-                if !agent_target
-                    && url.is_none()
-                    && let Some(target) = target.as_deref()
-                    && let Some((agent, running)) = local_agents::running_a2a_agent(target)?
-                {
+                agent => {
                     if name.is_some() {
                         anyhow::bail!("--name applies only when connecting a control-plane URL");
                     }
-                    return local_agents::connect_a2a(&agent, &running, &coding_agent);
+                    local_agents::connect(agent, &coding_agent)
                 }
-                if coding_agent.is_set() {
-                    anyhow::bail!(
-                        "coding-agent flags apply only to `nasiko connect [claude|codex|opencode|cursor]`"
-                    );
-                }
-                let (url, name) = commands::cluster::control_plane_to_register(target, url, name)?;
-                commands::cluster::connect(&url, name.as_deref(), do_login)
-            }
+            },
             CpCommands::Disconnect { target, options } => {
                 local_agents::disconnect(target.as_deref(), &options)
             }
@@ -378,9 +325,7 @@ fn main() -> Result<()> {
                 }
             },
             CpCommands::Auth { command } => match command {
-                AuthCommands::Login { sso, password } => {
-                    commands::auth::login(commands::auth::LoginMethod::from_flags(sso, password))
-                }
+                AuthCommands::Login => commands::auth::login(),
                 AuthCommands::Status => commands::auth::status(),
                 AuthCommands::Logout => commands::auth::logout(),
                 AuthCommands::Whoami => commands::auth::whoami(),
@@ -418,9 +363,6 @@ fn main() -> Result<()> {
         },
         Commands::Mcp(cmd) => match cmd {
             McpCommands::Mcp { command } => nasiko::dispatch_mcp(command),
-        },
-        Commands::Eval(cmd) => match cmd {
-            EvalCommands::Eval { command } => nasiko::dispatch_eval(command),
         },
         Commands::Integration(cmd) => match cmd {
             IntegrationCommands::Integration { command } => nasiko::dispatch_integration(command),
@@ -483,120 +425,6 @@ impl<W: std::io::Write> std::io::Write for IgnoreBrokenPipe<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nasiko::EvalLocalCommands;
-
-    #[test]
-    fn parses_local_eval_harvest_and_tasks() {
-        let cli = Cli::try_parse_from([
-            "nasiko",
-            "eval",
-            "local",
-            "harvest",
-            "--repo",
-            "/r",
-            "--since",
-            "2026-11-01",
-            "--redo",
-        ])
-        .unwrap();
-        let Commands::Eval(EvalCommands::Eval {
-            command:
-                EvalSubCommands::Local {
-                    command:
-                        EvalLocalCommands::Harvest {
-                            repo, since, redo, ..
-                        },
-                },
-        }) = cli.command
-        else {
-            panic!("expected eval local harvest");
-        };
-        assert_eq!(repo, std::path::PathBuf::from("/r"));
-        assert_eq!(since.map(|d| d.to_string()).as_deref(), Some("2026-11-01"));
-        assert!(redo);
-
-        let cli = Cli::try_parse_from([
-            "nasiko",
-            "eval",
-            "local",
-            "tasks",
-            "--status",
-            "candidate",
-            "-j",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Eval(EvalCommands::Eval {
-                command: EvalSubCommands::Local {
-                    command: EvalLocalCommands::Tasks {
-                        status: Some(nasiko_evals::TaskStatus::Candidate),
-                        json: true
-                    }
-                }
-            })
-        ));
-        assert!(
-            Cli::try_parse_from(["nasiko", "eval", "local", "tasks", "--status", "done"]).is_err(),
-            "unknown status is refused"
-        );
-    }
-
-    #[test]
-    fn parses_cluster_eval_commands() {
-        let cli = Cli::try_parse_from([
-            "nasiko",
-            "eval",
-            "run",
-            "e1",
-            "--model",
-            "opus",
-            "--model",
-            "haiku",
-            "--attempts",
-            "2",
-            "--wait",
-        ])
-        .unwrap();
-        let Commands::Eval(EvalCommands::Eval {
-            command:
-                EvalSubCommands::Run {
-                    id,
-                    models,
-                    attempts,
-                    wait,
-                    tasks,
-                },
-        }) = cli.command
-        else {
-            panic!("expected eval run");
-        };
-        assert_eq!(id, "e1");
-        assert_eq!(models, vec!["opus", "haiku"]);
-        assert_eq!((attempts, wait, tasks.len()), (2, true, 0));
-        assert!(
-            Cli::try_parse_from(["nasiko", "eval", "run", "e1"]).is_err(),
-            "a run names at least one model"
-        );
-        for ok in [
-            vec!["nasiko", "eval", "new", "--limit", "5", "--name", "first"],
-            vec!["nasiko", "eval", "show", "e1"],
-            vec!["nasiko", "eval", "task", "e1", "t1"],
-            vec![
-                "nasiko", "eval", "report", "e1", "--run", "r1", "--format", "md",
-            ],
-            vec!["nasiko", "eval", "cancel", "e1", "r1"],
-            vec!["nasiko", "eval", "retry", "e1", "s1"],
-        ] {
-            assert!(Cli::try_parse_from(&ok).is_ok(), "{ok:?}");
-        }
-        for gone in [
-            ["nasiko", "eval", "datasets"],
-            ["nasiko", "eval", "harnesses"],
-        ] {
-            assert!(Cli::try_parse_from(gone).is_err(), "{gone:?}");
-        }
-    }
 
     #[test]
     fn parses_opencode_connect_options() {
@@ -662,54 +490,6 @@ mod tests {
             ])
             .is_err()
         );
-    }
-
-    #[test]
-    fn the_mcp_gateway_connects_and_disconnects_on_its_own() {
-        let cli =
-            Cli::try_parse_from(["nasiko", "connect", "claude", "--no-routing", "--mcp"]).unwrap();
-        let Commands::Cp(CpCommands::Connect { coding_agent, .. }) = cli.command else {
-            panic!("expected connect command");
-        };
-        assert!(coding_agent.no_routing && coding_agent.mcp);
-
-        let cli = Cli::try_parse_from(["nasiko", "disconnect", "claude", "--mcp"]).unwrap();
-        let Commands::Cp(CpCommands::Disconnect { options, .. }) = cli.command else {
-            panic!("expected disconnect command");
-        };
-        assert!(options.mcp && !options.routing && !options.reporting);
-    }
-
-    #[test]
-    fn parses_connect_with_name_and_url() {
-        let cli = Cli::try_parse_from([
-            "nasiko",
-            "connect",
-            "prod",
-            "--url",
-            "https://cp.example.com",
-            "--login=false",
-        ])
-        .unwrap();
-        let Commands::Cp(CpCommands::Connect {
-            target,
-            url,
-            do_login,
-            ..
-        }) = cli.command
-        else {
-            panic!("expected connect command");
-        };
-        assert_eq!(target.as_deref(), Some("prod"));
-        assert_eq!(url.as_deref(), Some("https://cp.example.com"));
-        assert!(!do_login);
-
-        let cli =
-            Cli::try_parse_from(["nasiko", "connect", "-u", "https://cp.example.com"]).unwrap();
-        let Commands::Cp(CpCommands::Connect { do_login, .. }) = cli.command else {
-            panic!("expected connect command");
-        };
-        assert!(do_login, "login is on unless --login=false");
     }
 
     #[test]
@@ -847,27 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_upload_coding_agent_hitl_flags() {
-        // --coding-agent with --no-hitl parses (mirrors push/deploy).
-        let cli =
-            Cli::try_parse_from(["nasiko", "upload", ".", "--coding-agent", "--no-hitl"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Ops(AgentOpsCommands::Upload {
-                coding_agent: true,
-                no_hitl: true,
-                hitl: false,
-                ..
-            })
-        ));
-        // --hitl and --no-hitl are mutually exclusive.
-        assert!(
-            Cli::try_parse_from(["nasiko", "upload", ".", "--hitl", "--no-hitl"]).is_err(),
-            "--hitl and --no-hitl cannot be combined"
-        );
-    }
-
-    #[test]
     fn parses_deploy_dry_run() {
         let cli = Cli::try_parse_from(["nasiko", "deploy", ".", "--dry-run", "--yes"]).unwrap();
         assert!(matches!(
@@ -878,101 +637,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[test]
-    fn parses_session_and_harness_commands() {
-        let cli = Cli::try_parse_from([
-            "nasiko",
-            "session",
-            "new",
-            "--harness",
-            "opencode",
-            "--repo",
-            "https://x/y.git",
-        ])
-        .unwrap();
-        let Commands::Ops(AgentOpsCommands::Session {
-            command:
-                nasiko::SessionCommands::New {
-                    harness,
-                    repo,
-                    mode,
-                    json,
-                },
-        }) = cli.command
-        else {
-            panic!("expected session new");
-        };
-        assert_eq!(harness, "opencode");
-        assert_eq!(repo.as_deref(), Some("https://x/y.git"));
-        assert_eq!(mode, None);
-        assert!(!json);
-
-        assert!(Cli::try_parse_from(["nasiko", "session", "new"]).is_err());
-        assert!(
-            Cli::try_parse_from(["nasiko", "session", "ls", "--all", "--state", "running"]).is_ok()
-        );
-        assert!(Cli::try_parse_from(["nasiko", "session", "rm", "s1", "--yes"]).is_ok());
-        assert!(Cli::try_parse_from(["nasiko", "session", "rm"]).is_err());
-        assert!(Cli::try_parse_from(["nasiko", "harnesses"]).is_ok());
-    }
-
-    #[test]
-    fn session_mode_shows_or_picks_and_chat_mode_needs_a_session() {
-        let cli = Cli::try_parse_from(["nasiko", "session", "mode", "s1"]).unwrap();
-        let Commands::Ops(AgentOpsCommands::Session {
-            command: nasiko::SessionCommands::Mode { id, mode, json },
-        }) = cli.command
-        else {
-            panic!("expected session mode");
-        };
-        assert_eq!((id.as_str(), mode, json), ("s1", None, false));
-
-        let picked =
-            Cli::try_parse_from(["nasiko", "session", "mode", "s1", "agent:plan"]).unwrap();
-        let Commands::Ops(AgentOpsCommands::Session {
-            command: nasiko::SessionCommands::Mode { mode, .. },
-        }) = picked.command
-        else {
-            panic!("expected session mode");
-        };
-        assert_eq!(mode.as_deref(), Some("agent:plan"));
-
-        assert!(Cli::try_parse_from(["nasiko", "session", "mode"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "nasiko",
-                "session",
-                "new",
-                "--harness",
-                "h",
-                "--mode",
-                "plan"
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(["nasiko", "chat", "--session", "s1", "--mode", "ask", "hi"])
-                .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(["nasiko", "chat", "--mode", "ask", "hi"]).is_err(),
-            "--mode only makes sense with --session"
-        );
-    }
-
-    #[test]
-    fn chat_session_conflicts_with_explicit_routing() {
-        assert!(Cli::try_parse_from(["nasiko", "chat", "--session", "s1", "hi"]).is_ok());
-        for flag in [["--agent", "a"], ["--session-id", "x"]] {
-            let args = ["nasiko", "chat", "--session", "s1", flag[0], flag[1]];
-            assert!(Cli::try_parse_from(args).is_err(), "{flag:?}");
-        }
-        for flag in ["--new", "--coding-agent", "--tui"] {
-            let args = ["nasiko", "chat", "--session", "s1", flag];
-            assert!(Cli::try_parse_from(args).is_err(), "{flag}");
-        }
     }
 
     #[test]
@@ -1019,9 +683,9 @@ mod tests {
             assert!(!script.contains("__claude-token"), "{shell}");
         }
 
-        // Hidden subcommands are dropped at every level, not just the top: `agents install`
-        // (hidden, renamed to `connect --reporting`) is gone while its visible siblings stay.
-        // Checked on the tree rather than the scripts, where "install" also appears elsewhere.
+        // Hidden subcommands are dropped at every level, not just the top: `agents discover`
+        // (hidden, renamed to `status`) is gone while its visible siblings stay. Checked on the
+        // tree rather than the scripts, where "discover" also appears in other commands' help.
         let tree = without_hidden_subcommands(&Cli::command());
         let agents = tree
             .get_subcommands()
@@ -1029,8 +693,7 @@ mod tests {
             .expect("agents command");
         let names: Vec<&str> = agents.get_subcommands().map(|c| c.get_name()).collect();
         assert!(names.contains(&"list-uploaded"), "{names:?}");
-        assert!(names.contains(&"discover"), "{names:?}");
-        assert!(!names.contains(&"install"), "{names:?}");
+        assert!(!names.contains(&"discover"), "{names:?}");
         assert!(!names.contains(&"report"), "{names:?}");
     }
 

@@ -37,12 +37,6 @@ pub struct ChatSessionView {
     pub updated_at: DateTime<Utc>,
     pub agent_name: Option<String>,
     pub is_coding_agent: bool,
-    /// The harness a coding session runs (`codex`, `claude-code`, `opencode`); `None` for any
-    /// other chat.
-    pub harness: Option<String>,
-    /// A coding session's sandbox state (`parked`, `starting`, `running`, `stopping`); `None` for
-    /// any other chat.
-    pub runtime_state: Option<String>,
     pub last_message: Option<String>,
     // Per-session rollups computed in the list query itself, so the sessions
     // page renders its stats columns without a trace-store round-trip.
@@ -97,10 +91,6 @@ pub struct CreateSession {
     /// When omitted the server generates one. If a session with this ID
     /// already exists and belongs to the caller, it is returned as-is.
     pub session_id: Option<String>,
-    /// The session mode a new chat with the caller's own harness agent starts in (`plan`, `ask`,
-    /// `auto_edit`, `auto`), held to the agent's cap like `PUT /api/sessions/{id}/mode`. Only for
-    /// a harness agent; ignored when the session already exists.
-    pub mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

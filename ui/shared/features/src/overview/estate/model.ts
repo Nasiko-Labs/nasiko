@@ -86,9 +86,6 @@ export function isOpen(p: Problem, scope: Scope, now: number): boolean {
   return scope === 'org' || p.mine
 }
 
-/** Whether the viewer may assign, snooze or mark `p` handled (OV-2's `may_decide`; absent on an older server: yes). */
-export const mayDecide = (p: Problem) => p.may_decide !== false
-
 /** The problems a view shows, highest score first. */
 export function visibleProblems(
   e: Estate,

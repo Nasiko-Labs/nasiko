@@ -1,26 +1,22 @@
 #!/usr/bin/env bash
 # Nasiko CLI installer: published to the registry as nasiko/install and served at
-# https://registry.nasiko.com/r/nasiko/install
+# https://registry.nasiko.dev/r/nasiko/install
 #
 # Usage:
-#   curl -fsSL https://registry.nasiko.com/r/nasiko/install | bash
-#
-# What the CLI installs, changes and sends: https://registry.nasiko.com/security/cli
+#   curl -fsSL https://registry.nasiko.dev/r/nasiko/install | bash
 #
 # Environment overrides (see docs/CLI_INSTALL.md):
 #   NASIKO_VERSION      version tag to install (default: latest)
 #   NASIKO_INSTALL_DIR  install destination (default: ~/.local/bin)
-#   NASIKO_REGISTRY     registry host (default: registry.nasiko.com)
+#   NASIKO_REGISTRY     registry host (default: registry.nasiko.dev)
 #
 # Design constraints (do not "fix" these):
 #   - Never invokes sudo; writes only to mktemp and the user-owned install dir.
 #   - Never edits shell rc files; prints the PATH line instead.
 #   - Anonymous pulls only: the nasiko/nasiko repository is public-read.
-#   - On macOS the download must be signed by Nasiko Inc and notarized (step 4b); there is no switch
-#     to skip it. Releases before the first signed one fail it: install a signed release instead.
 set -euo pipefail
 
-REGISTRY="${NASIKO_REGISTRY:-registry.nasiko.com}"
+REGISTRY="${NASIKO_REGISTRY:-registry.nasiko.dev}"
 REPO="nasiko/nasiko"
 VERSION="${NASIKO_VERSION:-latest}"
 API="https://${REGISTRY}/v2/${REPO}"
@@ -99,19 +95,6 @@ curl -fsSL -o "$tmp" "${API}/blobs/${layer}" || fail "blob download failed"
 got="sha256:$(sha256_of "$tmp")"
 [ "$got" = "$layer" ] || fail "digest mismatch: expected ${layer}, got ${got}"
 
-# --- 4b. macOS: signed by Nasiko Inc and notarized by Apple ----------------------
-# The digest proves the file is the one the registry lists; the signature proves who built it.
-# curl sets no quarantine flag, so Gatekeeper never looks at this file: the check is ours to make.
-# The requirement: a Developer ID Application certificate that Apple issued to team UV259L8J7K
-# (Nasiko Inc), and Apple's notarization ticket (looked up online; a bare binary carries none).
-if [ "$os" = darwin ]; then
-  command -v codesign >/dev/null || fail "codesign (part of macOS) is required to check the download"
-  requirement='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "UV259L8J7K" and notarized'
-  codesign --verify --strict -R "=${requirement}" "$tmp" 2>/dev/null ||
-    fail "signature check failed: this build is not signed by Nasiko Inc (UV259L8J7K) and notarized by Apple"
-  echo "→ signed by Nasiko Inc (UV259L8J7K), notarized by Apple"
-fi
-
 # --- 5. install (user-owned prefix, never sudo) ---------------------------------
 dir="${NASIKO_INSTALL_DIR:-${HOME}/.local/bin}"
 mkdir -p "$dir" 2>/dev/null ||
@@ -138,7 +121,3 @@ case ":${PATH}:" in
     echo "    export PATH=\"${dir}:\$PATH\""
     ;;
 esac
-echo
-echo "Next: point it at your Nasiko server (skip this for the hosted one), sign in, then connect your coding agents:"
-echo "    nasiko connect https://<your-server> --login=false"
-echo "    nasiko auth login"

@@ -1,12 +1,10 @@
 /**
- * Add (anyone) or edit (its creator or a superuser) a custom provider (plan §4.6). Test posts the typed base URL and key (the server's test
+ * Add or edit a custom provider (plan §4.6, superuser). Test posts the typed base URL and key (the server's test
  * endpoint takes them, not a provider id), so testing a saved provider needs its key typed again. The key is
  * write-only; the base URL must be http(s); test output renders as text only (eng #12). The endpoint type (`kind`) is
  * chosen on a create only: the server can't change it later. Azure also needs its `api-version`.
  */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useQuery } from '@tanstack/react-query'
-import { meQuery } from '@nasiko/data-access/auth'
 import { useEffect, useId, useState } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { z } from 'zod'
@@ -117,8 +115,6 @@ export function CustomProviderSheet({
 }
 
 function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
-  // A superuser's provider is shared with everyone; a member's is theirs alone (custom_providers.rs).
-  const shared = !!useQuery(meQuery).data?.is_superuser
   const ids = useId()
   const announce = useAnnounce()
   const save = useSaveCustomProvider()
@@ -217,7 +213,7 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
         <SheetTitle>
           {mode.kind === 'create' ? copy.cpNew : copy.cpEdit(mode.provider.display_name)}
         </SheetTitle>
-        <SheetDescription>{copy.cpDescription(shared)}</SheetDescription>
+        <SheetDescription>{copy.cpDescription}</SheetDescription>
       </SheetHeader>
       <form
         className="flex min-h-0 flex-1 flex-col"
@@ -231,12 +227,7 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-sm">
           <Field className="gap-1">
             <FieldLabel htmlFor={`${ids}-n`}>{copy.cpName}</FieldLabel>
-            <Input
-              id={`${ids}-n`}
-              placeholder={copy.cpNamePlaceholder}
-              {...register('name')}
-              maxLength={100}
-            />
+            <Input id={`${ids}-n`} {...register('name')} maxLength={100} />
           </Field>
           <Field className="gap-1">
             <FieldLabel htmlFor={`${ids}-t`}>{copy.cpKind}</FieldLabel>
@@ -294,7 +285,6 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
             <Input
               id={`${ids}-k`}
               type="password"
-              placeholder={copy.keyValuePlaceholder}
               autoComplete="new-password"
               {...register('key')}
               spellCheck={false}
@@ -309,11 +299,7 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
           </Field>
           <Field className="gap-1">
             <FieldLabel htmlFor={`${ids}-m`}>{copy.cpDefaultModel}</FieldLabel>
-            <Input
-              id={`${ids}-m`}
-              placeholder={copy.cpDefaultModelPlaceholder}
-              {...register('defaultModel')}
-            />
+            <Input id={`${ids}-m`} {...register('defaultModel')} />
             {modelBlocked ? <Warn>{copy.cantClear}</Warn> : null}
           </Field>
           <Controller

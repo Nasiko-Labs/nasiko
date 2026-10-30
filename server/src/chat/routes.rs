@@ -2,8 +2,8 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Multipart, Path, Query, State, rejection::JsonRejection},
-    http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{StatusCode, header},
+    response::IntoResponse,
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -16,11 +16,11 @@ use crate::auth::Claims;
 use crate::chat::turn_artifacts::DownloadTarget;
 use crate::state::AppState;
 
-use super::attachment_policy::{MAX_UPLOAD_FILE_BYTES, classify};
 use super::external_turn::{PersistExternalTurnError, persist_external_turn};
 use super::models::*;
 
 const MAX_FILES_PER_UPLOAD: usize = 10;
+const MAX_FILE_BYTES: usize = 50 * 1024 * 1024; // 50 MB
 
 /// Upper bound on how long the per-turn workspace capture may hold the chat
 /// persist path. The reader is a long-lived singleton, so after its first start
@@ -48,7 +48,7 @@ pub fn router() -> Router<AppState> {
             // Bound the multipart body to the file policy (count × per-file cap +
             // small overhead) so a chat upload can't buffer unbounded bytes (SRV-4).
             axum::routing::post(upload_files).layer(axum::extract::DefaultBodyLimit::max(
-                MAX_FILES_PER_UPLOAD * MAX_UPLOAD_FILE_BYTES + 1024 * 1024,
+                MAX_FILES_PER_UPLOAD * MAX_FILE_BYTES + 1024 * 1024,
             )),
         )
         .route(
@@ -144,17 +144,12 @@ fn surface_predicate(surface: Option<&str>, bind: usize) -> String {
 /// its own `WHERE`/`ORDER BY`/`LIMIT`. No user input is interpolated — the
 /// variants differ only in fixed predicates and bind-parameter numbering.
 ///
-/// Columns are listed, never `cs.*`: `chat_sessions` carries the sandbox token's ciphertext and
-/// its `jti`, which a list of sessions has no business reading (and `ChatSessionView` does not
-/// have them). Add a column here only if the view needs it.
-///
 /// The second `LATERAL` is what keeps the sessions page off the trace store:
 /// message/trace counts, billed tokens and p50 latency all come from
 /// `chat_messages` columns (migration 041), covered by
 /// `idx_messages_session(session_id, timestamp)`.
 const SESSION_LIST_SELECT: &str = r#"
-    SELECT cs.session_id, cs.user_id, cs.agent_id, cs.agent_url, cs.title, cs.session_type,
-           cs.created_at, cs.updated_at,
+    SELECT cs.*,
            CASE
              WHEN a.coding_agent_integration_id IS NOT NULL
                   AND u.username IS NOT NULL
@@ -163,8 +158,6 @@ const SESSION_LIST_SELECT: &str = r#"
              ELSE a.name
            END AS agent_name,
            (a.coding_agent_integration_id IS NOT NULL) AS is_coding_agent,
-           CASE WHEN a.workload_kind = 'harness' THEN a.harness_id END AS harness,
-           CASE WHEN a.workload_kind = 'harness' THEN cs.runtime_state END AS runtime_state,
            lm.content AS last_message,
            agg.message_count,
            agg.trace_count,
@@ -373,22 +366,16 @@ async fn create_session(
     let (agent_id, agent_url): (Option<Uuid>, Option<String>) = match &body.agent_id {
         None => (None, None),
         Some(id_or_name) => {
-            // Live agents only: a deleted agent's name can belong to a new agent, and the
-            // lookup by name must find that one, not whichever row Postgres returns first.
             let row = if let Ok(uuid) = id_or_name.parse::<Uuid>() {
-                sqlx::query_scalar::<_, Uuid>(
-                    "SELECT id FROM agents WHERE id = $1 AND deleted_at IS NULL",
-                )
-                .bind(uuid)
-                .fetch_optional(&state.db)
-                .await
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM agents WHERE id = $1")
+                    .bind(uuid)
+                    .fetch_optional(&state.db)
+                    .await
             } else {
-                sqlx::query_scalar::<_, Uuid>(
-                    "SELECT id FROM agents WHERE name = $1 AND deleted_at IS NULL",
-                )
-                .bind(id_or_name)
-                .fetch_optional(&state.db)
-                .await
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM agents WHERE name = $1")
+                    .bind(id_or_name)
+                    .fetch_optional(&state.db)
+                    .await
             };
 
             match row {
@@ -439,25 +426,6 @@ async fn create_session(
         _ => format!("{PLATFORM_SESSION_PREFIX}_{}", Uuid::new_v4().simple()),
     };
 
-    // A mode picked before the first message (the web's New chat): checked like a later pick, and
-    // stored with the row so the first turn already runs in it.
-    let desired_mode = match (body.mode.as_deref(), agent_id) {
-        (None, _) => None,
-        (Some(_), None) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "a session mode needs a harness agent",
-            )
-                .into_response();
-        }
-        (Some(mode), Some(agent_id)) => {
-            match crate::sessions::routes::first_pick(&state, user_id, agent_id, mode).await {
-                Ok(pick) => Some(pick),
-                Err(refused) => return refused,
-            }
-        }
-    };
-
     // tracing::info!(body = ?body, "Received create session request");
     // Derive the session title from the user's first prompt synchronously: block
     // on the LLM so the row is inserted with its final title in a single INSERT.
@@ -466,7 +434,7 @@ async fn create_session(
     // (or "New chat"), so creation never fails on the model.
     let title = match body.first_prompt.as_deref().map(str::trim) {
         Some(prompt) if !prompt.is_empty() => {
-            crate::titling::title_from_prompt(&state, user_id, prompt).await
+            crate::titling::title_from_prompt(&state, prompt).await
         }
         _ => "New chat".to_string(),
     };
@@ -479,8 +447,8 @@ async fn create_session(
         "orchestrator"
     };
     let result = sqlx::query_as::<_, ChatSession>(
-        r#"INSERT INTO chat_sessions (session_id, user_id, agent_id, agent_url, title, session_type, desired_mode)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+        r#"INSERT INTO chat_sessions (session_id, user_id, agent_id, agent_url, title, session_type)
+           VALUES ($1, $2, $3, $4, $5, $6)
            RETURNING *"#,
     )
     .bind(&session_id)
@@ -489,7 +457,6 @@ async fn create_session(
     .bind(&agent_url)
     .bind(&title)
     .bind(session_type)
-    .bind(&desired_mode)
     .fetch_one(&state.db)
     .await;
 
@@ -573,37 +540,6 @@ async fn get_session(
 
     let limit = params.limit.clamp(1, 500);
 
-    // Tiered sessions: the oldest `limit` rows of the merged hot+cold
-    // conversation, read bounded on both tiers.
-    match super::cold::is_cold(&state.db, &session_id).await {
-        Ok(false) => {}
-        Ok(true) => {
-            let q = nasiko_event_store::chat_page::PageQuery {
-                after: None,
-                before: None,
-                ascending: true,
-                include_system: true,
-                limit: limit as usize,
-            };
-            return match state.event_store().chat_page(&session_id, q).await {
-                Ok(rows) => {
-                    #[derive(serde::Serialize)]
-                    struct ColdResponse {
-                        data: Vec<ChatMessage>,
-                    }
-                    let data: Vec<ChatMessage> =
-                        rows.into_iter().map(super::cold::to_message).collect();
-                    Json(ColdResponse { data }).into_response()
-                }
-                Err(e) => {
-                    tracing::error!(%e, session_id, "get_session: cold load failed");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            };
-        }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-
     let messages = match sqlx::query_as::<_, ChatMessage>(
         r#"SELECT * FROM chat_messages
            WHERE session_id = $1
@@ -671,31 +607,22 @@ async fn delete_session(
 
     // FIX: verify ownership BEFORE touching any files — prevents IDOR where an
     // attacker deletes another user's S3 objects then receives 404.
-    // The owner only, superusers included (as delete_file/download_file): a superuser sees
-    // other users' spend, never their conversations, and does not remove them either.
+    // Superusers bypass the ownership check (consistent with delete_file/download_file).
     // DB errors surface as 500, not silently as 404.
-    let owned = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = $1 AND user_id = $2)",
-    )
-    .bind(&session_id)
-    .bind(user_id)
-    .fetch_one(&state.db)
-    .await;
-    match owned {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    if !claims.is_superuser {
+        let owned = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = $1 AND user_id = $2)",
+        )
+        .bind(&session_id)
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await;
 
-    // A harness session is deleted the one way every harness session is: never while a turn is
-    // using it, and with its sandbox, its token, its attachments and its archived messages.
-    match crate::sessions::SessionStore::new(state.db.clone())
-        .get(&session_id)
-        .await
-    {
-        Ok(Some(row)) => return delete_harness_session(&state, row).await,
-        Ok(None) => {}
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        match owned {
+            Ok(true) => {}
+            Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     }
 
     // Collect S3 keys — propagate DB errors so we never silently orphan file rows.
@@ -728,94 +655,20 @@ async fn delete_session(
         }
     }
 
-    // A sandbox token is revoked only after the delete matched, from what `RETURNING` hands back
-    // (a row whose harness agent was deleted can still carry one). Revoking from the deleted row
-    // (not before) means a caller who may not delete the session cannot revoke its token either.
-    //
-    // The session row and the request to erase its tiered (cold) messages commit
-    // together, so a delete never leaves cold copies behind unrecorded. Only a
-    // session that may have cold rows gets one: it was tiered (`cold_since`), or a
-    // chat batch is mid-write and may hold some of its messages. Every other
-    // delete stays a plain Postgres delete, with no cold-store work.
-    let result: Result<Option<(Option<String>, bool)>, anyhow::Error> = async {
-        let mut tx = state.db.begin().await?;
-        let deleted: Option<(Option<String>, bool)> = sqlx::query_as(
-            "DELETE FROM chat_sessions WHERE session_id = $1 AND user_id = $2
-             RETURNING sandbox_token_jti,
-                 cold_since IS NOT NULL
-                 OR EXISTS (SELECT 1 FROM tier_batches
-                             WHERE table_name = 'chat_messages' AND state = 'writing')",
-        )
-        .bind(&session_id)
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if matches!(deleted, Some((_, true))) {
-            nasiko_event_store::EventStore::record_session_erasure(&mut tx, &session_id).await?;
-        }
-        tx.commit().await?;
-        Ok(deleted)
-    }
+    let result = sqlx::query(
+        "DELETE FROM chat_sessions WHERE session_id = $1 AND (user_id = $2 OR $3::bool)",
+    )
+    .bind(&session_id)
+    .bind(user_id)
+    .bind(claims.is_superuser)
+    .execute(&state.db)
     .await;
 
     match result {
-        Ok(Some((jti, may_be_cold))) => {
-            if let Some(jti) = jti {
-                crate::sessions::teardown::revoke_deleted(&state, &session_id, &jti).await;
-            }
-            if may_be_cold {
-                spawn_cold_session_erasure(
-                    crate::state::event_store(&state.config, &state.db),
-                    session_id,
-                );
-            }
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::error!(%e, session_id, "delete chat session failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+        Ok(r) if r.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-}
-
-/// `DELETE /api/chat/sessions/{id}` on a harness session the caller owns
-/// (`sessions::delete::delete_session`); a session a turn is using is 409 `session_busy`, as on
-/// `DELETE /api/sessions/{id}`.
-async fn delete_harness_session(
-    state: &AppState,
-    row: crate::sessions::model::SessionRow,
-) -> Response {
-    use crate::sessions::delete::{Deleted, delete_session};
-    let session_id = row.session_id.clone();
-    match delete_session(state, row).await {
-        Ok(Deleted::Done) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Deleted::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Deleted::Busy) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "a turn is using this session", "code": "session_busy" })),
-        )
-            .into_response(),
-        Err(e) => {
-            tracing::error!(%e, session_id, "delete harness session failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
-/// Removes a deleted chat's tiered messages off the request path. A busy tiering
-/// lock or a cold-store error leaves the recorded request for the tiering worker.
-pub(crate) fn spawn_cold_session_erasure(
-    store: nasiko_event_store::EventStore,
-    session_id: String,
-) {
-    tokio::spawn(async move {
-        match store.erase_session(&session_id).await {
-            Ok(true) => tracing::debug!(session_id, "cold chat messages erased"),
-            Ok(false) => tracing::debug!(session_id, "cold chat erase pending: tiering lock busy"),
-            Err(e) => tracing::warn!(%e, session_id, "cold chat erase pending: will retry"),
-        }
-    });
 }
 
 // ─── Messages ───────────────────────────────────────────────────────────────
@@ -888,76 +741,51 @@ async fn list_messages(
     // consistent with what the client actually receives.
     //
     // Fetch DESC in all cases except `after`; reverse in Rust so client always sees ASC.
-    // Sessions with tiered history read one bounded page from each tier
-    // (`EventStore::chat_page`, same keyset and filters), in the same read order.
-    let cold_page: Option<Vec<ChatMessage>> =
-        match super::cold::is_cold(&state.db, &session_id).await {
-            Ok(false) => None,
-            Ok(true) => {
-                let q = nasiko_event_store::chat_page::PageQuery {
-                    after,
-                    before,
-                    ascending: false,
-                    include_system: false,
-                    limit: fetch as usize,
-                };
-                match state.event_store().chat_page(&session_id, q).await {
-                    Ok(rows) => Some(rows.into_iter().map(super::cold::to_message).collect()),
-                    Err(e) => {
-                        tracing::error!(%e, session_id, "list_messages: cold page failed");
-                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    }
-                }
-            }
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-    let (msg_result, fetched_asc): (Result<Vec<ChatMessage>, _>, bool) =
-        match (cold_page, before, after) {
-            (Some(rows), _, _) => (Ok(rows), after.is_some()),
-            (None, _, Some((after_ts, after_id))) => {
-                let r = sqlx::query_as::<_, ChatMessage>(
-                    r#"SELECT * FROM chat_messages
+    let (msg_result, fetched_asc): (Result<Vec<ChatMessage>, _>, bool) = match (before, after) {
+        (_, Some((after_ts, after_id))) => {
+            let r = sqlx::query_as::<_, ChatMessage>(
+                r#"SELECT * FROM chat_messages
                    WHERE session_id = $1 AND role <> 'system' AND (timestamp, id) > ($2, $3)
                    ORDER BY timestamp ASC, id ASC
                    LIMIT $4"#,
-                )
-                .bind(&session_id)
-                .bind(after_ts)
-                .bind(after_id)
-                .bind(fetch)
-                .fetch_all(&state.db)
-                .await;
-                (r, true)
-            }
-            (None, Some((before_ts, before_id)), None) => {
-                let r = sqlx::query_as::<_, ChatMessage>(
-                    r#"SELECT * FROM chat_messages
+            )
+            .bind(&session_id)
+            .bind(after_ts)
+            .bind(after_id)
+            .bind(fetch)
+            .fetch_all(&state.db)
+            .await;
+            (r, true)
+        }
+        (Some((before_ts, before_id)), None) => {
+            let r = sqlx::query_as::<_, ChatMessage>(
+                r#"SELECT * FROM chat_messages
                    WHERE session_id = $1 AND role <> 'system' AND (timestamp, id) < ($2, $3)
                    ORDER BY timestamp DESC, id DESC
                    LIMIT $4"#,
-                )
-                .bind(&session_id)
-                .bind(before_ts)
-                .bind(before_id)
-                .bind(fetch)
-                .fetch_all(&state.db)
-                .await;
-                (r, false)
-            }
-            (None, None, None) => {
-                let r = sqlx::query_as::<_, ChatMessage>(
-                    r#"SELECT * FROM chat_messages
+            )
+            .bind(&session_id)
+            .bind(before_ts)
+            .bind(before_id)
+            .bind(fetch)
+            .fetch_all(&state.db)
+            .await;
+            (r, false)
+        }
+        (None, None) => {
+            let r = sqlx::query_as::<_, ChatMessage>(
+                r#"SELECT * FROM chat_messages
                    WHERE session_id = $1 AND role <> 'system'
                    ORDER BY timestamp DESC, id DESC
                    LIMIT $2"#,
-                )
-                .bind(&session_id)
-                .bind(fetch)
-                .fetch_all(&state.db)
-                .await;
-                (r, false)
-            }
-        };
+            )
+            .bind(&session_id)
+            .bind(fetch)
+            .fetch_all(&state.db)
+            .await;
+            (r, false)
+        }
+    };
     let mut rows = match msg_result {
         Ok(r) => r,
         Err(e) => {
@@ -975,14 +803,6 @@ async fn list_messages(
     if !fetched_asc {
         rows.reverse();
     }
-
-    // Attachments are served from `chat_message_files`, never from a stored copy of them.
-    // `send_message` claims a client's uploads onto the row by setting `message_id` and flips
-    // `has_file_parts`, but writes no inline `file_parts`; `delete_file` removes a row without
-    // rewriting any JSON that named it. Deriving the array at read time is what keeps those two
-    // honest — one history page costs one extra query instead of a `/files` call per message,
-    // and a part can never outlive the file it points at.
-    hydrate_file_parts(&state, &mut rows).await;
 
     let out_prev_cursor = rows
         .first()
@@ -1224,13 +1044,7 @@ async fn send_message(
     if msg.role == "assistant" && !is_failure {
         let capture = tokio::time::timeout(
             CAPTURE_TIMEOUT,
-            capture_turn_files(
-                &state,
-                &session_id,
-                msg.id,
-                msg.trace_id.as_deref(),
-                &msg.content,
-            ),
+            capture_turn_files(&state, &session_id, msg.id, &msg.content),
         )
         .await;
         match capture {
@@ -1443,7 +1257,6 @@ async fn capture_turn_files(
     state: &AppState,
     session_id: &str,
     message_id: Uuid,
-    trace_id: Option<&str>,
     reply: &str,
 ) -> Option<serde_json::Value> {
     // First: a turn-artifact source another edition may have installed (no-op in
@@ -1454,7 +1267,7 @@ async fn capture_turn_files(
     let external = state
         .turn_artifacts
         .get()
-        .capture(&state.db, session_id, message_id, trace_id)
+        .capture(&state.db, session_id, message_id)
         .await;
     if !external.is_empty() {
         let file_parts = serde_json::Value::Array(external);
@@ -1555,65 +1368,6 @@ async fn capture_turn_files(
     Some(file_parts)
 }
 
-/// The one shape a file reaches a client as. `capture_turn_files` writes these same four keys
-/// into `chat_messages.file_parts`, so a hydrated page and a captured reply are indistinguishable
-/// to the frontend.
-fn file_part_json(f: &ChatMessageFile) -> serde_json::Value {
-    serde_json::json!({
-        "id": f.id,
-        "name": f.filename,
-        "size": f.size_bytes,
-        "mime": f.mime_type,
-    })
-}
-
-/// Fill `file_parts` for one history page from `chat_message_files`, in a single query.
-///
-/// Only rows already flagged `has_file_parts` are looked up, so a page with no attachments
-/// costs nothing. A message with no file rows keeps whatever it already carries: a capture
-/// inserts its rows before it writes the JSON, so the rows are a superset and a lookup failure
-/// degrades to the stored copy rather than to an empty transcript.
-async fn hydrate_file_parts(state: &AppState, rows: &mut [ChatMessage]) {
-    let ids: Vec<Uuid> = rows
-        .iter()
-        .filter(|m| m.has_file_parts)
-        .map(|m| m.id)
-        .collect();
-    if ids.is_empty() {
-        return;
-    }
-    let files = match sqlx::query_as::<_, ChatMessageFile>(
-        "SELECT * FROM chat_message_files WHERE message_id = ANY($1) ORDER BY created_at ASC",
-    )
-    .bind(&ids)
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(%e, "list_messages: file hydrate failed; serving stored file_parts");
-            return;
-        }
-    };
-
-    let mut by_message: std::collections::HashMap<Uuid, Vec<serde_json::Value>> =
-        std::collections::HashMap::new();
-    for f in &files {
-        let Some(message_id) = f.message_id else {
-            continue;
-        };
-        by_message
-            .entry(message_id)
-            .or_default()
-            .push(file_part_json(f));
-    }
-    for m in rows.iter_mut() {
-        if let Some(parts) = by_message.remove(&m.id) {
-            m.file_parts = Some(sqlx::types::Json(serde_json::Value::Array(parts)));
-        }
-    }
-}
-
 // ─── File upload ─────────────────────────────────────────────────────────────
 
 /// Roll back all successfully uploaded files on a partial failure.
@@ -1671,7 +1425,7 @@ async fn upload_files(
         }
 
         let filename = field.file_name().unwrap_or("upload").to_string();
-        let declared_type = field
+        let mime_type = field
             .content_type()
             .unwrap_or("application/octet-stream")
             .to_string();
@@ -1682,8 +1436,13 @@ async fn upload_files(
             match field.chunk().await {
                 Ok(Some(chunk)) => {
                     buf.extend_from_slice(&chunk);
-                    if buf.len() > MAX_UPLOAD_FILE_BYTES {
-                        break;
+                    if buf.len() > MAX_FILE_BYTES {
+                        cleanup_uploaded(&state, &uploaded).await;
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!("file '{filename}' exceeds 50 MB limit"),
+                        )
+                            .into_response();
                     }
                 }
                 Ok(None) => break,
@@ -1693,33 +1452,16 @@ async fn upload_files(
                 }
             }
         }
-        let (class, mime_type) = classify(&buf, &declared_type, &filename);
-        if buf.len() > class.limit() {
-            cleanup_uploaded(&state, &uploaded).await;
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "file '{filename}' is over the {} MB limit for {} files",
-                    class.limit() / (1024 * 1024),
-                    class.label()
-                ),
-            )
-                .into_response();
-        }
         let data = buf.freeze();
 
         let file_id = Uuid::new_v4();
-        let storage_key = super::attachment_store::chat_file_key(&session_id, file_id);
+        let storage_key = format!("chat-files/{session_id}/{file_id}");
         let size_bytes = data.len() as i64;
 
         if let Err(e) = state.oci_storage.put_blob(&storage_key, data).await {
             tracing::warn!(file_id = %file_id, %e, "S3 put_blob failed; rolling back previous uploads");
             cleanup_uploaded(&state, &uploaded).await;
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "file storage is unavailable; try again",
-            )
-                .into_response();
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
 
         let record = sqlx::query_as::<_, ChatMessageFile>(
@@ -1813,7 +1555,6 @@ fn download_target_response(target: DownloadTarget) -> axum::response::Response 
                 (header::CONTENT_TYPE, mime),
                 (header::CONTENT_LENGTH, size.to_string()),
                 (header::CONTENT_DISPOSITION, content_disposition),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
             ],
             Body::from_stream(body),
         )
@@ -1834,14 +1575,14 @@ async fn download_file(
         Err(e) => return e.into_response(),
     };
 
-    // The chat's owner only, superusers included: an attachment is part of the conversation.
     let row = sqlx::query_as::<_, ChatMessageFile>(
         r#"SELECT cmf.* FROM chat_message_files cmf
            JOIN chat_sessions cs ON cs.session_id = cmf.session_id
-           WHERE cmf.id = $1 AND cs.user_id = $2"#,
+           WHERE cmf.id = $1 AND (cs.user_id = $2 OR $3)"#,
     )
     .bind(file_id)
     .bind(user_id)
+    .bind(claims.is_superuser)
     .fetch_optional(&state.db)
     .await;
 
@@ -1866,58 +1607,20 @@ async fn download_file(
     // Phase 1 captures keep their bytes in the agent's PVC; `storage_uri` encodes
     // the reader-side location (`workspace://<owner>/<agent>/<relpath>`) and we
     // stream them out. Uploads (and Phase 2 captures) live in object storage and
-    // are served from it by this route. The route is identical either way, so the FE
+    // redirect to a presigned URL. The route is identical either way, so the FE
     // never learns where the bytes are.
     if let Some(rest) = file.storage_uri.strip_prefix("workspace://") {
         return stream_workspace_file(&state, &file, rest).await;
     }
 
-    match state.oci_storage.get_blob(&file.storage_uri).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, download_content_type(&file.mime_type)),
-                (
-                    header::CONTENT_DISPOSITION,
-                    download_disposition(&file.mime_type, &file.filename),
-                ),
-                (
-                    header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(nasiko_runtime::BlobStoreError::NotFound(_)) => StatusCode::GONE.into_response(),
-        Err(e) => {
-            tracing::warn!(file_id = %file.id, %e, "chat file bytes unreadable");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+    match state
+        .oci_storage
+        .presigned_get_url(&file.storage_uri, 3600)
+        .await
+    {
+        Ok(url) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, url)]).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-}
-
-const PREVIEWABLE_IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-
-const FILENAME_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
-fn download_content_type(mime_type: &str) -> HeaderValue {
-    HeaderValue::from_str(mime_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
-}
-
-fn download_disposition(mime_type: &str, filename: &str) -> HeaderValue {
-    let kind = if PREVIEWABLE_IMAGES.contains(&mime_type.to_ascii_lowercase().as_str()) {
-        "inline"
-    } else {
-        "attachment"
-    };
-    let name = percent_encoding::utf8_percent_encode(filename, FILENAME_ENCODE_SET);
-    HeaderValue::from_str(&format!("{kind}; filename*=UTF-8''{name}"))
-        .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
 /// Stream a PVC-backed capture out of the agent's `/workspace` via the runtime's
@@ -1982,14 +1685,14 @@ async fn delete_file(
         Err(e) => return e.into_response(),
     };
 
-    // The chat's owner only, superusers included: an attachment is part of the conversation.
     let row = sqlx::query_as::<_, ChatMessageFile>(
         r#"SELECT cmf.* FROM chat_message_files cmf
            JOIN chat_sessions cs ON cs.session_id = cmf.session_id
-           WHERE cmf.id = $1 AND cs.user_id = $2"#,
+           WHERE cmf.id = $1 AND (cs.user_id = $2 OR $3)"#,
     )
     .bind(file_id)
     .bind(user_id)
+    .bind(claims.is_superuser)
     .fetch_optional(&state.db)
     .await;
 
@@ -2078,13 +1781,6 @@ mod tests {
                 .get(header::CONTENT_DISPOSITION)
                 .and_then(|v| v.to_str().ok()),
             Some("attachment; filename*=UTF-8''a.txt")
-        );
-        assert_eq!(
-            stream
-                .headers()
-                .get(header::X_CONTENT_TYPE_OPTIONS)
-                .and_then(|v| v.to_str().ok()),
-            Some("nosniff")
         );
 
         assert_eq!(

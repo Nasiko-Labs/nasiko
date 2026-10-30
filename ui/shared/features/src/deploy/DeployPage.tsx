@@ -1,22 +1,21 @@
 /**
- * Deploy an agent (plans/feat-deploy.md §4; approved mockup: Deploy variant C). The methods are four cards on shadcn
- * `Tabs`, with the method in the URL (`?method=`, replaced, not pushed): Upload, GitHub, Registry, External agent.
+ * Deploy an agent (plans/feat-deploy.md §4; approved mockup: Deploy variant C). The methods are three cards on shadcn
+ * `Tabs`, with the method in the URL (`?method=`, replaced, not pushed): Upload, GitHub, Registry.
  */
 import { useQuery } from '@tanstack/react-query'
-import { Container, FolderGit2, Globe, Upload } from 'lucide-react'
+import { Container, FolderGit2, Upload } from 'lucide-react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@nasiko/ui/primitives/tabs'
 import { meQuery } from '@nasiko/data-access/auth'
 import { copy } from './copy'
-import { ExternalTab } from './ExternalTab'
 import { GithubTab } from './GithubTab'
 import { RegistryTab } from './RegistryTab'
-import { DEPLOY_METHODS, type DeployMethod, type DeploySearch, lockedName } from './search'
+import { DEPLOY_METHODS, type DeployMethod, type DeploySearch } from './search'
 import { UploadTab } from './UploadTab'
 
-const ICON = { upload: Upload, github: FolderGit2, registry: Container, external: Globe } as const
+const ICON = { upload: Upload, github: FolderGit2, registry: Container } as const
 
 export function DeployPage({
   search,
@@ -43,7 +42,7 @@ export function DeployPage({
         <TabsList
           data-tour="deploy-methods"
           aria-label={copy.methods.label}
-          className="grid w-full grid-cols-4 items-stretch gap-3 bg-transparent p-0 group-data-[orientation=horizontal]/tabs:h-auto @max-[640px]:grid-cols-2 @max-[640px]:gap-2"
+          className="grid w-full grid-cols-3 items-stretch gap-3 bg-transparent p-0 group-data-[orientation=horizontal]/tabs:h-auto @max-[640px]:gap-2"
         >
           {DEPLOY_METHODS.map((m) => {
             const Icon = ICON[m]
@@ -56,7 +55,7 @@ export function DeployPage({
                 className="h-auto min-w-0 flex-col items-start justify-start gap-1 rounded-lg border-border bg-card p-3 text-left font-normal whitespace-normal text-foreground shadow-xs hover:border-ring/60 @max-[640px]:justify-center @max-[640px]:p-2 pointer-coarse:min-h-11 data-active:border-primary data-active:bg-card data-active:ring-1 data-active:ring-primary dark:data-active:border-primary dark:data-active:bg-card"
               >
                 <span className="flex items-center gap-2 text-sm font-medium">
-                  {/* Phones: words only, two cards a row. */}
+                  {/* Phones: words only, so the three cards fit side by side. */}
                   <Icon aria-hidden className="size-4 @max-[480px]:hidden" />
                   {copy.methods[m]}
                 </span>
@@ -74,29 +73,17 @@ export function DeployPage({
           {me.data ? (
             <UploadTab
               userId={me.data.sub}
-              prefill={{
-                name: search.name,
-                version: search.version,
-                locked: lockedName(search) !== null,
-              }}
-              keyNotice
+              prefill={{ name: search.name, version: search.version }}
             />
           ) : (
             <Skeleton className="h-80 w-full" />
           )}
         </TabsContent>
         <TabsContent value="github">
-          <GithubTab search={search} setSearch={setSearch} keyNotice />
-        </TabsContent>
-        <TabsContent value="external">
-          <ExternalTab keyNotice />
+          <GithubTab search={search} setSearch={setSearch} />
         </TabsContent>
         <TabsContent value="registry">
-          {me.data ? (
-            <RegistryTab userId={me.data.sub} keyNotice />
-          ) : (
-            <Skeleton className="h-48 w-full" />
-          )}
+          {me.data ? <RegistryTab userId={me.data.sub} /> : <Skeleton className="h-48 w-full" />}
         </TabsContent>
       </Tabs>
     </div>

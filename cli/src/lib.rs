@@ -5,7 +5,6 @@ pub mod hitl;
 pub mod oci;
 pub mod session_store;
 pub mod skill;
-pub mod tool_calls;
 pub mod util;
 pub mod version_prompt;
 
@@ -210,16 +209,6 @@ pub enum AgentOpsCommands {
         /// Overrides any `workloadKind` in AgentCard.json.
         #[arg(long)]
         coding_agent: bool,
-        /// Deprecated / redundant: HITL is ON by default for coding agents, so
-        /// each tool call pauses for a decision via the HITL API. Accepted for
-        /// back-compat; pass --no-hitl to run the agent unattended instead.
-        #[arg(long)]
-        hitl: bool,
-        /// Opt out of human-approval gating: the coding agent's tool use runs
-        /// unattended (autonomous/batch), auto-approving every request. Only
-        /// meaningful with --coding-agent; HITL is on by default otherwise.
-        #[arg(long, conflicts_with = "hitl")]
-        no_hitl: bool,
     },
     /// Deploy an agent from an OCI/artifact-registry reference
     ///
@@ -361,21 +350,6 @@ pub enum AgentOpsCommands {
         /// A guardrail only; the server still drives the turn by the agent's kind.
         #[arg(long)]
         coding_agent: bool,
-        /// Chat in a harness session made by `nasiko session new`; the session picks the agent.
-        /// It also becomes the current conversation for that agent.
-        #[arg(long, conflicts_with_all = ["agent", "session_id", "new", "tui", "resume", "coding_agent"])]
-        session: Option<String>,
-        /// With `--session`: pick the session's mode before chatting (plan, ask, auto_edit, auto,
-        /// or agent:<id>). It takes effect for this turn, and stays for the ones after.
-        #[arg(long, requires = "session")]
-        mode: Option<String>,
-    },
-    /// List the coding-agent harnesses a session can run on
-    Harnesses,
-    /// Harness sessions: a sandboxed coding agent you chat with across turns
-    Session {
-        #[command(subcommand)]
-        command: SessionCommands,
     },
     /// List chat sessions
     Sessions {
@@ -660,14 +634,14 @@ pub enum MafCommands {
     /// Run one instruction end to end and report every stage
     #[command(
         after_help = "Does in one command what `workflow create --instruction`, \
-`workflow run --wait` and `execution get` do in three: sends the sentence to the MAF planner, \
-shows how it was split and which agent each step was given, runs it while reporting each \
+`workflow run --wait` and `execution get` do in three: sends the sentence to the decomposer, \
+shows how it was split and which agent each step was routed to, runs it while reporting each \
 step as it finishes, then prints the result with its token breakdown.\n\n\
 The workflow is kept by default so it can be re-run or inspected; pass --cleanup to delete it \
 once the run finishes."
     )]
     Trace {
-        /// The compound instruction to plan into a workflow and run
+        /// The compound instruction to decompose into a workflow and run
         instruction: String,
         /// Run-time data folded into step 0's task before planning
         #[arg(long)]
@@ -694,10 +668,8 @@ pub enum MafWorkflowCommands {
 an agent (name or UUID) to that step, or \"-\" to auto-assign it; omit --agent entirely to \
 auto-assign every step via the routing engine.\n\n\
 --instruction is mutually exclusive with --step/--agent: it sends the whole sentence to the \
-MAF planner (the same one the web UI uses), which splits it into steps and picks each step's \
-agent. --name/--description, when given, replace the planner's own.\n\n\
---draft saves the result as a draft instead of deploying it live — review it with `workflow \
-get`, change it with `workflow update`, then `workflow promote` when it's ready."
+decomposer service (MODEL_API_URL), which splits it into atomic steps; each is then \
+auto-assigned an agent exactly like an auto-assigned --step."
     )]
     Create {
         #[arg(long)]
@@ -710,12 +682,9 @@ get`, change it with `workflow update`, then `workflow promote` when it's ready.
         /// Agent (name or UUID) for the step at the same position, or "-" to auto-assign
         #[arg(long = "agent", conflicts_with = "instruction")]
         agents: Vec<String>,
-        /// One compound instruction to split into steps via the MAF planner
+        /// One compound instruction to split into atomic steps via the decomposer service
         #[arg(long, conflicts_with_all = ["steps", "agents"])]
         instruction: Option<String>,
-        /// Save as a draft instead of deploying it live
-        #[arg(long)]
-        draft: bool,
     },
     /// Show a workflow's steps and metadata
     Get {
@@ -771,16 +740,6 @@ server-side patch API, so behind the scenes this still sends the full step list.
         #[arg(short, long)]
         force: bool,
     },
-    /// List your MAF drafts (unfinished or unpromoted workflows)
-    Drafts {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Deploy a draft: flips it live with no other change
-    Promote {
-        /// Draft name or UUID
-        workflow: String,
-    },
     /// Queue a run of a workflow
     Run {
         /// Workflow name or UUID
@@ -823,34 +782,19 @@ pub enum MafExecutionCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Stop executions that haven't finished, by UUID or every one of a workflow
-    #[command(
-        after_help = "A queued run never starts, a running one is cut short where it is (its \
-spend so far is still recorded), and a paused one's open question is withdrawn. Runs that \
-already finished are left as they are and listed. Only runs of your own workflows can be stopped."
-    )]
-    Stop {
-        /// Execution UUIDs
-        #[arg(conflicts_with = "workflow")]
-        execution_ids: Vec<String>,
-        /// Stop every unfinished run of this workflow (name or UUID)
-        #[arg(long)]
-        workflow: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Subcommand)]
 pub enum AgentsCommands {
-    /// Discover coding agents installed and A2A agents running on this machine
+    /// Discover coding agents installed on this machine (now: `status`)
+    #[command(hide = true)]
     Discover,
     /// Install session reporting for a local coding agent (now: `connect <agent> --reporting`)
     #[command(hide = true)]
     Install {
         /// Agent to install (e.g. claude or opencode)
         agent: String,
-        /// Sync usage only (tokens, cost, latency, models, tools and subagents), never chat history
+        /// Report tokens, latency and cost, but omit conversation content
         #[arg(long)]
         no_content: bool,
     },
@@ -943,76 +887,6 @@ pub enum AgentsCommands {
         message: Option<String>,
         #[arg(long, short = 's')]
         session_id: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum SessionCommands {
-    /// Open a session on a harness
-    #[command(after_help = "Examples:\n  nasiko session new --harness opencode\n  \
-        nasiko session new --harness opencode --repo https://github.com/acme/app.git")]
-    New {
-        /// Harness id (see `nasiko harnesses`)
-        #[arg(long)]
-        harness: String,
-        /// Git URL to clone into the session workspace
-        #[arg(long)]
-        repo: Option<String>,
-        /// Start in this mode: plan, ask, auto_edit or auto (see `nasiko session mode`)
-        #[arg(long)]
-        mode: Option<String>,
-        /// Print the raw session object as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show a session's mode, or pick one (it takes effect at the next turn)
-    #[command(after_help = "Examples:\n  nasiko session mode <id>\n  \
-        nasiko session mode <id> plan\n  nasiko session mode <id> agent:acceptEdits")]
-    Mode {
-        /// Session id
-        id: String,
-        /// plan, ask, auto_edit, auto, or agent:<id>; omit to show the current mode
-        mode: Option<String>,
-        /// Print the raw object as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show a session's state, sandbox, last turn, suspension and repo
-    Show {
-        /// Session id
-        id: String,
-        /// Print the raw session object as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Suspend a session's sandbox (chatting again resumes it)
-    Suspend {
-        /// Session id
-        id: String,
-    },
-    /// List your sessions, newest activity first
-    #[command(alias = "list")]
-    Ls {
-        /// Only sessions on this harness
-        #[arg(long)]
-        harness: Option<String>,
-        /// Only sessions in this state (parked, starting, running, stopping)
-        #[arg(long)]
-        state: Option<String>,
-        /// Fetch every page, not just the first 50
-        #[arg(long)]
-        all: bool,
-        /// Print the raw session objects as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Delete a session: release its sandbox and remove it
-    Rm {
-        /// Session id
-        id: String,
-        /// Skip the confirmation prompt
-        #[arg(long, short = 'y')]
-        yes: bool,
     },
 }
 
@@ -1197,241 +1071,6 @@ pub enum SkillCommands {
     },
 }
 
-/// `nasiko eval` subcommands: replay evals the cluster runs (`/api/evals/*`). An eval is the
-/// tasks built from your sessions, and its runs on your models.
-#[derive(Subcommand)]
-pub enum EvalSubCommands {
-    /// Your newest Claude Code sessions: can each become a task, and is it in an eval
-    Sessions {
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        #[arg(short = 'j', long)]
-        json: bool,
-    },
-    /// Build an eval from sessions (repositories come from the sessions; GitHub must be connected)
-    New {
-        /// Session ids (repeatable); default: the newest sessions ready to become tasks
-        #[arg(long = "session")]
-        sessions: Vec<String>,
-        /// How many of the newest ready sessions, when no --session is given
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Default: the repository and the day
-        #[arg(long)]
-        name: Option<String>,
-        /// The model (or LLM config name) that rewrites requests as issues
-        #[arg(long)]
-        rewriter: Option<String>,
-        /// Models (or LLM config names) that judge each task (repeatable)
-        #[arg(long = "reviewer")]
-        reviewers: Vec<String>,
-        /// Runs of each test set-up, to catch flaky tests
-        #[arg(long)]
-        gate_runs: Option<i32>,
-        /// Wait until its tasks are ready
-        #[arg(long)]
-        wait: bool,
-    },
-    /// Your evals
-    Ls,
-    /// One eval: its build, tasks and runs
-    Show {
-        id: String,
-        #[arg(short = 'j', long)]
-        json: bool,
-    },
-    /// Replay an eval's tasks on models
-    Run {
-        id: String,
-        /// Task ids (repeatable); default: every task ready to run
-        #[arg(long = "task")]
-        tasks: Vec<String>,
-        /// Models to test, by name (or LLM config name) (repeatable)
-        #[arg(long = "model", required = true)]
-        models: Vec<String>,
-        #[arg(long, default_value_t = 1)]
-        attempts: i32,
-        /// Wait until the run is done, then print its report
-        #[arg(long)]
-        wait: bool,
-    },
-    /// A run's report (default: the eval's newest run)
-    Report {
-        id: String,
-        #[arg(long)]
-        run: Option<String>,
-        /// text, json or md
-        #[arg(long, default_value = "text")]
-        format: String,
-    },
-    /// One task: the request and each model's attempt, step by step
-    Task {
-        id: String,
-        task: String,
-        #[arg(long)]
-        run: Option<String>,
-        #[arg(short = 'j', long)]
-        json: bool,
-    },
-    /// Rename an eval
-    Rename { id: String, name: String },
-    /// Build a task (or a session that gave none) again after it failed for a reason that may pass
-    Retry { id: String, task: String },
-    /// Decide a task yourself (scores 0 = good … 3 = bad); your verdict overrides the models'
-    Review {
-        id: String,
-        task: String,
-        #[arg(long)]
-        clarity: u8,
-        #[arg(long)]
-        validity: u8,
-        /// `<15 min fix`, `15 min - 1 hour`, `1-4 hours` or `>4 hours`
-        #[arg(long)]
-        effort: String,
-        /// Anything else wrong with the task (repeatable)
-        #[arg(long = "problem")]
-        problems: Vec<String>,
-    },
-    /// Stop a run: no new attempt starts
-    Cancel { id: String, run: String },
-    /// Delete an eval and its runs
-    Rm { id: String },
-    /// The pipeline on this machine: local Claude Code logs, local git and Docker
-    Local {
-        #[command(subcommand)]
-        command: EvalLocalCommands,
-    },
-}
-
-/// `nasiko eval local` subcommands: the pipeline run on this machine (local git, Docker, `~/.nasiko/eval`).
-#[derive(Subcommand)]
-pub enum EvalLocalCommands {
-    /// Create ~/.nasiko/eval/ and a default config.json
-    Init,
-    /// Turn finished Claude Code sessions of a repo into candidate tasks
-    Harvest {
-        /// The repository (any folder inside it)
-        #[arg(long, default_value = ".")]
-        repo: std::path::PathBuf,
-        /// Only sessions started on or after this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<chrono::NaiveDate>,
-        /// Claude Code's log folder (default ~/.claude/projects)
-        #[arg(long)]
-        log_dir: Option<std::path::PathBuf>,
-        /// Look again at sessions an earlier harvest already looked at
-        #[arg(long)]
-        redo: bool,
-    },
-    /// Turn a repo's commits that change code with its tests into candidate tasks, with no
-    /// sessions: each commit's message is the request
-    HarvestCommits {
-        /// The repository (any folder inside it)
-        #[arg(long, default_value = ".")]
-        repo: std::path::PathBuf,
-        /// Only commits made on or after this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<chrono::NaiveDate>,
-        /// Look at no more than this many commits, newest first
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Look again at commits an earlier harvest already looked at
-        #[arg(long)]
-        redo: bool,
-    },
-    /// Build and test settings per repository
-    Spec {
-        #[command(subcommand)]
-        command: EvalSpecCommands,
-    },
-    /// Build each candidate task's Docker image and run its tests to fill FAIL_TO_PASS / PASS_TO_PASS
-    Build {
-        /// Only these task ids (default: every candidate task)
-        #[arg(long)]
-        only: Vec<String>,
-        /// Runs of each set-up, to catch flaky tests
-        #[arg(long, default_value_t = 3)]
-        runs: u32,
-    },
-    /// Rewrite each task's request as an issue (prompt P1), through the Nasiko router
-    Rewrite {
-        /// Only these task ids (default: every task not yet rewritten)
-        #[arg(long)]
-        only: Vec<String>,
-    },
-    /// Screen reproducible tasks with the reviewer models (prompt P3), SWE-bench Verified style
-    Screen,
-    /// Review, as a person, the tasks no reviewer model could judge
-    Review,
-    /// Freeze every verified task into a new dataset version
-    Freeze {
-        /// Dataset name
-        #[arg(long)]
-        name: String,
-    },
-    /// Print a frozen dataset as SWE-bench JSONL (NAME or NAME@VERSION)
-    Export { dataset: String },
-    /// Replay a frozen dataset with opencode on one or more models, and grade every attempt
-    Run {
-        /// Dataset (NAME or NAME@VERSION)
-        #[arg(long)]
-        dataset: String,
-        /// Model short names from config.json (repeatable); the configured control runs first
-        #[arg(long = "model")]
-        models: Vec<String>,
-        /// Attempts per task
-        #[arg(long, default_value_t = 1)]
-        attempts: u32,
-        /// Parallel attempts (default: "workers" in config.json)
-        #[arg(long)]
-        workers: Option<u32>,
-        /// Also test models that rewrote or screened the dataset (marked in the report)
-        #[arg(long)]
-        allow_builder: bool,
-    },
-    /// Show a run's results
-    Report {
-        run: String,
-        /// text, json or md
-        #[arg(long, default_value = "text")]
-        format: String,
-    },
-    /// Re-read a run's costs from the Nasiko router (e.g. after adding a missing price)
-    Costs { run: String },
-    /// Remove leftover eval containers and networks
-    Clean {
-        /// Only those of this run or task label
-        #[arg(long)]
-        label: Option<String>,
-    },
-    /// List tasks and their status
-    Tasks {
-        /// Only tasks with this status (candidate, reproducible, verified, rejected)
-        #[arg(long, value_parser = parse_task_status)]
-        status: Option<nasiko_evals::TaskStatus>,
-        /// Output as JSON
-        #[arg(short = 'j', long)]
-        json: bool,
-    },
-}
-
-/// `nasiko eval spec` subcommands.
-#[derive(Subcommand)]
-pub enum EvalSpecCommands {
-    /// Propose and save the build/test commands of a repository
-    Detect {
-        /// The repository (any folder inside it)
-        #[arg(long, default_value = ".")]
-        repo: std::path::PathBuf,
-    },
-}
-
-fn parse_task_status(s: &str) -> std::result::Result<nasiko_evals::TaskStatus, String> {
-    serde_json::from_value(serde_json::Value::String(s.to_lowercase())).map_err(|_| {
-        format!("unknown status {s:?}: use candidate, reproducible, verified or rejected")
-    })
-}
-
 #[derive(Subcommand)]
 pub enum RegistrySubCommands {
     /// Connect to an artifact registry
@@ -1577,8 +1216,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             writable,
             writable_path,
             coding_agent,
-            hitl,
-            no_hitl,
         } => commands::upload::upload(
             &source,
             name.as_deref(),
@@ -1589,16 +1226,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             writable,
             writable_path.as_deref(),
             coding_agent,
-            // Tri-state: only send an explicit choice; otherwise None lets the
-            // server apply the kind's default (HITL on for a coding agent).
-            // --hitl is a back-compat no-op but honored if passed.
-            if no_hitl {
-                Some(false)
-            } else if hitl {
-                Some(true)
-            } else {
-                None
-            },
         ),
         AgentOpsCommands::Import { reference } => commands::import::from_registry(&reference),
         AgentOpsCommands::Ps { json, watch } => commands::agents::ps(json, watch),
@@ -1671,12 +1298,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             session_id,
             new,
             coding_agent,
-            session,
-            mode,
         } => {
-            if let Some(session) = session {
-                return commands::session::chat(session.as_str(), mode.as_deref(), url, message);
-            }
             // `nasiko chat "some message"` — a lone positional *containing
             // whitespace* is a natural-language message for the orchestrator,
             // not a resolvable target. Targets (a URL, an agent UUID/name,
@@ -1744,36 +1366,9 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                     new,
                     &target_label,
                     kind.as_deref(),
-                    "--session-id",
                 )
             }
         }
-        AgentOpsCommands::Harnesses => commands::harnesses::list(),
-        AgentOpsCommands::Session { command } => match command {
-            SessionCommands::New {
-                harness,
-                repo,
-                mode,
-                json,
-            } => commands::session::new(&harness, repo.as_deref(), mode.as_deref(), json),
-            SessionCommands::Mode { id, mode, json } => {
-                commands::session::mode(&id, mode.as_deref(), json)
-            }
-            SessionCommands::Show { id, json } => commands::session::show(&id, json),
-            SessionCommands::Suspend { id } => commands::session::suspend(&id),
-            SessionCommands::Ls {
-                harness,
-                state,
-                all,
-                json,
-            } => commands::session::ls(&commands::session::ListQuery {
-                harness: harness.as_deref(),
-                state: state.as_deref(),
-                all,
-                json,
-            }),
-            SessionCommands::Rm { id, yes } => commands::session::rm(&id, yes),
-        },
         AgentOpsCommands::Sessions {
             endpoint,
             cursor,
@@ -1797,7 +1392,8 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
         },
         AgentOpsCommands::Agents { command } => match command {
             AgentsCommands::Discover => {
-                commands::integration::discover(commands::local_agents::cli_name())
+                commands::local_agents::note_renamed("agents discover", "status");
+                commands::local_agents::print_overview()
             }
             AgentsCommands::Install { agent, no_content } => {
                 install_reporting_renamed("agents", &agent, no_content)
@@ -1998,14 +1594,12 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                     steps,
                     agents,
                     instruction,
-                    draft,
                 } => commands::maf::workflow_create(
                     name.as_deref(),
                     description.as_deref(),
                     &steps,
                     &agents,
                     instruction.as_deref(),
-                    draft,
                 ),
                 MafWorkflowCommands::Get { workflow, json } => {
                     commands::maf::workflow_get(&workflow, json)
@@ -2038,10 +1632,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 MafWorkflowCommands::Delete { workflow, force } => {
                     commands::maf::workflow_delete(&workflow, force)
                 }
-                MafWorkflowCommands::Drafts { json } => commands::maf::workflow_drafts(json),
-                MafWorkflowCommands::Promote { workflow } => {
-                    commands::maf::workflow_promote(&workflow)
-                }
                 MafWorkflowCommands::Run {
                     workflow,
                     wait,
@@ -2056,11 +1646,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 MafExecutionCommands::Get { execution_id, json } => {
                     commands::maf::execution_get(&execution_id, json)
                 }
-                MafExecutionCommands::Stop {
-                    execution_ids,
-                    workflow,
-                    json,
-                } => commands::maf::execution_stop(&execution_ids, workflow.as_deref(), json),
                 MafExecutionCommands::Result { execution_id, json } => {
                     commands::maf::execution_result(&execution_id, json)
                 }
@@ -2072,138 +1657,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 json,
             } => commands::maf::trace(&instruction, content.as_deref(), cleanup, json),
         },
-    }
-}
-
-pub fn dispatch_eval(cmd: EvalSubCommands) -> Result<()> {
-    use commands::eval::remote;
-    match cmd {
-        EvalSubCommands::Sessions { limit, json } => remote::sessions(limit, json),
-        EvalSubCommands::New {
-            sessions,
-            limit,
-            name,
-            rewriter,
-            reviewers,
-            gate_runs,
-            wait,
-        } => remote::create(&remote::NewEval {
-            sessions,
-            limit,
-            name,
-            rewriter,
-            reviewers,
-            gate_runs,
-            wait,
-        }),
-        EvalSubCommands::Ls => remote::list_evals(),
-        EvalSubCommands::Show { id, json } => remote::show(&id, json),
-        EvalSubCommands::Run {
-            id,
-            tasks,
-            models,
-            attempts,
-            wait,
-        } => remote::run(&id, &tasks, &models, attempts, wait),
-        EvalSubCommands::Report { id, run, format } => remote::report(&id, run.as_deref(), &format),
-        EvalSubCommands::Task {
-            id,
-            task,
-            run,
-            json,
-        } => remote::task(&id, &task, run.as_deref(), json),
-        EvalSubCommands::Rename { id, name } => remote::rename(&id, &name),
-        EvalSubCommands::Retry { id, task } => remote::retry(&id, &task),
-        EvalSubCommands::Review {
-            id,
-            task,
-            clarity,
-            validity,
-            effort,
-            problems,
-        } => remote::review(&id, &task, clarity, validity, &effort, problems),
-        EvalSubCommands::Cancel { id, run } => remote::cancel(&id, &run),
-        EvalSubCommands::Rm { id } => remote::delete(&id),
-        EvalSubCommands::Local { command } => dispatch_eval_local(command),
-    }
-}
-
-pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
-    use commands::eval;
-    match cmd {
-        EvalLocalCommands::Init => eval::init(),
-        EvalLocalCommands::Harvest {
-            repo,
-            since,
-            log_dir,
-            redo,
-        } => eval::harvest(&eval::HarvestArgs {
-            repo,
-            since: since
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|t| t.and_utc()),
-            log_dir,
-            redo: if redo {
-                eval::Redo::All
-            } else {
-                eval::Redo::Skip
-            },
-        }),
-        EvalLocalCommands::HarvestCommits {
-            repo,
-            since,
-            limit,
-            redo,
-        } => eval::harvest_commits(&eval::CommitHarvestArgs {
-            repo,
-            since: since
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|t| t.and_utc()),
-            limit,
-            redo: if redo {
-                eval::Redo::All
-            } else {
-                eval::Redo::Skip
-            },
-        }),
-        EvalLocalCommands::Tasks { status, json } => eval::tasks(status, json),
-        EvalLocalCommands::Spec {
-            command: EvalSpecCommands::Detect { repo },
-        } => eval::spec_detect(&repo),
-        EvalLocalCommands::Build { only, runs } => eval::build(&eval::BuildArgs { only, runs }),
-        EvalLocalCommands::Clean { label } => eval::clean(label.as_deref()),
-        EvalLocalCommands::Rewrite { only } => eval::rewrite(&only),
-        EvalLocalCommands::Screen => eval::screen_tasks(),
-        EvalLocalCommands::Review => eval::review(),
-        EvalLocalCommands::Freeze { name } => eval::freeze(&name),
-        EvalLocalCommands::Export { dataset } => eval::export(&dataset),
-        EvalLocalCommands::Run {
-            dataset,
-            models,
-            attempts,
-            workers,
-            allow_builder,
-        } => eval::run(&eval::run::RunArgs {
-            dataset,
-            models,
-            attempts,
-            workers,
-            builders: if allow_builder {
-                eval::run::BuilderPolicy::AllowAndMark
-            } else {
-                eval::run::BuilderPolicy::Refuse
-            },
-        }),
-        EvalLocalCommands::Report { run, format } => {
-            let format = match format.as_str() {
-                "text" => eval::report::Format::Text,
-                "json" => eval::report::Format::Json,
-                "md" | "markdown" => eval::report::Format::Markdown,
-                other => anyhow::bail!("unknown format {other:?}: use text, json or md"),
-            };
-            eval::report_run(&run, format)
-        }
-        EvalLocalCommands::Costs { run } => eval::costs(&run),
     }
 }
 
@@ -2281,7 +1734,7 @@ pub enum IntegrationSubCommands {
     Install {
         /// Agent to install (e.g. claude or opencode)
         agent: String,
-        /// Sync usage only (tokens, cost, latency, models, tools and subagents), never chat history
+        /// Report tokens, latency and cost, but omit conversation text from spans
         #[arg(long)]
         no_content: bool,
     },
@@ -2359,7 +1812,7 @@ pub enum McpSubCommands {
     /// Manage custom MCP server connectors
     Connector {
         #[command(subcommand)]
-        command: Box<McpConnectorCommands>,
+        command: McpConnectorCommands,
     },
     /// Manage a per-connector stored credential
     Credential {
@@ -2471,12 +1924,6 @@ pub enum McpConnectorCommands {
         /// OAuth client secret
         #[arg(long)]
         oauth_client_secret: Option<String>,
-        /// OAuth scope to request, space separated (overrides automatic selection, offline_access is still added when the server offers it; empty string on update clears it)
-        #[arg(long)]
-        oauth_scopes: Option<String>,
-        /// Send the RFC 8707 resource parameter on authorize: true, false, or auto to let discovery decide (set false for Entra ID behind a proxy)
-        #[arg(long, value_enum)]
-        oauth_send_resource: Option<commands::mcp::SendResourceArg>,
     },
     /// Edit a connector's fields (owner/admin only)
     Update {
@@ -2503,12 +1950,6 @@ pub enum McpConnectorCommands {
         logo_url: Option<String>,
         #[arg(long)]
         active: Option<bool>,
-        /// OAuth scope to request, space separated (overrides automatic selection, offline_access is still added when the server offers it; empty string on update clears it)
-        #[arg(long)]
-        oauth_scopes: Option<String>,
-        /// Send the RFC 8707 resource parameter on authorize: true, false, or auto to let discovery decide (set false for Entra ID behind a proxy)
-        #[arg(long, value_enum)]
-        oauth_send_resource: Option<commands::mcp::SendResourceArg>,
     },
     /// Delete a connector (owner/admin only)
     Delete {
@@ -2780,7 +2221,7 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 commands::mcp::toolkit_delete(&connector_id, yes)
             }
         },
-        McpSubCommands::Connector { command } => match *command {
+        McpSubCommands::Connector { command } => match command {
             McpConnectorCommands::List { json } => commands::mcp::connector_list(json),
             McpConnectorCommands::Probe { url, json } => commands::mcp::connector_probe(&url, json),
             McpConnectorCommands::Register {
@@ -2798,8 +2239,6 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 logo_url,
                 oauth_client_id,
                 oauth_client_secret,
-                oauth_scopes,
-                oauth_send_resource,
             } => commands::mcp::connector_register(
                 &name,
                 &url,
@@ -2815,8 +2254,6 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 logo_url.as_deref(),
                 oauth_client_id.as_deref(),
                 oauth_client_secret.as_deref(),
-                oauth_scopes.as_deref(),
-                oauth_send_resource,
             ),
             McpConnectorCommands::Update {
                 connector_id,
@@ -2831,8 +2268,6 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 display_name,
                 logo_url,
                 active,
-                oauth_scopes,
-                oauth_send_resource,
             } => commands::mcp::connector_update(
                 &connector_id,
                 name.as_deref(),
@@ -2846,8 +2281,6 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 display_name.as_deref(),
                 logo_url.as_deref(),
                 active,
-                oauth_scopes.as_deref(),
-                oauth_send_resource,
             ),
             McpConnectorCommands::Delete { connector_id, yes } => {
                 commands::mcp::connector_delete(&connector_id, yes)

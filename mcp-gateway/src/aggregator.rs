@@ -7,17 +7,12 @@
 //! connector is dropped wholesale and individually-blocked tools are removed. A
 //! backend that errors/times out is skipped for this cycle.
 
-use std::collections::HashMap;
-
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::cache;
 use crate::error::Result;
-use crate::permissions::{
-    COMPOSIO_META_TOOLKIT, EffectiveAccess, ToolAccess, restricted_composio_meta_tool_allowed,
-    sha256_hex16, toolkit_from_composio_slug,
-};
+use crate::permissions::{PermissionContext, ToolAccess, sha256_hex16};
 use crate::provider::generic::LIST_TIMEOUT;
 use crate::state::McpState;
 use crate::types::{MCPServerConfig, ServerType, connector_prefix};
@@ -28,18 +23,10 @@ pub async fn aggregate_tools(
     user_id: Uuid,
     servers: &[MCPServerConfig],
     connected_toolkits: &[String],
-    toolkit_to_connector: &HashMap<String, Uuid>,
-    access: &EffectiveAccess<'_>,
+    perms: &PermissionContext,
     traceparent: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let epochs = manifest_epochs(state, servers).await;
-    let key = manifest_key(
-        user_id,
-        servers,
-        connected_toolkits,
-        &access.hash(),
-        &epochs,
-    );
+    let key = manifest_key(user_id, servers, connected_toolkits, &perms.hash);
     if let Some(cached) = cache::get_json::<Vec<Value>>(&state.redis, &key).await {
         tracing::debug!(%user_id, "manifest cache hit");
         return Ok(cached);
@@ -64,28 +51,17 @@ pub async fn aggregate_tools(
             }
         };
 
-        // Composio meta-tools pass through unchanged, unfiltered. The session's
-        // `tools/list` returns ONLY its meta-tools (COMPOSIO_SEARCH_TOOLS,
-        // COMPOSIO_MULTI_EXECUTE_TOOL, …) — never the toolkit tools themselves
-        // (docs/MCP_TOOL_SEARCH_DESIGN.md §4.1) — and this listing is only
-        // served with search off, where nothing else names a Composio tool:
-        // dropping them would leave the agent no way to reach one.
-        // `tools/call` enforces per-toolkit permissions on both.
-        //
-        // Under a restricted user entitlement the listing is filtered anyway:
-        // only the allowlisted meta-tools stay, anything else goes through the
-        // same `decide` as a call, and a tool whose toolkit maps to no
-        // connector is dropped.
+        // Composio tools: filter out meta-tools (COMPOSIO_SEARCH_TOOLS,
+        // COMPOSIO_MULTI_EXECUTE_TOOL, COMPOSIO_MANAGE_CONNECTIONS, etc.)
+        // — agents now discover tools via the search index and call them by
+        // their real names; the gateway wraps in MULTI_EXECUTE transparently.
         if server.kind == ServerType::Composio {
-            if access.is_restricted() {
-                merged.extend(
-                    tools
-                        .into_iter()
-                        .filter(|t| composio_tool_listable(t, toolkit_to_connector, access)),
-                );
-            } else {
-                merged.extend(tools);
-            }
+            merged.extend(tools.into_iter().filter(|t| {
+                t.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| !n.starts_with("COMPOSIO_"))
+                    .unwrap_or(true)
+            }));
             continue;
         }
 
@@ -93,7 +69,7 @@ pub async fn aggregate_tools(
         // then the SAME per-tool decision `tools/call` enforces — Denied tools are
         // dropped, Ask/Allowed stay listed. Going through `decide` keeps list and
         // call in lockstep.
-        if !access.is_connector_enabled(server.connector_id) {
+        if !perms.is_connector_enabled(server.connector_id) {
             continue;
         }
         let prefix = connector_prefix(server.connector_id);
@@ -115,7 +91,7 @@ pub async fn aggregate_tools(
             if server.system && !server.tool_names.iter().any(|t| t == &original) {
                 continue;
             }
-            if access.decide(server.connector_id, &original) == ToolAccess::Denied {
+            if perms.decide(server.connector_id, &original) == ToolAccess::Denied {
                 continue;
             }
             // System backends are the only generic servers exposed un-prefixed
@@ -125,7 +101,6 @@ pub async fn aggregate_tools(
             // trusts implicitly.
             if !server.system {
                 obj.insert("name".to_string(), json!(format!("{prefix}__{original}")));
-                bound_description(obj);
             }
             merged.push(tool);
         }
@@ -138,58 +113,8 @@ pub async fn aggregate_tools(
         state.config.manifest_ttl_seconds,
     )
     .await;
-    tracing::info!(%user_id, tool_count = merged.len(), backends = active.len(), perms_hash = %access.hash(), "manifest built");
+    tracing::info!(%user_id, tool_count = merged.len(), backends = active.len(), perms_hash = %perms.hash, "manifest built");
     Ok(merged)
-}
-
-/// A third-party tool's description, cut to
-/// [`crate::connectors::MAX_TOOL_DESCRIPTION_BYTES`]: the server's owner writes
-/// it, and it reaches the model as part of the tool list.
-fn bound_description(tool: &mut serde_json::Map<String, Value>) {
-    if let Some(Value::String(d)) = tool.get_mut("description") {
-        let capped = crate::connectors::cap_tool_description(d);
-        if capped.len() < d.len() {
-            *d = capped.to_string();
-        }
-    }
-}
-
-/// Whether a Composio-listed tool may be shown to a restricted user. Meta-tools
-/// (toolkit `composio`) stay only if on the restricted allowlist; a toolkit tool needs a connector mapping and a
-/// non-denied decision, the same one `tools/call` applies.
-fn composio_tool_listable(
-    tool: &Value,
-    toolkit_to_connector: &HashMap<String, Uuid>,
-    access: &EffectiveAccess<'_>,
-) -> bool {
-    let Some(name) = tool.get("name").and_then(Value::as_str) else {
-        return false;
-    };
-    let toolkit = toolkit_from_composio_slug(name);
-    if toolkit == COMPOSIO_META_TOOLKIT {
-        return restricted_composio_meta_tool_allowed(name);
-    }
-    toolkit_to_connector
-        .get(&toolkit)
-        .is_some_and(|cid| access.decide(*cid, name) != ToolAccess::Denied)
-}
-
-/// Each generic backend's manifest epoch (see `list_changed::manifest_epoch`), read only while
-/// `tools/list_changed` handling is on: with it off nothing ever bumps one.
-async fn manifest_epochs(state: &McpState, servers: &[MCPServerConfig]) -> Vec<(Uuid, u64)> {
-    if state.providers.mcp.watcher().is_none() {
-        return Vec::new();
-    }
-    let generic = servers
-        .iter()
-        .filter(|s| s.kind == ServerType::Mcp && !s.url.is_empty());
-    futures::future::join_all(generic.map(|s| async move {
-        (
-            s.connector_id,
-            crate::list_changed::manifest_epoch(state, s.connector_id).await,
-        )
-    }))
-    .await
 }
 
 /// `mcp:manifest:{user}:{backends_fp}:{perms_hash}` where `backends_fp` hashes,
@@ -202,17 +127,11 @@ async fn manifest_epochs(state: &McpState, servers: &[MCPServerConfig]) -> Vec<(
 /// (url_param), so a credential/scope rotation that changes which tools a backend
 /// exposes now changes the key and invalidates the stale manifest. The headers
 /// are hashed (never placed in the key), so no secret is written to Redis.
-///
-/// `epochs` is each backend's manifest epoch: a backend whose tools were re-synced after a
-/// `tools/list_changed` has a new one, so the manifest cached before the change is never read
-/// again. An epoch of `0` (never bumped) adds nothing, so a key is the same as it was before
-/// epochs existed.
 fn manifest_key(
     user_id: Uuid,
     servers: &[MCPServerConfig],
     connected_toolkits: &[String],
     perms_hash: &str,
-    epochs: &[(Uuid, u64)],
 ) -> String {
     let mut backends: Vec<(String, &str, String)> = servers
         .iter()
@@ -230,25 +149,9 @@ fn manifest_key(
     let mut toolkits: Vec<&str> = connected_toolkits.iter().map(String::as_str).collect();
     toolkits.sort();
 
-    let mut bumped: Vec<(String, u64)> = epochs
-        .iter()
-        .filter(|(_, epoch)| *epoch > 0)
-        .map(|(id, epoch)| (id.to_string(), *epoch))
-        .collect();
-    bumped.sort();
-    let raw = if bumped.is_empty() {
-        serde_json::to_string(&(backends, toolkits))
-    } else {
-        serde_json::to_string(&(backends, toolkits, bumped))
-    }
-    .unwrap_or_default();
+    let raw = serde_json::to_string(&(backends, toolkits)).unwrap_or_default();
     let fp = sha256_hex16(raw.as_bytes());
-    format!("{}{fp}:{perms_hash}", manifest_prefix(user_id))
-}
-
-/// The start of every cached tool list of `user_id`, to drop them all at once.
-pub(crate) fn manifest_prefix(user_id: Uuid) -> String {
-    format!("mcp:manifest:{user_id}:")
+    format!("mcp:manifest:{user_id}:{fp}:{perms_hash}")
 }
 
 /// Stable hash of a backend's injected headers (the credential lives here). Keys
@@ -279,7 +182,7 @@ mod tests {
 
     use super::*;
     use crate::config::McpConfig;
-    use crate::permissions::{PermissionContext, PermissionRule};
+    use crate::permissions::PermissionRule;
     use crate::provider::{GenericMcpProvider, Providers};
     use crate::types::Stance;
 
@@ -321,10 +224,8 @@ mod tests {
     fn test_state() -> McpState {
         let db = sqlx::PgPool::connect_lazy("postgres://user:pass@127.0.0.1:1/db")
             .expect("lazy pool construction must not touch the network");
-        let redis = nasiko_redis::SharedRedis::new(
-            redis::Client::open("redis://127.0.0.1:1/")
-                .expect("lazy redis client construction must not touch the network"),
-        );
+        let redis = redis::Client::open("redis://127.0.0.1:1/")
+            .expect("lazy redis client construction must not touch the network");
         McpState {
             db,
             redis,
@@ -347,17 +248,16 @@ mod tests {
                 tool_search_mode: crate::config::ToolSearchMode::None,
                 tool_search_tool_limit: 15,
                 tool_search_meta_limit: 10,
+                openai_api_key: None,
                 embedding_model: "text-embedding-3-small".to_string(),
                 gateway_instructions: String::new(),
                 identity_signing_key: b"test-identity-signing-key".to_vec(),
-                capture_content: false,
             },
             providers: Providers {
-                composio: Default::default(),
+                composio: None,
                 mcp: GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new()),
             },
             authorizer: std::sync::Arc::new(crate::authorizer::OssConnectorAuthorizer),
-            entitlements: std::sync::Arc::new(crate::entitlements::OssToolEntitlements),
             endpoint_refresher: std::sync::Arc::new(crate::endpoint_refresh::NoopEndpointRefresher),
             llm: nasiko_orchestrator::providers::LLMProvider::from_env(reqwest::Client::new()),
             search_index: std::sync::Arc::new(crate::search::NoopSearchIndex),
@@ -380,8 +280,8 @@ mod tests {
         );
 
         let toolkits: Vec<String> = vec![];
-        let k_old = manifest_key(user, &[old], &toolkits, "permshash1", &[]);
-        let k_rotated = manifest_key(user, &[rotated], &toolkits, "permshash1", &[]);
+        let k_old = manifest_key(user, &[old], &toolkits, "permshash1");
+        let k_rotated = manifest_key(user, &[rotated], &toolkits, "permshash1");
 
         // Fix #8: the injected credential (here the bearer token in `headers`)
         // is folded into the key via a hash, so a rotation that could change
@@ -390,45 +290,6 @@ mod tests {
         assert_ne!(
             k_old, k_rotated,
             "a rotated credential must produce a different manifest cache key"
-        );
-    }
-
-    #[test]
-    fn manifest_key_changes_when_a_backends_tools_were_re_synced() {
-        let user = Uuid::new_v4();
-        let id = Uuid::new_v4();
-        let s = srv(ServerType::Mcp, id, "https://backend.example/mcp");
-        let before = manifest_key(user, std::slice::from_ref(&s), &[], "h", &[(id, 0)]);
-        let after = manifest_key(
-            user,
-            std::slice::from_ref(&s),
-            &[],
-            "h",
-            &[(id, 1_700_000_000_000)],
-        );
-        let later = manifest_key(
-            user,
-            std::slice::from_ref(&s),
-            &[],
-            "h",
-            &[(id, 1_700_000_005_000)],
-        );
-        assert_ne!(
-            before, after,
-            "a bumped epoch must miss the cached manifest"
-        );
-        assert_ne!(after, later, "every re-sync must miss the manifest again");
-    }
-
-    #[test]
-    fn manifest_key_ignores_an_epoch_that_was_never_bumped() {
-        let user = Uuid::new_v4();
-        let id = Uuid::new_v4();
-        let s = srv(ServerType::Mcp, id, "https://backend.example/mcp");
-        assert_eq!(
-            manifest_key(user, std::slice::from_ref(&s), &[], "h", &[]),
-            manifest_key(user, std::slice::from_ref(&s), &[], "h", &[(id, 0)]),
-            "epoch 0 must leave keys as they were before epochs existed"
         );
     }
 
@@ -442,7 +303,7 @@ mod tests {
         );
         s.headers
             .insert("authorization".into(), "Bearer SUPER_SECRET_TOKEN".into());
-        let key = manifest_key(user, &[s], &[], "permshash1", &[]);
+        let key = manifest_key(user, &[s], &[], "permshash1");
         assert!(
             !key.contains("SUPER_SECRET_TOKEN"),
             "the raw credential must never appear in the cache key: {key}"
@@ -455,8 +316,8 @@ mod tests {
         let a = srv(ServerType::Mcp, Uuid::new_v4(), "https://a.example/mcp");
         let b = srv(ServerType::Mcp, Uuid::new_v4(), "https://b.example/mcp");
         let toolkits: Vec<String> = vec![];
-        let k1 = manifest_key(user, &[a.clone(), b.clone()], &toolkits, "h", &[]);
-        let k2 = manifest_key(user, &[b, a], &toolkits, "h", &[]);
+        let k1 = manifest_key(user, &[a.clone(), b.clone()], &toolkits, "h");
+        let k2 = manifest_key(user, &[b, a], &toolkits, "h");
         assert_eq!(
             k1, k2,
             "backends are sorted before hashing, so input order must not matter"
@@ -480,8 +341,8 @@ mod tests {
             "sig.two-different-exp".into(),
         );
         let toolkits: Vec<String> = vec![];
-        let k_a = manifest_key(user, &[a.clone()], &toolkits, "h", &[]);
-        let k_b = manifest_key(user, &[b], &toolkits, "h", &[]);
+        let k_a = manifest_key(user, &[a.clone()], &toolkits, "h");
+        let k_b = manifest_key(user, &[b], &toolkits, "h");
         assert_eq!(
             k_a, k_b,
             "the identity header carries a per-request exp and must not bust the manifest cache"
@@ -491,7 +352,7 @@ mod tests {
         let mut c = a.clone();
         c.headers
             .insert("authorization".into(), "Bearer other-token".into());
-        let k_c = manifest_key(user, &[c], &toolkits, "h", &[]);
+        let k_c = manifest_key(user, &[c], &toolkits, "h");
         assert_ne!(
             k_a, k_c,
             "a real header change must still change the manifest key"
@@ -595,8 +456,7 @@ mod tests {
             Uuid::new_v4(),
             &servers,
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[good_id])),
+            &perms_enabling(&[good_id]),
             None,
         )
         .await
@@ -611,67 +471,6 @@ mod tests {
             merged[0]["name"],
             json!(format!("{}__good_tool", connector_prefix(good_id)))
         );
-    }
-
-    #[tokio::test]
-    async fn composio_meta_tools_are_listed_alongside_generic_tools() {
-        // With search off this listing is the only way an agent learns any
-        // tool name, and a Composio session lists nothing but its meta-tools:
-        // filter those and every Composio toolkit is unreachable.
-        let mut composio = mockito::Server::new_async().await;
-        composio
-            .mock("POST", "/mcp")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
-                    {"name":"COMPOSIO_SEARCH_TOOLS"},
-                    {"name":"COMPOSIO_MULTI_EXECUTE_TOOL"}]}}"#,
-            )
-            .create_async()
-            .await;
-        let mut generic = mockito::Server::new_async().await;
-        generic
-            .mock("POST", "/mcp")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"get_order"}]}}"#)
-            .create_async()
-            .await;
-
-        let generic_id = Uuid::new_v4();
-        let servers = vec![
-            srv(
-                ServerType::Composio,
-                Uuid::nil(),
-                &format!("{}/mcp", composio.url()),
-            ),
-            srv(
-                ServerType::Mcp,
-                generic_id,
-                &format!("{}/mcp", generic.url()),
-            ),
-        ];
-        let merged = aggregate_tools(
-            &test_state(),
-            Uuid::new_v4(),
-            &servers,
-            &["gmail".to_string()],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[generic_id])),
-            None,
-        )
-        .await
-        .unwrap();
-
-        let names: Vec<&str> = merged.iter().filter_map(|t| t["name"].as_str()).collect();
-        for expected in [
-            "COMPOSIO_SEARCH_TOOLS",
-            "COMPOSIO_MULTI_EXECUTE_TOOL",
-            &format!("{}__get_order", connector_prefix(generic_id)),
-        ] {
-            assert!(names.contains(&expected), "{expected} missing: {names:?}");
-        }
     }
 
     #[tokio::test]
@@ -694,8 +493,7 @@ mod tests {
             Uuid::new_v4(),
             &servers,
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[id])),
+            &perms_enabling(&[id]),
             None,
         )
         .await
@@ -728,8 +526,7 @@ mod tests {
             Uuid::new_v4(),
             &servers,
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[id])),
+            &perms_enabling(&[id]),
             None,
         )
         .await
@@ -771,17 +568,9 @@ mod tests {
             }],
             hash: "h".into(),
         };
-        let merged = aggregate_tools(
-            &state,
-            Uuid::new_v4(),
-            &servers,
-            &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms),
-            None,
-        )
-        .await
-        .unwrap();
+        let merged = aggregate_tools(&state, Uuid::new_v4(), &servers, &[], &perms, None)
+            .await
+            .unwrap();
         assert!(merged.is_empty());
     }
 
@@ -808,17 +597,9 @@ mod tests {
             }],
             hash: "h".into(),
         };
-        let merged = aggregate_tools(
-            &state,
-            Uuid::new_v4(),
-            &servers,
-            &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms),
-            None,
-        )
-        .await
-        .unwrap();
+        let merged = aggregate_tools(&state, Uuid::new_v4(), &servers, &[], &perms, None)
+            .await
+            .unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(
             merged[0]["name"],
@@ -866,8 +647,7 @@ mod tests {
             Uuid::new_v4(),
             &[sys, generic],
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[sys_id, generic_id])),
+            &perms_enabling(&[sys_id, generic_id]),
             None,
         )
         .await
@@ -916,8 +696,7 @@ mod tests {
             Uuid::new_v4(),
             &[sys],
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[sys_id])),
+            &perms_enabling(&[sys_id]),
             None,
         )
         .await
@@ -963,8 +742,7 @@ mod tests {
             Uuid::new_v4(),
             &[sys],
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[sys_id])),
+            &perms_enabling(&[sys_id]),
             None,
         )
         .await
@@ -1012,8 +790,7 @@ mod tests {
             Uuid::new_v4(),
             &[off],
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[])),
+            &perms_enabling(&[]),
             None,
         )
         .await
@@ -1026,8 +803,7 @@ mod tests {
             Uuid::new_v4(),
             &[on],
             &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms_enabling(&[sys_id])),
+            &perms_enabling(&[sys_id]),
             None,
         )
         .await
@@ -1068,150 +844,14 @@ mod tests {
             }],
             hash: "h".into(),
         };
-        let merged = aggregate_tools(
-            &state,
-            Uuid::new_v4(),
-            &[sys],
-            &[],
-            &HashMap::new(),
-            &EffectiveAccess::unrestricted(&perms),
-            None,
-        )
-        .await
-        .unwrap();
+        let merged = aggregate_tools(&state, Uuid::new_v4(), &[sys], &[], &perms, None)
+            .await
+            .unwrap();
         assert_eq!(merged.len(), 1, "{merged:?}");
         assert_eq!(
             merged[0]["name"],
             json!("read_file"),
             "the blocked tool is suppressed, its sibling survives"
         );
-    }
-    fn restricted_to(entries: &[(Uuid, &[&str])]) -> crate::entitlements::UserEntitlement {
-        use crate::entitlements::{ToolSet, UserEntitlement};
-        UserEntitlement::Restricted(
-            entries
-                .iter()
-                .map(|(c, names)| {
-                    (
-                        *c,
-                        ToolSet::Only(names.iter().map(|n| n.to_string()).collect()),
-                    )
-                })
-                .collect(),
-        )
-    }
-
-    #[tokio::test]
-    async fn restricted_user_listing_hides_non_entitled_generic_tools() {
-        let mut m = mockito::Server::new_async().await;
-        m.mock("POST", "/mcp")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read"},{"name":"write"}]}}"#,
-            )
-            .create_async()
-            .await;
-        let id = Uuid::new_v4();
-        let servers = vec![srv(ServerType::Mcp, id, &format!("{}/mcp", m.url()))];
-        let perms = perms_enabling(&[id]);
-        let ent = restricted_to(&[(id, &["read"])]);
-        let merged = aggregate_tools(
-            &test_state(),
-            Uuid::new_v4(),
-            &servers,
-            &[],
-            &HashMap::new(),
-            &EffectiveAccess::new(&perms, &ent),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(merged.len(), 1, "{merged:?}");
-        assert_eq!(
-            merged[0]["name"],
-            json!(format!("{}__read", connector_prefix(id)))
-        );
-
-        // A connector with no entitlement at all is dropped wholesale.
-        let none = restricted_to(&[]);
-        let merged = aggregate_tools(
-            &test_state(),
-            Uuid::new_v4(),
-            &servers,
-            &[],
-            &HashMap::new(),
-            &EffectiveAccess::new(&perms, &none),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(merged.is_empty(), "{merged:?}");
-    }
-
-    #[tokio::test]
-    async fn restricted_user_composio_listing_is_filtered_but_keeps_meta_tools() {
-        let mut composio = mockito::Server::new_async().await;
-        composio
-            .mock("POST", "/mcp")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
-                    {"name":"COMPOSIO_SEARCH_TOOLS"},
-                    {"name":"COMPOSIO_GET_TOOL_SCHEMAS"},
-                    {"name":"COMPOSIO_REMOTE_WORKBENCH"},
-                    {"name":"COMPOSIO_REMOTE_BASH_TOOL"},
-                    {"name":"composio_search_tools"},
-                    {"name":"GMAIL_FETCH_EMAILS"},
-                    {"name":"GMAIL_SEND_EMAIL"},
-                    {"name":"SLACK_POST_MESSAGE"}]}}"#,
-            )
-            .create_async()
-            .await;
-        let gmail = Uuid::new_v4();
-        let servers = vec![srv(
-            ServerType::Composio,
-            Uuid::nil(),
-            &format!("{}/mcp", composio.url()),
-        )];
-        let toolkits = HashMap::from([("gmail".to_string(), gmail)]);
-        let perms = perms_enabling(&[gmail]);
-        let ent = restricted_to(&[(gmail, &["GMAIL_FETCH_EMAILS"])]);
-        let merged = aggregate_tools(
-            &test_state(),
-            Uuid::new_v4(),
-            &servers,
-            &["gmail".to_string()],
-            &toolkits,
-            &EffectiveAccess::new(&perms, &ent),
-            None,
-        )
-        .await
-        .unwrap();
-        let names: Vec<&str> = merged.iter().filter_map(|t| t["name"].as_str()).collect();
-        // The workbench/shell meta-tools and a lower-cased variant are hidden.
-        assert_eq!(
-            names,
-            vec![
-                "COMPOSIO_SEARCH_TOOLS",
-                "COMPOSIO_GET_TOOL_SCHEMAS",
-                "GMAIL_FETCH_EMAILS"
-            ]
-        );
-
-        // Unrestricted: the listing is passed through untouched (8 tools).
-        let merged = aggregate_tools(
-            &test_state(),
-            Uuid::new_v4(),
-            &servers,
-            &["gmail".to_string()],
-            &toolkits,
-            &EffectiveAccess::unrestricted(&perms),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(merged.len(), 8, "{merged:?}");
     }
 }

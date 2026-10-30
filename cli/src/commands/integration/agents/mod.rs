@@ -15,7 +15,6 @@ pub mod cursor;
 mod cursor_history;
 pub mod opencode;
 mod opencode_history;
-mod spool;
 
 /// One session an agent kept on disk from before it was connected, not read yet: listing them is cheap
 /// (no transcript is parsed), so an import knows its total and can order sessions newest first before
@@ -108,16 +107,6 @@ impl Agent {
             Self::OpenCode => opencode::snapshot(raw),
             Self::Codex => codex::snapshot(raw),
             Self::Cursor => cursor::snapshot(raw),
-        }
-    }
-
-    /// Drops a hook's spooled copy of the turn `raw` completed, once that turn is captured (`spool`).
-    /// Only Codex and Cursor spool turns.
-    pub fn release_hook_turn(self, raw: &str) {
-        match self {
-            Self::Codex => codex::release_hook_turn(raw),
-            Self::Cursor => cursor::release_hook_turn(raw),
-            Self::Claude | Self::OpenCode => {}
         }
     }
 

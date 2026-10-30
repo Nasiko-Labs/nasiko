@@ -175,11 +175,6 @@ const harnessSchema = z.looseObject({
   model_ids: z.array(z.string()),
   tool_ids: z.array(z.string()),
   spend_usd: z.number().nullable(),
-  /**
-   * Proposed: the LLM router the harness's traffic goes through, when it is connected to one. A routed harness is one
-   * the router can optimise (the Map's bill marks it); absent or null, it calls its provider directly.
-   */
-  router_id: z.string().nullish(),
   /** The last sessions, oldest first. */
   sessions: z.array(z.enum(SESSION_OUTCOMES)),
 })
@@ -233,11 +228,6 @@ const problemSchema = z.looseObject({
   score: z.number(),
   /** It involves something the viewer owns or touches (Mine scope). */
   mine: z.boolean(),
-  /**
-   * OV-2: whether the viewer may decide it (assign, snooze, mark handled): the owner of what it is about, or a
-   * superuser. A server from before the flag let anyone decide, so absent reads as yes (`mayDecide`).
-   */
-  may_decide: z.boolean().optional(),
 })
 const chainSchema = z.looseObject({
   id: z.string(),

@@ -7,9 +7,7 @@
 pub mod build;
 mod handlers;
 pub mod identity;
-pub(crate) mod list_changed;
 pub mod openapi;
-pub(crate) mod search_sync;
 mod service;
 pub mod wiring;
 
@@ -82,7 +80,6 @@ const SENSITIVE_QUERY_KEY_PARTS: &[&str] = &[
     "session",
     "credential",
     "jwt",
-    "assertion",
 ];
 
 /// Redact credentials from a request URI before it reaches a tracing span, a
@@ -141,12 +138,12 @@ fn is_sensitive_query_key(raw_name: &str) -> bool {
 }
 
 /// MCP-server-upload MUTATION routes (build a container from user-supplied
-/// source, or stop the workload one runs) — deployer+ only, gated the same way
-/// agent-build/upload and container lifecycle mutations are in
-/// `lib.rs::build_app_with_user_router` (running a container is the same class
-/// of privileged, resource-consuming operation). Kept as its own router,
-/// separate from [`router`], so that gate can be layered on specifically these
-/// routes without affecting the rest of the MCP management surface.
+/// source) — deployer+ only, gated the same way agent-build/upload mutations
+/// are in `lib.rs::build_app_with_user_router` (building a container is the
+/// same class of privileged, resource-consuming operation). Kept as its own
+/// router, separate from [`router`], so that gate can be layered on
+/// specifically these two routes without affecting the rest of the MCP
+/// management surface.
 ///
 /// `mcp_upload_max_bytes` sizes the body-limit layer scoped to the zip-upload
 /// route only (mirrors `agents::upload::router()`'s own `DefaultBodyLimit`,
@@ -159,13 +156,10 @@ pub fn upload_mutation_router(mcp_upload_max_bytes: u64) -> Router<AppState> {
             mcp_upload_max_bytes as usize,
         ));
 
-    Router::new()
-        .merge(upload_zip_route)
-        .route(
-            "/mcp/connectors/upload-github",
-            post(handlers::upload::upload_github),
-        )
-        .route("/mcp/connectors/{id}/stop", post(handlers::upload::stop))
+    Router::new().merge(upload_zip_route).route(
+        "/mcp/connectors/upload-github",
+        post(handlers::upload::upload_github),
+    )
 }
 
 /// Authed MCP management routes (inherit `require_auth`).
@@ -212,10 +206,6 @@ pub fn router() -> Router<AppState> {
             get(handlers::upload::list_my_uploads),
         )
         .route(
-            "/mcp/connectors/uploads/{upload_id}",
-            get(handlers::upload::upload_status),
-        )
-        .route(
             "/mcp/connectors/{id}",
             get(handlers::connectors::get)
                 .patch(handlers::connectors::update)
@@ -258,15 +248,6 @@ pub fn router() -> Router<AppState> {
             "/mcp/connectors/{id}/credential/status",
             get(handlers::credentials::status),
         )
-        // Tool classes (TECH-2026-019 §6): trust a server's hints, override one tool's class.
-        .route(
-            "/mcp/connectors/{id}/hints-trust",
-            put(handlers::connectors::set_hints_trust),
-        )
-        .route(
-            "/mcp/connectors/{id}/tools/{tool}/class",
-            put(handlers::connectors::set_tool_class),
-        )
         // MCP OAuth 2.1 per connector.
         .route(
             "/mcp/connectors/{id}/oauth/authorize",
@@ -284,10 +265,6 @@ pub fn router() -> Router<AppState> {
         .route(
             "/mcp/agents/{agent_id}/connectors",
             get(handlers::permissions::list_connectors),
-        )
-        .route(
-            "/mcp/agents/{agent_id}/my-connections",
-            get(handlers::permissions::list_caller_connections),
         )
         .route(
             "/mcp/agents/{agent_id}/connectors/{connector_id}",
@@ -574,15 +551,6 @@ mod redaction_tests {
         let redacted =
             redact_credential_uri(&uri("/api/auth/sso/session?token=eyJhbGciOi.payload.sig"));
         assert_eq!(redacted, "/api/auth/sso/session?token=[REDACTED]");
-    }
-
-    /// The browser sign-in's assertion is a signed JWT whose payload holds the person's address.
-    #[test]
-    fn redacts_the_sign_in_assertion_in_the_query() {
-        let redacted = redact_credential_uri(&uri(
-            "/api/auth/assertion/login?assertion=eyJhbGciOi.eyJlbWFpbCI6ImFAYi50ZXN0In0.sig",
-        ));
-        assert_eq!(redacted, "/api/auth/assertion/login?assertion=[REDACTED]");
     }
 
     #[test]

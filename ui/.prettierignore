@@ -27,7 +27,3 @@ shared/ui/src/primitives/
 ee/features/enterprise/src/genui/lang/
 # Written by msw on install (package.json "msw.workerDirectory"); CI's npm ci regenerates it unformatted.
 public/mockServiceWorker.js
-# A Tauri host's Rust build output, wherever the host lives: `!*.js` above would otherwise pull in Tauri's compressed
-# embedded assets (binary files named *.js) and generated scripts under target/ and gen/ (each host's own .gitignore).
-**/src-tauri/target/
-**/src-tauri/gen/

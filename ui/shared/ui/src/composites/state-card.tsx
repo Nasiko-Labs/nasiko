@@ -4,7 +4,7 @@
  * (observability `ErrorState`, agents `ErrorNote`, TokenOps `ServerDown`); the look lives here once.
  */
 import { AlertTriangle, Info, ServerOff, type LucideIcon } from 'lucide-react'
-import { useEffect, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { Alert, AlertDescription, AlertTitle } from '@nasiko/ui/primitives/alert'
 import {
   Empty,
@@ -14,7 +14,6 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from '@nasiko/ui/primitives/empty'
-import { errorShown } from '@nasiko/ui/lib/errorShown'
 import { cn } from '@nasiko/ui/lib/utils'
 
 export type StateTone = 'info' | 'warning' | 'error'
@@ -45,9 +44,6 @@ export function StateCard({
   className?: string
 }) {
   const Icon = ICON[tone]
-  useEffect(() => {
-    if (tone === 'error') errorShown('state', 'error')
-  }, [tone])
   return (
     <Alert
       role={tone === 'info' ? 'status' : 'alert'}

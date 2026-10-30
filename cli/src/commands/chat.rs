@@ -33,9 +33,6 @@ struct Spinner {
     /// printed this turn — the label goes out once, right before the first
     /// piece of real reply text, never before status/progress chatter.
     reply_started: bool,
-    /// A harness session's tool calls so far, so each shows once and later changes show as changes
-    /// (`crate::tool_calls`).
-    tool_calls: crate::tool_calls::ToolCalls,
 }
 
 impl Spinner {
@@ -47,7 +44,6 @@ impl Spinner {
             call_started: None,
             stdout_dirty: false,
             reply_started: false,
-            tool_calls: crate::tool_calls::ToolCalls::default(),
         }
     }
 
@@ -149,7 +145,6 @@ pub fn chat(
     new_session: bool,
     target_label: &str,
     agent_kind: Option<&str>,
-    resume_flag: &str,
 ) -> Result<()> {
     use std::io::IsTerminal;
 
@@ -202,7 +197,7 @@ pub fn chat(
         remember_session(&endpoint, is_cp, session.as_deref());
         println!();
         if !interactive {
-            print_resume_hint(is_cp, session.as_deref(), target_label, resume_flag);
+            print_resume_hint(is_cp, session.as_deref(), target_label);
             return Ok(());
         }
         println!();
@@ -236,7 +231,7 @@ pub fn chat(
             Err(e) => eprintln!("  \x1b[31merror:\x1b[0m {e}\n"),
         }
     }
-    print_resume_hint(is_cp, session.as_deref(), target_label, resume_flag);
+    print_resume_hint(is_cp, session.as_deref(), target_label);
     Ok(())
 }
 
@@ -252,7 +247,7 @@ fn remember_session(endpoint: &str, is_cp: bool, session: Option<&str>) {
 /// Tell the user which session this chat belongs to and how to pick it back
 /// up. Goes to stderr so piped/scripted stdout stays clean. Only meaningful
 /// for CP endpoints — the server is what stores and resumes sessions.
-fn print_resume_hint(is_cp: bool, session: Option<&str>, target_label: &str, resume_flag: &str) {
+fn print_resume_hint(is_cp: bool, session: Option<&str>, target_label: &str) {
     let Some(sid) = session.filter(|_| is_cp) else {
         return;
     };
@@ -262,7 +257,7 @@ fn print_resume_hint(is_cp: bool, session: Option<&str>, target_label: &str, res
         format!("{target_label} ")
     };
     eprintln!(
-        "\x1b[2msession: {sid} — continue with: nasiko chat {target}{resume_flag} {sid}\x1b[0m"
+        "\x1b[2msession: {sid} — continue with: nasiko chat {target}--session-id {sid}\x1b[0m"
     );
 }
 
@@ -325,11 +320,13 @@ fn send_message(endpoint: &str, text: &str, session_id: Option<&str>) -> Result<
             .build(),
     );
 
-    // Attach auth token only when the endpoint is on the active cluster
-    let token = config::active_token()
-        .ok()
-        .flatten()
-        .filter(|_| config::is_active_server(endpoint));
+    // Attach auth token if endpoint matches the active cluster
+    let token = config::active_token().ok().flatten().filter(|_| {
+        config::active_url()
+            .ok()
+            .map(|u| endpoint.starts_with(&u))
+            .unwrap_or(false)
+    });
 
     // Catch a locally-detectable expired token before making the request —
     // the server would only answer with an opaque 401.
@@ -585,10 +582,6 @@ fn handle_sse_stream(
                 flush_reply(spin, &mut unprinted);
                 crate::hitl::prompt_and_resolve_hitl(&pause)?;
                 spin.set("resuming");
-                if pause.is_coding_agent_permission() {
-                    // The turn went on in this stream, which may bring the next request.
-                    continue;
-                }
                 let resumed = reconnect_after_hitl(endpoint, &pause.id)?;
                 let (resumed_text, resumed_session) = handle_sse_stream(resumed, spin, endpoint)?;
                 collected.push_str(&resumed_text);
@@ -862,27 +855,7 @@ fn handle_status_update(event: &serde_json::Value, spin: &mut Spinner) {
     }
 }
 
-/// A harness session's normalized event (tagged `event`, not `type`): today its tool calls, each
-/// shown with what is known of it as it becomes known. Its other events are not drawn here.
-fn render_coding_event(data: &serde_json::Value, spin: &mut Spinner) {
-    let lines = spin.tool_calls.apply(data);
-    if lines.is_empty() {
-        return;
-    }
-    spin.pause();
-    spin.close_sub();
-    spin.break_stdout();
-    for line in &lines {
-        eprintln!("{}", line.painted());
-    }
-    spin.set("working");
-}
-
 fn render_status_data(data: &serde_json::Value, spin: &mut Spinner) {
-    if data.get("event").is_some() {
-        render_coding_event(data, spin);
-        return;
-    }
     let event_type = data.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
     match event_type {

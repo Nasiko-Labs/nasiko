@@ -1,5 +1,5 @@
 /**
- * A routed turn (v1b §5.5-§5.8). Answer first: reply → "Answered by Open Runtime[, using …]" →
+ * A routed turn (v1b §5.5-§5.8). Answer first: reply → "Answered by OpenRuntime[, using …]" →
  * footer → "Activity · N agents", collapsed. While live, one status line (Working / Asking /
  * Writing) with Activity expandable. Agent names are plain text; links to the current agent of a
  * name sit only inside an expanded agent row (DP9). Every model- or agent-supplied string here
@@ -38,7 +38,7 @@ import { isLivePhase, type LiveTurn, type TurnEnd } from '../turnRegistry'
 import { tuning } from '../tuning'
 import type { ChatMessage } from '../types'
 import { Markdown } from './Markdown'
-import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
+import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 
 /** What a routed turn needs from its page beyond the v1a handlers. */
@@ -102,7 +102,21 @@ function RoutedStatusLine({ live, now: fixed }: { live: LiveTurn; now?: number }
         ? copy.statusWriting
         : copy.statusWorking
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
-  return <WaitingLine label={text} secs={secs} testId="routed-status" />
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
+      data-testid="routed-status"
+    >
+      <Spinner />{' '}
+      <span className="min-w-0 truncate" title={text}>
+        {text}
+      </span>
+      {secs * 1000 >= tuning.SLOW_MS ? (
+        <span className="tabular-nums">{copy.elapsed(secs)}</span>
+      ) : null}
+      {secs * 1000 >= tuning.LONG_MS ? <span>{copy.phaseStillWorking}</span> : null}
+    </div>
+  )
 }
 
 /** One agent: summary row, expandable to its calls, its latest excerpt and the links (§5.7). */
@@ -359,7 +373,7 @@ export function Activity({
   )
 }
 
-/** "Answered by Open Runtime", plus ", using …" only from observed data (C6, DP9). */
+/** "Answered by OpenRuntime", plus ", using …" only from observed data (C6, DP9). */
 function Attribution({ names }: { names: readonly string[] }) {
   return (
     <p className="text-xs text-muted-foreground" data-testid="attribution">
@@ -590,15 +604,14 @@ export function RoutedLive({
       }
       const create = e.key === 'createFailed' || e.key === 'saveUserFailed'
       const refusal = refusalOf(e, chatRefusal)
-      const { actions, links } =
-        refusal && !refusal.retry
-          ? { actions: [], links: undefined }
-          : create
-            ? {
-                actions: [{ label: copy.tryAgain, onClick: tryAgain, primary: true }],
-                links: undefined,
-              }
-            : routedActions(e, live.userText, handlers, resume)
+      const { actions, links } = refusal
+        ? { actions: [], links: undefined }
+        : create
+          ? {
+              actions: [{ label: copy.tryAgain, onClick: tryAgain, primary: true }],
+              links: undefined,
+            }
+          : routedActions(e, live.userText, handlers, resume)
       end = (
         <ErrorNotice
           error={e}

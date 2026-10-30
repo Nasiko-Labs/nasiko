@@ -53,7 +53,7 @@ const openEdit = async (name: string) => {
 const fillNew = async (sheet: HTMLElement, name: string, secretName: string) => {
   await userEvent.type(within(sheet).getByLabelText(copy.fieldName), name)
   await choose(within(sheet).getByLabelText(copy.fieldProvider), 'openai')
-  await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'gpt-4o{Tab}')
+  await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'gpt-4o')
   await userEvent.click(within(sheet).getByRole('radio', { name: copy.keyAdd }))
   const nameInput = within(sheet).getByLabelText(copy.secretName)
   await userEvent.clear(nameInput)
@@ -133,7 +133,7 @@ describe('keys', () => {
     await ready()
     const sheet = await openNew()
     await userEvent.type(within(sheet).getByLabelText(copy.fieldName), 'missing')
-    await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'gpt-4o{Tab}')
+    await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'gpt-4o')
     await userEvent.click(within(sheet).getByRole('radio', { name: copy.keyUseSaved }))
     await choose(within(sheet).getByRole('combobox', { name: copy.keyUseSaved }), 'OPENAI_API_KEY')
     await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
@@ -189,7 +189,7 @@ describe('edit safety', () => {
     await ready()
     const sheet = await openEdit('anthropic-default')
     const add = within(sheet).getByRole('combobox', { name: copy.addFallback })
-    await userEvent.type(add, 'openai/gpt-4o{Tab}')
+    await userEvent.type(add, 'openai/gpt-4o')
     await userEvent.click(within(sheet).getByRole('button', { name: copy.addFallback }))
     within(sheet)
       .getByRole('button', { name: copy.moveUp('openai/gpt-4o') })
@@ -209,25 +209,16 @@ describe('custom providers', () => {
   const providers = () =>
     screen.getByRole('heading', { name: copy.providersTitle }).closest('section')!
 
-  it("a normal user adds one and gets its actions, and never sees another user's", async () => {
+  it('a normal user sees them but has no actions', async () => {
     configureMocks({ superuser: false })
     renderApp('/router')
     await ready()
     await showTab(copy.anchors.providers)
-    // The seed's provider is another superuser's: not listed for a member at all.
-    expect(within(providers()).queryByText('Custom')).toBeNull()
-    await userEvent.click(within(providers()).getByRole('button', { name: copy.addCustom }))
-    const sheet = await screen.findByRole('dialog', { name: copy.cpNew })
-    // A member's provider is private to them.
-    expect(within(sheet).getByText(copy.cpDescription(false))).toBeInTheDocument()
-    await userEvent.type(within(sheet).getByLabelText(copy.cpName), 'Team vLLM')
-    await userEvent.type(within(sheet).getByLabelText(copy.cpBaseUrl), 'https://llm.example.com/v1')
-    await userEvent.type(within(sheet).getByLabelText(copy.cpKey), KEY)
-    await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
-    await waitFor(() => expect(sheet).not.toBeInTheDocument())
+    expect(within(providers()).getAllByText('Custom').length).toBeGreaterThan(0)
+    expect(within(providers()).queryByRole('button', { name: copy.addCustom })).toBeNull()
     expect(
-      await within(providers()).findByRole('button', { name: copy.configActions('Team vLLM') }),
-    ).toBeInTheDocument()
+      within(providers()).queryByRole('button', { name: copy.configActions('Custom') }),
+    ).toBeNull()
   })
 
   it('add rejects non-http URLs, tests with the typed key and saves', async () => {
@@ -420,7 +411,7 @@ describe('review fixes', () => {
     const sheet = await screen.findByRole('dialog', { name: copy.editorNew })
     await within(sheet).findByLabelText(copy.fieldName)
     await userEvent.type(within(sheet).getByLabelText(copy.fieldName), 'x')
-    await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'gpt-4o{Tab}')
+    await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'gpt-4o')
     expect(within(sheet).getByRole('button', { name: copy.save })).toBeDisabled()
   })
 
@@ -440,36 +431,13 @@ describe('review fixes', () => {
     expect(within(dup).getByLabelText(copy.tierLabels[1])).toHaveValue('gpt-4o-mini')
   })
 
-  it('Add fallback: Enter on a highlighted suggestion fills the field, the next Enter adds it', async () => {
-    renderApp('/router')
-    await ready()
-    const sheet = await openEdit('anthropic-default')
-    const add = within(sheet).getByRole('combobox', { name: copy.addFallback })
-    await userEvent.type(add, 'openai/gpt-4o')
-    await userEvent.keyboard('{ArrowDown}')
-    const id = await waitFor(() => {
-      const v = add.getAttribute('aria-activedescendant')
-      if (!v) throw new Error('nothing highlighted yet')
-      return v
-    })
-    const picked = document.getElementById(id)?.textContent ?? ''
-    await userEvent.keyboard('{Enter}')
-    expect(add).toHaveValue(picked)
-    expect(within(sheet).queryByRole('button', { name: copy.removeFallback(picked) })).toBeNull()
-    await userEvent.keyboard('{Enter}')
-    expect(
-      await within(sheet).findByRole('button', { name: copy.removeFallback(picked) }),
-    ).toBeInTheDocument()
-    expect(add).toHaveValue('')
-  })
-
   it('a moved fallback keeps keyboard focus on its arrow', async () => {
     renderApp('/router')
     await ready()
     const sheet = await openEdit('anthropic-default')
     await userEvent.type(
       within(sheet).getByRole('combobox', { name: copy.addFallback }),
-      'openai/gpt-4o{Tab}',
+      'openai/gpt-4o',
     )
     await userEvent.click(within(sheet).getByRole('button', { name: copy.addFallback }))
     within(sheet)

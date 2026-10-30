@@ -5,16 +5,7 @@
  */
 
 export type DisplayStatus =
-  | 'running'
-  | 'parked'
-  | 'deploying'
-  | 'attention'
-  | 'stopped'
-  | 'not-deployed'
-  | 'harness'
-  | 'external'
-  | 'unreachable'
-  | 'unknown'
+  'running' | 'deploying' | 'attention' | 'stopped' | 'not-deployed' | 'harness' | 'unknown'
 export type LifecycleAction = 'restart' | 'stop' | 'start'
 type BadgeTone = 'success' | 'info' | 'warning' | 'muted' | 'outline'
 
@@ -31,13 +22,6 @@ export const STATUS: Record<DisplayStatus, StatusInfo> = {
     tone: 'success',
     actions: ['restart', 'stop'],
     hint: 'The runtime reports the container as running.',
-  },
-  parked: {
-    label: 'Parked',
-    tone: 'muted',
-    // Start wakes it now (the wake a message would do); Stop keeps the next message from waking it.
-    actions: ['start', 'stop'],
-    hint: 'Idle for a while, so its container was released to save resources. The next message, or Start, brings it back.',
   },
   deploying: {
     label: 'Deploying',
@@ -69,18 +53,6 @@ export const STATUS: Record<DisplayStatus, StatusInfo> = {
     actions: [],
     hint: 'Reported by the nasiko CLI; it never runs as a container.',
   },
-  external: {
-    label: 'Connected',
-    tone: 'success',
-    actions: [],
-    hint: 'Runs outside Open Runtime and answered when it was last added or synced. Open Runtime calls it at its own address.',
-  },
-  unreachable: {
-    label: 'Unreachable',
-    tone: 'warning',
-    actions: [],
-    hint: 'Runs outside Open Runtime and did not answer at its address, or its card was renamed. Sync it once it is back.',
-  },
   unknown: {
     label: 'Unknown',
     tone: 'muted',
@@ -90,24 +62,12 @@ export const STATUS: Record<DisplayStatus, StatusInfo> = {
 }
 
 /** Order of the Your agents tabs after "All". */
-export const TAB_STATUSES = ['running', 'parked', 'deploying', 'attention', 'stopped'] as const
+export const TAB_STATUSES = ['running', 'deploying', 'attention', 'stopped'] as const
 
 interface HarnessMarkers {
   tags?: string[] | null
   metadata?: unknown
   is_coding_agent?: boolean | null
-}
-
-/**
- * The coding harness behind an agent (`claude`, `codex`, `opencode`, `cursor`): the detail's own field, else the
- * registration's metadata (the list has only that); null for an ordinary agent.
- */
-export function harnessIntegration(
-  a: HarnessMarkers & { coding_agent_integration_id?: string | null },
-): string | null {
-  if (a.coding_agent_integration_id) return a.coding_agent_integration_id
-  const meta = a.metadata as { integration_id?: unknown } | null | undefined
-  return isHarness(a) && typeof meta?.integration_id === 'string' ? meta.integration_id : null
 }
 
 /** A coding harness row: the list has only tags/metadata; the detail says so outright. */
@@ -118,47 +78,11 @@ export function isHarness(a: HarnessMarkers): boolean {
   return meta?.source === 'nasiko-cli-integration'
 }
 
-/**
- * A user's own platform harness agent (`harness-claude-code`, …): each conversation with it is a harness
- * session, with a mode, a sandbox and a stream of tool calls. Not `isHarness`, which is a coding agent that runs
- * on someone's machine. The agent list carries `workload_kind` though its generated type does not.
- */
-export function isSessionAgent(a: object): boolean {
-  return (a as { workload_kind?: unknown }).workload_kind === 'harness'
-}
-
-/**
- * An A2A agent the CLI found running on a user's machine (`nasiko agents discover`; catalog/discovered.rs). Like a
- * harness it runs outside any Nasiko flow, so the MCP gateway has no approval to ask for its tool calls.
- */
-export function isDiscovered(a: { metadata?: unknown }): boolean {
-  const meta = a.metadata as { source?: unknown } | null | undefined
-  return meta?.source === 'nasiko-cli-discovery'
-}
-
-/**
- * An A2A agent that runs outside Open Runtime, added by its card's URL (`POST /api/agents/external`;
- * catalog/external.rs). Open Runtime never deploys it, so it has no lifecycle actions.
- */
-export function isExternal(a: { metadata?: unknown }): boolean {
-  const meta = a.metadata as { source?: unknown } | null | undefined
-  return meta?.source === 'external'
-}
-
-/** `external`: the row is an external agent ([`isExternal`]), whose `running` means it answered when last synced. */
-export function displayStatus(
-  raw: string | null | undefined,
-  harness: boolean,
-  external = false,
-): DisplayStatus {
+export function displayStatus(raw: string | null | undefined, harness: boolean): DisplayStatus {
   if (harness) return 'harness'
-  if (raw === 'unreachable') return 'unreachable'
-  if (external && raw === 'running') return 'external'
   switch (raw) {
     case 'running':
       return 'running'
-    case 'parked':
-      return 'parked'
     case 'deploying':
     case 'pending':
       return 'deploying'
