@@ -63,3 +63,24 @@ ui/tests/fixtures/runs/
 
 # Local git worktrees (superpowers workflow)
 .worktrees/
+
+# Cloud credentials are never committed (incident 2026-10-14: a service-account key was committed on 2026-08-19).
+# Keys live outside the repository (ee/docs/TENANT_PROVISIONING_RUNBOOK.md §2.1); scripts/security/
+# check-committed-credentials.sh enforces it in pre-commit and CI for files these patterns do not name.
+nasiko-tenant-provisioner.json
+gke-key.json
+*-sa-key.json
+*.serviceaccount.json
+
+# Sensitive licensing material — never commit (keys live out-of-band)
+.licensing-keys/
+
+# Local experimental coding-agent scaffolds (root only) + their build zips.
+# The real agents live under oss/agents/; these root dirs are scratch.
+/claude-code-agent/
+/codex-agent/
+/opencode-agent/
+/*-agent.zip
+
+# A local Redis dump (the infra compose writes one into the repo root when run from here)
+dump.rdb
