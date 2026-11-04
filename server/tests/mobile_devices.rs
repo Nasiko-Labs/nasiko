@@ -626,3 +626,166 @@ async fn an_unsigned_web_decision_still_resolves_and_is_recorded_as_web() {
 
     server.cleanup().await;
 }
+
+#[tokio::test]
+#[serial]
+async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
+    let server = common::TestServer::start().await;
+    let admin = seed_user(&server, "mobile-admin-5").await;
+    let user = seed_user(&server, "mobile-user-5").await;
+    let agent_id = seed_agent(&server, user, "mobile-agent-5").await;
+    let key = phone_key(5);
+    let (device_id, token) = pair(&server, user, "mobile-user-5", &key).await;
+
+    // Members cannot set policy; a superuser can, idempotently.
+    let denied = common::as_member(
+        server.client.put(server.url("/api/hitl/biometric-rules")),
+        &user.to_string(),
+        "mobile-user-5",
+    )
+    .json(&json!({ "target_kind": "agent", "target_key": agent_id }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), 403);
+    let bad = common::as_superuser(
+        server.client.put(server.url("/api/hitl/biometric-rules")),
+        &admin.to_string(),
+        "mobile-admin-5",
+    )
+    .json(&json!({ "target_kind": "agent", "target_key": "not-a-uuid" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(bad.status(), 400);
+    let mut rule_id = String::new();
+    for _ in 0..2 {
+        let put = common::as_superuser(
+            server.client.put(server.url("/api/hitl/biometric-rules")),
+            &admin.to_string(),
+            "mobile-admin-5",
+        )
+        .json(&json!({ "target_kind": "agent", "target_key": agent_id }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(put.status(), 200);
+        rule_id = put.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    let listed = common::as_superuser(
+        server.client.get(server.url("/api/hitl/biometric-rules")),
+        &admin.to_string(),
+        "mobile-admin-5",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+
+    let request_id =
+        seed_pending_tool_approval(&server, agent_id, user, "send_wire_transfer").await;
+    let pending = server
+        .client
+        .get(server.url("/api/hitl/pending"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let request = pending["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == request_id.to_string())
+        .cloned()
+        .unwrap();
+    assert_eq!(request["biometric_required"], true);
+
+    // Neither a browser click nor a bare device token decides it.
+    for (label, rb) in [
+        (
+            "web",
+            common::as_member(
+                server
+                    .client
+                    .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+                &user.to_string(),
+                "mobile-user-5",
+            ),
+        ),
+        (
+            "device, unsigned",
+            server
+                .client
+                .post(server.url(&format!("/api/hitl/{request_id}/resolve")))
+                .bearer_auth(&token),
+        ),
+    ] {
+        let res = rb
+            .json(&json!({ "decision": "approve" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "{label}");
+        assert_eq!(
+            res.json::<Value>().await.unwrap()["error"],
+            "biometric_required",
+            "{label}"
+        );
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM hitl_requests WHERE id = $1")
+        .bind(request_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+
+    // A signed decision does.
+    let payload = decision_payload(&request, "approve", Some("once"), user, device_id);
+    let signed = json!({ "payload": payload, "signature": sign_b64(&key, &canonical(&payload)) });
+    let res = server
+        .client
+        .post(server.url(&format!("/api/hitl/{request_id}/resolve")))
+        .bearer_auth(&token)
+        .json(&json!({ "decision": "approve", "scope": "once", "signature": signed }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+
+    // Removing the rule lifts the requirement for the next request.
+    let removed = common::as_superuser(
+        server
+            .client
+            .delete(server.url(&format!("/api/hitl/biometric-rules/{rule_id}"))),
+        &admin.to_string(),
+        "mobile-admin-5",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(removed.status(), 204);
+    let next = seed_pending_tool_approval(&server, agent_id, user, "send_wire_transfer").await;
+    let shown = common::as_member(
+        server.client.get(server.url(&format!("/api/hitl/{next}"))),
+        &user.to_string(),
+        "mobile-user-5",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(shown["biometric_required"], false);
+
+    server.cleanup().await;
+}

@@ -88,6 +88,10 @@ pub(crate) struct PairStartRequest {
     /// Platform attestation material, recorded as submitted (not yet verified).
     #[serde(default)]
     attestation: Option<Value>,
+    /// Whether the phone has a biometric enrolled that can unlock the key. A device without
+    /// one still pairs; it just cannot decide a `biometric_required` request.
+    #[serde(default)]
+    biometrics_enrolled: bool,
 }
 
 /// What a pairing keeps until it is confirmed.
@@ -97,6 +101,8 @@ struct DeviceDraft {
     name: String,
     pubkey_spki: String,
     attestation: Option<Value>,
+    #[serde(default)]
+    biometrics_enrolled: bool,
 }
 
 const MAX_NAME_LEN: usize = 120;
@@ -151,6 +157,7 @@ async fn pair_start(State(state): State<AppState>, Json(req): Json<PairStartRequ
         name: name.to_owned(),
         pubkey_spki: req.pubkey_spki,
         attestation: req.attestation,
+        biometrics_enrolled: req.biometrics_enrolled,
     };
     let ttl = state.config.device_pairing_ttl_secs;
     let expires_at = Utc::now() + Duration::seconds(ttl);
@@ -323,8 +330,9 @@ async fn pair_confirm(
         .unwrap_or(&draft.name)
         .to_owned();
     let device_id: Uuid = match sqlx::query_scalar(
-        "INSERT INTO user_devices (user_id, name, platform, pubkey_spki, pubkey_fpr, attestation)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO user_devices
+            (user_id, name, platform, pubkey_spki, pubkey_fpr, attestation, biometrics_enrolled)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id",
     )
     .bind(user_id)
@@ -333,6 +341,7 @@ async fn pair_confirm(
     .bind(&spki)
     .bind(attest::key_fingerprint(&spki))
     .bind(&draft.attestation)
+    .bind(draft.biometrics_enrolled)
     .fetch_one(&mut *tx)
     .await
     {
