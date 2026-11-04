@@ -89,7 +89,7 @@ pub(crate) struct PairStartRequest {
     #[serde(default)]
     attestation: Option<Value>,
     /// Whether the phone has a biometric enrolled that can unlock the key. A device without
-    /// one still pairs; it just cannot decide a `biometric_required` request.
+    /// one still pairs; it just cannot decide a `signature_required` request.
     #[serde(default)]
     biometrics_enrolled: bool,
 }

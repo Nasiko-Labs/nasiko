@@ -26,7 +26,7 @@ pub use dispatcher::{DispatcherConfig, NotifyError, ResumeNotifier};
 pub use notifier::RuntimeResumeNotifier;
 pub use observer::{HitlObserver, install_observer};
 pub use repo::{NewAuthRequired, NewSessionGrant, NewToolApproval, ResolveDecision};
-pub use rules::{BiometricRule, RuleTarget, requires_biometric};
+pub use rules::{RuleTarget, SigningRule, requires_signature};
 pub use store::{
     FailureKind, HitlError, HitlStore, PgHitlStore, ResolveOutcome, is_valid_mcp_mirror_link,
     resolve_display_row,

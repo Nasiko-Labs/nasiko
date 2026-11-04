@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use nasiko_hitl::rules::{self, BiometricRule, RuleTarget};
+use nasiko_hitl::rules::{self, RuleTarget, SigningRule};
 use nasiko_hitl::{
     AUTH_ACTION_CONFIRM, AUTH_ACTION_START, AUTH_OUTCOME_CONFIRMED, AUTH_OUTCOME_DENIED,
     DECISION_APPROVE, DECISION_REJECT, DecisionProvenance, DecisionSurface, ExpectedDecision,
@@ -44,13 +44,10 @@ pub fn router() -> Router<AppState> {
         .route("/hitl/{id}/requeue", post(requeue_resume))
         .route("/hitl/{id}/decision", get(get_decision))
         .route(
-            "/hitl/biometric-rules",
-            get(list_biometric_rules).put(put_biometric_rule),
+            "/hitl/signing-rules",
+            get(list_signing_rules).put(put_signing_rule),
         )
-        .route(
-            "/hitl/biometric-rules/{rule_id}",
-            delete(delete_biometric_rule),
-        )
+        .route("/hitl/signing-rules/{rule_id}", delete(delete_signing_rule))
         .route("/hitl/agents/{agent_id}/approvals", get(list_approvals))
         .route(
             "/hitl/agents/{agent_id}/approvals/verify",
@@ -331,19 +328,19 @@ async fn list_pending(State(state): State<AppState>, claims: Claims) -> Response
     };
     let data: Vec<Value> = rows
         .iter()
-        .map(|row| with_biometric_flag(to_response(row), &rules, row))
+        .map(|row| with_signature_flag(to_response(row), &rules, row))
         .collect();
     Json(json!({ "data": data })).into_response()
 }
 
-/// Adds `biometric_required` to a request DTO: whether a decision on it must be signed by a
+/// Adds `signature_required` to a request DTO: whether a decision on it must be signed by a
 /// paired device (`nasiko_hitl::rules`). Only the mobile-facing reads carry it; the chat and MAF
 /// session views reuse `to_response` without it, and an absent flag reads as `false`.
-fn with_biometric_flag(mut body: Value, rules: &[BiometricRule], row: &HitlRequest) -> Value {
+fn with_signature_flag(mut body: Value, rules: &[SigningRule], row: &HitlRequest) -> Value {
     if let Some(obj) = body.as_object_mut() {
         obj.insert(
-            "biometric_required".to_owned(),
-            json!(nasiko_hitl::requires_biometric(rules, row)),
+            "signature_required".to_owned(),
+            json!(nasiko_hitl::requires_signature(rules, row)),
         );
     }
     body
@@ -372,7 +369,7 @@ async fn get_one(State(state): State<AppState>, claims: Claims, Path(id): Path<U
         Ok(r) => r,
         Err(e) => return internal_error("get_one: rules", e),
     };
-    Json(with_biometric_flag(to_response(&row), &rules, &row)).into_response()
+    Json(with_signature_flag(to_response(&row), &rules, &row)).into_response()
 }
 
 async fn resolve(
@@ -407,21 +404,21 @@ async fn resolve(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    // A request under a biometric rule is decided only by a signed decision, from any surface:
+    // A request under a signing rule is decided only by a signed decision, from any surface:
     // a browser click or a bare device token is not the person on a verified device.
     let rules = match rules::list(&state.db).await {
         Ok(r) => r,
         Err(e) => return internal_error("resolve: rules", e),
     };
-    let biometric_required = nasiko_hitl::requires_biometric(&rules, &row);
+    let signature_required = nasiko_hitl::requires_signature(&rules, &row);
     let decides = row.kind != HitlKind::AuthRequired
         || payload.auth_action.as_deref() == Some(AUTH_ACTION_CONFIRM);
-    if biometric_required && decides && provenance.signed.is_none() {
+    if signature_required && decides && provenance.signed.is_none() {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "biometric_required",
-                "message": "this request can only be approved with a biometric decision on a paired device",
+                "error": "signature_required",
+                "message": "this request can only be decided with a decision signed by a paired device",
             })),
         )
             .into_response();
@@ -503,7 +500,7 @@ async fn resolve(
             ResolveOutcome::AlreadyDecided(row) => (row, true),
         };
 
-        let mut body = with_biometric_flag(to_response(&row), &rules, &row);
+        let mut body = with_signature_flag(to_response(&row), &rules, &row);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("already_resolved".to_string(), json!(already_resolved));
         }
@@ -682,7 +679,7 @@ async fn resolve(
         }
     }
 
-    let mut body = with_biometric_flag(to_response(&row), &rules, &row);
+    let mut body = with_signature_flag(to_response(&row), &rules, &row);
     if let Some(obj) = body.as_object_mut() {
         obj.insert("already_resolved".to_string(), json!(already_resolved));
     }
@@ -822,23 +819,23 @@ async fn may_manage_rules(state: &AppState, claims: &Claims) -> bool {
     state.auth.can_manage_users(&identity).await
 }
 
-/// `GET /api/hitl/biometric-rules` — every rule, for admins.
-async fn list_biometric_rules(State(state): State<AppState>, claims: Claims) -> Response {
+/// `GET /api/hitl/signing-rules` — every rule, for admins.
+async fn list_signing_rules(State(state): State<AppState>, claims: Claims) -> Response {
     if !may_manage_rules(&state, &claims).await {
         return (
             StatusCode::FORBIDDEN,
-            "not authorized to read biometric rules",
+            "not authorized to read signing rules",
         )
             .into_response();
     }
     match rules::list(&state.db).await {
         Ok(rows) => Json(json!({ "data": rows })).into_response(),
-        Err(e) => internal_error("biometric-rules: list", e),
+        Err(e) => internal_error("signing-rules: list", e),
     }
 }
 
 #[derive(Deserialize, ToSchema)]
-pub(crate) struct BiometricRuleRequest {
+pub(crate) struct SigningRuleRequest {
     /// `agent` | `tool` | `action`.
     target_kind: String,
     /// The agent's UUID, `"<connector_id>:<tool_name>"`, or a coding-agent action type.
@@ -847,18 +844,14 @@ pub(crate) struct BiometricRuleRequest {
 
 const MAX_RULE_KEY_LEN: usize = 256;
 
-/// `PUT /api/hitl/biometric-rules` — adds a rule (idempotent on its target).
-async fn put_biometric_rule(
+/// `PUT /api/hitl/signing-rules` — adds a rule (idempotent on its target).
+async fn put_signing_rule(
     State(state): State<AppState>,
     claims: Claims,
-    Json(req): Json<BiometricRuleRequest>,
+    Json(req): Json<SigningRuleRequest>,
 ) -> Response {
     if !may_manage_rules(&state, &claims).await {
-        return (
-            StatusCode::FORBIDDEN,
-            "not authorized to set biometric rules",
-        )
-            .into_response();
+        return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
     }
     let user_id = match claims.user_uuid() {
         Ok(u) => u,
@@ -888,27 +881,23 @@ async fn put_biometric_rule(
     }
     match rules::upsert(&state.db, target, key, user_id).await {
         Ok(rule) => (StatusCode::OK, Json(rule)).into_response(),
-        Err(e) => internal_error("biometric-rules: upsert", e),
+        Err(e) => internal_error("signing-rules: upsert", e),
     }
 }
 
-/// `DELETE /api/hitl/biometric-rules/{rule_id}`.
-async fn delete_biometric_rule(
+/// `DELETE /api/hitl/signing-rules/{rule_id}`.
+async fn delete_signing_rule(
     State(state): State<AppState>,
     claims: Claims,
     Path(rule_id): Path<Uuid>,
 ) -> Response {
     if !may_manage_rules(&state, &claims).await {
-        return (
-            StatusCode::FORBIDDEN,
-            "not authorized to set biometric rules",
-        )
-            .into_response();
+        return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
     }
     match rules::delete(&state.db, rule_id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "no such rule").into_response(),
-        Err(e) => internal_error("biometric-rules: delete", e),
+        Err(e) => internal_error("signing-rules: delete", e),
     }
 }
 

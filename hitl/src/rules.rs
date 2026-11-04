@@ -1,7 +1,7 @@
-//! Biometric rules: which requests may only be decided with a signed decision.
+//! Signing rules: which requests may only be decided with a signed decision.
 //!
 //! A workspace admin names an agent, an MCP tool or a coding-agent action
-//! type. A pending request matching any rule is `biometric_required`; the
+//! type. A pending request matching any rule is `signature_required`; the
 //! resolve API refuses an unsigned decision on it, from any surface. Rules
 //! are few (tens, not thousands), so a request reads them all once and
 //! evaluates in memory — one query, no per-row lookups.
@@ -47,7 +47,7 @@ impl RuleTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
-pub struct BiometricRule {
+pub struct SigningRule {
     pub id: Uuid,
     pub target_kind: String,
     pub target_key: String,
@@ -86,7 +86,7 @@ pub fn rule_keys(row: &HitlRequest) -> RuleKeys {
 }
 
 /// Whether any rule matches the request.
-pub fn requires_biometric(rules: &[BiometricRule], row: &HitlRequest) -> bool {
+pub fn requires_signature(rules: &[SigningRule], row: &HitlRequest) -> bool {
     let keys = rule_keys(row);
     rules
         .iter()
@@ -98,10 +98,10 @@ pub fn requires_biometric(rules: &[BiometricRule], row: &HitlRequest) -> bool {
         })
 }
 
-pub async fn list(pool: &PgPool) -> Result<Vec<BiometricRule>, HitlError> {
+pub async fn list(pool: &PgPool) -> Result<Vec<SigningRule>, HitlError> {
     let rows = sqlx::query_as(
         "SELECT id, target_kind, target_key, created_by, created_at
-           FROM hitl_biometric_rules ORDER BY created_at",
+           FROM hitl_signing_rules ORDER BY created_at",
     )
     .fetch_all(pool)
     .await?;
@@ -114,9 +114,9 @@ pub async fn upsert(
     target: RuleTarget,
     target_key: &str,
     created_by: Uuid,
-) -> Result<BiometricRule, HitlError> {
+) -> Result<SigningRule, HitlError> {
     let row = sqlx::query_as(
-        "INSERT INTO hitl_biometric_rules (target_kind, target_key, created_by)
+        "INSERT INTO hitl_signing_rules (target_kind, target_key, created_by)
          VALUES ($1, $2, $3)
          ON CONFLICT (target_kind, target_key) DO UPDATE SET target_key = EXCLUDED.target_key
          RETURNING id, target_kind, target_key, created_by, created_at",
@@ -131,7 +131,7 @@ pub async fn upsert(
 
 /// Returns whether a rule was removed.
 pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool, HitlError> {
-    let done = sqlx::query("DELETE FROM hitl_biometric_rules WHERE id = $1")
+    let done = sqlx::query("DELETE FROM hitl_signing_rules WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await?;
@@ -176,8 +176,8 @@ mod tests {
         }
     }
 
-    fn rule(kind: &str, key: &str) -> BiometricRule {
-        BiometricRule {
+    fn rule(kind: &str, key: &str) -> SigningRule {
+        SigningRule {
             id: Uuid::new_v4(),
             target_kind: kind.into(),
             target_key: key.into(),
@@ -211,22 +211,22 @@ mod tests {
     }
 
     #[test]
-    fn any_matching_rule_requires_biometric() {
+    fn any_matching_rule_requires_signature() {
         let mcp = row(HitlOrigin::McpTool, json!({}));
-        assert!(!requires_biometric(&[], &mcp));
-        assert!(!requires_biometric(&[rule("agent", "other")], &mcp));
-        assert!(requires_biometric(
+        assert!(!requires_signature(&[], &mcp));
+        assert!(!requires_signature(&[rule("agent", "other")], &mcp));
+        assert!(requires_signature(
             &[rule("agent", "22222222-2222-4222-8222-222222222222")],
             &mcp
         ));
-        assert!(requires_biometric(
+        assert!(requires_signature(
             &[rule(
                 "tool",
                 "44444444-4444-4444-8444-444444444444:send_wire_transfer"
             )],
             &mcp
         ));
-        assert!(!requires_biometric(&[rule("action", "command")], &mcp));
-        assert!(!requires_biometric(&[rule("nonsense", "x")], &mcp));
+        assert!(!requires_signature(&[rule("action", "command")], &mcp));
+        assert!(!requires_signature(&[rule("nonsense", "x")], &mcp));
     }
 }

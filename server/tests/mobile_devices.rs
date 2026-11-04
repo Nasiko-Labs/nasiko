@@ -629,7 +629,7 @@ async fn an_unsigned_web_decision_still_resolves_and_is_recorded_as_web() {
 
 #[tokio::test]
 #[serial]
-async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
+async fn a_signing_rule_refuses_every_unsigned_decision_until_removed() {
     let server = common::TestServer::start().await;
     let admin = seed_user(&server, "mobile-admin-5").await;
     let user = seed_user(&server, "mobile-user-5").await;
@@ -639,7 +639,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
 
     // Members cannot set policy; a superuser can, idempotently.
     let denied = common::as_member(
-        server.client.put(server.url("/api/hitl/biometric-rules")),
+        server.client.put(server.url("/api/hitl/signing-rules")),
         &user.to_string(),
         "mobile-user-5",
     )
@@ -649,7 +649,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
     .unwrap();
     assert_eq!(denied.status(), 403);
     let bad = common::as_superuser(
-        server.client.put(server.url("/api/hitl/biometric-rules")),
+        server.client.put(server.url("/api/hitl/signing-rules")),
         &admin.to_string(),
         "mobile-admin-5",
     )
@@ -661,7 +661,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
     let mut rule_id = String::new();
     for _ in 0..2 {
         let put = common::as_superuser(
-            server.client.put(server.url("/api/hitl/biometric-rules")),
+            server.client.put(server.url("/api/hitl/signing-rules")),
             &admin.to_string(),
             "mobile-admin-5",
         )
@@ -676,7 +676,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
             .to_owned();
     }
     let listed = common::as_superuser(
-        server.client.get(server.url("/api/hitl/biometric-rules")),
+        server.client.get(server.url("/api/hitl/signing-rules")),
         &admin.to_string(),
         "mobile-admin-5",
     )
@@ -707,7 +707,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
         .find(|r| r["id"] == request_id.to_string())
         .cloned()
         .unwrap();
-    assert_eq!(request["biometric_required"], true);
+    assert_eq!(request["signature_required"], true);
 
     // Neither a browser click nor a bare device token decides it.
     for (label, rb) in [
@@ -737,7 +737,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
         assert_eq!(res.status(), 403, "{label}");
         assert_eq!(
             res.json::<Value>().await.unwrap()["error"],
-            "biometric_required",
+            "signature_required",
             "{label}"
         );
     }
@@ -765,7 +765,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
     let removed = common::as_superuser(
         server
             .client
-            .delete(server.url(&format!("/api/hitl/biometric-rules/{rule_id}"))),
+            .delete(server.url(&format!("/api/hitl/signing-rules/{rule_id}"))),
         &admin.to_string(),
         "mobile-admin-5",
     )
@@ -785,7 +785,7 @@ async fn a_biometric_rule_refuses_every_unsigned_decision_until_removed() {
     .json::<Value>()
     .await
     .unwrap();
-    assert_eq!(shown["biometric_required"], false);
+    assert_eq!(shown["signature_required"], false);
 
     server.cleanup().await;
 }

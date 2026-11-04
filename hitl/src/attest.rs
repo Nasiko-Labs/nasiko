@@ -3,7 +3,8 @@
 //! A mobile approval is two things bound together: *which request* (its
 //! [`request_hash`], a digest of everything the phone rendered) and *what was
 //! decided* (the [`DecisionPayload`]), signed by a P-256 key that lives in the
-//! phone's secure hardware behind a biometric prompt. The server verifies the
+//! phone's secure hardware (the platform decides what unlocks it; see
+//! ui/docs/adr/0002-mobile-host.md, "Signed-device approval"). The server verifies the
 //! signature against the public key registered at pairing, then applies the
 //! decision through the ordinary one-shot resolve. Replay is harmless by
 //! construction: the payload names one `request_id`, and a request resolves at
