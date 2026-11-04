@@ -19,6 +19,7 @@ pub mod build;
 pub mod capabilities;
 pub mod catalog;
 pub mod chat;
+pub mod coding;
 pub mod coding_agent_backlog;
 pub mod coding_agent_ingest_guard;
 pub mod coding_agent_onboarding;
@@ -29,12 +30,14 @@ pub mod coding_agent_turn_summary_backfill;
 mod coding_agent_usage;
 pub mod context_selection;
 pub mod embedding_change;
+pub mod flow_sweeper;
 pub mod flows;
 pub mod github;
 pub mod hitl;
 pub mod llm_configs;
 pub mod llm_router;
 pub mod maf;
+pub mod maf_policy;
 pub mod mcp;
 pub mod multipart_util;
 pub mod observability;
@@ -50,10 +53,13 @@ pub mod router;
 pub mod runtime;
 pub mod secrets;
 pub mod seed;
+pub mod seed_connectors;
 pub mod seed_mirror;
 pub mod seed_registry_ready;
 pub mod settings;
-pub mod spa;
+/// The SPA serving shared by every binary that embeds a UI bundle.
+pub use nasiko_spa as spa;
+pub mod spend_gate;
 pub mod state;
 pub mod telemetry;
 pub mod titling;
@@ -174,10 +180,14 @@ where
     // panicking: MAF routes still work (create/list/run) without a key, jobs
     // just queue in Redis unprocessed until one is configured.
     if let Some(api_key) = state.config.openai_api_key.clone() {
-        let llm_config = nasiko_orchestrator::maf::LlmConfig {
-            api_key,
-            base_url: state.config.openai_base_url.clone(),
-            model: state.config.openai_model.clone(),
+        let worker_config = nasiko_orchestrator::maf::WorkerConfig {
+            llm: nasiko_orchestrator::maf::LlmConfig {
+                api_key,
+                base_url: state.config.openai_base_url.clone(),
+                model: state.config.openai_model.clone(),
+            },
+            concurrency: state.config.maf_worker_concurrency,
+            heartbeat: std::time::Duration::from_secs(state.config.maf_heartbeat_secs),
         };
         // The MAF worker's LLM calls carry the agent-call budget at the client
         // level. Their own pool, deliberately: a background worker's traffic
@@ -207,8 +217,9 @@ where
             // MAF step's agent call is bounded by exactly the cascade limits
             // every other inter-agent call already is.
             std::sync::Arc::new(state.flow_guard.clone()),
-            llm_config,
+            worker_config,
             state.hitl_store.clone(),
+            state.maf_executor.clone(),
         );
     } else {
         tracing::warn!(
@@ -283,6 +294,9 @@ where
     let a2a_limiter = RateLimiter::new(30, Duration::from_secs(60));
     let oci_limiter = RateLimiter::new(300, Duration::from_secs(60));
     let non_login_limiter = RateLimiter::new(30, Duration::from_secs(60));
+    // A pairing start mints a code and a poll is an unauthenticated lookup:
+    // both sit under a global window of their own, like login.
+    let pairing_limiter = RateLimiter::new(30, Duration::from_secs(60));
     let registry_limiter = RateLimiter::new(60, Duration::from_secs(60));
     // Per-caller, not global: /auth/change-password is authenticated, and it
     // costs two bcrypt cost-12 hashes. 10/min is generous for a human changing
@@ -343,6 +357,7 @@ where
         .merge(usage::routes::router())
         .merge(flows::router())
         .merge(router::hitl::router())
+        .merge(router::devices::router())
         .nest(
             "/observability",
             observability::protected_router(state.clone()),
@@ -425,8 +440,7 @@ where
     // top level (outside `/api` and `auth::require_auth`) — it verifies the agent's
     // own identity JWT internally, not the user session. Deployed agents point their
     // SDK base URL (`LLM_GATEWAY_BASE_URL`) directly at these `/v1/...` routes.
-    let llm_ctx =
-        nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone(), state.http_client.clone());
+    let llm_ctx = nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone());
     // Both sync loops below read the router's effective config, resolved once here
     // rather than re-read from env per loop.
     let llm_cfg = llm_ctx.cfg.clone();
@@ -480,6 +494,7 @@ where
         .merge(observability::router())
         .merge(openapi::router())
         .merge(auth::login::non_login_public_router(non_login_limiter))
+        .merge(router::devices::public_router(pairing_limiter))
         .merge(github::public_router())
         .merge(mcp::composio_callback_router())
         .merge(registry_routes)
@@ -493,8 +508,9 @@ where
         .fallback_service(ui_pages)
         .layer(cors)
         // Default span-making records the full request URI, which would publish
-        // the agent credential carried by `/api/mcp/s/{token}` into every span
-        // and log line. Redact that one route; everything else is unchanged.
+        // credentials into every span and log line: the agent credential in
+        // `/api/mcp/s/{token}`, and query values such as the SSO `?token=`
+        // session JWT or an OAuth `code`/`state`. See `redact_credential_uri`.
         .layer(TraceLayer::new_for_http().make_span_with(
             |req: &axum::http::Request<axum::body::Body>| {
                 let span = tracing::info_span!(
@@ -652,6 +668,12 @@ async fn authenticate_oci_request(
         };
     }
 
+    // A browser session can delete or overwrite image tags here, so it gets the
+    // same cross-origin check as every other session-authenticated write.
+    if auth::middleware::is_cross_origin_cookie_write(&auth_state.app, req.method(), req.headers())
+    {
+        return auth::middleware::cross_origin_refused();
+    }
     let claims = match auth::middleware::validate_bearer(&auth_state.app, req.headers()).await {
         Ok(c) => c,
         Err((status, message)) => {

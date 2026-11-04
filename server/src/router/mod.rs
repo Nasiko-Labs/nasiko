@@ -1,4 +1,5 @@
 pub mod a2a_dispatch;
+pub mod devices;
 pub mod hitl;
 pub mod usage_meta;
 

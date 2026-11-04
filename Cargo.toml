@@ -11,10 +11,13 @@ members = [
     "savings",
     "runtime",
     "react-agent",
+    "acp-client",
+    "session-token",
     "orchestrator",
     "types",
     "utils",
     "server",
+    "spa",
     "coding-policy",
     "oci",
     "flow",
@@ -49,10 +52,13 @@ nasiko-secrets = { path = "secrets" }
 nasiko-observability = { path = "observability" }
 nasiko-runtime = { path = "runtime", default-features = false }
 nasiko-react-agent = { path = "react-agent" }
+nasiko-acp-client = { path = "acp-client" }
+nasiko-session-token = { path = "session-token" }
 nasiko-orchestrator = { path = "orchestrator" }
 nasiko-types = { path = "types" }
 nasiko-utils = { path = "utils" }
 nasiko-server = { path = "server" }
+nasiko-spa = { path = "spa" }
 nasiko-coding-policy = { path = "coding-policy" }
 nasiko-oci = { path = "oci" }
 nasiko-llm-router = { path = "llm-router" }
@@ -103,7 +109,13 @@ rig-core = { version = "=0.11.1", default-features = false, features = ["derive"
 
 # ─── CLI ────────────────────────────────────────────────────────────────────
 toml_edit = "0.25"
-clap = { version = "4", features = ["derive"] }
+# `string`: lets `nasiko completions` rebuild the command tree without hidden subcommands
+# (clap_complete would otherwise offer internal helpers like `__coding-agent-token` on TAB).
+clap = { version = "4", features = ["derive", "string"] }
+clap_complete = "4"
+clap_mangen = "0.2"
+# Edit distance for the CLI's "did you mean '<agent>'?" hint; already in the build via clap.
+strsim = "0.11"
 ureq = { version = "3", features = ["json"] }
 dialoguer = "0.11"
 indicatif = "0.17"
@@ -114,7 +126,7 @@ which = "7"
 include_dir = "0.7"
 ratatui = "0.29"
 crossterm = "0.29"
-tabled = "0.21"
+tabled = { version = "0.21", features = ["ansi"] }
 # Already pulled in transitively via console (dialoguer's dep) at this exact version; declared
 # directly here only for `oss/cli`'s own scoped SIGINT no-op guard (hitl.rs) — see its doc
 # comment for why dialoguer/console's own Ctrl+C handling can't be used for this instead.
@@ -135,6 +147,10 @@ aws-config = "1"
 
 # ─── Crypto ─────────────────────────────────────────────────────────────────
 sha2 = "0.10"
+# ECDSA P-256 verification of mobile HITL decisions signed in a phone's secure
+# hardware (`oss/hitl/src/attest.rs`). Already in the lock through the AWS SDK;
+# `pkcs8` reads the SubjectPublicKeyInfo the phones register.
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 hkdf = "0.12"
 hmac = "0.12"
 hex = "0.4"
@@ -161,6 +177,15 @@ async-trait = "0.1"
 # ─── Streaming ──────────────────────────────────────────────────────────────
 futures = "0.3"
 async-stream = "0.3"
+# `compat` bridges tokio AsyncRead/AsyncWrite (what the runtime's StdioHandle
+# exposes) to the futures-io traits the ACP SDK's `ByteStreams` transport wants,
+# so a coding-agent container attach can drive an `AcpConnection`.
+tokio-util = { version = "0.7", features = ["compat"] }
+
+# ─── Agent Client Protocol (coding-agent transport) ─────────────────────────
+# Official Rust SDK for ACP (Agent Client Protocol). Pinned to the v1 schema;
+# `unstable_*` features are deliberately left off (see oss/acp-client).
+agent-client-protocol = "2.2.0"
 
 # ─── Common utilities ───────────────────────────────────────────────────────
 chrono = { version = "0.4", features = ["serde"] }
@@ -169,6 +194,7 @@ thiserror = "2"
 anyhow = "1"
 base64 = "0.22"
 dotenvy = "0.15"
+http = "1"
 
 # ─── Embedding / registry ──────────────────────────────────────────────────
 rust-embed = { version = "8", features = ["mime-guess", "include-exclude", "interpolate-folder-path"] }

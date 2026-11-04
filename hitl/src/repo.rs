@@ -17,6 +17,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::chain::{self, ChainDecision, DecisionProvenance};
 use crate::store::{HitlError, HitlRequestRow};
 use crate::types::{
     AUTH_OUTCOME_CONFIRMED, DECISION_APPROVE, HitlRequest, HitlStatus, ResumeStatus,
@@ -368,6 +369,10 @@ pub async fn resolve(
     resolved_by: Uuid,
     human_response: Value,
 ) -> Result<Option<HitlRequest>> {
+    // Every caller of this function is the platform acting on a person's decision made
+    // elsewhere (a mirrored twin row, a bulk re-auth), so its chain row is `System`; the
+    // person's own decision has its own row on the row they actually decided.
+    let mut tx = db.begin().await?;
     let row = sqlx::query_as::<_, HitlRequestRow>(
         r#"
         UPDATE hitl_requests
@@ -380,9 +385,24 @@ pub async fn resolve(
     .bind(decision.target_status().as_str())
     .bind(human_response)
     .bind(resolved_by)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
-    row.map(HitlRequest::try_from).transpose()
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    let row = HitlRequest::try_from(row)?;
+    let kind = ChainDecision::for_resolve(row.kind, decision.target_status());
+    chain::append(
+        &mut tx,
+        &row,
+        kind,
+        resolved_by,
+        &DecisionProvenance::system(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(row))
 }
 
 /// Auto-resolve every pending `auth_required`/`mcp_tool` row for this
@@ -413,6 +433,7 @@ pub async fn resolve_pending_auth_required_for_connector(
 ) -> Result<Vec<HitlRequest>> {
     let human_response =
         serde_json::json!({"decision": DECISION_APPROVE, "auth_outcome": AUTH_OUTCOME_CONFIRMED});
+    let mut tx = db.begin().await?;
     let rows = sqlx::query_as::<_, HitlRequestRow>(
         r#"
         UPDATE hitl_requests
@@ -425,12 +446,23 @@ pub async fn resolve_pending_auth_required_for_connector(
     .bind(owner_user_id)
     .bind(connector_id)
     .bind(human_response)
-    .fetch_all(db)
+    .fetch_all(&mut *tx)
     .await?;
     let resolved: Vec<HitlRequest> = rows
         .into_iter()
         .map(HitlRequest::try_from)
         .collect::<Result<_>>()?;
+    for row in &resolved {
+        chain::append(
+            &mut tx,
+            row,
+            ChainDecision::Auth,
+            owner_user_id,
+            &DecisionProvenance::system(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
     for row in &resolved {
         if let Err(e) =
             resolve_linked_direct_chat_mirror(db, row.id, owner_user_id, row.agent_id).await

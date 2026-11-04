@@ -11,6 +11,12 @@ pub struct Claims {
     pub username: String,
     #[serde(default)]
     pub is_superuser: bool,
+    /// The paired phone this session is bound to, when the caller presented a
+    /// device-bound token (`nasiko_auth::jwt::encode_device_jwt`); `None` for
+    /// every browser, CLI and desktop session. Set by `validate_session_token`
+    /// after the device's revocation check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<Uuid>,
 }
 
 impl Claims {
@@ -34,6 +40,7 @@ impl From<nasiko_auth::Identity> for Claims {
             sub: c.user_id,
             username: c.username,
             is_superuser: c.is_superuser,
+            device_id: None,
         }
     }
 }
