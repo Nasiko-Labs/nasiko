@@ -55,6 +55,17 @@ const PUBLIC_PRICE_BOOKS: &[(&str, &str)] = &[
     ("openai", "https://api.openai.com"),
 ];
 
+/// Portkey slugs of providers whose docs bill every input token of a model with no listed
+/// cached-input price at the standard rate, so a cache hit on it is no cheaper. Together:
+/// "Models without a cached input price bill every input token at the standard rate"
+/// (https://docs.together.ai/docs/inference/chat/prompt-caching).
+///
+/// Portkey's book just omits the price for those models, and the pricing engine would fill
+/// the gap with a guessed discount. A model Portkey lags the provider on is priced without a
+/// discount until the book carries its cached price, which the next sync picks up; an
+/// operator row overrides either.
+const CACHE_AT_INPUT_RATE_UNLESS_LISTED: &[&str] = &["together-ai"];
+
 /// OpenRouter's own model catalog (public, no auth) — it publishes live per-token
 /// pricing directly, so unlike the other spokes this needs no Portkey slug lookup.
 const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
@@ -114,6 +125,17 @@ impl ModelPrices {
 /// would actually be stored (no churn from sub-4dp noise).
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+/// For a provider in [`CACHE_AT_INPUT_RATE_UNLESS_LISTED`], price each model's unlisted
+/// cached-input rate at its input rate. Cache-write rates are left as the book has them.
+fn apply_unlisted_cache_rule(slug: &str, book: &mut HashMap<String, ModelPrices>) {
+    if !CACHE_AT_INPUT_RATE_UNLESS_LISTED.contains(&slug) {
+        return;
+    }
+    for prices in book.values_mut() {
+        prices.cache_read_per_1m.get_or_insert(prices.input_per_1m);
+    }
 }
 
 /// Resolve the Portkey pricing slug for one of our provider labels: explicit env
@@ -284,6 +306,11 @@ async fn fetch_price_book(
 /// Some entries (its own meta/auto-routers) report a `"-1"` sentinel for "variable,
 /// not a fixed rate" — those aren't real prices, so they're excluded rather than
 /// stored as a nonsensical negative cost.
+///
+/// The cache keys (`input_cache_read`, `input_cache_write`, `input_cache_write_1h`) are
+/// listed only for the models that have them. Like Portkey's, each is optional and
+/// independent: a missing or invalid one is unknown, never free, and never costs the
+/// model its input/output price.
 fn openrouter_prices_from_pricing(pricing: &serde_json::Value) -> Option<ModelPrices> {
     let per_token = |key: &str| -> Option<f64> { pricing.get(key)?.as_str()?.parse().ok() };
     let input = per_token("prompt")? * 1_000_000.0;
@@ -291,12 +318,19 @@ fn openrouter_prices_from_pricing(pricing: &serde_json::Value) -> Option<ModelPr
     if input < 0.0 || output < 0.0 {
         return None;
     }
+    let cache_per_1m = |key: &str| {
+        per_token(key)
+            .map(|rate| rate * 1_000_000.0)
+            .filter(|rate| rate.is_finite() && *rate >= 0.0 && *rate < 1_000_000.0)
+    };
     Some(ModelPrices {
         input_per_1m: round4(input),
         output_per_1m: round4(output),
-        cache_creation_per_1m: None,
-        cache_creation_1h_per_1m: None,
-        cache_read_per_1m: None,
+        cache_creation_1h_per_1m: cache_per_1m("input_cache_write_1h").map(round4),
+        ..ModelPrices::cache(
+            cache_per_1m("input_cache_write"),
+            cache_per_1m("input_cache_read"),
+        )
     })
 }
 
@@ -516,12 +550,13 @@ async fn apply_price_book(
     label: &str,
     slug: &str,
 ) -> Result<PriceSync, PricingSyncError> {
-    let book = fetch_price_book(http, pricing_base, slug).await?;
+    let mut book = fetch_price_book(http, pricing_base, slug).await?;
     if book.is_empty() {
         return Err(PricingSyncError::Empty {
             slug: slug.to_string(),
         });
     }
+    apply_unlisted_cache_rule(slug, &mut book);
     let source = format!(
         "portkey pricing sync: {pricing_base}/pricing/{slug}.json; fetched_at={}",
         chrono::Utc::now().to_rfc3339()
@@ -819,6 +854,66 @@ mod tests {
         assert!(ModelPrices::from_pay_as_you_go(&json!({})).is_none());
     }
 
+    fn priced(input: f64, cache_read: Option<f64>, cache_creation: Option<f64>) -> ModelPrices {
+        ModelPrices {
+            input_per_1m: input,
+            output_per_1m: input * 4.0,
+            cache_creation_per_1m: cache_creation,
+            cache_creation_1h_per_1m: None,
+            cache_read_per_1m: cache_read,
+        }
+    }
+
+    fn book_of(model: &str, prices: ModelPrices) -> HashMap<String, ModelPrices> {
+        HashMap::from([(model.to_string(), prices)])
+    }
+
+    #[test]
+    fn together_prices_an_unlisted_cached_rate_at_the_input_rate() {
+        let mut book = book_of("openai/gpt-oss-120b", priced(0.15, None, None));
+        apply_unlisted_cache_rule("together-ai", &mut book);
+        assert_eq!(book["openai/gpt-oss-120b"].cache_read_per_1m, Some(0.15));
+    }
+
+    #[test]
+    fn together_keeps_a_cached_rate_the_book_lists() {
+        let mut book = book_of(
+            "deepseek-ai/DeepSeek-V4-Pro-0813",
+            priced(1.32, Some(0.13), None),
+        );
+        apply_unlisted_cache_rule("together-ai", &mut book);
+        assert_eq!(
+            book["deepseek-ai/DeepSeek-V4-Pro-0813"].cache_read_per_1m,
+            Some(0.13)
+        );
+    }
+
+    #[test]
+    fn the_input_rate_rule_leaves_cache_writes_as_the_book_has_them() {
+        let mut book = HashMap::from([
+            ("with-write".to_string(), priced(1.0, None, Some(1.25))),
+            ("no-write".to_string(), priced(1.0, None, None)),
+        ]);
+        apply_unlisted_cache_rule("together-ai", &mut book);
+        assert_eq!(book["with-write"].cache_creation_per_1m, Some(1.25));
+        assert_eq!(book["no-write"].cache_creation_per_1m, None);
+    }
+
+    #[test]
+    fn other_providers_keep_an_unlisted_cached_rate_unknown() {
+        for slug in [
+            "mistral-ai",
+            "novita-ai",
+            "fireworks-ai",
+            "openai",
+            "openrouter",
+        ] {
+            let mut book = book_of("some-model", priced(0.15, None, None));
+            apply_unlisted_cache_rule(slug, &mut book);
+            assert_eq!(book["some-model"].cache_read_per_1m, None, "{slug}");
+        }
+    }
+
     #[test]
     fn slug_resolution_prefers_env_then_host_then_label() {
         // Host mapping: DeepSeek behind the openai label.
@@ -1031,6 +1126,49 @@ mod tests {
         assert_eq!(p.output_per_1m, 0.6);
         assert_eq!(p.cache_creation_per_1m, None);
         assert_eq!(p.cache_read_per_1m, None);
+    }
+
+    #[test]
+    fn openrouter_reads_cache_prices_as_usd_per_1m() {
+        let pricing = json!({
+            "prompt": "0.000003",
+            "completion": "0.000015",
+            "input_cache_read": "0.0000003",
+            "input_cache_write": "0.00000375",
+            "input_cache_write_1h": "0.000006"
+        });
+        let p = openrouter_prices_from_pricing(&pricing).unwrap();
+        assert_eq!(p.cache_read_per_1m, Some(0.3));
+        assert_eq!(p.cache_creation_per_1m, Some(3.75));
+        assert_eq!(p.cache_creation_1h_per_1m, Some(6.0));
+    }
+
+    #[test]
+    fn openrouter_cache_classes_resolve_independently() {
+        // Most models list a read rate and no write rate.
+        let pricing = json!({
+            "prompt": "0.00000015",
+            "completion": "0.00000015",
+            "input_cache_read": "0.000000015"
+        });
+        let p = openrouter_prices_from_pricing(&pricing).unwrap();
+        assert_eq!(p.cache_read_per_1m, Some(0.015));
+        assert_eq!(p.cache_creation_per_1m, None);
+        assert_eq!(p.cache_creation_1h_per_1m, None);
+    }
+
+    #[test]
+    fn openrouter_invalid_cache_price_is_unknown_and_keeps_the_model_priced() {
+        for bad in [json!(null), json!("abc"), json!("-1"), json!("inf")] {
+            let pricing = json!({
+                "prompt": "0.00000015",
+                "completion": "0.0000006",
+                "input_cache_read": bad
+            });
+            let p = openrouter_prices_from_pricing(&pricing).unwrap();
+            assert_eq!(p.input_per_1m, 0.15, "input price lost for {bad}");
+            assert_eq!(p.cache_read_per_1m, None, "{bad} was accepted as a rate");
+        }
     }
 
     #[test]

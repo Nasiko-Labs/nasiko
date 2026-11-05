@@ -2,7 +2,7 @@
 mod common;
 
 use nasiko_llm_router::routing::pricing_sync::{sync_once, sync_provider_prices};
-use nasiko_pricing::{PricingContext, PricingEngine, PromptConvention, RawUsage};
+use nasiko_pricing::{PriceSource, PricingContext, PricingEngine, PromptConvention, RawUsage};
 use nasiko_secrets::SecretsCrypto;
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -644,5 +644,72 @@ async fn the_provider_list_reports_no_pricing_status_before_any_sync() {
     ] {
         assert_eq!(provider[field], Value::Null, "{field}");
     }
+    server.cleanup().await;
+}
+
+/// Together bills a model with no cached-input price at the standard rate for every input
+/// token (docs.together.ai prompt caching). Portkey's book omits the price for such models,
+/// so the sync stores the input rate, and the engine reads it back as the provider's own
+/// rate rather than guessing a discount.
+#[tokio::test]
+#[serial]
+async fn together_models_without_a_cached_price_are_stored_and_priced_at_the_input_rate() {
+    let server = common::TestServer::start().await;
+    let mut upstream = mockito::Server::new_async().await;
+    // Portkey prices are cents per token: 0.000015 cents = $0.15 per 1M tokens.
+    let book = json!({
+        "unlisted-model": {"pricing_config": {"pay_as_you_go": {
+            "request_token": {"price": 0.000015}, "response_token": {"price": 0.00006}
+        }}},
+        "listed-model": {"pricing_config": {"pay_as_you_go": {
+            "request_token": {"price": 0.000132}, "response_token": {"price": 0.000396},
+            "cache_read_input_token": {"price": 0.000013}
+        }}}
+    });
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(book.to_string())
+        .create_async()
+        .await;
+    let url = upstream.url();
+
+    sync_provider_prices(
+        &server.db,
+        &server.client,
+        "test-together",
+        "https://api.together.ai/v1",
+        &url,
+    )
+    .await
+    .unwrap();
+
+    let engine = PricingEngine::new(server.db.clone());
+    let one_million_cached = RawUsage {
+        input: 0,
+        output: 0,
+        cache_read: 1_000_000,
+        cache_creation: 0,
+        total: None,
+    };
+    let price = |model: &'static str| {
+        engine.price_with_context(
+            Some("test-together"),
+            model,
+            one_million_cached,
+            PromptConvention::Exclusive,
+            chrono::Utc::now(),
+            PricingContext::default(),
+        )
+    };
+
+    let unlisted = price("unlisted-model").await;
+    assert_eq!(unlisted.quote.cache_read_per_1m, 0.15);
+    assert_eq!(unlisted.quote.cache_read_source, PriceSource::Exact);
+    assert_eq!(unlisted.cost.total_usd, 0.15);
+
+    let listed = price("listed-model").await;
+    assert_eq!(listed.quote.cache_read_per_1m, 0.13);
+    assert_eq!(listed.cost.total_usd, 0.13);
     server.cleanup().await;
 }

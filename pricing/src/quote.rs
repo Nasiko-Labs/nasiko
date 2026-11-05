@@ -104,8 +104,16 @@ pub async fn quote(
             if base.is_none() {
                 base = Some((row, source, probe.name.clone()));
             }
+            // A cached token never costs more than a fresh one, so a read rate above the
+            // matched row's own input rate belongs to another price basis (a same-named
+            // model at another provider). It is skipped, and the search ends at the ratio
+            // estimate if nothing credible turns up.
+            let own_input = base
+                .as_ref()
+                .map_or(row.input_per_1m, |(own, _, _)| own.input_per_1m);
             if read.is_none()
                 && let Some(rate) = row.cache_read_per_1m
+                && rate <= own_input
             {
                 read = Some((rate, source));
             }
@@ -498,6 +506,57 @@ mod tests {
         assert_eq!(q.cache_read_source, PriceSource::ModelOnly);
         assert_eq!(q.cache_creation_source, PriceSource::ModelOnly);
         assert!(q.estimated);
+    }
+
+    /// `acme` prices the model with no cache rate; another provider's row for the same name
+    /// carries `borrowed_read`.
+    struct OwnRowWithoutCacheRate {
+        borrowed_read: f64,
+    }
+
+    #[async_trait]
+    impl PriceBook for OwnRowWithoutCacheRate {
+        async fn exact(&self, p: &str, model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+            (p == "acme" && model == "zeta-9b").then(|| row(0.05, 0.25, None, None))
+        }
+        async fn by_model(&self, model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+            (model == "zeta-9b").then(|| row(0.15, 0.6, Some(self.borrowed_read), None))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_read_rate_above_the_callers_own_input_rate_is_not_used() {
+        let book = OwnRowWithoutCacheRate {
+            borrowed_read: 0.15,
+        };
+        let q = quote_for(&[&book], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.input_per_1m, 0.05);
+        assert!(
+            q.cache_read_per_1m <= q.input_per_1m,
+            "cached tokens priced at {} against an input rate of {}",
+            q.cache_read_per_1m,
+            q.input_per_1m
+        );
+        assert_eq!(q.cache_read_source, PriceSource::Ratio);
+        assert!(q.estimated);
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_read_rate_within_the_callers_input_rate_is_still_used() {
+        let book = OwnRowWithoutCacheRate {
+            borrowed_read: 0.015,
+        };
+        let q = quote_for(&[&book], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.cache_read_per_1m, 0.015);
+        assert_eq!(q.cache_read_source, PriceSource::ModelOnly);
+    }
+
+    #[tokio::test]
+    async fn a_read_rate_equal_to_the_input_rate_is_a_credible_rate() {
+        // A provider with no cached tier bills a cache hit at the input rate.
+        let book = FakeBook::new(&[("zeta-9b", row(0.15, 0.6, Some(0.15), None))]);
+        let q = quote_for(&[&book], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.cache_read_per_1m, 0.15);
     }
 
     #[tokio::test]
