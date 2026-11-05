@@ -1,7 +1,9 @@
 //! Price book ingestion and DB-first duration pricing against an isolated database.
 mod common;
 
-use nasiko_llm_router::routing::pricing_sync::{sync_once, sync_provider_prices};
+use nasiko_llm_router::routing::pricing_sync::{
+    sync_once, sync_one_provider, sync_provider_prices,
+};
 use nasiko_pricing::{PriceSource, PricingContext, PricingEngine, PromptConvention, RawUsage};
 use nasiko_secrets::SecretsCrypto;
 use serde_json::{Value, json};
@@ -220,6 +222,50 @@ fn price_book(models: &[&str]) -> String {
     Value::Object(book).to_string()
 }
 
+/// A Portkey price book whose models carry `(model, input, output)`, USD per 1M tokens.
+fn price_book_of(models: &[(&str, f64, f64)]) -> String {
+    let book: serde_json::Map<String, Value> = models
+        .iter()
+        .map(|(model, input, output)| {
+            // Portkey prices are cents per token.
+            let priced = json!({"pricing_config": {"pay_as_you_go": {
+                "request_token": {"price": input / 10_000.0},
+                "response_token": {"price": output / 10_000.0}
+            }}});
+            (model.to_string(), priced)
+        })
+        .collect();
+    Value::Object(book).to_string()
+}
+
+/// The active `model_pricing` row of one `(provider, model)`, as the database holds it.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct StoredPrice {
+    input: f64,
+    output: f64,
+    cache_read: Option<f64>,
+    notes: Option<String>,
+}
+
+async fn stored_price(server: &common::TestServer, label: &str, model: &str) -> StoredPrice {
+    sqlx::query_as(
+        "SELECT input_price_per_1m::float8 AS input, output_price_per_1m::float8 AS output, \
+                cache_read_price_per_1m::float8 AS cache_read, notes \
+         FROM model_pricing WHERE provider = $1 AND model = $2 AND effective_until IS NULL",
+    )
+    .bind(label)
+    .bind(model)
+    .fetch_one(&server.db)
+    .await
+    .unwrap_or_else(|e| panic!("no active price row for {label}/{model}: {e}"))
+}
+
+fn stored_by(note_prefix: &str, row: &StoredPrice) -> bool {
+    row.notes
+        .as_deref()
+        .is_some_and(|n| n.starts_with(note_prefix))
+}
+
 /// The pricing-status columns of one `custom_providers` row, as the database holds them.
 #[derive(Debug, Default, PartialEq, sqlx::FromRow)]
 struct PricingStatus {
@@ -271,7 +317,9 @@ async fn seed_provider(server: &common::TestServer, created_by: Uuid, label: &st
 
 /// Points the server's own pricing sync (`sync_one_provider`, `sync_once`) at a mock
 /// upstream, and restores the environment when dropped — also if an assertion fails.
-struct UpstreamEnv;
+struct UpstreamEnv {
+    slug_overrides: Vec<String>,
+}
 
 impl UpstreamEnv {
     fn point_at(url: &str) -> Self {
@@ -281,7 +329,22 @@ impl UpstreamEnv {
             std::env::set_var("PORTKEY_PRICING_BASE_URL", url);
             std::env::set_var("OPENROUTER_MODELS_URL", format!("{url}/openrouter/models"));
         }
-        Self
+        Self {
+            slug_overrides: Vec::new(),
+        }
+    }
+
+    /// Resolves `label` to a Portkey slug without a recognisable host, for a provider whose
+    /// base URL is a loopback mock (which has none) and so keeps its own model list offline.
+    fn resolve_to(mut self, label: &str, slug: &str) -> Self {
+        let name = format!(
+            "PORTKEY_PROVIDER_{}",
+            label.to_ascii_uppercase().replace('-', "_")
+        );
+        // SAFETY: as in `point_at`.
+        unsafe { std::env::set_var(&name, slug) };
+        self.slug_overrides.push(name);
+        self
     }
 }
 
@@ -290,6 +353,9 @@ impl Drop for UpstreamEnv {
         unsafe {
             std::env::remove_var("PORTKEY_PRICING_BASE_URL");
             std::env::remove_var("OPENROUTER_MODELS_URL");
+            for name in &self.slug_overrides {
+                std::env::remove_var(name);
+            }
         }
     }
 }
@@ -487,9 +553,18 @@ async fn a_book_with_no_valid_models_is_a_failure_not_a_no_op() {
 async fn the_background_pass_records_each_custom_provider_by_its_own_outcome() {
     let server = common::TestServer::start().await;
     let admin = seed_superuser(&server).await;
-    seed_provider(&server, admin, "gateway-up", NOVITA_BASE).await;
-    seed_provider(&server, admin, "gateway-down", FIREWORKS_BASE).await;
     let mut upstream = mockito::Server::new_async().await;
+    // Both providers sit on the mock, so a provider whose own model list is read for
+    // prices (Novita's is) reaches the mock rather than the public internet; the slugs
+    // that real base URLs would give them are set explicitly.
+    let own_base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "gateway-up", &own_base).await;
+    seed_provider(&server, admin, "gateway-down", &own_base).await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(404)
+        .create_async()
+        .await;
     upstream
         .mock("GET", "/pricing/novita-ai.json")
         .with_status(200)
@@ -508,7 +583,9 @@ async fn the_background_pass_records_each_custom_provider_by_its_own_outcome() {
         .with_body(json!({"data": []}).to_string())
         .create_async()
         .await;
-    let _env = UpstreamEnv::point_at(&upstream.url());
+    let _env = UpstreamEnv::point_at(&upstream.url())
+        .resolve_to("gateway-up", "novita-ai")
+        .resolve_to("gateway-down", "fireworks-ai");
 
     sync_once(
         &server.db,
@@ -711,5 +788,292 @@ async fn together_models_without_a_cached_price_are_stored_and_priced_at_the_inp
     let listed = price("listed-model").await;
     assert_eq!(listed.quote.cache_read_per_1m, 0.13);
     assert_eq!(listed.cost.total_usd, 0.13);
+    server.cleanup().await;
+}
+
+// ── A provider's own model list ──────────────────────────────────────────────
+//
+// Together and Novita publish prices in the `/models` body the catalog sync already fetches,
+// and Mistral names the model each alias bills as. The pricing sync reads them for a custom
+// provider, at registration (`sync_one_provider`) and on every pass.
+
+/// Together answers its model list as a bare top-level array.
+fn together_list() -> String {
+    json!([
+        {"id": "shared-model", "type": "chat",
+         "pricing": {"input": 3.0, "output": 12.0, "cached_input": 0.3}},
+        {"id": "list-only", "type": "chat", "pricing": {"input": 0.15, "output": 0.6}}
+    ])
+    .to_string()
+}
+
+#[tokio::test]
+#[serial]
+async fn a_registered_provider_is_priced_from_its_own_model_list() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-together", &base).await;
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[
+            ("shared-model", 1.0, 2.0),
+            ("book-only", 0.5, 1.0),
+        ]))
+        .expect(2)
+        .create_async()
+        .await;
+    // The list is asked for with the key the provider was registered with.
+    let listing = upstream
+        .mock("GET", "/v1/models")
+        .match_header("authorization", "Bearer test-key")
+        .with_status(200)
+        .with_body(together_list())
+        .expect(2)
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-together", "together-ai");
+
+    let rows = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+
+    assert_eq!(rows, 3);
+    let shared = stored_price(&server, "own-together", "shared-model").await;
+    assert_eq!(
+        (shared.input, shared.output, shared.cache_read),
+        (3.0, 12.0, Some(0.3)),
+        "where both price a model, the list's price beats the book's"
+    );
+    assert!(stored_by("provider listing sync", &shared));
+    // Together bills a model with no cached price at the input rate: for the list's models...
+    let list_only = stored_price(&server, "own-together", "list-only").await;
+    assert_eq!(
+        (list_only.input, list_only.output, list_only.cache_read),
+        (0.15, 0.6, Some(0.15))
+    );
+    assert!(stored_by("provider listing sync", &list_only));
+    // ...and for the book's.
+    let book_only = stored_price(&server, "own-together", "book-only").await;
+    assert_eq!(
+        (book_only.input, book_only.output, book_only.cache_read),
+        (0.5, 1.0, Some(0.5))
+    );
+    assert!(stored_by("portkey pricing sync", &book_only));
+
+    let again = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+    assert_eq!(again, 0, "an unchanged list changes no rows");
+    let status = pricing_status(&server, "own-together").await;
+    assert_eq!(status.last_pricing_sync_status.as_deref(), Some("ok"));
+    assert_eq!(status.last_pricing_success_models, Some(3));
+    listing.assert_async().await;
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_model_list_that_will_not_answer_leaves_the_book_to_price_the_provider() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-together", &base).await;
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("book-only", 0.5, 1.0)]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(401)
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-together", "together-ai");
+
+    let rows = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+
+    assert_eq!(rows, 1);
+    let book_only = stored_price(&server, "own-together", "book-only").await;
+    assert!(stored_by("portkey pricing sync", &book_only));
+    let status = pricing_status(&server, "own-together").await;
+    assert_eq!(status.last_pricing_sync_status.as_deref(), Some("ok"));
+    assert_eq!(status.last_pricing_sync_error, None);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn an_operator_row_still_beats_the_providers_own_list() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-together", &base).await;
+    sqlx::query(
+        "INSERT INTO model_pricing \
+           (provider, model, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m, notes) \
+         VALUES ('own-together', 'shared-model', 9, 9, 0.9, 'operator: negotiated rate')",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("shared-model", 1.0, 2.0)]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(200)
+        .with_body(together_list())
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-together", "together-ai");
+
+    let rows = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+
+    assert_eq!(
+        rows, 1,
+        "only `list-only` is new; the operator's model is skipped"
+    );
+    let kept = stored_price(&server, "own-together", "shared-model").await;
+    assert_eq!(
+        (kept.input, kept.output, kept.cache_read),
+        (9.0, 9.0, Some(0.9))
+    );
+    assert_eq!(kept.notes.as_deref(), Some("operator: negotiated rate"));
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn mistral_aliases_are_priced_as_the_model_they_bill_as() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-mistral", &base).await;
+    // Portkey still carries `mistral-small-latest` at the price of the model it used to
+    // point at, and has no row at all for the model it points at now.
+    upstream
+        .mock("GET", "/pricing/mistral-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[
+            ("ministral-8b-2512", 0.15, 0.15),
+            ("mistral-small-latest", 0.10, 0.30),
+        ]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(200)
+        .with_body(
+            json!({"data": [
+                {"id": "ministral-8b-latest", "billing_model_name": "ministral-8b-2512",
+                 "capabilities": {"completion_chat": true}},
+                {"id": "mistral-small-latest", "billing_model_name": "mistral-small-2603",
+                 "capabilities": {"completion_chat": true}}
+            ]})
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/openrouter/models")
+        .with_status(200)
+        .with_body(
+            json!({"data": [{"id": "mistralai/mistral-small-2603", "pricing": {
+                "prompt": "0.00000015", "completion": "0.0000006",
+                "input_cache_read": "0.000000015"
+            }}]})
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-mistral", "mistral-ai");
+
+    let rows = sync_one_provider(&server.db, &server.client, "own-mistral", &base).await;
+
+    assert_eq!(rows, 3);
+    // Priced as the model it bills as, which Portkey has; Mistral bills cached input at a
+    // tenth of input when no cached price is listed.
+    let ministral = stored_price(&server, "own-mistral", "ministral-8b-latest").await;
+    assert_eq!(
+        (ministral.input, ministral.output, ministral.cache_read),
+        (0.15, 0.15, Some(0.015))
+    );
+    // Priced as the model it bills as now, which only OpenRouter has: not the stale row.
+    let small = stored_price(&server, "own-mistral", "mistral-small-latest").await;
+    assert_eq!(
+        (small.input, small.output, small.cache_read),
+        (0.15, 0.6, Some(0.015))
+    );
+    assert!(stored_by("provider listing sync", &small));
+    // A model Portkey prices and the list does not mention keeps Portkey's row.
+    let dated = stored_price(&server, "own-mistral", "ministral-8b-2512").await;
+    assert!(stored_by("portkey pricing sync", &dated));
+    assert_eq!(dated.cache_read, Some(0.015));
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn novita_is_priced_from_its_own_list_and_states_no_cached_price_for_a_model_without_one() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-novita", &base).await;
+    upstream
+        .mock("GET", "/pricing/novita-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("book-only", 0.5, 1.0)]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(200)
+        .with_body(
+            json!({"data": [
+                {"id": "listed/with-cache", "model_type": "chat", "is_tiered_billing": false,
+                 "pricing": {
+                     "prompt": {"price_per_m_decimal": "0.14"},
+                     "completion": {"price_per_m_decimal": "0.58"},
+                     "input_cache_read": {"price_per_m_decimal": "0.035"}}},
+                {"id": "listed/no-cache", "model_type": "chat", "is_tiered_billing": false,
+                 "pricing": {
+                     "prompt": {"price_per_m_decimal": "0.05"},
+                     "completion": {"price_per_m_decimal": "0.25"}}}
+            ]})
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-novita", "novita-ai");
+
+    let rows = sync_one_provider(&server.db, &server.client, "own-novita", &base).await;
+
+    assert_eq!(rows, 3);
+    let with_cache = stored_price(&server, "own-novita", "listed/with-cache").await;
+    assert_eq!(
+        (with_cache.input, with_cache.output, with_cache.cache_read),
+        (0.14, 0.58, Some(0.035))
+    );
+    assert!(stored_by("provider listing sync", &with_cache));
+    // Novita documents no rule for a model it lists no cached price for, so none is invented:
+    // the pricing engine's fallback decides, and flags it as an estimate.
+    let no_cache = stored_price(&server, "own-novita", "listed/no-cache").await;
+    assert_eq!(
+        (no_cache.input, no_cache.output, no_cache.cache_read),
+        (0.05, 0.25, None)
+    );
+    assert_eq!(
+        stored_price(&server, "own-novita", "book-only")
+            .await
+            .cache_read,
+        None
+    );
     server.cleanup().await;
 }

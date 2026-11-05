@@ -107,7 +107,7 @@ pub(crate) async fn load_custom_providers(db: &PgPool) -> Vec<CustomProviderEntr
 }
 
 /// Load one active custom provider by label (key decrypted).
-async fn load_custom_provider(
+pub(crate) async fn load_custom_provider(
     db: &PgPool,
     label: &str,
 ) -> Result<Option<CustomProviderEntry>, sqlx::Error> {
@@ -203,20 +203,24 @@ pub(crate) fn listable_providers(
     out
 }
 
-/// The model IDs of an OpenAI-compatible `/models` body, in listing order. Most servers
-/// (OpenAI, Anthropic, DeepSeek, Novita, …) answer `{"data": [{"id": "<model>", …}, …]}`;
-/// Together answers the same objects as a bare top-level array. Anything else — no list,
-/// or entries without a string `id` — contributes nothing.
-pub fn model_ids(body: &serde_json::Value) -> Vec<String> {
+/// The model objects of an OpenAI-compatible `/models` body. Most servers (OpenAI,
+/// Anthropic, DeepSeek, Novita, …) answer `{"data": [{"id": "<model>", …}, …]}`; Together
+/// answers the same objects as a bare top-level array. Anything else holds none.
+pub(crate) fn model_entries(body: &serde_json::Value) -> &[serde_json::Value] {
     body.get("data")
         .unwrap_or(body)
         .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(str::to_string))
-                .collect()
-        })
+        .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+/// The model IDs of an OpenAI-compatible `/models` body, in listing order. Entries
+/// without a string `id` contribute nothing.
+pub fn model_ids(body: &serde_json::Value) -> Vec<String> {
+    model_entries(body)
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(str::to_string))
+        .collect()
 }
 
 fn parse_models_response(body: &serde_json::Value) -> HashSet<String> {
@@ -256,15 +260,16 @@ fn parse_bedrock_foundation_models(body: &serde_json::Value) -> HashSet<String> 
         .unwrap_or_default()
 }
 
-/// Fetch one provider's model list. `None` on any failure — callers leave existing
-/// rows untouched.
-async fn fetch_models(
+/// Fetch one provider's raw model-list body. `None` on any failure — callers leave existing
+/// data untouched. Shared by the catalog sync, which reads the ids, and the pricing sync,
+/// which reads the prices some providers publish in the same list.
+pub(crate) async fn fetch_models_body(
     http: &reqwest::Client,
     provider: &str,
     url: &str,
     api_key: &str,
     dialect: &ProviderDialect,
-) -> Option<HashSet<String>> {
+) -> Option<serde_json::Value> {
     let req = http.get(url).timeout(FETCH_TIMEOUT);
     let req = match provider {
         // Anthropic is a built-in whose listing takes its own credential headers.
@@ -280,7 +285,7 @@ async fn fetch_models(
             tracing::warn!(
                 target: "nasiko::llm_router::catalog",
                 provider = %provider, error = %e,
-                "model catalog sync: /models fetch failed — keeping existing rows"
+                "provider /models fetch failed — keeping existing data"
             );
             e
         })
@@ -289,11 +294,23 @@ async fn fetch_models(
         tracing::warn!(
             target: "nasiko::llm_router::catalog",
             provider = %provider, status = %resp.status(),
-            "model catalog sync: /models returned non-success — keeping existing rows"
+            "provider /models returned non-success — keeping existing data"
         );
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    resp.json().await.ok()
+}
+
+/// Fetch one provider's model list. `None` on any failure — callers leave existing
+/// rows untouched.
+async fn fetch_models(
+    http: &reqwest::Client,
+    provider: &str,
+    url: &str,
+    api_key: &str,
+    dialect: &ProviderDialect,
+) -> Option<HashSet<String>> {
+    let body = fetch_models_body(http, provider, url, api_key, dialect).await?;
     // Bedrock's control-plane API has a different response shape from the
     // OpenAI-compatible `/models` endpoint the other dialects use.
     let models = match dialect {
@@ -339,7 +356,7 @@ async fn sync_provider(
 /// existing rows (stale data beats no data); `Db` means the fetch worked but the
 /// write failed.
 enum SyncSkip {
-    /// The `/models` fetch failed (network/HTTP/parse) — already logged by [`fetch_models`].
+    /// The `/models` fetch failed (network/HTTP/parse) — already logged by [`fetch_models_body`].
     Unavailable,
     /// The endpoint answered but listed nothing usable (a non-OpenAI `/models` shape).
     NoModels,

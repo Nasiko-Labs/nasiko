@@ -1,8 +1,13 @@
 //! Pricing sync from the Portkey models database (`github.com/Portkey-AI/models`,
 //! MIT) — a community-maintained price book for 2,000+ models across 40+ providers,
-//! served over a free, no-auth JSON API. Provider list endpoints don't expose pricing,
-//! so without this the platform is stuck hand-seeding `model_pricing` rows that go
-//! stale (the "stale by Friday" problem).
+//! served over a free, no-auth JSON API. Most providers' list endpoints don't expose
+//! pricing, so without this the platform is stuck hand-seeding `model_pricing` rows that
+//! go stale (the "stale by Friday" problem).
+//!
+//! The book lags the providers, so a custom provider whose own model list carries prices
+//! (Together, Novita) or names the model an alias bills as (Mistral) is read from that list
+//! too (`listing_prices`). Where both price a model, the provider's own list wins; rows it
+//! wrote carry their own `notes` prefix, and an operator's row still beats both.
 //!
 //! For every provider with a platform key configured (same set as the model-catalog
 //! sync), we resolve the upstream's Portkey slug — env override
@@ -33,6 +38,8 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
+use super::catalog::{self, CustomProviderEntry};
+use super::listing_prices::ListingKind;
 use crate::config::GatewayConfig;
 
 /// Upper bound on a pricing fetch.
@@ -55,16 +62,38 @@ const PUBLIC_PRICE_BOOKS: &[(&str, &str)] = &[
     ("openai", "https://api.openai.com"),
 ];
 
-/// Portkey slugs of providers whose docs bill every input token of a model with no listed
-/// cached-input price at the standard rate, so a cache hit on it is no cheaper. Together:
-/// "Models without a cached input price bill every input token at the standard rate"
-/// (https://docs.together.ai/docs/inference/chat/prompt-caching).
-///
-/// Portkey's book just omits the price for those models, and the pricing engine would fill
-/// the gap with a guessed discount. A model Portkey lags the provider on is priced without a
-/// discount until the book carries its cached price, which the next sync picks up; an
-/// operator row overrides either.
-const CACHE_AT_INPUT_RATE_UNLESS_LISTED: &[&str] = &["together-ai"];
+/// How a provider bills a model's cached input when its price book lists no cached price.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UnlistedCachedRate {
+    /// Every input token at the standard rate: the model has no cached tier.
+    AtInputRate,
+    /// This share of the input rate.
+    ShareOfInput(f64),
+}
+
+impl UnlistedCachedRate {
+    fn for_input(self, input_per_1m: f64) -> f64 {
+        match self {
+            Self::AtInputRate => input_per_1m,
+            Self::ShareOfInput(share) => round4(input_per_1m * share),
+        }
+    }
+}
+
+/// Each provider's own documented rule, by Portkey slug. Portkey's book just omits the
+/// cached price for the models a rule covers, and the pricing engine would fill the gap
+/// with a guessed discount. A model Portkey lags the provider on is priced by the rule until
+/// the book carries its cached price, which the next sync picks up; an operator row
+/// overrides either.
+const UNLISTED_CACHED_RATES: &[(&str, UnlistedCachedRate)] = &[
+    // "Models without a cached input price bill every input token at the standard rate"
+    // (https://docs.together.ai/docs/inference/chat/prompt-caching).
+    ("together-ai", UnlistedCachedRate::AtInputRate),
+    // "Cached tokens are billed at 10% of the standard input token price"
+    // (https://docs.mistral.ai/studio/conversations/advanced/prompt-caching); every cached
+    // price on Mistral's pricing page is exactly a tenth of its input price.
+    ("mistral-ai", UnlistedCachedRate::ShareOfInput(0.10)),
+];
 
 /// OpenRouter's own model catalog (public, no auth) — it publishes live per-token
 /// pricing directly, so unlike the other spokes this needs no Portkey slug lookup.
@@ -123,18 +152,24 @@ impl ModelPrices {
 
 /// model_pricing is DECIMAL(10,4) — round to 4dp so change detection compares what
 /// would actually be stored (no churn from sub-4dp noise).
-fn round4(v: f64) -> f64 {
+pub(super) fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-/// For a provider in [`CACHE_AT_INPUT_RATE_UNLESS_LISTED`], price each model's unlisted
-/// cached-input rate at its input rate. Cache-write rates are left as the book has them.
+/// For a provider in [`UNLISTED_CACHED_RATES`], price each model's unlisted cached-input
+/// rate by its rule. Cache-write rates are left as the book has them.
 fn apply_unlisted_cache_rule(slug: &str, book: &mut HashMap<String, ModelPrices>) {
-    if !CACHE_AT_INPUT_RATE_UNLESS_LISTED.contains(&slug) {
+    let Some((_, rule)) = UNLISTED_CACHED_RATES
+        .iter()
+        .find(|(known, _)| *known == slug)
+    else {
         return;
-    }
+    };
     for prices in book.values_mut() {
-        prices.cache_read_per_1m.get_or_insert(prices.input_per_1m);
+        let input = prices.input_per_1m;
+        prices
+            .cache_read_per_1m
+            .get_or_insert_with(|| rule.for_input(input));
     }
 }
 
@@ -442,6 +477,7 @@ fn sync_managed_note(note: Option<&str>) -> bool {
     note.is_some_and(|note| {
         note.starts_with("portkey pricing sync")
             || note.starts_with("openrouter pricing sync")
+            || note.starts_with("provider listing sync")
             || note.starts_with("seed:")
             || note == "boot seed (static list)"
             || matches!(
@@ -540,38 +576,183 @@ const RECORD_PRICING_FAILED_SQL: &str = "UPDATE custom_providers \
          last_pricing_sync_error = $3 \
      WHERE label = $1 AND deleted_at IS NULL";
 
-/// Fetch `slug`'s price book and apply it under `label`. A book with no valid models is
-/// a failure, not a no-op: it would otherwise look like a sync that found nothing to
-/// change.
-async fn apply_price_book(
-    db: &PgPool,
+/// One provider's pricing pass: the label its rows are written under, the Portkey slug its
+/// price book is fetched by and — for a custom provider — its registration, whose own model
+/// list may carry prices.
+struct PricingTarget<'a> {
+    label: &'a str,
+    slug: &'a str,
+    provider: Option<&'a CustomProviderEntry>,
+}
+
+/// What one pass fetched, before any of it is combined.
+struct Fetched {
+    portkey: Result<HashMap<String, ModelPrices>, PricingSyncError>,
+    /// The provider's own model list, when its provider is read for prices and it answered.
+    listing: Option<serde_json::Value>,
+    /// OpenRouter's catalog, fetched only for a list that prices aliases through it.
+    openrouter: HashMap<String, ModelPrices>,
+}
+
+/// One pass's prices split by where each came from, since each group is stored with its
+/// own `notes`. A model is in one group only.
+struct SourcedBooks {
+    portkey: HashMap<String, ModelPrices>,
+    listed: HashMap<String, ModelPrices>,
+}
+
+impl SourcedBooks {
+    fn len(&self) -> usize {
+        self.portkey.len() + self.listed.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The provider's own model list, for a provider that is read that way.
+async fn fetch_listing(
+    http: &reqwest::Client,
+    provider: Option<&CustomProviderEntry>,
+    kind: Option<ListingKind>,
+) -> Option<serde_json::Value> {
+    let (provider, _) = provider.zip(kind)?;
+    let url = provider.dialect.models_url(&provider.base_url);
+    catalog::fetch_models_body(
+        http,
+        &provider.label,
+        &url,
+        &provider.api_key,
+        &provider.dialect,
+    )
+    .await
+}
+
+/// OpenRouter's catalog, for a list that prices aliases through it. Empty when the list
+/// does not need it or it is unreachable.
+async fn fetch_openrouter_for(
+    http: &reqwest::Client,
+    kind: Option<ListingKind>,
+) -> HashMap<String, ModelPrices> {
+    if !kind.is_some_and(ListingKind::needs_openrouter) {
+        return HashMap::new();
+    }
+    fetch_openrouter_catalog(http, &openrouter_models_url())
+        .await
+        .unwrap_or_default()
+}
+
+/// Fetch every source for `target` at once, so a slow one does not add to the others'
+/// wait: registration awaits this.
+async fn fetch_sources(
     http: &reqwest::Client,
     pricing_base: &str,
-    label: &str,
-    slug: &str,
-) -> Result<PriceSync, PricingSyncError> {
-    let mut book = fetch_price_book(http, pricing_base, slug).await?;
-    if book.is_empty() {
+    target: &PricingTarget<'_>,
+) -> Fetched {
+    let kind = target
+        .provider
+        .and_then(|_| ListingKind::for_slug(target.slug));
+    let (portkey, listing, openrouter) = tokio::join!(
+        fetch_price_book(http, pricing_base, target.slug),
+        fetch_listing(http, target.provider, kind),
+        fetch_openrouter_for(http, kind),
+    );
+    Fetched {
+        portkey,
+        listing,
+        openrouter,
+    }
+}
+
+/// Combine what was fetched. A model the provider's own list prices is priced by the list,
+/// not twice. A Portkey book that failed is tolerated while the list priced something;
+/// nothing priced at all is an error, not a no-op: it would otherwise look like a sync
+/// that found nothing to change.
+fn combine(slug: &str, fetched: Fetched) -> Result<SourcedBooks, PricingSyncError> {
+    let (mut portkey, portkey_error) = match fetched.portkey {
+        Ok(book) => (book, None),
+        Err(error) => (HashMap::new(), Some(error)),
+    };
+    let listed = match (ListingKind::for_slug(slug), &fetched.listing) {
+        (Some(kind), Some(body)) => kind.prices(body, &portkey, &fetched.openrouter),
+        _ => HashMap::new(),
+    };
+    if let Some(error) = portkey_error
+        && listed.is_empty()
+    {
+        return Err(error);
+    }
+    portkey.retain(|model, _| !listed.contains_key(model));
+    let books = SourcedBooks { portkey, listed };
+    if books.is_empty() {
         return Err(PricingSyncError::Empty {
             slug: slug.to_string(),
         });
     }
-    apply_unlisted_cache_rule(slug, &mut book);
-    let source = format!(
-        "portkey pricing sync: {pricing_base}/pricing/{slug}.json; fetched_at={}",
-        chrono::Utc::now().to_rfc3339()
-    );
-    let rows_inserted = sync_label(db, label, &book, &source).await.map_err(|e| {
-        tracing::warn!(
+    Ok(books)
+}
+
+/// Write each group of `books` under the target's label, each with its provenance in
+/// `notes`. Returns the rows inserted.
+async fn store_books(
+    db: &PgPool,
+    pricing_base: &str,
+    target: &PricingTarget<'_>,
+    books: &SourcedBooks,
+) -> Result<usize, PricingSyncError> {
+    let fetched_at = chrono::Utc::now().to_rfc3339();
+    let groups = [
+        (
+            &books.portkey,
+            format!(
+                "portkey pricing sync: {pricing_base}/pricing/{}.json; fetched_at={fetched_at}",
+                target.slug
+            ),
+        ),
+        (
+            &books.listed,
+            format!("provider listing sync: fetched_at={fetched_at}"),
+        ),
+    ];
+    let mut rows_inserted = 0;
+    for (book, source) in groups {
+        rows_inserted += sync_label(db, target.label, book, &source)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    target: "nasiko::llm_router::pricing_sync",
+                    label = %target.label, error = %e,
+                    "pricing sync: DB write failed"
+                );
+                PricingSyncError::Write(e)
+            })?;
+    }
+    Ok(rows_inserted)
+}
+
+/// Fetch the price sources for `target` and apply them under its label.
+async fn apply_price_book(
+    db: &PgPool,
+    http: &reqwest::Client,
+    pricing_base: &str,
+    target: &PricingTarget<'_>,
+) -> Result<PriceSync, PricingSyncError> {
+    let fetched = fetch_sources(http, pricing_base, target).await;
+    let mut books = combine(target.slug, fetched)?;
+    apply_unlisted_cache_rule(target.slug, &mut books.portkey);
+    apply_unlisted_cache_rule(target.slug, &mut books.listed);
+    if !books.listed.is_empty() {
+        tracing::info!(
             target: "nasiko::llm_router::pricing_sync",
-            label = %label, error = %e,
-            "pricing sync: DB write failed"
+            label = %target.label, priced_by_provider = books.listed.len(),
+            "pricing sync: the provider's own model list priced models"
         );
-        PricingSyncError::Write(e)
-    })?;
+    }
+    let rows_inserted = store_books(db, pricing_base, target, &books).await?;
     Ok(PriceSync {
         rows_inserted,
-        models_priced: book.len(),
+        models_priced: books.len(),
     })
 }
 
@@ -610,18 +791,34 @@ async fn sync_and_record(
     db: &PgPool,
     http: &reqwest::Client,
     pricing_base: &str,
-    label: &str,
-    slug: &str,
+    target: &PricingTarget<'_>,
 ) -> Result<PriceSync, PricingSyncError> {
-    let outcome = apply_price_book(db, http, pricing_base, label, slug).await;
-    record_pricing_status(db, label, &outcome).await;
+    let outcome = apply_price_book(db, http, pricing_base, target).await;
+    record_pricing_status(db, target.label, &outcome).await;
     outcome
 }
 
+/// `name`'s value when it is set and non-empty, else `default`.
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn pricing_base_url() -> String {
+    env_or("PORTKEY_PRICING_BASE_URL", DEFAULT_PRICING_BASE)
+}
+
+fn openrouter_models_url() -> String {
+    env_or("OPENROUTER_MODELS_URL", DEFAULT_OPENROUTER_MODELS_URL)
+}
+
 /// Sync pricing for a single provider by label and base URL. Resolves the Portkey
-/// slug, fetches the price book, and upserts into `model_pricing`. Returns the
-/// number of rows inserted. Called at registration time so a newly added custom
-/// provider has prices immediately — without waiting for the 24h background loop.
+/// slug, fetches the price book — and, for a provider whose own model list carries
+/// prices, that list — and upserts into `model_pricing`. Returns the number of rows
+/// inserted. Called at registration time so a newly added custom provider has prices
+/// immediately — without waiting for the 24h background loop.
 ///
 /// The count is 0 both when nothing changed and when the sync failed; the difference
 /// is on the provider's row (`last_pricing_sync_status`), not in the return value.
@@ -631,19 +828,26 @@ pub async fn sync_one_provider(
     label: &str,
     api_base: &str,
 ) -> usize {
-    let pricing_base = std::env::var("PORTKEY_PRICING_BASE_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_PRICING_BASE.to_string());
     let slug = portkey_slug(label, api_base);
-    match sync_provider_prices(db, http, label, api_base, &pricing_base).await {
-        Ok(n) => {
+    // A registration that cannot be read (removed meanwhile, key undecryptable) is priced
+    // from Portkey's book alone.
+    let provider = catalog::load_custom_provider(db, label)
+        .await
+        .ok()
+        .flatten();
+    let target = PricingTarget {
+        label,
+        slug: &slug,
+        provider: provider.as_ref(),
+    };
+    match sync_and_record(db, http, &pricing_base_url(), &target).await {
+        Ok(sync) => {
             tracing::info!(
                 target: "nasiko::llm_router::pricing_sync",
-                label = %label, slug = %slug, rows_inserted = n,
+                label = %label, slug = %slug, rows_inserted = sync.rows_inserted,
                 "pricing sync (on-register): price book applied"
             );
-            n
+            sync.rows_inserted
         }
         Err(e) => {
             tracing::warn!(
@@ -656,10 +860,13 @@ pub async fn sync_one_provider(
     }
 }
 
-/// Sync a provider using an explicitly supplied public price-book endpoint, and record
-/// the outcome on its `custom_providers` row. Returns the rows inserted — 0 when the
-/// book matched what was stored, which is a success — or an error when the price book
+/// Sync a provider from an explicitly supplied public price-book endpoint alone, and
+/// record the outcome on its `custom_providers` row. Returns the rows inserted — 0 when
+/// the book matched what was stored, which is a success — or an error when the price book
 /// could not be applied, so verification cannot mistake failure for a no-op.
+///
+/// Unlike [`sync_one_provider`] and [`sync_once`], this never reads the provider's own
+/// model list: what it applies is exactly the book it was given.
 pub async fn sync_provider_prices(
     db: &PgPool,
     http: &reqwest::Client,
@@ -668,7 +875,12 @@ pub async fn sync_provider_prices(
     pricing_base: &str,
 ) -> Result<usize, String> {
     let slug = portkey_slug(label, api_base);
-    sync_and_record(db, http, pricing_base, label, &slug)
+    let target = PricingTarget {
+        label,
+        slug: &slug,
+        provider: None,
+    };
+    sync_and_record(db, http, pricing_base, &target)
         .await
         .map(|sync| sync.rows_inserted)
         .map_err(|error| error.to_string())
@@ -676,10 +888,7 @@ pub async fn sync_provider_prices(
 
 /// One pricing-sync pass over every configured provider. Returns rows inserted.
 pub async fn sync_once(db: &PgPool, http: &reqwest::Client, cfg: &GatewayConfig) -> usize {
-    let pricing_base = std::env::var("PORTKEY_PRICING_BASE_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_PRICING_BASE.to_string());
+    let pricing_base = pricing_base_url();
     let mut inserted = 0;
     // Include DB-registered custom providers so a private gateway with a Portkey
     // price book gets real prices; most have none, which is expected and harmless.
@@ -704,7 +913,12 @@ pub async fn sync_once(db: &PgPool, http: &reqwest::Client, cfg: &GatewayConfig)
     }
     for (label, api_base) in providers {
         let slug = portkey_slug(&label, &api_base);
-        match sync_and_record(db, http, &pricing_base, &label, &slug).await {
+        let target = PricingTarget {
+            label: &label,
+            slug: &slug,
+            provider: custom.iter().find(|c| c.label == label),
+        };
+        match sync_and_record(db, http, &pricing_base, &target).await {
             Ok(sync) => {
                 inserted += sync.rows_inserted;
                 tracing::info!(
@@ -725,11 +939,7 @@ pub async fn sync_once(db: &PgPool, http: &reqwest::Client, cfg: &GatewayConfig)
     // OpenRouter publishes its own catalog+pricing (public, no auth) — always synced
     // regardless of whether a platform key is configured, so the model picker is
     // populated even before an operator has wired up billing for it.
-    let openrouter_models_url = std::env::var("OPENROUTER_MODELS_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_OPENROUTER_MODELS_URL.to_string());
-    if let Some(book) = fetch_openrouter_catalog(http, &openrouter_models_url).await {
+    if let Some(book) = fetch_openrouter_catalog(http, &openrouter_models_url()).await {
         match sync_label(db, "openrouter", &book, "openrouter pricing sync").await {
             Ok(n) => {
                 inserted += n;
@@ -901,17 +1111,203 @@ mod tests {
 
     #[test]
     fn other_providers_keep_an_unlisted_cached_rate_unknown() {
-        for slug in [
-            "mistral-ai",
-            "novita-ai",
-            "fireworks-ai",
-            "openai",
-            "openrouter",
-        ] {
+        for slug in ["novita-ai", "fireworks-ai", "openai", "openrouter"] {
             let mut book = book_of("some-model", priced(0.15, None, None));
             apply_unlisted_cache_rule(slug, &mut book);
             assert_eq!(book["some-model"].cache_read_per_1m, None, "{slug}");
         }
+    }
+
+    #[test]
+    fn mistral_prices_an_unlisted_cached_rate_at_a_tenth_of_input() {
+        let mut book = HashMap::from([
+            ("ministral-8b-2512".to_string(), priced(0.15, None, None)),
+            ("ministral-3b-2512".to_string(), priced(0.10, None, None)),
+            ("mistral-large".to_string(), priced(2.0, None, None)),
+        ]);
+        apply_unlisted_cache_rule("mistral-ai", &mut book);
+        // The product is rounded to the 4dp a price is stored at: 0.15 x 0.1 is not exact.
+        assert_eq!(book["ministral-8b-2512"].cache_read_per_1m, Some(0.015));
+        assert_eq!(book["ministral-3b-2512"].cache_read_per_1m, Some(0.01));
+        assert_eq!(book["mistral-large"].cache_read_per_1m, Some(0.2));
+    }
+
+    #[test]
+    fn mistral_keeps_a_cached_rate_the_book_lists() {
+        let mut book = book_of("model", priced(1.0, Some(0.5), None));
+        apply_unlisted_cache_rule("mistral-ai", &mut book);
+        assert_eq!(book["model"].cache_read_per_1m, Some(0.5));
+    }
+
+    #[test]
+    fn a_rule_leaves_a_free_model_free() {
+        for slug in ["together-ai", "mistral-ai"] {
+            let mut book = book_of("free", priced(0.0, None, None));
+            apply_unlisted_cache_rule(slug, &mut book);
+            assert_eq!(book["free"].cache_read_per_1m, Some(0.0), "{slug}");
+        }
+    }
+
+    // ── Combining Portkey's book with the provider's own list ───────────────
+
+    fn fetched(
+        portkey: Result<HashMap<String, ModelPrices>, PricingSyncError>,
+        listing: Option<serde_json::Value>,
+    ) -> Fetched {
+        Fetched {
+            portkey,
+            listing,
+            openrouter: HashMap::new(),
+        }
+    }
+
+    fn portkey_down() -> Result<HashMap<String, ModelPrices>, PricingSyncError> {
+        Err(PricingSyncError::Fetch {
+            slug: "together-ai".into(),
+            reason: "HTTP 503".into(),
+        })
+    }
+
+    fn listed_chat(id: &str, input: f64, output: f64) -> serde_json::Value {
+        json!({"id": id, "type": "chat", "pricing": {"input": input, "output": output}})
+    }
+
+    #[test]
+    fn a_model_the_provider_prices_is_priced_by_its_list_not_twice() {
+        let portkey = HashMap::from([
+            ("shared".to_string(), priced(1.0, None, None)),
+            ("portkey-only".to_string(), priced(0.5, None, None)),
+        ]);
+        let list = Some(json!([
+            listed_chat("shared", 3.0, 12.0),
+            listed_chat("list-only", 0.15, 0.6)
+        ]));
+
+        let books = combine("together-ai", fetched(Ok(portkey), list)).unwrap();
+
+        assert_eq!(books.listed["shared"].input_per_1m, 3.0, "the list wins");
+        assert!(books.listed.contains_key("list-only"));
+        assert!(
+            !books.portkey.contains_key("shared"),
+            "it is in one group only"
+        );
+        assert_eq!(books.portkey["portkey-only"], priced(0.5, None, None));
+        assert_eq!(books.len(), 3);
+    }
+
+    #[test]
+    fn a_list_that_would_not_answer_leaves_portkeys_book_whole() {
+        let portkey = HashMap::from([("model".to_string(), priced(1.0, None, None))]);
+
+        let books = combine("together-ai", fetched(Ok(portkey), None)).unwrap();
+
+        assert!(books.listed.is_empty());
+        assert_eq!(books.portkey.len(), 1);
+    }
+
+    #[test]
+    fn a_provider_without_a_priced_list_ignores_a_list_it_is_given() {
+        // Fireworks' list carries no prices, and the slug is not one that is read.
+        let portkey = HashMap::from([("model".to_string(), priced(1.0, None, None))]);
+        let list = Some(json!([listed_chat("model", 9.0, 9.0)]));
+
+        let books = combine("fireworks-ai", fetched(Ok(portkey), list)).unwrap();
+
+        assert!(books.listed.is_empty());
+        assert_eq!(books.portkey["model"].input_per_1m, 1.0);
+    }
+
+    #[test]
+    fn a_failed_portkey_book_is_tolerated_while_the_list_priced_models() {
+        let list = Some(json!([listed_chat("only-in-list", 0.15, 0.6)]));
+
+        let books = combine("together-ai", fetched(portkey_down(), list)).unwrap();
+
+        assert!(books.portkey.is_empty());
+        assert!(books.listed.contains_key("only-in-list"));
+    }
+
+    #[test]
+    fn a_failed_portkey_book_is_the_error_when_nothing_else_priced_anything() {
+        // A list that prices nothing (every entry zero-priced) does not hide the failure.
+        let list = Some(json!([listed_chat("legacy", 0.0, 0.0)]));
+
+        let error = combine("together-ai", fetched(portkey_down(), list))
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "price book 'together-ai' could not be fetched: HTTP 503"
+        );
+        assert!(combine("together-ai", fetched(portkey_down(), None)).is_err());
+    }
+
+    #[test]
+    fn nothing_priced_by_either_source_is_a_failure_not_a_no_op() {
+        let error = combine("together-ai", fetched(Ok(HashMap::new()), None))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "price book 'together-ai' contains no valid models"
+        );
+    }
+
+    #[test]
+    fn mistral_aliases_are_priced_through_openrouter_when_portkey_lacks_the_billed_model() {
+        let list = Some(json!({"data": [{
+            "id": "mistral-small-latest",
+            "billing_model_name": "mistral-small-2603",
+            "capabilities": {"completion_chat": true}
+        }]}));
+        // Portkey still carries the stale alias row from before Mistral repointed it.
+        let portkey =
+            HashMap::from([("mistral-small-latest".to_string(), priced(0.1, None, None))]);
+        let mut fetched = fetched(Ok(portkey), list);
+        fetched.openrouter = HashMap::from([(
+            "mistralai/mistral-small-2603".to_string(),
+            priced(0.15, Some(0.015), None),
+        )]);
+
+        let books = combine("mistral-ai", fetched).unwrap();
+
+        assert_eq!(books.listed["mistral-small-latest"].input_per_1m, 0.15);
+        assert_eq!(
+            books.listed["mistral-small-latest"].cache_read_per_1m,
+            Some(0.015)
+        );
+        assert!(
+            books.portkey.is_empty(),
+            "the stale alias row is superseded"
+        );
+    }
+
+    #[test]
+    fn the_rule_reaches_rows_from_the_providers_list_as_well_as_portkeys() {
+        let mut books = SourcedBooks {
+            portkey: HashMap::from([("from-portkey".to_string(), priced(1.0, None, None))]),
+            listed: HashMap::from([("from-list".to_string(), priced(2.0, None, None))]),
+        };
+        apply_unlisted_cache_rule("together-ai", &mut books.portkey);
+        apply_unlisted_cache_rule("together-ai", &mut books.listed);
+        assert_eq!(books.portkey["from-portkey"].cache_read_per_1m, Some(1.0));
+        assert_eq!(books.listed["from-list"].cache_read_per_1m, Some(2.0));
+    }
+
+    #[test]
+    fn rows_written_from_the_providers_list_stay_sync_managed() {
+        // Otherwise the next pass would mistake them for an operator's row and never update them.
+        assert!(sync_managed_note(Some(
+            "provider listing sync: fetched_at=2026-11-05T00:00:00Z"
+        )));
+        assert!(sync_managed_note(Some(
+            "portkey pricing sync: https://x/pricing/y.json"
+        )));
+        assert!(!sync_managed_note(Some(
+            "operator: Together published prices, 2026-11-05"
+        )));
+        assert!(!sync_managed_note(None));
     }
 
     #[test]
