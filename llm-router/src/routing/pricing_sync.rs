@@ -7,7 +7,9 @@
 //! The book lags the providers, so a custom provider whose own model list carries prices
 //! (Together, Novita) or names the model an alias bills as (Mistral) is read from that list
 //! too (`listing_prices`). Where both price a model, the provider's own list wins; rows it
-//! wrote carry their own `notes` prefix, and an operator's row still beats both.
+//! wrote carry their own `notes` prefix, and an operator's row still beats both. For the few
+//! models neither prices right, a reviewed correction shipped in the repo
+//! (`price_corrections`) beats the list and the book alike.
 //!
 //! For every provider with a platform key configured (same set as the model-catalog
 //! sync), we resolve the upstream's Portkey slug — env override
@@ -40,6 +42,8 @@ use sqlx::PgPool;
 
 use super::catalog::{self, CustomProviderEntry};
 use super::listing_prices::ListingKind;
+use super::price_corrections::{self, CorrectionBook};
+use super::price_provenance::{LISTING_PREFIX, OPENROUTER_PREFIX, PORTKEY_PREFIX, Provenance};
 use crate::config::GatewayConfig;
 
 /// Upper bound on a pricing fetch.
@@ -184,7 +188,7 @@ fn apply_unlisted_cache_rule(slug: &str, book: &mut HashMap<String, ModelPrices>
 /// `aws-bedrock.json` and got a 403 — the book is served as `bedrock.json` — so
 /// every Bedrock model went unpriced, and its traffic was costed against
 /// whichever other book happened to carry the same model name.
-fn portkey_slug(label: &str, api_base: &str) -> String {
+pub(super) fn portkey_slug(label: &str, api_base: &str) -> String {
     if let Some(slug) = slug_from_env(label) {
         return slug;
     }
@@ -469,23 +473,43 @@ async fn current_prices(
 
 /// Whether a row was written by us (and may be replaced by a newer book) or by an
 /// operator (and must be preserved — a negotiated rate no public book carries).
-///
-/// `seed:` is the prefix every migration-seeded row carries, so correcting a seed
-/// rate needs no new literal here. The two bare sentences below predate it and
-/// still exist in deployed databases.
 fn sync_managed_note(note: Option<&str>) -> bool {
-    note.is_some_and(|note| {
-        note.starts_with("portkey pricing sync")
-            || note.starts_with("openrouter pricing sync")
-            || note.starts_with("provider listing sync")
-            || note.starts_with("seed:")
-            || note == "boot seed (static list)"
-            || matches!(
-                note,
-                "Claude Opus 5 - rate carried forward from Opus 4, verify"
-                    | "Claude Sonnet 5 - rate carried forward from Sonnet 4, verify"
-            )
-    })
+    Provenance::of(note).is_sync_managed()
+}
+
+/// What one pass does with a model whose active rows the sync itself wrote.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    /// Leave the rows as they are.
+    Keep,
+    /// The price is unchanged but a trusted source now vouches for it: record that source in
+    /// place, so the history stays one row long.
+    Restamp,
+    /// Close the active row and open one at the new price.
+    Replace,
+}
+
+/// A price a trusted source stated is never displaced by a lesser one: a pass in which the
+/// provider's list did not answer would otherwise let Portkey's lagging price replace it, and
+/// the model would lose its trust until the next pass.
+fn action_for(
+    stored: Option<&ModelPrices>,
+    new: &ModelPrices,
+    notes: &[Option<String>],
+    source: &str,
+) -> Action {
+    let incoming = Provenance::of(Some(source));
+    let stored_provenance = || notes.iter().map(|note| Provenance::of(note.as_deref()));
+    if !incoming.is_trusted() && stored_provenance().any(Provenance::is_trusted) {
+        return Action::Keep;
+    }
+    if stored != Some(new) {
+        return Action::Replace;
+    }
+    if incoming.is_trusted() && stored_provenance().any(|stored| stored != incoming) {
+        return Action::Restamp;
+    }
+    Action::Keep
 }
 
 /// Sync one provider label's price book into `model_pricing`, returning the number of
@@ -513,49 +537,80 @@ async fn sync_label(
             tx.commit().await?;
             continue;
         }
-        if current.get(model) == Some(new) {
-            tx.commit().await?;
-            continue;
+        match action_for(current.get(model), new, &notes, source) {
+            Action::Keep => {}
+            Action::Restamp => restamp_row(&mut tx, label, model, source).await?,
+            Action::Replace => {
+                replace_row(&mut tx, label, model, new, source).await?;
+                inserted += 1;
+            }
         }
-        // Close this label's active row for the model (history), then open the new
-        // one. Other labels' rows are left alone — model-only lookups order by
-        // effective_from DESC, so this newer row wins.
-        //
-        // Both statements in one transaction, so a concurrent cost lookup never sees
-        // the model with no active row. `now()` is the transaction timestamp, so the
-        // closed row's `effective_until` equals the new row's `effective_from`
-        // exactly — the point-in-time lookup in `calculate_token_cost` has no gap to
-        // fall into. Per model rather than per label: a failure part-way through a
-        // price book keeps the changes already applied instead of discarding them,
-        // and no single transaction holds locks across ~2000 models.
-        sqlx::query(
-            "UPDATE model_pricing SET effective_until = now() \
-             WHERE provider = $1 AND model = $2 AND effective_until IS NULL",
-        )
-        .bind(label)
-        .bind(model)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO model_pricing \
-             (provider, model, input_price_per_1m, output_price_per_1m, \
-              cache_creation_price_per_1m, cache_read_price_per_1m, notes, cache_creation_1h_price_per_1m) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(label)
-        .bind(model)
-        .bind(new.input_per_1m)
-        .bind(new.output_per_1m)
-        .bind(new.cache_creation_per_1m)
-        .bind(new.cache_read_per_1m)
-        .bind(source)
-        .bind(new.cache_creation_1h_per_1m)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
-        inserted += 1;
     }
     Ok(inserted)
+}
+
+/// Record `source` on the active row of `(label, model)` without touching its price.
+async fn restamp_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    label: &str,
+    model: &str,
+    source: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE model_pricing SET notes = $3 \
+         WHERE provider = $1 AND model = $2 AND effective_until IS NULL",
+    )
+    .bind(label)
+    .bind(model)
+    .bind(source)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Close this label's active row for the model (history), then open the new one. Other
+/// labels' rows are left alone — model-only lookups order by effective_from DESC, so this
+/// newer row wins.
+///
+/// Both statements in one transaction, so a concurrent cost lookup never sees the model with
+/// no active row. `now()` is the transaction timestamp, so the closed row's `effective_until`
+/// equals the new row's `effective_from` exactly — the point-in-time lookup in
+/// `calculate_token_cost` has no gap to fall into. Per model rather than per label: a failure
+/// part-way through a price book keeps the changes already applied instead of discarding
+/// them, and no single transaction holds locks across ~2000 models.
+async fn replace_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    label: &str,
+    model: &str,
+    new: &ModelPrices,
+    source: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE model_pricing SET effective_until = now() \
+         WHERE provider = $1 AND model = $2 AND effective_until IS NULL",
+    )
+    .bind(label)
+    .bind(model)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO model_pricing \
+         (provider, model, input_price_per_1m, output_price_per_1m, \
+          cache_creation_price_per_1m, cache_read_price_per_1m, notes, cache_creation_1h_price_per_1m) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(label)
+    .bind(model)
+    .bind(new.input_per_1m)
+    .bind(new.output_per_1m)
+    .bind(new.cache_creation_per_1m)
+    .bind(new.cache_read_per_1m)
+    .bind(source)
+    .bind(new.cache_creation_1h_per_1m)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// `custom_providers.last_pricing_sync_status` values.
@@ -585,13 +640,16 @@ struct PricingTarget<'a> {
     provider: Option<&'a CustomProviderEntry>,
 }
 
-/// What one pass fetched, before any of it is combined.
+/// What one pass gathered, before any of it is combined.
 struct Fetched {
     portkey: Result<HashMap<String, ModelPrices>, PricingSyncError>,
     /// The provider's own model list, when its provider is read for prices and it answered.
     listing: Option<serde_json::Value>,
     /// OpenRouter's catalog, fetched only for a list that prices aliases through it.
     openrouter: HashMap<String, ModelPrices>,
+    /// The reviewed corrections shipped for the provider. Not fetched, and gathered only for a
+    /// registered custom provider: a book handed in alone is applied as given.
+    corrections: Vec<CorrectionBook>,
 }
 
 /// One pass's prices split by where each came from, since each group is stored with its
@@ -599,15 +657,13 @@ struct Fetched {
 struct SourcedBooks {
     portkey: HashMap<String, ModelPrices>,
     listed: HashMap<String, ModelPrices>,
+    corrected: Vec<CorrectionBook>,
 }
 
 impl SourcedBooks {
     fn len(&self) -> usize {
-        self.portkey.len() + self.listed.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
+        let corrected: usize = self.corrected.iter().map(|book| book.prices.len()).sum();
+        self.portkey.len() + self.listed.len() + corrected
     }
 }
 
@@ -658,23 +714,31 @@ async fn fetch_sources(
         fetch_listing(http, target.provider, kind),
         fetch_openrouter_for(http, kind),
     );
+    let corrections = if target.provider.is_some() {
+        price_corrections::books_for(target.slug)
+    } else {
+        Vec::new()
+    };
     Fetched {
         portkey,
         listing,
         openrouter,
+        corrections,
     }
 }
 
-/// Combine what was fetched. A model the provider's own list prices is priced by the list,
-/// not twice. A Portkey book that failed is tolerated while the list priced something;
-/// nothing priced at all is an error, not a no-op: it would otherwise look like a sync
-/// that found nothing to change.
+/// Combine what was gathered. A model the provider's own list prices is priced by the list,
+/// not twice, and a reviewed correction beats the list and the book alike. A Portkey book
+/// that failed is tolerated while the list priced something; nothing priced at all is an
+/// error, not a no-op: it would otherwise look like a sync that found nothing to change.
+/// Corrections count towards neither rule: they are shipped, so they say nothing about
+/// whether a book was fetched.
 fn combine(slug: &str, fetched: Fetched) -> Result<SourcedBooks, PricingSyncError> {
     let (mut portkey, portkey_error) = match fetched.portkey {
         Ok(book) => (book, None),
         Err(error) => (HashMap::new(), Some(error)),
     };
-    let listed = match (ListingKind::for_slug(slug), &fetched.listing) {
+    let mut listed = match (ListingKind::for_slug(slug), &fetched.listing) {
         (Some(kind), Some(body)) => kind.prices(body, &portkey, &fetched.openrouter),
         _ => HashMap::new(),
     };
@@ -683,14 +747,64 @@ fn combine(slug: &str, fetched: Fetched) -> Result<SourcedBooks, PricingSyncErro
     {
         return Err(error);
     }
-    portkey.retain(|model, _| !listed.contains_key(model));
-    let books = SourcedBooks { portkey, listed };
-    if books.is_empty() {
+    if portkey.is_empty() && listed.is_empty() {
         return Err(PricingSyncError::Empty {
             slug: slug.to_string(),
         });
     }
-    Ok(books)
+    let corrected = fetched.corrections;
+    log_corrections_the_list_disagrees_with(slug, &corrected, &listed);
+    portkey.retain(|model, _| !listed.contains_key(model));
+    for book in &corrected {
+        portkey.retain(|model, _| !book.prices.contains_key(model));
+        listed.retain(|model, _| !book.prices.contains_key(model));
+    }
+    Ok(SourcedBooks {
+        portkey,
+        listed,
+        corrected,
+    })
+}
+
+/// The models a correction prices differently from the provider's own list, as
+/// `model (list in/out, correction in/out)`.
+fn corrections_differing_from_the_list(
+    corrected: &[CorrectionBook],
+    listed: &HashMap<String, ModelPrices>,
+) -> Vec<String> {
+    let rates = |prices: &ModelPrices| (prices.input_per_1m, prices.output_per_1m);
+    let mut differing: Vec<String> = corrected
+        .iter()
+        .flat_map(|book| &book.prices)
+        .filter_map(|(model, correction)| {
+            let list = listed.get(model)?;
+            (rates(list) != rates(correction)).then(|| {
+                let ((list_in, list_out), (fix_in, fix_out)) = (rates(list), rates(correction));
+                format!("{model} (list {list_in}/{list_out}, correction {fix_in}/{fix_out})")
+            })
+        })
+        .collect();
+    differing.sort();
+    differing
+}
+
+/// A correction the provider's list now disagrees with is either the list lagging a price cut
+/// (why the correction exists) or the correction gone stale, and only a person can tell which.
+fn log_corrections_the_list_disagrees_with(
+    slug: &str,
+    corrected: &[CorrectionBook],
+    listed: &HashMap<String, ModelPrices>,
+) {
+    let differing = corrections_differing_from_the_list(corrected, listed);
+    if differing.is_empty() {
+        return;
+    }
+    tracing::info!(
+        target: "nasiko::llm_router::pricing_sync",
+        slug = %slug, models = %differing.join("; "),
+        "pricing sync: a shipped price correction differs from the provider's own list — \
+         the correction is applied; review it if the list has caught up"
+    );
 }
 
 /// Write each group of `books` under the target's label, each with its provenance in
@@ -702,19 +816,25 @@ async fn store_books(
     books: &SourcedBooks,
 ) -> Result<usize, PricingSyncError> {
     let fetched_at = chrono::Utc::now().to_rfc3339();
-    let groups = [
+    let mut groups = vec![
         (
             &books.portkey,
             format!(
-                "portkey pricing sync: {pricing_base}/pricing/{}.json; fetched_at={fetched_at}",
+                "{PORTKEY_PREFIX}: {pricing_base}/pricing/{}.json; fetched_at={fetched_at}",
                 target.slug
             ),
         ),
         (
             &books.listed,
-            format!("provider listing sync: fetched_at={fetched_at}"),
+            format!("{LISTING_PREFIX}: fetched_at={fetched_at}"),
         ),
     ];
+    groups.extend(
+        books
+            .corrected
+            .iter()
+            .map(|book| (&book.prices, book.notes.clone())),
+    );
     let mut rows_inserted = 0;
     for (book, source) in groups {
         rows_inserted += sync_label(db, target.label, book, &source)
@@ -866,7 +986,8 @@ pub async fn sync_one_provider(
 /// could not be applied, so verification cannot mistake failure for a no-op.
 ///
 /// Unlike [`sync_one_provider`] and [`sync_once`], this never reads the provider's own
-/// model list: what it applies is exactly the book it was given.
+/// model list or applies shipped corrections: what it applies is exactly the book it was
+/// given.
 pub async fn sync_provider_prices(
     db: &PgPool,
     http: &reqwest::Client,
@@ -940,7 +1061,7 @@ pub async fn sync_once(db: &PgPool, http: &reqwest::Client, cfg: &GatewayConfig)
     // regardless of whether a platform key is configured, so the model picker is
     // populated even before an operator has wired up billing for it.
     if let Some(book) = fetch_openrouter_catalog(http, &openrouter_models_url()).await {
-        match sync_label(db, "openrouter", &book, "openrouter pricing sync").await {
+        match sync_label(db, "openrouter", &book, OPENROUTER_PREFIX).await {
             Ok(n) => {
                 inserted += n;
                 tracing::info!(
@@ -1158,6 +1279,7 @@ mod tests {
             portkey,
             listing,
             openrouter: HashMap::new(),
+            corrections: Vec::new(),
         }
     }
 
@@ -1288,6 +1410,7 @@ mod tests {
         let mut books = SourcedBooks {
             portkey: HashMap::from([("from-portkey".to_string(), priced(1.0, None, None))]),
             listed: HashMap::from([("from-list".to_string(), priced(2.0, None, None))]),
+            corrected: Vec::new(),
         };
         apply_unlisted_cache_rule("together-ai", &mut books.portkey);
         apply_unlisted_cache_rule("together-ai", &mut books.listed);
@@ -1308,6 +1431,218 @@ mod tests {
             "operator: Together published prices, 2026-11-05"
         )));
         assert!(!sync_managed_note(None));
+    }
+
+    #[test]
+    fn rows_written_from_a_correction_stay_sync_managed() {
+        // Otherwise a later release could never replace a correction it changed or dropped.
+        assert!(sync_managed_note(Some(
+            "reviewed price correction: https://fireworks.ai/pricing, read 2026-11-05"
+        )));
+    }
+
+    // ── Reviewed corrections ────────────────────────────────────────────────
+
+    fn correction_book(models: &[(&str, ModelPrices)]) -> CorrectionBook {
+        CorrectionBook {
+            notes: "reviewed price correction: https://example.test, read 2026-11-05".to_string(),
+            prices: models.iter().map(|(m, p)| (m.to_string(), *p)).collect(),
+        }
+    }
+
+    #[test]
+    fn a_correction_beats_the_providers_list_and_the_book_alike() {
+        let portkey = HashMap::from([
+            ("everywhere".to_string(), priced(1.0, None, None)),
+            ("book-only".to_string(), priced(0.5, None, None)),
+        ]);
+        let list = Some(json!([
+            listed_chat("everywhere", 3.0, 12.0),
+            listed_chat("list-only", 0.15, 0.6)
+        ]));
+        let mut gathered = fetched(Ok(portkey), list);
+        gathered.corrections = vec![correction_book(&[(
+            "everywhere",
+            priced(0.09, Some(0.09), None),
+        )])];
+
+        let books = combine("together-ai", gathered).unwrap();
+
+        assert_eq!(books.corrected[0].prices["everywhere"].input_per_1m, 0.09);
+        assert!(!books.listed.contains_key("everywhere"), "one group only");
+        assert!(!books.portkey.contains_key("everywhere"), "one group only");
+        assert!(books.listed.contains_key("list-only"));
+        assert!(books.portkey.contains_key("book-only"));
+        assert_eq!(books.len(), 3);
+    }
+
+    #[test]
+    fn a_correction_for_a_model_no_source_prices_is_kept() {
+        let portkey = HashMap::from([("book-only".to_string(), priced(0.5, None, None))]);
+        let mut gathered = fetched(Ok(portkey), None);
+        gathered.corrections = vec![correction_book(&[(
+            "only-corrected",
+            priced(2.0, None, None),
+        )])];
+
+        let books = combine("fireworks-ai", gathered).unwrap();
+
+        assert!(books.corrected[0].prices.contains_key("only-corrected"));
+        assert!(books.portkey.contains_key("book-only"));
+    }
+
+    #[test]
+    fn a_correction_does_not_turn_a_failed_book_into_a_success() {
+        let mut gathered = fetched(portkey_down(), None);
+        gathered.corrections = vec![correction_book(&[("model", priced(2.0, None, None))])];
+
+        assert!(
+            combine("fireworks-ai", gathered).is_err(),
+            "shipped data says nothing about whether the book was fetched"
+        );
+    }
+
+    #[test]
+    fn a_correction_does_not_turn_an_empty_book_into_a_success() {
+        let mut gathered = fetched(Ok(HashMap::new()), None);
+        gathered.corrections = vec![correction_book(&[("model", priced(2.0, None, None))])];
+
+        let error = combine("fireworks-ai", gathered).err().unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "price book 'fireworks-ai' contains no valid models"
+        );
+    }
+
+    #[test]
+    fn a_correction_the_list_disagrees_with_is_reported_and_one_it_matches_is_not() {
+        let corrected = vec![correction_book(&[
+            ("lagging", priced(0.09, Some(0.09), None)),
+            ("agreed", priced(1.0, Some(1.0), None)),
+            ("unlisted", priced(5.0, Some(5.0), None)),
+        ])];
+        let listed = HashMap::from([
+            ("lagging".to_string(), priced(0.15, None, None)),
+            ("agreed".to_string(), priced(1.0, None, None)),
+        ]);
+
+        let differing = corrections_differing_from_the_list(&corrected, &listed);
+
+        assert_eq!(
+            differing,
+            ["lagging (list 0.15/0.6, correction 0.09/0.36)".to_string()]
+        );
+    }
+
+    // ── What a pass does with a model it already priced ─────────────────────
+
+    const LISTING_SOURCE: &str = "provider listing sync: fetched_at=2026-11-05T00:00:00Z";
+    const PORTKEY_SOURCE: &str = "portkey pricing sync: https://x/pricing/y.json; fetched_at=t";
+    const CORRECTION_SOURCE: &str = "reviewed price correction: https://x, read 2026-11-05";
+
+    fn noted(notes: &str) -> Vec<Option<String>> {
+        vec![Some(notes.to_string())]
+    }
+
+    #[test]
+    fn a_model_with_no_row_gets_one() {
+        let new = priced(1.0, None, None);
+        assert_eq!(action_for(None, &new, &[], PORTKEY_SOURCE), Action::Replace);
+        assert_eq!(action_for(None, &new, &[], LISTING_SOURCE), Action::Replace);
+    }
+
+    #[test]
+    fn a_changed_price_replaces_the_row_whatever_wrote_it() {
+        let (stored, new) = (priced(1.0, None, None), priced(2.0, None, None));
+        for (notes, source) in [
+            (PORTKEY_SOURCE, PORTKEY_SOURCE),
+            (PORTKEY_SOURCE, LISTING_SOURCE),
+            (LISTING_SOURCE, LISTING_SOURCE),
+            (LISTING_SOURCE, CORRECTION_SOURCE),
+            ("seed: baseline", PORTKEY_SOURCE),
+        ] {
+            assert_eq!(
+                action_for(Some(&stored), &new, &noted(notes), source),
+                Action::Replace,
+                "{notes} -> {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unchanged_price_a_trusted_source_now_confirms_is_restamped_in_place() {
+        let price = priced(1.0, None, None);
+        for (notes, source) in [
+            (PORTKEY_SOURCE, LISTING_SOURCE),
+            ("seed: baseline", LISTING_SOURCE),
+            (PORTKEY_SOURCE, CORRECTION_SOURCE),
+            (LISTING_SOURCE, CORRECTION_SOURCE),
+        ] {
+            assert_eq!(
+                action_for(Some(&price), &price, &noted(notes), source),
+                Action::Restamp,
+                "{notes} -> {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unchanged_price_from_the_same_source_is_left_alone() {
+        let price = priced(1.0, None, None);
+        for source in [PORTKEY_SOURCE, LISTING_SOURCE, CORRECTION_SOURCE] {
+            assert_eq!(
+                action_for(Some(&price), &price, &noted(source), source),
+                Action::Keep,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_untrusted_source_never_restamps_a_price() {
+        // Portkey agreeing with a seed is no reason to rewrite the seed's note.
+        let price = priced(1.0, None, None);
+        assert_eq!(
+            action_for(
+                Some(&price),
+                &price,
+                &noted("seed: baseline"),
+                PORTKEY_SOURCE
+            ),
+            Action::Keep
+        );
+    }
+
+    #[test]
+    fn a_lesser_source_never_displaces_a_price_a_trusted_one_stated() {
+        let (stored, portkey_price) = (priced(1.0, None, None), priced(0.4, None, None));
+        for trusted in [LISTING_SOURCE, CORRECTION_SOURCE] {
+            assert_eq!(
+                action_for(
+                    Some(&stored),
+                    &portkey_price,
+                    &noted(trusted),
+                    PORTKEY_SOURCE
+                ),
+                Action::Keep,
+                "{trusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trusted_source_replaces_a_price_a_lesser_one_stated() {
+        let (stored, listed) = (priced(0.4, None, None), priced(1.0, None, None));
+        assert_eq!(
+            action_for(
+                Some(&stored),
+                &listed,
+                &noted(PORTKEY_SOURCE),
+                LISTING_SOURCE
+            ),
+            Action::Replace
+        );
     }
 
     #[test]

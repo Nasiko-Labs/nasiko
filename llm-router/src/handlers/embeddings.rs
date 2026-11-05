@@ -75,6 +75,11 @@ async fn embeddings_core(
         req.model.as_deref(),
     )
     .await?;
+    if resolved.custom_endpoint.is_some() {
+        ctx.price_gate
+            .ensure(&resolved.provider, &resolved.model)
+            .await?;
+    }
 
     // Exactly one attempt. A failure here is the caller's answer — swapping in another
     // embedding model would return vectors in a different space, which is worse than an
@@ -141,6 +146,8 @@ mod tests {
     struct Store {
         config: Option<crate::resolver::LLMConfig>,
         org_embedding_default: Option<crate::resolver::OrgEmbeddingDefault>,
+        /// A registered custom provider: its label and base URL.
+        custom: Option<(String, String)>,
     }
 
     /// An agent configured for *chat* against Anthropic — which has no embeddings API at
@@ -202,9 +209,18 @@ mod tests {
         }
         async fn fetch_custom_provider(
             &self,
-            _: &str,
+            label: &str,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
-            Ok(None)
+            Ok(self
+                .custom
+                .as_ref()
+                .filter(|(registered, _)| registered == label)
+                .map(|(_, base_url)| crate::resolver::CustomProvider {
+                    base_url: base_url.clone(),
+                    dialect: crate::providers::dialect::ProviderDialect::OpenAi,
+                    api_key: "provider-key".into(),
+                    default_model: None,
+                }))
         }
         async fn fetch_org_embedding_default(
             &self,
@@ -235,6 +251,7 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
+            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
         }
     }
 
@@ -392,6 +409,7 @@ mod tests {
                 model: "org-embedding-model".into(),
                 api_key: Some("sk-org".into()),
             }),
+            ..Default::default()
         };
         let token =
             crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
@@ -434,6 +452,7 @@ mod tests {
                 model: "org-embedding-model".into(),
                 api_key: Some("sk-org".into()),
             }),
+            ..Default::default()
         };
         let token =
             crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
@@ -463,5 +482,96 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, GatewayError::BadRequest(_)));
+    }
+    // ── the price gate ─────────────────────────────────────────────────────
+
+    use crate::routing::price_gate::{GateMode, PriceGate, StaticAdmission};
+
+    /// An agent whose embeddings go to the custom provider `together-demo`, at `base_url`.
+    fn together_store(model: &str, base_url: &str) -> Store {
+        Store {
+            config: Some(anthropic_chat_config(Some(("together-demo", model)))),
+            custom: Some(("together-demo".into(), base_url.into())),
+            ..Default::default()
+        }
+    }
+
+    fn gated(ctx: &mut LlmRouterCtx, admitted: &[&str]) {
+        ctx.price_gate = Arc::new(PriceGate::new(
+            Arc::new(StaticAdmission::admitting(admitted)),
+            GateMode::Enforce,
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_embedding_model_without_a_trusted_price_is_refused_before_any_call() {
+        let mut upstream = mockito::Server::new_async().await;
+        let never_called = upstream
+            .mock("POST", "/embeddings")
+            .expect(0)
+            .create_async()
+            .await;
+        let mut ctx = ctx_with("http://unused".into());
+        gated(&mut ctx, &["priced-embed"]);
+        let token =
+            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
+
+        let err = embeddings_core(
+            &ctx,
+            &together_store("unpriced-embed", &upstream.url()),
+            &auth_headers(&token),
+            json!({ "input": "hi" }),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&err, GatewayError::BadRequest(text)
+            if text.contains("'unpriced-embed'") && text.contains("'together-demo'")),
+            "{err:?}"
+        );
+        never_called.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_embedding_model_with_a_trusted_price_is_served() {
+        let (upstream, mock) = openai_embeddings_mock("priced-embed").await;
+        let mut ctx = ctx_with("http://unused".into());
+        gated(&mut ctx, &["priced-embed"]);
+        let token =
+            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
+
+        let resp = embeddings_core(
+            &ctx,
+            &together_store("priced-embed", &upstream.url()),
+            &auth_headers(&token),
+            json!({ "input": "hi" }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(body_json(resp).await["model"], "priced-embed");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_built_in_providers_embedding_model_never_consults_the_gate() {
+        let (upstream, mock) = openai_embeddings_mock("text-embedding-3-large").await;
+        let mut ctx = ctx_with(upstream.url());
+        gated(&mut ctx, &[]);
+        let token =
+            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
+
+        let resp = embeddings_core(
+            &ctx,
+            &Store::default(),
+            &auth_headers(&token),
+            json!({ "model": "text-embedding-3-large", "input": "hello" }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(body_json(resp).await["model"], "text-embedding-3-large");
+        mock.assert_async().await;
     }
 }

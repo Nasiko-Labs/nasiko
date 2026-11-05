@@ -28,6 +28,13 @@ mod listing_prices;
 // Private to `routing`: only `salience.rs` (a sibling module) uses it directly, via
 // `ClassifierSalienceGate`.
 mod patterns;
+// Which models a gated provider offers and serves: only those with a trusted price.
+pub mod price_gate;
+// Prices a person checked against the provider's page; applied by `pricing_sync`.
+mod price_corrections;
+// Where a stored price came from, read back from its `notes`; shared by `pricing_sync` and
+// `price_gate`.
+mod price_provenance;
 pub mod pricing_sync;
 pub mod registry;
 pub mod salience;

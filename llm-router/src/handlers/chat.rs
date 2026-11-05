@@ -755,6 +755,7 @@ pub(crate) async fn resolve_routed_request(
         );
         resolved.fallback_models.clear();
     }
+    apply_price_gate(ctx, &mut resolved).await?;
     Ok(RoutedRequest {
         agent_id,
         owner_id: billed_user_id,
@@ -763,6 +764,31 @@ pub(crate) async fn resolve_routed_request(
         attribution_source,
         compression: crate::compress::Ledger::default(),
     })
+}
+
+/// A custom provider's model must pass the price gate. Refuse the resolved model when no trusted
+/// source prices it, and drop the same-provider fallbacks that none prices, so a retry never
+/// lands on a model the first attempt could not. A cross-provider fallback is a built-in
+/// provider's, which the gate does not cover.
+async fn apply_price_gate(
+    ctx: &LlmRouterCtx,
+    resolved: &mut crate::resolver::ResolvedConfig,
+) -> Result<(), GatewayError> {
+    if resolved.custom_endpoint.is_none() {
+        return Ok(());
+    }
+    ctx.price_gate
+        .ensure(&resolved.provider, &resolved.model)
+        .await?;
+    let mut kept = Vec::new();
+    for entry in std::mem::take(&mut resolved.fallback_models) {
+        let (provider, model) = fallback::split_prefixed(&entry, &resolved.provider);
+        if provider != resolved.provider || ctx.price_gate.permits(&provider, &model).await {
+            kept.push(entry);
+        }
+    }
+    resolved.fallback_models = kept;
+    Ok(())
 }
 
 /// The text the salience gate and classifier score for an in-flow call: the end user's
@@ -1227,6 +1253,7 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
+            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
         }
     }
 
@@ -1994,5 +2021,242 @@ mod tests {
         assert_eq!(block["name"], "get_weather");
         assert_eq!(block["input"], json!({"city": "Pune"}));
         assert_eq!(out["stop_reason"], "tool_use");
+    }
+    // ── the price gate on the call path ────────────────────────────────────
+
+    use crate::providers::dialect::ProviderDialect;
+    use crate::resolver::{CustomEndpoint, ResolvedConfig};
+    use crate::routing::price_gate::{GateMode, PriceGate, StaticAdmission};
+
+    fn gate(mode: GateMode, admitted: &[&str]) -> Arc<PriceGate> {
+        Arc::new(PriceGate::new(
+            Arc::new(StaticAdmission::admitting(admitted)),
+            mode,
+        ))
+    }
+
+    /// A destination on the custom provider `together-demo`, as the resolver leaves it.
+    fn custom_resolved(model: &str, fallbacks: &[&str]) -> ResolvedConfig {
+        ResolvedConfig {
+            provider: "together-demo".into(),
+            model: model.into(),
+            litellm_model: format!("together-demo/{model}"),
+            api_key: "provider-key".into(),
+            fallback_models: fallbacks.iter().map(|entry| entry.to_string()).collect(),
+            temperature: None,
+            max_tokens: None,
+            has_llm_config: true,
+            pinned_model: None,
+            tier1_model: None,
+            tier2_model: None,
+            tier3_model: None,
+            platform_paid: true,
+            custom_endpoint: Some(CustomEndpoint {
+                base_url: "https://gw.example/v1".into(),
+                dialect: ProviderDialect::OpenAi,
+            }),
+            is_coding_agent: false,
+            compress_enabled: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_custom_model_without_a_trusted_price_is_refused() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["priced"]);
+
+        let mut resolved = custom_resolved("unpriced", &[]);
+        let error = apply_price_gate(&ctx, &mut resolved).await.unwrap_err();
+
+        assert!(
+            matches!(&error, GatewayError::BadRequest(text)
+            if text.contains("'unpriced'") && text.contains("'together-demo'")),
+            "{error:?}"
+        );
+        assert!(
+            apply_price_gate(&ctx, &mut custom_resolved("priced", &[]))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fallback_without_a_trusted_price_is_dropped_so_a_retry_cannot_land_on_it() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["priced", "also-priced"]);
+
+        let mut resolved = custom_resolved(
+            "priced",
+            &[
+                "also-priced",               // unprefixed: the primary's own provider
+                "together-demo/unpriced",    // prefixed with the primary's provider
+                "together-demo/also-priced", // likewise, but priced
+                "openai/gpt-4o-mini",        // another provider: not the gate's to judge
+            ],
+        );
+        apply_price_gate(&ctx, &mut resolved).await.unwrap();
+
+        assert_eq!(
+            resolved.fallback_models,
+            [
+                "also-priced",
+                "together-demo/also-priced",
+                "openai/gpt-4o-mini"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_built_in_provider_never_consults_the_gate() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &[]);
+
+        let mut resolved = ResolvedConfig {
+            provider: "openai".into(),
+            custom_endpoint: None,
+            ..custom_resolved("gpt-4o", &["gpt-4o-mini"])
+        };
+
+        apply_price_gate(&ctx, &mut resolved).await.unwrap();
+        assert_eq!(resolved.fallback_models, ["gpt-4o-mini"]);
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_does_not_enforce_serves_every_model() {
+        for mode in [GateMode::Warn, GateMode::Off] {
+            let mut ctx = ctx_with("http://unused".into());
+            ctx.price_gate = gate(mode, &[]);
+
+            let mut resolved = custom_resolved("unpriced", &["together-demo/also-unpriced"]);
+
+            apply_price_gate(&ctx, &mut resolved).await.unwrap();
+            assert_eq!(resolved.fallback_models.len(), 1, "{mode:?}");
+        }
+    }
+
+    /// `Store`, with `together-demo` registered as a custom provider.
+    struct CustomStore(Store);
+
+    #[async_trait]
+    impl RegistryStore for CustomStore {
+        async fn fetch_llm_config(
+            &self,
+            id: Uuid,
+        ) -> Result<Option<AgentConfigResult>, sqlx::Error> {
+            self.0.fetch_llm_config(id).await
+        }
+        async fn fetch_agent_owner(&self, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+            self.0.fetch_agent_owner(id).await
+        }
+        async fn fetch_user_secret(
+            &self,
+            owner: Uuid,
+            name: &str,
+        ) -> Result<Option<String>, sqlx::Error> {
+            self.0.fetch_user_secret(owner, name).await
+        }
+        async fn fetch_live_flow(
+            &self,
+            flow_id: &str,
+            agent: Uuid,
+            window_secs: i64,
+        ) -> Result<Option<routing::attribution::LiveFlow>, sqlx::Error> {
+            self.0.fetch_live_flow(flow_id, agent, window_secs).await
+        }
+        async fn fetch_custom_provider(
+            &self,
+            label: &str,
+        ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
+            Ok(
+                (label == "together-demo").then(|| crate::resolver::CustomProvider {
+                    base_url: "https://gw.example/v1".into(),
+                    dialect: ProviderDialect::OpenAi,
+                    api_key: "provider-key".into(),
+                    default_model: None,
+                }),
+            )
+        }
+        async fn fetch_org_embedding_default(
+            &self,
+        ) -> Result<Option<crate::resolver::OrgEmbeddingDefault>, sqlx::Error> {
+            self.0.fetch_org_embedding_default().await
+        }
+    }
+
+    fn together_config(model: &str, pinned: bool) -> LLMConfig {
+        LLMConfig {
+            provider: "together-demo".into(),
+            model: Some(model.into()),
+            fallback_models: vec![],
+            temperature: None,
+            max_tokens: None,
+            api_key_secret_name: None,
+            pinned,
+            pinned_model: pinned.then(|| model.to_string()),
+            tier1_model: None,
+            tier2_model: None,
+            tier3_model: None,
+            embedding_provider: None,
+            embedding_model: None,
+            embedding_api_key_secret_name: None,
+            embedding_model_override: false,
+        }
+    }
+
+    async fn route_to_together(
+        ctx: &LlmRouterCtx,
+        config: LLMConfig,
+    ) -> Result<RoutedRequest, GatewayError> {
+        let store = CustomStore(Store {
+            config: Some(config),
+            is_coding_agent: false,
+            compress_enabled: false,
+        });
+        resolve_routed_request(
+            ctx,
+            &store,
+            &auth_headers(&token()),
+            AGENT.into(),
+            OWNER.into(),
+            RequestHint {
+                provider: Some("openai"),
+                model: None,
+            },
+            RequestSignals {
+                query: Some("hello".into()),
+                turn_ordinal: 1,
+                is_tool_continuation: false,
+            },
+            None,
+        )
+        .await
+    }
+
+    /// A context whose gate admits `priced-model` only. A fresh one per scenario: the config cache
+    /// would otherwise hand the second request the first one's agent config.
+    fn gated_ctx() -> LlmRouterCtx {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["priced-model"]);
+        ctx
+    }
+
+    /// The gate sits after routing, so it judges the model that will actually be called —
+    /// including an agent's own configured, even pinned, model.
+    #[tokio::test]
+    async fn a_routed_request_is_refused_when_its_final_model_has_no_trusted_price() {
+        let refused =
+            route_to_together(&gated_ctx(), together_config("unpriced-model", false)).await;
+        assert!(matches!(refused, Err(GatewayError::BadRequest(_))));
+
+        let pinned = route_to_together(&gated_ctx(), together_config("unpriced-model", true)).await;
+        assert!(
+            matches!(pinned, Err(GatewayError::BadRequest(_))),
+            "a pin is no exemption"
+        );
+
+        let served = route_to_together(&gated_ctx(), together_config("priced-model", false))
+            .await
+            .unwrap();
+        assert_eq!(served.resolved.model, "priced-model");
     }
 }

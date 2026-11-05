@@ -409,7 +409,7 @@ pub(crate) fn build_attempts(primary: &ResolvedConfig, cfg: &GatewayConfig) -> V
 }
 
 /// Split a `"provider/model"` id; an unprefixed entry inherits the primary provider.
-fn split_prefixed(entry: &str, default_provider: &str) -> (String, String) {
+pub(crate) fn split_prefixed(entry: &str, default_provider: &str) -> (String, String) {
     match entry.split_once('/') {
         Some((p, m)) => (p.to_string(), m.to_string()),
         None => (default_provider.to_string(), entry.to_string()),

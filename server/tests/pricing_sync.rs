@@ -266,6 +266,21 @@ fn stored_by(note_prefix: &str, row: &StoredPrice) -> bool {
         .is_some_and(|n| n.starts_with(note_prefix))
 }
 
+/// How many active rows of `label` a shipped correction wrote. A registered Together, Mistral or
+/// Fireworks provider gets its corrections on every pass, so a test that counts the rows a pass
+/// wrote counts them in.
+async fn corrected_rows(server: &common::TestServer, label: &str) -> usize {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM model_pricing \
+         WHERE provider = $1 AND effective_until IS NULL AND notes LIKE 'reviewed price correction%'",
+    )
+    .bind(label)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    count as usize
+}
+
 /// The pricing-status columns of one `custom_providers` row, as the database holds them.
 #[derive(Debug, Default, PartialEq, sqlx::FromRow)]
 struct PricingStatus {
@@ -838,7 +853,8 @@ async fn a_registered_provider_is_priced_from_its_own_model_list() {
 
     let rows = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
 
-    assert_eq!(rows, 3);
+    let corrected = corrected_rows(&server, "own-together").await;
+    assert_eq!(rows, 3 + corrected);
     let shared = stored_price(&server, "own-together", "shared-model").await;
     assert_eq!(
         (shared.input, shared.output, shared.cache_read),
@@ -865,7 +881,10 @@ async fn a_registered_provider_is_priced_from_its_own_model_list() {
     assert_eq!(again, 0, "an unchanged list changes no rows");
     let status = pricing_status(&server, "own-together").await;
     assert_eq!(status.last_pricing_sync_status.as_deref(), Some("ok"));
-    assert_eq!(status.last_pricing_success_models, Some(3));
+    assert_eq!(
+        status.last_pricing_success_models,
+        Some(3 + corrected as i32)
+    );
     listing.assert_async().await;
     server.cleanup().await;
 }
@@ -893,7 +912,7 @@ async fn a_model_list_that_will_not_answer_leaves_the_book_to_price_the_provider
 
     let rows = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
 
-    assert_eq!(rows, 1);
+    assert_eq!(rows, 1 + corrected_rows(&server, "own-together").await);
     let book_only = stored_price(&server, "own-together", "book-only").await;
     assert!(stored_by("portkey pricing sync", &book_only));
     let status = pricing_status(&server, "own-together").await;
@@ -935,8 +954,9 @@ async fn an_operator_row_still_beats_the_providers_own_list() {
     let rows = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
 
     assert_eq!(
-        rows, 1,
-        "only `list-only` is new; the operator's model is skipped"
+        rows,
+        1 + corrected_rows(&server, "own-together").await,
+        "only `list-only` is new, besides the corrections; the operator's model is skipped"
     );
     let kept = stored_price(&server, "own-together", "shared-model").await;
     assert_eq!(
@@ -996,7 +1016,7 @@ async fn mistral_aliases_are_priced_as_the_model_they_bill_as() {
 
     let rows = sync_one_provider(&server.db, &server.client, "own-mistral", &base).await;
 
-    assert_eq!(rows, 3);
+    assert_eq!(rows, 3 + corrected_rows(&server, "own-mistral").await);
     // Priced as the model it bills as, which Portkey has; Mistral bills cached input at a
     // tenth of input when no cached price is listed.
     let ministral = stored_price(&server, "own-mistral", "ministral-8b-latest").await;
@@ -1075,5 +1095,232 @@ async fn novita_is_priced_from_its_own_list_and_states_no_cached_price_for_a_mod
             .cache_read,
         None
     );
+    server.cleanup().await;
+}
+
+// ── Which source a stored price is credited to ───────────────────────────────
+//
+// The price gate admits a model on a gated provider only when its row came from the provider's
+// own list or a shipped correction (`nasiko_llm_router::routing::price_gate`), so the sync has to
+// record that, not just write the price.
+
+/// A Portkey row the provider's list agrees with is the list's row now: re-stamped in place,
+/// without a new row of history.
+#[tokio::test]
+#[serial]
+async fn a_price_the_providers_list_confirms_is_restamped_in_place() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-together", &base).await;
+    sqlx::query(
+        "INSERT INTO model_pricing \
+           (provider, model, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m, notes) \
+         VALUES ('own-together', 'shared-model', 3, 12, 0.3, 'portkey pricing sync: an earlier pass')",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("shared-model", 3.0, 12.0)]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(200)
+        .with_body(together_list())
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-together", "together-ai");
+
+    let rows = sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+
+    let shared = stored_price(&server, "own-together", "shared-model").await;
+    assert_eq!(
+        (shared.input, shared.output, shared.cache_read),
+        (3.0, 12.0, Some(0.3))
+    );
+    assert!(stored_by("provider listing sync", &shared), "{shared:?}");
+    let history: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM model_pricing WHERE provider = 'own-together' AND model = 'shared-model'",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(history, 1, "re-stamped in place, not closed and reopened");
+    assert_eq!(
+        rows,
+        1 + corrected_rows(&server, "own-together").await,
+        "only `list-only` is new, besides the corrections"
+    );
+    server.cleanup().await;
+}
+
+/// Together's list still shows Qwen3.8-Flash at its launch price, which its changelog records as
+/// cut: the reviewed correction wins, and the row names the page it was read from.
+#[tokio::test]
+#[serial]
+async fn a_shipped_correction_beats_the_providers_list_and_names_its_page() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-together", &base).await;
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("Qwen/Qwen3.8-Flash", 0.15, 0.47)]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(200)
+        .with_body(
+            json!([{"id": "Qwen/Qwen3.8-Flash", "type": "chat",
+                    "pricing": {"input": 0.15, "output": 0.47}}])
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-together", "together-ai");
+
+    sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+
+    let flash = stored_price(&server, "own-together", "Qwen/Qwen3.8-Flash").await;
+    assert_eq!(
+        (flash.input, flash.output, flash.cache_read),
+        (0.09, 0.282, Some(0.09))
+    );
+    let notes = flash.notes.expect("a correction states its source");
+    assert!(notes.starts_with("reviewed price correction"), "{notes}");
+    assert!(notes.contains("docs.together.ai/docs/changelog"), "{notes}");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn an_operator_row_still_beats_a_shipped_correction() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-together", &base).await;
+    sqlx::query(
+        "INSERT INTO model_pricing \
+           (provider, model, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m, notes) \
+         VALUES ('own-together', 'Qwen/Qwen3.8-Flash', 0.05, 0.2, 0.05, 'operator: negotiated rate')",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("book-only", 0.5, 1.0)]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(200)
+        .with_body(together_list())
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-together", "together-ai");
+
+    sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+
+    let kept = stored_price(&server, "own-together", "Qwen/Qwen3.8-Flash").await;
+    assert_eq!(
+        (kept.input, kept.output, kept.cache_read),
+        (0.05, 0.2, Some(0.05))
+    );
+    assert_eq!(kept.notes.as_deref(), Some("operator: negotiated rate"));
+    server.cleanup().await;
+}
+
+/// Corrections go with a registered provider, like its own list. A book handed in alone is
+/// applied exactly as given.
+#[tokio::test]
+#[serial]
+async fn a_book_given_alone_applies_no_corrections() {
+    let server = common::TestServer::start().await;
+    let mut upstream = mockito::Server::new_async().await;
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("Qwen/Qwen3.8-Flash", 0.15, 0.47)]))
+        .create_async()
+        .await;
+
+    sync_provider_prices(
+        &server.db,
+        &server.client,
+        "test-together",
+        "https://api.together.ai/v1",
+        &upstream.url(),
+    )
+    .await
+    .unwrap();
+
+    let flash = stored_price(&server, "test-together", "Qwen/Qwen3.8-Flash").await;
+    assert_eq!((flash.input, flash.output), (0.15, 0.47));
+    assert!(stored_by("portkey pricing sync", &flash));
+    assert_eq!(corrected_rows(&server, "test-together").await, 0);
+    server.cleanup().await;
+}
+
+/// A pass in which the provider's list does not answer must not let Portkey's lagging price take
+/// over a model the list priced: the model would lose its trust until the next pass.
+#[tokio::test]
+#[serial]
+async fn a_lesser_source_never_displaces_a_price_the_providers_list_stated() {
+    let server = common::TestServer::start().await;
+    let admin = seed_superuser(&server).await;
+    let mut upstream = mockito::Server::new_async().await;
+    let base = format!("{}/v1", upstream.url());
+    seed_provider(&server, admin, "own-together", &base).await;
+    let book = upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[("shared-model", 1.0, 2.0)]))
+        .create_async()
+        .await;
+    let list = upstream
+        .mock("GET", "/v1/models")
+        .with_status(200)
+        .with_body(together_list())
+        .create_async()
+        .await;
+    let _env = UpstreamEnv::point_at(&upstream.url()).resolve_to("own-together", "together-ai");
+    sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+    book.remove_async().await;
+    list.remove_async().await;
+
+    // Second pass: the list is unreachable and Portkey's book disagrees.
+    upstream
+        .mock("GET", "/pricing/together-ai.json")
+        .with_status(200)
+        .with_body(price_book_of(&[
+            ("shared-model", 0.4, 0.8),
+            ("list-only", 0.2, 0.3),
+        ]))
+        .create_async()
+        .await;
+    upstream
+        .mock("GET", "/v1/models")
+        .with_status(401)
+        .create_async()
+        .await;
+    sync_one_provider(&server.db, &server.client, "own-together", &base).await;
+
+    for model in ["shared-model", "list-only"] {
+        let row = stored_price(&server, "own-together", model).await;
+        assert!(stored_by("provider listing sync", &row), "{model}: {row:?}");
+    }
+    let shared = stored_price(&server, "own-together", "shared-model").await;
+    assert_eq!((shared.input, shared.output), (3.0, 12.0));
     server.cleanup().await;
 }

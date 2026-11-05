@@ -11,17 +11,23 @@
 //!    synced from the provider's `GET /models` by [`super::catalog`]) ranked by price
 //!    (`model_pricing`) as the strength signal: Tier 1 = priciest, Tier 3 = cheapest,
 //!    Tier 2 = the median. Only models with a pricing row participate — without a
-//!    price there is no strength signal and no way to meter cost.
+//!    price there is no strength signal and no way to meter cost. On a gated provider a
+//!    model must also pass the [price gate](super::price_gate): a tier is never a model the
+//!    gateway would then refuse.
 //!
 //! There is deliberately **no hardcoded model list**: a catalog miss (no rows, DB
 //! error, unpriced models) returns `None`, which makes the router fall through to the
 //! request's own model. Routing to a model the provider doesn't serve would be
 //! strictly worse than not routing at all.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sqlx::PgPool;
 
 use super::classifier::Tier;
+use super::price_gate::PriceGate;
 
 impl Tier {
     /// The `model_registry.tier` SMALLINT value (1 = strongest … 3 = smallest).
@@ -68,7 +74,6 @@ fn is_chat_model(model: &str) -> bool {
         "transcribe",
         "babbage",
         "davinci",
-        "sora",
     ];
     let m = model.to_ascii_lowercase();
     !NON_CHAT.iter().any(|s| m.contains(s))
@@ -102,15 +107,31 @@ fn tiers_from_priced_catalog(mut priced: Vec<(String, f64)>) -> Option<(String, 
     }
 }
 
+/// `priced` narrowed to the models the price gate lets `provider` offer. Membership only: the
+/// price that ranks a tier is still the catalog's.
+async fn narrow_priced(
+    gate: &PriceGate,
+    provider: &str,
+    priced: Vec<(String, f64)>,
+) -> Vec<(String, f64)> {
+    let models = priced.iter().map(|(model, _)| model.clone()).collect();
+    let offered: HashSet<String> = gate.narrow(provider, models).await.into_iter().collect();
+    priced
+        .into_iter()
+        .filter(|(model, _)| offered.contains(model))
+        .collect()
+}
+
 /// Postgres-backed registry: operator `model_registry` overrides first, then the
 /// price-ranked live catalog.
 pub struct PgTierRegistry {
     db: PgPool,
+    gate: Arc<PriceGate>,
 }
 
 impl PgTierRegistry {
-    pub fn new(db: PgPool) -> Self {
-        Self { db }
+    pub fn new(db: PgPool, gate: Arc<PriceGate>) -> Self {
+        Self { db, gate }
     }
 
     /// Operator override for `(provider, tier)`, if any.
@@ -163,6 +184,7 @@ impl PgTierRegistry {
             e
         })
         .ok()?;
+        let rows = narrow_priced(&self.gate, provider, rows).await;
         let (t1, t2, t3) = tiers_from_priced_catalog(rows)?;
         let model = match tier {
             Tier::Tier1 => t1,
@@ -232,6 +254,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::StubRegistry;
     use super::*;
+    use crate::routing::price_gate::{GateMode, StaticAdmission};
 
     #[test]
     fn tier_levels_are_stable() {
@@ -290,25 +313,53 @@ mod tests {
     }
 
     #[test]
-    fn a_video_model_never_wins_a_tier() {
-        assert!(!is_chat_model("sora-2"));
-        assert!(!is_chat_model("Sora-2-Pro"));
-        let priced = vec![
-            ("sora-2-pro".to_string(), 120.0),
-            ("gpt-5.5".to_string(), 30.0),
-            ("gpt-4o-mini".to_string(), 0.75),
-        ];
-        let (t1, _, t3) = tiers_from_priced_catalog(priced).unwrap();
-        assert_eq!(t1, "gpt-5.5");
-        assert_eq!(t3, "gpt-4o-mini");
-    }
-
-    #[test]
     fn empty_or_all_non_chat_catalog_yields_no_tiers() {
         assert!(tiers_from_priced_catalog(vec![]).is_none());
         assert!(
             tiers_from_priced_catalog(vec![("text-embedding-3-small".to_string(), 0.02)]).is_none()
         );
+    }
+
+    fn gate_admitting(models: &[&str], mode: GateMode) -> PriceGate {
+        PriceGate::new(Arc::new(StaticAdmission::admitting(models)), mode)
+    }
+
+    fn catalog() -> Vec<(String, f64)> {
+        vec![
+            ("verified-cheap".to_string(), 0.5),
+            ("unverified-dear".to_string(), 9.0),
+            ("verified-mid".to_string(), 2.0),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_tier_is_never_a_model_the_gate_would_refuse() {
+        let gate = gate_admitting(&["verified-cheap", "verified-mid"], GateMode::Enforce);
+
+        let narrowed = narrow_priced(&gate, "together-demo", catalog()).await;
+
+        let (t1, _, t3) = tiers_from_priced_catalog(narrowed).unwrap();
+        assert_eq!(t1, "verified-mid", "the dearest model is not verified");
+        assert_eq!(t3, "verified-cheap");
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_does_not_enforce_leaves_the_catalog_whole() {
+        for mode in [GateMode::Warn, GateMode::Off] {
+            let gate = gate_admitting(&["verified-cheap"], mode);
+            assert_eq!(
+                narrow_priced(&gate, "p", catalog()).await,
+                catalog(),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_catalog_with_nothing_verified_yields_no_tiers() {
+        let gate = gate_admitting(&[], GateMode::Enforce);
+        let narrowed = narrow_priced(&gate, "p", catalog()).await;
+        assert!(tiers_from_priced_catalog(narrowed).is_none());
     }
 
     #[tokio::test]

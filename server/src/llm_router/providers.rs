@@ -18,9 +18,16 @@
 //! `model_pricing` under the provider's label, and every one of those names would be
 //! offered for tier routing despite resolving to nothing but a 404 at call time. Azure
 //! routes by *deployment* name, which no price book can know.
+//!
+//! **A gated custom provider shows only the models a trusted source prices.** For Together,
+//! Novita, Mistral and Fireworks a model whose price comes from Portkey's lagging book, a
+//! seed or a hand-entered row is hidden, as tier routing skips it and a call to it is refused
+//! (`nasiko_llm_router::routing::price_gate`). A gated provider with no trusted price at all
+//! cannot be judged yet and shows everything, as the gate does.
 
 use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use chrono::{DateTime, Utc};
+use nasiko_llm_router::routing::price_gate::{self, GateMode, LabelPrices, PriceFacts};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
@@ -74,6 +81,14 @@ pub(crate) struct ModelEntry {
     /// Whether a currently-effective price row backs this model. `false` ⇒ the model is
     /// served but its cost is not tracked (shown as "cost not tracked" in the UI, not $0).
     pricing_available: bool,
+}
+
+/// A registered custom provider, as the catalog groups it.
+struct CustomProvider {
+    id: uuid::Uuid,
+    display_name: String,
+    /// Whether the price gate hides this provider's models that no trusted source prices.
+    gated: bool,
 }
 
 /// A provider and its models, e.g. `{ "provider": "openai", "models": [...] }`.
@@ -151,22 +166,36 @@ pub(crate) async fn list_providers(
 
     // Registered custom providers are never hidden, even if their label collides with
     // a `HIDDEN_PROVIDERS` entry (e.g. an admin registers "deepseek").
-    let custom_meta: std::collections::HashMap<String, (uuid::Uuid, String)> =
-        match sqlx::query_as::<_, (uuid::Uuid, String, String)>(
-            "SELECT id, label, display_name FROM custom_providers WHERE deleted_at IS NULL",
-        )
-        .fetch_all(&state.db)
-        .await
-        {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|(id, label, name)| (label, (id, name)))
-                .collect(),
-            Err(e) => {
-                tracing::error!(%e, "list_providers: custom provider lookup failed");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-            }
-        };
+    let enforcing =
+        nasiko_llm_router::GatewayConfig::from_env().price_gate_mode == GateMode::Enforce;
+    let custom_meta: std::collections::HashMap<String, CustomProvider> = match sqlx::query_as::<
+        _,
+        (uuid::Uuid, String, String, String),
+    >(
+        "SELECT id, label, display_name, base_url FROM custom_providers WHERE deleted_at IS NULL",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, label, display_name, base_url)| {
+                let gated = enforcing && price_gate::is_gated(&label, &base_url);
+                (
+                    label,
+                    CustomProvider {
+                        id,
+                        display_name,
+                        gated,
+                    },
+                )
+            })
+            .collect(),
+        Err(e) => {
+            tracing::error!(%e, "list_providers: custom provider lookup failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
+    };
     let custom_labels: std::collections::HashSet<String> = custom_meta.keys().cloned().collect();
 
     ApiResponse::ok(
@@ -259,11 +288,44 @@ fn normalize_provider(name: &str) -> &str {
 /// registered custom provider under one of these labels is exempt (see `custom_labels`).
 const HIDDEN_PROVIDERS: &[&str] = &["groq", "deepseek", "amazon-bedrock"];
 
+/// The stored price of `row` as the price gate reads it. `None` for a row nothing prices.
+fn price_facts(row: &PricingRow) -> Option<PriceFacts<'_>> {
+    Some(PriceFacts {
+        notes: row.notes.as_deref(),
+        input_per_1m: row.input_price_per_1m?.to_f64()?,
+        cache_read_per_1m: row.cache_read_price_per_1m.and_then(|rate| rate.to_f64()),
+    })
+}
+
+/// For each gated custom provider that can be judged, which of its models a trusted source
+/// prices — read from its own price rows, as the call path reads them. A gated provider with no
+/// trusted price is left out, so all its served models show (the gate fails open).
+///
+/// Read before [`price_served_models_by_canonical_name`] copies prices onto served rows, so a
+/// copied price is never mistaken for a row of its own.
+fn price_judges(
+    rows: &[PricingRow],
+    custom_meta: &std::collections::HashMap<String, CustomProvider>,
+) -> std::collections::HashMap<String, LabelPrices> {
+    custom_meta
+        .iter()
+        .filter(|(_, provider)| provider.gated)
+        .filter_map(|(label, _)| {
+            let priced = rows
+                .iter()
+                .filter(|row| row.provider == *label)
+                .filter_map(|row| Some((row.model.as_str(), price_facts(row)?)));
+            Some((label.clone(), LabelPrices::from_prices(priced)?))
+        })
+        .collect()
+}
+
 fn group_by_provider(
     mut rows: Vec<PricingRow>,
     custom_labels: &std::collections::HashSet<String>,
-    custom_meta: &std::collections::HashMap<String, (uuid::Uuid, String)>,
+    custom_meta: &std::collections::HashMap<String, CustomProvider>,
 ) -> Vec<ProviderCatalog> {
+    let judges = price_judges(&rows, custom_meta);
     price_served_models_by_canonical_name(&mut rows, custom_labels);
     let mut out: Vec<ProviderCatalog> = Vec::new();
     for row in rows {
@@ -276,6 +338,13 @@ fn group_by_provider(
         // model only a price book claims. Built-ins keep the union — that is what carries
         // Gemini, which is priced but whose listing shape the catalog sync cannot read.
         if custom_labels.contains(&provider) && !row.served {
+            continue;
+        }
+        // A gated provider offers only the models a trusted source prices.
+        if judges
+            .get(&provider)
+            .is_some_and(|prices| !prices.admits(&row.model))
+        {
             continue;
         }
         let input = row.input_price_per_1m.and_then(|d| d.to_f64());
@@ -298,7 +367,7 @@ fn group_by_provider(
         } else {
             let (provider_id, display_name) = custom_meta
                 .get(&provider)
-                .map(|(id, name)| (Some(*id), Some(name.clone())))
+                .map(|custom| (Some(custom.id), Some(custom.display_name.clone())))
                 .unwrap_or((None, None));
             out.push(ProviderCatalog {
                 provider,
@@ -342,19 +411,44 @@ mod tests {
         }
     }
 
-    fn custom(labels: &[&str]) -> (HashSet<String>, HashMap<String, (uuid::Uuid, String)>) {
+    fn custom(labels: &[&str]) -> (HashSet<String>, HashMap<String, CustomProvider>) {
         let set: HashSet<String> = labels.iter().map(|s| (*s).to_string()).collect();
         let meta = labels
             .iter()
             .map(|l| {
                 (
                     (*l).to_string(),
-                    (uuid::Uuid::nil(), format!("{l} display")),
+                    CustomProvider {
+                        id: uuid::Uuid::nil(),
+                        display_name: format!("{l} display"),
+                        gated: false,
+                    },
                 )
             })
             .collect();
         (set, meta)
     }
+
+    /// `custom`, with the price gate on for every label.
+    fn gated(labels: &[&str]) -> (HashSet<String>, HashMap<String, CustomProvider>) {
+        let (set, mut meta) = custom(labels);
+        for provider in meta.values_mut() {
+            provider.gated = true;
+        }
+        (set, meta)
+    }
+
+    /// `row`, its price stamped as `notes` says the sync (or an operator) wrote it.
+    fn noted(notes: &str, row: PricingRow) -> PricingRow {
+        PricingRow {
+            notes: Some(notes.into()),
+            ..row
+        }
+    }
+
+    const LISTING: &str = "provider listing sync: fetched_at=2026-11-05T00:00:00Z";
+    const CORRECTION: &str = "reviewed price correction: https://x, read 2026-11-05";
+    const PORTKEY: &str = "portkey pricing sync: https://x/pricing/y.json; fetched_at=t";
 
     fn models_of(groups: &[ProviderCatalog], provider: &str) -> Vec<String> {
         groups
@@ -505,5 +599,110 @@ mod tests {
         assert!(
             !entry_of(&groups, "fire", "accounts/fireworks/models/gpt-oss-120b").pricing_available
         );
+    }
+    // ── The price gate ──────────────────────────────────────────────────────
+
+    /// The point of the gate: a gated provider offers only models a trusted source prices.
+    #[test]
+    fn a_gated_provider_shows_only_the_models_a_trusted_source_prices() {
+        let (labels, meta) = gated(&["together"]);
+        let rows = vec![
+            noted(LISTING, priced("together", "from-the-list", true)),
+            noted(CORRECTION, priced("together", "corrected", true)),
+            noted(PORTKEY, priced("together", "from-portkey", true)),
+            noted("operator: negotiated", priced("together", "by-hand", true)),
+            unpriced("together", "never-priced"),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(
+            models_of(&groups, "together"),
+            vec!["from-the-list", "corrected"]
+        );
+    }
+
+    /// A gated provider the gate cannot judge yet (nothing trusted has been synced) is shown whole,
+    /// so a fresh registration or a list outage never empties it.
+    #[test]
+    fn a_gated_provider_with_no_trusted_price_shows_everything() {
+        let (labels, meta) = gated(&["together"]);
+        let rows = vec![
+            noted(PORTKEY, priced("together", "from-portkey", true)),
+            unpriced("together", "never-priced"),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(
+            models_of(&groups, "together"),
+            vec!["from-portkey", "never-priced"]
+        );
+    }
+
+    #[test]
+    fn a_custom_provider_the_gate_does_not_cover_is_untouched() {
+        let (labels, meta) = custom(&["my-gateway"]);
+        let rows = vec![
+            noted(LISTING, priced("my-gateway", "trusted", true)),
+            noted(PORTKEY, priced("my-gateway", "from-portkey", true)),
+            unpriced("my-gateway", "never-priced"),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(models_of(&groups, "my-gateway").len(), 3);
+    }
+
+    #[test]
+    fn a_builtin_provider_is_never_gated() {
+        let (labels, meta) = gated(&["together"]);
+        let rows = vec![
+            noted(PORTKEY, priced("openai", "gpt-4o", true)),
+            noted(LISTING, priced("together", "trusted", true)),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(models_of(&groups, "openai"), vec!["gpt-4o"]);
+    }
+
+    /// Fireworks serves `accounts/fireworks/models/x`, and the shipped correction is keyed `x`.
+    #[test]
+    fn a_served_resource_name_is_admitted_by_a_trusted_price_on_its_plain_name() {
+        let (labels, meta) = gated(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "accounts/fireworks/models/gpt-oss-120b"),
+            unpriced("fire", "accounts/fireworks/models/priced-by-size"),
+            noted(CORRECTION, priced("fire", "gpt-oss-120b", false)),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(
+            models_of(&groups, "fire"),
+            vec!["accounts/fireworks/models/gpt-oss-120b"]
+        );
+        let entry = entry_of(&groups, "fire", "accounts/fireworks/models/gpt-oss-120b");
+        assert!(
+            entry.pricing_available,
+            "it still shows the price it is billed at"
+        );
+    }
+
+    /// The gate hides a model; it does not invent one. A trusted price for a model the endpoint
+    /// does not serve is still not offered.
+    #[test]
+    fn a_trusted_price_for_a_model_the_provider_does_not_serve_is_still_not_offered() {
+        let (labels, meta) = gated(&["together"]);
+        let rows = vec![
+            noted(LISTING, priced("together", "served", true)),
+            noted(CORRECTION, priced("together", "retired", false)),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(models_of(&groups, "together"), vec!["served"]);
+    }
+
+    /// A price a trusted source stated but that could not be real is not trusted.
+    #[test]
+    fn a_trusted_price_with_a_cached_rate_above_its_input_rate_is_hidden() {
+        let (labels, meta) = gated(&["together"]);
+        let impossible = PricingRow {
+            cache_read_price_per_1m: Some(Decimal::new(5, 0)),
+            ..noted(LISTING, priced("together", "impossible", true))
+        };
+        let rows = vec![impossible, noted(LISTING, priced("together", "sane", true))];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(models_of(&groups, "together"), vec!["sane"]);
     }
 }

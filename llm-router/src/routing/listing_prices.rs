@@ -101,11 +101,17 @@ impl Listed {
 
 /// Together's list answers `pricing.input` / `pricing.output` in USD per 1M tokens, plus
 /// `pricing.cached_input` on the models that have a cached tier. Only token-billed model
-/// types are read: its image, video and audio entries price per unit.
+/// types are read — chat and embedding models: its image, video and audio entries price per
+/// unit.
 fn together_prices(body: &Value) -> HashMap<String, ModelPrices> {
     model_entries(body)
         .iter()
-        .filter(|m| matches!(string(m, "type"), Some("chat" | "language" | "code")))
+        .filter(|m| {
+            matches!(
+                string(m, "type"),
+                Some("chat" | "language" | "code" | "embedding")
+            )
+        })
         .filter_map(|m| {
             let pricing = m.get("pricing")?;
             let listed = Listed {
@@ -251,16 +257,20 @@ mod tests {
             !listed.contains_key("black-forest-labs/FLUX.1-kontext-pro"),
             "billed per image"
         );
-        assert!(
-            !listed.contains_key("BAAI/bge-base-en-v1.5"),
-            "not a chat model"
-        );
         // A model with a free output is still priced.
         assert_eq!(
             listed["together/Tev1-4B-experimental"],
             prices(0.042, 0.0, None)
         );
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
+    }
+
+    #[test]
+    fn together_prices_an_embedding_model_as_the_list_states_it() {
+        assert_eq!(
+            together_prices(&together_list())["BAAI/bge-base-en-v1.5"],
+            prices(0.008, 0.008, None)
+        );
     }
 
     #[test]
