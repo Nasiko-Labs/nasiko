@@ -1859,11 +1859,7 @@ impl ObservabilityService {
             .await?;
 
         let mut cost = CostBreakdown::default();
-        let mut seen_spans = HashSet::new();
-        for span in &trace.spans {
-            if !seen_spans.insert(&span.span_id) {
-                continue;
-            }
+        for span in trace.counted_spans() {
             let u = extract_usage_attrs(&span.attributes);
             if u.is_empty() {
                 continue;

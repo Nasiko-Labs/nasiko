@@ -206,6 +206,86 @@ fn router_span_supersedes_the_agents_copy_of_the_same_call() {
     );
 }
 
+/// The shape the translator really produces: its httpx instrumentation puts a `POST`
+/// span, with no usage, between the agent's LLM span and the control plane's.
+fn agent_call_through_http_client_span() -> Vec<Span> {
+    let mut agent = gen_ai_span("llm", "gpt-4o-mini", 300, 150);
+    agent.service_name = "translator".to_owned();
+    let mut client = make_span("post", "translator");
+    client.parent_span_id = Some("llm".to_owned());
+    let mut http = make_span("req", "nasiko-cp");
+    http.parent_span_id = Some("post".to_owned());
+    vec![
+        agent,
+        client,
+        http,
+        router_span("chat", "req", "openai/gpt-oss-120b", 300, 150),
+    ]
+}
+
+#[test]
+fn router_span_supersedes_the_agents_copy_across_an_http_client_span() {
+    let trace = make_trace(agent_call_through_http_client_span());
+
+    let (input, output, model) = trace.token_totals();
+    assert_eq!((input, output), (300, 150), "the call is counted once");
+    assert_eq!(model.as_deref(), Some("openai/gpt-oss-120b"));
+    let links = link_router_spans(&trace.spans);
+    assert!(
+        links.excluded.contains("llm"),
+        "the agent's LLM span is the duplicate"
+    );
+    assert!(!links.excluded.contains("chat"), "the router's span stands");
+    assert_eq!(links.attributed.get("chat"), Some(&"translator"));
+}
+
+#[test]
+fn counted_spans_leave_out_the_agents_copy_across_an_http_client_span() {
+    let trace = make_trace(agent_call_through_http_client_span());
+
+    let ids: Vec<&str> = trace
+        .counted_spans()
+        .iter()
+        .map(|span| span.span_id.as_str())
+        .collect();
+    assert_eq!(ids, ["post", "req", "chat"]);
+}
+
+#[test]
+fn a_router_span_is_not_paired_with_another_agents_span() {
+    // Agent A's LLM span is an ancestor of agent B's call (A called B through the
+    // control plane), but B's own spans report no usage. Looking past B's
+    // non-usage span must stop at the control plane, not reach A's span: A's call
+    // is a different call and still counts.
+    let mut a_llm = gen_ai_span("a-llm", "gpt-4o-mini", 100, 10);
+    a_llm.service_name = "agent-a".to_owned();
+    let mut proxy = make_span("proxy", "nasiko-cp");
+    proxy.parent_span_id = Some("a-llm".to_owned());
+    let mut b_server = make_span("b-server", "agent-b");
+    b_server.parent_span_id = Some("proxy".to_owned());
+    let mut b_req = make_span("b-req", "nasiko-cp");
+    b_req.parent_span_id = Some("b-server".to_owned());
+    let spans = vec![
+        a_llm,
+        proxy,
+        b_server,
+        b_req,
+        router_span("b-chat", "b-req", "gpt-4o", 440, 67),
+    ];
+
+    let links = link_router_spans(&spans);
+    assert!(
+        !links.excluded.contains("a-llm"),
+        "agent A's own call still counts"
+    );
+    assert_eq!(
+        links.attributed.get("b-chat"),
+        Some(&"agent-b"),
+        "attributed to the agent it served, which reports no usage of its own"
+    );
+    assert_eq!(make_trace(spans).token_totals().0, 540);
+}
+
 #[test]
 fn an_unmatched_router_span_is_dropped_rather_than_double_counted() {
     // Nothing above it from another service (the agent propagated the context

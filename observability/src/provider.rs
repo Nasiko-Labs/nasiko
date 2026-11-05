@@ -572,11 +572,7 @@ impl TempoLokiProvider {
     /// aggregates — the two must agree, and nothing but a test enforces that.
     pub async fn trace_cost(&self, trace: &TraceDetails) -> CostBreakdown {
         let mut cost = CostBreakdown::default();
-        let mut seen = HashSet::new();
-        for span in &trace.spans {
-            if !seen.insert(&span.span_id) {
-                continue;
-            }
+        for span in trace.counted_spans() {
             let u = extract_usage_attrs(&span.attributes);
             if u.is_empty() {
                 continue;
@@ -1735,6 +1731,41 @@ mod tests {
         assert_eq!(cost.cache_read_usd, 0.3);
         assert_eq!(cost.cache_creation_usd, 3.75);
         assert_eq!(cost.total_usd, 21.55);
+    }
+
+    #[tokio::test]
+    async fn trace_cost_counts_a_routed_call_once_across_an_http_client_span() {
+        let provider = TempoLokiProvider::new(
+            "http://tempo.invalid".into(),
+            "http://loki.invalid".into(),
+            std::sync::Arc::new(test_engine()),
+        );
+        // The agent asked for the cheap model and the router served the dear one; its
+        // httpx `POST` span, which reports nothing, sits between the two LLM spans.
+        let mut agent = model_span("llm", None, "gpt-4o-mini", (1_000_000, 0, 0, 0));
+        agent.service_name = "translator".into();
+        let mut client = trace_with_sessions(&[("post", None)]).spans.remove(0);
+        client.parent_span_id = Some("llm".into());
+        client.service_name = "translator".into();
+        let mut http = trace_with_sessions(&[("req", None)]).spans.remove(0);
+        http.parent_span_id = Some("post".into());
+        http.service_name = "nasiko-cp".into();
+        let mut router = model_span("chat", Some("req"), "gpt-4o", (1_000_000, 0, 0, 0));
+        router.service_name = "nasiko-cp".into();
+        router
+            .attributes
+            .insert("gen_ai.agent.id".into(), serde_json::json!("agent-uuid"));
+        let trace = TraceDetails {
+            trace_id: "routed".into(),
+            spans: vec![agent, client, http, router],
+            started_at: None,
+            ended_at: None,
+            duration_ms: None,
+        };
+
+        let cost = provider.trace_cost(&trace).await;
+        assert_eq!(cost.prompt_usd, 2.5, "the router's span alone is priced");
+        assert_eq!(cost.total_usd, 2.5);
     }
 
     #[tokio::test]

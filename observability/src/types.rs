@@ -331,7 +331,9 @@ pub struct RouterSpanLinks<'a> {
 /// The router's span usually sits under the HTTP span for the agent's request,
 /// whose parent is the agent's own LLM span, so the nearest ancestor from a
 /// different service is the calling agent, and that ancestor's usage is the
-/// duplicate.
+/// duplicate. An HTTP-client span of the agent's own (httpx's `POST`) can sit in
+/// between and carry no usage; [`calling_agent_span`] looks past it to the
+/// agent's LLM span.
 ///
 /// Some instrumentation doesn't nest that way: an agent's own legacy
 /// instrumentation (pre-GenAI-semconv spans such as `ChatCompletion`) can
@@ -382,16 +384,7 @@ pub fn link_router_spans(spans: &[Span]) -> RouterSpanLinks<'_> {
         if !is_router_llm_span(span) {
             continue;
         }
-        let mut parent = span.parent_span_id.as_deref();
-        let mut agent = None;
-        while let Some(id) = parent {
-            let Some(ancestor) = by_id.get(id) else { break };
-            if ancestor.service_name != span.service_name && !ancestor.service_name.is_empty() {
-                agent = Some(*ancestor);
-                break;
-            }
-            parent = ancestor.parent_span_id.as_deref();
-        }
+        let mut agent = calling_agent_span(span, &by_id);
         if agent.is_none() {
             agent = find_sibling_duplicate(span, spans);
         }
@@ -432,6 +425,35 @@ pub fn link_router_spans(spans: &[Span]) -> RouterSpanLinks<'_> {
         attributed,
         excluded,
     }
+}
+
+/// The span that records a router span's call on the calling agent's side.
+///
+/// That is the nearest ancestor from another service. When that ancestor reports
+/// no usage itself, the agent's LLM span is further up: an HTTP-client span (the
+/// `POST` httpx emits) sits between an agent's LLM span and the control plane
+/// and carries none. So the walk continues through the same service, never
+/// another, to the nearest span that does, which is the duplicate of the router's
+/// copy. If no span of that service reports usage, the nearest ancestor is
+/// returned anyway: it still names the agent the call is attributed to.
+fn calling_agent_span<'a>(router_span: &Span, by_id: &HashMap<&str, &'a Span>) -> Option<&'a Span> {
+    let nearest = std::iter::successors(parent_span(router_span, by_id), |span| {
+        parent_span(span, by_id)
+    })
+    .find(|ancestor| {
+        ancestor.service_name != router_span.service_name && !ancestor.service_name.is_empty()
+    })?;
+    std::iter::successors(Some(nearest), |span| {
+        parent_span(span, by_id).filter(|parent| parent.service_name == nearest.service_name)
+    })
+    .find(|span| !extract_usage_attrs(&span.attributes).is_empty())
+    .or(Some(nearest))
+}
+
+fn parent_span<'a>(span: &Span, by_id: &HashMap<&str, &'a Span>) -> Option<&'a Span> {
+    span.parent_span_id
+        .as_deref()
+        .and_then(|id| by_id.get(id).copied())
 }
 
 /// The sibling case `link_router_spans` can't reach by walking ancestry: a
@@ -535,6 +557,21 @@ impl TraceDetails {
             },
             model,
         )
+    }
+
+    /// The spans whose usage counts toward this trace: each span id once, leaving out
+    /// the ones [`link_router_spans`] excludes because another span already accounts
+    /// for the same call. Every cost sum over a trace goes through this, so it can
+    /// never disagree with the token totals about which calls were made.
+    pub fn counted_spans(&self) -> Vec<&Span> {
+        let excluded = link_router_spans(&self.spans).excluded;
+        let mut seen = HashSet::new();
+        self.spans
+            .iter()
+            .filter(|span| {
+                seen.insert(span.span_id.as_str()) && !excluded.contains(span.span_id.as_str())
+            })
+            .collect()
     }
 
     /// Per-model four-class token totals, for mixed-model trace reporting.
