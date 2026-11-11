@@ -80,6 +80,8 @@ pub struct FakeRuntime {
     restarted: std::sync::Mutex<Vec<ContainerId>>,
     /// Every `refresh_secrets` call, in order: the container and the env it was given.
     refreshed: std::sync::Mutex<Vec<(ContainerId, std::collections::HashMap<String, String>)>>,
+    /// When set, the next `destroy` waits this long first, once.
+    destroy_delay: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
 /// One `apply_replica_bounds` call: (container, min, max, target).
@@ -101,6 +103,12 @@ impl FakeRuntime {
             .lock()
             .unwrap()
             .insert(format!("{}/{rel_path}", workspace.subpath()), body.to_vec());
+    }
+
+    /// Makes the next `destroy` wait `delay` first, once, so a test can act while it is in flight.
+    #[allow(dead_code)]
+    pub fn delay_next_destroy(&self, delay: std::time::Duration) {
+        *self.destroy_delay.lock().unwrap() = Some(delay);
     }
 
     /// The specs deployed so far, oldest first.
@@ -247,6 +255,10 @@ impl ContainerRuntime for FakeRuntime {
     }
 
     async fn destroy(&self, container_id: &ContainerId) -> RuntimeResult<()> {
+        let delay = self.destroy_delay.lock().unwrap().take();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.containers.lock().unwrap().remove(container_id);
         Ok(())
     }
@@ -414,6 +426,9 @@ pub struct TestServer {
     /// observations (`set_instances`) and drive the hours meter directly.
     #[allow(dead_code)]
     pub runtime: Arc<FakeRuntime>,
+    /// The fake sandbox provider backing harness sessions.
+    #[allow(dead_code)]
+    pub sandbox: Arc<nasiko_runtime::sandbox_fake::FakeSandboxProvider>,
     /// Clone of the running server's `AppState::flow_events` — lets a test
     /// subscribe to a flow's `FlowEventBus` channel directly and assert on
     /// what actually got published (or didn't), rather than only on the HTTP
@@ -459,7 +474,23 @@ impl TestServer {
     #[allow(dead_code)]
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
         let fake_runtime = Arc::new(FakeRuntime::default());
-        Self::start_with_runtime_and_handle(configure, fake_runtime.clone(), fake_runtime).await
+        Self::start_with_runtime_and_handle(configure, fake_runtime.clone(), fake_runtime, None)
+            .await
+    }
+
+    /// Same as [`start`](Self::start), with `agent_wake` installed on the app's `AppState`.
+    #[allow(dead_code)]
+    pub async fn start_with_agent_wake(
+        agent_wake: Arc<dyn nasiko_server::agent_wake::AgentWake>,
+    ) -> Self {
+        let fake_runtime = Arc::new(FakeRuntime::default());
+        Self::start_with_runtime_and_handle(
+            |_| {},
+            fake_runtime.clone(),
+            fake_runtime,
+            Some(agent_wake),
+        )
+        .await
     }
 
     /// Same as [`start_with`](Self::start_with), but lets the caller supply a
@@ -475,8 +506,13 @@ impl TestServer {
         configure: impl FnOnce(&mut Config),
         runtime: Arc<dyn ContainerRuntime>,
     ) -> Self {
-        Self::start_with_runtime_and_handle(configure, runtime, Arc::new(FakeRuntime::default()))
-            .await
+        Self::start_with_runtime_and_handle(
+            configure,
+            runtime,
+            Arc::new(FakeRuntime::default()),
+            None,
+        )
+        .await
     }
 
     /// Like [`start_with_runtime`](Self::start_with_runtime), but binds `0.0.0.0`
@@ -536,8 +572,21 @@ impl TestServer {
         let oci_storage: Arc<dyn nasiko_runtime::BlobStore> = Arc::new(
             nasiko_oci::storage::S3Storage::from_env(config.oci_storage_bucket.clone()).await,
         );
-        let state =
-            AppState::from_config_with_db(config, auth, runtime, oci_storage, db.clone()).await;
+        let sandbox = Arc::new(nasiko_runtime::sandbox_fake::FakeSandboxProvider::default());
+        let agent_scaling = Arc::new(nasiko_server::agent_scaling::SingleReplica::new(
+            runtime.clone(),
+            db.clone(),
+        ));
+        let state = AppState::from_config_with_sandbox(
+            config,
+            auth,
+            runtime,
+            oci_storage,
+            db.clone(),
+            agent_scaling,
+            sandbox.clone(),
+        )
+        .await;
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -553,6 +602,7 @@ impl TestServer {
             client: reqwest::Client::new(),
             db: db.clone(),
             runtime: Arc::new(FakeRuntime::default()),
+            sandbox,
             flow_events,
             genai_metrics,
             state: handle_state,
@@ -570,6 +620,7 @@ impl TestServer {
         configure: impl FnOnce(&mut Config),
         runtime: Arc<dyn ContainerRuntime>,
         fake_handle: Arc<FakeRuntime>,
+        agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
     ) -> Self {
         let pg_admin = pg_admin_url();
         let db_name = format!("nasiko_test_{}", Uuid::new_v4().simple());
@@ -614,8 +665,24 @@ impl TestServer {
         let oci_storage: Arc<dyn nasiko_runtime::BlobStore> = Arc::new(
             nasiko_oci::storage::S3Storage::from_env(config.oci_storage_bucket.clone()).await,
         );
-        let state =
-            AppState::from_config_with_db(config, auth, runtime, oci_storage, db.clone()).await;
+        let sandbox = Arc::new(nasiko_runtime::sandbox_fake::FakeSandboxProvider::default());
+        let agent_scaling = Arc::new(nasiko_server::agent_scaling::SingleReplica::new(
+            runtime.clone(),
+            db.clone(),
+        ));
+        let state = AppState::from_config_with_sandbox(
+            config,
+            auth,
+            runtime,
+            oci_storage,
+            db.clone(),
+            agent_scaling,
+            sandbox.clone(),
+        )
+        .await;
+        if let Some(agent_wake) = agent_wake {
+            state.agent_wake.install(agent_wake);
+        }
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -636,6 +703,7 @@ impl TestServer {
             client: reqwest::Client::new(),
             db: db.clone(),
             runtime: fake_handle,
+            sandbox,
             flow_events,
             genai_metrics,
             state: handle_state,
@@ -716,6 +784,10 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         agent_jwt_algorithm: "HS256".into(),
         injection_proxy_token: String::new(),
         seed_agents: None,
+        tiering_enabled: false,
+        tiering_interval_secs: 86400,
+        cold_path: String::new(),
+        agent_platform_key_fallback: true,
         openai_api_key: None,
         openai_base_url: None,
         openai_model: "gpt-4o".into(),
@@ -759,10 +831,18 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         coding_agent_idle_ttl_secs: 0,
         coding_agent_turn_lease_secs: 60,
         coding_agent_lease_heartbeat_secs: 20,
+        sandbox_provider: nasiko_config::SandboxProviderSetting::Docker,
+        build_sandbox_smoke: nasiko_config::BuildSandboxSmoke::Off,
+        session_idle_grace_secs: 120,
+        session_cpu_quiescent_millicores: 20,
+        session_reaper_interval_secs: 30,
+        agent_open_task_max_age_secs: 3600,
+        harness_image_prefix: "nasiko/harness-".to_string(),
         hitl_lost_task_retries: 3,
         agent_state_ttl_days: 7,
         agent_state_max_body_bytes: 1_048_576,
         agent_state_rate_limit_per_minute: 600,
+        agent_peer_call_rate_limit_per_minute: 300,
         agent_state_list_bytes_budget: 8 * 1024 * 1024,
         github_client_id: None,
         github_client_secret: None,
@@ -792,8 +872,9 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         oci_registry_host: None,
         container_hours_poll_secs: 0, // disabled so the background loop never races tests driving reconcile_once directly
         trace_usage_sync_secs: 0,
-        trace_usage_overlap_secs: 600,
-        trace_usage_batch_size: 50,
+        trace_usage_overlap_secs: 180,
+        trace_usage_max_window_secs: 600,
+        trace_usage_batch_size: 8,
         git_clone_allowed_hosts: vec![
             "github.com".to_owned(),
             "gitlab.com".to_owned(),
@@ -801,6 +882,9 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         ],
         registry_import_allowed_hosts: vec![],
         cors_allowed_origins: vec![],
+        // Tests register agents at loopback mock servers. The SSRF guard's own
+        // test (`agent_url_ssrf`) turns this off.
+        agent_allow_private_urls: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
         oidc_client_secret: None,
@@ -847,6 +931,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         agent_max_replicas: 1,
         // Serial builds in tests: several suites seed build_jobs rows and assert
         // on them, and a concurrent worker would make those assertions racy.
+        database_max_connections: 10,
         build_concurrency: 1,
         // Serial MAF runs in tests, for the same reason as build_concurrency above.
         maf_worker_concurrency: 1,
@@ -856,6 +941,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         agent_memory_init_image: "alpine:3.21".to_string(),
         mcp_toolcount_ttl_seconds: 3600,
         seed_toolkits: vec![],
+        seed_connectors: String::new(),
         mcp_tool_search_mode: "".to_string(),
         mcp_tool_search_tool_limit: 0,
         app_base_url: "".to_string(),
@@ -956,8 +1042,8 @@ pub async fn open_flow(
 ) -> (String, String) {
     let flow_id = uuid::Uuid::new_v4().simple().to_string();
     sqlx::query(
-        "INSERT INTO flows (flow_id, user_id, root_agent_id, status, metadata)
-         VALUES ($1, $2, $3, 'running', '{}'::jsonb)",
+        "INSERT INTO flows (flow_id, user_id, root_agent_id, status, metadata, session_id)
+         VALUES ($1, $2, $3, 'running', '{}'::jsonb, $1)",
     )
     .bind(&flow_id)
     .bind(user_id)

@@ -40,24 +40,9 @@ async fn generate_title(
     user_id: Uuid,
     prompt: &str,
 ) -> Result<String, ProviderError> {
-    // A user's saved OpenAI key is spent directly; otherwise the platform call goes
-    // through the in-process router, which picks the provider and records usage.
-    let provider = match nasiko_orchestrator::user_key::saved_openai_key(&state.db, user_id).await {
-        Some(key) => {
-            nasiko_orchestrator::providers::LLMProvider::from_env(state.http_client.clone())
-                .with_api_key(key)
-        }
-        None => nasiko_orchestrator::providers::LLMProvider::from_env(state.http_client.clone())
-            .with_backend(
-                std::sync::Arc::clone(&state.llm_backend),
-                nasiko_orchestrator::llm_backend::LlmCallContext {
-                    user_id,
-                    component: nasiko_orchestrator::llm_backend::PlatformComponent::Titling
-                        .to_string(),
-                    session_id: None,
-                },
-            ),
-    };
+    let provider =
+        nasiko_orchestrator::user_key::llm_provider(&state.db, state.http_client.clone(), user_id)
+            .await;
 
     let request = ChatCompletionRequest {
         // Reuse the cheap task model already configured for capability
@@ -94,7 +79,7 @@ async fn generate_title(
         ],
         stream: false,
         temperature: Some(0.2),
-        max_tokens: Some(1024),
+        max_tokens: Some(16),
         response_format: None,
         stream_options: None,
     };

@@ -82,7 +82,7 @@ async fn authenticate_agent(
         }
     };
     // Charged as soon as the caller is known, before the flow and user lookups it would cost.
-    if let Err(retry_after) = limiter.check(&format!("agent:{caller}")).await {
+    if let Err(retry_after) = limiter.check(&format!("agent:{caller}")) {
         return Err(crate::rate_limit::too_many_requests_after(retry_after));
     }
     // 403 unless the traceparent names a live flow this agent participates in.
@@ -108,8 +108,6 @@ async fn user_claims(state: &AppState, user_id: Uuid) -> Result<Claims, Response
         sub: user_id.to_string(),
         username,
         is_superuser,
-        // An agent acting for its flow's user is never a paired phone.
-        device_id: None,
     })
 }
 

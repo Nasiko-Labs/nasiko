@@ -41,7 +41,12 @@ const PUBLIC = {
     // finds its chat past the rail's loaded pages.
     'recorded',
     'sessionLookup',
+    // Home's try-a-run card sends one real turn to the agent it offers.
+    'runOnce',
   ],
+  // The onboarding guide's Coding harnesses step shows the CLI installer the CLI guide does.
+  // Every guide that hands out the CLI connects it to this server first (`commands`).
+  cli: ['copy', 'commands'],
   deploy: [
     'AgentBuildsTab',
     'components/DeployAgentButton',
@@ -74,7 +79,7 @@ const PUBLIC = {
   // The home's last change links a marker on the hub inside the hub's default window (PR2b).
   hub: ['components/HubTimeline', 'events', 'search'],
   // The agent hub's Tools card counts connectors and blocked tools (plans/feat-agent-centric.md PR1c).
-  mcp: ['components/AgentMcpTab', 'api'],
+  mcp: ['components/AgentMcpTab', 'components/SharedMcpTab', 'api'],
   narrative: ['tokenops', 'trace', 'harness', 'overview', 'flows', 'agentHub', 'home'],
   onboarding: ['api', 'GuideCard', 'GuideHost', 'index', 'logic', 'types'],
   // The product tour (shared/features/src/tour): the shell's `_app` route mounts its host.
@@ -103,8 +108,20 @@ const PUBLIC = {
     'components/NeedsYou',
     'components/FirstRun',
     'components/SetupGuide',
+    // EE's Budget burn panel draws the Overview's quiet card when nothing is spent.
+    'components/Card',
   ],
-  observability: ['StateCard', 'tuning', 'types', 'spans', 'copy', 'sessions', 'limiter'],
+  // Agents word a 503 with `unconfigured` too, so only the missing trace store reads as a missing TEMPO_URL.
+  observability: [
+    'StateCard',
+    'tuning',
+    'types',
+    'spans',
+    'copy',
+    'sessions',
+    'limiter',
+    'unconfigured',
+  ],
   // Budgets (plans/feat-budget-burn.md eng D1) build their sheet from the router's generic sheet parts.
   router: [
     'components/RoutingCard',
@@ -162,7 +179,8 @@ const PUBLIC = {
   ],
   // The session ledger (PR1b) shares the session pages' breadcrumb.
   trace: ['api', 'Waterfall', 'Crumbs'],
-  workflows: [],
+  // The Overview's setup steps ask whether any workflow exists (the list page's own query).
+  workflows: ['api'],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */

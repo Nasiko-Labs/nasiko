@@ -17,7 +17,7 @@ import {
 } from '@nasiko/ui/primitives/table'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
-import { displayStatus, isExternal, isHarness } from '../status'
+import { displayStatus, isHarness } from '../status'
 import { ROW_SKILLS } from '../tuning'
 import type { AgentCard } from './AgentCard'
 import { AgentMark, StatusBadge } from './bits'
@@ -112,10 +112,7 @@ export const AgentTableRow = memo(function AgentTableRow({
       </TableCell>
       <TableCell>
         {harness ? null : (
-          <StatusBadge
-            display={displayStatus(agent.status, false, isExternal(agent))}
-            raw={agent.status}
-          />
+          <StatusBadge display={displayStatus(agent.status, false)} raw={agent.status} />
         )}
       </TableCell>
       <TableCell className={cn(WIDE, 'max-w-0 text-muted-foreground')}>

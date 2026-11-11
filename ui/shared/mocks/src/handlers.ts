@@ -116,6 +116,7 @@ import {
   type DeployState,
   type MockBuild,
 } from './deploy'
+import { composioHandlers, resetComposioMock } from './composio'
 import { buildMcpState, mcpHandlers, type McpState } from './mcp'
 import { optimizationHandlers, resetOptimizationMock } from './optimization'
 import { buildWorkflowsState, workflowHandlers, type WorkflowsState } from './workflows'
@@ -129,6 +130,8 @@ import {
 } from './codingAgents'
 import { checkZip, MAX_ZIP_BYTES } from '@nasiko/features/deploy/zipcheck'
 import { nameProblem } from '@nasiko/features/deploy/name'
+import { readDone, type TryRunKind } from '@nasiko/features/overview/tryRun'
+import { tryRunAgent, tryRunSavings, tryRunTraces } from './tryRun'
 import { parseVersion } from '@nasiko/features/deploy/version'
 import { DEFAULT_REGISTRY, parseReference } from '@nasiko/features/deploy/registry'
 import type { BuildStatus, UploadPipelineStatus } from '@nasiko/features/deploy/types'
@@ -139,7 +142,10 @@ import { PERSONAS, type Persona } from '@nasiko/features/onboarding/types'
 
 // Built on first use, so mock mode doesn't block first paint on seed generation.
 let seed: Seed | null = null
-const getSeed = (): Seed => (seed ??= generateSeed())
+const getSeed = (): Seed => {
+  const base = (seed ??= generateSeed())
+  return hasVariant('try-run') ? tryRunSeed(base) : base
+}
 let nowFn: () => number = () => Date.now()
 let loggedIn = true
 /** Browser mock only: remembers sign-in across reloads, like the server's cookie (QA ISSUE-003). */
@@ -229,6 +235,8 @@ const PAGE_VARIANTS: readonly string[] = [
   ...BUDGETS_PAGE_VARIANTS,
   ...AGENTS_ONBOARDING_VARIANTS,
   'village-unlimited',
+  'overview-bare',
+  'try-run',
 ]
 
 /**
@@ -252,6 +260,8 @@ export const MOCK_VARIANTS = [
   'usage-500',
   'all-unpriced',
   'no-activity',
+  // No coding harness connected at all (no registrations, no sessions): Home's harness preview (2026-11-06).
+  'no-harnesses',
   // TokenOps: no spend in the last two months (its first-run state); `?mock=no-spend,desktop-running` is that state
   // while coding agents sync, when the page shows the loading state instead.
   'no-spend',
@@ -317,8 +327,14 @@ export const MOCK_VARIANTS = [
   // the page builds its smaller map), or a quiet estate with no problems (the healthy state).
   'overview-absent',
   'overview-quiet',
+  // Overview: agents deployed and nothing else yet (the village's and the Map's empty states). Combines with others
+  // (`?mock=onboarding-done,overview-bare,no-spend`), so it is a page variant.
+  'overview-bare',
   // The village on a paid plan (plans/feat-village-overview.md V17): every plot a district has is open.
   'village-unlimited',
+  // Home's try-a-run card (mocks/tryRun.ts): a workspace with no activity until the card's simulated runs, each of
+  // which then shows in the spend, token and savings reads. Combines: `?mock=onboarding-done,try-run`.
+  'try-run',
   ...CHAT_PAGE_VARIANTS,
   ...ROUTER_PAGE_VARIANTS,
   ...BUDGETS_PAGE_VARIANTS,
@@ -367,8 +383,10 @@ let fixedPageVariants = new Set<string>()
 
 // Harnesses: its own seed (T1) and the viewer persona (`?as=<seed-username>`, mock only).
 let harnessSeed: HarnessSeed | null = null
-const getHarnessSeed = (): HarnessSeed =>
-  (harnessSeed ??= generateHarnessSeed({ anchor: new Date(nowFn()) }))
+const getHarnessSeed = (): HarnessSeed => {
+  const base = (harnessSeed ??= generateHarnessSeed({ anchor: new Date(nowFn()) }))
+  return hasVariant('try-run') ? freshHarnessSeed(base) : base
+}
 let fixedPersona: string | null = null
 let personaLocked = false
 
@@ -424,17 +442,25 @@ function onboardingSeed(base: HarnessSeed): HarnessSeed {
 const variantSeeds = new Map<string, HarnessSeed>()
 function harnessData(): HarnessSeed {
   const base = onboardingSeed(getHarnessSeed())
-  const v = variant()
-  if (v !== 'all-unpriced' && v !== 'no-activity') return base
+  // `no-activity` and `no-harnesses` combine with `no-spend` (`?mock=no-spend,no-activity`): the Overview with nothing
+  // at all to show.
+  const v = hasVariant('no-harnesses')
+    ? 'no-harnesses'
+    : hasVariant('no-activity')
+      ? 'no-activity'
+      : variant()
+  if (v !== 'all-unpriced' && v !== 'no-activity' && v !== 'no-harnesses') return base
   const hit = variantSeeds.get(v)
   if (hit && hit.anchor === base.anchor) return hit
   const next =
-    v === 'no-activity'
-      ? { ...base, sessions: [] }
-      : {
-          ...base,
-          sessions: base.sessions.map((x) => ({ ...x, unpriced_turns: x.turns, cost_usd: 0 })),
-        }
+    v === 'no-harnesses'
+      ? { ...base, agents: [], sessions: [] }
+      : v === 'no-activity'
+        ? { ...base, sessions: [] }
+        : {
+            ...base,
+            sessions: base.sessions.map((x) => ({ ...x, unpriced_turns: x.turns, cost_usd: 0 })),
+          }
   variantSeeds.set(v, next)
   return next
 }
@@ -466,8 +492,42 @@ const getFinopsSeed = (): Seed => {
   const hs = getHarnessSeed()
   if (!finops || finops.seed !== base || finops.hs !== hs)
     finops = { seed: base, hs, merged: withHarnessTurns(base, hs) }
-  if (variant() === 'no-spend') return (finops.empty ??= { ...finops.merged, traces: [] })
+  if (hasVariant('no-spend')) return (finops.empty ??= { ...finops.merged, traces: [] })
   return finops.merged
+}
+/** When this mock first saw each try-a-run run done: its trace's time, kept so a refresh never moves it. */
+let tryRunAt: Partial<Record<TryRunKind, number>> = {}
+let tryRunMemo: { base: Seed; key: string; seed: Seed } | null = null
+const tryRunDone = () => readDone(viewer().id)
+/**
+ * The `try-run` workspace (mocks/tryRun.ts): a user who just finished setup, so the fleet is the one agent they picked
+ * and its activity is only the try-a-run card's runs. Memoised per base seed and set of runs, so reads agree.
+ */
+function tryRunSeed(base: Seed): Seed {
+  const done = tryRunDone()
+  for (const k of done) tryRunAt[k] ??= nowFn()
+  const key = done.join()
+  if (tryRunMemo?.base !== base || tryRunMemo.key !== key) {
+    const agent = tryRunAgent(base)
+    tryRunMemo = {
+      base,
+      key,
+      seed: {
+        ...base,
+        agents: agent ? [agent] : [],
+        traces: tryRunTraces(base, done, tryRunAt),
+        sessions: base.sessions.filter((x) => x.agent_id === agent?.id),
+      },
+    }
+  }
+  return tryRunMemo.seed
+}
+/** No coding harnesses yet in the `try-run` workspace: its users stay (the viewer is one), their harnesses don't. */
+let tryRunHarness: { base: HarnessSeed; seed: HarnessSeed } | null = null
+function freshHarnessSeed(base: HarnessSeed): HarnessSeed {
+  if (tryRunHarness?.base !== base)
+    tryRunHarness = { base, seed: { ...base, agents: [], sessions: [] } }
+  return tryRunHarness.seed
 }
 // Deploy: builds and uploads derived from the agents state, rebuilt with it (plans/feat-deploy.md §9).
 let deployState: DeployState | null = null
@@ -510,11 +570,11 @@ export const mcpMockState = (): McpState => getMcp()
 let workflowsState: WorkflowsState | null = null
 let workflowsKey = ''
 function getWorkflows(): WorkflowsState {
-  const key = String(hasVariant('workflows-empty'))
+  // A workspace fresh from setup (`try-run`) has no workflows yet, and none of the seed agents they'd call.
+  const empty = hasVariant('workflows-empty') || hasVariant('try-run')
+  const key = String(empty)
   if (!workflowsState || workflowsKey !== key) {
-    workflowsState = buildWorkflowsState(getAgents(), getSeed(), ADMIN_ID, nowFn(), {
-      empty: hasVariant('workflows-empty'),
-    })
+    workflowsState = buildWorkflowsState(getAgents(), getSeed(), ADMIN_ID, nowFn(), { empty })
     workflowsKey = key
   }
   return workflowsState
@@ -611,6 +671,7 @@ export function resetAgentsMock() {
   workflowsState = null
   flowsState = null
   settingsRow = null
+  resetComposioMock()
   secretValues = new Map()
   mockPassword = null
   onboardingRow = ONBOARDED
@@ -619,6 +680,9 @@ export function resetAgentsMock() {
   resetOptimizationMock()
   resetChatMock()
   resetOverviewMock()
+  tryRunAt = {}
+  tryRunMemo = null
+  tryRunHarness = null
   // The chat knobs tests can turn (v1c DX3).
   fixedSuperuser = null
   fixedPageVariants = new Set()
@@ -750,6 +814,7 @@ function recordedSessionRow(r: ChatSessionRow, agentName: string): SessionSummar
     num_traces: turns || null,
     status: turns ? 'ok' : null,
     failed_flows: 0,
+    flow_count: 0,
     start_time: r.created_at,
     end_time: end,
     duration_ms: turns ? Date.parse(end) - Date.parse(r.created_at) : null,
@@ -1165,6 +1230,17 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       const a = managed(String(prm.id))
       return a instanceof Response ? a : HttpResponse.json(a.secrets)
     }),
+    // agent_secrets.rs list_inherited_secrets: the owner's user-secret names, marked where the agent has its own.
+    http.get('/api/agents/:id/secrets/inherited', ({ params: prm }) => {
+      const a = managed(String(prm.id))
+      if (a instanceof Response) return a
+      return HttpResponse.json(
+        listSecrets(getRouter(), a.owner_id).map((s) => ({
+          name: s.name,
+          overridden: a.secrets.some((x) => x.name === s.name),
+        })),
+      )
+    }),
     http.post('/api/agents/:id/secrets', async ({ params: prm, request }) => {
       const a = managed(String(prm.id))
       if (a instanceof Response) return a
@@ -1472,7 +1548,38 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       respond(() => {
         // savings.rs `coverage`: counted over every live agent (no ACL), from the agents mock, so the Optimization
         // page's Mechanisms counts follow the same switches as its other blocks. The rest is the fixed sample.
-        const s = savings()
+        const demo = hasVariant('try-run')
+        const s = demo ? tryRunSavings(savings(), getSeed(), tryRunDone()) : savings()
+        // `no-spend` has no traces, so nothing was optimized and nothing could be: zero, so the Overview's lead card
+        // shows its "Did you know?" instead of the band.
+        if (hasVariant('no-spend'))
+          return {
+            ...s,
+            total: {
+              ...s.total,
+              saved_tokens: 0,
+              saved_input_tokens: 0,
+              saved_output_tokens: 0,
+              saved_cost_usd: 0,
+              actual_tokens: 0,
+              actual_cost_usd: 0,
+              baseline_tokens: 0,
+              baseline_cost_usd: 0,
+              token_reduction_pct: null,
+              cost_reduction_pct: null,
+            },
+            by_program: [],
+            by_agent: [],
+            by_session: [],
+            coverage: {
+              ...s.coverage,
+              calls_in_window: 0,
+              calls_with_any_layer_enabled: 0,
+              optimized_spend_usd: 0,
+              unoptimized_spend_usd: 0,
+              calibrated_pct: null,
+            },
+          }
         const live = getAgents().agents.filter((a) => !a.deleted)
         const comments = (a: (typeof live)[number]) =>
           (a.metadata?.features as Record<string, unknown> | undefined)?.prompt_comments ===
@@ -1481,7 +1588,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         return {
           ...s,
           by_agent: savingsByAgent(
-            [...s.by_agent, ...seedSavingsRows(params(request))],
+            demo ? s.by_agent : [...s.by_agent, ...seedSavingsRows(params(request))],
             params(request),
           ),
           coverage: {
@@ -1866,7 +1973,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
             ...Array.from({ length: SPEND_LIMIT }, (_, i) => ({
               agent_id: null,
               agent_name: null,
-              request_count: 1,
+              traces: 1,
               total_input_tokens: 10,
               total_output_tokens: 5,
               total_tokens: 15 - (i % 5),
@@ -1983,6 +2090,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       )
       return HttpResponse.json(settingsRow)
     }),
+    ...composioHandlers({ loggedIn: () => loggedIn, superuser: () => sessionUser().is_superuser }),
   ],
 }
 
@@ -2299,8 +2407,10 @@ const chatCtx: ChatMockContext = {
     )
     return h ? { id: h.id, name: h.name } : null
   },
+  // The chat page's variants, and the `try-run` workspace (no seeded chats).
   hasVariant: (v) =>
-    (CHAT_PAGE_VARIANTS as readonly string[]).includes(v) && hasVariant(v as MockVariant),
+    ([...CHAT_PAGE_VARIANTS, 'try-run'] as readonly string[]).includes(v) &&
+    hasVariant(v as MockVariant),
   superuser,
 }
 handlerGroups.chat = chatHandlers(chatCtx)
@@ -2312,6 +2422,7 @@ handlerGroups.overview = overviewHandlers({
   now: () => nowFn(),
   absent: () => hasVariant('overview-absent'),
   quiet: () => hasVariant('overview-quiet'),
+  bare: () => hasVariant('overview-bare'),
   unlimited: () => hasVariant('village-unlimited'),
   agents: () => getAgents().agents,
   harness: harnessData,
@@ -2765,6 +2876,8 @@ export const mockCtx = {
   variant,
   superuser,
   viewer,
+  /** Who /api/me says is signed in (an edition may pin it): the `sub` a self-only route compares against. */
+  sessionUser,
   harnessSeed: getHarnessSeed,
   /** The harness seed as the current variant changes it (`all-unpriced`, `no-activity`). */
   harnessData,

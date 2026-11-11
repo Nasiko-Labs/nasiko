@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import {
   createMemoryHistory,
   createRootRoute,
@@ -10,8 +10,6 @@ import { http, HttpResponse } from 'msw'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { recordRequestBodies, server } from '@nasiko/testing/setup'
 import { agentKeys } from '@nasiko/features/agents/api'
-import { routerKeys } from '@nasiko/features/router/api'
-import { clearSeededDeploys, setSeededDeploy } from '@nasiko/features/onboarding/api'
 import { TryAgentRun } from './components/TryAgentRun'
 import { copy } from './copy'
 import {
@@ -125,20 +123,16 @@ function renderCard(opts: { deployed?: boolean; onRan?: () => void } = {}) {
     routeTree: rootRoute,
     history: createMemoryHistory({ initialEntries: ['/'] }),
   })
-  render(
+  return render(
     <QueryClientProvider client={qc}>
       <RouterProvider router={router} />
     </QueryClientProvider>,
   )
-  return qc
 }
 
 describe('TryAgentRun', () => {
   beforeEach(() => stubChat())
-  afterEach(() => {
-    vi.restoreAllMocks()
-    clearSeededDeploys()
-  })
+  afterEach(() => vi.restoreAllMocks())
 
   it('runs the agent for real, shows what it cost, then runs it again with Token optimization on', async () => {
     const runs = [
@@ -219,27 +213,11 @@ describe('TryAgentRun', () => {
     )
     renderCard()
     fireEvent.click(await screen.findByRole('button', { name: t.baseline }))
-    // The server's reason, not the status and raw body (NAS-1624).
-    expect(await screen.findByText(/The run didn't finish: agent unavailable/)).toBeInTheDocument()
+    expect(
+      await screen.findByText(/The run didn't finish: 502 agent unavailable/),
+    ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: t.retry })).toBeEnabled()
     expect(readDone('u1')).toEqual([])
-  })
-
-  it('says the JSON-RPC reason of a refused run, never the raw JSON', async () => {
-    server.use(
-      http.post('*/api/orchestrator/a2a', () =>
-        HttpResponse.json(
-          { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'OPENAI_API_KEY not set' } },
-          { status: 500 },
-        ),
-      ),
-    )
-    renderCard()
-    fireEvent.click(await screen.findByRole('button', { name: t.baseline }))
-    expect(
-      await screen.findByText(/The run didn't finish: OPENAI_API_KEY not set/),
-    ).toBeInTheDocument()
-    expect(screen.queryByText(/jsonrpc/)).not.toBeInTheDocument()
   })
 
   it('waits for the agent to be deployed', async () => {
@@ -248,65 +226,12 @@ describe('TryAgentRun', () => {
     expect(screen.getByRole('button', { name: t.baseline })).toBeDisabled()
   })
 
-  it('says its agent is deploying until the Setup guide deploy runs, then offers the run (NAS-1450)', async () => {
-    const title = 'Meeting Notes Processor'
-    setSeededDeploy(TRY_RUN_AGENT, { phase: 'deploying', title, startedAt: Date.now() })
-    // The row exists seconds into the import, minutes before the agent can run.
-    renderCard()
-    expect(
-      await screen.findByRole('heading', { name: t.deployingTitle(TRY_RUN_AGENT) }),
-    ).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: t.deploying })).toBeDisabled()
-    expect(screen.getByText(t.deployingHint)).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: t.baseline })).toBeNull()
-    act(() => setSeededDeploy(TRY_RUN_AGENT, { phase: 'running', title, agentId: AGENT_ID }))
-    expect(await screen.findByRole('button', { name: t.baseline })).toBeEnabled()
-    expect(screen.getByRole('heading', { name: t.title(TRY_RUN_AGENT) })).toBeInTheDocument()
-  })
-
-  it('says why the Setup guide could not deploy its agent (NAS-1450)', async () => {
-    setSeededDeploy(TRY_RUN_AGENT, {
-      phase: 'failed',
-      title: 'Meeting Notes Processor',
-      reason: 'cannot reach registry',
-    })
-    renderCard({ deployed: false })
-    expect(
-      await screen.findByText(t.deployFailed(TRY_RUN_AGENT, 'cannot reach registry')),
-    ).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: t.openAgents })).toHaveAttribute('href', '/agents')
-    // Not "deploy it from the Setup guide": that is what just failed.
-    expect(screen.queryByText(t.notDeployed(TRY_RUN_AGENT))).toBeNull()
-  })
-
   it('offers the optimized run after a refresh once the first run is done', async () => {
     writeDone('u1', 'baseline')
     renderCard()
-    // Disabled until the LLM router configs answer.
-    await waitFor(() => expect(screen.getByRole('button', { name: t.optimized })).toBeEnabled())
+    expect(await screen.findByRole('button', { name: t.optimized })).toBeEnabled()
     expect(screen.queryByRole('button', { name: t.baseline })).toBeNull()
     expect(screen.getByText(t.nextStep)).toBeInTheDocument()
-  })
-
-  it('asks for the LLM router before the optimized run, and offers the run once one is set up', async () => {
-    writeDone('u1', 'baseline')
-    server.use(http.get('*/api/llm-configs', () => HttpResponse.json({ data: [] })))
-    const qc = renderCard()
-    expect(await screen.findByText(t.needsRouter)).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: t.setUpRouter })).toHaveAttribute('href', '/router')
-    expect(screen.queryByRole('button', { name: t.optimized })).toBeNull()
-    expect(screen.queryByText(t.nextStep)).toBeNull()
-
-    // A config saved on /router invalidates the list, as the router page's save does.
-    server.use(
-      http.get('*/api/llm-configs', () =>
-        HttpResponse.json({ data: [{ id: 'c1', name: 'default' }] }),
-      ),
-    )
-    await act(() => qc.invalidateQueries({ queryKey: routerKeys.configs }))
-    expect(await screen.findByRole('button', { name: t.optimized })).toBeEnabled()
-    expect(screen.getByText(t.nextStep)).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: t.setUpRouter })).toBeNull()
   })
 
   it('holds Starting your agent until the server answers, then completes', async () => {

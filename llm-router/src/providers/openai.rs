@@ -7,6 +7,9 @@
 //! OpenAI. The bodies are identical across those; only the envelope — URL layout and
 //! credential header — differs, and that lives in [`ProviderDialect`] rather than in a
 //! forked copy of this file.
+//!
+//! With `TOKEN_CACHE_MARKERS` on, the built-in OpenAI provider also keys the prompt cache by
+//! the agent ([`add_cache_key`]); custom endpoints get no key.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -31,6 +34,8 @@ pub struct OpenAiProvider {
     dialect: ProviderDialect,
     /// Tool-array cap this endpoint enforces; `0` = uncapped. See [`fit_tools`].
     max_tools: usize,
+    /// Key the prompt cache by the agent ([`add_cache_key`]).
+    cache_key: bool,
 }
 
 impl OpenAiProvider {
@@ -48,12 +53,19 @@ impl OpenAiProvider {
             // Uncapped unless the composition root says otherwise, so a provider built
             // anywhere else keeps forwarding exactly what the caller sent.
             max_tools: 0,
+            cache_key: false,
         }
     }
 
     /// Cap the tool array this endpoint will accept (`0` = uncapped).
     pub fn with_max_tools(mut self, max_tools: usize) -> Self {
         self.max_tools = max_tools;
+        self
+    }
+
+    /// Key the prompt cache by the agent where the agent set no key (`TOKEN_CACHE_MARKERS`).
+    pub fn with_cache_key(mut self, enabled: bool) -> Self {
+        self.cache_key = enabled;
         self
     }
 
@@ -85,6 +97,52 @@ impl OpenAiProvider {
             retryable: status.as_u16() == 429 || status.is_server_error(),
         }
     }
+}
+
+/// The field an OpenAI request keys its prompt cache with.
+const PROMPT_CACHE_KEY: &str = "prompt_cache_key";
+
+/// Key the prompt cache by the agent unless the agent set its own key. Before GPT-5.6, OpenAI
+/// routes requests with the same key and prefix to the same cache; from GPT-5.6 it needs no
+/// key, so those models get none. OpenAI's docs suggest about 15 requests a minute per key.
+fn add_cache_key(out: &mut ChatRequest, cfg: &ResolvedConfig) {
+    if cfg.agent_id.is_empty()
+        || !routes_by_cache_key(&cfg.model)
+        || out.extra.contains_key(PROMPT_CACHE_KEY)
+    {
+        return;
+    }
+    out.extra
+        .insert(PROMPT_CACHE_KEY.to_string(), json!(cfg.agent_id));
+}
+
+/// Whether OpenAI routes `model` to its cache by `prompt_cache_key`: the models before GPT-5.6,
+/// such as `gpt-4o`, `gpt-4.1`, `gpt-5.5` and the `o` series. `false` for a name it can't read.
+fn routes_by_cache_key(model: &str) -> bool {
+    let model = model.strip_prefix("ft:").unwrap_or(model);
+    let model = model.strip_prefix("chat").unwrap_or(model); // `chatgpt-4o-latest`
+    if let Some(rest) = model.strip_prefix('o') {
+        return rest.starts_with(|c: char| c.is_ascii_digit());
+    }
+    let Some(version) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let major_end = version
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(version.len());
+    let Ok(major) = version[..major_end].parse::<u32>() else {
+        return false;
+    };
+    let minor = version[major_end..]
+        .strip_prefix('.')
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .unwrap_or(0);
+    (major, minor) < (5, 6)
 }
 
 /// The OpenAI `{"error":{"param":…,"code":"unsupported_…"}}` rejection shape: the name
@@ -338,6 +396,11 @@ impl ProviderClient for OpenAiProvider {
                 .insert("max_completion_tokens".to_string(), json!(mt));
         }
         out.stream = Some(false);
+        // OpenAI caches without markers; an Anthropic-SDK agent's `cache_control` is not its API.
+        out.strip_cache_markers();
+        if self.cache_key {
+            add_cache_key(&mut out, cfg);
+        }
         self.apply_tool_budget(&mut out, &cfg.model);
 
         let resp = self
@@ -386,6 +449,10 @@ impl ProviderClient for OpenAiProvider {
             "stream_options".to_string(),
             json!({ "include_usage": true }),
         );
+        out.strip_cache_markers(); // see `chat`
+        if self.cache_key {
+            add_cache_key(&mut out, cfg);
+        }
         self.apply_tool_budget(&mut out, &cfg.model);
 
         let resp = self
@@ -521,12 +588,13 @@ impl ProviderClient for OpenAiProvider {
 mod tests {
     use super::*;
     use crate::providers::test_support::{
-        MISTRAL_BOTH_CAP_FIELDS, MISTRAL_UNKNOWN_FIELD, carries_only_cap, ok_completion,
+        MISTRAL_BOTH_CAP_FIELDS, MISTRAL_UNKNOWN_FIELD, carries_only_cap,
     };
     use serde_json::json;
 
     fn resolved(model: &str, temperature: Option<f64>) -> ResolvedConfig {
         ResolvedConfig {
+            agent_id: String::new(),
             compress_enabled: false,
             provider: "openai".into(),
             model: model.into(),
@@ -949,6 +1017,197 @@ mod tests {
         m.assert_async().await;
     }
 
+    fn ok_completion() -> String {
+        json!({
+            "id": "chatcmpl-1", "object": "chat.completion", "model": "gpt-5.5",
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+        })
+        .to_string()
+    }
+
+    /// An Anthropic-SDK agent's request, marked on its system prompt, tool, tool call and tool
+    /// result, as the router parses it. Served by OpenAI when resolved there or on a fallback hop.
+    fn marked_anthropic_request() -> ChatRequest {
+        use crate::inbound::{AnthropicInbound, InboundParser};
+        let ephemeral = json!({ "type": "ephemeral" });
+        AnthropicInbound
+            .parse_chat(json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 1024,
+                "system": [{ "type": "text", "text": "You are a coding agent.", "cache_control": ephemeral }],
+                "tools": [{ "name": "read", "input_schema": { "type": "object" }, "cache_control": ephemeral }],
+                "messages": [
+                    { "role": "user", "content": "Fix the test." },
+                    { "role": "assistant", "content": [
+                        { "type": "tool_use", "id": "toolu_1", "name": "read", "input": {}, "cache_control": ephemeral }
+                    ]},
+                    { "role": "user", "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_1", "content": "fn main() {}", "cache_control": ephemeral }
+                    ]}
+                ]
+            }))
+            .unwrap()
+    }
+
+    /// Matches an OpenAI request that carries the agent's prompt but no `cache_control`, which is
+    /// not part of OpenAI's API.
+    fn unmarked_body(req: &mockito::Request) -> bool {
+        let body = String::from_utf8_lossy(req.body().unwrap()).into_owned();
+        !body.contains("cache_control") && body.contains("You are a coding agent.")
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_agents_cache_markers_never_reach_openai() {
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("POST", "/chat/completions")
+            .match_request(unmarked_body)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(ok_completion())
+            .create_async()
+            .await;
+
+        OpenAiProvider::new(reqwest::Client::new(), server.url())
+            .chat(&marked_anthropic_request(), &resolved("gpt-5.5", None))
+            .await
+            .unwrap();
+
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_agents_cache_markers_never_reach_openai_when_streaming() {
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("POST", "/chat/completions")
+            .match_request(unmarked_body)
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("data: [DONE]\n\n")
+            .create_async()
+            .await;
+
+        let mut req = marked_anthropic_request();
+        req.stream = Some(true);
+        let stream = OpenAiProvider::new(reqwest::Client::new(), server.url())
+            .chat_stream(&req, &resolved("gpt-5.5", None))
+            .await
+            .unwrap();
+        let _: Vec<_> = stream.collect().await;
+
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn openai_prompt_cache_fields_reach_openai_unchanged() {
+        use crate::inbound::{InboundParser, OpenAiInbound};
+        let req = OpenAiInbound
+            .parse_chat(json!({
+                "model": "gpt-5.5",
+                "messages": [{ "role": "user", "content": "hi" }],
+                "prompt_cache_key": "agent-42",
+                "prompt_cache_retention": "24h"
+            }))
+            .unwrap();
+
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("POST", "/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "prompt_cache_key": "agent-42",
+                "prompt_cache_retention": "24h"
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(ok_completion())
+            .create_async()
+            .await;
+
+        OpenAiProvider::new(reqwest::Client::new(), server.url())
+            .chat(&req, &resolved("gpt-5.5", None))
+            .await
+            .unwrap();
+
+        m.assert_async().await;
+    }
+
+    /// The body OpenAI receives for `req`.
+    async fn sent_body(req: &ChatRequest) -> serde_json::Value {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+        let capture = std::sync::Arc::clone(&seen);
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                *capture.lock().unwrap() = serde_json::from_slice(request.body().unwrap()).unwrap();
+                ok_completion().into_bytes()
+            })
+            .create_async()
+            .await;
+
+        OpenAiProvider::new(reqwest::Client::new(), server.url())
+            .chat(req, &resolved("gpt-5.5", None))
+            .await
+            .unwrap();
+        seen.lock().unwrap().take()
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_skips_brevity_shares_the_prefix_of_one_that_applied_it() {
+        // OpenAI caches by prefix, with no markers: everything before the directive must match.
+        let cfg = crate::config::GatewayConfig {
+            brevity_enabled: true,
+            brevity_min_bytes: 0,
+            ..Default::default()
+        };
+        let brevity_on = ResolvedConfig {
+            compress_enabled: true,
+            ..resolved("gpt-5.5", None)
+        };
+        let tool = json!({ "type": "function", "function": { "name": "logs" } });
+        let mut first: ChatRequest = serde_json::from_value(json!({
+            "messages": [
+                { "role": "system", "content": "You are helpful." },
+                { "role": "user", "content": "why did the deploy fail?" }
+            ],
+            "tools": [tool]
+        }))
+        .unwrap();
+        crate::brevity::apply(&mut first, &cfg, &brevity_on, None).unwrap();
+        let mut second: ChatRequest = serde_json::from_value(json!({
+            "messages": [
+                { "role": "system", "content": "You are helpful." },
+                { "role": "user", "content": "why did the deploy fail?" },
+                { "role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": { "name": "logs", "arguments": "{}" }
+                }]},
+                { "role": "tool", "tool_call_id": "call_1", "content": "exit 1" }
+            ],
+            "tools": [tool]
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::brevity::apply(&mut second, &cfg, &brevity_on, None),
+            Err(crate::brevity::Skipped::ToolContinuation)
+        );
+
+        let first = sent_body(&first).await;
+        let second = sent_body(&second).await;
+
+        assert_eq!(first["tools"], second["tools"]);
+        let (directive, before) = first["messages"].as_array().unwrap().split_last().unwrap();
+        assert_eq!(directive["content"], crate::brevity::DIRECTIVE);
+        assert_eq!(
+            before,
+            &second["messages"].as_array().unwrap()[..before.len()]
+        );
+    }
+
     #[tokio::test]
     async fn azure_dialect_addresses_the_deployment_with_an_api_key_header() {
         // The whole point of the dialect: same body, different envelope. Azure puts the
@@ -1363,5 +1622,161 @@ mod tests {
             .unwrap();
         assert_eq!(stream.count().await, 0); // only `[DONE]`; nothing to parse
         mock.assert_async().await;
+    }
+
+    const AGENT: &str = "0f8e4d2a-5c1b-4f3e-9a7d-2b6c8e1f4a90";
+
+    /// `resolved` for a call from a known agent.
+    fn agent_call(model: &str) -> ResolvedConfig {
+        ResolvedConfig {
+            agent_id: AGENT.into(),
+            ..resolved(model, None)
+        }
+    }
+
+    fn plain_request() -> ChatRequest {
+        serde_json::from_value(json!({
+            "messages": [{ "role": "user", "content": "Fix the failing test." }]
+        }))
+        .unwrap()
+    }
+
+    /// The body the endpoint receives for a plain request from an agent on `model`, through
+    /// `provider_for` with `cfg`: built-in OpenAI, or an OpenAI-shaped custom endpoint.
+    async fn gateway_body(
+        cfg: crate::config::GatewayConfig,
+        custom: bool,
+        model: &str,
+        stream: bool,
+    ) -> Value {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+        let capture = std::sync::Arc::clone(&seen);
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                *capture.lock().unwrap() = serde_json::from_slice(request.body().unwrap()).unwrap();
+                if stream {
+                    b"data: [DONE]\n\n".to_vec()
+                } else {
+                    ok_completion().into_bytes()
+                }
+            })
+            .create_async()
+            .await;
+        let cfg = crate::config::GatewayConfig {
+            openai_api_base: server.url(),
+            ..cfg
+        };
+        let endpoint = crate::resolver::CustomEndpoint {
+            base_url: server.url(),
+            dialect: ProviderDialect::OpenAi,
+        };
+        let (name, endpoint) = if custom {
+            ("self-hosted", Some(&endpoint))
+        } else {
+            ("openai", None)
+        };
+        let provider =
+            crate::providers::provider_for(name, endpoint, &reqwest::Client::new(), &cfg).unwrap();
+
+        if stream {
+            let chunks = provider
+                .chat_stream(&plain_request(), &agent_call(model))
+                .await
+                .unwrap();
+            chunks.collect::<Vec<_>>().await;
+        } else {
+            provider
+                .chat(&plain_request(), &agent_call(model))
+                .await
+                .unwrap();
+        }
+        seen.lock().unwrap().take()
+    }
+
+    #[test]
+    fn openai_models_before_gpt_5_6_route_by_the_cache_key() {
+        for model in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "chatgpt-4o-latest",
+            "gpt-4.1-mini",
+            "gpt-5",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "o3",
+            "o4-mini",
+            "ft:gpt-4.1-mini:acme::abc123",
+        ] {
+            assert!(routes_by_cache_key(model), "{model}");
+        }
+        for model in [
+            "gpt-5.6",
+            "gpt-5.10",
+            "gpt-6",
+            "omni-moderation-latest",
+            "text-embedding-3-small",
+        ] {
+            assert!(!routes_by_cache_key(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn the_router_keys_the_prompt_cache_by_agent_unless_the_agent_did() {
+        let mut out = plain_request();
+        add_cache_key(&mut out, &agent_call("gpt-5.5"));
+        assert_eq!(out.extra[PROMPT_CACHE_KEY], AGENT);
+
+        let mut own: ChatRequest = serde_json::from_value(json!({
+            "messages": [{ "role": "user", "content": "Fix the failing test." }],
+            "prompt_cache_key": "user-7"
+        }))
+        .unwrap();
+        add_cache_key(&mut own, &agent_call("gpt-5.5"));
+        assert_eq!(own.extra[PROMPT_CACHE_KEY], "user-7");
+    }
+
+    #[test]
+    fn gpt_5_6_and_a_call_without_an_agent_get_no_cache_key() {
+        let mut newer = plain_request();
+        add_cache_key(&mut newer, &agent_call("gpt-5.6"));
+        let mut no_agent = plain_request();
+        add_cache_key(&mut no_agent, &resolved("gpt-5.5", None));
+
+        assert!(!newer.extra.contains_key(PROMPT_CACHE_KEY));
+        assert!(!no_agent.extra.contains_key(PROMPT_CACHE_KEY));
+    }
+
+    #[tokio::test]
+    async fn the_default_gateway_config_keys_openais_prompt_cache_by_agent() {
+        for stream in [false, true] {
+            let body = gateway_body(Default::default(), false, "gpt-5.5", stream).await;
+
+            assert_eq!(body[PROMPT_CACHE_KEY], AGENT, "stream: {stream}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_custom_openai_shaped_endpoint_gets_no_cache_key() {
+        // A self-hosted server may not know the field, so only OpenAI itself gets it.
+        let body = gateway_body(Default::default(), true, "gpt-5.5", false).await;
+
+        assert_eq!(body["messages"][0]["content"], "Fix the failing test.");
+        assert!(body.get(PROMPT_CACHE_KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn without_the_flag_openai_gets_no_cache_key() {
+        let off = crate::config::GatewayConfig {
+            cache_markers_enabled: false,
+            ..Default::default()
+        };
+
+        let body = gateway_body(off, false, "gpt-5.5", false).await;
+
+        assert_eq!(body["messages"][0]["content"], "Fix the failing test.");
+        assert!(body.get(PROMPT_CACHE_KEY).is_none());
     }
 }

@@ -3,6 +3,7 @@
 // large-Err-variant lint doesn't fit that idiom, which is used pervasively
 // across this crate's routes.
 #![allow(clippy::result_large_err)]
+#![recursion_limit = "256"]
 
 pub mod acl;
 pub mod admin;
@@ -10,8 +11,10 @@ pub mod admission;
 pub mod agent_client;
 pub mod agent_lifecycle;
 pub mod agent_proxy;
+pub mod agent_resolver;
 pub mod agent_scaling;
 pub mod agent_state;
+pub mod agent_wake;
 pub mod agents;
 pub mod assessment;
 pub mod auth;
@@ -28,8 +31,10 @@ pub mod coding_agent_subagents;
 pub mod coding_agent_telemetry;
 pub mod coding_agent_turn_summary_backfill;
 mod coding_agent_usage;
+pub mod composio_settings;
 pub mod context_selection;
 pub mod embedding_change;
+pub mod flow_sweeper;
 pub mod flows;
 pub mod github;
 pub mod hitl;
@@ -50,10 +55,14 @@ pub mod rate_limit;
 pub mod registry_a2a;
 pub mod router;
 pub mod runtime;
+pub mod sandbox_wiring;
 pub mod secrets;
 pub mod seed;
+pub mod seed_connectors;
 pub mod seed_mirror;
 pub mod seed_registry_ready;
+pub mod serve;
+pub mod sessions;
 pub mod settings;
 /// The SPA serving shared by every binary that embeds a UI bundle.
 pub use nasiko_spa as spa;
@@ -173,11 +182,11 @@ where
     F: Handler<T, ()> + Clone + Send + 'static,
     T: 'static,
 {
-    // Spawn the MAF worker — requires an OpenAI API key for prompt generation,
-    // extraction, and final output synthesis. Degrades gracefully rather than
-    // panicking: MAF routes still work (create/list/run) without a key, jobs
-    // just queue in Redis unprocessed until one is configured.
-    if let Some(api_key) = state.config.openai_api_key.clone() {
+    // Spawn the MAF worker. It needs an OpenAI key for prompt generation, extraction and final
+    // output synthesis: the one the execution's owner saved from the UI, else the server's
+    // `OPENAI_API_KEY`. With neither, an execution fails with the provider's error.
+    {
+        let api_key = state.config.openai_api_key.clone().unwrap_or_default();
         let worker_config = nasiko_orchestrator::maf::WorkerConfig {
             llm: nasiko_orchestrator::maf::LlmConfig {
                 api_key,
@@ -199,7 +208,9 @@ where
             .expect("failed to build MAF agent client");
         nasiko_orchestrator::maf::start_worker(
             state.db.clone(),
-            state.redis.clone(),
+            // Its own connections: the worker blocks on stream reads, which would stall the
+            // shared one.
+            state.redis.client().clone(),
             maf_client,
             // Step calls bypass the proxy, so they report their load through this seam.
             nasiko_orchestrator::maf::AgentCalls {
@@ -210,6 +221,10 @@ where
                 outbound: std::sync::Arc::new(crate::prompt_context::PromptContextOutbound::new(
                     state.prompt_context.clone(),
                 )),
+                // Wakes a parked agent before its step is sent, like the proxy and dispatch do.
+                targets: std::sync::Arc::new(crate::agent_resolver::ServerTargetResolver::new(
+                    state.clone(),
+                )),
             },
             // The same guard the A2A dispatch and agent-proxy paths use, so a
             // MAF step's agent call is bounded by exactly the cascade limits
@@ -218,10 +233,6 @@ where
             worker_config,
             state.hitl_store.clone(),
             state.maf_executor.clone(),
-        );
-    } else {
-        tracing::warn!(
-            "OPENAI_API_KEY not set — MAF worker not started; MAF executions will queue but not run"
         );
     }
 
@@ -236,6 +247,15 @@ where
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 auth::rbac::require_deployer,
+            ));
+
+    // Operator maintenance (tiering trigger): admin only.
+    let admin_routes =
+        Router::new()
+            .nest("/admin", admin::admin_router())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::rbac::require_admin,
             ));
 
     // Pool/scaling: read-only stub in OSS (EE's real scaling lives at
@@ -327,9 +347,13 @@ where
         .route("/me", get(me))
         .merge(router::router_routes(a2a_limiter))
         .merge(agent_deploy_routes)
-        .nest("/agents", agents::user_routes())
+        .nest(
+            "/agents",
+            agents::user_routes().merge(agents::capability_routes()),
+        )
         .merge(catalog::router())
         .merge(container_routes)
+        .merge(admin_routes)
         .merge(pool_routes)
         .merge(user_routes)
         .merge(build_routes)
@@ -340,6 +364,7 @@ where
         .merge(assessment::router(assessment_limiter))
         .merge(overview::router())
         .merge(coding_agent_onboarding::router())
+        .merge(sessions::router())
         .merge(coding_agent_telemetry::router(state.clone()))
         .merge(maf::router(maf_run_limiter, maf_read_limiter))
         .merge(secrets::router())
@@ -392,7 +417,11 @@ where
         .nest("/api", agent_state::router(&state))
         .with_state(state.clone());
 
-    let oci_state = nasiko_oci::OciState::new(state.db.clone(), state.oci_storage.clone());
+    let oci_state = nasiko_oci::OciState::new(
+        state.db.clone(),
+        state.oci_storage.clone(),
+        state.config.agent_image_registry.clone(),
+    );
     // Blob deletes commit a reclaim tombstone and then remove the bytes, so a
     // crash or storage outage between the two leaves work queued. Drain it in the
     // background at boot — inline would delay serving on a slow storage backend,
@@ -425,17 +454,25 @@ where
     let proxy_routes = Router::new()
         .route("/agents/{id}/{*rest}", any(agent_proxy::agent_proxy))
         .route("/agents/{id}", post(agent_proxy::agent_proxy))
+        // The trailing-slash form of the bare id: the wildcard above needs a non-empty tail.
+        .route("/agents/{id}/", post(agent_proxy::agent_proxy))
+        // A user's session, or an agent calling a peer with its own gateway credential.
         .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_auth,
+            auth::AgentCallerAuth {
+                app: state.clone(),
+                limiter: RateLimiter::new(
+                    state.config.agent_peer_call_rate_limit_per_minute,
+                    Duration::from_secs(60),
+                ),
+            },
+            auth::require_user_or_agent,
         ));
 
     // LLM router: OpenAI-compatible egress proxy for deployed agents. Mounted at the
     // top level (outside `/api` and `auth::require_auth`) — it verifies the agent's
     // own identity JWT internally, not the user session. Deployed agents point their
     // SDK base URL (`LLM_GATEWAY_BASE_URL`) directly at these `/v1/...` routes.
-    let llm_ctx =
-        nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone(), state.http_client.clone());
+    let llm_ctx = nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone());
     // Both sync loops below read the router's effective config, resolved once here
     // rather than re-read from env per loop.
     let llm_cfg = llm_ctx.cfg.clone();
@@ -662,6 +699,12 @@ async fn authenticate_oci_request(
         };
     }
 
+    // A browser session can delete or overwrite image tags here, so it gets the
+    // same cross-origin check as every other session-authenticated write.
+    if auth::middleware::is_cross_origin_cookie_write(&auth_state.app, req.method(), req.headers())
+    {
+        return auth::middleware::cross_origin_refused();
+    }
     let claims = match auth::middleware::validate_bearer(&auth_state.app, req.headers()).await {
         Ok(c) => c,
         Err((status, message)) => {

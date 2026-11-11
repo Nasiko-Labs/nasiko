@@ -153,14 +153,8 @@ pub mod connectors {
     ) -> R<()> {
         connectors::revoke_share(&s.mcp, caller, is_admin, id, target).await
     }
-    pub async fn list_shares(
-        s: &AppState,
-        caller: Uuid,
-        is_admin: bool,
-        shows_emails: bool,
-        id: Uuid,
-    ) -> R<Value> {
-        connectors::list_shares_view(&s.mcp, caller, is_admin, shows_emails, id).await
+    pub async fn list_shares(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<Value> {
+        connectors::list_shares_view(&s.mcp, caller, is_admin, id).await
     }
     pub async fn search_share_targets(
         s: &AppState,
@@ -179,28 +173,22 @@ pub mod connectors {
         });
         connectors::search_share_targets_view(&s.mcp, q, visible_ids).await
     }
-    /// Exact username → user_id resolution for `share add`/`share remove`,
-    /// scoped to the same org visibility as [`search_share_targets`]: a user
-    /// outside it reads as no user at all. Where usernames are emails an
-    /// unscoped lookup would confirm that an address has an account, and hand
-    /// back its id, to a caller who may see nobody else. OSS
-    /// (`org_visible_user_ids` = `None`) resolves anyone, as before. Exact
-    /// match only, never a substring search.
-    pub async fn resolve_share_target(
-        s: &AppState,
-        claims: crate::auth::Claims,
-        username: &str,
-    ) -> R<Value> {
-        let not_found = || McpError::NotFound(format!("no user found with username '{username}'"));
+    /// Exact, unscoped username → user_id resolution for `share add`/`share
+    /// remove` — deliberately NOT org-visibility-scoped like
+    /// [`search_share_targets`]. The grant/revoke routes those commands call
+    /// next (`share`/`revoke` above) have no org-visibility check of their
+    /// own either (only connector ownership), so scoping this lookup would
+    /// only block a caller from *naming* someone they're already allowed to
+    /// share with — it can't add a restriction the grant itself doesn't
+    /// enforce, only an inconsistent, easily-worked-around one. Exact match
+    /// only (never a substring search), so it can't be used to enumerate
+    /// usernames the way the scoped picker deliberately can within a team.
+    pub async fn resolve_share_target(s: &AppState, username: &str) -> R<Value> {
         let user_id = nasiko_mcp_gateway::repo::resolve_username_to_user_id(&s.mcp.db, username)
             .await?
-            .ok_or_else(not_found)?;
-        let identity: nasiko_auth::Identity = claims.into();
-        if let Some(visible) = s.auth.org_visible_user_ids(&identity).await
-            && !visible.contains(&user_id.to_string())
-        {
-            return Err(not_found());
-        }
+            .ok_or_else(|| {
+                McpError::NotFound(format!("no user found with username '{username}'"))
+            })?;
         Ok(json!({ "user_id": user_id, "username": username }))
     }
     pub async fn list_consumers(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<Value> {
@@ -323,16 +311,11 @@ pub mod oauth {
 
 pub mod permissions {
     use super::*;
+    use nasiko_mcp_gateway::permissions;
     pub use nasiko_mcp_gateway::permissions::ToolRuleInput;
-    use nasiko_mcp_gateway::{UserEntitlement, entitlements, permissions};
 
-    /// The caller's tool entitlement; `Unrestricted` unless an edition restricts it.
-    pub async fn entitlement(s: &AppState, user: Uuid) -> R<UserEntitlement> {
-        entitlements::load_user_entitlement(&s.mcp, user).await
-    }
     pub async fn list_connectors(s: &AppState, user: Uuid, agent: Uuid) -> R<Value> {
-        let ent = entitlement(s, user).await?;
-        permissions::list_connectors_view(&s.mcp, user, agent, &ent).await
+        permissions::list_connectors_view(&s.mcp, user, agent).await
     }
     pub async fn list_caller_connections(s: &AppState, user: Uuid, agent: Uuid) -> R<Value> {
         permissions::list_caller_connections_view(&s.mcp, user, agent).await
@@ -344,8 +327,7 @@ pub mod permissions {
         connector: Uuid,
         enabled: bool,
     ) -> R<Value> {
-        let ent = entitlement(s, user).await?;
-        permissions::set_connector_access_view(&s.mcp, user, agent, connector, enabled, &ent).await
+        permissions::set_connector_access_view(&s.mcp, user, agent, connector, enabled).await
     }
     pub async fn list_connector_tools(
         s: &AppState,
@@ -353,12 +335,10 @@ pub mod permissions {
         agent: Uuid,
         connector: Uuid,
     ) -> R<Value> {
-        let ent = entitlement(s, user).await?;
-        permissions::list_connector_tools_view(&s.mcp, user, agent, connector, &ent).await
+        permissions::list_connector_tools_view(&s.mcp, user, agent, connector).await
     }
-    pub async fn list_tool_rules(s: &AppState, user: Uuid, agent: Uuid) -> R<Value> {
-        let ent = entitlement(s, user).await?;
-        permissions::list_tool_rules_view(&s.mcp, agent, &ent).await
+    pub async fn list_tool_rules(s: &AppState, agent: Uuid) -> R<Value> {
+        permissions::list_tool_rules_view(&s.mcp, agent).await
     }
     pub async fn bulk_update_tools(
         s: &AppState,
@@ -366,17 +346,9 @@ pub mod permissions {
         agent: Uuid,
         rules: &[ToolRuleInput],
     ) -> R<Value> {
-        let ent = entitlement(s, user).await?;
-        permissions::bulk_update_tools(&s.mcp, user, agent, rules, &ent).await
+        permissions::bulk_update_tools(&s.mcp, user, agent, rules).await
     }
-    pub async fn reset(s: &AppState, user: Uuid, agent: Uuid) -> R<u64> {
-        // A restricted caller cannot see every rule, so a reset would wipe rules
-        // for tools they cannot see.
-        if entitlement(s, user).await?.is_restricted() {
-            return Err(McpError::Forbidden(
-                "a tool-restricted user cannot reset an agent's permissions".into(),
-            ));
-        }
+    pub async fn reset(s: &AppState, agent: Uuid) -> R<u64> {
         permissions::reset(&s.mcp, agent).await
     }
 }

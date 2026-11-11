@@ -8,9 +8,8 @@
 #[allow(dead_code)]
 mod common;
 
-use chrono::{Duration, Utc};
 use nasiko_llm_router::usage::{CallFailure, UsageRecord, log_usage};
-use nasiko_pricing::{NoUsageLedger, PricingEngine};
+use nasiko_pricing::PricingEngine;
 use serde_json::json;
 use serial_test::serial;
 use sqlx::PgPool;
@@ -43,13 +42,9 @@ fn record(owner: Uuid, agent: Uuid, flow_id: Option<&str>, input: i64, output: i
         platform_paid: true,
         compress_metadata: None,
         brevity_metadata: None,
-        compact_tools_metadata: None,
-        routing_metadata: None,
         compress_bytes: None,
-        compact_tools_bytes: None,
         request_bytes: None,
         failure: None,
-        eval_attempt: None,
     }
 }
 
@@ -124,160 +119,6 @@ async fn rows(db: &PgPool, agent: Uuid) -> Vec<Row> {
     .unwrap()
 }
 
-/// A flow's `metadata.compact_tools` adds its calls' counters together, where every other block
-/// keeps the last call's: a flow that compacted its first call and skipped the rest must show
-/// both, or the last skip would read as "compact schemas never ran".
-#[tokio::test]
-#[serial]
-async fn compact_tools_counters_add_up_across_a_flows_calls() {
-    let server = common::TestServer::start().await;
-    let (user, agent, _) = seed(&server.db, None, json!({})).await;
-    let pricing = PricingEngine::offline();
-
-    // The block `compact_tools::to_metadata` writes for one call.
-    let call = |outcome: &str, sent: i64, brevity: &str| UsageRecord {
-        compact_tools_metadata: Some(json!({
-            "calls": 1, outcome: 1, "tool_bytes_sent": sent, "tool_bytes_native": 10_270,
-        })),
-        brevity_metadata: Some(json!({ "skipped": brevity })),
-        ..record(user, agent, Some(TRACE), 100, 10)
-    };
-    // A call that is not a chat call (an embedding, a `/v1/responses` call) carries no block, and
-    // must leave the counters the chat calls before and after it wrote.
-    let not_chat = UsageRecord {
-        brevity_metadata: Some(json!({ "skipped": "not_chat" })),
-        ..record(user, agent, Some(TRACE), 100, 10)
-    };
-    for record in [
-        call("applied", 7_430, "first"),
-        call("skipped_tool_history", 10_270, "second"),
-        not_chat,
-        call("skipped_tool_history", 10_270, "third"),
-    ] {
-        log_usage(server.db.clone(), &pricing, &NoUsageLedger, record)
-            .await
-            .unwrap();
-    }
-
-    let metadata: serde_json::Value =
-        sqlx::query_scalar("SELECT metadata FROM trace_usage WHERE agent_id = $1")
-            .bind(agent)
-            .fetch_one(&server.db)
-            .await
-            .unwrap();
-    assert_eq!(
-        metadata["compact_tools"],
-        json!({
-            "calls": 3,
-            "applied": 1,
-            "skipped_tool_history": 2,
-            "tool_bytes_sent": 27_970,
-            "tool_bytes_native": 30_810,
-        })
-    );
-    assert_eq!(
-        metadata["brevity"],
-        json!({ "skipped": "third" }),
-        "every other block still keeps the last call's"
-    );
-}
-
-/// NAS-1263: a flow's `metadata.routing` adds its calls' counters together too, so a turn that
-/// classified its first call and served the rest from the decision cache reports both levels.
-/// Keeping the last call's block instead would erase every classification behind a cache hit.
-#[tokio::test]
-#[serial]
-async fn routing_counters_add_up_across_a_flows_calls() {
-    let server = common::TestServer::start().await;
-    let (user, agent, _) = seed(&server.db, None, json!({})).await;
-    let pricing = PricingEngine::offline();
-
-    // The block `RouteDecision::to_metadata` writes for one call, at the two levels a tiered turn
-    // goes through: the classifier once, then the decision cache for the rest of the turn.
-    let call = |level: &str, tier: &str, overridden: i64| UsageRecord {
-        routing_metadata: Some(json!({
-            "calls": 1, level: 1, tier: 1, "model_overridden": overridden,
-        })),
-        ..record(user, agent, Some(TRACE), 100, 10)
-    };
-    // An embedding routes no model, carries no block, and must leave the counters alone.
-    let embedding = UsageRecord {
-        operation_type: "embedding",
-        ..record(user, agent, Some(TRACE), 100, 0)
-    };
-    for record in [
-        call("classified", "tier2", 1),
-        call("cache_hit", "tier2", 1),
-        embedding,
-        call("cache_hit", "tier2", 0),
-    ] {
-        log_usage(server.db.clone(), &pricing, &NoUsageLedger, record)
-            .await
-            .unwrap();
-    }
-
-    let metadata: serde_json::Value =
-        sqlx::query_scalar("SELECT metadata FROM trace_usage WHERE agent_id = $1")
-            .bind(agent)
-            .fetch_one(&server.db)
-            .await
-            .unwrap();
-    assert_eq!(
-        metadata["routing"],
-        json!({
-            "calls": 3,
-            "classified": 1,
-            "cache_hit": 2,
-            "tier2": 3,
-            "model_overridden": 2,
-        })
-    );
-
-    // Read the counters back the way `/finops/model-routing` does. The endpoint's own SQL only
-    // ever ran here: a unit test sees the laid-out rows, never the statement, so a query that
-    // Postgres refuses to parse reached a running server once (a `FILTER` inside `SUM(...)`'s
-    // argument list) and was found by hand.
-    let data = nasiko_server::observability::model_routing::get_model_routing(
-        &server.db,
-        &nasiko_server::observability::model_routing::ModelRoutingQuery {
-            start: Utc::now() - Duration::hours(1),
-            end: Utc::now() + Duration::hours(1),
-            agent_id: Some(agent),
-            provider: None,
-            model: None,
-            accessible_agent_ids: None,
-            user_ids: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(data.calls, 3);
-    assert_eq!(data.model_overridden, 2);
-    assert_eq!(data.traces, 1);
-    let level = |key: &str| {
-        data.by_level
-            .iter()
-            .find(|b| b.key == key)
-            .unwrap_or_else(|| panic!("no {key} row"))
-    };
-    assert_eq!(level("cache_hit").calls, 2);
-    assert_eq!(level("classified").calls, 1);
-    // A level that served nothing is still a row, so the card's order never shifts.
-    assert_eq!(level("small_talk").calls, 0);
-    // Both levels shared the one trace, so neither can claim its cost.
-    assert_eq!(level("cache_hit").attributed_calls, 0);
-    assert_eq!(level("classified").attributed_calls, 0);
-    // The embedding's row carries no routing block, so it is counted as unrecorded, never as a
-    // level's call. It shares the trace row here, so the window's single row is recorded.
-    assert_eq!(data.unrecorded_traces, 0);
-    let tier2 = data.by_tier.iter().find(|b| b.key == "tier2").unwrap();
-    assert_eq!(tier2.calls, 3);
-    // Every call of the trace drew tier 2, so the tier does own the trace's tokens and cost.
-    assert_eq!(tier2.attributed_calls, 3);
-    assert!(tier2.tokens > 0, "tier2 tokens: {}", tier2.tokens);
-}
-
 #[tokio::test]
 #[serial]
 async fn router_calls_accumulate_on_one_trace_row() {
@@ -288,7 +129,6 @@ async fn router_calls_accumulate_on_one_trace_row() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -296,7 +136,6 @@ async fn router_calls_accumulate_on_one_trace_row() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, Some(TRACE), 200, 20),
     )
     .await
@@ -355,7 +194,6 @@ async fn router_spend_adds_to_tempo_spend_and_keeps_source() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -384,7 +222,6 @@ async fn tempo_pass_keeps_router_spend() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -395,7 +232,6 @@ async fn tempo_pass_keeps_router_spend() {
     let tempo = nasiko_observability::TraceUsageRow {
         trace_id: TRACE.into(),
         agent_name: name.clone(),
-        agent_uuid: None,
         session_id: None,
         model: Some("other-model".into()),
         provider: Some("other".into()),
@@ -513,19 +349,13 @@ async fn failed_calls_count_as_errors_without_inventing_spend() {
 
     // Two failed attempts (4000 bytes ≈ 1000 tokens each), then the fallback that succeeded.
     for _ in 0..2 {
-        log_usage(
-            server.db.clone(),
-            &pricing,
-            &NoUsageLedger,
-            failed(user, agent, 4000),
-        )
-        .await
-        .unwrap();
+        log_usage(server.db.clone(), &pricing, failed(user, agent, 4000))
+            .await
+            .unwrap();
     }
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -572,7 +402,6 @@ async fn failed_calls_count_as_errors_without_inventing_spend() {
     let tempo = nasiko_observability::TraceUsageRow {
         trace_id: TRACE.into(),
         agent_name: name,
-        agent_uuid: None,
         session_id: None,
         model: Some("gpt-4o".into()),
         provider: Some("openai".into()),
@@ -612,19 +441,16 @@ async fn failed_calls_count_as_errors_without_inventing_spend() {
     server.cleanup().await;
 }
 
-/// A success alone leaves `error_count` NULL ("not yet counted"), as before, and an exactly
-/// priced one leaves `cost_estimated` NULL too.
+/// A success alone leaves `error_count` NULL ("not yet counted"), as before.
 #[tokio::test]
 #[serial]
 async fn a_successful_call_leaves_error_count_uncounted() {
     let server = common::TestServer::start().await;
     let (user, agent, _) = seed(&server.db, None, json!({})).await;
-    let model = exactly_priced_model(&server.db).await;
     log_usage(
         server.db.clone(),
-        &PricingEngine::new(server.db.clone()),
-        &NoUsageLedger,
-        answered(user, agent, &model),
+        &PricingEngine::offline(),
+        record(user, agent, Some(TRACE), 10, 1),
     )
     .await
     .unwrap();
@@ -650,7 +476,6 @@ async fn acp_agent_call_writes_one_acp_row() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, Some(TRACE), 50, 5),
     )
     .await
@@ -680,7 +505,6 @@ async fn local_coding_agent_without_traceparent_gets_direct_row() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, None, 40, 4),
     )
     .await
@@ -688,7 +512,6 @@ async fn local_coding_agent_without_traceparent_gets_direct_row() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, None, 40, 4),
     )
     .await
@@ -716,7 +539,6 @@ async fn owner_editable_metadata_cannot_label_spend_coding() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, Some(TRACE), 40, 4),
     )
     .await
@@ -745,7 +567,6 @@ async fn coding_turn_row_nets_out_calls_the_router_booked() {
     log_usage(
         server.db.clone(),
         &pricing,
-        &NoUsageLedger,
         record(user, agent, None, 40, 4),
     )
     .await
@@ -755,7 +576,6 @@ async fn coding_turn_row_nets_out_calls_the_router_booked() {
     let turn = nasiko_observability::TraceUsageRow {
         trace_id: "turn-trace".into(),
         agent_name: name.clone(),
-        agent_uuid: None,
         session_id: None,
         model: None,
         provider: None,
@@ -793,145 +613,5 @@ async fn coding_turn_row_nets_out_calls_the_router_booked() {
         (Some(60), Some(6)),
         "only the unrouted remainder of the turn is counted again"
     );
-    server.cleanup().await;
-}
-
-/// A model with a synced price row, so the router prices it exactly rather than from the offline
-/// list, which is itself an estimate.
-async fn exactly_priced_model(db: &PgPool) -> String {
-    let model = format!("exact-model-{}", Uuid::new_v4());
-    sqlx::query(
-        "INSERT INTO model_pricing (provider, model, input_price_per_1m, output_price_per_1m,
-             cache_read_price_per_1m, cache_creation_price_per_1m, effective_from)
-         VALUES ('test-provider', $1, 2, 10, 0.2, 2.5, '2020-01-01')",
-    )
-    .bind(&model)
-    .execute(db)
-    .await
-    .unwrap();
-    model
-}
-
-/// The fallback call that answered, on `model` (see [`exactly_priced_model`]).
-fn answered(owner: Uuid, agent: Uuid, model: &str) -> UsageRecord {
-    UsageRecord {
-        provider: "test-provider".into(),
-        model: model.into(),
-        ..record(owner, agent, Some(TRACE), 100, 10)
-    }
-}
-
-/// An attempt the provider refused with a 404 (the model does not exist there).
-fn refused(owner: Uuid, agent: Uuid) -> UsageRecord {
-    UsageRecord {
-        provider: "openai".into(),
-        model: "gpt-4o-mini".into(),
-        failure: Some(CallFailure::new("status", Some(404))),
-        ..failed(owner, agent, 4000)
-    }
-}
-
-#[derive(sqlx::FromRow, Debug, PartialEq)]
-struct Named {
-    model: Option<String>,
-    provider: Option<String>,
-    pricing_source: Option<String>,
-    failure_status: Option<i64>,
-}
-
-async fn named(db: &PgPool, agent: Uuid) -> Named {
-    sqlx::query_as(
-        "SELECT model, provider, metadata->'pricing'->>'source' AS pricing_source,
-                (metadata->'failure'->>'http_status')::int8 AS failure_status
-         FROM trace_usage WHERE agent_id = $1",
-    )
-    .bind(agent)
-    .fetch_one(db)
-    .await
-    .unwrap()
-}
-
-/// Q1-1: the success and the failed attempt of one fallback chain are written by separate
-/// tasks, so either can land last. Both orders must leave the row naming the model that
-/// answered, priced as it was, with the refused attempt counted but not flagged as an estimate.
-#[tokio::test]
-#[serial]
-async fn a_failed_attempt_never_replaces_the_model_that_answered() {
-    for failure_lands_last in [true, false] {
-        let server = common::TestServer::start().await;
-        let (user, agent, _) = seed(&server.db, None, json!({})).await;
-        let model = exactly_priced_model(&server.db).await;
-        let pricing = PricingEngine::new(server.db.clone());
-        let writes = if failure_lands_last {
-            [answered(user, agent, &model), refused(user, agent)]
-        } else {
-            [refused(user, agent), answered(user, agent, &model)]
-        };
-        for write in writes {
-            log_usage(server.db.clone(), &pricing, &NoUsageLedger, write)
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(
-            named(&server.db, agent).await,
-            Named {
-                model: Some(model.clone()),
-                provider: Some("test-provider".into()),
-                pricing_source: Some("Exact".into()),
-                failure_status: Some(404),
-            },
-            "failure lands last: {failure_lands_last}"
-        );
-        assert_eq!(
-            failures(&server.db, agent).await,
-            Failures {
-                error_count: Some(1),
-                router_error_count: 1,
-                router_estimated_input_tokens: 0,
-                cost_estimated: None,
-            },
-            "a refused call bills nothing, so nothing is estimated (failure lands last: {failure_lands_last})"
-        );
-        server.cleanup().await;
-    }
-}
-
-/// Q1-2: a call priced at the default rate (no price for the model anywhere) marks its row
-/// estimated, and the chat summary of the turn says so.
-#[tokio::test]
-#[serial]
-async fn a_default_priced_call_is_marked_estimated() {
-    use nasiko_server::router::usage_meta::{TurnUsage, summarize_flow_usage};
-
-    let server = common::TestServer::start().await;
-    let (user, agent, _) = seed(&server.db, None, json!({})).await;
-    let pricing = std::sync::Arc::new(PricingEngine::offline());
-    log_usage(
-        server.db.clone(),
-        &pricing,
-        &NoUsageLedger,
-        UsageRecord {
-            model: format!("unpriced-model-{}", Uuid::new_v4()),
-            ..record(user, agent, Some(TRACE), 100, 10)
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(
-        named(&server.db, agent).await.pricing_source.as_deref(),
-        Some("Default")
-    );
-    assert_eq!(failures(&server.db, agent).await.cost_estimated, Some(true));
-
-    let provider = nasiko_observability::TempoLokiProvider::new(
-        "http://unused.invalid".into(),
-        "http://unused.invalid".into(),
-        pricing,
-    );
-    let summary =
-        summarize_flow_usage(&server.db, &provider, TRACE, &TurnUsage::default(), 100).await;
-    assert!(summary.estimated, "the chat summary must say estimated");
     server.cleanup().await;
 }

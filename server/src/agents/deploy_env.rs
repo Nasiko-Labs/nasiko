@@ -74,8 +74,47 @@ pub async fn build(
     env
 }
 
-/// Removes every key only the platform may set, so a value the caller put under one of those
-/// names never reaches the agent.
+/// Only the platform's own keys (credentials and LLM router wiring), as [`apply_platform_env`]
+/// would set them on an empty env, minted through `db`. For callers that store the minted values
+/// rather than re-mint them on every start (a parked agent's sandbox), and that mint inside a
+/// transaction of their own so a pool of one connection still serves them.
+pub async fn platform_env(
+    state: &AppState,
+    db: &mut sqlx::PgConnection,
+    agent_id: Uuid,
+    owner_id: Uuid,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    crate::mcp::wiring::inject_agent_gateway_token(&mut *db, &mut env, agent_id).await;
+    inject_agent_state(state, &mut *db, &mut env, agent_id, StateModeOnDeploy::Keep).await;
+    crate::llm_router::wiring::inject_agent_llm_env(&mut *db, &mut env, agent_id, Some(owner_id))
+        .await;
+    env
+}
+
+/// [`build`] with the platform's keys supplied instead of minted: the agent's secrets and
+/// defaults, then `caller_env`, then `platform_env` on top, the reserved keys stripped from
+/// the first two exactly as `build` strips them. Mints nothing.
+pub async fn build_with_platform_env(
+    state: &AppState,
+    agent_id: Uuid,
+    caller_env: HashMap<String, String>,
+    platform_env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut env = state.agent_env(agent_id).await;
+    env.extend(caller_env);
+    layer_platform_env(&mut env, platform_env);
+    env
+}
+
+/// Puts `platform_env` on top of `env`, after taking the reserved keys out of `env`, so a
+/// reserved key the platform did not supply is absent rather than the caller's value.
+fn layer_platform_env(env: &mut HashMap<String, String>, platform_env: &HashMap<String, String>) {
+    strip_reserved_keys(env);
+    env.extend(platform_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+}
+
+/// Removes every key only the platform may set.
 fn strip_reserved_keys(env: &mut HashMap<String, String>) {
     for key in RESERVED_KEYS {
         env.remove(key);
@@ -95,7 +134,7 @@ pub async fn apply_platform_env(
     state_mode: StateModeOnDeploy,
 ) {
     apply_credentials(state, env, agent_id, state_mode).await;
-    apply_llm_wiring(env, agent_id, owner_id);
+    apply_llm_wiring(state, env, agent_id, owner_id).await;
 }
 
 /// Sets the platform's credential keys on `env`, replacing anything the caller put under those
@@ -114,11 +153,25 @@ pub async fn apply_credentials(
     strip_reserved_keys(env);
     crate::mcp::wiring::inject_agent_gateway_token(&state.db, env, agent_id).await;
     inject_agent_state(state, &state.db, env, agent_id, state_mode).await;
+    // Minting above superseded the credentials a parked agent's sandbox was created with, so
+    // what is stored for it is stale: the next wake mints its own. Cleared after minting, so a
+    // wake that raced this deploy cannot store credentials this mint had already superseded.
+    if let Err(e) =
+        crate::agents::sandbox_credentials::clear_agent_sandbox_credentials(&state.db, agent_id)
+            .await
+    {
+        tracing::warn!(%agent_id, error = %e, "could not clear stored sandbox credentials");
+    }
 }
 
 /// Points the agent's LLM SDK at the LLM router, when one is configured.
-fn apply_llm_wiring(env: &mut HashMap<String, String>, agent_id: Uuid, owner_id: Uuid) {
-    crate::llm_router::wiring::inject_agent_llm_env(env, agent_id, Some(owner_id));
+pub async fn apply_llm_wiring(
+    state: &AppState,
+    env: &mut HashMap<String, String>,
+    agent_id: Uuid,
+    owner_id: Uuid,
+) {
+    crate::llm_router::wiring::inject_agent_llm_env(&state.db, env, agent_id, Some(owner_id)).await;
 }
 
 /// Gives the agent its state API address and credential, and, for a deploy that
@@ -163,16 +216,10 @@ async fn inject_agent_state(
 /// server's base is what is left once that path is taken off. `None` when it does not end in
 /// that path: guessing a base would hand agents an address that does not exist.
 fn agent_state_url(gateway_public_url: &str) -> Option<String> {
-    let base = server_public_base(gateway_public_url)?;
-    Some(format!("{base}{AGENT_STATE_PATH}"))
-}
-
-/// The server's externally reachable base URL, read off `MCP_GATEWAY_PUBLIC_URL` (the
-/// server's `/api/mcp` URL). `None` when that does not end in `/api/mcp`.
-pub(crate) fn server_public_base(gateway_public_url: &str) -> Option<&str> {
-    gateway_public_url
+    let base = gateway_public_url
         .trim_end_matches('/')
-        .strip_suffix(MCP_GATEWAY_PATH)
+        .strip_suffix(MCP_GATEWAY_PATH)?;
+    Some(format!("{base}{AGENT_STATE_PATH}"))
 }
 
 #[cfg(test)]
@@ -210,9 +257,23 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_key_never_keeps_the_callers_value() {
+    fn the_platforms_keys_win_over_the_callers() {
         let mut env = hostile_caller_env();
-        strip_reserved_keys(&mut env);
+        let platform = env_of(&[
+            (GATEWAY_TOKEN_VAR, "ngt_real"),
+            (STATE_URL_VAR, "http://cp.test/api/agent-state"),
+            (STATE_TOKEN_VAR, "nst_real"),
+        ]);
+        layer_platform_env(&mut env, &platform);
+        assert_eq!(env[GATEWAY_TOKEN_VAR], "ngt_real");
+        assert_eq!(env[STATE_URL_VAR], "http://cp.test/api/agent-state");
+        assert_eq!(env[STATE_TOKEN_VAR], "nst_real");
+    }
+
+    #[test]
+    fn a_reserved_key_the_platform_could_not_supply_is_absent_not_the_callers() {
+        let mut env = hostile_caller_env();
+        layer_platform_env(&mut env, &HashMap::new());
         for key in RESERVED_KEYS {
             assert!(
                 !env.contains_key(key),
@@ -224,7 +285,7 @@ mod tests {
     #[test]
     fn keys_the_platform_does_not_reserve_stay_the_callers() {
         let mut env = hostile_caller_env();
-        strip_reserved_keys(&mut env);
+        layer_platform_env(&mut env, &env_of(&[(GATEWAY_TOKEN_VAR, "ngt_real")]));
         assert_eq!(env["OPENAI_MODEL"], "gpt-4.1");
         assert_eq!(env["MY_SECRET"], "kept");
     }

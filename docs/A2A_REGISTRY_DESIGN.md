@@ -192,7 +192,7 @@ A2A-Version: 1.0
                     }
                   ],
                   "capabilities": { "streaming": true },
-                  "endpoint": "http://cp:8080/api/agents/translation-agent-uuid"
+                  "endpoint": "/api/agents/translation-agent-uuid"
                 },
                 {
                   "agent_id": "deepl-agent-uuid",
@@ -206,7 +206,7 @@ A2A-Version: 1.0
                     }
                   ],
                   "capabilities": { "streaming": false },
-                  "endpoint": "http://cp:8080/api/agents/deepl-agent-uuid"
+                  "endpoint": "/api/agents/deepl-agent-uuid"
                 }
               ]
             }
@@ -217,6 +217,11 @@ A2A-Version: 1.0
   }
 }
 ```
+
+**Who sees what.** A caller with no credentials gets the public agents only. A caller that sends a
+session token (`Authorization: Bearer`) gets the agents that token may call through the proxy, by
+the same access check the proxy applies; an invalid token is refused with 401. Every `endpoint` is
+the agent proxy path, relative to the control plane; an agent's internal address is never returned.
 
 **Step 4: Agent calls discovered agent (standard A2A, through proxy)**
 ```json
@@ -236,6 +241,12 @@ A2A-Version: 1.0
   }
 }
 ```
+
+### Authentication and Access Control
+
+- **No token:** the registry lists public agents only.
+- **A session token:** it lists the agents that caller may call through the agent proxy, decided by the same check the proxy uses. An invalid token is a 401, never a quiet fall back to the public view.
+- Every entry's address is the agent proxy path, `/api/agents/{id}`, never a container address, so a call made from the list goes through the proxy's access check, flow guard and tracing (`oss/server/src/registry_a2a.rs`).
 
 ## End-to-End: Every Path is A2A
 
@@ -326,14 +337,31 @@ are indistinguishable from talking to any other A2A agent.
 
 ### What the proxy does on every call (steps 5-8):
 
-1. **Authenticates the caller** — the proxy identifies the calling agent before forwarding
-2. **Checks agent-to-agent ACL** — `check_agent_acl(caller_agent_id, target_agent_id)` against the `agent_acl` table.
+1. **Authenticates the caller** — a user's session, or an agent calling a peer. An agent sends its
+   own deploy-time `MCP_GATEWAY_TOKEN` as `Authorization: Bearer`, which proves *which agent* is
+   calling. *Which user* it works for is never taken from the request: it is resolved from the
+   `traceparent` against `flows.user_id`, and the agent must be a recorded participant of that
+   live flow (the same rule the MCP gateway and LLM router apply). No `traceparent`, or a flow the
+   agent is not part of, is a 403. The call then runs as that user, so every user-level ACL
+   applies too. Both `/api/agents/{id}` and `/api/agents/{id}/` reach the agent's A2A mount.
+2. **Checks agent-to-agent ACL** — `check_agent_acl(caller_agent_id, target_agent_id)` against the `agent_acl` table,
+   before the flow guard spends any budget and before a parked target is woken.
    Allowlist semantics: no rows for caller = unrestricted; any rows = only listed targets allowed.
-   Enforced inside `CpCallGuard.before_call()` in `server/src/acl.rs`.
+   Enforced in the proxy (`server/src/agent_proxy.rs`) and inside `CpCallGuard.before_call()` (`server/src/acl.rs`).
    Distinct from user-to-agent access (`agent_grants` / `is_public`), which gates API-level access.
 3. **Logs the interaction** — caller, target, timestamp, latency, status (audit trail)
-4. **Rate limits** — prevent a rogue agent from flooding another
-5. **Forwards request** — to target agent's actual private IP:port
+4. **Rate limits** — an agent caller is limited per calling agent (keyed by its id) in the same fixed-window
+   budget `AGENT_PEER_CALL_RATE_LIMIT_PER_MINUTE` (default 300), so a rogue agent cannot flood its peers (429 with `Retry-After`)
+   Agents cannot drive a harness or a legacy coding agent through the proxy: such a call (including its
+   `tasks/*` methods) is refused with JSON-RPC `-32600` before anything is written. An external agent
+   calling a discovered URL must present a user JWT or an agent credential (`MCP_GATEWAY_TOKEN`, with a
+   `traceparent` naming a flow it participates in); the in-tree assistant-agent sends its own token.
+5. **Forwards request** — to the target resolved by kind (`server/src/agent_resolver.rs`): a
+   resident agent's live container address, or, for a **parked** agent (no workload while idle),
+   its sandbox, woken by this very request. A harness agent has no address at all; its turns run
+   in a session sandbox. The registry therefore returns the proxy URL
+   (`{base}/api/agents/{id}`) for **every** agent, never a container address, and calling a
+   parked or harness agent at a direct URL is unsupported.
 6. **Returns response** — strips internal headers, returns to caller
 
 ## Registry Data Model

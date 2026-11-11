@@ -8,7 +8,6 @@
 //! [`DeploymentSpec`] to bring its container up.
 
 use nasiko_runtime::{ContainerId, DeploymentSpec, WorkloadKind};
-use nasiko_types::session_mode::SessionMode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -29,9 +28,8 @@ pub struct CodingAgentTarget {
     pub hitl_enabled: bool,
 }
 
-/// The facts a harness-session turn needs about its agent, the user's own harness agent
-/// (`sessions::own_agent`). The agent row is a routable identity, not a deployment: the sandbox's
-/// image and argv come from the harness catalog.
+/// The facts a harness-session turn needs about its platform agent. The agent row is a routable
+/// identity, not a deployment: the sandbox's image and argv come from the harness catalog.
 #[derive(Debug, Clone)]
 pub struct HarnessTarget {
     pub agent_id: Uuid,
@@ -41,8 +39,6 @@ pub struct HarnessTarget {
     pub harness_id: String,
     /// Whether tool use is gated behind human approval.
     pub hitl_enabled: bool,
-    /// The highest session mode an administrator allows on this agent; `None` is no cap.
-    pub max_session_mode: Option<SessionMode>,
 }
 
 /// What an A2A request to a code-driving agent resolves to.
@@ -153,102 +149,19 @@ pub fn derive_acp_command(image: &str, hitl_enabled: bool) -> Option<Vec<String>
 
 /// The command-line overrides that make Codex ask before acting (see [`derive_acp_command`]).
 /// Appended to whatever argv launches it, so a catalog-defined argv keeps its own arguments.
-///
-/// `web_search="disabled"` because Codex's built-in web search is a tool the model calls with no
-/// approval at all (it defaults to `cached`), so it would be a fetch no person ever approved.
-/// Codex's patches and its shell commands outside its read-only safe list all ask under
-/// `untrusted` (`codex-rs/core/src/safety.rs`).
 pub fn codex_hitl_args() -> Vec<String> {
     vec![
         "-c".to_owned(),
         "approval_policy=\"untrusted\"".to_owned(),
         "-c".to_owned(),
         "sandbox_mode=\"workspace-write\"".to_owned(),
-        "-c".to_owned(),
-        "web_search=\"disabled\"".to_owned(),
     ]
-}
-
-/// Codex's own approval policy and sandbox for one Nasiko session mode (TECH-2026-019 §4). Codex
-/// has no native modes to switch to (its presets each bundle a policy), so a harness session's
-/// mode reaches Codex as these `-c` overrides on its command line, fixed when the harness starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CodexPosture {
-    /// Codex's `approval_policy`: `on-request` (the model asks when it wants to act outside its
-    /// sandbox) or `never`.
-    pub approval: &'static str,
-    /// Codex's `sandbox_mode`: `read-only` or `workspace-write`.
-    pub sandbox: &'static str,
-}
-
-impl CodexPosture {
-    /// The TRD's mapping: `plan` and `ask` are a read-only sandbox, `auto_edit` lets Codex write
-    /// in the workspace, and `auto` asks for nothing. Each is `on-request` below `auto`, so what
-    /// Codex does ask about is put to Nasiko's gate.
-    pub fn for_mode(mode: SessionMode) -> Self {
-        let (approval, sandbox) = match mode {
-            SessionMode::Plan | SessionMode::Ask => ("on-request", "read-only"),
-            SessionMode::AutoEdit => ("on-request", "workspace-write"),
-            SessionMode::Auto => ("never", "workspace-write"),
-        };
-        Self { approval, sandbox }
-    }
-
-    /// The `-c` overrides that start Codex in this posture, appended to the catalog's argv (the
-    /// last `-c` wins). Below `auto` Codex's built-in web search is disabled too: it never asks,
-    /// so it would be a fetch no person approved.
-    pub fn args(self) -> Vec<String> {
-        let mut args = vec![
-            "-c".to_owned(),
-            format!("approval_policy=\"{}\"", self.approval),
-            "-c".to_owned(),
-            format!("sandbox_mode=\"{}\"", self.sandbox),
-        ];
-        if self.approval != "never" {
-            args.extend(["-c".to_owned(), "web_search=\"disabled\"".to_owned()]);
-        }
-        args
-    }
-
-    /// The text a session records for the sandbox started in this posture, so a later turn in a
-    /// mode with another posture knows the harness must be restarted on it.
-    pub fn key(self) -> String {
-        format!("codex:{}:{}", self.sandbox, self.approval)
-    }
-}
-
-/// OpenCode's permissions an ask posture turns from `allow` to `ask`: every file change (`edit`
-/// covers its edit, write and apply_patch tools), every shell command (`bash`), and both ways it
-/// reaches the network (`webfetch`, `websearch`). Everything else stays at OpenCode's own defaults.
-pub fn opencode_ask_permissions() -> serde_json::Value {
-    serde_json::json!({ "edit": "ask", "bash": "ask", "webfetch": "ask", "websearch": "ask" })
-}
-
-/// The OpenCode agent (one of its modes) that `auto_edit` maps to (TECH-2026-019 §4: `build` with
-/// edits allowed). The posture's `edit: ask` would make every edit wait for a person, so this agent
-/// allows them, and OpenCode switches to it natively, with no restart.
-pub const OPENCODE_AUTO_EDIT_AGENT: &str = "auto-edit";
-
-/// The agents an ask posture adds beside OpenCode's own `build` and `plan`: [`OPENCODE_AUTO_EDIT_AGENT`],
-/// which is `build` with `edit: allow`. An agent's permissions apply after the global ones and the
-/// last matching rule wins, so `bash`, `webfetch` and `websearch` still ask. `external_directory:
-/// ask` makes any path outside the session's directory ask first, including `/tmp`, which OpenCode
-/// otherwise allows: an edit allowed inside the workspace must not be allowed outside it.
-pub fn opencode_ask_agents() -> serde_json::Value {
-    serde_json::json!({
-        OPENCODE_AUTO_EDIT_AGENT: {
-            "mode": "primary",
-            "description": "Edits the workspace without asking; commands still ask",
-            "permission": { "edit": "allow", "external_directory": "ask" },
-        }
-    })
 }
 
 /// The env that flips OpenCode's permissions from `allow` to `ask` (see [`routed_model_env`]).
 pub fn opencode_hitl_env() -> std::collections::HashMap<String, String> {
     let config = serde_json::json!({
-        "permission": opencode_ask_permissions(),
-        "agent": opencode_ask_agents(),
+        "permission": { "edit": "ask", "bash": "ask", "webfetch": "ask" }
     });
     std::collections::HashMap::from([("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())])
 }
@@ -299,7 +212,7 @@ pub enum LoadTargetError {
 }
 
 /// The `agents` columns [`load_agent_target`] reads: `(name, image, owner_id, writable_path,
-/// hitl_enabled, workload_kind, harness_id, max_session_mode)`.
+/// hitl_enabled, workload_kind, harness_id)`.
 type AnyTargetRow = (
     String,
     Option<String>,
@@ -307,7 +220,6 @@ type AnyTargetRow = (
     Option<String>,
     bool,
     String,
-    Option<String>,
     Option<String>,
 );
 
@@ -325,8 +237,7 @@ pub async fn load_agent_target(
     agent_id: Uuid,
 ) -> Result<Option<AgentTarget>, LoadTargetError> {
     let row: Option<AnyTargetRow> = sqlx::query_as(
-        "SELECT name, image, owner_id, writable_path, hitl_enabled, workload_kind, harness_id, \
-                max_session_mode \
+        "SELECT name, image, owner_id, writable_path, hitl_enabled, workload_kind, harness_id \
          FROM agents \
          WHERE id = $1 AND workload_kind IN ('acp_coding_agent', 'harness') \
            AND deleted_at IS NULL",
@@ -334,9 +245,7 @@ pub async fn load_agent_target(
     .bind(agent_id)
     .fetch_optional(db)
     .await?;
-    let Some((name, image, owner_id, writable_path, hitl_enabled, kind, harness_id, max_mode)) =
-        row
-    else {
+    let Some((name, image, owner_id, writable_path, hitl_enabled, kind, harness_id)) = row else {
         return Ok(None);
     };
     if kind == "harness" {
@@ -347,7 +256,6 @@ pub async fn load_agent_target(
             owner_id,
             harness_id,
             hitl_enabled,
-            max_session_mode: stored_ceiling(max_mode.as_deref(), agent_id),
         })));
     }
     let Some(image) = image else {
@@ -355,16 +263,6 @@ pub async fn load_agent_target(
     };
     coding_target(name, image, owner_id, writable_path, hitl_enabled)
         .map(|t| Some(AgentTarget::Coding(t)))
-}
-
-/// The cap stored on an agent. The column's CHECK constraint makes an unparseable value
-/// impossible, but if one ever appears the safe reading is the strictest mode, never "no cap".
-pub(crate) fn stored_ceiling(stored: Option<&str>, agent_id: Uuid) -> Option<SessionMode> {
-    let stored = stored?;
-    Some(stored.parse().unwrap_or_else(|_| {
-        tracing::error!(%agent_id, stored, "unreadable max_session_mode; treating it as plan");
-        SessionMode::Plan
-    }))
 }
 
 /// Build the exec-path target, rejecting an image no adapter can drive.
@@ -417,8 +315,6 @@ pub fn build_spec(agent_id: Uuid, target: &CodingAgentTarget) -> DeploymentSpec 
         writable_path: target.writable_path.clone(),
         owner_id: target.owner_id,
         force_pull: false,
-        parkable: false,
-        overrides: Default::default(),
     }
 }
 
@@ -493,9 +389,7 @@ mod tests {
                 "-c",
                 "approval_policy=\"untrusted\"",
                 "-c",
-                "sandbox_mode=\"workspace-write\"",
-                "-c",
-                "web_search=\"disabled\""
+                "sandbox_mode=\"workspace-write\""
             ]
         );
         // OpenCode (nudged via env) and Claude Code (asks by default) are the
@@ -507,52 +401,6 @@ mod tests {
         assert_eq!(
             derive_acp_command("claude-code:acp", true).unwrap(),
             ["claude-code-acp"]
-        );
-    }
-
-    #[test]
-    fn codex_postures_follow_the_trd_mapping() {
-        let cases = [
-            (SessionMode::Plan, "on-request", "read-only"),
-            (SessionMode::Ask, "on-request", "read-only"),
-            (SessionMode::AutoEdit, "on-request", "workspace-write"),
-            (SessionMode::Auto, "never", "workspace-write"),
-        ];
-        for (mode, approval, sandbox) in cases {
-            let posture = CodexPosture::for_mode(mode);
-            assert_eq!(
-                (posture.approval, posture.sandbox),
-                (approval, sandbox),
-                "{mode}"
-            );
-            let args = posture.args();
-            assert!(
-                args.contains(&format!("approval_policy=\"{approval}\"")),
-                "{args:?}"
-            );
-            assert!(
-                args.contains(&format!("sandbox_mode=\"{sandbox}\"")),
-                "{args:?}"
-            );
-            assert_eq!(
-                args.contains(&"web_search=\"disabled\"".to_owned()),
-                mode != SessionMode::Auto,
-                "{mode}: {args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn codex_posture_keys_tell_every_distinct_posture_apart() {
-        let keys: std::collections::BTreeSet<String> = SessionMode::ALL
-            .iter()
-            .map(|m| CodexPosture::for_mode(*m).key())
-            .collect();
-        // plan and ask share one posture, so switching between them never restarts Codex.
-        assert_eq!(keys.len(), 3, "{keys:?}");
-        assert_eq!(
-            CodexPosture::for_mode(SessionMode::Plan).key(),
-            CodexPosture::for_mode(SessionMode::Ask).key()
         );
     }
 
@@ -594,7 +442,6 @@ mod tests {
         assert_eq!(config["permission"]["edit"], "ask");
         assert_eq!(config["permission"]["bash"], "ask");
         assert_eq!(config["permission"]["webfetch"], "ask");
-        assert_eq!(config["permission"]["websearch"], "ask");
     }
 
     #[test]

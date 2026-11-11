@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nasiko_runtime::{
-    BuildReport, ContainerId, ContainerRuntime, DeploymentSpec, DeploymentStatus, InstanceInfo,
-    Result, SandboxHandle, SandboxInfo, SandboxKey, SandboxProvider, SandboxProviderKind,
-    SandboxSpec, SandboxState, SandboxStats, SandboxTransport, SessionAttach, StdioHandle,
-    WorkspaceEntry, WorkspaceFile, WorkspaceRef,
+    ContainerId, ContainerRuntime, DeploymentSpec, DeploymentStatus, InstanceInfo, Result,
+    SandboxHandle, SandboxInfo, SandboxKey, SandboxProvider, SandboxProviderKind, SandboxSpec,
+    SandboxState, SandboxStats, SandboxTransport, SessionAttach, StdioHandle, WorkspaceEntry,
+    WorkspaceFile, WorkspaceRef,
 };
 
 use crate::injector::{AgentContext, InstrumentationInjector, OtelInjector};
@@ -73,7 +73,6 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
         let mut patched = spec.clone();
         let ctx = AgentContext {
             agent_id: spec.name.clone(),
-            agent_uuid: workload_uuid(&spec.container_id),
             tenant_id: self.tenant_id.clone(),
             version: None,
             capture_content: self.capture_content,
@@ -125,7 +124,7 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
         self.inner.logs(container_id, tail).await
     }
 
-    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport> {
+    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<String> {
         self.inner.build(tar_context, image_tag).await
     }
 
@@ -177,8 +176,6 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
         let mut patched = env_vars;
         let ctx = AgentContext {
             agent_id: name.to_string(),
-            // The same value `deploy` injected, or a refresh would change the env and drop it.
-            agent_uuid: workload_uuid(id),
             tenant_id: self.tenant_id.clone(),
             version: None,
             capture_content: self.capture_content,
@@ -199,10 +196,6 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
 
     async fn troubled(&self) -> Result<Option<Vec<ContainerId>>> {
         self.inner.troubled().await
-    }
-
-    async fn is_serving(&self, container_id: &ContainerId) -> Result<bool> {
-        self.inner.is_serving(container_id).await
     }
 
     async fn wait_routable(
@@ -299,13 +292,6 @@ impl<P: SandboxProvider + ?Sized> InstrumentedSandbox<P> {
     }
 }
 
-/// A workload's container id as the UUID it was made from, or `None` for one that is not one.
-fn workload_uuid(id: &ContainerId) -> Option<String> {
-    uuid::Uuid::parse_str(id.as_str())
-        .ok()
-        .map(|u| u.to_string())
-}
-
 fn agent_context(
     key: &SandboxKey,
     otel_collector_endpoint: &str,
@@ -315,8 +301,6 @@ fn agent_context(
 ) -> AgentContext {
     AgentContext {
         agent_id: service_name(key),
-        // A sandbox's service name already is its UUID (or `harness-<session>`).
-        agent_uuid: None,
         tenant_id: tenant_id.map(str::to_owned),
         version: None,
         capture_content,
@@ -392,10 +376,6 @@ impl<P: SandboxProvider + ?Sized> SandboxProvider for InstrumentedSandbox<P> {
         self.inner.release(handle).await
     }
 
-    async fn resume_takes_new_env(&self, handle: &SandboxHandle) -> Result<bool> {
-        self.inner.resume_takes_new_env(handle).await
-    }
-
     async fn stats(&self, handle: &SandboxHandle) -> Result<SandboxStats> {
         self.inner.stats(handle).await
     }
@@ -469,8 +449,8 @@ mod tests {
         async fn logs(&self, _id: &ContainerId, _t: u32) -> Result<Vec<String>> {
             Ok(vec![])
         }
-        async fn build(&self, _c: &[u8], t: &str) -> Result<BuildReport> {
-            Ok(BuildReport::image_only(t))
+        async fn build(&self, _c: &[u8], _t: &str) -> Result<String> {
+            Ok(String::new())
         }
         async fn refresh_secrets(
             &self,
@@ -507,11 +487,6 @@ mod tests {
         }
         async fn troubled(&self) -> Result<Option<Vec<ContainerId>>> {
             Ok(Some(vec![ContainerId::new("crashing-agent")]))
-        }
-        /// Answers without `status()`, which this double does not implement: the decorator
-        /// reaching the trait's default instead would panic.
-        async fn is_serving(&self, _id: &ContainerId) -> Result<bool> {
-            Ok(true)
         }
         async fn list_workspace(&self, _w: &WorkspaceRef) -> Result<Vec<WorkspaceEntry>> {
             Ok(vec![WorkspaceEntry {
@@ -570,8 +545,6 @@ mod tests {
             writable_path: None,
             owner_id: uuid::Uuid::nil(),
             force_pull: false,
-            parkable: false,
-            overrides: Default::default(),
         }
     }
 
@@ -802,26 +775,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn is_serving_forwards_to_inner() {
-        let rt = InstrumentedRuntime::new(
-            RecordingRuntime {
-                refreshed: Arc::new(AtomicBool::new(false)),
-                refresh_env: Arc::new(Mutex::new(HashMap::new())),
-            },
-            NoopInjector,
-            "http://collector:4318".to_string(),
-            "http/protobuf".to_string(),
-            false,
-            None,
-        );
-        assert!(
-            rt.is_serving(&ContainerId::new("agent"))
-                .await
-                .expect("is_serving should succeed")
-        );
-    }
-
     /// RUN-1 regression guard: the decorator must forward `list_instances` to the
     /// inner runtime. The trait's default synthesizes entries from `list()` — which
     /// returns `[]` for `RecordingRuntime` — so an empty result here would mean
@@ -973,9 +926,6 @@ mod tests {
             assert!(!sandbox.is_available_for(&key));
             fake.set_unavailable(false);
             let handle = sandbox.acquire(&spec(key, &[])).await.unwrap();
-            assert!(!sandbox.resume_takes_new_env(&handle).await.unwrap());
-            fake.set_resume_takes_new_env(true);
-            assert!(sandbox.resume_takes_new_env(&handle).await.unwrap());
             assert_eq!(sandbox.list().await.unwrap().len(), 1);
             sandbox.release(&handle).await.unwrap();
         }

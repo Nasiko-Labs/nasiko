@@ -139,6 +139,50 @@ export const copy = {
     general: { label: 'General', sub: 'Routing defaults and platform behavior.' },
     limits: { label: 'Flow limits', sub: 'Cascade guards applied to every inter-agent call.' },
     registry: { label: 'Registry', sub: 'External OCI registry used for agent images.' },
+    mcp: {
+      label: 'MCP toolkits',
+      sub: 'The Composio key and which toolkits people can connect to.',
+    },
+  },
+
+  // Settings → Workspace → MCP toolkits (`?section=mcp`): the Composio key and the toolkit picker.
+  composio: {
+    loadWhat: 'MCP toolkit settings',
+    loading: 'Loading MCP toolkit settings',
+    key: {
+      label: 'Composio API key',
+      placeholderSet: 'Type a new key to replace it',
+      placeholderUnset: 'ak_…',
+      status: {
+        ui: 'A key saved here is in use. It is encrypted and never shown again.',
+        env: 'The key from the server’s COMPOSIO_API_KEY setting is in use. Save one here to override it.',
+        none: 'No key yet. Add one to offer Composio toolkits.',
+      },
+      removeUi: 'Remove saved key',
+      keepUi: 'Keep saved key',
+      removing:
+        'The saved key will be removed on save. The server’s COMPOSIO_API_KEY, if set, applies again.',
+      unreadable:
+        'A key was saved here but can no longer be decrypted, so it is being ignored. Save it again, or remove it.',
+      differentProject:
+        'A key from a different Composio project moves the registered toolkits into that project, and people who connected them will need to connect again.',
+    },
+    toolkits: {
+      label: 'Toolkits',
+      hint: 'Tick the toolkits people can connect to. Unticking hides one without deleting it, so connections and permissions come back if you tick it again.',
+      searchLabel: 'Search toolkits',
+      searchPlaceholder: 'Search toolkits',
+      selectAll: 'Select all',
+      clear: 'Clear',
+      count: (on: number, total: number) => `${on} of ${total} on`,
+      none: 'No toolkit matches.',
+      needsKey: 'Add a Composio API key before switching toolkits on.',
+    },
+    saved: 'MCP toolkit settings saved',
+    savedPartly: (failed: number) =>
+      `Saved, but ${failed} toolkit${failed === 1 ? '' : 's'} could not be registered.`,
+    failedTitle: 'Could not register',
+    saveFailed: (reason: string) => `Could not save MCP toolkit settings: ${reason}`,
   },
 
   fields: {
@@ -203,6 +247,10 @@ export const copy = {
   secrets: {
     title: 'Secrets',
     sub: 'API credentials stored in this workspace. Router configs and agents reference secrets by name.',
+    // NAS-1458. agent_secrets.rs `resolve_secret_env`: these first, an agent's own secrets on top.
+    precedence:
+      'Every agent you own gets these as environment variables. A secret set on an agent’s Settings tab overrides one of the same name here, for that agent only. Restart an agent to apply a change.',
+    agentsLink: 'Your agents',
     // Legacy: "Keys are write only … never read back", beside a list that reveals them. The owner can read their own.
     note: 'Values are encrypted at rest. Configs reference a secret by name; only you can read your own secrets back, one at a time.',
     empty: 'No secrets yet',

@@ -154,8 +154,7 @@ async fn drain(conn: &AcpConnection) -> (bool, TurnEvent) {
     let sid = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("new_session")
-        .id;
+        .expect("new_session");
     let mut turn = conn.prompt(sid, "go").expect("prompt");
     let mut saw_update = false;
     loop {
@@ -187,8 +186,7 @@ async fn unsolicited_frame_before_first_request_is_consumed_by_the_client() {
     let sid = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("new_session")
-        .id;
+        .expect("new_session");
     let mut turn = conn.prompt(sid, "go").expect("prompt");
     let mut updates = 0;
     loop {
@@ -243,8 +241,7 @@ async fn replayed_permission_request_reaches_the_delegate() {
     let sid = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("new_session")
-        .id;
+        .expect("new_session");
 
     // The shim replays the request before any prompt; the client must answer it.
     let answer = tokio::time::timeout(TEST_TIMEOUT, responses.recv())
@@ -275,8 +272,7 @@ async fn binary_frame_ends_the_session() {
     let outcome = tokio::time::timeout(TEST_TIMEOUT, async {
         let sid = conn
             .new_session(NewSessionParams::new("/workspace"))
-            .await?
-            .id;
+            .await?;
         let mut turn = conn.prompt(sid, "go")?;
         match turn.recv().await {
             Some(TurnEvent::Failed(_)) | None => Ok(()),

@@ -37,10 +37,6 @@ pub struct Agent {
     /// `nasiko chat` labels it, and `--coding-agent` asserts on it).
     #[serde(default)]
     pub workload_kind: String,
-    /// The harness a harness agent (`workload_kind = harness`) runs sessions of: an id from
-    /// `GET /api/harnesses`, what `POST /api/sessions` takes. `None` for every other agent.
-    #[serde(default)]
-    pub harness_id: Option<String>,
     /// Path of the agent's advertised JSON-RPC transport (e.g. "/jsonrpc"),
     /// extracted from its AgentCard `supportedInterfaces` at deploy time.
     /// Clients chat via `{base}/api/agents/{id}{transport_path}`.
@@ -51,10 +47,8 @@ pub struct Agent {
     /// real read-back route, which is what lets the Settings-tab switch show
     /// its actual current state instead of a per-browser guess.
     pub minimal_code_enabled: bool,
-    /// Per-agent opt-in for compression on this agent's traffic: structural payload compression
-    /// on its LLM calls (`nasiko-compress`, applied in the LLM router), brevity
-    /// (`llm-router/src/brevity.rs`) and session-history compression on a direct chat with it
-    /// (`router/a2a_dispatch.rs`). Off unless explicitly enabled.
+    /// Per-agent opt-in for structural payload compression on this agent's LLM calls
+    /// (`nasiko-compress`, applied in the LLM router). Off unless explicitly enabled.
     #[serde(default)]
     pub compress_enabled: bool,
     /// Whether this coding agent gates its tool use behind human approval
@@ -184,28 +178,10 @@ pub struct UpdateAgent {
     /// Omitted = leave as-is, so an ordinary metadata edit never flips it.
     pub hitl_enabled: Option<bool>,
     /// `auto` (the platform may park the agent when idle) or `resident` (always running).
-    /// Omitted = leave as-is. A `parked` agent flipped to `resident` is woken by its next call and
-    /// then stays up. A running `resident` agent flipped to `auto` is parked once idle; its workload
-    /// becomes one that can be parked at its next deploy.
+    /// Omitted = leave as-is. Flipping a `parked` agent to `resident` leaves it `stopped` (no
+    /// rebuild; `start` then deploys a workload). Flipping a running `resident` agent to `auto`
+    /// changes nothing at once: it takes effect at the agent's next deploy or restart.
     pub parking_policy: Option<String>,
-    /// The highest session mode a session on this agent may use: `plan`, `ask`, `auto_edit` or
-    /// `auto`. Omitted = leave as-is; `null` = clear the cap, so the default applies again (at most
-    /// `auto_edit`, and `ask` while the agent's HITL flag is on: `auto` is off by default,
-    /// `sessions::modes::DEFAULT_PICK_CEILING`). Superusers only, both
-    /// to set and to clear: a cap the agent's owner could lift would not be one.
-    #[serde(default, deserialize_with = "present")]
-    #[schema(value_type = Option<String>)]
-    pub max_session_mode: Option<Option<String>>,
-}
-
-/// A field that is present, even as `null`, is `Some`; only an absent one is `None` (with
-/// `#[serde(default)]`), so `null` can mean "clear" and absence "leave as-is".
-fn present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 fn default_activate_version() -> bool {

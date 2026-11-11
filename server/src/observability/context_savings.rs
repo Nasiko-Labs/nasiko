@@ -93,12 +93,10 @@ pub struct ContextSavingsQuery<'a> {
     pub agent_id: Option<Uuid>,
     /// The caller, so their own agent-less chat reports stay visible to them.
     pub caller_id: Uuid,
+    pub caller_is_superuser: bool,
     /// Restricts every aggregate to agents the caller may see. `None` means unrestricted
     /// (superuser); an empty slice means the caller can see nothing.
     pub accessible_agent_ids: Option<&'a [Uuid]>,
-    /// Restricts every aggregate to these people's requests. `None` means everyone's (a user
-    /// manager); anyone else gets only their own, whatever agent the request went to.
-    pub user_ids: Option<&'a [Uuid]>,
     pub series: Option<Bucket>,
     pub limit: i64,
     /// Narrows `top-requests` to one chart bar's interval.
@@ -201,23 +199,6 @@ fn push_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, q: &'a ContextSavingsQu
             .push_bind(q.caller_id)
             .push("))");
     }
-    push_user_filter(qb, q, "cr.user_id");
-}
-
-/// Narrows a query to the people in `q.user_ids` on `column`, the request's user, so no count, total
-/// or row on the page includes anyone else's requests. Nothing to add when `user_ids` is `None`.
-fn push_user_filter<'a>(
-    qb: &mut QueryBuilder<'a, Postgres>,
-    q: &'a ContextSavingsQuery<'a>,
-    column: &str,
-) {
-    if let Some(users) = q.user_ids {
-        qb.push(" AND ")
-            .push(column)
-            .push(" = ANY(")
-            .push_bind(users)
-            .push(")");
-    }
 }
 
 /// `context_reports` with its agent resolved. Every query here starts from this shape, so
@@ -307,7 +288,7 @@ async fn recorded_since(
     // Unfiltered — a superuser with no agent picked — is the common case and needs none of the
     // agent resolution below. A plain MIN walks the window index once instead of resolving an agent
     // for every report ever written.
-    if q.agent_id.is_none() && q.accessible_agent_ids.is_none() && q.user_ids.is_none() {
+    if q.agent_id.is_none() && q.accessible_agent_ids.is_none() {
         return sqlx::query_scalar(
             "SELECT MIN(created_at) FROM context_reports_spend WHERE created_at < $1",
         )
@@ -331,7 +312,6 @@ async fn recorded_since(
             .push_bind(q.caller_id)
             .push("))");
     }
-    push_user_filter(&mut qb, q, "cr.user_id");
     qb.build_query_scalar().fetch_one(db).await
 }
 
@@ -374,7 +354,6 @@ async fn eligible_requests(
             .push_bind(q.caller_id)
             .push("))");
     }
-    push_user_filter(&mut qb, q, "s.user_id");
     qb.build_query_scalar().fetch_one(db).await
 }
 
@@ -447,7 +426,6 @@ async fn series(
             .push_bind(q.caller_id)
             .push("))");
     }
-    push_user_filter(&mut eb, q, "s.user_id");
     eb.push(" GROUP BY bucket_start");
     let eligible: Vec<EligibleBucketRow> = match eligible_from {
         Some(_) => eb.build_query_as().fetch_all(db).await?,
@@ -559,16 +537,11 @@ pub async fn get_by_agent(
            JOIN chat_sessions s ON s.session_id = m.session_id \
           WHERE m.role = 'user' AND m.timestamp >= $1 AND m.timestamp < $2 \
             AND s.agent_id = ANY($3) \
-            AND ($4::uuid[] IS NULL OR s.user_id = ANY($4)) \
           GROUP BY s.agent_id",
     )
-    // Unprepared: a prepared statement's generic plan (from its sixth run) can't tell `$4 IS NULL`
-    // from a list of people, so it reads every caller's messages in the window.
-    .persistent(false)
     .bind(q.start)
     .bind(q.end)
     .bind(&ids)
-    .bind(q.user_ids)
     .fetch_all(db)
     .await?;
 
@@ -644,11 +617,9 @@ pub async fn get_top_requests(
 ///
 /// Access to an agent is not access to the chats that used it. Without this, any user a shared
 /// agent is granted to could read every other user's chat titles off this list and open their
-/// traces. Tokens and the timestamp stay: they are the row's reason for being on the page. A
-/// superuser's view is redacted the same way: they see other users' spend, never their
-/// conversations.
+/// traces. Tokens and the timestamp stay: they are the row's reason for being on the page.
 fn redact(r: TopRow, q: &ContextSavingsQuery<'_>) -> TopRequest {
-    let own = r.owner_id == Some(q.caller_id);
+    let own = q.caller_is_superuser || r.owner_id == Some(q.caller_id);
     TopRequest {
         own,
         trace_id: own.then_some(r.trace_id).flatten(),
@@ -668,14 +639,14 @@ fn redact(r: TopRow, q: &ContextSavingsQuery<'_>) -> TopRequest {
 mod tests {
     use super::*;
 
-    fn query<'a>(caller: Uuid) -> ContextSavingsQuery<'a> {
+    fn query<'a>(caller: Uuid, superuser: bool) -> ContextSavingsQuery<'a> {
         ContextSavingsQuery {
             start: Utc::now() - Duration::days(30),
             end: Utc::now(),
             agent_id: None,
             caller_id: caller,
+            caller_is_superuser: superuser,
             accessible_agent_ids: None,
-            user_ids: None,
             series: None,
             limit: 10,
             from: None,
@@ -702,7 +673,7 @@ mod tests {
     #[test]
     fn your_own_request_comes_back_whole() {
         let me = Uuid::new_v4();
-        let out = redact(row(me), &query(me));
+        let out = redact(row(me), &query(me, false));
         assert!(out.own);
         assert_eq!(out.chat_title.as_deref(), Some("Review PR #481"));
         assert!(out.trace_id.is_some());
@@ -711,7 +682,7 @@ mod tests {
     /// Agent access is not chat access. This is the whole reason the endpoint exists in this shape.
     #[test]
     fn another_users_request_loses_everything_that_identifies_their_chat() {
-        let out = redact(row(Uuid::new_v4()), &query(Uuid::new_v4()));
+        let out = redact(row(Uuid::new_v4()), &query(Uuid::new_v4(), false));
         assert!(!out.own);
         assert_eq!(out.chat_title, None);
         assert_eq!(out.trace_id, None);
@@ -720,6 +691,13 @@ mod tests {
         // Still a row on the page: the tokens are why it is listed at all.
         assert_eq!(out.pool_tokens, 38_200);
         assert_eq!(out.agent_name, "PR reviewer");
+    }
+
+    #[test]
+    fn a_superuser_sees_every_row_in_full() {
+        let out = redact(row(Uuid::new_v4()), &query(Uuid::new_v4(), true));
+        assert!(out.own);
+        assert!(out.chat_title.is_some());
     }
 
     /// The live symptom this guards: four reports against three counted turns rendered as

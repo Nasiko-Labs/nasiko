@@ -102,21 +102,7 @@ pub async fn run_coding_turn_sse(
     let events = super::turn::run_turn(state, request).await?;
     Ok(super::sse::turn_to_sse(
         events,
-        super::sse::StreamIds {
-            task_id: task_id.to_string(),
-            context_id: context_id.to_string(),
-            agent: target.name.clone(),
-            // A deployed coding agent has no shim to read its workspace through: its diffs stay
-            // as the agent sends them.
-            files: None,
-            approvals: None,
-            // The gateway is the same one a harness session reaches, with the same catalog.
-            mcp: Some(std::sync::Arc::new(
-                crate::sessions::mcp_catalog::GatewayCatalog {
-                    db: state.db.clone(),
-                    agent_id,
-                },
-            )),
-        },
+        task_id.to_string(),
+        context_id.to_string(),
     ))
 }

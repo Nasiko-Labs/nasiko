@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, SecondsFormat, TimeZone, Utc};
 use nasiko_config::Config;
+use nasiko_event_store::flows::FlowRow;
+use nasiko_event_store::trace_usage::TraceUsageRow;
 use nasiko_observability::{
     CostBreakdown, ObservabilityError, ObservabilityProvider, TimeBucket, extract_token_attrs,
     extract_usage_attrs,
@@ -21,6 +23,7 @@ use sqlx::PgPool;
 use utoipa::ToSchema;
 
 use crate::agents::hours_meter;
+use crate::agents::hours_meter::sandbox as sandbox_meter;
 
 // ─── Session listing tuning ───────────────────────────────────────────────────
 
@@ -187,6 +190,7 @@ fn sort_agent_rows(rows: &mut [AgentFinopsRow], sort_by: Option<&str>, desc: boo
                 .total_cmp(&b.avg_latency_ms.unwrap_or(0.0))
         }),
         "container_hours" => rows.sort_by(|a, b| a.container_hours.total_cmp(&b.container_hours)),
+        "sandbox_minutes" => rows.sort_by(|a, b| a.sandbox_minutes.total_cmp(&b.sandbox_minutes)),
         "name" => rows.sort_by(|a, b| a.agent_name.cmp(&b.agent_name)),
         _ => rows.sort_by(|a, b| a.total_cost.total_cmp(&b.total_cost)),
     }
@@ -343,6 +347,7 @@ fn build_span_tree(
             name: span_display_name(s),
             span_kind: span_kind_str(s.kind).to_string(),
             status_code: status_code_str(s.status_code).to_string(),
+            status_message: (!s.status_message.is_empty()).then(|| s.status_message.clone()),
             start_time: Some(fmt_ts(s.started_at)),
             end_time: s.ended_at.map(fmt_ts),
             parent_id: s.parent_span_id.as_deref().map(encode_span_id),
@@ -464,12 +469,15 @@ pub struct SessionSummary {
     pub trace_latency_ms_p50: Option<f64>,
     pub trace_latency_ms_p99: Option<f64>,
     pub cost_summary: SimpleCostSummary,
-    /// `running` | `ok` | `failed`, derived from the session's flow rows — the
+    /// `running` | `ok` | `failed` | `timed_out`, derived from the session's flow rows — the
     /// outcome recorded at the proxy. `null` when the session has no recorded
     /// flow, which is "unknown", never "ok".
     pub status: Option<String>,
     /// Requests in this session that ended in an error.
     pub failed_flows: u32,
+    /// Requests the proxy recorded for this session. `0` for a session that
+    /// never crossed it, which has no flow to open.
+    pub flow_count: u32,
     /// Unrecovered error spans across the session's traces (the SE-3 rule).
     /// `null` while none of them has been materialized yet -- "not yet known",
     /// never "zero".
@@ -688,6 +696,10 @@ pub struct SpanNode {
     pub name: String,
     pub span_kind: String,
     pub status_code: String,
+    /// The span's status description, when it has one — lets the UI tell the a2a SDK's
+    /// end-of-stream `QueueShutDown` from a real failure, exactly as the server does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
     pub start_time: Option<String>,
     pub end_time: Option<String>,
     pub parent_id: Option<String>,
@@ -836,6 +848,11 @@ pub struct FinopsSummary {
     /// Replica-hours consumed in the dashboard window — includes agents that
     /// have since been deleted (their sessions survive deletion).
     pub total_container_hours: f64,
+    /// Sandbox-minutes (Running time) consumed in the dashboard window, deleted agents
+    /// included. Container-hours carry no price here, so sandbox time is reported in minutes
+    /// only and is not part of `total_cost`. `finops/insights` does not carry it: that endpoint
+    /// only relays client-supplied figures to the model.
+    pub total_sandbox_minutes: f64,
     /// Calls in the window that consumed tokens but carry no cost (no price row
     /// for the model — e.g. a custom provider with no price book). `SUM(cost_usd)`
     /// silently skips these, so `total_cost` under-reports; this surfaces the gap
@@ -873,6 +890,8 @@ pub struct AgentFinopsRow {
     pub version: Option<String>,
     /// Replica-hours this agent consumed in the dashboard window.
     pub container_hours: f64,
+    /// Sandbox-minutes this agent consumed in the dashboard window.
+    pub sandbox_minutes: f64,
     /// This agent's figures for the preceding window of the same length, present
     /// only with `compare=previous`.
     ///
@@ -1214,6 +1233,7 @@ pub struct ObservabilityService {
     db: PgPool,
     http_client: reqwest::Client,
     config: Arc<Config>,
+    store: nasiko_event_store::EventStore,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1271,13 +1291,23 @@ impl ObservabilityService {
         let turns = sqlx::query_as::<_, TurnUsage>(
             r#"SELECT f.title                         AS title,
                       t.session_id                    AS flow_id,
-                      count(*)::bigint                AS calls,
+                      sum(t.calls)::bigint            AS calls,
                       sum(t.total_tokens)::bigint     AS tokens,
                       round(sum(t.cost_usd), 6)::float8 AS cost_usd,
                       min(t.created_at)               AS turn_start
-               FROM token_usage t
+               -- Hot trace_usage rows plus per-trace totals of tiered rows (trace_totals),
+               -- counted the same way on both sides: one call per row, tokens including
+               -- both cache counts, so tiering a turn never changes its figures.
+               FROM (SELECT trace_id AS session_id, started_at AS created_at, 1::bigint AS calls,
+                            (input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens)::bigint
+                                AS total_tokens,
+                            cost_usd::numeric AS cost_usd
+                       FROM trace_usage
+                     UNION ALL
+                     SELECT trace_id, first_at, row_count, tokens, cost_usd::numeric
+                       FROM trace_totals) t
                JOIN flows f ON f.flow_id = t.session_id
-               WHERE f.metadata->>'context_id' = $1
+               WHERE f.session_id = $1
                  AND ($3 OR f.user_id = $2::uuid)
                GROUP BY f.flow_id, f.title, t.session_id
                ORDER BY turn_start"#,
@@ -1297,6 +1327,7 @@ impl ObservabilityService {
             db: state.db.clone(),
             http_client: state.http_client.clone(),
             config: state.config.clone(),
+            store: state.event_store(),
         }
     }
 
@@ -1343,7 +1374,7 @@ impl ObservabilityService {
         // fleet totals (the name-keyed `agent_finops`/`count_user_traces` queries
         // return identical results for every duplicate). Historical spend of
         // deleted agents still counts toward the fleet figures via the
-        // `token_usage`/`session_traces` queries, which are name/agent_id-keyed,
+        // `token_usage`/`flows` queries, which are name/agent_id-keyed,
         // not row-keyed.
         sqlx::query_as::<_, (uuid::Uuid, String, String, String)>(
             "SELECT id, name, COALESCE(display_name, name), version FROM agents \
@@ -1443,9 +1474,9 @@ impl ObservabilityService {
 
     /// The session a trace belongs to, for authorizing the trace view.
     ///
-    /// The server's own `session_traces` record is the authority: every server
-    /// path that starts or forwards a turn writes it after checking the caller
-    /// owns the session. Span attributes are written by agents, and any agent
+    /// The server's own `flows` row (`flow_id` = trace id) is the authority:
+    /// every server path that starts or forwards a turn writes its `session_id`
+    /// after checking the caller owns the session. Span attributes are written by agents, and any agent
     /// in a flow can set `session.id` to a session its own owner controls, so
     /// a span's claim is used only when the server recorded nothing. Even then
     /// it is refused when the trace is a flow the server knows belongs to
@@ -1459,7 +1490,7 @@ impl ObservabilityService {
         let not_found = || ObservabilityError::NotFound("trace not found".into());
 
         let recorded: Option<String> =
-            sqlx::query_scalar("SELECT session_id FROM session_traces WHERE trace_id = $1 LIMIT 1")
+            sqlx::query_scalar("SELECT session_id FROM flows WHERE flow_id = $1 LIMIT 1")
                 .bind(trace_id)
                 .fetch_optional(&self.db)
                 .await
@@ -1630,8 +1661,8 @@ impl ObservabilityService {
     /// The trace store is queried over a window, and this used to hardcode
     /// `now() - 7d`: opening any session older than a week returned an empty
     /// trace list. The session's own rows say when it actually ran —
-    /// `chat_sessions` for chat-originated sessions, `session_traces` (written
-    /// by agent_proxy for every forwarded query) for the rest — so take the
+    /// `chat_sessions` for chat-originated sessions, `flows` (one row per
+    /// turn, keyed by `session_id`) for the rest — so take the
     /// window from whichever exists, padded for clock skew between the control
     /// plane and the agents' exporters.
     ///
@@ -1655,7 +1686,7 @@ impl ObservabilityService {
                       LEAST(c.created_at, t.lo) AS lo,
                       GREATEST(c.updated_at, t.hi) AS hi
                  FROM (SELECT MIN(created_at) AS lo, MAX(created_at) AS hi
-                         FROM session_traces WHERE session_id = $1) t
+                         FROM flows WHERE session_id = $1) t
                  LEFT JOIN chat_sessions c ON c.session_id = $1"#,
         )
         .bind(session_id)
@@ -1689,19 +1720,23 @@ impl ObservabilityService {
     ) -> Result<SessionDetailResponse, ObservabilityError> {
         self.authorize_session(session_id, user_id, is_superuser, "session")
             .await?;
-        let agent_name: Option<String> = sqlx::query_scalar(
-            r#"SELECT CASE
+        // An orchestrator-routed session has no agent of its own; name the one that did the work.
+        let ran_agent = super::sessions_sql::ran_agent_name("cs.session_id");
+        let agent_name: Option<String> = sqlx::query_scalar(&format!(
+            r#"SELECT COALESCE(
+                 CASE
                    WHEN a.coding_agent_integration_id IS NOT NULL
                         AND u.username IS NOT NULL
                         AND a.name NOT LIKE u.username || '-%'
                      THEN u.username || '-' || a.name
                    ELSE a.name
-                 END
+                 END,
+                 {ran_agent})
                FROM chat_sessions cs
                LEFT JOIN agents a ON a.id = cs.agent_id
                LEFT JOIN users u ON u.id = cs.user_id
-               WHERE cs.session_id = $1"#,
-        )
+               WHERE cs.session_id = $1"#
+        ))
         .bind(session_id)
         .fetch_optional(&self.db)
         .await
@@ -1711,7 +1746,28 @@ impl ObservabilityService {
         // than to today. Otherwise an old session that still exists in
         // Postgres can never find its historical traces.
         let (title, start, end) = self.session_window(session_id).await;
-        let details = self.provider.get_session(session_id, start, end).await?;
+        // Traces, tokens and cost come from `flows` + `trace_usage` (hot + cold), so
+        // sessions older than Tempo's retention, seeded or tiered, still list them.
+        // Tempo only adds span attributes and prompt/completion text while it has them.
+        let flows = self
+            .store
+            .load_flows_for_session(session_id)
+            .await
+            .map_err(|e| ObservabilityError::Internal(e.to_string()))?;
+        let flow_ids: Vec<String> = flows.iter().map(|f| f.flow_id.clone()).collect();
+        let usage = self
+            .store
+            .load_trace_usage_for_session(session_id, &flow_ids)
+            .await
+            .map_err(|e| ObservabilityError::Internal(e.to_string()))?;
+        // A coding-agent session (a subagent's included) has no flows: its turns are its usage rows.
+        let turns = super::session_store::flows_with_usage_turns(&flows, &usage);
+        let mut details = super::session_store::session_from_rows(session_id, &turns, &usage);
+        match self.provider.get_session(session_id, start, end).await {
+            Ok(live) if flows.is_empty() => details = live,
+            Ok(live) => super::session_store::enrich_from_tempo(&mut details, &live),
+            Err(e) => tracing::debug!(%session_id, error = %e, "tempo enrichment skipped"),
+        }
         let lineage = super::subagents_sql::session_lineage(&self.db, session_id).await?;
 
         let trace_entries: Vec<TraceEntry> = details
@@ -1832,6 +1888,30 @@ impl ObservabilityService {
         })
     }
 
+    /// What the server recorded of one turn, for a trace Tempo cannot serve: its
+    /// `flows` row, else (a coding-agent turn, which never crosses the proxy) a
+    /// turn rebuilt from its `trace_usage` rows. `None` when it recorded neither.
+    async fn recorded_turn(
+        &self,
+        trace_id: &str,
+    ) -> Result<Option<(FlowRow, Vec<TraceUsageRow>)>, ObservabilityError> {
+        let internal = |e: anyhow::Error| ObservabilityError::Internal(e.to_string());
+        if let Some(flow) = self.store.load_flow(trace_id).await.map_err(internal)? {
+            let usage = self
+                .store
+                .load_trace_usage_for_session(&flow.session_id, std::slice::from_ref(&flow.flow_id))
+                .await
+                .map_err(internal)?;
+            return Ok(Some((flow, usage)));
+        }
+        let usage = self
+            .store
+            .load_trace_usage_for_trace(trace_id)
+            .await
+            .map_err(internal)?;
+        Ok(super::session_store::flow_from_usage(trace_id, &usage).map(|flow| (flow, usage)))
+    }
+
     // ── 3. trace/{trace_id} ──────────────────────────────────────────────────
 
     pub async fn get_trace_details(
@@ -1840,16 +1920,30 @@ impl ObservabilityService {
         user_id: &str,
         is_superuser: bool,
     ) -> Result<TraceDetailResponse, ObservabilityError> {
-        let mut trace = self
-            .provider
-            .get_trace(trace_id)
-            .await
-            .map_err(|e| match e {
-                ObservabilityError::NotFound(_) => {
-                    ObservabilityError::NotFound("trace not found".into())
-                }
-                other => other,
-            })?;
+        // Tempo first; when it no longer has the trace (retention, seeded or tiered
+        // turns), rebuild it from the flow + `trace_usage` rows, hot + cold.
+        let mut sql_cost: Option<CostBreakdown> = None;
+        let mut trace = match self.provider.get_trace(trace_id).await {
+            Ok(t) if !t.spans.is_empty() => t,
+            // Any Tempo miss or failure (retention, non-hex seeded ids, outage) falls
+            // back to SQL; a trace the server recorded nothing for is still a 404.
+            Ok(_) | Err(_) => {
+                let internal = |e: anyhow::Error| ObservabilityError::Internal(e.to_string());
+                let (flow, usage) = self
+                    .recorded_turn(trace_id)
+                    .await?
+                    .ok_or_else(|| ObservabilityError::NotFound("trace not found".into()))?;
+                let (mut t, c) = super::session_store::trace_from_rows(&flow, &usage);
+                let calls = self
+                    .store
+                    .session_tool_calls_all(&flow.session_id)
+                    .await
+                    .map_err(internal)?;
+                super::session_store::add_tool_call_spans(&mut t, &calls);
+                sql_cost = Some(c);
+                t
+            }
+        };
         let mut seen_spans = HashSet::new();
         trace
             .spans
@@ -1858,8 +1952,9 @@ impl ObservabilityService {
         self.authorize_session(&project_session_id, user_id, is_superuser, "trace")
             .await?;
 
-        let mut cost = CostBreakdown::default();
-        for span in trace.counted_spans() {
+        let from_sql = sql_cost.is_some();
+        let mut cost = sql_cost.unwrap_or_default();
+        for span in trace.counted_spans().into_iter().filter(|_| !from_sql) {
             let u = extract_usage_attrs(&span.attributes);
             if u.is_empty() {
                 continue;
@@ -1939,16 +2034,14 @@ impl ObservabilityService {
     ) -> Result<SpanDetailResponse, ObservabilityError> {
         // Resolve and authorize the trace's session before looking up the span
         // or its Loki content, so inaccessible traces reveal no span existence.
-        let trace = self
-            .provider
-            .get_trace(trace_id)
-            .await
-            .map_err(|e| match e {
-                ObservabilityError::NotFound(_) => {
-                    ObservabilityError::NotFound("span not found".into())
-                }
-                other => other,
-            })?;
+        let span_nf = || ObservabilityError::NotFound("span not found".into());
+        let (trace, from_sql) = match self.provider.get_trace(trace_id).await {
+            Ok(t) if !t.spans.is_empty() => (t, false),
+            Ok(_) | Err(_) => {
+                let (flow, usage) = self.recorded_turn(trace_id).await?.ok_or_else(span_nf)?;
+                (super::session_store::trace_from_rows(&flow, &usage).0, true)
+            }
+        };
         let session_id = self
             .trace_session_id(trace_id, &trace)
             .await
@@ -1960,16 +2053,36 @@ impl ObservabilityService {
             })?;
         self.authorize_session(&session_id, user_id, is_superuser, "span")
             .await?;
-        let details = self
-            .provider
-            .get_span(trace_id, span_id)
-            .await
-            .map_err(|e| match e {
-                ObservabilityError::NotFound(_) => {
-                    ObservabilityError::NotFound("span not found".into())
+        let details = if from_sql {
+            let span = trace
+                .spans
+                .iter()
+                .find(|s| s.span_id == span_id)
+                .cloned()
+                .ok_or_else(span_nf)?;
+            super::session_store::span_details_from_sql(span)
+        } else {
+            match self.provider.get_span(trace_id, span_id).await {
+                Ok(details) => details,
+                Err(ObservabilityError::NotFound(_)) => return Err(span_nf()),
+                // The trace was just read, so this is the trace store failing the
+                // second read (an overloaded Tempo answers 429). Serve the span from
+                // that read, without the prompt and completion text, rather than a 500.
+                Err(e) => {
+                    tracing::warn!(
+                        %trace_id, %span_id, error = %e,
+                        "span read failed; serving the span from its trace"
+                    );
+                    let span = trace
+                        .spans
+                        .iter()
+                        .find(|s| s.span_id == span_id)
+                        .cloned()
+                        .ok_or_else(span_nf)?;
+                    super::session_store::span_details_from_sql(span)
                 }
-                other => other,
-            })?;
+            }
+        };
         let span = &details.span;
 
         // Token counts come from the provider (it rolls the span's children up);
@@ -2190,7 +2303,7 @@ impl ObservabilityService {
     #[allow(clippy::too_many_arguments)]
     pub async fn get_finops_dashboard(
         &self,
-        _user_id: &str,
+        user_id: &str,
         _role: Option<&str>,
         _department_id: Option<&str>,
         _team_id: Option<&str>,
@@ -2216,6 +2329,11 @@ impl ObservabilityService {
         let parsed_owner_id = owner_id.and_then(|s| s.parse::<uuid::Uuid>().ok());
         let accessible: Option<HashSet<uuid::Uuid>> =
             accessible_agent_ids.map(|ids| ids.iter().copied().collect());
+        let own_platform_user = own_platform_rows_user(
+            accessible.is_some(),
+            parsed_owner_id.is_some() || agent_name.is_some(),
+            user_id,
+        );
         let all_agents = self.get_agent_names(parsed_owner_id).await?;
         let mut agents: Vec<_> = match agent_name {
             Some(name) => all_agents
@@ -2294,12 +2412,35 @@ impl ObservabilityService {
         if !dropped_internal.is_empty() {
             hours_rows.retain(|row| !dropped_internal.contains(&row.agent_id));
         }
+        let mut minutes_rows = sandbox_meter::windowed_sandbox_minutes(&self.db, start, now)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "sandbox minutes aggregation failed");
+                vec![]
+            });
+        if let Some(accessible) = &accessible {
+            minutes_rows.retain(|row| accessible.contains(&row.agent_id));
+        }
+        if !dropped_internal.is_empty() {
+            minutes_rows.retain(|row| !dropped_internal.contains(&row.agent_id));
+        }
+        let total_sandbox_minutes = round6(minutes_rows.iter().map(|r| r.minutes).sum());
+        let minutes_by_agent: HashMap<uuid::Uuid, f64> = minutes_rows
+            .iter()
+            .map(|r| (r.agent_id, r.minutes))
+            .collect();
         let total_container_hours = round6(hours_rows.iter().map(|r| r.hours).sum());
         let hours_by_agent: HashMap<uuid::Uuid, f64> =
             hours_rows.iter().map(|r| (r.agent_id, r.hours)).collect();
 
-        if agents.is_empty() {
-            return Ok(empty_finops_response(total_container_hours));
+        // A scoped caller with no agents can still have spent through the platform (a chat the
+        // orchestrator answered itself, a generated MAF plan), so only skip the queries when
+        // those rows could not be in view.
+        if agents.is_empty() && own_platform_user.is_none() {
+            return Ok(empty_finops_response(
+                total_container_hours,
+                total_sandbox_minutes,
+            ));
         }
 
         // ── Postgres-backed aggregation from trace_usage ─────────────────────
@@ -2320,6 +2461,9 @@ impl ObservabilityService {
             p50_latency: Option<f64>,
             p95_latency: Option<f64>,
             p99_latency: Option<f64>,
+            /// Every row has no agent id: the platform's own calls (orchestrator routing and
+            /// MAF planning, service `nasiko-cp`), which belong to no registered agent.
+            platform: bool,
         }
 
         let agent_filter: Option<&str> = agent_name;
@@ -2343,27 +2487,51 @@ impl ObservabilityService {
         // Shared WHERE fragment: agent, model, provider, user_id filters.
         // $1/$2 = time window, $3 = agent, $4 = model, $5 = provider,
         // $6 = has_user_filter (bool), $7 = user_id_list (uuid[]).
-        const TRACE_USAGE_AGG_QUERY: &str = r#"SELECT agent_name,
-                      COUNT(*)::BIGINT AS operations,
-                      COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
-                      COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
-                      COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
-                      COALESCE(SUM(cache_creation_tokens), 0)::BIGINT AS cache_creation_tokens,
-                      COALESCE(SUM(cost_usd), 0)::FLOAT8 AS total_cost,
-                      COALESCE(SUM(cost_usd) FILTER (WHERE cost_estimated), 0)::FLOAT8 AS estimated_cost,
-                      COUNT(*) FILTER (WHERE cost_estimated IS NULL)::BIGINT AS unknown_confidence_calls,
-                      COALESCE(SUM(tool_call_count), 0)::BIGINT AS tool_call_count,
-                      percentile_cont(0.5)  WITHIN GROUP (ORDER BY latency_ms)::FLOAT8 AS p50_latency,
-                      percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms)::FLOAT8 AS p95_latency,
-                      percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms)::FLOAT8 AS p99_latency
-               FROM trace_usage
-               WHERE started_at >= $1 AND started_at < $2
-                 AND ($3::TEXT IS NULL OR agent_name = $3)
-                 AND ($4::TEXT IS NULL OR model = $4)
-                 AND ($5::TEXT IS NULL OR provider = $5)
-                 AND (NOT $6::BOOL OR user_id = ANY($7::UUID[]))
-                 AND ($8::TEXT[] IS NULL OR agent_name = ANY($8))
-               GROUP BY agent_name"#;
+        // Counts, tokens and cost come from `trace_spend` (hot rows + tiered days), so
+        // the totals survive tiering. Cost confidence and latency percentiles exist only
+        // per hot row, so they describe the hot part of the window.
+        const TRACE_USAGE_AGG_QUERY: &str = r#"WITH s AS (
+                 SELECT agent_name,
+                        COALESCE(SUM(traces), 0)::BIGINT AS operations,
+                        COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+                        COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+                        COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
+                        COALESCE(SUM(cache_creation_tokens), 0)::BIGINT AS cache_creation_tokens,
+                        COALESCE(SUM(cost_usd), 0)::FLOAT8 AS total_cost,
+                        COALESCE(SUM(tool_call_count), 0)::BIGINT AS tool_call_count
+                 FROM trace_spend
+                 WHERE ts >= $1 AND ts < $2
+                   AND ($3::TEXT IS NULL OR agent_name = $3)
+                   AND ($4::TEXT IS NULL OR model = $4)
+                   AND ($5::TEXT IS NULL OR provider = $5)
+                   AND (NOT $6::BOOL OR user_id = ANY($7::UUID[]))
+                   AND ($8::TEXT[] IS NULL OR agent_name = ANY($8)
+                        OR (user_id = $9 AND (agent_name = ANY($10) OR agent_name LIKE $11)))
+                 GROUP BY agent_name),
+               h AS (
+                 SELECT agent_name,
+                        COALESCE(SUM(cost_usd) FILTER (WHERE cost_estimated), 0)::FLOAT8 AS estimated_cost,
+                        COUNT(*) FILTER (WHERE cost_estimated IS NULL)::BIGINT AS unknown_confidence_calls,
+                        percentile_cont(0.5)  WITHIN GROUP (ORDER BY latency_ms)::FLOAT8 AS p50_latency,
+                        percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms)::FLOAT8 AS p95_latency,
+                        percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms)::FLOAT8 AS p99_latency,
+                        BOOL_AND(agent_id IS NULL) AS platform
+                 FROM trace_usage
+                 WHERE started_at >= $1 AND started_at < $2
+                   AND ($3::TEXT IS NULL OR agent_name = $3)
+                   AND ($4::TEXT IS NULL OR model = $4)
+                   AND ($5::TEXT IS NULL OR provider = $5)
+                   AND (NOT $6::BOOL OR user_id = ANY($7::UUID[]))
+                   AND ($8::TEXT[] IS NULL OR agent_name = ANY($8)
+                        OR (user_id = $9 AND (agent_name = ANY($10) OR agent_name LIKE $11)))
+                 GROUP BY agent_name)
+               SELECT s.agent_name, s.operations, s.input_tokens, s.output_tokens,
+                      s.cache_read_tokens, s.cache_creation_tokens, s.total_cost,
+                      COALESCE(h.estimated_cost, 0)::FLOAT8 AS estimated_cost,
+                      COALESCE(h.unknown_confidence_calls, 0)::BIGINT AS unknown_confidence_calls,
+                      s.tool_call_count, h.p50_latency, h.p95_latency, h.p99_latency,
+                       COALESCE(h.platform, false) AS platform
+               FROM s LEFT JOIN h USING (agent_name)"#;
 
         // 1. Current window
         let current_rows: Vec<TraceUsageAgg> = sqlx::query_as(TRACE_USAGE_AGG_QUERY)
@@ -2375,6 +2543,9 @@ impl ObservabilityService {
             .bind(has_user_filter)
             .bind(&user_id_list)
             .bind(&scoped_names)
+            .bind(own_platform_user)
+            .bind(&PLATFORM_ROW_NAMES[..])
+            .bind(PLATFORM_STEP_ROW_PATTERN)
             .fetch_all(&self.db)
             .await
             .map_err(|e| ObservabilityError::Internal(e.to_string()))?;
@@ -2389,6 +2560,9 @@ impl ObservabilityService {
             .bind(has_user_filter)
             .bind(&user_id_list)
             .bind(&scoped_names)
+            .bind(own_platform_user)
+            .bind(&PLATFORM_ROW_NAMES[..])
+            .bind(PLATFORM_STEP_ROW_PATTERN)
             .fetch_all(&self.db)
             .await
             .map_err(|e| ObservabilityError::Internal(e.to_string()))?;
@@ -2407,7 +2581,8 @@ impl ObservabilityService {
                  AND ($3::TEXT IS NULL OR model = $3)
                  AND ($4::TEXT IS NULL OR provider = $4)
                  AND (NOT $5::BOOL OR user_id = ANY($6::UUID[]))
-                 AND ($7::TEXT[] IS NULL OR agent_name = ANY($7))
+                 AND ($7::TEXT[] IS NULL OR agent_name = ANY($7)
+                      OR (user_id = $8 AND (agent_name = ANY($9) OR agent_name LIKE $10)))
                GROUP BY agent_name"#,
         )
         .bind(last_24h)
@@ -2417,6 +2592,9 @@ impl ObservabilityService {
         .bind(has_user_filter)
         .bind(&user_id_list)
         .bind(&scoped_names)
+        .bind(own_platform_user)
+        .bind(&PLATFORM_ROW_NAMES[..])
+        .bind(PLATFORM_STEP_ROW_PATTERN)
         .fetch_all(&self.db)
         .await
         .map_err(|e| ObservabilityError::Internal(e.to_string()))?;
@@ -2434,7 +2612,8 @@ impl ObservabilityService {
                  AND (NOT $6::BOOL OR user_id = ANY($7::UUID[]))
                  AND COALESCE(cost_usd, 0) = 0
                  AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) > 0
-                 AND ($8::TEXT[] IS NULL OR agent_name = ANY($8))"#,
+                 AND ($8::TEXT[] IS NULL OR agent_name = ANY($8)
+                      OR (user_id = $9 AND (agent_name = ANY($10) OR agent_name LIKE $11)))"#,
         )
         .bind(start)
         .bind(now)
@@ -2444,6 +2623,9 @@ impl ObservabilityService {
         .bind(has_user_filter)
         .bind(&user_id_list)
         .bind(&scoped_names)
+        .bind(own_platform_user)
+        .bind(&PLATFORM_ROW_NAMES[..])
+        .bind(PLATFORM_STEP_ROW_PATTERN)
         .fetch_one(&self.db)
         .await
         .map_err(|e| ObservabilityError::Internal(e.to_string()))?;
@@ -2565,6 +2747,7 @@ impl ObservabilityService {
                 tool_call_count: tool_calls,
                 version: Some(version.clone()),
                 container_hours: round6(hours_by_agent.get(agent_uuid).copied().unwrap_or(0.0)),
+                sandbox_minutes: round6(minutes_by_agent.get(agent_uuid).copied().unwrap_or(0.0)),
                 previous: compare_previous.then(|| AgentFinopsPrevious {
                     total_cost: prev.map(|p| round6(p.total_cost)).unwrap_or(0.0),
                     operations: prev.map(|p| p.operations as usize).unwrap_or(0),
@@ -2580,6 +2763,41 @@ impl ObservabilityService {
                     avg_latency_ms: prev.and_then(|p| p.p50_latency),
                 }),
             });
+        }
+
+        // The platform's own calls are real spend under no registered agent, so the loop above
+        // never meets them. A caller who sees the whole fleet gets them in the totals, and as
+        // one slice of the spend chart; a scoped caller gets the same for their own calls only,
+        // which is all the queries above let through for them.
+        let mut platform_cost = 0.0;
+        let fleet_view = accessible.is_none() && parsed_owner_id.is_none() && agent_name.is_none();
+        if fleet_view || own_platform_user.is_some() {
+            let registered: HashSet<&str> =
+                agents.iter().map(|(_, name, _, _)| name.as_str()).collect();
+            let is_platform =
+                |r: &&TraceUsageAgg| r.platform && !registered.contains(r.agent_name.as_str());
+            for r in current_rows.iter().filter(is_platform) {
+                grand_input += r.input_tokens as u64;
+                grand_output += r.output_tokens as u64;
+                grand_cache_read += r.cache_read_tokens as u64;
+                grand_cache_creation += r.cache_creation_tokens as u64;
+                grand_cost += r.total_cost;
+                grand_tool_calls += r.tool_call_count as u64;
+                total_ops += r.operations as usize;
+                latency_samples.extend(r.p50_latency);
+                latency_samples_p95.extend(r.p95_latency);
+                latency_samples_p99.extend(r.p99_latency);
+                platform_cost += r.total_cost;
+            }
+            for r in prev_rows.iter().filter(is_platform) {
+                prev_grand_cost += r.total_cost;
+                prev_grand_total_tokens += (r.input_tokens + r.output_tokens) as u64;
+                prev_total_ops += r.operations as usize;
+                prev_grand_tool_calls += r.tool_call_count as u64;
+                prev_latency_samples.extend(r.p50_latency);
+                prev_latency_samples_p95.extend(r.p95_latency);
+                prev_latency_samples_p99.extend(r.p99_latency);
+            }
         }
 
         let avg_cost = if total_ops > 0 {
@@ -2663,6 +2881,13 @@ impl ObservabilityService {
                     pct: pct(others),
                 });
             }
+            if platform_cost > 0.0 {
+                slices.push(SpendPieSlice {
+                    agent_name: "Platform (routing and planning)".into(),
+                    spend_usd: round6(platform_cost),
+                    pct: pct(platform_cost),
+                });
+            }
             SpendByAgentBreakdown {
                 slices,
                 total_spend_usd: total,
@@ -2694,6 +2919,7 @@ impl ObservabilityService {
                     active_agents: active,
                     total_agents,
                     total_container_hours,
+                    total_sandbox_minutes,
                     unpriced_calls: unpriced_calls.max(0) as usize,
                     estimated_cost: current_rows.iter().map(|row| row.estimated_cost).sum(),
                     unknown_confidence_calls: current_rows
@@ -2995,6 +3221,7 @@ impl ObservabilityService {
 
     // ── 6c. finops/spend-calendar ─────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_finops_spend_calendar(
         &self,
         month: &str,
@@ -3002,6 +3229,7 @@ impl ObservabilityService {
         agent_name: Option<&str>,
         model: Option<&str>,
         provider: Option<&str>,
+        source: Option<&str>,
         access: FinopsAccess<'_>,
     ) -> Result<FinopsSpendCalendarResponse, ObservabilityError> {
         let scope = self.scope_binds(access).await?;
@@ -3027,17 +3255,18 @@ impl ObservabilityService {
         }
 
         let rows: Vec<DayRow> = sqlx::query_as(
-            r#"SELECT DATE(started_at) AS date,
+            r#"SELECT DATE(ts) AS date,
                       COALESCE(SUM(cost_usd), 0)::FLOAT8 AS spend_usd,
-                      COUNT(*)::BIGINT AS operations
-               FROM trace_usage
-               WHERE started_at >= $1 AND started_at < $2
+                      COALESCE(SUM(traces), 0)::BIGINT AS operations
+               FROM trace_spend
+               WHERE ts >= $1 AND ts < $2
                  AND ($3::TEXT IS NULL OR agent_name = $3)
                  AND ($4::TEXT IS NULL OR model = $4)
                  AND ($5::TEXT IS NULL OR provider = $5)
                  AND ($6::TEXT[] IS NULL OR agent_name = ANY($6::TEXT[]))
                  AND (NOT $7::BOOL OR user_id = ANY($8::UUID[]))
-               GROUP BY DATE(started_at)
+                 AND ($9::TEXT IS NULL OR source = $9)
+               GROUP BY DATE(ts)
                ORDER BY date"#,
         )
         .bind(month_start)
@@ -3048,6 +3277,7 @@ impl ObservabilityService {
         .bind(&scope.agent_names)
         .bind(scope.has_user_filter)
         .bind(&scope.user_ids)
+        .bind(source)
         .fetch_all(&self.db)
         .await
         .map_err(|e| ObservabilityError::Internal(e.to_string()))?;
@@ -3424,13 +3654,18 @@ impl ObservabilityService {
     pub async fn get_finops_insights(
         &self,
         payload: &InsightsRequest,
+        user_id: uuid::Uuid,
     ) -> Result<InsightsResponseEnvelope, ObservabilityError> {
         let base_url = self
             .config
             .openai_base_url
             .as_deref()
             .unwrap_or("https://api.openai.com/v1");
-        let api_key = self.config.openai_api_key.as_deref().unwrap_or_default();
+        let saved_key = nasiko_orchestrator::user_key::saved_openai_key(&self.db, user_id).await;
+        let api_key = saved_key
+            .as_deref()
+            .or(self.config.openai_api_key.as_deref())
+            .unwrap_or_default();
 
         let prompt = format!(
             r#"You are a FinOps analyst reviewing AI agent usage metrics for the last 30 days.
@@ -3672,7 +3907,34 @@ fn empty_agent_hours_response(
 
 /// `total_container_hours` is threaded in rather than zeroed: a deployment
 /// whose agents were all hard-deleted still has billable session history.
-fn empty_finops_response(total_container_hours: f64) -> FinopsDashboardResponse {
+/// The `trace_usage.agent_name`s the platform's own model calls are written under, which belong
+/// to no registered agent: the chat orchestrator (`router::usage_meta::PricedTurn::persist`), the
+/// routing selector (`nasiko_orchestrator` `write_selector_usage`) and MAF's run-level phases
+/// (`executor::maf_agent_name(None)`). MAF's per-step phases match [`PLATFORM_STEP_ROW_PATTERN`].
+const PLATFORM_ROW_NAMES: [&str; 3] = ["orchestrator", "router_selection", "maf"];
+
+/// SQL `LIKE` pattern for MAF's per-step rows, `maf:step<i>` (`executor::maf_agent_name`).
+const PLATFORM_STEP_ROW_PATTERN: &str = "maf:step%";
+
+/// The caller whose own platform rows a scoped FinOps view keeps, or `None` when it keeps none.
+///
+/// A scoped caller sees only the agents they may access, which a filter on agent name enforces;
+/// platform rows carry no agent, so that filter dropped them all, and a member's own
+/// orchestrator turns never reached their dashboard. They are matched on the row's user
+/// instead, so a caller sees their own and never anyone else's. An unscoped caller already sees
+/// every platform row, and a view narrowed to one agent or to the caller's own agents is about
+/// agents, so neither needs this.
+fn own_platform_rows_user(scoped: bool, narrowed: bool, caller: &str) -> Option<uuid::Uuid> {
+    if !scoped || narrowed {
+        return None;
+    }
+    caller.parse().ok()
+}
+
+fn empty_finops_response(
+    total_container_hours: f64,
+    total_sandbox_minutes: f64,
+) -> FinopsDashboardResponse {
     FinopsDashboardResponse {
         data: FinopsDashboardData {
             summary: FinopsSummary {
@@ -3683,6 +3945,7 @@ fn empty_finops_response(total_container_hours: f64) -> FinopsDashboardResponse 
                 active_agents: 0,
                 total_agents: 0,
                 total_container_hours,
+                total_sandbox_minutes,
                 unpriced_calls: 0,
                 estimated_cost: 0.0,
                 unknown_confidence_calls: 0,
@@ -3727,6 +3990,36 @@ mod tests {
     use nasiko_observability::Span;
 
     use super::*;
+
+    #[test]
+    fn a_scoped_caller_keeps_their_own_platform_rows() {
+        let caller = uuid::Uuid::new_v4();
+        assert_eq!(
+            own_platform_rows_user(true, false, &caller.to_string()),
+            Some(caller)
+        );
+    }
+
+    #[test]
+    fn an_unscoped_or_narrowed_view_adds_no_own_platform_rows() {
+        let caller = uuid::Uuid::new_v4().to_string();
+        assert_eq!(own_platform_rows_user(false, false, &caller), None);
+        assert_eq!(own_platform_rows_user(true, true, &caller), None);
+    }
+
+    #[test]
+    fn a_caller_without_a_user_id_sees_no_platform_rows() {
+        assert_eq!(own_platform_rows_user(true, false, ""), None);
+    }
+
+    /// The names are matched by value in SQL, so they must stay the ones the writers use.
+    #[test]
+    fn platform_row_names_match_the_maf_writers() {
+        use nasiko_orchestrator::maf::executor::maf_agent_name;
+        assert!(PLATFORM_ROW_NAMES.contains(&maf_agent_name(None).as_str()));
+        let step_prefix = PLATFORM_STEP_ROW_PATTERN.trim_end_matches('%');
+        assert!(maf_agent_name(Some(2)).starts_with(step_prefix));
+    }
 
     #[test]
     fn session_trace_window_is_anchored_to_historical_session() {
@@ -3982,6 +4275,7 @@ mod tests {
             tool_call_count: 0,
             version: None,
             container_hours: 0.0,
+            sandbox_minutes: 0.0,
             previous: None,
         }
     }

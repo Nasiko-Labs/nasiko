@@ -2,6 +2,9 @@
 //!
 //! Each test uses its own fixed ports (the platform, not the supervisor, picks a session's port),
 //! in a range of its own so tests running in parallel never collide.
+//!
+//! Session confinement needs Linux, so every test about the supervisor's own behaviour runs with
+//! both layers off; the confinement tests at the end build their own configuration.
 
 mod common;
 
@@ -10,19 +13,22 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{configure_body, http, wait_for_child};
-use harness_shim::supervisor::SupervisorConfig;
+use harness_shim::supervisor::{Confinement, SupervisorConfig};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "sup-token";
 
-/// A running supervisor, its workspace root and its scratch root.
+const UNCONFINED: Confinement = Confinement {
+    fs: false,
+    syscalls: false,
+};
+
+/// A running supervisor and its workspace root.
 struct Pod {
     addr: SocketAddr,
     /// The sessions' root, one level inside `outer`, so a path that escaped it would still land
     /// in this test's own directory.
     root: PathBuf,
-    /// The sessions' scratch root, beside `root`.
-    scratch: PathBuf,
     outer: tempfile::TempDir,
 }
 
@@ -31,36 +37,35 @@ fn real_shim() -> PathBuf {
 }
 
 async fn start(max: usize) -> Pod {
-    start_with(max, real_shim()).await
+    start_with(max, real_shim(), UNCONFINED).await
 }
 
-fn config(max: usize, shim_binary: PathBuf, workspace_root: PathBuf) -> SupervisorConfig {
+fn config(
+    max: usize,
+    shim_binary: PathBuf,
+    workspace_root: PathBuf,
+    confinement: Confinement,
+) -> SupervisorConfig {
     SupervisorConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         token: TOKEN.into(),
         shim_binary,
         workspace_root,
-        scratch_root: None,
         max_sessions: max,
+        confinement,
     }
 }
 
-async fn start_with(max: usize, shim_binary: PathBuf) -> Pod {
+async fn start_with(max: usize, shim_binary: PathBuf, confinement: Confinement) -> Pod {
     let outer = tempfile::tempdir().unwrap();
     let root = outer.path().join("root");
-    let scratch = outer.path().join("scratch");
     std::fs::create_dir(&root).unwrap();
-    std::fs::create_dir(&scratch).unwrap();
-    let config = SupervisorConfig {
-        scratch_root: Some(scratch.clone()),
-        ..config(max, shim_binary, root.clone())
-    };
+    let config = config(max, shim_binary, root.clone(), confinement);
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(harness_shim::supervisor::run(config, Some(tx)));
     Pod {
         addr: rx.await.unwrap(),
         root,
-        scratch,
         outer,
     }
 }
@@ -209,53 +214,15 @@ async fn delete_stops_and_purge_removes_the_directory() {
 }
 
 #[tokio::test]
-async fn a_session_gets_its_own_scratch_directory_until_purged() {
-    let pod = start(8).await;
-    put(pod.addr, "s-a", 23401).await;
-    put(pod.addr, "s-b", 23402).await;
-    assert!(pod.scratch.join("s-a").is_dir());
-    assert!(pod.scratch.join("s-b").is_dir());
-    // Its TMPDIR, which must exist before anything writes a temporary file.
-    assert!(pod.scratch.join("s-a/tmp").is_dir());
-    std::fs::write(pod.scratch.join("s-a/cache"), "x").unwrap();
-
-    // A suspend keeps it; the purge takes it, and only its own.
-    assert_eq!(delete(pod.addr, "/sessions/s-a").await, 204);
-    assert!(pod.scratch.join("s-a/cache").is_file());
-    assert_eq!(delete(pod.addr, "/sessions/s-a?purge=true").await, 204);
-    assert!(!pod.scratch.join("s-a").exists());
-    assert!(pod.scratch.join("s-b").is_dir());
-}
-
-#[tokio::test]
-async fn a_scratch_root_that_is_not_a_directory_is_a_startup_error() {
-    let outer = tempfile::tempdir().unwrap();
-    let config = SupervisorConfig {
-        scratch_root: Some(outer.path().join("absent")),
-        ..config(8, real_shim(), outer.path().into())
-    };
-    let err = harness_shim::supervisor::run(config, None)
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("HARNESS_SCRATCH_ROOT"),
-        "{err:#}"
-    );
-}
-
-#[tokio::test]
 async fn purging_an_unknown_session_removes_its_directory() {
     let pod = start(8).await;
     // Left behind by a supervisor that restarted and so forgot the session.
     let left = pod.root.join("s-old");
     std::fs::create_dir_all(left.join("home")).unwrap();
     std::fs::write(left.join("home/notes"), "x").unwrap();
-    let scratch = pod.scratch.join("s-old");
-    std::fs::create_dir_all(scratch.join("npm")).unwrap();
 
     assert_eq!(delete(pod.addr, "/sessions/s-old?purge=true").await, 204);
     assert!(!left.exists());
-    assert!(!scratch.exists());
 }
 
 #[tokio::test]
@@ -296,7 +263,7 @@ async fn a_shim_that_fails_to_start_is_torn_down_and_the_next_put_retries() {
     let bin = tempfile::tempdir().unwrap();
     let shim_binary = bin.path().join("shim");
     repoint(&shim_binary, Path::new("/usr/bin/false"));
-    let pod = start_with(8, shim_binary.clone()).await;
+    let pod = start_with(8, shim_binary.clone(), UNCONFINED).await;
 
     let (code, failed) = put(pod.addr, "s-a", 23361).await;
     assert_eq!(code, 500, "{failed}");
@@ -377,4 +344,173 @@ async fn a_bad_id_port_or_body_is_refused() {
     assert_eq!(code, 400);
     assert!(!answers(23351).await);
     assert_eq!(std::fs::read_dir(&pod.root).unwrap().count(), 0);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn confinement_outside_linux_is_a_startup_error() {
+    let root = tempfile::tempdir().unwrap();
+    let fs_only = Confinement {
+        fs: true,
+        syscalls: false,
+    };
+    let syscalls_only = Confinement {
+        fs: false,
+        syscalls: true,
+    };
+    for confinement in [fs_only, syscalls_only] {
+        let config = config(8, real_shim(), root.path().into(), confinement);
+        let err = harness_shim::supervisor::run(config, None)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains(std::env::consts::OS), "{err}");
+    }
+}
+
+/// The confinement layers, proven through a real session: the supervisor confines the shim, and
+/// the shim's harness (a probe script) reports what it could reach.
+#[cfg(target_os = "linux")]
+mod confined {
+    use common::{assert_echoes, first_line};
+
+    use super::*;
+
+    /// Run as session `s-a`'s harness: one line saying what it could reach, then `cat`, so the
+    /// shim keeps a child. `own`: create, read and run a file in its own directory; `tmp`:
+    /// whether `mktemp` lands in its own directory or the pod's shared `/tmp`; `shared_tmp`:
+    /// writing `/tmp` by name; `sibling`: reading `$SIBLING`, a file in another session's
+    /// directory.
+    const PROBE: &str = r#"own=failed tmp=shared shared_tmp=denied sibling=denied
+dir=$(pwd)
+printf 'x\n' > own.txt && [ "$(cat own.txt)" = x ] \
+  && printf '#!/bin/sh\necho ran\n' > run.sh && chmod +x run.sh && [ "$(./run.sh)" = ran ] \
+  && own=ok
+t=$(mktemp) && echo y > "$t" && case "$t" in "$dir"/*) tmp=private;; esac
+if { echo z > "/tmp/probe-$$"; } 2>/dev/null; then shared_tmp=writable; rm -f "/tmp/probe-$$"; fi
+cat "$SIBLING" >/dev/null 2>&1 && sibling=read
+echo "own=$own tmp=$tmp shared_tmp=$shared_tmp sibling=$sibling"
+exec cat
+"#;
+
+    /// Whether this kernel can run the filesystem layer (Landlock ABI 2 or later). A kernel that
+    /// cannot would fail the supervisor's startup; the tests that need it say so and skip.
+    fn landlock_available() -> bool {
+        // SAFETY: a version query (`LANDLOCK_CREATE_RULESET_VERSION`): no pointers are read.
+        let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1u32) };
+        if abi < 2 {
+            eprintln!("skipped: this kernel offers no Landlock ABI 2 (got {abi})");
+        }
+        abi >= 2
+    }
+
+    /// Starts `s-a` under `confinement` with [`PROBE`] as its harness, beside a sibling session
+    /// directory `s-b` holding a sentinel, and returns the line the probe reports.
+    async fn probe(confinement: Confinement, port: u16) -> String {
+        let pod = start_with(8, real_shim(), confinement).await;
+        let sibling = pod.root.join("s-b");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sentinel = sibling.join("secret");
+        std::fs::write(&sentinel, "s-b's own").unwrap();
+
+        let (code, placed) = put(pod.addr, "s-a", port).await;
+        assert_eq!(code, 200, "{placed}");
+        let script = pod.root.join("s-a/probe.sh");
+        std::fs::write(&script, PROBE).unwrap();
+        let env = json!({
+            "HARNESS_CMD": format!("sh {}", script.display()),
+            "SIBLING": sentinel,
+        });
+        let body = configure_body("t1", env, "h1");
+        let (code, _) = http(shim(port), "POST", "/control/configure", None, &body).await;
+        assert_eq!(code, 204);
+        wait_for_child(shim(port), "t1", "running").await;
+        first_line(shim(port), "t1")
+            .await
+            .expect("the probe reported nothing")
+    }
+
+    #[tokio::test]
+    async fn a_confined_session_reaches_its_own_directory_and_nothing_of_its_sibling() {
+        if !landlock_available() {
+            return;
+        }
+        let outcome = probe(Confinement::default(), 23381).await;
+        assert_eq!(
+            outcome,
+            "own=ok tmp=private shared_tmp=denied sibling=denied"
+        );
+    }
+
+    /// The private tmp must not count as workspace content: the shim clones a session's
+    /// repository only into a directory holding nothing but `home`.
+    #[tokio::test]
+    async fn a_confined_session_still_wants_its_clone() {
+        if !landlock_available() {
+            return;
+        }
+        let pod = start_with(8, real_shim(), Confinement::default()).await;
+        let (code, placed) = put(pod.addr, "s-a", 23397).await;
+        assert_eq!(code, 200, "{placed}");
+        let dir = pod.root.join("s-a");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["home"]);
+        assert!(dir.join("home/.tmp").is_dir());
+        assert!(harness_shim::workspace::needs_clone(&dir).unwrap());
+    }
+
+    #[tokio::test]
+    async fn without_the_filesystem_layer_a_session_reads_its_sibling() {
+        let fs_off = Confinement {
+            fs: false,
+            syscalls: true,
+        };
+        let outcome = probe(fs_off, 23391).await;
+        assert_eq!(
+            outcome,
+            "own=ok tmp=shared shared_tmp=writable sibling=read"
+        );
+    }
+
+    /// Run as a harness: reports how many seccomp filters it runs under, then `cat`.
+    const FILTERS: &str = r#"while read -r key value; do
+  [ "$key" = Seccomp_filters: ] && echo "filters=$value"
+done < /proc/self/status
+exec cat
+"#;
+
+    /// The seccomp filters on this process's main thread (the container runtime's own, if any).
+    fn own_seccomp_filters() -> u32 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Seccomp_filters:"))
+            .map_or(0, |count| count.trim().parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_syscall_layer_installs_one_filter_and_an_ordinary_shell_still_works() {
+        let syscalls_only = Confinement {
+            fs: false,
+            syscalls: true,
+        };
+        let pod = start_with(8, real_shim(), syscalls_only).await;
+        let port = 23395;
+        assert_eq!(put(pod.addr, "s-a", port).await.0, 200);
+        let script = pod.root.join("s-a/filters.sh");
+        std::fs::write(&script, FILTERS).unwrap();
+        let env = json!({"HARNESS_CMD": format!("sh {}", script.display())});
+        let body = configure_body("t1", env, "h1");
+        let (code, _) = http(shim(port), "POST", "/control/configure", None, &body).await;
+        assert_eq!(code, 204);
+        wait_for_child(shim(port), "t1", "running").await;
+
+        let expected = format!("filters={}", own_seccomp_filters() + 1);
+        let reported = first_line(shim(port), "t1").await;
+        assert_eq!(reported.as_deref(), Some(expected.as_str()));
+        assert_echoes(shim(port), "t1", "hello through the filter").await;
+    }
 }

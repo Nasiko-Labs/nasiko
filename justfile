@@ -112,7 +112,8 @@ build-harness-images TAG="0.1.0" REPO="nasiko":
     )
     for h in opencode claude-code codex; do
       ctx=agents/harnesses/$h
-      # Every image carries both binaries.
+      # Both binaries go everywhere so the loop stays uniform; only the opencode and codex images
+      # COPY the supervisor (claude-code does not carry it yet).
       for bin in harness-shim harness-supervisor; do
         cp "$ws/x86_64-unknown-linux-musl/release/$bin" "$ctx/$bin"
       done
@@ -120,13 +121,6 @@ build-harness-images TAG="0.1.0" REPO="nasiko":
       # whatever the build host.
       {{docker}} build --platform linux/amd64 ${args[$h]} -t {{REPO}}/harness-$h:{{TAG}} "$ctx"
     done
-
-# End-to-end check of local A2A agents against a real CrewAI agent and a real LangGraph server:
-# `nasiko agents discover`, then registration and LLM routing through a real nasiko-server
-# (`nasiko connect`/`disconnect`). Needs python3 (3.10+) and `just infra`; the first run installs
-# both frameworks. `just test-discovery --discovery-only` skips the server half.
-test-discovery *args:
-    scripts/a2a-discovery-e2e/run.sh {{args}}
 
 # Phase II — library-crate integration tests that need Postgres (run `just infra` first).
 # Serial for the same reason `test-server` is: they share one database, and `nasiko-hitl`'s own

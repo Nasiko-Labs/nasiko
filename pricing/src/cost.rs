@@ -54,21 +54,14 @@ pub fn cost(usage: &NormalizedUsage, quote: &PriceQuote) -> CostBreakdown {
         // call that spent nothing is exactly zero whatever rate was guessed,
         // and flagging it would matter: `add_assign` keeps `estimated` sticky,
         // so a single token-less span would mark a whole session's total as an
-        // estimate while every dollar in it came from a looked-up rate.
-        estimated: total_usd > 0.0 && charged_at_a_guess(usage, quote),
+        // estimate while every dollar in it came from a looked-up rate. The same
+        // holds per part: inferred cache rates leave a call with no cache use exact.
+        estimated: if quote.only_cache_estimated {
+            cache_read_usd + cache_creation_usd > 0.0
+        } else {
+            quote.estimated && total_usd > 0.0
+        },
     }
-}
-
-/// Whether any rate this call's own tokens were charged at is a guess. Input and output
-/// share one source; a cache rate counts only when the call carries tokens of that
-/// class. Most synced books carry no cache prices at all, so without this every call to
-/// such a provider would read as an estimate although every dollar in it came from a
-/// looked-up rate — and a call that merely read the cache would be flagged for a creation
-/// rate it was never charged.
-fn charged_at_a_guess(usage: &NormalizedUsage, quote: &PriceQuote) -> bool {
-    quote.source.is_estimate()
-        || (usage.cache_read > 0 && quote.cache_read_source.is_estimate())
-        || (usage.cache_creation > 0 && quote.cache_creation_source.is_estimate())
 }
 
 /// Six decimal places — a sub-cent-per-call granularity that still sums cleanly
@@ -94,16 +87,9 @@ mod tests {
             cache_read_source: PriceSource::Exact,
             cache_creation_source: PriceSource::Exact,
             estimated: false,
+            only_cache_estimated: false,
             resolved_as: "test".into(),
         }
-    }
-
-    /// A quote whose input and output rates are a guess, as when the model is unknown.
-    fn guessed_quote() -> PriceQuote {
-        let mut q = quote(2.50, 10.0, 0.25, 0.0);
-        q.source = PriceSource::Default;
-        q.estimated = true;
-        q
     }
 
     fn usage(input: u64, output: u64, read: u64, creation: u64) -> NormalizedUsage {
@@ -164,14 +150,8 @@ mod tests {
 
     #[test]
     fn an_estimated_rate_marks_the_cost_estimated() {
-        assert!(cost(&usage(100, 100, 0, 0), &guessed_quote()).estimated);
-    }
-
-    #[test]
-    fn a_name_only_match_marks_the_cost_estimated() {
-        // The row may be another provider's, so the figure is not this provider's price.
-        let mut q = quote(0.05, 0.25, 0.006, 0.0);
-        q.source = PriceSource::ModelOnly;
+        let mut q = quote(2.50, 10.0, 0.25, 0.0);
+        q.estimated = true;
         assert!(cost(&usage(100, 100, 0, 0), &q).estimated);
     }
 
@@ -180,54 +160,20 @@ mod tests {
         // `estimated` is sticky when breakdowns accumulate, so a token-less span
         // priced from the fallback table would otherwise mark an entire
         // session's total estimated while every dollar in it was looked up.
-        let c = cost(&usage(0, 0, 0, 0), &guessed_quote());
+        let mut q = quote(2.50, 10.0, 0.25, 0.0);
+        q.estimated = true;
+        let c = cost(&usage(0, 0, 0, 0), &q);
         assert_eq!(c.total_usd, 0.0);
         assert!(!c.estimated);
-    }
-
-    #[test]
-    fn an_inferred_cache_rate_does_not_mark_a_call_that_never_touched_the_cache() {
-        // Most synced books carry no cache prices, so both cache rates are inferred. A call
-        // with only input and output was charged at looked-up rates and is exact.
-        let mut q = quote(0.05, 0.25, 0.005, 0.0);
-        q.cache_source = PriceSource::Ratio;
-        q.cache_read_source = PriceSource::Ratio;
-        q.cache_creation_source = PriceSource::Ratio;
-        q.estimated = true;
-        let c = cost(&usage(1_000, 500, 0, 0), &q);
-        assert!(c.total_usd > 0.0);
-        assert!(!c.estimated);
-    }
-
-    #[test]
-    fn an_inferred_cache_rate_marks_a_call_that_was_charged_at_it() {
-        let mut q = quote(0.05, 0.25, 0.005, 0.0);
-        q.cache_source = PriceSource::Ratio;
-        q.cache_read_source = PriceSource::Ratio;
-        q.cache_creation_source = PriceSource::Ratio;
-        assert!(cost(&usage(1_000, 500, 500, 0), &q).estimated, "cache read");
-        assert!(
-            cost(&usage(1_000, 500, 0, 500), &q).estimated,
-            "cache write"
-        );
-    }
-
-    #[test]
-    fn a_looked_up_read_rate_is_exact_when_only_the_unused_creation_rate_is_inferred() {
-        // A provider that reports cache hits but never writes: the read rate is in its
-        // book, the creation rate is inferred, and only the read rate is charged.
-        let mut q = quote(0.15, 0.60, 0.015, 0.0);
-        q.cache_source = PriceSource::Ratio;
-        q.cache_creation_source = PriceSource::Ratio;
-        q.estimated = true;
-        assert!(!cost(&usage(1_000, 500, 500, 0), &q).estimated);
     }
 
     #[test]
     fn accumulating_keeps_estimated_sticky() {
         let mut total = cost(&usage(100, 100, 0, 0), &quote(1.0, 1.0, 1.0, 1.0));
         assert!(!total.estimated);
-        total.add(cost(&usage(100, 100, 0, 0), &guessed_quote()));
+        let mut estimated_quote = quote(1.0, 1.0, 1.0, 1.0);
+        estimated_quote.estimated = true;
+        total.add(cost(&usage(100, 100, 0, 0), &estimated_quote));
         assert!(total.estimated, "one estimate makes the total an estimate");
     }
 
@@ -251,5 +197,31 @@ mod tests {
             cost(&usage(0, 0, 0, 0), &quote(15.0, 75.0, 1.5, 18.75)).total_usd,
             0.0
         );
+    }
+
+    #[test]
+    fn inferred_cache_rates_leave_a_call_without_cache_use_exact() {
+        let mut q = quote(0.28, 0.42, 0.028, 0.0);
+        q.estimated = true; // cache rates inferred, input/output exact
+        q.only_cache_estimated = true;
+        let c = cost(&usage(1_000, 500, 0, 0), &q);
+        assert!(!c.estimated);
+    }
+
+    #[test]
+    fn inferred_cache_rates_flag_a_call_that_read_the_cache() {
+        let mut q = quote(0.28, 0.42, 0.028, 0.0);
+        q.estimated = true;
+        q.only_cache_estimated = true;
+        let c = cost(&usage(1_000, 500, 8_000, 0), &q);
+        assert!(c.estimated);
+    }
+
+    #[test]
+    fn guessed_main_rates_flag_any_priced_call() {
+        let mut q = quote(2.50, 10.0, 0.625, 1.5625);
+        q.estimated = true;
+        let c = cost(&usage(100, 100, 0, 0), &q);
+        assert!(c.estimated);
     }
 }

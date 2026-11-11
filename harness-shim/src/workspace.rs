@@ -159,13 +159,15 @@ async fn run_git_clone(
         .env_remove(REPO_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(askpass) = askpass {
         command.env("GIT_ASKPASS", askpass.path());
     }
-    let mut child = crate::reaper::OwnChild::spawn(&mut command)
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("could not run git: {e}"))?;
-    let stderr = child.take_stderr().ok_or("git stderr not piped")?;
+    let stderr = child.stderr.take().ok_or("git stderr not piped")?;
     let token = spec.token.clone();
     // Git's stderr goes to the shim log line by line; the tail is kept for the user's notice.
     let logger = tokio::spawn(async move {
@@ -300,19 +302,12 @@ mod tests {
             path = askpass.path().to_owned();
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "owner only");
-            // Another test thread that forks between this file's `open` and `close` holds its write
-            // fd until its own exec, and running the file then fails with ETXTBSY. It clears at once.
             let answer = |prompt: &str| {
-                for _ in 0..20 {
-                    match std::process::Command::new(&path).arg(prompt).output() {
-                        Ok(out) => return String::from_utf8(out.stdout).unwrap(),
-                        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(e) => panic!("running the askpass file: {e}"),
-                    }
-                }
-                panic!("the askpass file stayed busy");
+                let out = std::process::Command::new(&path)
+                    .arg(prompt)
+                    .output()
+                    .unwrap();
+                String::from_utf8(out.stdout).unwrap()
             };
             assert_eq!(
                 answer("Username for 'https://github.com': "),

@@ -5,11 +5,10 @@
 //! by `mcp::wiring` and stored hashed in `agent_gateway_tokens`), and the user
 //! identity is resolved server-side — from the request's `traceparent` via the
 //! `flows` row + `flow_participants` check, or, for a CLI-bound local
-//! coding-agent row or a discovered A2A agent's row with no flow (or none
-//! that resolves), from the row's own owner instead — see
-//! docs/MCP_GATEWAY_AGENT_AUTH.md §2.4 rule 3b. This handler is thin —
-//! identity, usage tracking, flow events — all protocol logic lives in
-//! `nasiko_mcp_gateway::protocol`.
+//! coding-agent row with no flow (or none that resolves), from the row's own
+//! owner instead — see docs/MCP_GATEWAY_AGENT_AUTH.md §2.4 rule 3b. This
+//! handler is thin — identity, usage tracking, flow events — all protocol
+//! logic lives in `nasiko_mcp_gateway::protocol`.
 
 use axum::{
     Json,
@@ -23,6 +22,7 @@ use uuid::Uuid;
 use nasiko_mcp_gateway::protocol;
 use nasiko_mcp_gateway::types::codes;
 
+use crate::mcp::identity::deny;
 use crate::state::AppState;
 
 /// Agent-facing MCP JSON-RPC gateway. Generic `tools/list` / `tools/call`
@@ -35,8 +35,7 @@ use crate::state::AppState;
 /// 2. `tools/list` (and initialize/ping) → allowed with agent-only identity
 /// 3. `tools/call` with no/unknown/dead-flow traceparent → 403
 /// 3b. …unless the agent's row is a CLI-bound local coding agent
-///     (`coding_agent_integration_id` set) or an A2A agent the CLI discovered
-///     on the user's machine (`discovered_on` set) — such a row is never
+///     (`coding_agent_integration_id` set) — such a row is never
 ///     dispatched through a flow, so a flow-less `tools/call` resolves to its
 ///     owner instead of 403 (`agent_owner`, below `dispatch`)
 /// 4. `tools/call` where the agent is not a recorded flow participant → 403
@@ -47,7 +46,7 @@ use crate::state::AppState;
     tag = "mcp",
     params(
         ("Authorization" = String, Header, description = "`Bearer <MCP_GATEWAY_TOKEN>` — the per-agent gateway credential injected into the container env at deploy time"),
-        ("traceparent" = Option<String>, Header, description = "W3C trace context naming the flow this call belongs to — required for `tools/call`, except for a CLI-bound local coding-agent row (`coding_agent_integration_id` set) or a discovered A2A agent (`discovered_on` set), which resolves to its owner when the flow lookup fails; otherwise the user identity is resolved from the flow record"),
+        ("traceparent" = Option<String>, Header, description = "W3C trace context naming the flow this call belongs to — required for `tools/call`, except for a CLI-bound local coding-agent row (`coding_agent_integration_id` set), which resolves to its owner when the flow lookup fails; otherwise the user identity is resolved from the flow record"),
         ("MCP-Protocol-Version" = Option<String>, Header, description = "Negotiated MCP protocol version; an unsupported value is rejected with 400 on implemented methods"),
     ),
     request_body(content = Object, description = "JSON-RPC 2.0 request: `tools/list` or `tools/call`"),
@@ -56,7 +55,7 @@ use crate::state::AppState;
         (status = 202, description = "Notification accepted (no `id` in request); empty object body", body = Object),
         (status = 400, description = "Unsupported or undecodable `MCP-Protocol-Version` on a method this gateway implements"),
         (status = 401, description = "Missing/unknown/revoked gateway token"),
-        (status = 403, description = "`tools/call` outside a live flow the agent participates in (except a local coding-agent row or a discovered A2A agent, which resolves to its owner instead), or identity store unavailable"),
+        (status = 403, description = "`tools/call` outside a live flow the agent participates in (except a local coding-agent row, which resolves to its owner instead), or identity store unavailable"),
         (status = 413, description = "Request body over the configured `MCP_GATEWAY_MAX_BODY_BYTES` limit"),
     ),
 )]
@@ -95,8 +94,7 @@ pub async fn mcp_gateway(
 /// tool.
 ///
 /// That bound does NOT hold for a CLI-bound local coding-agent row
-/// (`coding_agent_integration_id` set) or a discovered A2A agent
-/// (`discovered_on` set, minted by `nasiko connect <agent>`): such a row has no
+/// (`coding_agent_integration_id` set): such a row has no
 /// flow to require, so a leaked connect URL for one CAN call tools —
 /// attributed to, and scoped to, that row's owner: exactly the connectors the
 /// owner can access (their own, plus anything shared to them) that are also
@@ -122,7 +120,7 @@ pub async fn mcp_gateway(
     tag = "mcp",
     params(
         ("token" = String, Path, description = "The per-agent `MCP_GATEWAY_TOKEN`, carried in the path for MCP clients that cannot set headers. Pre-composed as `MCP_GATEWAY_CONNECT_URL` in the container env."),
-        ("traceparent" = Option<String>, Header, description = "W3C trace context naming the flow this call belongs to — required for `tools/call`, except for a CLI-bound local coding-agent row (`coding_agent_integration_id` set) or a discovered A2A agent (`discovered_on` set), which resolves to its owner when the flow lookup fails; otherwise the user identity is resolved from the flow record"),
+        ("traceparent" = Option<String>, Header, description = "W3C trace context naming the flow this call belongs to — required for `tools/call`, except for a CLI-bound local coding-agent row (`coding_agent_integration_id` set), which resolves to its owner when the flow lookup fails; otherwise the user identity is resolved from the flow record"),
         ("MCP-Protocol-Version" = Option<String>, Header, description = "Negotiated MCP protocol version; an unsupported value is rejected with 400 on implemented methods"),
     ),
     request_body(content = Object, description = "JSON-RPC 2.0 request: `tools/list` or `tools/call`"),
@@ -131,7 +129,7 @@ pub async fn mcp_gateway(
         (status = 202, description = "Notification accepted (no `id` in request); empty object body", body = Object),
         (status = 400, description = "Unsupported or undecodable `MCP-Protocol-Version` on a method this gateway implements"),
         (status = 401, description = "Unknown/revoked gateway token"),
-        (status = 403, description = "`tools/call` outside a live flow the agent participates in (except a local coding-agent row or a discovered A2A agent, which resolves to its owner instead), or identity store unavailable"),
+        (status = 403, description = "`tools/call` outside a live flow the agent participates in (except a local coding-agent row, which resolves to its owner instead), or identity store unavailable"),
         (status = 413, description = "Request body over the configured `MCP_GATEWAY_MAX_BODY_BYTES` limit"),
     ),
 )]
@@ -237,34 +235,17 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
     // into the identity header it forwards to system backends, specifically so
     // a caller can't launder an unverified trace id into a header a backend is
     // told to trust unconditionally.
-    // A harness session's calls are held to the session's mode (TECH-2026-019 §6). Only a session
-    // token names the session, so only its calls carry one.
-    let mut session_mode = None;
     let (agent_id, user_id, verified_flow_id, synthesized_tp): (
         Uuid,
         Uuid,
         Option<String>,
         Option<String>,
-    ) = match session_identity(state, token, header_traceparent).await {
+    ) = match try_session_identity(state, token, header_traceparent).await {
         SessionResolution::Session {
             agent_id,
             user_id,
             flow_id,
-            session_id,
         } => {
-            session_mode = match crate::sessions::routes::enforced_mode(
-                state,
-                &session_id,
-                agent_id,
-            )
-            .await
-            {
-                Ok(mode) => mode,
-                Err(e) => {
-                    tracing::error!(error = %e, "mcp gateway: session mode unreadable — failing closed");
-                    return (StatusCode::FORBIDDEN, "session mode unavailable").into_response();
-                }
-            };
             let synthesized = synth_traceparent(&flow_id);
             (agent_id, user_id, Some(flow_id), Some(synthesized))
         }
@@ -290,9 +271,8 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
             // Resolve the user identity. `tools/call` (rules 3+4) requires the
             // traceparent to name a live flow this agent was dispatched into —
             // the flow's user is the authorization subject — except for a
-            // CLI-bound local coding-agent row or a discovered A2A agent (rule
-            // 3b, `agent_owner` below), which has no flow to require and
-            // resolves to its owner instead.
+            // CLI-bound local coding-agent row (rule 3b, `agent_owner` below),
+            // which has no flow to require and resolves to its owner instead.
             // Read-only methods (initialize/ping/tools/list, rule 2) work
             // agent-only: the flow user when one resolves, else the agent's
             // owner (startup-time tool discovery happens outside any flow).
@@ -303,14 +283,12 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
                 Err(denial) => match agent_owner(state, agent_id).await {
                     // Deliberate policy (MCP_GATEWAY_AGENT_AUTH.md §5, rule
                     // 3b): a local coding agent — a row the CLI bound with
-                    // `coding_agent_integration_id` — or an A2A agent the CLI
-                    // discovered (`discovered_on`) is never dispatched
+                    // `coding_agent_integration_id` — is never dispatched
                     // through the proxy, so it never has a flow; it acts as
                     // its owner instead, even for `tools/call`. Same
                     // predicate the LLM router uses for the same rows
                     // (`oss/llm-router/src/resolver/mod.rs`,
-                    // `coding_agent_integration_id IS NOT NULL` /
-                    // `discovered_on IS NOT NULL`), so the
+                    // `coding_agent_integration_id IS NOT NULL`), so the
                     // gateway and the router agree on which rows count as
                     // "personal desks" — though not on how they're billed:
                     // the router always attributes these rows to their
@@ -439,7 +417,6 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
         &body,
         traceparent,
         verified_flow_id.as_deref(),
-        session_mode,
     );
     let result = match &tool_span {
         Some(span) => {
@@ -542,7 +519,110 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
 // `verified_flow_id`, the only form `protocol::handle_request` may sign into
 // the identity header sent to system backends — never a raw, unverified
 // `traceparent`.
-use crate::mcp::identity::{SessionResolution, bearer_token, flow_user, session_identity};
+use crate::mcp::identity::{bearer_token, flow_user};
+
+/// Outcome of trying to read a coding-agent session token off the credential.
+enum SessionResolution {
+    /// A valid, non-revoked session token: use its signed identity directly.
+    Session {
+        agent_id: Uuid,
+        user_id: Uuid,
+        flow_id: String,
+    },
+    /// Not a session token (the ngt_ gateway token, or anything else) — the
+    /// caller should fall back to the deploy-time-token + traceparent path.
+    NotSession,
+    /// A session token that must be rejected (revoked, malformed claims, or the
+    /// store could not be reached).
+    Deny(Response),
+}
+
+/// Try to authenticate the credential as a coding-agent session token.
+///
+/// The signature proves `{agent_id, user_id}`, so — unlike the A2A path — this needs no
+/// live-flow freshness window (a long turn is never rejected for age). The DB touches are the
+/// `jti` revocation check, so a token can still be killed before its `exp`, and the flow
+/// attribution: a later turn's flow (the traceparent's, else the session's newest) is used only
+/// when that user owns it and the agent is a recorded participant, else the claim.
+async fn try_session_identity(
+    state: &AppState,
+    token: &str,
+    traceparent: Option<&str>,
+) -> SessionResolution {
+    let secret = &state.config.agent_jwt_secret;
+    // Unconfigured secret ⇒ this deployment doesn't issue session tokens; leave
+    // the legacy path untouched.
+    if secret.is_empty() {
+        return SessionResolution::NotSession;
+    }
+    let algorithm = nasiko_session_token::parse_algorithm(&state.config.agent_jwt_algorithm);
+
+    let claims = match nasiko_session_token::verify_session_token(token, secret, algorithm) {
+        Ok(claims) => claims,
+        Err(nasiko_session_token::SessionTokenError::NotSessionToken) => {
+            return SessionResolution::NotSession;
+        }
+        // Expired or otherwise unusable session token: reject rather than fall
+        // back (a fallback would just 401 on the ngt_ lookup anyway).
+        Err(e) => {
+            return SessionResolution::Deny(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    format!("session token rejected: {e}"),
+                )
+                    .into_response(),
+            );
+        }
+    };
+
+    let agent_id = match Uuid::parse_str(&claims.agent_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return SessionResolution::Deny(deny("session token agent_id is not a UUID".into()));
+        }
+    };
+    let user_id = match Uuid::parse_str(&claims.user_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return SessionResolution::Deny(deny("session token user_id is not a UUID".into()));
+        }
+    };
+
+    match is_session_token_revoked(&state.db, &claims.jti).await {
+        Ok(false) => {
+            let trace_flow = traceparent
+                .and_then(nasiko_flow::FlowContext::from_traceparent)
+                .map(|ctx| ctx.flow_id);
+            let attributed = nasiko_session_token::attribution::attributed_flow(
+                &state.db,
+                trace_flow.as_deref(),
+                &claims,
+            )
+            .await;
+            SessionResolution::Session {
+                agent_id,
+                user_id,
+                flow_id: attributed.flow_id,
+            }
+        }
+        Ok(true) => SessionResolution::Deny(deny("session token revoked".into())),
+        Err(e) => {
+            // Rule 5: fail closed on identity-store failure.
+            tracing::error!(error = %e, "mcp gateway: revocation check failed — failing closed");
+            SessionResolution::Deny(deny("identity store unavailable".into()))
+        }
+    }
+}
+
+/// True if this `jti` has been revoked.
+async fn is_session_token_revoked(db: &sqlx::PgPool, jti: &str) -> sqlx::Result<bool> {
+    let found: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM revoked_session_tokens WHERE jti = $1")
+            .bind(jti)
+            .fetch_optional(db)
+            .await?;
+    Ok(found.is_some())
+}
 
 /// Build a well-formed `traceparent` for a flow id from a session token, so the
 /// rest of the gateway (flow events, tool-approval context) sees the same W3C
@@ -553,18 +633,16 @@ fn synth_traceparent(flow_id: &str) -> String {
     ctx.to_traceparent()
 }
 
-/// `(owner_id, is_local)` for a live (non-deleted) agent — one query
+/// `(owner_id, is_coding_agent)` for a live (non-deleted) agent — one query
 /// where there used to be two (a plain `agent_owner` for the read-only
 /// fallback, a separate `coding_agent_owner` for rule 3b), because the
 /// `Err(denial)` arm above always needs both facts about the very same row at
-/// once. `is_local` is `coding_agent_integration_id IS NOT NULL`
-/// (`oss/migrations/0019_coding_agent_identity.sql`) or `discovered_on IS NOT
-/// NULL` (`oss/migrations/0110_discovered_agents.sql`) — deliberately the
-/// columns themselves, never agent metadata or name — matching
-/// `is_coding_agent` and `is_discovered_agent` in
-/// `oss/llm-router/src/resolver/mod.rs`, so the gateway and the LLM router
+/// once. `is_coding_agent` is `coding_agent_integration_id IS NOT NULL`
+/// (`oss/migrations/0019_coding_agent_identity.sql`) — deliberately the
+/// column itself, never agent metadata or name — matching `is_coding_agent`
+/// in `oss/llm-router/src/resolver/mod.rs`, so the gateway and the LLM router
 /// agree on which rows this policy covers. Such a row is single-owner by
-/// construction (the CLI only binds or registers rows the login owns;
+/// construction (the CLI only binds rows the login owns;
 /// `agent_owner_or_reject` gates every mint), so "the owner" is unambiguous.
 ///
 /// `Ok(None)` means the agent is genuinely gone (401, stale credential);
@@ -575,8 +653,7 @@ async fn agent_owner(
     agent_id: Uuid,
 ) -> Result<Option<(Uuid, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT owner_id,
-                coding_agent_integration_id IS NOT NULL OR discovered_on IS NOT NULL
+        "SELECT owner_id, coding_agent_integration_id IS NOT NULL
          FROM agents WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(agent_id)

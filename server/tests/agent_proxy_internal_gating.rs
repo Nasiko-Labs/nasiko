@@ -446,10 +446,9 @@ async fn an_internal_ephemeral_call_on_the_callers_own_session_is_allowed() {
     server.cleanup().await;
 }
 
-/// A superuser is another user too: the call would read someone else's conversation.
 #[tokio::test]
 #[serial]
-async fn an_internal_ephemeral_call_by_a_superuser_on_another_users_session_is_forbidden() {
+async fn an_internal_ephemeral_call_by_a_superuser_on_any_session_is_allowed() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;
     let alice = seed_user(&server, "alice3").await;
@@ -466,8 +465,8 @@ async fn an_internal_ephemeral_call_by_a_superuser_on_another_users_session_is_f
     )
     .await;
 
-    assert_eq!(res.status(), 403);
-    assert!(rec.lock().unwrap().is_empty());
+    assert!(res.status().is_success(), "{}", res.status());
+    assert_eq!(rec.lock().unwrap().len(), 1);
 
     server.cleanup().await;
 }

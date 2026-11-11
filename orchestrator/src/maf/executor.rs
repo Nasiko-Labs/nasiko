@@ -1,4 +1,5 @@
 use crate::outbound::OutboundPrefix;
+use crate::target::{AgentTargetResolver, ForwardTarget, ResolveCaller, ResolveFailure};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -101,7 +102,7 @@ async fn timed<T>(
 /// not double counting.
 ///
 /// Metering must never break a run: a failed usage write is logged and
-/// swallowed, matching `write_selector_token_usage` and the router's
+/// swallowed, matching `write_selector_usage` and the router's
 /// `spawn_log`.
 pub async fn metered_llm<T>(
     phase: &'static str,
@@ -173,7 +174,7 @@ pub async fn metered_call<T, E>(
         span.record("gen_ai.usage.input_tokens", usage.input_tokens);
         span.record("gen_ai.usage.output_tokens", usage.output_tokens);
         span.record("gen_ai.usage.cached_tokens", usage.cached_tokens);
-        write_token_usage(db, execution_id, user_id, phase, step_index, source, usage).await;
+        write_trace_usage(db, execution_id, user_id, phase, step_index, source, usage).await;
     }
 
     tracing::info!(
@@ -187,13 +188,13 @@ pub async fn metered_call<T, E>(
     result
 }
 
-/// Insert one `token_usage` row for a MAF orchestration LLM call.
+/// Add one MAF orchestration LLM call to `trace_usage`.
 ///
 /// `session_id` is the execution id, which is also the A2A `contextId` MAF
 /// sends its step agents — so MAF's own spend and its agents' spend aggregate
 /// under one session, the same convention the LLM router follows by writing
 /// the flow id there.
-async fn write_token_usage(
+async fn write_trace_usage(
     db: &PgPool,
     execution_id: Uuid,
     user_id: Uuid,
@@ -211,10 +212,12 @@ async fn write_token_usage(
     });
 
     let session_id = execution_id.to_string();
-    let result = insert_token_usage(
+    let agent_name: String = maf_agent_name(step_index);
+    let result = insert_trace_usage(
         db,
         user_id,
         Some(&session_id),
+        &agent_name,
         source.provider,
         usage,
         metadata,
@@ -226,44 +229,98 @@ async fn write_token_usage(
             execution_id = %execution_id,
             phase,
             error = %e,
-            "maf: token_usage write failed (non-fatal)"
+            "maf: trace_usage write failed (non-fatal)"
         );
     }
 }
 
-/// The `token_usage` row of one MAF orchestration LLM call, `maf_orchestration`
-/// for `user_id`. The one place the row's columns are written, so every MAF call
-/// is recorded and priced alike; each caller describes its call in `metadata`.
-/// `session_id` is `None` for a call that belongs to no run.
+/// `trace_usage.agent_name` for a MAF call: `maf:step<i>` for a step phase,
+/// `maf` for run-level phases (planning, synthesis) and branch-condition writes.
+/// Per-step rows keep [`platform_spend`]'s step split readable from the upsert.
+pub fn maf_agent_name(step_index: Option<i32>) -> String {
+    match step_index {
+        Some(i) => format!("maf:step{i}"),
+        None => "maf".to_string(),
+    }
+}
+
+/// Add one MAF orchestration LLM call to its `trace_usage` row
+/// `(session_id or direct:<uuid v4>, agent_name)`, source `agent`, priced_by `router`.
+/// The one place MAF's spend columns are written; each caller describes its call
+/// in `metadata` (merged into the row's metadata, later keys win).
 ///
-/// `cost_usd` is not bound: leaving it NULL is what lets the DB trigger price
-/// the row. Writing a zero here would defeat it.
-pub async fn insert_token_usage(
+///
+/// The row is priced here, by the same engine and with the same `metadata.pricing`
+/// record as the LLM router's rows: an unpriced row would stay at $0 (the pricing
+/// trigger was dropped in migration 0043).
+pub async fn insert_trace_usage(
     db: &PgPool,
     user_id: Uuid,
     session_id: Option<&str>,
+    agent_name: &str,
     provider: &str,
     usage: &LlmUsage,
-    metadata: serde_json::Value,
+    mut metadata: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
+    let priced = nasiko_pricing::PricingEngine::new(db.clone())
+        .price(
+            Some(provider),
+            &usage.model,
+            nasiko_pricing::RawUsage {
+                input: usage.input_tokens.max(0) as u64,
+                output: usage.output_tokens.max(0) as u64,
+                cache_read: usage.cached_tokens.max(0) as u64,
+                cache_creation: 0,
+                total: Some(usage.total_tokens.max(0) as u64),
+            },
+            nasiko_pricing::PromptConvention::Inclusive,
+            chrono::Utc::now(),
+        )
+        .await;
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.insert("pricing".into(), priced.provenance());
+    }
+    let trace_id: String = match session_id {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => format!("direct:{}", Uuid::new_v4()),
+    };
     sqlx::query(
-        r#"INSERT INTO token_usage
-               (user_id, operation_type, session_id, provider, model,
-                input_tokens, output_tokens, total_tokens,
-                cached_tokens, cache_read_input_tokens,
-                latency_ms, streaming, metadata)
-           VALUES ($1, 'maf_orchestration', $2, $3, $4, $5, $6, $7, $8, $8, $9, false, $10)"#,
+        r#"INSERT INTO trace_usage (
+               trace_id, agent_name, session_id, user_id, model, provider,
+               input_tokens, output_tokens, cache_read_tokens,
+               latency_ms, started_at, source, priced_by, materialized_at, metadata,
+               router_input_tokens, router_output_tokens, router_cache_read_tokens, cost_usd
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now(),'agent','router',now(),$11,$7,$8,$9,$12)
+           ON CONFLICT (trace_id, agent_name) DO UPDATE SET
+               -- Visible columns and the router share alike (0080): a Tempo-priced
+               -- row keeps what Tempo counted.
+               input_tokens             = trace_usage.input_tokens + EXCLUDED.input_tokens,
+               output_tokens            = trace_usage.output_tokens + EXCLUDED.output_tokens,
+               cache_read_tokens        = trace_usage.cache_read_tokens + EXCLUDED.cache_read_tokens,
+               router_input_tokens      = trace_usage.router_input_tokens + EXCLUDED.router_input_tokens,
+               router_output_tokens     = trace_usage.router_output_tokens + EXCLUDED.router_output_tokens,
+               router_cache_read_tokens = trace_usage.router_cache_read_tokens + EXCLUDED.router_cache_read_tokens,
+               model             = EXCLUDED.model,
+               provider          = EXCLUDED.provider,
+               user_id           = COALESCE(trace_usage.user_id, EXCLUDED.user_id),
+               latency_ms        = COALESCE(trace_usage.latency_ms, 0) + EXCLUDED.latency_ms,
+               priced_by         = 'router',
+               materialized_at   = now(),
+               cost_usd          = COALESCE(trace_usage.cost_usd, 0) + EXCLUDED.cost_usd,
+               metadata          = trace_usage.metadata || EXCLUDED.metadata"#,
     )
-    .bind(user_id)
+    .bind(&trace_id)
+    .bind(agent_name)
     .bind(session_id)
-    .bind(provider)
+    .bind(user_id)
     .bind(&usage.model)
-    .bind(usage.input_tokens as i32)
-    .bind(usage.output_tokens as i32)
-    .bind(usage.total_tokens as i32)
-    .bind(usage.cached_tokens as i32)
-    .bind(usage.latency_ms as i32)
+    .bind(provider)
+    .bind(usage.input_tokens)
+    .bind(usage.output_tokens)
+    .bind(usage.cached_tokens)
+    .bind(usage.latency_ms)
     .bind(metadata)
+    .bind(priced.cost.total_usd)
     .execute(db)
     .await
     .map(|_| ())
@@ -308,6 +365,7 @@ pub async fn run_maf(
     db: &PgPool,
     flow_guard: &Arc<FlowGuard>,
     agent_calls: &Arc<dyn AgentCallMeter>,
+    targets: &dyn AgentTargetResolver,
     execution_id: Uuid,
     user_id: Uuid,
     maf_def: &MafDefinition,
@@ -340,6 +398,7 @@ pub async fn run_maf(
         db,
         flow_guard,
         agent_calls,
+        targets,
         execution_id,
         user_id,
         maf_def,
@@ -357,6 +416,7 @@ async fn run_maf_inner(
     db: &PgPool,
     flow_guard: &Arc<FlowGuard>,
     agent_calls: &Arc<dyn AgentCallMeter>,
+    targets: &dyn AgentTargetResolver,
     execution_id: Uuid,
     user_id: Uuid,
     maf_def: &MafDefinition,
@@ -460,6 +520,7 @@ async fn run_maf_inner(
             db,
             flow_guard,
             agent_calls,
+            targets,
             execution_id,
             user_id,
             step,
@@ -554,6 +615,7 @@ pub async fn run_maf_from(
     db: &PgPool,
     flow_guard: &Arc<FlowGuard>,
     agent_calls: &Arc<dyn AgentCallMeter>,
+    targets: &dyn AgentTargetResolver,
     execution_id: Uuid,
     user_id: Uuid,
     maf_def: &MafDefinition,
@@ -623,6 +685,7 @@ pub async fn run_maf_from(
         db,
         flow_guard,
         agent_calls,
+        targets,
         execution_id,
         user_id,
         &maf_def.steps[resume_index],
@@ -651,6 +714,7 @@ pub async fn run_maf_from(
             db,
             flow_guard,
             agent_calls,
+            targets,
             execution_id,
             user_id,
             &maf_def.steps[i],
@@ -688,6 +752,35 @@ pub async fn run_maf_from(
     .await
 }
 
+/// Where `step`'s agent call goes, asked of the resolver (which wakes a parked agent) rather than
+/// read from `step.agent_endpoint`, a snapshot from when the workflow was saved and stale as soon
+/// as the container is recreated. The snapshot is used only when the agent is routable but has no
+/// endpoint of its own to give (an empty stored URL), the one way an externally registered agent
+/// still works.
+async fn step_endpoint(
+    targets: &dyn AgentTargetResolver,
+    step: &MafStep,
+    user_id: Uuid,
+    flow_id: &str,
+    execution_id: Uuid,
+) -> Result<ForwardTarget, ResolveFailure> {
+    let caller = ResolveCaller {
+        user_id: Some(user_id),
+        flow_id: Some(flow_id.to_string()),
+    };
+    // The contextId a step's agent sees is the execution id (see `call_agent`'s caller).
+    match targets
+        .resolve(step.agent_id, &caller, Some(&execution_id.to_string()))
+        .await
+    {
+        Ok(target) => Ok(target),
+        Err(failure) if failure.status == ResolveFailure::NO_ENDPOINT => {
+            Ok(ForwardTarget::from(step.agent_endpoint.clone()))
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
 /// Runs one step fresh: prompt generation (LLM call 2) → agent call → extraction (LLM call 3),
 /// persisting progress at every transition exactly as the original inline loop body did. Shared by
 /// `run_maf` and, for every step after the resumed one, `run_maf_from`.
@@ -697,6 +790,7 @@ pub async fn execute_step(
     db: &PgPool,
     flow_guard: &Arc<FlowGuard>,
     agent_calls: &Arc<dyn AgentCallMeter>,
+    targets: &dyn AgentTargetResolver,
     execution_id: Uuid,
     user_id: Uuid,
     step: &MafStep,
@@ -792,8 +886,8 @@ pub async fn execute_step(
         "mode": "free_flowing",
     });
     let _ = sqlx::query(
-        r#"INSERT INTO flows (flow_id, user_id, root_agent_name, title, status, metadata)
-           VALUES ($1, $2, $3, $4, 'running', $5)
+        r#"INSERT INTO flows (flow_id, user_id, root_agent_name, title, status, metadata, session_id)
+           VALUES ($1, $2, $3, $4, 'running', $5, $6)
            ON CONFLICT (flow_id) DO NOTHING"#,
     )
     .bind(&trace_id)
@@ -801,6 +895,8 @@ pub async fn execute_step(
     .bind(&step.agent_name)
     .bind(&step.task_description)
     .bind(&flow_metadata)
+    // A MAF run has no chat session; the execution is the session (same key as `context_id`).
+    .bind(execution_id.to_string())
     .execute(db)
     .await;
     // Participant record — the MCP gateway / LLM router only authorize this
@@ -822,71 +918,22 @@ pub async fn execute_step(
         );
     }
 
-    // Index this step's trace against the run so the platform can FIND it.
+    // The agent's address is not taken from the one frozen into `maf_json` when the workflow was
+    // saved (`step.agent_endpoint`): that snapshot goes stale as soon as the container is
+    // recreated (Docker hands out a fresh host port each time) or the agent is parked. It is
+    // resolved below, after the cascade limits, through the platform's resolver; the snapshot is
+    // only the fallback for an agent that is routable but has no address of its own.
     //
-    // The trace-usage materializer discovers work two ways: a TraceQL
-    // search for `{span.session.id != ""}`, unioned with this table. A
-    // step's trace contains only the agent's own spans — MAF's `maf.step`
-    // span lives on the execution trace, not this one — and agents that
-    // don't run the instrumentation patch never set `session.id`, which is
-    // exactly the gap this index exists to cover.
-    //
-    // Without this row a step's agent spend reaches Tempo and is never
-    // found, so `trace_usage` stays empty and the usage API can never
-    // resolve the step. `agent_proxy.rs` and `a2a_dispatch.rs` both write
-    // it; MAF did not, which is why it kept missing pieces of what the
-    // proxy does. Best-effort: a failed index only costs visibility.
-    if let Err(e) = sqlx::query(
-        "INSERT INTO session_traces (session_id, trace_id, agent_id, agent_name)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (session_id, trace_id) DO NOTHING",
-    )
-    .bind(execution_id.to_string())
-    .bind(&trace_id)
-    .bind(step.agent_id)
-    .bind(&step.agent_name)
-    .execute(db)
-    .await
-    {
-        tracing::warn!(
-            error = %e, execution_id = %execution_id, %trace_id,
-            "maf: session trace index failed — this step's agent spend will not be discoverable"
-        );
-    }
-
-    // Resolve the agent's endpoint NOW rather than trusting the one frozen
-    // into `maf_json` when the workflow was saved.
-    //
-    // `step.agent_endpoint` is a snapshot from creation time, and Docker
-    // hands out a fresh random host port every time a container is
-    // recreated. So a saved workflow kept pointing at a port that had
-    // since moved, and every run failed with a connection error to a dead
-    // address — permanently, for the life of the workflow. This is the
-    // same staleness `agent_proxy.rs` documents and resolves for its own
-    // path; MAF simply never did the lookup.
-    //
-    // A missing snapshot on the agent row (`endpoint: None`, e.g. a k8s
-    // deploy that returned before the pod was Ready) falls back to the
-    // stored value rather than failing outright — matching the proxy's
-    // handling, and the only route by which an externally-registered
-    // agent still works.
-    let endpoint = match nasiko_agent_proxy::resolve(db, step.agent_id).await {
-        Ok(resolved) => resolved
-            .endpoint
-            .map(|e| format!("http://{}:{}", e.host, e.port))
-            .unwrap_or_else(|| step.agent_endpoint.clone()),
-        Err(e) => {
-            let err = format!(
-                "step {} (agent '{}'): {e}",
-                step.step_index, step.agent_name
-            );
-            step_results[i].status = "failed".to_string();
-            step_results[i].prompt = actual_prompt;
-            step_results[i].error = Some(err.clone());
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
-            return StepLoopOutcome::Failed(err);
-        }
-    };
+    // The A2A mount from the agent's card (`agents.transport_path`) is read here: it does not
+    // depend on where the agent runs, and an agent mounted off root is called nowhere else.
+    let a2a_path: Option<String> =
+        sqlx::query_scalar("SELECT transport_path FROM agents WHERE id = $1")
+            .bind(step.agent_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
 
     // Cascade limits, enforced before the call goes out.
     //
@@ -945,6 +992,24 @@ pub async fn execute_step(
         return StepLoopOutcome::Failed(err);
     }
 
+    // Resolved only now, past the cascade limits, so a step they refuse never wakes a parked agent.
+    let endpoint = match step_endpoint(targets, step, user_id, &trace_id, execution_id).await {
+        Ok(endpoint) => endpoint,
+        Err(failure) => {
+            // The invocation recorded above would otherwise never be unwound.
+            flow_guard.record_return(&flow_ctx).await;
+            let err = format!(
+                "step {} (agent '{}'): {failure}",
+                step.step_index, step.agent_name
+            );
+            step_results[i].status = "failed".to_string();
+            step_results[i].prompt = actual_prompt;
+            step_results[i].error = Some(err.clone());
+            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            return StepLoopOutcome::Failed(err);
+        }
+    };
+
     // Org policy is appended as its own part inside `call_agent`, never composed back into
     // `actual_prompt`: that value is persisted to `step_results[i].prompt` below and read back
     // verbatim on resume, so folding the policy into it in place would put the policy in the
@@ -959,6 +1024,7 @@ pub async fn execute_step(
             call_agent(
                 client,
                 &endpoint,
+                a2a_path.as_deref(),
                 &execution_id.to_string(),
                 &user_id.to_string(),
                 &actual_prompt,
@@ -1070,6 +1136,7 @@ pub async fn continue_paused_step(
     db: &PgPool,
     flow_guard: &Arc<FlowGuard>,
     agent_calls: &Arc<dyn AgentCallMeter>,
+    targets: &dyn AgentTargetResolver,
     execution_id: Uuid,
     user_id: Uuid,
     step: &MafStep,
@@ -1115,12 +1182,28 @@ pub async fn continue_paused_step(
     .execute(db)
     .await;
 
+    // Resolved now, not read from the saved definition: the human may have taken long enough
+    // that the agent was parked meanwhile, and the snapshot is stale either way.
+    let endpoint = match step_endpoint(targets, step, user_id, &trace_id, execution_id).await {
+        Ok(endpoint) => endpoint,
+        Err(failure) => {
+            let err = format!(
+                "step {} (agent '{}') resume failed: {failure}",
+                step.step_index, step.agent_name
+            );
+            step_results[i].status = "failed".to_string();
+            step_results[i].error = Some(err.clone());
+            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            return StepLoopOutcome::Failed(err);
+        }
+    };
+
     let call_result = metered(
         agent_calls,
         step.agent_id,
         call_agent_continuation(
             client,
-            &step.agent_endpoint,
+            &endpoint,
             context_id,
             task_id,
             &user_id.to_string(),
@@ -1465,7 +1548,7 @@ pub async fn persist_output_generation(db: &PgPool, execution_id: Uuid, output_g
 ///
 /// Read back rather than accumulated in memory, so the number MAF reports is
 /// the same one the platform bills from. A locally-summed total can silently
-/// disagree with `token_usage` (a metering write that failed, a partially
+/// disagree with `trace_usage` (a metering write that failed, a partially
 /// completed run, a retry that re-ran some steps); reading makes the two
 /// agree by construction, and there is exactly one source of truth.
 ///
@@ -1481,11 +1564,11 @@ pub(super) async fn platform_spend(db: &PgPool, execution_id: Uuid) -> PlatformS
 
     let result: Result<Vec<SpendRow>, sqlx::Error> = sqlx::query_as(
         "SELECT (metadata->>'step_index')::int,
-                COALESCE(SUM(total_tokens), 0)::BIGINT,
+                COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens), 0)::BIGINT,
                 COALESCE(SUM(cost_usd), 0)::DOUBLE PRECISION
-           FROM token_usage
-          WHERE operation_type = 'maf_orchestration'
-            AND session_id = $1
+           FROM trace_usage
+          WHERE trace_id = $1
+            AND (agent_name = 'maf' OR agent_name LIKE 'maf:step%')
           GROUP BY 1",
     )
     .bind(execution_id.to_string())
@@ -2122,9 +2205,12 @@ fn build_traceparent(execution_id: Uuid, step_index: i32) -> (String, String) {
     (traceparent, trace_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn call_agent(
     client: &reqwest::Client,
-    endpoint: &str,
+    endpoint: &ForwardTarget,
+    // The agent's A2A mount from its card (`agents.transport_path`); see `post_a2a_request`.
+    a2a_path: Option<&str>,
     context_id: &str,
     user_id: &str,
     prompt: &str,
@@ -2165,7 +2251,7 @@ async fn call_agent(
         }
     });
 
-    let json = post_a2a_request(client, endpoint, user_id, traceparent, &body).await?;
+    let json = post_a2a_request(client, endpoint, a2a_path, user_id, traceparent, &body).await?;
     classify_agent_response(json, context_id)
 }
 
@@ -2176,7 +2262,7 @@ async fn call_agent(
 #[allow(clippy::too_many_arguments)]
 async fn call_agent_continuation(
     client: &reqwest::Client,
-    endpoint: &str,
+    endpoint: &ForwardTarget,
     context_id: &str,
     task_id: &str,
     user_id: &str,
@@ -2184,25 +2270,52 @@ async fn call_agent_continuation(
     traceparent: &str,
 ) -> Result<AgentCallOutcome, String> {
     let body = build_send_request_for_task(answer, context_id, task_id);
-    let json = post_a2a_request(client, endpoint, user_id, traceparent, &body).await?;
+    // The resume path holds only the step's stored endpoint, not the agent's resolved mount.
+    let json = post_a2a_request(client, endpoint, None, user_id, traceparent, &body).await?;
     classify_agent_response(json, task_id)
+}
+
+/// `{base}{path}` for an agent mounted at a non-root path, `None` for a root mount or no path.
+fn mounted_a2a_url(base: &str, a2a_path: Option<&str>) -> Option<String> {
+    let path = a2a_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "/")?;
+    let sep = if path.starts_with('/') { "" } else { "/" };
+    Some(format!("{base}{sep}{path}"))
 }
 
 /// Shared HTTP mechanics for both a fresh `call_agent` call and `call_agent_continuation`'s
 /// resume: the `/jsonrpc`-then-`/` endpoint fallback and the top-level JSON-RPC `error` check —
 /// everything both callers previously duplicated.
+/// Attaches whatever the resolver asked to have sent with every call to this target (the EE
+/// injection proxy's own credential when memory is enabled; empty otherwise).
+fn with_target_headers(
+    mut request: reqwest::RequestBuilder,
+    target: &ForwardTarget,
+) -> reqwest::RequestBuilder {
+    for (name, value) in &target.headers {
+        request = request.header(name, value);
+    }
+    request
+}
+
 async fn post_a2a_request<T: serde::Serialize + ?Sized>(
     client: &reqwest::Client,
-    endpoint: &str,
+    endpoint: &ForwardTarget,
+    a2a_path: Option<&str>,
     user_id: &str,
     traceparent: &str,
     body: &T,
 ) -> Result<serde_json::Value, String> {
-    // Some agents expose A2A at /jsonrpc, others at root /. Try /jsonrpc first
-    // and fall back to / on 404 so both agent types work without DB changes.
-    let base = endpoint.trim_end_matches('/');
-    let url_jsonrpc = format!("{base}/jsonrpc");
-    let url_root = format!("{base}/");
+    // An agent whose card names a non-root A2A mount (OpenCode serves only `/a2a/jsonrpc`) is
+    // called there and nowhere else, exactly as direct chat calls it. Otherwise: some agents
+    // expose A2A at /jsonrpc, others at root /, so try /jsonrpc first and fall back to / on 404.
+    let base = endpoint.url.trim_end_matches('/');
+    let mounted = mounted_a2a_url(base, a2a_path);
+    let url_jsonrpc = mounted.clone().unwrap_or_else(|| format!("{base}/jsonrpc"));
+    // No trailing slash: the request line is `/` either way, and a bare `/` appended to the
+    // injection proxy's address matches none of its routes.
+    let url_root = base.to_string();
 
     // No per-request MCP credential: the agent authenticates to `/api/mcp`
     // with its own deploy-time MCP_GATEWAY_TOKEN, and the user binding rides
@@ -2211,8 +2324,7 @@ async fn post_a2a_request<T: serde::Serialize + ?Sized>(
     // No per-request timeout: `client` is the worker's agent client, built with the
     // platform's agent-call budget because agent A2A calls are all it makes.
     let resp = {
-        let r = client
-            .post(&url_jsonrpc)
+        let r = with_target_headers(client.post(&url_jsonrpc), endpoint)
             .header("X-User-Id", user_id)
             .header("A2A-Version", nasiko_types::a2a::A2A_VERSION_HEADER_VALUE)
             .header("traceparent", traceparent)
@@ -2220,9 +2332,8 @@ async fn post_a2a_request<T: serde::Serialize + ?Sized>(
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        if r.status() == reqwest::StatusCode::NOT_FOUND {
-            client
-                .post(&url_root)
+        if r.status() == reqwest::StatusCode::NOT_FOUND && mounted.is_none() {
+            with_target_headers(client.post(&url_root), endpoint)
                 .header("X-User-Id", user_id)
                 .header("A2A-Version", nasiko_types::a2a::A2A_VERSION_HEADER_VALUE)
                 .header("traceparent", traceparent)
@@ -2352,6 +2463,27 @@ pub fn build_context(step_results: &[StepResult]) -> String {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+
+    #[test]
+    fn an_agent_mounted_below_root_is_called_at_its_mount() {
+        let base = "http://10.0.0.5:8080";
+        assert_eq!(
+            mounted_a2a_url(base, Some("/a2a/jsonrpc")).as_deref(),
+            Some("http://10.0.0.5:8080/a2a/jsonrpc")
+        );
+        assert_eq!(
+            mounted_a2a_url(base, Some("a2a")).as_deref(),
+            Some("http://10.0.0.5:8080/a2a")
+        );
+    }
+
+    #[test]
+    fn a_root_or_missing_mount_keeps_the_jsonrpc_then_root_fallback() {
+        let base = "http://10.0.0.5:8080";
+        assert_eq!(mounted_a2a_url(base, None), None);
+        assert_eq!(mounted_a2a_url(base, Some("/")), None);
+        assert_eq!(mounted_a2a_url(base, Some("")), None);
+    }
 
     fn step(index: i32) -> MafStep {
         MafStep {
@@ -2513,7 +2645,9 @@ mod resume_tests {
         let db = PgPool::connect_lazy("postgres://user:pass@127.0.0.1:1/db")
             .expect("connect_lazy never actually connects");
         let flow_guard = Arc::new(FlowGuard::new(
-            redis::Client::open("redis://127.0.0.1:1").expect("lazy client, never dialled"),
+            nasiko_redis::SharedRedis::new(
+                redis::Client::open("redis://127.0.0.1:1").expect("lazy client, never dialled"),
+            ),
             nasiko_flow::FlowConfig::default(),
         ));
         let llm = LlmClient::new(reqwest::Client::new(), String::new(), None, String::new());
@@ -2524,6 +2658,7 @@ mod resume_tests {
             &db,
             &flow_guard,
             &agent_calls,
+            &crate::target::DirectAddress::new(db.clone()),
             Uuid::new_v4(),
             Uuid::new_v4(),
             &maf_def,
@@ -2733,7 +2868,8 @@ mod resume_tests {
         let client = reqwest::Client::new();
         let result = call_agent(
             &client,
-            &server.url(),
+            &ForwardTarget::from(server.url()),
+            None,
             "ctx-1",
             "user-1",
             "do the thing",
@@ -2743,6 +2879,43 @@ mod resume_tests {
         .await;
 
         mock.assert_async().await;
+        assert!(matches!(result, Ok(AgentCallOutcome::Completed(_))));
+    }
+
+    /// HD-02: OpenCode serves A2A only at `/a2a/jsonrpc`. MAF must call that mount, and not
+    /// probe `/jsonrpc` or `/` first.
+    #[tokio::test]
+    async fn call_agent_uses_the_agents_a2a_mount() {
+        let mut server = mockito::Server::new_async().await;
+        let mounted = server
+            .mock("POST", "/a2a/jsonrpc")
+            .with_status(200)
+            .with_body(completed_agent_response())
+            .create_async()
+            .await;
+        let jsonrpc = server
+            .mock("POST", "/jsonrpc")
+            .expect(0)
+            .create_async()
+            .await;
+        let root = server.mock("POST", "/").expect(0).create_async().await;
+
+        let client = reqwest::Client::new();
+        let result = call_agent(
+            &client,
+            &ForwardTarget::from(server.url()),
+            Some("/a2a/jsonrpc"),
+            "ctx-1",
+            "user-1",
+            "do the thing",
+            None,
+            "00-trace-span-01",
+        )
+        .await;
+
+        mounted.assert_async().await;
+        jsonrpc.assert_async().await;
+        root.assert_async().await;
         assert!(matches!(result, Ok(AgentCallOutcome::Completed(_))));
     }
 
@@ -2765,7 +2938,8 @@ mod resume_tests {
         let client = reqwest::Client::new();
         let result = call_agent(
             &client,
-            &server.url(),
+            &ForwardTarget::from(server.url()),
+            None,
             "ctx-1",
             "user-1",
             "do the thing",
@@ -2801,5 +2975,88 @@ mod resume_tests {
             "result": {"kind": "message", "parts": [{"kind": "text", "text": "ok"}]}
         })
         .to_string()
+    }
+
+    /// One recorded ask: agent, user, flow, contextId.
+    type Asked = (Uuid, Option<Uuid>, Option<String>, Option<String>);
+
+    /// A fake resolver answering with a fixed result and recording who it was asked about.
+    struct FakeTargets {
+        answer: Result<String, ResolveFailure>,
+        asked: std::sync::Mutex<Vec<Asked>>,
+    }
+
+    impl FakeTargets {
+        fn answering(answer: Result<String, ResolveFailure>) -> Self {
+            Self {
+                answer,
+                asked: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTargetResolver for FakeTargets {
+        async fn resolve(
+            &self,
+            agent_id: Uuid,
+            caller: &ResolveCaller,
+            context_id: Option<&str>,
+        ) -> Result<crate::target::ForwardTarget, ResolveFailure> {
+            self.asked.lock().unwrap().push((
+                agent_id,
+                caller.user_id,
+                caller.flow_id.clone(),
+                context_id.map(str::to_owned),
+            ));
+            self.answer.clone().map(crate::target::ForwardTarget::from)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_is_sent_to_the_url_the_resolver_returns() {
+        let targets = FakeTargets::answering(Ok("http://woken.sandbox:8000".into()));
+        let step = step(0);
+        let (user, execution) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let url = step_endpoint(&targets, &step, user, "flow-1", execution)
+            .await
+            .unwrap();
+
+        assert_eq!(url.url, "http://woken.sandbox:8000");
+        assert_eq!(
+            targets.asked.lock().unwrap().as_slice(),
+            [(
+                step.agent_id,
+                Some(user),
+                Some("flow-1".to_string()),
+                Some(execution.to_string())
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_saved_snapshot_is_used_only_when_the_agent_has_no_endpoint_of_its_own() {
+        let step = step(0);
+        let none = FakeTargets::answering(Err(ResolveFailure::new(
+            ResolveFailure::NO_ENDPOINT,
+            "no stored endpoint",
+        )));
+        assert_eq!(
+            step_endpoint(&none, &step, Uuid::new_v4(), "f", Uuid::new_v4())
+                .await
+                .unwrap()
+                .url,
+            step.agent_endpoint
+        );
+
+        let harness = FakeTargets::answering(Err(ResolveFailure::new(
+            ResolveFailure::HARNESS,
+            "MAF cannot drive a harness session yet",
+        )));
+        let err = step_endpoint(&harness, &step, Uuid::new_v4(), "f", Uuid::new_v4())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 501);
     }
 }

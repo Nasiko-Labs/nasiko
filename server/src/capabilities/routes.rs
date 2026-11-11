@@ -42,10 +42,7 @@ async fn generate(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    let generator = match make_generator(&state, user_id).await {
-        Ok(g) => g,
-        Err(refusal) => return refusal,
-    };
+    let generator = make_generator(&state, user_id).await;
     let agent_name = body.agent_name.as_deref().unwrap_or("unnamed-agent");
 
     match generator
@@ -112,10 +109,7 @@ async fn generate_and_apply(
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
 
-    let generator = match make_generator(&state, owner_id).await {
-        Ok(g) => g,
-        Err(refusal) => return refusal,
-    };
+    let generator = make_generator(&state, owner_id).await;
 
     let (card, _result) = match generator.generate(&source_code, &agent_name, None).await {
         Ok(r) => r,
@@ -217,10 +211,7 @@ fn extract_text_from_zip(data: &[u8]) -> Result<String, zip::result::ZipError> {
             continue;
         }
 
-        // One entry with a name zip rejects (e.g. not UTF-8) is skipped, not the whole archive.
-        let Ok(name) = file.name().map(|n| n.into_owned()) else {
-            continue;
-        };
+        let name = file.name().to_string();
         let file_name = name.rsplit('/').next().unwrap_or(&name);
 
         if !is_agent_source_file(file_name) {
@@ -242,36 +233,21 @@ fn extract_text_from_zip(data: &[u8]) -> Result<String, zip::result::ZipError> {
     Ok(combined)
 }
 
-async fn make_generator(
-    state: &AppState,
-    user_id: Uuid,
-) -> Result<CapabilityGenerator, axum::response::Response> {
-    // No saved user key: the call goes through the in-process LLM router.
-    let provider = nasiko_orchestrator::user_key::routed_llm_provider(
-        &state.db,
-        state.http_client.clone(),
-        user_id,
-        Some(&state.llm_backend),
-        "capability_generation",
-    )
-    .await;
+async fn make_generator(state: &AppState, user_id: Uuid) -> CapabilityGenerator {
+    let provider =
+        nasiko_orchestrator::user_key::llm_provider(&state.db, state.http_client.clone(), user_id)
+            .await;
     // `state.config.capability_generator_model` is already loaded via
     // `env_or("CAPABILITY_GENERATOR_MODEL", "gpt-4o-mini")`
     // (oss/config/src/lib.rs) — read that resolved config value instead of
     // re-reading the env var here with a hardcoded placeholder
     // ("deepseek-v4-flash") that doesn't exist on a real OpenAI-compatible
     // endpoint and 404s every call once the env var is unset.
-    Ok(CapabilityGenerator::new(
-        provider,
-        state.config.capability_generator_model.clone(),
-    ))
+    CapabilityGenerator::new(provider, state.config.capability_generator_model.clone())
 }
 
 fn error_response(e: GeneratorError) -> axum::response::Response {
     let (status, message) = match &e {
-        GeneratorError::Provider(p) if p.is_rejected_key() => {
-            (StatusCode::BAD_GATEWAY, "OpenAI rejected the API key.")
-        }
         GeneratorError::Provider(_) => (
             StatusCode::BAD_GATEWAY,
             "capability generator provider error",

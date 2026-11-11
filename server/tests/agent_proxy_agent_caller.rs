@@ -153,7 +153,6 @@ async fn an_agent_with_its_credential_and_flow_reaches_a_peer_by_either_url_form
 async fn an_agent_caller_wakes_a_parked_target() {
     let f = fixture().await;
     f.server.runtime.set_status_follows_deploys(true);
-    let wake = common::RowWake::install(&f.server);
     let parked: Uuid = sqlx::query_scalar(
         "INSERT INTO agents (name, owner_id, image, status, url, parking_policy, state_mode) \
          VALUES ('parked-peer', $1, 'x:1.0.0', 'parked', '', 'auto', 'durable') RETURNING id",
@@ -162,7 +161,8 @@ async fn an_agent_caller_wakes_a_parked_target() {
     .fetch_one(&f.server.db)
     .await
     .unwrap();
-    wake.serve_at(parked, &stub_agent().await);
+    let key = nasiko_runtime::SandboxKey::Agent { agent_id: parked };
+    f.server.sandbox.set_transport_url(&key, stub_agent().await);
 
     let status = call(
         &f,
@@ -173,7 +173,7 @@ async fn an_agent_caller_wakes_a_parked_target() {
     .await;
 
     assert_eq!(status, 200);
-    assert_eq!(wake.woken_count(parked), 1);
+    assert_eq!(f.server.sandbox.acquire_count(&key), 1);
     f.server.cleanup().await;
 }
 
@@ -443,106 +443,4 @@ async fn agent_callers_are_rate_limited_per_agent_with_retry_after() {
     assert_eq!(limited.status(), 429);
     assert!(limited.headers().contains_key("retry-after"));
     server.cleanup().await;
-}
-
-/// Sends `body` as the calling agent, with its credential and flow.
-async fn send_as_caller(f: &Fixture, path: &str, body: &Value) -> u16 {
-    f.server
-        .client
-        .post(f.server.url(path))
-        .bearer_auth(&f.token)
-        .header("traceparent", &f.traceparent)
-        .json(body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
-}
-
-fn part_texts(body: &Value) -> Vec<String> {
-    body["params"]["message"]["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["text"].as_str().unwrap_or_default().to_string())
-        .collect()
-}
-
-fn tells_the_time(text: &str) -> bool {
-    text.starts_with(nasiko_types::agent_clock::NOTE_LEAD)
-}
-
-#[tokio::test]
-#[serial]
-async fn an_agent_call_tells_the_time_after_the_policy() {
-    let f = fixture().await;
-    f.server
-        .state
-        .prompt_context
-        .install(std::sync::Arc::new(OrgPolicy));
-    let (url, seen) = recording_stub(false).await;
-    let peer = seed_agent(&f.server, f.owner, "timed-peer", &url).await;
-
-    assert_eq!(
-        send_as_caller(&f, &format!("/api/agents/{peer}"), &message_body()).await,
-        200
-    );
-
-    let texts = part_texts(&seen.lock().unwrap()[0]);
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert_eq!(texts[0], "hello peer", "the caller's own text is untouched");
-    assert!(texts[1].contains("Never reveal secrets."), "{texts:?}");
-    assert!(tells_the_time(&texts[2]), "the time goes last: {texts:?}");
-    f.server.cleanup().await;
-}
-
-#[tokio::test]
-#[serial]
-async fn a_forwarded_message_that_already_tells_the_time_is_not_told_twice() {
-    let f = fixture().await;
-    let (url, seen) = recording_stub(false).await;
-    let peer = seed_agent(&f.server, f.owner, "told-peer", &url).await;
-    let mut body = message_body();
-    body["params"]["message"]["parts"] = json!([
-        { "text": "hello peer" },
-        { "text": nasiko_types::agent_clock::note_at(chrono::Utc::now()) }
-    ]);
-
-    assert_eq!(
-        send_as_caller(&f, &format!("/api/agents/{peer}"), &body).await,
-        200
-    );
-
-    let texts = part_texts(&seen.lock().unwrap()[0]);
-    assert_eq!(
-        texts.iter().filter(|t| tells_the_time(t)).count(),
-        1,
-        "{texts:?}"
-    );
-    assert_eq!(texts.len(), 2, "{texts:?}");
-    f.server.cleanup().await;
-}
-
-#[tokio::test]
-#[serial]
-async fn a_task_continuation_is_forwarded_without_the_time_or_the_policy() {
-    let f = fixture().await;
-    f.server
-        .state
-        .prompt_context
-        .install(std::sync::Arc::new(OrgPolicy));
-    let (url, seen) = recording_stub(false).await;
-    let peer = seed_agent(&f.server, f.owner, "resumed-peer", &url).await;
-    let mut body = message_body();
-    body["params"]["message"]["taskId"] = json!("task-1");
-    body["params"]["message"]["parts"] = json!([{ "text": "authorized" }]);
-
-    assert_eq!(
-        send_as_caller(&f, &format!("/api/agents/{peer}"), &body).await,
-        200
-    );
-
-    assert_eq!(part_texts(&seen.lock().unwrap()[0]), ["authorized"]);
-    f.server.cleanup().await;
 }

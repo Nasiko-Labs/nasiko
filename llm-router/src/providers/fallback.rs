@@ -1,7 +1,8 @@
 //! Ordered fallback execution.
 //!
 //! Try the primary resolved config, then each `fallback_models` entry in order; the
-//! first success wins, and only after all are exhausted do we surface a 502. Each
+//! first success wins, and only after all are exhausted — or the chain's shared
+//! `provider_timeout_secs` deadline passes — do we surface a 502. Each
 //! call returns the **effective** provider/model actually used, so usage logging
 //! records the fallback when one fires.
 //!
@@ -13,9 +14,13 @@
 //! could end up with vectors from two different models in one corpus. They now take a
 //! single attempt in [`crate::providers::execute_embeddings_once`].
 
+use std::time::Duration;
+
 use futures::stream::BoxStream;
 use serde_json::Value;
+use tokio::time::Instant;
 
+use super::attempts::AttemptLog;
 use super::{ProviderClient, ProviderError, provider_for};
 use crate::config::GatewayConfig;
 use crate::error::GatewayError;
@@ -43,12 +48,109 @@ const MAX_TOKENS: &str = "max_tokens";
 const MAX_COMPLETION_TOKENS: &str = "max_completion_tokens";
 
 /// Run a non-streaming chat with ordered fallbacks. Returns the response and the
-/// effective `(provider, model)`.
+/// effective `(provider, model)`. The whole chain shares one deadline
+/// ([`within_provider_deadline`]).
 pub async fn execute_chat(
     http: &reqwest::Client,
     cfg: &GatewayConfig,
     primary: &ResolvedConfig,
     req: &ChatRequest,
+) -> Result<(ChatResponse, Effective), GatewayError> {
+    let mut attempts = AttemptLog::default();
+    execute_chat_by(
+        http,
+        cfg,
+        primary,
+        req,
+        provider_deadline(cfg),
+        &mut attempts,
+    )
+    .await
+}
+
+/// [`execute_chat`] against a deadline the caller already holds, so a request that runs
+/// more than one chain (the compact-tools re-send) spends one budget, not one per chain.
+/// Each attempt that failed, the one the deadline cut off included, is left in `attempts`
+/// for the caller to bill.
+pub async fn execute_chat_by(
+    http: &reqwest::Client,
+    cfg: &GatewayConfig,
+    primary: &ResolvedConfig,
+    req: &ChatRequest,
+    deadline: Instant,
+    attempts: &mut AttemptLog,
+) -> Result<(ChatResponse, Effective), GatewayError> {
+    within_provider_deadline(
+        cfg,
+        deadline,
+        chat_attempts(http, cfg, primary, req, attempts),
+    )
+    .await
+}
+
+/// When a provider call starting now must have answered: `provider_timeout_secs` away.
+pub fn provider_deadline(cfg: &GatewayConfig) -> Instant {
+    Instant::now() + Duration::from_secs(cfg.provider_timeout_secs)
+}
+
+/// Run a streaming chat with ordered fallbacks (fallback applies to the *initial*
+/// connect failure; once bytes flow, mid-stream errors end the stream). Returns the
+/// chunk stream and the effective `(provider, model)`. The deadline covers establishing
+/// the stream, never the chunks that follow. Failed attempts are left in `attempts`, as for
+/// [`execute_chat_by`].
+pub async fn execute_chat_stream(
+    http: &reqwest::Client,
+    cfg: &GatewayConfig,
+    primary: &ResolvedConfig,
+    req: &ChatRequest,
+    attempts: &mut AttemptLog,
+) -> Result<
+    (
+        BoxStream<'static, Result<ChatChunk, ProviderError>>,
+        Effective,
+    ),
+    GatewayError,
+> {
+    let deadline = provider_deadline(cfg);
+    within_provider_deadline(
+        cfg,
+        deadline,
+        chat_stream_attempts(http, cfg, primary, req, attempts),
+    )
+    .await
+}
+
+/// Bound a whole attempt chain — every fallback and parameter-fix retry — by `deadline`.
+/// The client's read timeout bounds one attempt; without this a stalled provider costs it
+/// once per attempt, so a chain with two fallbacks would outlast the calling agent's own
+/// timeout and the agent would retry while the router still waits.
+async fn within_provider_deadline<T>(
+    cfg: &GatewayConfig,
+    deadline: Instant,
+    attempts: impl Future<Output = Result<T, GatewayError>>,
+) -> Result<T, GatewayError> {
+    let timed_out = || {
+        GatewayError::Upstream(format!(
+            "no provider answered within {}s across all attempts",
+            cfg.provider_timeout_secs
+        ))
+    };
+    // A spent budget sends nothing: polled once, the chain would start an attempt only for
+    // the deadline to drop it, and that attempt would be billed as a timed-out call.
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    tokio::time::timeout_at(deadline, attempts)
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))
+}
+
+async fn chat_attempts(
+    http: &reqwest::Client,
+    cfg: &GatewayConfig,
+    primary: &ResolvedConfig,
+    req: &ChatRequest,
+    log: &mut AttemptLog,
 ) -> Result<(ChatResponse, Effective), GatewayError> {
     let attempts = build_attempts(primary, cfg);
     let mut last: Option<GatewayError> = None;
@@ -72,16 +174,20 @@ pub async fn execute_chat(
         let mut work_cfg = attempt.clone();
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
+            log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
             match provider.chat(&work_req, &work_cfg).await {
                 Ok(resp) => {
+                    log.settle();
                     log_response("chat", attempt, &resp);
                     return Ok((resp, (attempt.provider.clone(), attempt.model.clone())));
                 }
                 Err(e) => {
                     if try_fix_param(&*provider, &e, &mut work_req, &mut work_cfg, &mut applied) {
+                        log.settle();
                         log_param_fix(attempt, &applied.last().unwrap().0, &e);
                         continue;
                     }
+                    log.fail(&e);
                     warn_attempt(attempt, &e, i, total);
                     last = Some(e.into());
                     break;
@@ -92,14 +198,12 @@ pub async fn execute_chat(
     Err(last.unwrap_or_else(|| GatewayError::Upstream("no provider attempts".to_string())))
 }
 
-/// Run a streaming chat with ordered fallbacks (fallback applies to the *initial*
-/// connect failure; once bytes flow, mid-stream errors end the stream). Returns the
-/// chunk stream and the effective `(provider, model)`.
-pub async fn execute_chat_stream(
+async fn chat_stream_attempts(
     http: &reqwest::Client,
     cfg: &GatewayConfig,
     primary: &ResolvedConfig,
     req: &ChatRequest,
+    log: &mut AttemptLog,
 ) -> Result<
     (
         BoxStream<'static, Result<ChatChunk, ProviderError>>,
@@ -130,8 +234,10 @@ pub async fn execute_chat_stream(
         let mut work_cfg = attempt.clone();
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
+            log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
             match provider.chat_stream(&work_req, &work_cfg).await {
                 Ok(stream) => {
+                    log.settle();
                     tracing::info!(
                         target: "nasiko::llm_router::provider",
                         provider = %attempt.provider,
@@ -142,9 +248,11 @@ pub async fn execute_chat_stream(
                 }
                 Err(e) => {
                     if try_fix_param(&*provider, &e, &mut work_req, &mut work_cfg, &mut applied) {
+                        log.settle();
                         log_param_fix(attempt, &applied.last().unwrap().0, &e);
                         continue;
                     }
+                    log.fail(&e);
                     warn_attempt(attempt, &e, i, total);
                     last = Some(e.into());
                     break;
@@ -259,6 +367,13 @@ fn strip_param(req: &mut ChatRequest, cfg: &mut ResolvedConfig, param: &str) -> 
             had
         }
         MAX_TOKENS | MAX_COMPLETION_TOKENS => take_token_cap(req, cfg).is_some(),
+        // The provider adds a cache key from `cfg.agent_id` (`TOKEN_CACHE_MARKERS`), so the
+        // key is not in `extra` to remove; clearing the id stops the retry adding it again.
+        "prompt_cache_key" | "session_id" => {
+            let had = req.extra.remove(param).is_some() || !cfg.agent_id.is_empty();
+            cfg.agent_id.clear();
+            had
+        }
         other => req.extra.remove(other).is_some(),
     }
 }
@@ -403,6 +518,7 @@ pub(crate) fn build_attempts(primary: &ResolvedConfig, cfg: &GatewayConfig) -> V
             custom_endpoint,
             is_coding_agent: primary.is_coding_agent,
             compress_enabled: primary.compress_enabled,
+            agent_id: primary.agent_id.clone(),
         });
     }
     attempts
@@ -433,6 +549,7 @@ mod tests {
 
     fn primary(provider: &str, fallbacks: Vec<&str>) -> ResolvedConfig {
         ResolvedConfig {
+            agent_id: String::new(),
             provider: provider.into(),
             model: "primary-model".into(),
             litellm_model: format!("{provider}/primary-model"),
@@ -598,11 +715,53 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_router_cache_key_is_dropped_and_not_re_added() {
+        // An OpenAI-compatible base that does not know `prompt_cache_key`. The key was added by
+        // the provider, not the caller, so the repair has to stop the provider adding it.
+        let provider =
+            crate::providers::OpenAiProvider::new(reqwest::Client::new(), "http://x".into());
+        let err = ProviderError::Status {
+            status: 400,
+            message: json!({
+                "error": {
+                    "message": "Unrecognized request argument supplied: prompt_cache_key",
+                    "type": "invalid_request_error",
+                    "param": "prompt_cache_key",
+                    "code": "unsupported_parameter"
+                }
+            })
+            .to_string(),
+            retryable: false,
+        };
+        let mut req = chat_req();
+        let mut cfg = primary("openai", vec![]);
+        cfg.agent_id = "agent-1".into();
+        let mut applied: Vec<ParamFix> = Vec::new();
+
+        assert!(try_fix_param(
+            &provider,
+            &err,
+            &mut req,
+            &mut cfg,
+            &mut applied
+        ));
+        assert!(cfg.agent_id.is_empty());
+        assert!(!try_fix_param(
+            &provider,
+            &err,
+            &mut req,
+            &mut cfg,
+            &mut applied
+        ));
+    }
+
+    #[test]
     fn same_provider_fallback_reuses_key_cross_provider_uses_platform() {
-        let p = primary(
+        let mut p = primary(
             "anthropic",
             vec!["anthropic/claude-haiku", "openai/gpt-4o-mini"],
         );
+        p.agent_id = "agent-1".into();
         let attempts = build_attempts(&p, &cfg("sk-platform"));
         assert_eq!(attempts.len(), 3);
         // primary
@@ -617,6 +776,8 @@ mod tests {
         assert_eq!(attempts[2].api_key, "sk-platform");
         assert_eq!(attempts[2].temperature, Some(0.3));
         assert_eq!(attempts[2].max_tokens, Some(100));
+        // The same agent, so OpenAI keys its prompt cache as on a direct call.
+        assert_eq!(attempts[2].agent_id, "agent-1");
     }
 
     #[test]
@@ -696,6 +857,7 @@ mod tests {
             ..Default::default()
         };
         let primary = ResolvedConfig {
+            agent_id: String::new(),
             provider: "anthropic".into(),
             model: "claude-3-5-sonnet-20241022".into(),
             litellm_model: "anthropic/claude-3-5-sonnet-20241022".into(),
@@ -775,6 +937,7 @@ mod tests {
         };
         // Temperature comes from the resolved config (as tier routing sets it); no fallbacks.
         let primary = ResolvedConfig {
+            agent_id: String::new(),
             provider: "openai".into(),
             model: "gpt-5.5".into(),
             litellm_model: "openai/gpt-5.5".into(),
@@ -1069,6 +1232,7 @@ mod tests {
             ..Default::default()
         };
         let primary = ResolvedConfig {
+            agent_id: String::new(),
             provider: "anthropic".into(),
             model: "claude-opus-4-8".into(),
             litellm_model: "anthropic/claude-opus-4-8".into(),
@@ -1119,6 +1283,7 @@ mod tests {
         };
         // primary openai + one openai fallback, both hit the failing mock
         let primary = ResolvedConfig {
+            agent_id: String::new(),
             provider: "openai".into(),
             model: "gpt-4o".into(),
             litellm_model: "openai/gpt-4o".into(),
@@ -1514,6 +1679,7 @@ mod tests {
             &GatewayConfig::default(),
             &mistral_primary(&server.url()),
             &chat_req(),
+            &mut AttemptLog::default(),
         )
         .await
         .unwrap();
@@ -1587,5 +1753,287 @@ mod tests {
         .await;
         only_call.assert_async().await; // exactly one request: nothing was dropped and retried
         assert!(result.is_err());
+    }
+
+    /// A provider that accepts the connection and never answers costs each attempt its
+    /// read timeout. Three attempts at 700 ms would be 2.1 s; the shared 1 s deadline ends
+    /// the chain part-way through the second.
+    #[tokio::test]
+    async fn a_stalled_provider_is_bounded_once_across_all_attempts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            // Hold every socket open and silent.
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        let cfg = GatewayConfig {
+            openai_api_base: base,
+            platform_openai_api_key: "sk-platform".into(),
+            provider_timeout_secs: 1,
+            ..Default::default()
+        };
+        let mut primary = primary("openai", vec!["openai/gpt-4o-mini", "openai/gpt-4o"]);
+        primary.temperature = None;
+        primary.max_tokens = None;
+        let req: ChatRequest =
+            serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+                .unwrap();
+        let http = crate::provider_client(std::time::Duration::from_millis(700));
+
+        let started = std::time::Instant::now();
+        let err = execute_chat(&http, &cfg, &primary, &req).await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.to_string().contains("across all attempts"),
+            "expected the chain deadline, got {err}"
+        );
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1600),
+            "{elapsed:?}"
+        );
+        // The fallback did run — the deadline, not the read timeout, ended the chain.
+        assert!(connections.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// The compact-tools re-send runs a second chain against the first one's deadline, so
+    /// a request whose first chain spent the budget gets no second budget.
+    #[tokio::test]
+    async fn a_second_chain_on_a_spent_deadline_ends_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let cfg = GatewayConfig {
+            openai_api_base: base,
+            provider_timeout_secs: 1,
+            ..Default::default()
+        };
+        let primary = primary("openai", vec![]);
+        let req: ChatRequest =
+            serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+                .unwrap();
+        let http = reqwest::Client::new();
+        let deadline = provider_deadline(&cfg);
+
+        let mut attempts = AttemptLog::default();
+        let first = execute_chat_by(&http, &cfg, &primary, &req, deadline, &mut attempts).await;
+        assert!(first.is_err());
+        // The attempt the deadline cut off held the request at the provider: a failed call.
+        let cut_off = attempts.take_failed();
+        assert_eq!(cut_off.len(), 1);
+        assert_eq!(cut_off[0].failure.class, "timeout");
+        let started = std::time::Instant::now();
+        let second = execute_chat_by(&http, &cfg, &primary, &req, deadline, &mut attempts).await;
+
+        let err = second.unwrap_err();
+        assert!(err.to_string().contains("across all attempts"), "{err}");
+        assert!(
+            attempts.take_failed().is_empty(),
+            "a spent budget sends nothing"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A primary that answers 503 and a fallback that succeeds are two calls: the failed one
+    /// is left in the log for the caller to bill, the success is returned as before.
+    #[tokio::test]
+    async fn a_failed_primary_before_a_successful_fallback_is_logged_as_its_own_call() {
+        let mut openai = mockito::Server::new_async().await;
+        openai
+            .mock("POST", "/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(
+                json!({ "model": "primary-model" }),
+            ))
+            .with_status(503)
+            .with_body("overloaded")
+            .create_async()
+            .await;
+        openai
+            .mock("POST", "/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(json!({ "model": "backup" })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "id": "x", "object": "chat.completion", "created": 1, "model": "backup",
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4 }
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let cfg = GatewayConfig {
+            openai_api_base: openai.url(),
+            ..Default::default()
+        };
+        let primary = primary("openai", vec!["openai/backup"]);
+        let req: ChatRequest =
+            serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+                .unwrap();
+        let mut attempts = AttemptLog::default();
+
+        let (resp, (_, model)) = execute_chat_by(
+            &reqwest::Client::new(),
+            &cfg,
+            &primary,
+            &req,
+            provider_deadline(&cfg),
+            &mut attempts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(model, "backup");
+        assert_eq!(resp.usage.and_then(|u| u.prompt_tokens), Some(3));
+        let failed = attempts.take_failed();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].model, "primary-model");
+        assert_eq!(failed[0].failure.class, "status");
+        assert_eq!(failed[0].failure.http_status, Some(503));
+    }
+
+    /// A chain where every attempt fails leaves one failed call per attempt, non-streaming
+    /// (429 then 500) and streaming (a 503 before any chunk) alike.
+    #[tokio::test]
+    async fn an_exhausted_chain_logs_every_failed_attempt() {
+        let mut openai = mockito::Server::new_async().await;
+        for (model, status) in [("primary-model", 429), ("backup", 500)] {
+            openai
+                .mock("POST", "/chat/completions")
+                .match_body(mockito::Matcher::PartialJson(json!({ "model": model })))
+                .with_status(status)
+                .with_body("upstream error")
+                .create_async()
+                .await;
+        }
+        let cfg = GatewayConfig {
+            openai_api_base: openai.url(),
+            ..Default::default()
+        };
+        let primary = primary("openai", vec!["openai/backup"]);
+        let req: ChatRequest =
+            serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+                .unwrap();
+        let http = reqwest::Client::new();
+
+        let mut attempts = AttemptLog::default();
+        let err = execute_chat_by(
+            &http,
+            &cfg,
+            &primary,
+            &req,
+            provider_deadline(&cfg),
+            &mut attempts,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let statuses: Vec<_> = attempts
+            .take_failed()
+            .into_iter()
+            .map(|f| (f.model, f.failure.http_status))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                ("primary-model".to_string(), Some(429)),
+                ("backup".to_string(), Some(500))
+            ]
+        );
+
+        let mut streamed = AttemptLog::default();
+        let only_primary = ResolvedConfig {
+            fallback_models: Vec::new(),
+            ..primary
+        };
+        let mut stream_server = mockito::Server::new_async().await;
+        stream_server
+            .mock("POST", "/chat/completions")
+            .with_status(503)
+            .with_body("overloaded")
+            .create_async()
+            .await;
+        let stream_cfg = GatewayConfig {
+            openai_api_base: stream_server.url(),
+            ..Default::default()
+        };
+        let streaming_req = ChatRequest {
+            stream: Some(true),
+            ..req
+        };
+        assert!(
+            execute_chat_stream(
+                &http,
+                &stream_cfg,
+                &only_primary,
+                &streaming_req,
+                &mut streamed
+            )
+            .await
+            .is_err()
+        );
+        let failed = streamed.take_failed();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].failure.http_status, Some(503));
+    }
+
+    /// An audio part routed to Anthropic is refused by the spoke before any request
+    /// leaves, and the caller gets a 400 naming why — not a 502 its SDK would retry.
+    #[tokio::test]
+    async fn input_the_provider_cannot_accept_is_400_and_never_sent() {
+        let mut anthropic = mockito::Server::new_async().await;
+        let never_called = anthropic
+            .mock("POST", "/messages")
+            .expect(0)
+            .create_async()
+            .await;
+        let cfg = GatewayConfig {
+            anthropic_api_base: anthropic.url(),
+            ..Default::default()
+        };
+        let req: ChatRequest = serde_json::from_value(json!({ "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "what is the code?" },
+                { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } }
+            ]
+        }] }))
+        .unwrap();
+        let err = execute_chat(
+            &reqwest::Client::new(),
+            &cfg,
+            &primary("anthropic", vec![]),
+            &req,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.to_string()
+                .contains("Anthropic does not accept this input"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("input_audio"), "{err}");
+        never_called.assert_async().await;
     }
 }

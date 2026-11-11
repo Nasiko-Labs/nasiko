@@ -4,6 +4,7 @@
  * labels and hints live in the status matrix (status.ts), the single status source.
  */
 import { ApiError } from '@nasiko/data-access/client'
+import { isObservabilityUnconfigured } from '@nasiko/features/observability/unconfigured'
 import { SERVER_TEXT_MAX } from './tuning'
 
 export const copy = {
@@ -19,12 +20,22 @@ export const copy = {
   publicChip: 'Public',
   harnessChip: 'Coding harness',
   harnessesToggle: (n: number) => `Coding harnesses (${n})`,
+  // With the `agentPlacement` slot (MT): where each agent runs (FR-4, TM-5).
+  local: 'Local',
+  cloud: 'Cloud',
+  localToggle: (n: number) => `Local agents (${n})`,
   ownerLabel: 'Owner',
   ownerFilter: 'Filter by owner',
   anyone: 'Anyone',
   tagLabel: 'Tag',
   tagFilter: 'Filter by tag',
   allTags: 'All',
+  /** The catalog's view switch: the cards, or one table row per agent. */
+  viewLabel: 'View',
+  viewGrid: 'Grid',
+  viewList: 'List',
+  colDescription: 'Description',
+  colSkills: 'Skills',
   harnessUsage: 'See usage on Coding harnesses',
   excludesHarnesses: (n: number) => `Excludes ${n} coding harness${n === 1 ? '' : 'es'}`,
   noResults: 'No agents match this search',
@@ -217,6 +228,15 @@ export const copy = {
   // Verified live (QA 2026-09-27): Restart redeploys and injects the new value; the running container doesn't see it before.
   secretsHowItWorks:
     'Available to the agent as environment variables. Restart or redeploy the agent to apply a change.',
+  // NAS-1458. agent_secrets.rs `resolve_secret_env`: the owner's user secrets first, the agent's own on top.
+  secretsPrecedence:
+    'The agent also gets every secret its owner keeps in Settings → Secrets. A secret set here overrides one of the same name there, for this agent only.',
+  inheritedSecrets: 'From the owner’s secrets',
+  inheritedSecretsLink: 'Manage in Settings → Secrets',
+  noInheritedSecrets: 'None. Secrets the owner adds in Settings → Secrets will appear here.',
+  inheritedBadge: 'Inherited',
+  overriddenBadge: 'Overridden here',
+  overridesBadge: 'Overrides owner’s secret',
   // Agent flags (catalog/routes.rs `AgentDetailResponse` at nasiko-cloud-rs 1a305a63): the legacy Settings tab's copy.
   features: 'Features',
   featuresHint: 'Agent-level feature flags. Changes take effect on next restart.',
@@ -256,6 +276,9 @@ export const copy = {
   start: 'Start',
   stopTitle: (name: string) => `Stop ${name}?`,
   stopBody: 'The container stops; callers get errors until you start it again.',
+  stopSharedWarning:
+    'Others use this agent: it is shared with people besides you. They will see it was stopped by its owner and cannot chat with it until you start it again.',
+  stoppedByOwner: 'This agent was stopped by its owner. You can use it again once they start it.',
   restarted: 'Restarted',
   started: 'Started',
   stoppedDone: 'Stopped',
@@ -319,7 +342,7 @@ export function errorCopy(err: unknown, context: ErrorContext = 'read'): ErrorCo
         "The runtime couldn't find this agent's container. Redeploy it with `nasiko deploy`.",
       detail,
     }
-  if (s === 503) return { message: copy.obsOff, detail }
+  if (isObservabilityUnconfigured(api)) return { message: copy.obsOff, detail }
   if (api.isServerUnreachable) return { message: copy.serverDown, detail }
   return { message: copy.somethingWrong, detail }
 }

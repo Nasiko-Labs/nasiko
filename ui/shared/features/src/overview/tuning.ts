@@ -52,3 +52,11 @@ export const CHECKED_TICK_MS = 30_000
 export const RETURN_REFRESH_MS = 60_000
 /** Links to Sessions open on the Overview's own 7-day window: a 30-day window runs past Tempo's 7-day search limit (QA ISSUE-003). */
 export const LAST_WEEK = { preset: '7d' } as const
+/** "Did you know?" turns to the next tip after this long (paused on hover or focus, never under reduced motion). */
+export const TIP_ROTATE_MS = 6_000
+/** The coding harness preview's steps (Today, Day 1, Week 1, Month 1) each play this long: 20 s in all. */
+export const PREVIEW_STEP_MS = 5_000
+/** The preview's clock moves on in steps this long (20 frames a second). */
+export const PREVIEW_TICK_MS = 50
+/** The try-a-run card (components/TryAgentRun.tsx): "Agent completed" stays on the button this long before it resets. */
+export const TRY_RUN_COMPLETED_MS = 2_000

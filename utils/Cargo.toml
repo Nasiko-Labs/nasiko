@@ -2,7 +2,6 @@
 name = "nasiko-utils"
 edition.workspace = true
 version.workspace = true
-publish = false
 
 [lib]
 path = "src/lib.rs"
@@ -11,7 +10,6 @@ path = "src/lib.rs"
 anyhow.workspace = true
 crossterm.workspace = true
 semver.workspace = true
-tracing.workspace = true
 uuid.workspace = true
 zip.workspace = true
 

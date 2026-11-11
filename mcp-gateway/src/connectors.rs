@@ -16,74 +16,9 @@ use crate::provider::first_str;
 use crate::provider::generic::MCP_PROTOCOL_VERSION;
 use crate::repo::{self, McpConnector, NewConnector};
 use crate::state::McpState;
-use crate::types::{AccessReason, GrantType, PUBLIC_GRANTEE};
+use crate::types::{GrantType, PUBLIC_GRANTEE};
 
 pub const AUTH_TYPES: [&str; 5] = ["none", "bearer", "basic", "oauth2", "url_param"];
-
-/// Longest connector description accepted. A description is untrusted text that
-/// other users read on a connector card (and a shared connector reaches people
-/// who did not write it), so it is bounded like any user input.
-pub const MAX_DESCRIPTION_CHARS: usize = 1000;
-/// Longest connector display name accepted.
-pub const MAX_DISPLAY_NAME_CHARS: usize = 80;
-
-/// Refuse a caller-supplied display name or description over its limit.
-fn check_text_limits(display_name: Option<&str>, description: Option<&str>) -> Result<()> {
-    if display_name.is_some_and(|d| d.chars().count() > MAX_DISPLAY_NAME_CHARS) {
-        return Err(McpError::BadRequest(format!(
-            "display_name must be at most {MAX_DISPLAY_NAME_CHARS} characters"
-        )));
-    }
-    if description.is_some_and(|d| d.chars().count() > MAX_DESCRIPTION_CHARS) {
-        return Err(McpError::BadRequest(format!(
-            "description must be at most {MAX_DESCRIPTION_CHARS} characters"
-        )));
-    }
-    Ok(())
-}
-
-/// Whether an update changes what an admin reviewed when making a connector
-/// public: the server it points at, and the text users read on its card.
-fn changes_reviewed_fields(connector: &McpConnector, input: &UpdateConnectorInput) -> bool {
-    fn differs(new: Option<&String>, old: Option<&String>) -> bool {
-        new.is_some_and(|n| Some(n) != old)
-    }
-    differs(input.url.as_ref(), connector.url.as_ref())
-        || differs(input.description.as_ref(), connector.description.as_ref())
-        || differs(input.display_name.as_ref(), connector.display_name.as_ref())
-        || differs(input.logo_url.as_ref(), connector.logo_url.as_ref())
-}
-
-/// Longest tool description passed on from a third-party server. Tool
-/// descriptions are the text that reaches the model, written by whoever runs
-/// the server, so they are bounded like its `instructions`.
-pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 4 * 1024;
-
-/// `text` cut to at most `max` bytes, at a char boundary.
-fn truncate_bytes(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-/// A tool description bounded to [`MAX_TOOL_DESCRIPTION_BYTES`].
-pub fn cap_tool_description(description: &str) -> &str {
-    truncate_bytes(description, MAX_TOOL_DESCRIPTION_BYTES)
-}
-
-/// Cut a description the server or a model wrote to the same limit, so a
-/// fallback cannot carry more than a caller could have typed.
-fn bounded_description(description: Option<String>) -> Option<String> {
-    description.map(|d| match d.char_indices().nth(MAX_DESCRIPTION_CHARS) {
-        Some((cut, _)) => d[..cut].to_string(),
-        None => d,
-    })
-}
 
 pub fn connector_dto(c: &McpConnector) -> Value {
     json!({
@@ -191,7 +126,10 @@ fn cap_instructions(instructions: String) -> String {
     if instructions.len() <= MAX_INSTRUCTIONS_BYTES {
         return instructions;
     }
-    let end = truncate_bytes(&instructions, MAX_INSTRUCTIONS_BYTES).len();
+    let mut end = MAX_INSTRUCTIONS_BYTES;
+    while !instructions.is_char_boundary(end) {
+        end -= 1;
+    }
     tracing::warn!(
         original_bytes = instructions.len(),
         capped_bytes = end,
@@ -429,15 +367,7 @@ pub async fn register_connector(
             "url_param_name is required when auth_type='url_param'".into(),
         ));
     }
-    check_text_limits(input.display_name.as_deref(), input.description.as_deref())?;
     crate::net::validate_public_url(&input.url).await?;
-    crate::net::validate_connector_headers(
-        input
-            .headers
-            .iter()
-            .flat_map(|h| h.keys().map(String::as_str))
-            .chain(input.credential_header_name.as_deref()),
-    )?;
     // Same normalisation the SQL applies, so the returned row matches storage.
     let oauth_scopes = input
         .oauth_scopes
@@ -488,11 +418,10 @@ pub async fn register_connector(
     // stored verbatim as its own column (0054_workspace.sql) regardless of
     // whether the caller supplied a description, since it's a distinct value
     // the gateway's own `initialize` forwards later, not a description
-    // substitute. The description itself: the caller's own always wins; a
-    // missing one falls back to `serverInfo.description`, never to
-    // `instructions` — those are written for the model (Firecrawl's tell it
-    // what to do when a limit is reached), and shown on a connector card they
-    // read as a leaked prompt (user feedback, 2026-11-18).
+    // substitute. The description itself keeps its original precedence:
+    // the caller's own description always wins; only a missing one falls
+    // back to the probed value (preferring `instructions`, else
+    // `serverInfo.description` — see `ProbedMetadata::description_fallback`).
     // Never blocks or fails registration — a server requiring auth even for
     // `initialize` (e.g. Notion) or one that simply doesn't set `instructions`
     // just leaves both `None`, same as before this existed.
@@ -501,9 +430,7 @@ pub async fn register_connector(
         .map(|(_, _, metadata)| metadata)
         .unwrap_or_default();
     let instructions = probed.instructions.clone();
-    let mut description = input
-        .description
-        .or_else(|| probed.server_description.clone());
+    let mut description = input.description.or_else(|| probed.description_fallback());
 
     // LLM fallback — only reached when the server's own `initialize` response
     // (just above) didn't publish a description either. No tool list is
@@ -522,7 +449,6 @@ pub async fn register_connector(
         .await;
         description = result.server_description;
     }
-    let description = bounded_description(description);
 
     let connector = repo::create_connector(
         &state.db,
@@ -640,19 +566,6 @@ pub async fn update_connector(
             "this connector does not belong to you".into(),
         ));
     }
-    // An admin approved a public connector's server and card text for every
-    // user. The owner may not swap them afterwards: an admin can, or the owner
-    // can stop sharing it publicly first.
-    if !is_admin
-        && changes_reviewed_fields(&connector, &input)
-        && repo::is_public_connector(&state.db, id).await?
-    {
-        return Err(McpError::Forbidden(
-            "this connector is shared with everyone: ask an admin to change its URL, name, \
-             description or logo, or stop sharing it publicly first"
-                .into(),
-        ));
-    }
 
     if let Some(at) = &input.auth_type
         && !AUTH_TYPES.contains(&at.as_str())
@@ -676,17 +589,9 @@ pub async fn update_connector(
             "url_param_name is required when auth_type='url_param'".into(),
         ));
     }
-    check_text_limits(input.display_name.as_deref(), input.description.as_deref())?;
     if let Some(url) = &input.url {
         crate::net::validate_public_url(url).await?;
     }
-    crate::net::validate_connector_headers(
-        input
-            .headers
-            .iter()
-            .flat_map(|h| h.keys().map(String::as_str))
-            .chain(input.credential_header_name.as_deref()),
-    )?;
     // Name-collision check within the owner's scope.
     let owner = connector.owner_id.unwrap_or(caller);
     if let Some(name) = &input.name
@@ -795,22 +700,16 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    // `(username, is_superuser)` per owner. A connector a superuser owns is
-    // the platform's own (`official`); any other is community-made, and the
-    // card says so — its name, logo and description are the owner's words.
-    let owners: HashMap<Uuid, (String, bool)> = if owner_ids.is_empty() {
+    let owner_names: HashMap<Uuid, String> = if owner_ids.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (Uuid, String, bool)>(
-            "SELECT id, username, is_superuser FROM users WHERE id = ANY($1)",
-        )
-        .bind(&owner_ids)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, username, is_superuser)| (id, (username, is_superuser)))
-        .collect()
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, username FROM users WHERE id = ANY($1)")
+            .bind(&owner_ids)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
     };
 
     let mut created_by_you = Vec::new();
@@ -818,10 +717,8 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
 
     for c in &connectors {
         let is_owner = c.owner_id == Some(user_id);
-        let owner = c.owner_id.and_then(|oid| owners.get(&oid));
-        let owner_username = owner.map(|(username, _)| username);
+        let owner_username = c.owner_id.and_then(|oid| owner_names.get(&oid));
         let mut dto = connector_dto(c);
-        dto["official"] = json!(owner.is_some_and(|(_, is_superuser)| *is_superuser));
         dto["is_owner"] = json!(is_owner);
         dto["version"] = json!(version_map.get(&c.id));
         dto["tool_count"] = json!(tool_counts.get(&c.id).copied().unwrap_or(0));
@@ -841,21 +738,6 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
         "shared_with_you": shared_with_you,
         "total": total,
     }))
-}
-
-/// Whether a superuser owns the connector — the platform's own, shown as
-/// official. An unreadable owner reads as not official.
-async fn owned_by_superuser(state: &McpState, owner_id: Option<Uuid>) -> bool {
-    let Some(owner_id) = owner_id else {
-        return false;
-    };
-    sqlx::query_scalar::<_, bool>("SELECT is_superuser FROM users WHERE id = $1")
-        .bind(owner_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false)
 }
 
 /// `GET /api/mcp/connectors/{id}` — a single connector. 404s (not 403) when the
@@ -879,7 +761,6 @@ pub async fn get_connector_view(
         .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
     let mut dto = connector_dto(&connector);
     dto["is_owner"] = json!(connector.owner_id == Some(user_id));
-    dto["official"] = json!(owned_by_superuser(state, connector.owner_id).await);
 
     // Tools — full list with names and UI-summarized descriptions (see
     // `permissions::summarize_description`'s doc for why this is shared).
@@ -1152,15 +1033,6 @@ pub async fn create_share_grant(
     grant_type: &str,
     grantee_id: &str,
 ) -> Result<Value> {
-    // Making a connector public lists it, with its owner's name, logo and
-    // description, for every user of the deployment; on a shared plane that is
-    // a way to put text in front of strangers and their models. Only an admin
-    // may do it; owners still share with named users and agents.
-    if grant_type == GrantType::Public.as_str() && !is_admin {
-        return Err(McpError::Forbidden(
-            "only an administrator can make a connector public".into(),
-        ));
-    }
     let connector = if grant_type == "agent" {
         let agent_id = Uuid::parse_str(grantee_id)
             .map_err(|_| McpError::BadRequest("invalid agent id".into()))?;
@@ -1318,29 +1190,22 @@ pub async fn revoke_share(
     Ok(())
 }
 
-/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants, plus who
+/// `GET /api/mcp/connectors/{id}/share` — list a connector's grants, plus who
 /// has access and why (`access_reasons`, EE-aware via the authorizer seam)
-/// and whether it's public (a flag, not a per-person reason). Email addresses
-/// only when `shows_emails` (the caller can manage users).
+/// and whether it's public (a flag, not a per-person reason).
 pub async fn list_shares_view(
     state: &McpState,
     caller: Uuid,
     is_admin: bool,
-    shows_emails: bool,
     connector_id: Uuid,
 ) -> Result<Value> {
     let connector = owned_shareable(state, caller, is_admin, connector_id).await?;
     let grants = repo::list_grants_for_connector(&state.db, connector.id).await?;
     let is_public = grants.iter().any(|g| g.grant_type == "public");
-    let mut access_reasons = state
+    let access_reasons = state
         .authorizer
         .list_access_reasons(&state.db, &connector)
         .await?;
-    if !shows_emails {
-        access_reasons
-            .iter_mut()
-            .for_each(AccessReason::hide_address);
-    }
     let data: Vec<Value> = grants
         .into_iter()
         .map(|g| {
@@ -1560,28 +1425,6 @@ async fn connectors_reachable_in_order(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn text_limits_refuse_an_overlong_display_name_or_description() {
-        let long_name = "n".repeat(MAX_DISPLAY_NAME_CHARS + 1);
-        let long_description = "d".repeat(MAX_DESCRIPTION_CHARS + 1);
-        assert!(check_text_limits(Some("GitHub"), Some("Issues and PRs")).is_ok());
-        assert!(check_text_limits(None, None).is_ok());
-        assert!(check_text_limits(Some(&long_name), None).is_err());
-        assert!(check_text_limits(None, Some(&long_description)).is_err());
-    }
-
-    #[test]
-    fn a_fallback_description_is_cut_on_a_character_boundary() {
-        let long = "é".repeat(MAX_DESCRIPTION_CHARS + 5);
-        let cut = bounded_description(Some(long)).unwrap();
-        assert_eq!(cut.chars().count(), MAX_DESCRIPTION_CHARS);
-        assert_eq!(
-            bounded_description(Some("short".into())).as_deref(),
-            Some("short")
-        );
-        assert_eq!(bounded_description(None), None);
-    }
 
     #[tokio::test]
     async fn probe_reads_public_client_support_from_origin_metadata() {

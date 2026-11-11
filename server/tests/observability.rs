@@ -338,6 +338,96 @@ async fn session_detail_returns_404_for_another_users_session() {
 
 #[tokio::test]
 #[serial]
+async fn session_and_trace_detail_fall_back_to_receipts_when_tempo_has_nothing() {
+    // Tempo answers, but holds nothing: a session whose turns never crossed the proxy.
+    let mut tempo = mockito::Server::new_async().await;
+    tempo
+        .mock("GET", mockito::Matcher::Regex("^/api/search".into()))
+        .with_status(200)
+        .with_body(r#"{"traces":[]}"#)
+        .create_async()
+        .await;
+    tempo
+        .mock("GET", mockito::Matcher::Regex("^/api/traces/".into()))
+        .with_status(404)
+        .create_async()
+        .await;
+    let tempo_url = tempo.url();
+    let server = common::TestServer::start_with(move |config| {
+        config.loki_url = tempo_url.clone();
+        config.tempo_url = tempo_url;
+        config.observability_enabled = true;
+    })
+    .await;
+    let _admin = init_admin(&server).await;
+    let owner = seed_user(&server, "receipt-owner").await;
+    let stranger = seed_user(&server, "receipt-stranger").await;
+    let agent = seed_agent(&server, owner, "receipt-agent").await;
+    sqlx::query(
+        "INSERT INTO chat_sessions (session_id, user_id, agent_id, title) VALUES ('rcpt-session', $1, $2, 'From receipts')",
+    )
+    .bind(owner)
+    .bind(agent)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO trace_usage (trace_id, agent_name, session_id, cost_usd, prompt_cost_usd, \
+                                  completion_cost_usd, latency_ms, started_at) \
+         VALUES ('0af7651916cd43dd8448eb211c80319c', 'receipt-agent', 'rcpt-session', 0.5, 0.2, 0.3, 1500, now())",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+
+    let get = |path: &str, user: Uuid, name: &str| {
+        server
+            .client
+            .get(server.url(path))
+            .bearer_auth(common::sign_token(&user.to_string(), name, false, "member"))
+            .send()
+    };
+    let session = get(
+        "/api/observability/session/rcpt-session",
+        owner,
+        "receipt-owner",
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.status(), 200);
+    let body: Value = session.json().await.unwrap();
+    assert_eq!(body["data"]["session"]["title"], "From receipts");
+    // The turn never crossed the proxy (no `flows` row); its usage row lists it.
+    let traces = body["data"]["session"]["traces"].as_array().unwrap();
+    assert_eq!(traces.len(), 1, "{body}");
+    assert_eq!(traces[0]["trace_id"], "0af7651916cd43dd8448eb211c80319c");
+
+    let trace_path = "/api/observability/trace/0af7651916cd43dd8448eb211c80319c";
+    let trace = get(trace_path, owner, "receipt-owner").await.unwrap();
+    assert_eq!(trace.status(), 200);
+    let body: Value = trace.json().await.unwrap();
+    assert_eq!(body["data"]["trace"]["project_session_id"], "rcpt-session");
+    // Rebuilt like a tiered turn: the turn's root plus one span for the agent's usage.
+    assert_eq!(body["data"]["trace"]["num_spans"], 2);
+    assert_eq!(body["data"]["trace"]["cost_summary"]["total"]["cost"], 0.5);
+
+    // The fallback is authorized like the real thing.
+    let denied = get(trace_path, stranger, "receipt-stranger").await.unwrap();
+    assert_eq!(denied.status(), 404);
+    let unknown = get(
+        "/api/observability/trace/ffffffffffffffffffffffffffffffff",
+        owner,
+        "receipt-owner",
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
 async fn agent_stats_and_logs_return_404_for_inaccessible_agent() {
     let server = common::TestServer::start().await;
     let _admin = init_admin(&server).await;
@@ -1224,15 +1314,6 @@ async fn session_list_aggregates_metrics_without_the_trace_store() {
     let agent = seed_agent(&server, uuid, "metrics-agent").await;
     seed_session_with_flows(&server, uuid, agent, "ses-metrics", &["completed"]).await;
 
-    sqlx::query(
-        "INSERT INTO session_traces (session_id, trace_id, agent_id, agent_name) \
-         VALUES ('ses-metrics', 'trace-m', $1, 'metrics-agent')",
-    )
-    .bind(agent)
-    .execute(&server.db)
-    .await
-    .expect("seed session_trace");
-
     // trace_usage is keyed (trace_id, agent_name): one trace crossing two agents
     // is two rows. Tokens and cost must sum across them while the trace counts
     // once toward the latency percentiles.
@@ -1243,7 +1324,7 @@ async fn session_list_aggregates_metrics_without_the_trace_store() {
         sqlx::query(
             "INSERT INTO trace_usage (trace_id, agent_name, session_id, input_tokens, output_tokens, \
              cost_usd, latency_ms, started_at) \
-             VALUES ('trace-m', $1, 'ses-metrics', $2, 0, $3, $4, now())",
+             VALUES ('ses-metrics-flow-0', $1, 'ses-metrics', $2, 0, $3, $4, now())",
         )
         .bind(name)
         .bind(input)
@@ -2532,8 +2613,20 @@ async fn coding_agent_usage_reports_the_callers_own_harnesses() {
         by["claude"]["top_models"],
         serde_json::json!(["sonnet", "opus"])
     );
+    // Each seeded turn is 100 input + 50 output tokens.
+    assert_eq!(
+        by["claude"]["models"],
+        serde_json::json!([
+            {"model": "sonnet", "turns": 2, "tokens": 300, "cost_usd": 3.0},
+            {"model": "opus", "turns": 1, "tokens": 150, "cost_usd": 3.0},
+        ])
+    );
+    // Seeded straight into `trace_usage`: no receipts, no sessions.
+    assert_eq!(by["claude"]["subagent_runs"], 0);
+    assert_eq!(by["claude"]["tools"], serde_json::json!([]));
     assert_eq!(by["codex"]["turns"], 0, "an idle seat still has an entry");
     assert_eq!(by["codex"]["idle_seats"], 1);
+    assert_eq!(by["codex"]["models"], serde_json::json!([]));
 
     // Everything the trend and the Individual panel need, in the one response.
     assert!(!d["series"].as_array().unwrap().is_empty());

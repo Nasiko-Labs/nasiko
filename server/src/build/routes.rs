@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::BuildStatus;
 use crate::agents::upload::BuildJobPayload;
-use crate::agents::utils::{set_build_status, store_build_logs};
+use crate::agents::utils::set_build_status;
 use crate::auth::Claims;
 use crate::state::AppState;
 
@@ -217,10 +217,7 @@ struct BuildRecord {
     version_tag: String,
     image_reference: String,
     status: BuildStatus,
-    // `logs_url` is deliberately not a field here: it now holds an internal `blob:<key>` pointer,
-    // not a URL a client can use, so it is never sent to clients. `SELECT *` still returns the
-    // column; sqlx `FromRow` ignores columns without a matching field. Logs are served as text by
-    // `get_build_logs`, which resolves the pointer server-side.
+    logs_url: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -314,13 +311,7 @@ async fn create_build(
             .await
         {
             tracing::error!(%e, %agent_id, %key, "create_build: failed to upload source");
-            // A storage backend fault (credentials, endpoint, bucket) is the operator's to fix,
-            // and the error that says which is in the log.
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "file storage is unavailable; ask your admin to check the S3_* settings",
-            )
-                .into_response();
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
         Some(key)
     } else {
@@ -367,7 +358,7 @@ async fn create_build(
         tracing::error!(%e, %agent_id, build_id = %build.id, "create_build: failed to queue build job");
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
     }
-    state.wake_build_worker().await;
+    let _ = state.build_tx.send(()).await;
 
     (StatusCode::CREATED, Json(build)).into_response()
 }
@@ -385,15 +376,11 @@ pub async fn execute_build(
     http_client: reqwest::Client,
     allowed_hosts: Vec<String>,
     capability_generator_model: String,
-    llm_backend: nasiko_orchestrator::llm_backend::SharedLlmBackend,
 ) {
     set_build_status(&db, build_id, BuildStatus::Building).await;
 
     let image_tag = format!("{agent_name}:{version_tag}");
     let tmp_dir = std::env::temp_dir().join(format!("nasiko-build-{build_id}"));
-
-    // The image build's captured output, filled once the build runs so the Builds tab can show it.
-    let mut build_logs = String::new();
 
     let result: Result<(), String> = async {
         // Acquire source into tmp_dir
@@ -432,11 +419,10 @@ pub async fn execute_build(
             .await
             .map_err(|e| format!("spawn_blocking tar: {e}"))?
             .map_err(|e| format!("tar source: {e}"))?;
-        build_logs = runtime
+        runtime
             .build(&tar_bytes, &image_tag)
             .await
-            .map_err(|e| format!("docker build: {e}"))?
-            .logs;
+            .map_err(|e| format!("docker build: {e}"))?;
 
         Ok(())
     }
@@ -448,7 +434,6 @@ pub async fn execute_build(
     match result {
         Ok(()) => {
             set_build_status(&db, build_id, BuildStatus::Success).await;
-            store_build_logs(&db, oci_storage.as_ref(), build_id, &build_logs).await;
 
             // `create_build` targets an *existing* agent (it 404s otherwise) and is
             // reachable from the UI's Builds page for a repeat build. Fetch the
@@ -519,7 +504,6 @@ pub async fn execute_build(
                     key,
                     &agent_name,
                     &capability_generator_model,
-                    &llm_backend,
                 )
                 .await;
             }
@@ -527,19 +511,6 @@ pub async fn execute_build(
         Err(e) => {
             tracing::error!(build_id = %build_id, %e, "build failed");
             set_build_status(&db, build_id, BuildStatus::Failed).await;
-            // Persist what explains the failure: the build output if the image built, otherwise the
-            // error text, which carries the builder's own log for a build failure.
-            store_build_logs(
-                &db,
-                oci_storage.as_ref(),
-                build_id,
-                if build_logs.trim().is_empty() {
-                    &e
-                } else {
-                    &build_logs
-                },
-            )
-            .await;
         }
     }
 }
@@ -548,53 +519,6 @@ pub async fn execute_build(
 // this crate so `oss/mcp-gateway` (which cannot depend on `oss/server`) can reuse
 // the exact same logic for MCP-server-upload validation instead of duplicating it.
 pub use nasiko_utils::zip::{extract_zip_from_file, extract_zip_to_dir};
-
-// ─── Reading one build ──────────────────────────────────────────────────────
-
-/// Whether `claims` may read build `id`: a superuser, or the owner of the agent it built, the
-/// rule the build lists below follow. A build someone else owns reads as `false`, exactly like
-/// one that does not exist, so the routes answer both the same way and never confirm an id. A
-/// failed lookup is an error, answered `500` (`build_check_failed`): a build's logs and image
-/// reference are not served on a guess, and a database blip must not read as a deleted build.
-pub(crate) async fn may_read_build(
-    db: &sqlx::PgPool,
-    claims: &Claims,
-    id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    if claims.is_superuser {
-        return Ok(true);
-    }
-    let Ok(user_id) = claims.user_uuid() else {
-        return Ok(false);
-    };
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM agent_builds b JOIN agents a ON a.id = b.agent_id \
-          WHERE b.id = $1 AND a.owner_id = $2)",
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_one(db)
-    .await
-}
-
-/// The answer to a request whose build ownership check failed: a `500`, on the routes and the
-/// status streams alike. A stream answers with the status rather than an event, so the client
-/// sees a dropped stream (and falls back to polling) instead of a `not_found` frame, which reads
-/// as a deleted build.
-pub(crate) fn build_check_failed(error: &sqlx::Error, id: Uuid) -> axum::response::Response {
-    tracing::error!(%error, build_id = %id, "build ownership check failed");
-    (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-}
-
-/// The answer a build status stream gives for a build the caller may not read: the same single
-/// `not_found` event a build that does not exist gets.
-pub(crate) fn build_not_found_stream() -> axum::response::Response {
-    let event = Event::default().data(serde_json::json!({"status": "not_found"}).to_string());
-    Sse::new(futures::stream::once(
-        async move { Ok::<_, Infallible>(event) },
-    ))
-    .into_response()
-}
 
 // ─── GET /builds/{id} ───────────────────────────────────────────────────────
 
@@ -606,11 +530,6 @@ async fn get_build(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
-    }
-    match may_read_build(&state.db, &claims, id).await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => return build_check_failed(&e, id),
     }
     match sqlx::query_as::<_, BuildRecord>("SELECT * FROM agent_builds WHERE id = $1")
         .bind(id)
@@ -636,11 +555,6 @@ async fn build_progress_sse(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
-    }
-    match may_read_build(&state.db, &claims, id).await {
-        Ok(true) => {}
-        Ok(false) => return build_not_found_stream(),
-        Err(e) => return build_check_failed(&e, id),
     }
     let db = state.db.clone();
 
@@ -698,38 +612,16 @@ async fn get_build_logs(
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
     }
-    match may_read_build(&state.db, &claims, id).await {
-        Ok(true) => {}
-        Ok(false) => return (StatusCode::NOT_FOUND, "no logs available").into_response(),
-        Err(e) => return build_check_failed(&e, id),
-    }
-    // Prefer the offloaded log where one was stored; otherwise serve the captured build output
-    // persisted on the row itself. `logs_url` holds a `blob:<key>` pointer for logs stored in
-    // object storage (the normal path now — see `store_build_logs`): we fetch the object and
-    // return its text, so the browser never has to reach the (in-cluster) object store itself.
-    // A bare URL is treated as an external link and returned as-is (dormant), and a NULL
-    // `logs_url` falls back to the `logs` column (older rows, or an upload that had to fall back).
-    let row: Option<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT logs_url, logs FROM agent_builds WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
+    let url: Option<String> = sqlx::query_scalar("SELECT logs_url FROM agent_builds WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
 
-    match row {
-        Some((Some(reference), _)) => match reference.strip_prefix("blob:") {
-            Some(key) => match state.oci_storage.get_blob(key).await {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned().into_response(),
-                Err(e) => {
-                    tracing::error!(build_id = %id, %e, "failed to read build logs from object storage");
-                    (StatusCode::NOT_FOUND, "no logs available").into_response()
-                }
-            },
-            None => reference.into_response(),
-        },
-        Some((None, Some(logs))) if !logs.trim().is_empty() => logs.into_response(),
-        _ => (StatusCode::NOT_FOUND, "no logs available").into_response(),
+    match url {
+        Some(u) => u.into_response(),
+        None => (StatusCode::NOT_FOUND, "no logs available").into_response(),
     }
 }
 
@@ -862,7 +754,6 @@ pub async fn auto_generate_capabilities_pub(
     source_key: &str,
     agent_name: &str,
     capability_generator_model: &str,
-    llm_backend: &nasiko_orchestrator::llm_backend::SharedLlmBackend,
 ) {
     use crate::capabilities::generator::CapabilityGenerator;
     use nasiko_orchestrator::providers::LLMProvider;
@@ -890,27 +781,10 @@ pub async fn auto_generate_capabilities_pub(
     .ok()
     .flatten();
     let provider = match owner {
-        // No saved user key: the call goes through the in-process LLM router.
         Some(owner) => {
-            nasiko_orchestrator::user_key::routed_llm_provider(
-                db,
-                http_client.clone(),
-                owner,
-                Some(llm_backend),
-                "capability_generation",
-            )
-            .await
+            nasiko_orchestrator::user_key::llm_provider(db, http_client.clone(), owner).await
         }
-        None => LLMProvider::from_env(http_client.clone()).with_backend(
-            std::sync::Arc::clone(llm_backend),
-            nasiko_orchestrator::llm_backend::LlmCallContext {
-                user_id: Uuid::nil(),
-                component:
-                    nasiko_orchestrator::llm_backend::PlatformComponent::CapabilityGeneration
-                        .to_string(),
-                session_id: None,
-            },
-        ),
+        None => LLMProvider::from_env(http_client.clone()),
     };
     // Caller passes `state.config.capability_generator_model` (already
     // resolved from `CAPABILITY_GENERATOR_MODEL`, default "gpt-4o-mini") —
@@ -1014,9 +888,7 @@ fn extract_source_text(data: &[u8]) -> Option<String> {
         if file.is_dir() || file.size() > 50_000 {
             continue;
         }
-        let Ok(name) = file.name().map(|n| n.into_owned()) else {
-            continue;
-        };
+        let name = file.name().to_string();
         let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
         if !code_extensions.contains(&ext.as_str()) && !name.to_lowercase().contains("dockerfile") {
             continue;

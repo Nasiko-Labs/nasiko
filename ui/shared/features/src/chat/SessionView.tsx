@@ -47,15 +47,16 @@ import { CHAT_COLUMN, TOUCH } from './components/turnStyles'
 import { chatIdentity, targetIdentity } from './identity'
 import { indexRequests } from './pending'
 import { isMetadataOnly } from './recorded'
-import { resolveChatTarget, type Target } from './target'
+import { resolveChatTarget, stoppedByOwner, type Target } from './target'
 import { answeredResume, firstSeenAnswer, mergeTurns, replyStatus } from './turnModel'
 import { endOf, isLivePhase, sawTerminal, stepsOf, type SendInput } from './turnRegistry'
 import { tuning } from './tuning'
 import type { HitlDto } from './types'
-import { useDraft, useNow } from './hooks'
+import { useAttachments, useDraft, useNow } from './hooks'
 import { directoryOf } from './target'
 import { sendErrorText } from './errors'
 import {
+  AttachNotes,
   ConfirmDialog,
   MetadataOnly,
   NotRunningBanner,
@@ -173,6 +174,8 @@ function SessionView({
     : routed
       ? copy.theOrchestrator
       : (row?.agent_name ?? copy.theAgent)
+  // A stopped agent someone else owns: this user can't start it, so say its owner stopped it.
+  const byOwner = !!agent && stoppedByOwner(agent, userId)
   const identity = row
     ? chatIdentity(row, dir.byId, username)
     : agent
@@ -217,6 +220,7 @@ function SessionView({
     [routed, liveNow, lastTurn, now, seenEnded],
   )
   const [draft, setDraft] = useDraft(userId, sessionId)
+  const attachments = useAttachments()
   // This chat is open (v1c E10): it's seen, and its finishes earn no dot or Reply ready. The mount token
   // keeps /chat/a → /chat/b (new mount before old cleanup) and StrictMode from clearing the wrong chat.
   useEffect(() => {
@@ -302,16 +306,19 @@ function SessionView({
   const doSend = async () => {
     if (!agent && !routed) return
     const text = draft.trim()
+    const files = attachments.take()
     setDraft('')
     setSendError(null)
     registry.clearExecutionUnknown(sessionId)
     const input: SendInput = agent
-      ? { sessionId, agentId: agent.id, text, transcript: row?.transcript }
-      : { sessionId, chatMode: 'routed', text }
+      ? { sessionId, agentId: agent.id, text, files, transcript: row?.transcript }
+      : { sessionId, chatMode: 'routed', text, files }
     try {
       await registry.send(input)
     } catch (err) {
+      // Refused before anything was dispatched: give the message and its attachments back.
       setDraft(text)
+      attachments.restore(files)
       setSendError(err)
     }
   }
@@ -502,7 +509,7 @@ function SessionView({
     mode = { kind: 'locked', reason: copy.lockedForbidden }
   else if (agent && agent.status !== 'running') {
     // A stopped agent: Send stays focusable, and Enter or Send says why (E16).
-    const reason = copy.targetNotRunning(agentName)
+    const reason = byOwner ? copy.stoppedByOwner(agentName) : copy.targetNotRunning(agentName)
     mode = { kind: 'locked', reason, blocked: () => announce(reason) }
   }
 
@@ -533,7 +540,12 @@ function SessionView({
       />
 
       {agent && agent.status !== 'running' && !liveNow ? (
-        <NotRunningBanner agentId={agent.id} name={agentName} refetch={() => void dir.refetch()} />
+        <NotRunningBanner
+          agentId={agent.id}
+          name={agentName}
+          byOwner={byOwner}
+          refetch={() => void dir.refetch()}
+        />
       ) : null}
       {capped && target.kind === 'loading' ? (
         <div
@@ -607,6 +619,7 @@ function SessionView({
         />
       ) : null}
       <SendError error={sendError} />
+      <AttachNotes notes={attachments.rejected} />
       {/* A recorded or removed-agent chat: the read-only notice takes the composer's place (v1c §5.5). */}
       {target.kind === 'readonly' ? (
         <ReadOnlyNote why={target.why} />
@@ -618,6 +631,7 @@ function SessionView({
           placeholder={routed ? copy.askOrchestrator : undefined}
           note={routed && liveNow ? copy.routedHint : undefined}
           value={draft}
+          attachments={attachments}
           onChange={setDraft}
           onSend={onSend}
           onStop={() => registry.stop(sessionId)}

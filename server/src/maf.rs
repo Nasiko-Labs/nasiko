@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use nasiko_orchestrator::RouteRequest;
 use nasiko_orchestrator::maf::{
     decomposer::DecomposerClient,
+    executor,
     llm::LlmClient,
     planner::{self, AgentInfo as PlannerAgentInfo},
     types::{MafDefinition, MafStep, StepResult},
@@ -1867,7 +1868,7 @@ async fn run_workflow(
     };
 
     // Enqueue to Redis stream
-    let mut redis_conn = match state.redis.get_multiplexed_async_connection().await {
+    let mut redis_conn = match state.redis.connection().await {
         Ok(c) => c,
         Err(e) => return internal_err(format!("redis connection failed: {e}")),
     };
@@ -2246,7 +2247,7 @@ async fn get_execution_usage(
                       COALESCE(SUM(cache_creation_tokens), 0)::BIGINT AS cache_creation_tokens,
                       COALESCE(SUM(cost_usd), 0)::DOUBLE PRECISION    AS cost_usd,
                       CASE WHEN COUNT(DISTINCT model) = 1 THEN MIN(model) END AS model
-               FROM trace_usage
+               FROM (SELECT trace_id, input_tokens::bigint AS input_tokens, output_tokens::bigint AS output_tokens, cache_read_tokens::bigint AS cache_read_tokens, cache_creation_tokens::bigint AS cache_creation_tokens, cost_usd, model FROM trace_usage UNION ALL SELECT trace_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, model FROM trace_totals) u
                WHERE trace_id = ANY($1)
                GROUP BY trace_id"#,
         )
@@ -2397,13 +2398,19 @@ async fn generate_maf(
         return bad_request("description is required");
     }
 
-    // Build LLM client from config — require an API key
-    let api_key = match &state.config.openai_api_key {
-        Some(k) => k.clone(),
+    // The caller's saved key, else the server's; one of them is required.
+    let saved_key = nasiko_orchestrator::user_key::saved_openai_key(&state.db, user_id).await;
+    let key_source = if saved_key.is_some() {
+        "user"
+    } else {
+        "platform"
+    };
+    let api_key = match saved_key.or_else(|| state.config.openai_api_key.clone()) {
+        Some(k) => k,
         None => {
             return err_json(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "OPENAI_API_KEY is not configured on this server",
+                "No OpenAI API key: add one in the setup guide or Settings → Secrets",
             );
         }
     };
@@ -2435,7 +2442,11 @@ async fn generate_maf(
         })
         .collect();
 
-    match planner::plan_maf(&req.description, &planner_agents, &llm).await {
+    let (plan, usage) = planner::plan_maf(&req.description, &planner_agents, &llm).await;
+    if let Some(usage) = usage {
+        record_planner_usage(&state.db, user_id, &llm, key_source, &usage).await;
+    }
+    match plan {
         Ok(plan) => {
             // Enrich steps with agent names for the response
             let steps: Vec<GeneratedStep> = plan
@@ -2470,6 +2481,40 @@ async fn generate_maf(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!("planning failed: {e}"),
         ),
+    }
+}
+
+/// Add the planner's model call to `trace_usage`, so TokenOps and the budgets ledger see it.
+///
+/// The planner calls its provider directly rather than through the LLM router, so no one else
+/// records this spend. It is written under the same `maf` row name the run-level MAF phases use
+/// (`executor::maf_agent_name`), with no session: a generated plan belongs to no execution yet.
+/// A failed write is logged and swallowed, like every other usage write — metering must never
+/// fail the request it meters.
+async fn record_planner_usage(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    llm: &LlmClient,
+    key_source: &str,
+    usage: &nasiko_orchestrator::maf::llm::LlmUsage,
+) {
+    let metadata = serde_json::json!({
+        "key_source": key_source,
+        "component": "maf",
+        "phase": "generate_plan",
+    });
+    let result = executor::insert_trace_usage(
+        db,
+        user_id,
+        None,
+        &executor::maf_agent_name(None),
+        llm.provider(),
+        usage,
+        metadata,
+    )
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "maf generate: trace_usage write failed (non-fatal)");
     }
 }
 
@@ -2531,7 +2576,7 @@ async fn fetch_user_agents(
     user_id: Uuid,
 ) -> Result<Vec<AgentInfo>, sqlx::Error> {
     sqlx::query_as::<_, AgentInfo>(
-        "SELECT id, name, url, description FROM agents WHERE owner_id = $1 AND deleted_at IS NULL ORDER BY name",
+        "SELECT id, name, url, description FROM agents WHERE owner_id = $1 AND deleted_at IS NULL AND workload_kind <> 'harness' ORDER BY name",
     )
     .bind(user_id)
     .fetch_all(db)

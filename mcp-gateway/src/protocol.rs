@@ -5,7 +5,10 @@
 //! for this agent. Composio meta-tools are never filtered at list; per-toolkit
 //! enforcement happens here at `tools/call` via slug→connector resolution.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
+use tracing::{Instrument as _, Span};
 use uuid::Uuid;
 
 use crate::aggregator;
@@ -15,6 +18,7 @@ use crate::provider::generic::DEFAULT_CALL_TIMEOUT;
 use crate::router;
 use crate::session::{self, ResolvedSession};
 use crate::state::McpState;
+use crate::tool_span;
 use crate::types::{
     ConnectorUnusable, LATEST_PROTOCOL_VERSION, MCPServerConfig, SUPPORTED_PROTOCOL_VERSIONS,
     ServerType, codes,
@@ -135,8 +139,7 @@ pub async fn handle_request(
                 state,
                 user_id,
                 &req_id,
-                &resolved.servers,
-                &resolved.connected_toolkits,
+                &resolved,
                 &perms,
                 traceparent,
                 verified_flow_id,
@@ -286,18 +289,11 @@ fn inject_identity(servers: &mut [MCPServerConfig], signed: &str) {
 ///   only the meta-tools.
 ///
 /// When search is disabled (`none`): delegates to `aggregate_tools` (legacy fan-out).
-// `verified_flow_id` pushed this from 7 to 8 (added for the same
-// participant-laundering fix `handle_tools_call` below carries) — a params
-// struct isn't worth it for one more `Option<&str>` on an internal function
-// with a single call site; `ask_with_hitl_request` below already carries the
-// same allow for the same reason.
-#[allow(clippy::too_many_arguments)]
 pub async fn handle_tools_list(
     state: &McpState,
     user_id: Uuid,
     req_id: &Value,
-    servers: &[MCPServerConfig],
-    connected_toolkits: &[String],
+    resolved: &ResolvedSession,
     perms: &PermissionContext,
     traceparent: Option<&str>,
     verified_flow_id: Option<&str>,
@@ -317,8 +313,8 @@ pub async fn handle_tools_list(
         return match aggregator::aggregate_tools(
             state,
             user_id,
-            servers,
-            connected_toolkits,
+            &resolved.servers,
+            &resolved.connected_toolkits,
             perms,
             verified_flow_id.and(traceparent),
         )
@@ -365,9 +361,7 @@ pub async fn handle_tools_list(
             )
             .await;
 
-        for m in matches {
-            tools.push(tool_match_to_json(&m));
-        }
+        tools.extend(search_matches_to_json(&matches, resolved));
     }
 
     // The meta-tools ride along in every search-mode listing: the search
@@ -400,18 +394,34 @@ async fn resolve_flow_title(state: &McpState, verified_flow_id: Option<&str>) ->
         .flatten()
 }
 
-/// Convert a `ToolMatch` to the JSON format expected by `tools/list`.
-fn tool_match_to_json(m: &crate::search::ToolMatch) -> Value {
-    let mut obj = json!({
-        "name": m.tool_name,
-    });
-    if let Some(ref desc) = m.description {
-        obj["description"] = json!(desc);
-    }
-    if let Some(ref schema) = m.input_schema {
-        obj["inputSchema"] = schema.clone();
-    }
-    obj
+/// Search matches in the JSON format expected by `tools/list`, each named the
+/// way `tools/call` routes it. Search filters by the user's connectors, not
+/// the agent's session, so a match this session can't call
+/// (`router::callable_tool_name`) is dropped rather than listed under a name
+/// that would fail or route to the wrong backend.
+fn search_matches_to_json(
+    matches: &[crate::search::ToolMatch],
+    resolved: &ResolvedSession,
+) -> Vec<Value> {
+    matches
+        .iter()
+        .filter_map(|m| {
+            let name = router::callable_tool_name(
+                m.connector_id,
+                &m.tool_name,
+                &resolved.servers,
+                &resolved.toolkit_to_connector,
+            )?;
+            let mut obj = json!({ "name": name });
+            if let Some(ref desc) = m.description {
+                obj["description"] = json!(desc);
+            }
+            if let Some(ref schema) = m.input_schema {
+                obj["inputSchema"] = schema.clone();
+            }
+            Some(obj)
+        })
+        .collect()
 }
 
 /// The `nasiko_search_tools` meta-tool definition — always included in
@@ -505,6 +515,26 @@ pub fn invoked_tool_name(params: &Value) -> &str {
         Ok((inner, _)) => inner,
         Err(_) => outer,
     }
+}
+
+/// The arguments a `tools/call` is really about, the companion to
+/// `invoked_tool_name`: `params.arguments`, except that `nasiko_call_tool`
+/// resolves to the inner tool's own `arguments` it dispatches — by the same
+/// parse, so the recorded arguments always belong to the recorded name. An
+/// executor call the parse rejects falls back to the outer arguments the caller
+/// actually sent. Returned owned because the executor case unwraps a nested
+/// object out of a borrowed tree.
+pub fn invoked_tool_arguments(params: &Value) -> Value {
+    let outer = params.get("name").and_then(Value::as_str).unwrap_or("");
+    if outer == CALL_TOOL_META
+        && let Ok((_, inner)) = parse_call_tool_target(params.get("arguments"))
+    {
+        return inner;
+    }
+    params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}))
 }
 
 /// The W3C trace-id out of a `traceparent`, which is what a flow is keyed by.
@@ -605,6 +635,62 @@ pub async fn handle_tools_call(
     traceparent: Option<&str>,
     verified_flow_id: Option<&str>,
 ) -> Value {
+    let tool = invoked_tool_name(params);
+    let entry = if params.get("name").and_then(Value::as_str) == Some(CALL_TOOL_META) {
+        "nasiko_call_tool"
+    } else {
+        "direct"
+    };
+    let span = tool_span::tool_call_span(
+        tool,
+        entry,
+        req_id,
+        perms.agent_id,
+        verified_flow_id.and(traceparent),
+        matches!(tool, SEARCH_TOOLS_META | RECOVER_COMPRESSED_META),
+    );
+    if state.config.capture_content {
+        let arguments = match params.get("name").and_then(Value::as_str) {
+            Some(CALL_TOOL_META) => parse_call_tool_target(params.get("arguments"))
+                .map(|(_, inner)| inner)
+                .unwrap_or_else(|_| json!({})),
+            _ => params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        };
+        tool_span::record_arguments(&span, &arguments);
+    }
+    let response = handle_tools_call_inner(
+        state,
+        user_id,
+        req_id,
+        params,
+        resolved,
+        perms,
+        traceparent,
+        verified_flow_id,
+    )
+    .instrument(span.clone())
+    .await;
+    tool_span::record_outcome(&span, &response);
+    if state.config.capture_content {
+        tool_span::record_result(&span, &response);
+    }
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tools_call_inner(
+    state: &McpState,
+    user_id: Uuid,
+    req_id: &Value,
+    params: &Value,
+    resolved: &ResolvedSession,
+    perms: &PermissionContext,
+    traceparent: Option<&str>,
+    verified_flow_id: Option<&str>,
+) -> Value {
     let outer_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
 
     // ── nasiko_call_tool meta-tool: the fixed-menu executor ──────────────
@@ -659,7 +745,7 @@ pub async fn handle_tools_call(
             .search_tools(query, &accessible_ids, perms, limit)
             .await;
 
-        let tools: Vec<Value> = matches.iter().map(tool_match_to_json).collect();
+        let tools = search_matches_to_json(&matches, resolved);
         let payload = json!({
             "tools": tools,
             "search_mode": format!("{:?}", state.config.tool_search_mode),
@@ -840,6 +926,17 @@ async fn call_routed_tool(
             if let Ok(Some(connector)) =
                 crate::repo::get_composio_connector_by_name(&state.db, &toolkit).await
             {
+                // A toolkit switched off in Settings can't be connected, so asking the
+                // user to authenticate it would be a dead end.
+                if !connector.active() {
+                    return err(
+                        req_id,
+                        codes::TOOL_BLOCKED,
+                        format!(
+                            "Tool '{tool_name}' belongs to a toolkit an admin has switched off."
+                        ),
+                    );
+                }
                 // `Err` (a transient DB blip) and `Ok(None)` (genuinely no connection row) are
                 // distinct outcomes — collapsing them via `.ok().flatten()` used to treat a
                 // momentary DB error as "not connected," filing a spurious `auth_required` pause
@@ -893,6 +990,7 @@ async fn call_routed_tool(
                     if let Ok(Some(connector)) =
                         crate::repo::get_connector_by_id(&state.db, connector_id).await
                         && connector.is_composio()
+                        && connector.active()
                     {
                         candidates.push(connector);
                     }
@@ -981,6 +1079,28 @@ async fn call_routed_tool(
         }
     }
 
+    // ── Composio toolkit switched off in Settings ───────────────────────────
+    // Hiding a toolkit drops it from `toolkit_to_connector`, but the user's account stays
+    // connected on Composio's side and the session resolves accounts by user id, so a
+    // call naming a hidden toolkit would otherwise skip `perms.decide` below and run.
+    let mut hidden = HiddenToolkits::new(state, resolved);
+    if server.kind == ServerType::Composio && !tool_name.starts_with("COMPOSIO_") {
+        match hidden
+            .contains(&toolkit_from_composio_slug(tool_name))
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                return err(
+                    req_id,
+                    codes::TOOL_BLOCKED,
+                    format!("Tool '{tool_name}' belongs to a toolkit an admin has switched off."),
+                );
+            }
+            Err(e) => return hidden_check_failed(req_id, &e),
+        }
+    }
+
     // ── Composio DIRECT tool call: enforce per-toolkit permission ───────────
     // A direct toolkit tool (e.g. GMAIL_SEND_EMAIL) resolves to its connector and
     // is subject to the same decide() as any other tool. Previously only the two
@@ -1050,11 +1170,17 @@ async fn call_routed_tool(
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
-        let blocked: Vec<String> = requested
-            .iter()
-            .filter(|tk| connector_disabled(resolved, perms, tk))
-            .cloned()
-            .collect();
+        let mut blocked: Vec<String> = Vec::new();
+        for tk in &requested {
+            let off = connector_disabled(resolved, perms, tk)
+                || match hidden.contains(tk).await {
+                    Ok(hidden) => hidden,
+                    Err(e) => return hidden_check_failed(req_id, &e),
+                };
+            if off {
+                blocked.push(tk.clone());
+            }
+        }
         if !blocked.is_empty() {
             let allowed: Vec<String> = requested
                 .iter()
@@ -1117,7 +1243,11 @@ async fn call_routed_tool(
                     }
                     ToolAccess::Allowed => allowed.push(t.clone()),
                 },
-                None => allowed.push(t.clone()),
+                None => match hidden.contains(&toolkit).await {
+                    Ok(true) => blocked_slugs.push(slug.to_string()),
+                    Ok(false) => allowed.push(t.clone()),
+                    Err(e) => return hidden_check_failed(req_id, &e),
+                },
             }
         }
 
@@ -1202,8 +1332,12 @@ async fn call_routed_tool(
     };
 
     tracing::info!(tool = %tool_name, forwarded_as = %forward_name, kind = ?server.kind, "routing tool call");
+    tool_span::record_server(&Span::current(), server);
 
-    match state
+    let backend = tool_span::backend_span(server, &forward_name, 1);
+    let backend_traceparent =
+        tool_span::outbound_traceparent(outbound_traceparent.is_some(), &backend);
+    let first_attempt = state
         .providers
         .mcp
         .call_tool(
@@ -1212,10 +1346,14 @@ async fn call_routed_tool(
             &forward_name,
             &forward_args,
             DEFAULT_CALL_TIMEOUT,
-            outbound_traceparent,
+            backend_traceparent.as_deref(),
         )
-        .await
-    {
+        .instrument(backend.clone())
+        .await;
+    if first_attempt.is_err() {
+        tool_span::record_backend_failure(&backend);
+    }
+    match first_attempt {
         Ok(response) if server.kind == ServerType::Composio && response.get("error").is_some() => {
             match resolved
                 .toolkit_to_connector
@@ -1264,7 +1402,10 @@ async fn call_routed_tool(
                 tracing::info!(server = %server.name, connector_id = %server.connector_id, "endpoint stale — retrying tool call against refreshed address");
                 let mut refreshed = server.clone();
                 refreshed.url = new_url;
-                match state
+                let retry = tool_span::backend_span(&refreshed, &original, 2);
+                let retry_traceparent =
+                    tool_span::outbound_traceparent(outbound_traceparent.is_some(), &retry);
+                let second_attempt = state
                     .providers
                     .mcp
                     .call_tool(
@@ -1273,10 +1414,14 @@ async fn call_routed_tool(
                         &original,
                         &arguments,
                         DEFAULT_CALL_TIMEOUT,
-                        outbound_traceparent,
+                        retry_traceparent.as_deref(),
                     )
-                    .await
-                {
+                    .instrument(retry.clone())
+                    .await;
+                if second_attempt.is_err() {
+                    tool_span::record_backend_failure(&retry);
+                }
+                match second_attempt {
                     Ok(response) => return response,
                     Err(e2) => {
                         tracing::warn!(server = %server.name, tool = %original, error = %e2, "backend tool call failed again after endpoint refresh");
@@ -1331,7 +1476,7 @@ async fn detect_composio_auth_required(
     verified_flow_id: Option<&str>,
     original_response: Value,
 ) -> Value {
-    let Some(provider) = &state.providers.composio else {
+    let Some(provider) = state.providers.composio.get() else {
         return original_response;
     };
     let Ok(Some(connector)) = crate::repo::get_connector_by_id(&state.db, connector_id).await
@@ -1722,6 +1867,49 @@ fn is_connection_level_failure(e: &McpError) -> bool {
     matches!(e, McpError::Http(re) if re.is_connect() || re.is_timeout())
 }
 
+/// The Composio toolkits switched off in Settings, read at most once per call and only for
+/// a toolkit outside the user's connected set — a hidden toolkit is never in it
+/// (`repo::list_active_composio_connections`), so connected toolkits need no lookup.
+struct HiddenToolkits<'a> {
+    state: &'a McpState,
+    resolved: &'a ResolvedSession,
+    loaded: Option<HashSet<String>>,
+}
+
+impl<'a> HiddenToolkits<'a> {
+    fn new(state: &'a McpState, resolved: &'a ResolvedSession) -> Self {
+        Self {
+            state,
+            resolved,
+            loaded: None,
+        }
+    }
+
+    async fn contains(&mut self, toolkit: &str) -> crate::error::Result<bool> {
+        let toolkit = toolkit.to_ascii_lowercase();
+        if self.resolved.toolkit_to_connector.contains_key(&toolkit) {
+            return Ok(false);
+        }
+        if self.loaded.is_none() {
+            self.loaded = Some(crate::repo::list_hidden_composio_toolkits(&self.state.db).await?);
+        }
+        Ok(self
+            .loaded
+            .as_ref()
+            .is_some_and(|hidden| hidden.contains(&toolkit)))
+    }
+}
+
+/// A call that names a toolkit the gateway couldn't check is refused, never forwarded.
+fn hidden_check_failed(req_id: &Value, e: &McpError) -> Value {
+    tracing::warn!(error = %e, "could not read hidden composio toolkits — refusing the call");
+    err(
+        req_id,
+        codes::INTERNAL_ERROR,
+        "Could not check whether this toolkit is switched on.",
+    )
+}
+
 /// True when a Composio toolkit maps to a connector that is disabled for the agent.
 fn connector_disabled(
     resolved: &ResolvedSession,
@@ -1923,7 +2111,9 @@ mod tests {
     fn test_state() -> McpState {
         let db = sqlx::PgPool::connect_lazy("postgres://user:pass@127.0.0.1:1/db")
             .expect("lazy pool construction must not touch the network");
-        let redis = redis::Client::open("redis://127.0.0.1:1/").expect("lazy redis client");
+        let redis = nasiko_redis::SharedRedis::new(
+            redis::Client::open("redis://127.0.0.1:1/").expect("lazy redis client"),
+        );
         McpState {
             db,
             redis,
@@ -1950,9 +2140,10 @@ mod tests {
                 embedding_model: "".to_string(),
                 gateway_instructions: String::new(),
                 identity_signing_key: b"test-identity-signing-key".to_vec(),
+                capture_content: false,
             },
             providers: Providers {
-                composio: None,
+                composio: Default::default(),
                 mcp: GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new()),
             },
             authorizer: std::sync::Arc::new(crate::authorizer::OssConnectorAuthorizer),
@@ -2147,6 +2338,191 @@ mod tests {
             .await;
         let url = format!("http://localhost:{}/mcp", server.socket_address().port());
         (server, url)
+    }
+
+    type CapturedSpans = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+    struct FieldVisitor<'a>(&'a mut Vec<(String, String)>);
+
+    impl tracing::field::Visit for FieldVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .push((field.name().to_string(), format!("{value:?}")));
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    /// Collects every span's name and fields, including ones recorded after creation.
+    struct CaptureLayer(CapturedSpans);
+
+    impl<S> tracing_subscriber::Layer<S> for CaptureLayer
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = Vec::new();
+            attrs.record(&mut FieldVisitor(&mut fields));
+            let mut spans = self.0.lock().unwrap();
+            spans.push((attrs.metadata().name().to_string(), fields));
+            let index = spans.len() - 1;
+            ctx.span(id).unwrap().extensions_mut().insert(index);
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::Id,
+            values: &tracing::span::Record<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let index = *ctx.span(id).unwrap().extensions().get::<usize>().unwrap();
+            let mut fields = Vec::new();
+            values.record(&mut FieldVisitor(&mut fields));
+            self.0.lock().unwrap()[index].1.extend(fields);
+        }
+    }
+
+    fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        fields
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_emits_an_execute_tool_span_with_one_backend_span_per_attempt() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let captured = CapturedSpans::default();
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer(captured.clone()));
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let (_guard, fresh_url) = spawn_ok_backend().await;
+        let mut state = test_state();
+        state.authorizer = std::sync::Arc::new(AllowAllAuthorizer);
+        state.endpoint_refresher = std::sync::Arc::new(FakeRefresher(fresh_url));
+        let cid = Uuid::new_v4();
+        let resolved = mcp_session("http://127.0.0.1:1/mcp", cid, true);
+        let p = perms(&[cid], vec![]);
+        let tool = format!("{}__echo", crate::types::connector_prefix(cid));
+
+        handle_tools_call(
+            &state,
+            Uuid::new_v4(),
+            &json!(7),
+            &json!({ "name": tool, "arguments": {} }),
+            &resolved,
+            &p,
+            None,
+            None,
+        )
+        .await;
+
+        let spans = captured.lock().unwrap();
+        let calls: Vec<_> = spans.iter().filter(|(n, _)| n == "execute_tool").collect();
+        let backends: Vec<_> = spans.iter().filter(|(n, _)| n == "mcp.backend").collect();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0].1;
+        assert_eq!(field(call, "gen_ai.operation.name"), Some("execute_tool"));
+        assert_eq!(field(call, "mcp.method.name"), Some("tools/call"));
+        assert_eq!(field(call, "gen_ai.tool.name"), Some(tool.as_str()));
+        assert_eq!(
+            field(call, "agent.id"),
+            Some(p.agent_id.to_string().as_str())
+        );
+        assert_eq!(field(call, "nasiko.mcp.entry"), Some("direct"));
+        assert_eq!(field(call, "nasiko.mcp.server_kind"), Some("uploaded"));
+        assert_eq!(field(call, "nasiko.mcp.outcome"), Some("ok"));
+        assert_eq!(field(call, "otel.status_code"), None);
+
+        assert_eq!(backends.len(), 2, "the refused attempt and the retry");
+        assert_eq!(field(&backends[0].1, "attempt"), Some("1"));
+        assert_eq!(field(&backends[0].1, "otel.status_code"), Some("ERROR"));
+        assert_eq!(field(&backends[1].1, "attempt"), Some("2"));
+        assert_eq!(field(&backends[1].1, "otel.status_code"), None);
+    }
+
+    async fn arguments_recorded_on_a_nasiko_call_tool_call(capture: bool) -> Option<String> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let captured = CapturedSpans::default();
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer(captured.clone()));
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let mut state = test_state();
+        state.config.capture_content = capture;
+        let resolved = mcp_session("http://127.0.0.1:1/mcp", Uuid::new_v4(), true);
+        let p = perms(&[], vec![]);
+        let inner = json!({ "name": "nope__tool", "arguments": { "query": "needle" } });
+
+        handle_tools_call(
+            &state,
+            Uuid::new_v4(),
+            &json!(1),
+            &json!({ "name": CALL_TOOL_META, "arguments": inner }),
+            &resolved,
+            &p,
+            None,
+            None,
+        )
+        .await;
+
+        let spans = captured.lock().unwrap();
+        let call = &spans.iter().find(|(n, _)| n == "execute_tool").unwrap().1;
+        field(call, "tool.arguments").map(str::to_owned)
+    }
+
+    #[tokio::test]
+    async fn the_inner_arguments_are_recorded_when_content_capture_is_on() {
+        assert_eq!(
+            arguments_recorded_on_a_nasiko_call_tool_call(true)
+                .await
+                .as_deref(),
+            Some(r#"{"query":"needle"}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_arguments_are_recorded_when_content_capture_is_off() {
+        assert_eq!(
+            arguments_recorded_on_a_nasiko_call_tool_call(false).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unroutable_call_is_recorded_as_an_error_span() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let captured = CapturedSpans::default();
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer(captured.clone()));
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let state = test_state();
+        let resolved = mcp_session("http://127.0.0.1:1/mcp", Uuid::new_v4(), true);
+        let p = perms(&[], vec![]);
+
+        handle_tools_call(
+            &state,
+            Uuid::new_v4(),
+            &json!(1),
+            &json!({ "name": "nope__tool", "arguments": {} }),
+            &resolved,
+            &p,
+            None,
+            None,
+        )
+        .await;
+
+        let spans = captured.lock().unwrap();
+        let call = &spans.iter().find(|(n, _)| n == "execute_tool").unwrap().1;
+        assert_eq!(field(call, "nasiko.mcp.outcome"), Some("invalid_params"));
+        assert_eq!(field(call, "otel.status_code"), Some("ERROR"));
+        assert_eq!(field(call, "error.type"), Some("invalid_params"));
     }
 
     // ── Step 13: endpoint self-heal on connection failure ────────────────────
@@ -2491,7 +2867,7 @@ mod tests {
         // gate in `handle_tools_call` were ever loosened to match on
         // `Some(_)` instead of `AuthRequired` specifically, this would start
         // touching `state.db` (`session::resolve_context_id`'s
-        // `session_traces` lookup) — and, since `test_state()`'s pool can't
+        // `flows.session_id` lookup) — and, since `test_state()`'s pool can't
         // reach a real Postgres, still degrade to the same generic error
         // (not crash), but the whole point of the gate is to skip that DB
         // work entirely for non-AuthRequired reasons. Passing `None` here would
@@ -2715,12 +3091,17 @@ mod tests {
     async fn listed_tool_names(mode: ToolSearchMode) -> Vec<String> {
         let mut state = test_state();
         state.config.tool_search_mode = mode;
+        let empty = ResolvedSession {
+            servers: vec![],
+            connected_toolkits: vec![],
+            toolkit_to_connector: HashMap::new(),
+            unusable_connectors: HashMap::new(),
+        };
         let res = handle_tools_list(
             &state,
             Uuid::new_v4(),
             &json!(1),
-            &[],
-            &[],
+            &empty,
             &perms(&[], vec![]),
             None,
             None,
@@ -2759,6 +3140,52 @@ mod tests {
         assert!(
             !names.iter().any(|n| n == "nasiko_search_tools"),
             "None mode must not advertise the search meta-tool: {names:?}"
+        );
+    }
+
+    fn tool_match(connector_id: Uuid, tool_name: &str) -> crate::search::ToolMatch {
+        crate::search::ToolMatch {
+            connector_id,
+            tool_name: tool_name.into(),
+            description: None,
+            input_schema: None,
+            score: 1.0,
+        }
+    }
+
+    #[test]
+    fn search_match_is_listed_under_the_name_tools_call_routes() {
+        // The search index stores an uploaded connector's tools by their bare
+        // backend name; listed bare, `tools/call` can't route them back.
+        let cid = Uuid::new_v4();
+        let resolved = mcp_session("http://127.0.0.1:9/mcp", cid, false);
+        let listed = search_matches_to_json(&[tool_match(cid, "get_order_details")], &resolved);
+        let name = listed[0]["name"].as_str().expect("name");
+        let (server, original) = router::route_tool(name, &resolved.servers).expect("routes");
+        assert_eq!(server.connector_id, cid);
+        assert_eq!(original, "get_order_details");
+    }
+
+    #[test]
+    fn search_match_the_session_cannot_call_is_dropped() {
+        // Search filters by the user's connectors, not the agent's: a match
+        // from a connector this session has no backend for must not be listed.
+        let cid = Uuid::new_v4();
+        let resolved = mcp_session("http://127.0.0.1:9/mcp", cid, false);
+        let listed = search_matches_to_json(
+            &[
+                tool_match(Uuid::new_v4(), "get_order_details"),
+                tool_match(cid, "cancel_order"),
+            ],
+            &resolved,
+        );
+        let names: Vec<&str> = listed.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            [format!(
+                "{}__cancel_order",
+                crate::types::connector_prefix(cid)
+            )]
         );
     }
 
@@ -3044,6 +3471,37 @@ mod tests {
             );
         }
         assert_eq!(invoked_tool_name(&json!({})), "");
+    }
+
+    #[test]
+    fn invoked_tool_arguments_follow_the_name_through_the_executor_wrapper() {
+        // Direct call: the arguments are the call's own `arguments`.
+        assert_eq!(
+            invoked_tool_arguments(&json!({ "name": "abcd__echo", "arguments": { "path": "x" } })),
+            json!({ "path": "x" })
+        );
+        // Executor dispatch: the arguments are the inner tool's, not the wrapper's.
+        assert_eq!(
+            invoked_tool_arguments(&json!({
+                "name": "nasiko_call_tool",
+                "arguments": { "name": "abcd__echo", "arguments": { "path": "x" } },
+            })),
+            json!({ "path": "x" })
+        );
+        // What the parse rejects (here the inner `name` is missing) falls back to
+        // the arguments the caller sent, matching the name (`nasiko_call_tool`)
+        // recorded for the same rejected call.
+        assert_eq!(
+            invoked_tool_arguments(
+                &json!({ "name": "nasiko_call_tool", "arguments": { "bad": 1 } })
+            ),
+            json!({ "bad": 1 })
+        );
+        // Omitted arguments default to an empty object, never null.
+        assert_eq!(
+            invoked_tool_arguments(&json!({ "name": "abcd__echo" })),
+            json!({})
+        );
     }
 
     #[test]

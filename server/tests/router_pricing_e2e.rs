@@ -3,14 +3,14 @@
 //! The pricing engine's unit tests prove it picks the right rate when handed a
 //! `(provider, model)`. They cannot prove that the rate reaches a real row: that the router
 //! resolved the provider the agent is configured for, dialed *that* endpoint with *that*
-//! model, and wrote a `token_usage` row priced from that provider's synced `model_pricing`
+//! model, and wrote a `trace_usage` row priced from that provider's synced `model_pricing`
 //! row rather than the platform's default fallback. These tests drive the whole chain over
 //! HTTP against a real database:
 //!
 //! ```text
 //! POST /api/custom-providers  → model-catalog sync + Portkey price sync   (registration)
 //! POST /v1/chat/completions   → resolve → route → upstream                (dispatch)
-//! token_usage row             → provider, model, tokens, cost, provenance (billing)
+//! trace_usage row             → provider, model, tokens, cost, provenance (billing)
 //! ```
 //!
 //! Both upstreams are stubs: no provider key and no billable call is involved.
@@ -233,17 +233,21 @@ async fn caller_configured_for_model(
     .await
     .expect("seed agent");
     // Pinned, so the model router returns this model as configured instead of choosing a
-    // tier: the selection under test is then the config's, not a classifier's.
-    sqlx::query(
-        "INSERT INTO llm_configs (created_by, name, provider, model, pinned, is_default) \
-         VALUES ($1, 'default', $2, $3, true, true)",
-    )
-    .bind(owner)
-    .bind(label)
-    .bind(model)
-    .execute(&server.db)
-    .await
-    .expect("seed llm config");
+    // tier: the selection under test is then the config's, not a classifier's. The user who
+    // chats is not the agent's owner, so the call runs on *their* default config: the agent's
+    // owner and the chatting user each get the same one.
+    for user in [owner, chatting_user] {
+        sqlx::query(
+            "INSERT INTO llm_configs (created_by, name, provider, model, pinned, is_default) \
+             VALUES ($1, 'default', $2, $3, true, true)",
+        )
+        .bind(user)
+        .bind(label)
+        .bind(model)
+        .execute(&server.db)
+        .await
+        .expect("seed llm config");
+    }
     let (_flow_id, traceparent) = common::open_flow(&server.db, chatting_user, agent).await;
     let jwt = nasiko_llm_router::auth::mint_agent_token(
         &agent.to_string(),
@@ -285,7 +289,7 @@ struct UsageRow {
     pricing: Value,
 }
 
-/// The `token_usage` columns behind a [`UsageRow`], in `SELECT` order.
+/// The `trace_usage` columns behind a [`UsageRow`], in `SELECT` order.
 type StoredUsage = (
     String,
     String,
@@ -300,14 +304,14 @@ type StoredUsage = (
 async fn wait_for_usage(server: &TestServer, agent: Uuid) -> UsageRow {
     for _ in 0..50 {
         let row: Option<StoredUsage> = sqlx::query_as(
-            "SELECT provider, model, input_tokens, output_tokens, cache_read_input_tokens, \
+            "SELECT provider, model, input_tokens::int4, output_tokens::int4, cache_read_tokens::int4, \
                         cost_usd::float8, metadata->'pricing' \
-                 FROM token_usage WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 1",
+                 FROM trace_usage WHERE agent_id = $1 ORDER BY started_at DESC LIMIT 1",
         )
         .bind(agent)
         .fetch_optional(&server.db)
         .await
-        .expect("query token_usage");
+        .expect("query trace_usage");
         if let Some((provider, model, input, output, cache_read, cost, pricing)) = row {
             return UsageRow {
                 provider,
@@ -321,7 +325,7 @@ async fn wait_for_usage(server: &TestServer, agent: Uuid) -> UsageRow {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    panic!("no token_usage row was written for agent {agent}");
+    panic!("no trace_usage row was written for agent {agent}");
 }
 
 #[tokio::test]
@@ -630,8 +634,9 @@ async fn an_inferred_cache_rate_only_marks_a_call_that_was_charged_at_it() {
         "a call charged at an inferred cache rate is an estimate"
     );
 
-    // Cache reads priced but not writes (Fireworks). A cache hit is charged at a looked-up
-    // rate, and the unpriced write rate was never used.
+    // Cache reads priced but not writes (Fireworks). The hit is charged at a looked-up read
+    // rate, but the cache's other rate is inferred, and a call that used the cache while
+    // either of its rates is inferred is marked an estimate.
     let row = billed_call(book_with_cache_read(Some(CHEAP.cache_read)), cached).await;
     assert_cost(
         row.cost_usd,
@@ -643,8 +648,8 @@ async fn an_inferred_cache_rate_only_marks_a_call_that_was_charged_at_it() {
         "the aggregate still names the weaker of the two cache rates"
     );
     assert_eq!(
-        row.pricing["estimated"], false,
-        "a call that only read the cache is not estimated for a write rate it never paid"
+        row.pricing["estimated"], true,
+        "a call that used the cache is an estimate while either cache rate is inferred"
     );
 }
 

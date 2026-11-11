@@ -31,7 +31,7 @@ use crate::error::GatewayError;
 use crate::inbound::{ChatStreamRenderer, InboundFormat, inbound_for};
 use crate::ir::{ChatChunk, Usage};
 use crate::providers::{ProviderError, fallback};
-use crate::resolver::{PgRegistry, RegistryStore, RequestHint, resolve};
+use crate::resolver::{ConfigSubject, PgRegistry, RegistryStore, RequestHint, resolve_for};
 use crate::routing::boundary::{TRACEPARENT_HEADER, parse_flow_id};
 use crate::routing::{self, BoundarySignals, RouteInputs};
 use crate::usage::{self, UsageRecord};
@@ -75,6 +75,14 @@ pub(crate) struct RequestSignals {
 /// missed cache entirely. It then prices the cached portion at the full input
 /// rate, so the same call costs more on the FinOps dashboard than in the
 /// metering table it was billed from.
+/// Record how many tools the model asked for in one reply (`nasiko.response.tool_calls`), which
+/// the dashboard's trace sync counts for agents that emit no tool spans of their own.
+fn record_tool_calls(span: &tracing::Span, count: usize) {
+    if count > 0 {
+        span.record("nasiko.response.tool_calls", count as i64);
+    }
+}
+
 fn record_span_usage(span: &tracing::Span, usage: Option<&Usage>) {
     let Some(usage) = usage else {
         return;
@@ -498,6 +506,9 @@ async fn chat_core(
         gen_ai.usage.cache_read_input_tokens = tracing::field::Empty,
         gen_ai.usage.cache_creation_input_tokens = tracing::field::Empty,
         gen_ai.usage.total_tokens = tracing::field::Empty,
+        // How many tools the model asked for in this reply: an agent that runs its own tools
+        // emits no tool spans, so this is the only record of them the dashboard can count.
+        nasiko.response.tool_calls = tracing::field::Empty,
         nasiko.usage.prompt_convention = "exclusive",
     );
     if compression.messages_touched > 0 {
@@ -516,12 +527,26 @@ async fn chat_core(
 
     let started = Instant::now();
     let platform_paid = resolved.platform_paid;
+    // Every attempt that reached a provider and failed is billed as its own call, whether or
+    // not a fallback then succeeded (the success row is written below, unchanged).
+    let failed_scope = usage::CallScope {
+        owner_id: owner_id.clone(),
+        agent_id: agent_id.clone(),
+        operation_type: "direct_llm",
+        streaming: req.is_streaming(),
+        flow_id: flow_id.clone(),
+        attribution_source,
+        request_bytes: Some(sent_bytes),
+    };
+    let mut attempts = crate::providers::attempts::AttemptLog::default();
 
     if req.is_streaming() {
-        let (stream, (provider, model)) =
-            fallback::execute_chat_stream(&ctx.http, &ctx.cfg, &resolved, &req)
+        let established =
+            fallback::execute_chat_stream(&ctx.http, &ctx.cfg, &resolved, &req, &mut attempts)
                 .instrument(llm_span.clone())
-                .await?;
+                .await;
+        usage::spawn_log_failed(&ctx.db, &ctx.pricing, &failed_scope, attempts.take_failed());
+        let (stream, (provider, model)) = established?;
         llm_span.record("gen_ai.response.model", model.as_str());
         let renderer = inbound.chat_stream_renderer();
         return stream_chat(StreamChatArgs {
@@ -545,10 +570,20 @@ async fn chat_core(
     }
 
     // Non-streaming: run with ordered fallbacks; usage records the effective provider/model.
-    let (mut resp, (mut provider, mut model)) =
-        fallback::execute_chat(&ctx.http, &ctx.cfg, &resolved, &req)
-            .instrument(llm_span.clone())
-            .await?;
+    // One deadline for the whole request, compact-tools re-send included.
+    let deadline = fallback::provider_deadline(&ctx.cfg);
+    let answered = fallback::execute_chat_by(
+        &ctx.http,
+        &ctx.cfg,
+        &resolved,
+        &req,
+        deadline,
+        &mut attempts,
+    )
+    .instrument(llm_span.clone())
+    .await;
+    usage::spawn_log_failed(&ctx.db, &ctx.pricing, &failed_scope, attempts.take_failed());
+    let (mut resp, (mut provider, mut model)) = answered?;
 
     // Compact calls → native `tool_calls`. A reply that does not decode is never guessed at:
     // the failed attempt is billed as its own row and the original native request is re-sent.
@@ -583,18 +618,35 @@ async fn chat_core(
                 brevity_metadata: brevity_metadata.clone(),
                 compress_bytes,
                 request_bytes: Some(sent_bytes),
+                // The provider answered; only the router could not decode the reply.
+                failure: None,
             },
         );
-        (resp, (provider, model)) =
-            fallback::execute_chat(&ctx.http, &ctx.cfg, &resolved, &compacted.native)
-                .instrument(llm_span.clone())
-                .await?;
+        let resent = fallback::execute_chat_by(
+            &ctx.http,
+            &ctx.cfg,
+            &resolved,
+            &compacted.native,
+            deadline,
+            &mut attempts,
+        )
+        .instrument(llm_span.clone())
+        .await;
+        usage::spawn_log_failed(&ctx.db, &ctx.pricing, &failed_scope, attempts.take_failed());
+        (resp, (provider, model)) = resent?;
     }
     let latency_ms = started.elapsed().as_millis() as i64;
 
     // Record effective model and token usage on the server-side gen_ai span.
     llm_span.record("gen_ai.response.model", model.as_str());
     record_span_usage(&llm_span, resp.usage.as_ref());
+    record_tool_calls(
+        &llm_span,
+        resp.choices
+            .first()
+            .and_then(|c| c.message.tool_calls.as_ref())
+            .map_or(0, Vec::len),
+    );
 
     usage::spawn_log(
         ctx.db.clone(),
@@ -618,6 +670,7 @@ async fn chat_core(
             brevity_metadata: brevity_metadata.clone(),
             compress_bytes,
             request_bytes: Some(sent_bytes),
+            failure: None,
         },
     );
 
@@ -635,8 +688,8 @@ pub(crate) async fn resolve_routed_request(
     signals: RequestSignals,
     session: Option<SessionClaims>,
 ) -> Result<RoutedRequest, GatewayError> {
-    let mut resolved = resolve(store, &ctx.cache, &ctx.cfg, &agent_id, &owner_id, hint).await?;
-    // Model routing: the resolver fixed provider/key/params; routing may override only model.
+    // Attribution runs before config resolution: the attributed user decides whose config and
+    // keys pay (a shared agent runs on its caller's own, `ConfigSubject::for_call`).
     //
     // A coding-agent CLI (Claude Code, Codex, OpenCode, Cursor) is never dispatched through
     // the orchestrator, so it never has a `flows` row — derive_boundary_signals's
@@ -644,11 +697,17 @@ pub(crate) async fn resolve_routed_request(
     // otherwise pins every request to Level 4 (the agent's configured `llm_config`) and
     // makes the prompt classifier (Level 3) unreachable. Derive signals from the transcript
     // itself instead for these agents.
-    let (boundary, flow_id, billed_user_id, attribution_source, query) =
+    let (boundary, flow_id, billed_user_id, attribution_source, query, acting_user) =
         if let Some(s) = session.as_ref() {
-            // Session-bound coding agent: the signed token names the user and flow
-            // directly, so bill that user and carry that flow — no traceparent, no
-            // freshness window (a long turn is never rejected for age).
+            // Session-bound coding agent: the signed token names the user, so bill that
+            // user. The token's flow is the first turn's; the flow is resolved from the
+            // session (or a traceparent, if one was sent). No freshness window (a long
+            // turn is never rejected for age).
+            let trace_flow = headers
+                .get(TRACEPARENT_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_flow_id);
+            let attributed = store.attribute_session_flow(trace_flow.as_deref(), s).await;
             (
                 BoundarySignals::for_coding_agent(
                     &agent_id,
@@ -656,12 +715,16 @@ pub(crate) async fn resolve_routed_request(
                     signals.query.as_deref(),
                     signals.is_tool_continuation,
                 ),
-                Some(s.flow_id.clone()),
+                Some(attributed.flow_id),
                 s.user_id.clone(),
-                None,
+                Some(attributed.source.into()),
                 signals.query,
+                // A session token's agent is the user's own coding-agent integration or a
+                // platform harness; neither is an agent shared through access settings, so it
+                // keeps resolving on the agent owner.
+                None,
             )
-        } else if resolved.is_coding_agent {
+        } else if is_coding_agent(store, &agent_id).await? {
             (
                 BoundarySignals::for_coding_agent(
                     &agent_id,
@@ -673,6 +736,7 @@ pub(crate) async fn resolve_routed_request(
                 owner_id.clone(),
                 None,
                 signals.query,
+                None,
             )
         } else {
             let raw_traceparent = headers
@@ -702,8 +766,12 @@ pub(crate) async fn resolve_routed_request(
                 billed_user_id,
                 Some(attribution.source),
                 routing_query(attribution.user_message, signals.query),
+                attribution.user_id,
             )
         };
+    let subject = ConfigSubject::for_call(&owner_id, acting_user);
+    let mut resolved = resolve_for(store, &ctx.cache, &ctx.cfg, &agent_id, subject, hint).await?;
+    // Model routing: the resolver fixed provider/key/params; routing may override only model.
     let decision = routing::route_model_with(
         ctx.classifier.as_ref(),
         ctx.router_cache.as_ref(),
@@ -789,6 +857,20 @@ async fn apply_price_gate(
     }
     resolved.fallback_models = kept;
     Ok(())
+}
+
+/// Whether the agent is a coding-agent CLI integration, read before its config is resolved
+/// (the config depends on who the call is attributed to, and a coding agent is never
+/// attributed). A missing agent row is `NoRegistryEntry`, as the resolver reports it.
+async fn is_coding_agent(store: &dyn RegistryStore, agent_id: &str) -> Result<bool, GatewayError> {
+    let no_entry = || GatewayError::NoRegistryEntry(agent_id.to_string());
+    let agent_uuid = uuid::Uuid::parse_str(agent_id).map_err(|_| no_entry())?;
+    let flags = store
+        .fetch_agent_flags(agent_uuid)
+        .await
+        .map_err(|e| GatewayError::Internal(format!("registry read failed: {e}")))?
+        .ok_or_else(no_entry)?;
+    Ok(flags.is_coding_agent)
 }
 
 /// The text the salience gate and classifier score for an in-flow call: the end user's
@@ -924,14 +1006,23 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
                         if let Some(fr) = chunk.choices.first().and_then(|c| c.finish_reason.clone()) {
                             st.finish_reason = Some(fr);
                         }
+                        // A streamed tool call arrives in fragments that share its index.
+                        if let Some(calls) =
+                            chunk.choices.first().and_then(|c| c.delta.tool_calls.as_ref())
+                        {
+                            st.tool_call_indexes.extend(calls.iter().map(|c| c.index));
+                        }
                     }
                     for frame in renderer.render(chunk) {
                         yield Ok::<String, std::io::Error>(frame);
                     }
                 }
                 Err(e) => {
-                    // Mid-stream provider failure: log and end the stream cleanly.
+                    // Mid-stream provider failure: log and end the stream cleanly. The call
+                    // is billed as failed, with whatever usage the provider reported first.
                     tracing::error!(error = %e, "provider stream error");
+                    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failure =
+                        Some(crate::providers::attempts::mid_stream_failure(&e));
                     break;
                 }
             }
@@ -952,6 +1043,10 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
 struct StreamState {
     usage: Option<Usage>,
     finish_reason: Option<String>,
+    /// Distinct tool calls the model asked for in this reply.
+    tool_call_indexes: std::collections::BTreeSet<i64>,
+    /// Set when the provider's stream broke off with an error.
+    failure: Option<usage::CallFailure>,
 }
 
 /// Writes the streaming usage row when dropped (stream completion or client disconnect).
@@ -976,36 +1071,42 @@ struct UsageGuard {
     request_bytes: Option<usize>,
 }
 
-impl Drop for UsageGuard {
-    fn drop(&mut self) {
+impl UsageGuard {
+    /// The row for the stream as it ended. Takes the metadata blocks, so it runs once.
+    fn usage_record(&mut self) -> UsageRecord {
         let compress_metadata = self.compress_metadata.take();
         let brevity_metadata = self.brevity_metadata.take();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         record_span_usage(&self.span, st.usage.as_ref());
-        usage::spawn_log(
-            self.db.clone(),
-            self.pricing.clone(),
-            UsageRecord {
-                owner_id: self.owner_id.clone(),
-                agent_id: self.agent_id.clone(),
-                operation_type: "direct_llm",
-                provider: self.provider.clone(),
-                model: self.model.clone(),
-                usage: st.usage.clone(),
-                cached_tokens: None,
-                reasoning_tokens: None,
-                latency_ms: self.started.elapsed().as_millis() as i64,
-                streaming: true,
-                finish_reason: st.finish_reason.clone(),
-                flow_id: self.flow_id.clone(),
-                attribution_source: self.attribution_source,
-                platform_paid: self.platform_paid,
-                compress_metadata,
-                brevity_metadata,
-                compress_bytes: self.compress_bytes,
-                request_bytes: self.request_bytes,
-            },
-        );
+        record_tool_calls(&self.span, st.tool_call_indexes.len());
+        UsageRecord {
+            owner_id: self.owner_id.clone(),
+            agent_id: self.agent_id.clone(),
+            operation_type: "direct_llm",
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            usage: st.usage.clone(),
+            cached_tokens: None,
+            reasoning_tokens: None,
+            latency_ms: self.started.elapsed().as_millis() as i64,
+            streaming: true,
+            finish_reason: st.finish_reason.clone(),
+            flow_id: self.flow_id.clone(),
+            attribution_source: self.attribution_source,
+            platform_paid: self.platform_paid,
+            compress_metadata,
+            brevity_metadata,
+            compress_bytes: self.compress_bytes,
+            request_bytes: self.request_bytes,
+            failure: st.failure,
+        }
+    }
+}
+
+impl Drop for UsageGuard {
+    fn drop(&mut self) {
+        let record = self.usage_record();
+        usage::spawn_log(self.db.clone(), self.pricing.clone(), record);
     }
 }
 
@@ -1138,6 +1239,8 @@ mod tests {
                         .unwrap(),
                     ),
                     finish_reason: None,
+                    tool_call_indexes: Default::default(),
+                    failure: None,
                 })),
                 flow_id: None,
                 // This test is about the span's lifetime, not the savings ledger: no compression
@@ -1156,6 +1259,89 @@ mod tests {
         assert_eq!(fields["gen_ai.usage.input_tokens"], 800);
         assert_eq!(fields["gen_ai.usage.output_tokens"], 50);
         assert_eq!(fields["gen_ai.usage.cache_read_input_tokens"], 200);
+    }
+
+    /// BUG-12: a streamed reply asking for two tools records 2 on the call's span.
+    #[tokio::test]
+    async fn dropping_a_stream_records_the_tool_calls_it_asked_for() {
+        use tracing_subscriber::prelude::*;
+        let captured = CapturedUsage::default();
+        let subscriber = tracing_subscriber::registry().with(captured.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let ctx = ctx_with("http://unused.invalid".into());
+            let span = tracing::info_span!(
+                "stream_tool_calls",
+                nasiko.response.tool_calls = tracing::field::Empty,
+            );
+            let guard = UsageGuard {
+                db: ctx.db,
+                pricing: Arc::new(nasiko_pricing::PricingEngine::offline()),
+                span,
+                owner_id: "no-database-write".into(),
+                agent_id: AGENT.into(),
+                provider: "openai".into(),
+                model: "gpt-4o".into(),
+                started: Instant::now(),
+                state: Arc::new(Mutex::new(StreamState {
+                    usage: None,
+                    finish_reason: Some("tool_calls".into()),
+                    tool_call_indexes: [0, 1].into_iter().collect(),
+                    failure: None,
+                })),
+                flow_id: None,
+                compress_bytes: None,
+                request_bytes: None,
+                attribution_source: None,
+                platform_paid: true,
+                compress_metadata: None,
+                brevity_metadata: None,
+            };
+            drop(guard);
+        });
+        assert_eq!(captured.0.lock().unwrap()["nasiko.response.tool_calls"], 2);
+    }
+
+    /// NAS-1018: a stream that broke off mid-reply is billed as a failed call, with the usage
+    /// the provider reported before it broke (so nothing is estimated).
+    #[tokio::test]
+    async fn a_stream_that_broke_off_is_billed_as_failed_with_its_reported_usage() {
+        let ctx = ctx_with("http://unused.invalid".into());
+        let mut guard = UsageGuard {
+            db: ctx.db,
+            pricing: Arc::new(nasiko_pricing::PricingEngine::offline()),
+            span: tracing::Span::none(),
+            owner_id: "no-database-write".into(),
+            agent_id: AGENT.into(),
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            started: Instant::now(),
+            state: Arc::new(Mutex::new(StreamState {
+                usage: Some(
+                    serde_json::from_value(
+                        json!({ "prompt_tokens": 900, "completion_tokens": 12 }),
+                    )
+                    .unwrap(),
+                ),
+                failure: Some(crate::providers::attempts::mid_stream_failure(
+                    &ProviderError::Transport("connection reset".into()),
+                )),
+                ..Default::default()
+            })),
+            flow_id: None,
+            compress_bytes: None,
+            request_bytes: Some(4000),
+            attribution_source: None,
+            platform_paid: true,
+            compress_metadata: None,
+            brevity_metadata: None,
+        };
+        let record = guard.usage_record();
+        assert_eq!(
+            record.failure,
+            Some(usage::CallFailure::new("stream", None))
+        );
+        assert_eq!(record.usage.and_then(|u| u.prompt_tokens), Some(900));
+        assert!(record.streaming);
     }
 
     const AGENT: &str = "11111111-1111-1111-1111-111111111111";
@@ -1709,6 +1895,164 @@ mod tests {
         }
     }
 
+    /// A store whose flow was started by a user other than the agent's owner — the agent is
+    /// shared with them — and who has no LLM config of their own.
+    struct SharedCallerStore(Store);
+    #[async_trait]
+    impl RegistryStore for SharedCallerStore {
+        async fn fetch_llm_config(
+            &self,
+            id: Uuid,
+        ) -> Result<Option<AgentConfigResult>, sqlx::Error> {
+            self.0.fetch_llm_config(id).await
+        }
+        async fn fetch_agent_owner(&self, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+            self.0.fetch_agent_owner(id).await
+        }
+        async fn fetch_user_secret(&self, _: Uuid, _: &str) -> Result<Option<String>, sqlx::Error> {
+            panic!("no one's key may be read for a shared caller without a config")
+        }
+        async fn fetch_live_flow(
+            &self,
+            _: &str,
+            _: Uuid,
+            _: i64,
+        ) -> Result<Option<routing::attribution::LiveFlow>, sqlx::Error> {
+            Ok(Some(routing::attribution::LiveFlow {
+                user_id: Uuid::parse_str("33333333-3333-3333-3333-333333333333").ok(),
+                context_id: Some("ses_shared".into()),
+                mode: None,
+                user_message: None,
+                agent_is_participant: true,
+            }))
+        }
+        async fn fetch_custom_provider(
+            &self,
+            label: &str,
+        ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
+            self.0.fetch_custom_provider(label).await
+        }
+        async fn fetch_org_embedding_default(
+            &self,
+        ) -> Result<Option<crate::resolver::OrgEmbeddingDefault>, sqlx::Error> {
+            self.0.fetch_org_embedding_default().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_caller_without_a_config_is_told_to_connect_one_before_any_provider_call() {
+        // The owner has a config with a key; the shared caller must never run on it.
+        let ctx = ctx_with("http://unused".into());
+        let store = SharedCallerStore(Store {
+            config: Some(openai_config()),
+            is_coding_agent: false,
+            compress_enabled: false,
+        });
+        let body = json!({ "model": "gpt-4o", "messages": [{ "role": "user", "content": "hi" }] });
+        let err = chat_core(
+            &ctx,
+            &store,
+            &auth_headers(&token()),
+            body,
+            InboundFormat::OpenAi,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GatewayError::NoSharedUserConfig), "{err:?}");
+    }
+
+    /// A store whose session-flow lookup answers a fixed later-turn flow.
+    struct SessionStore(Store);
+    #[async_trait]
+    impl RegistryStore for SessionStore {
+        async fn fetch_llm_config(
+            &self,
+            id: Uuid,
+        ) -> Result<Option<AgentConfigResult>, sqlx::Error> {
+            self.0.fetch_llm_config(id).await
+        }
+        async fn fetch_agent_owner(&self, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+            self.0.fetch_agent_owner(id).await
+        }
+        async fn fetch_user_secret(&self, _: Uuid, _: &str) -> Result<Option<String>, sqlx::Error> {
+            Ok(None)
+        }
+        async fn fetch_live_flow(
+            &self,
+            flow_id: &str,
+            agent_id: Uuid,
+            window_secs: i64,
+        ) -> Result<Option<routing::attribution::LiveFlow>, sqlx::Error> {
+            self.0.fetch_live_flow(flow_id, agent_id, window_secs).await
+        }
+        async fn attribute_session_flow(
+            &self,
+            _: Option<&str>,
+            _: &SessionClaims,
+        ) -> nasiko_session_token::attribution::AttributedFlow {
+            nasiko_session_token::attribution::AttributedFlow {
+                flow_id: "later-turn-flow".into(),
+                source: nasiko_session_token::attribution::FlowSource::Session,
+            }
+        }
+        async fn fetch_custom_provider(
+            &self,
+            _: &str,
+        ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
+            Ok(None)
+        }
+        async fn fetch_org_embedding_default(
+            &self,
+        ) -> Result<Option<crate::resolver::OrgEmbeddingDefault>, sqlx::Error> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_token_call_is_attributed_to_the_flow_the_store_resolves() {
+        let ctx = ctx_with("http://unused".into());
+        let store = SessionStore(Store {
+            config: None,
+            is_coding_agent: true,
+            compress_enabled: false,
+        });
+        let claims = SessionClaims {
+            agent_id: AGENT.into(),
+            user_id: OWNER.into(),
+            session_id: "ses_1".into(),
+            flow_id: "first-turn-flow".into(),
+            jti: "jti".into(),
+            aud: String::new(),
+            iat: 0,
+            exp: 0,
+        };
+        let routed = resolve_routed_request(
+            &ctx,
+            &store,
+            &HeaderMap::new(),
+            AGENT.into(),
+            OWNER.into(),
+            RequestHint {
+                provider: Some("openai"),
+                model: None,
+            },
+            RequestSignals {
+                query: Some("hello".into()),
+                turn_ordinal: 2,
+                is_tool_continuation: false,
+            },
+            Some(claims),
+        )
+        .await
+        .unwrap();
+        assert_eq!(routed.flow_id.as_deref(), Some("later-turn-flow"));
+        assert_eq!(
+            routed.attribution_source,
+            Some(routing::attribution::AttributionSource::Session)
+        );
+    }
+
     #[tokio::test]
     async fn coding_agent_with_no_traceparent_still_gets_classified_not_pinned_to_config() {
         // The bug this fixes: a coding-agent CLI (Claude Code, Codex, ...) never has a
@@ -1721,10 +2065,10 @@ mod tests {
         ctx.tier_registry = Arc::new(crate::routing::registry::test_support::StubRegistry);
         let store = Store {
             compress_enabled: false,
-            // A configured model that is NOT one of openai's seeded tier models
-            // (gpt-5.5 / gpt-5.4 / gpt-4o-mini) — if the classifier never fires, the
-            // resolved model will be exactly this. If it does fire, it will be one of the
-            // seeded tier models instead.
+            // A tiered config (tier routing is opt-in by tier models) whose model is NOT one
+            // of the tier models — if the classifier never fires, the resolved model will be
+            // exactly this. If it does fire, it will be the config's tier-1 model or one of
+            // openai's seeded registry models (gpt-5.4 / gpt-4o-mini) for the unset tiers.
             config: Some(LLMConfig {
                 provider: "openai".into(),
                 model: Some("static-configured-model".into()),
@@ -1734,7 +2078,7 @@ mod tests {
                 api_key_secret_name: None,
                 pinned: false,
                 pinned_model: None,
-                tier1_model: None,
+                tier1_model: Some("gpt-5.5".into()),
                 tier2_model: None,
                 tier3_model: None,
                 embedding_provider: None,
@@ -2042,6 +2386,7 @@ mod tests {
             model: model.into(),
             litellm_model: format!("together-demo/{model}"),
             api_key: "provider-key".into(),
+            agent_id: String::new(),
             fallback_models: fallbacks.iter().map(|entry| entry.to_string()).collect(),
             temperature: None,
             max_tokens: None,
@@ -2258,5 +2603,310 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(served.resolved.model, "priced-model");
+    }
+
+    // ── cache markers: an agent's own markers reach the wire ──────────────────────────────
+    //
+    // The adapters' unit tests cover each translation. These cover what sits between an
+    // Anthropic-SDK agent and the provider: resolution, compression, brevity and the fallback
+    // chain, any of which could drop or misplace a marker.
+
+    /// [`Store`] plus one registered custom provider, for a destination such as Bedrock.
+    struct WithCustomProvider {
+        inner: Store,
+        custom: crate::resolver::CustomProvider,
+    }
+    #[async_trait]
+    impl RegistryStore for WithCustomProvider {
+        async fn fetch_llm_config(
+            &self,
+            agent: Uuid,
+        ) -> Result<Option<AgentConfigResult>, sqlx::Error> {
+            self.inner.fetch_llm_config(agent).await
+        }
+        async fn fetch_agent_owner(&self, agent: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+            self.inner.fetch_agent_owner(agent).await
+        }
+        async fn fetch_user_secret(
+            &self,
+            owner: Uuid,
+            name: &str,
+        ) -> Result<Option<String>, sqlx::Error> {
+            self.inner.fetch_user_secret(owner, name).await
+        }
+        async fn fetch_live_flow(
+            &self,
+            trace: &str,
+            agent: Uuid,
+            window: i64,
+        ) -> Result<Option<routing::attribution::LiveFlow>, sqlx::Error> {
+            self.inner.fetch_live_flow(trace, agent, window).await
+        }
+        async fn fetch_custom_provider(
+            &self,
+            _: &str,
+        ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
+            Ok(Some(self.custom.clone()))
+        }
+        async fn fetch_org_embedding_default(
+            &self,
+        ) -> Result<Option<crate::resolver::OrgEmbeddingDefault>, sqlx::Error> {
+            self.inner.fetch_org_embedding_default().await
+        }
+    }
+
+    /// Mocks one provider route answering `status` + `reply`, recording every body it is sent.
+    async fn capturing_mock(
+        server: &mut mockito::ServerGuard,
+        path: impl Into<mockito::Matcher>,
+        status: usize,
+        reply: Value,
+    ) -> (mockito::Mock, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let capture = Arc::clone(&seen);
+        let reply = reply.to_string();
+        let mock = server
+            .mock("POST", path)
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let body = request.body().map(Vec::as_slice).unwrap_or_default();
+                capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(serde_json::from_slice(body).unwrap_or(Value::Null));
+                reply.clone().into_bytes()
+            })
+            .create_async()
+            .await;
+        (mock, seen)
+    }
+
+    fn sent(seen: &Arc<Mutex<Vec<Value>>>) -> Value {
+        let bodies = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(bodies.len(), 1, "expected exactly one provider call");
+        bodies[0].clone()
+    }
+
+    fn anthropic_reply() -> Value {
+        json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+            "content": [{ "type": "text", "text": "ok" }], "stop_reason": "end_turn",
+            "usage": { "input_tokens": 5, "output_tokens": 2 }
+        })
+    }
+
+    fn ephemeral() -> Value {
+        json!({ "type": "ephemeral" })
+    }
+
+    /// An Anthropic-SDK agent mid tool loop, marked on its system prompt, its tool and the
+    /// latest tool result: where agents such as Claude Code put their markers.
+    fn marked_tool_loop(tool_result: &str) -> Value {
+        json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 256,
+            "system": [
+                { "type": "text", "text": "You are a coding agent." },
+                { "type": "text", "text": "Repository map.", "cache_control": ephemeral() }
+            ],
+            "tools": [{ "name": "read_logs", "input_schema": { "type": "object" }, "cache_control": ephemeral() }],
+            "messages": [
+                { "role": "user", "content": "why did the deploy fail?" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_1", "name": "read_logs", "input": {} }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": tool_result, "cache_control": ephemeral() }
+                ]}
+            ]
+        })
+    }
+
+    /// `ctx_with` pointed at a mocked Anthropic API, with a platform key for it.
+    fn anthropic_ctx(base: String) -> LlmRouterCtx {
+        let mut ctx = ctx_with(base.clone());
+        ctx.cfg = Arc::new(GatewayConfig {
+            anthropic_api_base: base,
+            platform_anthropic_api_key: "sk-ant-platform".into(),
+            ..(*ctx.cfg).clone()
+        });
+        ctx
+    }
+
+    fn anthropic_store(fallback_models: Vec<String>) -> Store {
+        Store {
+            config: Some(LLMConfig {
+                provider: "anthropic".into(),
+                model: Some("claude-haiku-5-5".into()),
+                fallback_models,
+                ..openai_config()
+            }),
+            is_coding_agent: false,
+            compress_enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_agents_markers_reach_anthropic_with_compression_on() {
+        let mut server = mockito::Server::new_async().await;
+        let (_mock, seen) = capturing_mock(&mut server, "/messages", 200, anthropic_reply()).await;
+
+        let ctx = anthropic_ctx(server.url());
+        chat_core(
+            &ctx,
+            &anthropic_store(vec![]),
+            &auth_headers(&token()),
+            marked_tool_loop(&noisy_tool_result()),
+            InboundFormat::Anthropic,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let body = sent(&seen);
+        assert_eq!(
+            body["system"],
+            json!([
+                { "type": "text", "text": "You are a coding agent." },
+                { "type": "text", "text": "Repository map.", "cache_control": ephemeral() }
+            ])
+        );
+        assert_eq!(body["tools"][0]["cache_control"], ephemeral());
+        let result = &body["messages"][2]["content"][0];
+        assert_eq!(result["cache_control"], ephemeral());
+        assert!(
+            result["content"].as_str().unwrap().contains("lines elided"),
+            "the marked tool result was not compressed: {result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn brevity_lands_after_the_agents_last_marker() {
+        let mut server = mockito::Server::new_async().await;
+        let (_mock, seen) = capturing_mock(&mut server, "/messages", 200, anthropic_reply()).await;
+
+        let mut ctx = anthropic_ctx(server.url());
+        ctx.cfg = Arc::new(GatewayConfig {
+            brevity_enabled: true,
+            brevity_min_bytes: 0,
+            brevity_holdout_pct: 0,
+            ..(*ctx.cfg).clone()
+        });
+        chat_core(
+            &ctx,
+            &anthropic_store(vec![]),
+            &auth_headers(&token()),
+            json!({
+                "model": "claude-haiku-5-5",
+                "max_tokens": 256,
+                "system": [{ "type": "text", "text": "You are a coding agent.", "cache_control": ephemeral() }],
+                "messages": [{ "role": "user", "content": [
+                    { "type": "text", "text": "Summarise the repository.", "cache_control": ephemeral() }
+                ]}]
+            }),
+            InboundFormat::Anthropic,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // In `system` it would precede the user turn's marker, and every turn that skips brevity
+        // would miss the cache from there on.
+        let body = sent(&seen);
+        assert_eq!(
+            body["system"],
+            json!([{ "type": "text", "text": "You are a coding agent.", "cache_control": ephemeral() }])
+        );
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                { "type": "text", "text": "Summarise the repository.", "cache_control": ephemeral() },
+                { "type": "text", "text": crate::brevity::DIRECTIVE }
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_agents_markers_become_cache_points_on_bedrock() {
+        let mut server = mockito::Server::new_async().await;
+        let reply = json!({
+            "output": { "message": { "role": "assistant", "content": [{ "text": "ok" }] } },
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 5, "outputTokens": 2, "totalTokens": 7 }
+        });
+        let path = mockito::Matcher::Regex(r"^/model/[^/]+/converse$".into());
+        let (_mock, seen) = capturing_mock(&mut server, path, 200, reply).await;
+
+        let ctx = ctx_with(server.url());
+        let store = WithCustomProvider {
+            inner: Store {
+                config: Some(LLMConfig {
+                    provider: "aws-bedrock".into(),
+                    model: Some("us.anthropic.claude-haiku-5-5".into()),
+                    ..openai_config()
+                }),
+                is_coding_agent: false,
+                compress_enabled: true,
+            },
+            custom: crate::resolver::CustomProvider {
+                base_url: server.url(),
+                dialect: crate::providers::ProviderDialect::BedrockConverse,
+                api_key: "bedrock-key".into(),
+                default_model: None,
+            },
+        };
+        chat_core(
+            &ctx,
+            &store,
+            &auth_headers(&token()),
+            marked_tool_loop("fn main() {}"),
+            InboundFormat::Anthropic,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let body = sent(&seen);
+        let cache_point = json!({ "cachePoint": { "type": "default" } });
+        assert_eq!(
+            body["system"],
+            json!([{ "text": "You are a coding agent." }, { "text": "Repository map." }, cache_point])
+        );
+        assert_eq!(body["toolConfig"]["tools"][1], cache_point);
+        assert_eq!(body["messages"][2]["content"][1], cache_point);
+        assert!(!body.to_string().contains("cache_control"));
+    }
+
+    #[tokio::test]
+    async fn a_fallback_from_anthropic_to_openai_sends_openai_no_markers() {
+        let mut server = mockito::Server::new_async().await;
+        let overloaded = json!({ "type": "error", "error": { "type": "overloaded_error", "message": "Overloaded" } });
+        let (_anthropic, to_anthropic) =
+            capturing_mock(&mut server, "/messages", 529, overloaded).await;
+        let openai_reply = json!({
+            "id": "chatcmpl-f", "object": "chat.completion", "model": "gpt-4o-mini",
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+        });
+        let (_openai, to_openai) =
+            capturing_mock(&mut server, "/chat/completions", 200, openai_reply).await;
+
+        let ctx = anthropic_ctx(server.url());
+        chat_core(
+            &ctx,
+            &anthropic_store(vec!["openai/gpt-4o-mini".into()]),
+            &auth_headers(&token()),
+            marked_tool_loop("fn main() {}"),
+            InboundFormat::Anthropic,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(sent(&to_anthropic).to_string().contains("cache_control"));
+        let fallback = sent(&to_openai).to_string();
+        assert!(!fallback.contains("cache_control"), "{fallback}");
+        assert!(fallback.contains("Repository map."));
     }
 }

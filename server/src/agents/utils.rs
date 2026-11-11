@@ -1,46 +1,9 @@
 use std::sync::Arc;
 
-use nasiko_runtime::RuntimeError;
 use uuid::Uuid;
 
 use crate::agent_lifecycle::SwappableAgentDeletionHook;
 use crate::build::BuildStatus;
-
-/// What a build that failed to deploy tells its user: the message of a deploy the runtime
-/// declined, which the refusing layer worded for the user, and `None` for any other failure,
-/// whose detail stays in the logs.
-pub(crate) fn declined_message(error: &RuntimeError) -> Option<String> {
-    match error {
-        RuntimeError::Declined { message, .. } => Some(message.clone()),
-        _ => None,
-    }
-}
-
-/// How long [`answers_http`] waits for one answer.
-const ANSWER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Where an agent at `agent_url` serves its card: the current well-known name, then the older one.
-fn agent_card_urls(agent_url: &str) -> [String; 2] {
-    let base = agent_url.trim_end_matches('/');
-    [
-        format!("{base}/.well-known/agent-card.json"),
-        format!("{base}/.well-known/agent.json"),
-    ]
-}
-
-/// Whether the agent at `agent_url` is serving: it answers a card request with any HTTP status.
-/// An error status still proves its server is listening, which is all a caller about to forward
-/// to it needs to know; a refused or timed-out connection means it is not up yet. HTTP rather than
-/// a bare TCP connect, because a port mapped by a container runtime's proxy accepts connections
-/// before the agent inside listens.
-pub(crate) async fn answers_http(http: &reqwest::Client, agent_url: &str) -> bool {
-    let [card_url, _] = agent_card_urls(agent_url);
-    http.get(card_url)
-        .timeout(ANSWER_PROBE_TIMEOUT)
-        .send()
-        .await
-        .is_ok()
-}
 
 /// Fetch the agent's card from its runtime endpoint and persist the fields
 /// clients depend on: display_name, description, skills, tags, capabilities,
@@ -52,7 +15,6 @@ pub(crate) async fn answers_http(http: &reqwest::Client, agent_url: &str) -> boo
 pub(crate) async fn fetch_and_apply_agent_card(
     db: &sqlx::PgPool,
     http: &reqwest::Client,
-    backend: Option<&nasiko_orchestrator::llm_backend::SharedLlmBackend>,
     agent_id: Uuid,
     agent_url: &str,
 ) -> bool {
@@ -60,7 +22,12 @@ pub(crate) async fn fetch_and_apply_agent_card(
         return false;
     }
 
-    let urls = agent_card_urls(agent_url);
+    let base = agent_url.trim_end_matches('/');
+
+    let urls = [
+        format!("{base}/.well-known/agent-card.json"),
+        format!("{base}/.well-known/agent.json"),
+    ];
 
     let mut card: Option<serde_json::Value> = None;
     for url in &urls {
@@ -78,23 +45,6 @@ pub(crate) async fn fetch_and_apply_agent_card(
         None => return false,
     };
 
-    if !apply_agent_card(db, agent_id, &card).await {
-        return false;
-    }
-    embed_updated_agent(db, backend, agent_id).await;
-
-    true
-}
-
-/// Persist the card fields clients depend on (display_name, description, skills, tags,
-/// capabilities, `transport_path`) and the agent's skill rows. Returns false when the
-/// write failed. Shared by the deploy-time fetch above and the registration of agents the
-/// CLI discovered, whose cards arrive in the request instead of being fetched.
-pub(crate) async fn apply_agent_card(
-    db: &sqlx::PgPool,
-    agent_id: Uuid,
-    card: &serde_json::Value,
-) -> bool {
     if let Err(e) = sqlx::query(
         r#"UPDATE agents SET
              display_name = COALESCE($2, display_name),
@@ -134,7 +84,7 @@ pub(crate) async fn apply_agent_card(
         if tags.is_empty() { None } else { Some(tags) }
     })
     .bind(card.get("capabilities"))
-    .bind(nasiko_types::a2a::extract_transport_path(card))
+    .bind(nasiko_types::a2a::extract_transport_path(&card))
     .execute(db)
     .await
     {
@@ -145,6 +95,8 @@ pub(crate) async fn apply_agent_card(
     if let Some(skills_json) = card.get("skills") {
         crate::catalog::skills::sync_agent_skills_json(db, agent_id, skills_json).await;
     }
+
+    embed_updated_agent(db, agent_id).await;
 
     true
 }
@@ -159,14 +111,7 @@ pub(crate) async fn apply_agent_card(
 /// update / rollback) that reaches this function — same env-driven approach
 /// `nasiko_config::Config` itself uses for these fields. The key is the
 /// owner's saved one, else `OPENAI_API_KEY`.
-///
-/// `backend` is the caller's `AppState::llm_backend` (the in-process router); it is
-/// passed explicitly so each server instance (and each test) uses its own router.
-async fn embed_updated_agent(
-    db: &sqlx::PgPool,
-    backend: Option<&nasiko_orchestrator::llm_backend::SharedLlmBackend>,
-    agent_id: Uuid,
-) {
+async fn embed_updated_agent(db: &sqlx::PgPool, agent_id: Uuid) {
     let base_url =
         std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com".into());
     let model =
@@ -182,8 +127,12 @@ async fn embed_updated_agent(
     let Some((name, description, tags, owner_id)) = row else {
         return;
     };
-    let saved_key: Option<String> =
-        nasiko_orchestrator::user_key::saved_openai_key(db, owner_id).await;
+    let Some(api_key) = nasiko_orchestrator::user_key::saved_openai_key(db, owner_id)
+        .await
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+    else {
+        return;
+    };
 
     let agent = nasiko_orchestrator::AgentCard {
         id: agent_id,
@@ -196,41 +145,9 @@ async fn embed_updated_agent(
         embedding_content_hash: None,
     };
 
-    let result = match (saved_key, backend) {
-        (Some(key), _) => {
-            let direct_model: String =
-                nasiko_orchestrator::providers::direct_embedding_model(&model, &base_url);
-            nasiko_orchestrator::embed_and_store_agent(db, &agent, &key, &base_url, &direct_model)
-                .await
-        }
-        (None, Some(backend)) => {
-            let routed = nasiko_orchestrator::vector_store::RoutedEmbedder {
-                backend: std::sync::Arc::clone(backend),
-                call: nasiko_orchestrator::llm_backend::LlmCallContext {
-                    user_id: owner_id,
-                    component: nasiko_orchestrator::llm_backend::PlatformComponent::AgentEmbedding
-                        .to_string(),
-                    session_id: None,
-                },
-            };
-            nasiko_orchestrator::vector_store::embed_and_store_agent_routed(
-                db, &agent, &routed, &model,
-            )
-            .await
-        }
-        // A blank key is no key (an install with no platform key writes "").
-        (None, None) => match std::env::var("OPENAI_API_KEY")
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-        {
-            Some(key) => {
-                nasiko_orchestrator::embed_and_store_agent(db, &agent, &key, &base_url, &model)
-                    .await
-            }
-            None => return,
-        },
-    };
-    if let Err(e) = result {
+    if let Err(e) =
+        nasiko_orchestrator::embed_and_store_agent(db, &agent, &api_key, &base_url, &model).await
+    {
         tracing::warn!(%agent_id, error = %e, "proactive agent embedding failed (non-fatal, will be computed lazily on next route())");
     }
 }
@@ -317,7 +234,6 @@ pub(crate) async fn fetch_agent_card_with_retry(
     db: sqlx::PgPool,
     http: reqwest::Client,
     runtime: Arc<dyn nasiko_runtime::ContainerRuntime>,
-    backend: nasiko_orchestrator::llm_backend::SharedLlmBackend,
     agent_id: Uuid,
     agent_url: String,
 ) {
@@ -338,7 +254,7 @@ pub(crate) async fn fetch_agent_card_with_retry(
     };
     for attempt in 1..=30u32 {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        if fetch_and_apply_agent_card(&db, &http, Some(&backend), agent_id, &agent_url).await {
+        if fetch_and_apply_agent_card(&db, &http, agent_id, &agent_url).await {
             return;
         }
         tracing::debug!(%agent_id, attempt, "agent card fetch attempt failed");
@@ -418,148 +334,6 @@ pub(crate) async fn set_build_status(db: &sqlx::PgPool, build_id: Uuid, status: 
     }
 }
 
-/// Persist a build's captured output on its `agent_builds` row, so the Builds tab and
-/// `GET /api/builds/{id}/logs` can show what the build did (success) or why it failed. Best effort:
-/// a write failure is logged, never fatal — the build result stands on its own. Empty logs are
-/// skipped so a runtime that keeps none leaves the column untouched rather than blanking it.
-pub(crate) async fn set_build_logs(db: &sqlx::PgPool, build_id: Uuid, logs: &str) {
-    if logs.trim().is_empty() {
-        return;
-    }
-    if let Err(e) =
-        sqlx::query("UPDATE agent_builds SET logs = $2, updated_at = now() WHERE id = $1")
-            .bind(build_id)
-            .bind(logs)
-            .execute(db)
-            .await
-    {
-        tracing::error!(build_id = %build_id, %e, "failed to persist build logs");
-    }
-}
-
-/// The object-storage key a build's logs live under. One object per build attempt,
-/// keyed by the build id (so a retry of the same build overwrites, never piles up).
-pub(crate) fn build_logs_key(build_id: Uuid) -> String {
-    format!("build-logs/{build_id}")
-}
-
-/// Persists build logs to object storage and records only the pointer in
-/// `agent_builds.logs_url` (`blob:<key>`), keeping the log bytes out of Postgres.
-///
-/// The same path serves Docker (S3) and Kubernetes (S3/Azure) builds — `storage`
-/// is the shared [`BlobStore`](nasiko_runtime::BlobStore) seam the OCI registry
-/// already uses. The object is uploaded **first**; the row is pointed at it only
-/// after the upload succeeds, so the database never references an object that was
-/// not written. If the upload fails, it falls back to the `logs` column, so a
-/// storage hiccup never loses the only record of why a build failed.
-/// `get_build_logs` reads either shape back.
-pub(crate) async fn store_build_logs(
-    db: &sqlx::PgPool,
-    storage: &dyn nasiko_runtime::BlobStore,
-    build_id: Uuid,
-    logs: &str,
-) {
-    if logs.trim().is_empty() {
-        return;
-    }
-    let key = build_logs_key(build_id);
-    match storage
-        .put_blob(&key, bytes::Bytes::copy_from_slice(logs.as_bytes()))
-        .await
-    {
-        Ok(_) => {
-            // Upload succeeded: point the row at the object and clear any text a
-            // fallback left behind, so the reader never serves a stale DB copy.
-            if let Err(e) = sqlx::query(
-                "UPDATE agent_builds SET logs_url = $2, logs = NULL, updated_at = now() WHERE id = $1",
-            )
-            .bind(build_id)
-            .bind(format!("blob:{key}"))
-            .execute(db)
-            .await
-            {
-                tracing::error!(build_id = %build_id, %e, "failed to record build log pointer");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                build_id = %build_id,
-                %e,
-                "build log upload to object storage failed; falling back to the logs column"
-            );
-            set_build_logs(db, build_id, logs).await;
-        }
-    }
-}
-
-/// How many of a failed build's last output lines its upload keeps.
-const BUILD_LOG_TAIL_LINES: usize = 50;
-
-/// The most bytes of a failed build's output its upload keeps.
-const BUILD_LOG_TAIL_BYTES: usize = 8 * 1024;
-
-/// Records what explains a failed build: on its build row, as every build's output is
-/// ([`store_build_logs`]), the build output when the image built (a later step failed), otherwise
-/// `error`, which carries the builder's own log for a build failure; and the last lines on the
-/// upload's own row (`upload_status.metadata.build_log_tail`), which
-/// `GET /api/agents/uploads/{id}` returns, with `error` after the build output when the image built,
-/// so a deploy failure is not hidden behind a successful build's last lines. The build row alone is
-/// not enough: a failed first upload removes the agent it created, and its build rows with it,
-/// while the upload row stays.
-pub(crate) async fn record_failed_build_output(
-    db: &sqlx::PgPool,
-    storage: &dyn nasiko_runtime::BlobStore,
-    build_id: Uuid,
-    upload_id: &str,
-    build_logs: &str,
-    error: &str,
-) {
-    let built = !build_logs.trim().is_empty();
-    store_build_logs(
-        db,
-        storage,
-        build_id,
-        if built { build_logs } else { error },
-    )
-    .await;
-    let output = if built {
-        format!("{}\n{error}", build_logs.trim_end())
-    } else {
-        error.to_owned()
-    };
-    let tail = log_tail(&output);
-    if tail.is_empty() {
-        return;
-    }
-    if let Err(e) = sqlx::query(
-        "UPDATE upload_status \
-            SET metadata = jsonb_set(metadata, '{build_log_tail}', to_jsonb($2::text)) \
-          WHERE upload_id = $1",
-    )
-    .bind(upload_id)
-    .bind(tail)
-    .execute(db)
-    .await
-    {
-        tracing::warn!(%e, upload_id, "failed to keep the build output's tail on the upload");
-    }
-}
-
-/// The last [`BUILD_LOG_TAIL_LINES`] lines of `output`, at most [`BUILD_LOG_TAIL_BYTES`] of them
-/// (cut at a character boundary, keeping the end, where the error is).
-fn log_tail(output: &str) -> &str {
-    let output = output.trim_end();
-    let from_lines = output
-        .rmatch_indices('\n')
-        .nth(BUILD_LOG_TAIL_LINES - 1)
-        .map_or(0, |(at, _)| at + 1);
-    let mut from = from_lines.max(output.len().saturating_sub(BUILD_LOG_TAIL_BYTES));
-    while !output.is_char_boundary(from) {
-        from += 1;
-    }
-    &output[from..]
-}
-
 pub(crate) async fn set_upload_status(
     db: &sqlx::PgPool,
     upload_id: &str,
@@ -587,45 +361,5 @@ pub(crate) async fn set_upload_status(
     .await
     {
         tracing::warn!(%e, upload_id, "failed to update upload_status");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_build_log_tail_keeps_the_last_lines() {
-        let output: String = (1..=80).map(|n| format!("line {n}\n")).collect();
-
-        let tail = log_tail(&output);
-
-        assert!(tail.starts_with("line 31\n"), "{tail}");
-        assert!(tail.ends_with("line 80"), "{tail}");
-        assert_eq!(tail.lines().count(), BUILD_LOG_TAIL_LINES);
-    }
-
-    #[test]
-    fn a_build_log_tail_keeps_the_end_of_one_long_line_whole_characters_only() {
-        let output = format!("é{}", "x".repeat(BUILD_LOG_TAIL_BYTES - 1));
-
-        let tail = log_tail(&output);
-
-        assert_eq!(tail, "x".repeat(BUILD_LOG_TAIL_BYTES - 1));
-        assert_eq!(log_tail("  \n"), "");
-    }
-
-    #[test]
-    fn build_logs_key_is_stable_and_namespaced() {
-        let id = Uuid::parse_str("279f0b99-c789-405b-bd4f-a4ae0bc249a8").unwrap();
-        // The key must stay `build-logs/<id>`: it is the object-storage path a build's
-        // logs live under, and `get_build_logs` resolves `blob:<key>` back to it, so a
-        // change here would orphan every already-stored log.
-        assert_eq!(
-            build_logs_key(id),
-            "build-logs/279f0b99-c789-405b-bd4f-a4ae0bc249a8"
-        );
-        // Namespaced away from image blobs, and one object per build id.
-        assert!(build_logs_key(id).starts_with("build-logs/"));
     }
 }

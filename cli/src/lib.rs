@@ -350,6 +350,17 @@ pub enum AgentOpsCommands {
         /// A guardrail only; the server still drives the turn by the agent's kind.
         #[arg(long)]
         coding_agent: bool,
+        /// Chat in a harness session made by `nasiko session new`; the session picks the agent.
+        /// It also becomes the current conversation for that agent.
+        #[arg(long, conflicts_with_all = ["agent", "session_id", "new", "tui", "resume", "coding_agent"])]
+        session: Option<String>,
+    },
+    /// List the coding-agent harnesses a session can run on
+    Harnesses,
+    /// Harness sessions: a sandboxed coding agent you chat with across turns
+    Session {
+        #[command(subcommand)]
+        command: SessionCommands,
     },
     /// List chat sessions
     Sessions {
@@ -891,6 +902,61 @@ pub enum AgentsCommands {
 }
 
 #[derive(Subcommand)]
+pub enum SessionCommands {
+    /// Open a session on a harness
+    #[command(after_help = "Examples:\n  nasiko session new --harness opencode\n  \
+        nasiko session new --harness opencode --repo https://github.com/acme/app.git")]
+    New {
+        /// Harness id (see `nasiko harnesses`)
+        #[arg(long)]
+        harness: String,
+        /// Git URL to clone into the session workspace
+        #[arg(long)]
+        repo: Option<String>,
+        /// Print the raw session object as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a session's state, sandbox, last turn, suspension and repo
+    Show {
+        /// Session id
+        id: String,
+        /// Print the raw session object as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Suspend a session's sandbox (chatting again resumes it)
+    Suspend {
+        /// Session id
+        id: String,
+    },
+    /// List your sessions, newest activity first
+    #[command(alias = "list")]
+    Ls {
+        /// Only sessions on this harness
+        #[arg(long)]
+        harness: Option<String>,
+        /// Only sessions in this state (parked, starting, running, stopping)
+        #[arg(long)]
+        state: Option<String>,
+        /// Fetch every page, not just the first 50
+        #[arg(long)]
+        all: bool,
+        /// Print the raw session objects as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a session: release its sandbox and remove it
+    Rm {
+        /// Session id
+        id: String,
+        /// Skip the confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum DeploymentsCommands {
     /// List all deployments (crash reason, restart count, etc.)
     #[command(alias = "list")]
@@ -1298,7 +1364,11 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             session_id,
             new,
             coding_agent,
+            session,
         } => {
+            if let Some(session) = session {
+                return commands::session::chat(session.as_str(), url, message);
+            }
             // `nasiko chat "some message"` — a lone positional *containing
             // whitespace* is a natural-language message for the orchestrator,
             // not a resolvable target. Targets (a URL, an agent UUID/name,
@@ -1366,9 +1436,32 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                     new,
                     &target_label,
                     kind.as_deref(),
+                    "--session-id",
                 )
             }
         }
+        AgentOpsCommands::Harnesses => commands::harnesses::list(),
+        AgentOpsCommands::Session { command } => match command {
+            SessionCommands::New {
+                harness,
+                repo,
+                json,
+            } => commands::session::new(&harness, repo.as_deref(), json),
+            SessionCommands::Show { id, json } => commands::session::show(&id, json),
+            SessionCommands::Suspend { id } => commands::session::suspend(&id),
+            SessionCommands::Ls {
+                harness,
+                state,
+                all,
+                json,
+            } => commands::session::ls(&commands::session::ListQuery {
+                harness: harness.as_deref(),
+                state: state.as_deref(),
+                all,
+                json,
+            }),
+            SessionCommands::Rm { id, yes } => commands::session::rm(&id, yes),
+        },
         AgentOpsCommands::Sessions {
             endpoint,
             cursor,
@@ -1812,7 +1905,7 @@ pub enum McpSubCommands {
     /// Manage custom MCP server connectors
     Connector {
         #[command(subcommand)]
-        command: McpConnectorCommands,
+        command: Box<McpConnectorCommands>,
     },
     /// Manage a per-connector stored credential
     Credential {
@@ -1924,6 +2017,12 @@ pub enum McpConnectorCommands {
         /// OAuth client secret
         #[arg(long)]
         oauth_client_secret: Option<String>,
+        /// OAuth scope to request, space separated (overrides automatic selection, offline_access is still added when the server offers it; empty string on update clears it)
+        #[arg(long)]
+        oauth_scopes: Option<String>,
+        /// Send the RFC 8707 resource parameter on authorize: true, false, or auto to let discovery decide (set false for Entra ID behind a proxy)
+        #[arg(long, value_enum)]
+        oauth_send_resource: Option<commands::mcp::SendResourceArg>,
     },
     /// Edit a connector's fields (owner/admin only)
     Update {
@@ -1950,6 +2049,12 @@ pub enum McpConnectorCommands {
         logo_url: Option<String>,
         #[arg(long)]
         active: Option<bool>,
+        /// OAuth scope to request, space separated (overrides automatic selection, offline_access is still added when the server offers it; empty string on update clears it)
+        #[arg(long)]
+        oauth_scopes: Option<String>,
+        /// Send the RFC 8707 resource parameter on authorize: true, false, or auto to let discovery decide (set false for Entra ID behind a proxy)
+        #[arg(long, value_enum)]
+        oauth_send_resource: Option<commands::mcp::SendResourceArg>,
     },
     /// Delete a connector (owner/admin only)
     Delete {
@@ -2221,7 +2326,7 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 commands::mcp::toolkit_delete(&connector_id, yes)
             }
         },
-        McpSubCommands::Connector { command } => match command {
+        McpSubCommands::Connector { command } => match *command {
             McpConnectorCommands::List { json } => commands::mcp::connector_list(json),
             McpConnectorCommands::Probe { url, json } => commands::mcp::connector_probe(&url, json),
             McpConnectorCommands::Register {
@@ -2239,6 +2344,8 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 logo_url,
                 oauth_client_id,
                 oauth_client_secret,
+                oauth_scopes,
+                oauth_send_resource,
             } => commands::mcp::connector_register(
                 &name,
                 &url,
@@ -2254,6 +2361,8 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 logo_url.as_deref(),
                 oauth_client_id.as_deref(),
                 oauth_client_secret.as_deref(),
+                oauth_scopes.as_deref(),
+                oauth_send_resource,
             ),
             McpConnectorCommands::Update {
                 connector_id,
@@ -2268,6 +2377,8 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 display_name,
                 logo_url,
                 active,
+                oauth_scopes,
+                oauth_send_resource,
             } => commands::mcp::connector_update(
                 &connector_id,
                 name.as_deref(),
@@ -2281,6 +2392,8 @@ pub fn dispatch_mcp(cmd: McpSubCommands) -> Result<()> {
                 display_name.as_deref(),
                 logo_url.as_deref(),
                 active,
+                oauth_scopes.as_deref(),
+                oauth_send_resource,
             ),
             McpConnectorCommands::Delete { connector_id, yes } => {
                 commands::mcp::connector_delete(&connector_id, yes)

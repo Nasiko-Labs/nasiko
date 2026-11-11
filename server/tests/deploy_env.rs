@@ -5,7 +5,7 @@
 //! address and credential. Not driven here, because each needs a real network or Docker daemon:
 //! the GitHub clone worker arm (a live GitHub tarball download; it calls the same
 //! `deploy_env::build` as the legacy clone arm tested below) and the registry import
-//! (`docker pull`).
+//! (a live registry's manifest).
 //!
 //! Requires infra (Postgres, Redis, S3 - see TEST_PG_URL / TEST_REDIS_URL / TEST_S3_ENDPOINT):
 //!   cargo test -p nasiko-server --test deploy_env -- --test-threads=1
@@ -39,10 +39,14 @@ async fn start_with(gateway_url: Option<&'static str>) -> Fixture {
         std::env::set_var("AGENT_JWT_SECRET", "deploy-env-test-secret-0123456789");
         std::env::set_var("LLM_GATEWAY_BASE_URL", LLM_BASE);
     }
-    let server = common::TestServer::start_with(move |config| {
+    start_configured(move |config| {
         config.mcp_gateway_public_url = gateway_url.map(str::to_owned);
     })
-    .await;
+    .await
+}
+
+async fn start_configured(configure: impl FnOnce(&mut nasiko_config::Config)) -> Fixture {
+    let server = common::TestServer::start_with(configure).await;
     let admin: Value = server
         .client
         .post(server.url("/api/auth/initialize-admin"))
@@ -61,6 +65,32 @@ async fn start() -> Fixture {
     start_with(Some(GATEWAY_URL)).await
 }
 
+const PLATFORM_KEY: &str = "platform-openai-key";
+
+/// A server that holds the platform's OpenAI key and has no LLM gateway configured: the gateway
+/// would overwrite `OPENAI_API_KEY` on every deploy and hide whether the platform key was handed
+/// out at all.
+async fn start_with_platform_key(fallback: bool) -> Fixture {
+    // SAFETY: tests run serially (#[serial]), so no concurrent env mutation.
+    unsafe {
+        std::env::remove_var("LLM_GATEWAY_BASE_URL");
+    }
+    start_configured(move |config| {
+        config.agent_platform_key_fallback = fallback;
+        config.openai_api_key = Some(PLATFORM_KEY.to_owned());
+    })
+    .await
+}
+
+/// The platform key is in the deploy env exactly when the fallback is on.
+fn assert_platform_key(spec: &DeploymentSpec, fallback: bool) {
+    assert_eq!(
+        spec.env_vars.get("OPENAI_API_KEY").map(String::as_str),
+        fallback.then_some(PLATFORM_KEY),
+        "AGENT_PLATFORM_KEY_FALLBACK={fallback}"
+    );
+}
+
 impl Fixture {
     fn uid(&self) -> String {
         self.admin_id.to_string()
@@ -68,8 +98,10 @@ impl Fixture {
 
     async fn agent_row(&self, name: &str, image: Option<&str>, status: &str) -> Uuid {
         sqlx::query_scalar(
-            "INSERT INTO agents (name, owner_id, image, status, version) \
-             VALUES ($1, $2, $3, $4, '1.0.0') RETURNING id",
+            // Resident: these tests are about the env a deployed workload gets, and a parkable
+            // agent has none.
+            "INSERT INTO agents (name, owner_id, image, status, version, parking_policy) \
+             VALUES ($1, $2, $3, $4, '1.0.0', 'resident') RETURNING id",
         )
         .bind(name)
         .bind(self.admin_id)
@@ -601,6 +633,59 @@ async fn clone_job_deploy_carries_the_platform_env() {
     f.server.cleanup().await;
 }
 
+// ─── The platform key fallback ──────────────────────────────────────────────
+
+#[tokio::test]
+#[serial]
+async fn zip_upload_deploy_hands_out_the_platform_key_only_while_the_fallback_is_on() {
+    for fallback in [false, true] {
+        let f = start_with_platform_key(fallback).await;
+        let agent_id = upload_zip(&f, "uploaded-agent", vec![]).await;
+
+        assert_platform_key(&f.first_spec(agent_id).await, fallback);
+        f.server.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn clone_job_deploy_hands_out_the_platform_key_only_while_the_fallback_is_on() {
+    for fallback in [false, true] {
+        let f = start_with_platform_key(fallback).await;
+        let agent_id = f.agent_row("cloned-agent", None, "deploying").await;
+        queue_clone_job(&f, agent_id, "cloned-agent").await;
+
+        assert_platform_key(&f.first_spec(agent_id).await, fallback);
+        f.server.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn admin_restart_hands_out_the_platform_key_only_while_the_fallback_is_on() {
+    for fallback in [false, true] {
+        let f = start_with_platform_key(fallback).await;
+        let agent_id = f
+            .agent_row("restarted-agent", Some("nasiko/restart:1"), "running")
+            .await;
+
+        let res = common::as_superuser(
+            f.server
+                .client
+                .post(f.server.url("/api/containers/restarted-agent/restart")),
+            &f.uid(),
+            "admin",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(res.status().is_success(), "restart: {}", res.status());
+
+        assert_platform_key(&f.first_spec(agent_id).await, fallback);
+        f.server.cleanup().await;
+    }
+}
+
 // ─── The state credential ───────────────────────────────────────────────────
 
 #[tokio::test]
@@ -642,11 +727,13 @@ async fn a_redeploy_resets_the_state_mode_to_memory() {
     .execute(&f.server.db)
     .await
     .unwrap();
-    sqlx::query("UPDATE agents SET state_mode = 'durable' WHERE id = $1")
-        .bind(agent_id)
-        .execute(&f.server.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents SET state_mode = 'durable', parking_policy = 'resident' WHERE id = $1",
+    )
+    .bind(agent_id)
+    .execute(&f.server.db)
+    .await
+    .unwrap();
 
     let res = common::as_superuser(
         f.server
@@ -666,11 +753,13 @@ async fn a_redeploy_resets_the_state_mode_to_memory() {
 }
 
 async fn mark_durable(f: &Fixture, agent_id: Uuid) {
-    sqlx::query("UPDATE agents SET state_mode = 'durable' WHERE id = $1")
-        .bind(agent_id)
-        .execute(&f.server.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE agents SET state_mode = 'durable', parking_policy = 'resident' WHERE id = $1",
+    )
+    .bind(agent_id)
+    .execute(&f.server.db)
+    .await
+    .unwrap();
 }
 
 /// A restart brings the same image back, so a durable agent must still be durable afterwards.
@@ -1042,6 +1131,322 @@ async fn a_legacy_plaintext_upload_job_is_still_processed() {
     assert_ne!(
         spec.env_vars["MCP_GATEWAY_TOKEN"], "ngt_stale_minted_at_enqueue",
         "the worker mints its own; a stale plaintext one in the row is not reused"
+    );
+    f.server.cleanup().await;
+}
+
+// ─── NAS-1313: the agent env QA checks that need no live infra ────────────────
+
+/// A server that holds the platform's real OpenAI key, hands it out as a fallback, and has the
+/// LLM router configured: the setup in which a non-OpenAI agent used to keep the real key.
+async fn start_with_router_and_platform_key() -> Fixture {
+    // SAFETY: tests run serially (#[serial]), so no concurrent env mutation.
+    unsafe {
+        std::env::set_var("AGENT_JWT_SECRET", "deploy-env-test-secret-0123456789");
+        std::env::set_var("LLM_GATEWAY_BASE_URL", LLM_BASE);
+    }
+    start_configured(|config| {
+        config.mcp_gateway_public_url = Some(GATEWAY_URL.to_owned());
+        config.agent_platform_key_fallback = true;
+        config.openai_api_key = Some(PLATFORM_KEY.to_owned());
+    })
+    .await
+}
+
+impl Fixture {
+    async fn post(&self, path: &str, body: Value) -> reqwest::StatusCode {
+        common::as_superuser(
+            self.server.client.post(self.server.url(path)),
+            &self.uid(),
+            "admin",
+        )
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+    }
+
+    async fn set_secret(&self, agent_id: Uuid, name: &str, value: &str) {
+        let status = self
+            .post(
+                &format!("/api/agents/{agent_id}/secrets"),
+                json!({"name": name, "value": value}),
+            )
+            .await;
+        assert!(status.is_success(), "set secret: {status}");
+    }
+
+    async fn delete_secret(&self, agent_id: Uuid, name: &str) {
+        let res = common::as_superuser(
+            self.server.client.delete(
+                self.server
+                    .url(&format!("/api/agents/{agent_id}/secrets/{name}")),
+            ),
+            &self.uid(),
+            "admin",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(res.status().is_success(), "delete secret: {}", res.status());
+    }
+
+    /// `nasiko restart <name>`, and the spec it deployed.
+    async fn admin_restart(&self, agent_id: Uuid, name: &str) -> DeploymentSpec {
+        let seen = self.specs_for(agent_id).len();
+        let status = self
+            .post(&format!("/api/containers/{name}/restart"), json!({}))
+            .await;
+        assert!(status.is_success(), "restart: {status}");
+        self.spec_after(agent_id, seen).await
+    }
+}
+
+/// `(agent_id, owner_id)` from the agent JWT under `key`.
+fn jwt_claims(spec: &DeploymentSpec, key: &str) -> (String, String) {
+    let bearer = format!("Bearer {}", spec.env_vars[key]);
+    nasiko_llm_router::auth::verify_agent_jwt(
+        Some(&bearer),
+        &nasiko_llm_router::GatewayConfig::from_env(),
+    )
+    .unwrap_or_else(|e| panic!("{key} is not a valid agent JWT: {e:?}"))
+}
+
+/// E-02 / E-03 (NAS-1258): an Anthropic or Gemini agent's own SDK vars point at the router with
+/// the agent JWT, and so does its OpenAI pair; the platform's real key reaches no agent.
+#[tokio::test]
+#[serial]
+async fn a_non_openai_agent_gets_its_own_router_vars_and_never_the_real_openai_key() {
+    let cases: [(&str, &str, &[&str]); 2] = [
+        ("anthropic", "ANTHROPIC_BASE_URL", &["ANTHROPIC_API_KEY"]),
+        (
+            "gemini",
+            "GOOGLE_GEMINI_BASE_URL",
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ),
+    ];
+    for (format, base_var, key_vars) in cases {
+        let f = start_with_router_and_platform_key().await;
+        let name = format!("{format}-agent");
+        let agent_id = f.agent_row(&name, Some("nasiko/echo:1"), "running").await;
+        sqlx::query("UPDATE agents SET inbound_format = $2 WHERE id = $1")
+            .bind(agent_id)
+            .bind(format)
+            .execute(&f.server.db)
+            .await
+            .unwrap();
+
+        let spec = f.admin_restart(agent_id, &name).await;
+
+        assert_eq!(spec.env_vars[base_var], LLM_BASE, "{format}");
+        for key in key_vars.iter().chain(&["OPENAI_API_KEY"]) {
+            assert_eq!(
+                jwt_claims(&spec, key).0,
+                agent_id.to_string(),
+                "{format} {key}"
+            );
+        }
+        assert_eq!(spec.env_vars["OPENAI_BASE_URL"], format!("{LLM_BASE}/v1"));
+        assert!(
+            spec.env_vars.values().all(|v| v != PLATFORM_KEY),
+            "{format}: the platform's real OpenAI key reached the agent"
+        );
+        f.server.cleanup().await;
+    }
+}
+
+/// E-01 with the platform key held: the OpenAI-format agent's key is the JWT, not the real one.
+#[tokio::test]
+#[serial]
+async fn an_openai_agent_gets_a_jwt_in_place_of_the_real_openai_key() {
+    let f = start_with_router_and_platform_key().await;
+    let agent_id = f
+        .agent_row("openai-agent", Some("nasiko/echo:1"), "running")
+        .await;
+
+    let spec = f.admin_restart(agent_id, "openai-agent").await;
+
+    assert_platform_env(&spec);
+    assert_eq!(jwt_claims(&spec, "OPENAI_API_KEY").0, agent_id.to_string());
+    assert!(spec.env_vars.contains_key("OPENAI_MODEL"));
+    assert_eq!(spec.env_vars["PORT"], "8000");
+    f.server.cleanup().await;
+}
+
+/// E-05: an agent's own `OPENAI_MODEL` secret beats the platform default.
+#[tokio::test]
+#[serial]
+async fn an_openai_model_secret_overrides_the_platform_default() {
+    let f = start().await;
+    let agent_id = f
+        .agent_row("model-agent", Some("nasiko/echo:1"), "running")
+        .await;
+    f.set_secret(agent_id, "OPENAI_MODEL", "agent-chosen-model")
+        .await;
+
+    let spec = f.admin_restart(agent_id, "model-agent").await;
+
+    assert_eq!(spec.env_vars["OPENAI_MODEL"], "agent-chosen-model");
+    f.server.cleanup().await;
+}
+
+/// E-12: a rotated secret reaches the agent on the next restart and the old value is gone; a
+/// deleted one is gone too.
+#[tokio::test]
+#[serial]
+async fn a_rotated_secret_replaces_the_old_value_on_restart() {
+    let f = start().await;
+    let agent_id = f
+        .agent_row("rotating-agent", Some("nasiko/echo:1"), "running")
+        .await;
+    f.set_secret(agent_id, "PARTNER_KEY", "old-value").await;
+    let spec = f.admin_restart(agent_id, "rotating-agent").await;
+    assert_eq!(spec.env_vars["PARTNER_KEY"], "old-value");
+
+    f.set_secret(agent_id, "PARTNER_KEY", "new-value").await;
+    let spec = f.admin_restart(agent_id, "rotating-agent").await;
+    assert_eq!(spec.env_vars["PARTNER_KEY"], "new-value");
+    assert!(spec.env_vars.values().all(|v| v != "old-value"));
+
+    f.delete_secret(agent_id, "PARTNER_KEY").await;
+    let spec = f.admin_restart(agent_id, "rotating-agent").await;
+    assert!(!spec.env_vars.contains_key("PARTNER_KEY"));
+    f.server.cleanup().await;
+}
+
+/// E-07 / E-13: every redeploy mints a fresh JWT, and after an ownership transfer it carries the
+/// new owner.
+#[tokio::test]
+#[serial]
+async fn a_redeploy_after_an_ownership_transfer_mints_a_jwt_for_the_new_owner() {
+    let f = start().await;
+    let agent_id = f
+        .agent_row("transferred-agent", Some("nasiko/echo:1"), "running")
+        .await;
+    let before = f.admin_restart(agent_id, "transferred-agent").await;
+    assert_eq!(
+        jwt_claims(&before, "OPENAI_API_KEY").1,
+        f.admin_id.to_string()
+    );
+
+    let new_owner: Value = common::as_superuser(
+        f.server.client.post(f.server.url("/api/users")),
+        &f.uid(),
+        "admin",
+    )
+    .json(&json!({"username": "new-owner", "email": "new-owner@test.local"}))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let new_owner_id = new_owner["id"].as_str().unwrap().to_owned();
+    let res = common::as_superuser(
+        f.server
+            .client
+            .put(f.server.url(&format!("/api/agents/{agent_id}/owner"))),
+        &f.uid(),
+        "admin",
+    )
+    .json(&json!({"new_owner_id": new_owner_id}))
+    .send()
+    .await
+    .unwrap();
+    assert!(res.status().is_success(), "transfer: {}", res.status());
+
+    let after = f.admin_restart(agent_id, "transferred-agent").await;
+    assert_eq!(jwt_claims(&after, "OPENAI_API_KEY").1, new_owner_id);
+    assert_ne!(
+        before.env_vars["OPENAI_API_KEY"], after.env_vars["OPENAI_API_KEY"],
+        "a redeploy mints a new JWT"
+    );
+    f.server.cleanup().await;
+}
+
+/// E-09 (NAS-1259): on a runtime whose new instances read the env it holds (Kubernetes), a
+/// scale-up rebuilds that env first, so a secret changed since the last deploy reaches the new
+/// replicas, and the running replicas are rolled onto it as well.
+#[tokio::test]
+#[serial]
+async fn a_scale_up_hands_the_runtime_the_current_secrets_and_rolls_the_running_replicas() {
+    let f = start().await;
+    f.server.runtime.set_restarts_in_place(true);
+    let agent_id = f
+        .agent_row("scaled-agent", Some("nasiko/echo:1"), "running")
+        .await;
+    f.set_secret(agent_id, "PARTNER_KEY", "changed-after-deploy")
+        .await;
+
+    let status = f
+        .post("/api/containers/scaled-agent/scale", json!({"replicas": 3}))
+        .await;
+    assert!(status.is_success(), "scale: {status}");
+
+    let container = ContainerId::from_uuid(agent_id);
+    let env = f
+        .server
+        .runtime
+        .last_refreshed_env(&container)
+        .expect("the scale must hand the runtime a fresh env");
+    assert_eq!(env["PARTNER_KEY"], "changed-after-deploy");
+    assert!(env["MCP_GATEWAY_TOKEN"].starts_with("ngt_"));
+    assert_eq!(env["PORT"], "8000");
+    assert!(
+        f.server.runtime.restarted().contains(&container),
+        "running replicas hold credentials the refresh superseded; they must be rolled"
+    );
+    f.server.cleanup().await;
+}
+
+/// A stopped agent has no replicas to roll: the scale-up starts them all on the fresh env.
+#[tokio::test]
+#[serial]
+async fn a_scale_up_from_stopped_refreshes_the_env_without_a_roll() {
+    let f = start().await;
+    f.server.runtime.set_restarts_in_place(true);
+    f.server
+        .runtime
+        .set_reported_state(nasiko_runtime::RuntimeState::Stopped);
+    let agent_id = f
+        .agent_row("stopped-scaled-agent", Some("nasiko/echo:1"), "stopped")
+        .await;
+
+    let status = f
+        .post(
+            "/api/containers/stopped-scaled-agent/scale",
+            json!({"replicas": 2}),
+        )
+        .await;
+    assert!(status.is_success(), "scale: {status}");
+
+    let container = ContainerId::from_uuid(agent_id);
+    assert!(f.server.runtime.last_refreshed_env(&container).is_some());
+    assert!(!f.server.runtime.restarted().contains(&container));
+    f.server.cleanup().await;
+}
+
+/// Scaling to zero stops the agent and needs no env.
+#[tokio::test]
+#[serial]
+async fn a_scale_to_zero_does_not_touch_the_env() {
+    let f = start().await;
+    f.server.runtime.set_restarts_in_place(true);
+    let agent_id = f
+        .agent_row("zeroed-agent", Some("nasiko/echo:1"), "running")
+        .await;
+
+    let status = f
+        .post("/api/containers/zeroed-agent/scale", json!({"replicas": 0}))
+        .await;
+    assert!(status.is_success(), "scale: {status}");
+
+    assert!(
+        f.server
+            .runtime
+            .last_refreshed_env(&ContainerId::from_uuid(agent_id))
+            .is_none()
     );
     f.server.cleanup().await;
 }

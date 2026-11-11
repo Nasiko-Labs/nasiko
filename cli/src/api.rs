@@ -120,6 +120,10 @@ fn status_hint(status: u16) -> &'static str {
     match status {
         401 => "\nhint: session expired or invalid — run: nasiko auth login",
         403 => "\nhint: you don't have permission to do this",
+        // A 402 refuses a change, not the service. The server's message above
+        // says why and what to do; this only names the category, which is easy
+        // to miss behind a bare status code.
+        402 => "\nhint: the server refused this change - reads and running agents are unaffected",
         404 => "\nhint: resource not found — check the ID or name",
         // No blanket hint for 409: the server's detail message (already shown)
         // covers several distinct conflicts — name collision, version-not-greater,
@@ -200,6 +204,21 @@ impl Client {
     /// claim. `None` if there's no token, or it's not a JWT this can decode.
     pub fn current_user_id(&self) -> Option<String> {
         crate::config::token_subject(self.token.as_deref()?)
+    }
+
+    /// Get the caller's image namespace from the server capability endpoint.
+    /// Returns `Ok(Some(namespace))` on success, `Ok(None)` if the server
+    /// doesn't support per-owner namespaces (404), or `Err` on other failures.
+    pub fn image_namespace(&self) -> Result<Option<String>> {
+        let data: serde_json::Value = match self.get_json_optional("/agents/image-namespace")? {
+            Some(d) => d,
+            None => return Ok(None), // 404 from old server
+        };
+        let namespace = data
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        Ok(namespace)
     }
 
     fn api_url(&self, path: &str) -> String {
@@ -437,14 +456,28 @@ impl Client {
 
     /// POST with no body and ignore the response body (for endpoints that return 200/204 with no JSON).
     pub fn post_void(&self, path: &str) -> Result<()> {
+        self.post_void_or_status(path, &[]).map(|_| ())
+    }
+
+    /// [`Self::post_void`] that answers `Ok(Err(status))` when the status is one of `expected`,
+    /// for callers that give a particular failure (say a 404) its own message.
+    pub fn post_void_or_status(
+        &self,
+        path: &str,
+        expected: &[u16],
+    ) -> Result<std::result::Result<(), u16>> {
         let _spin = nasiko_utils::term::start_status(format!("POST {path}"));
         let url = self.api_url(path);
         let mut resp = self
             .auth_post(&url)
             .send(&[] as &[u8])
             .context("cannot reach control plane")?;
+        let status = resp.status().as_u16();
+        if expected.contains(&status) {
+            return Ok(Err(status));
+        }
         check_status(&mut resp, &url)?;
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// POST a JSON body and ignore the response body (for endpoints that return 200/204 with no JSON).
@@ -493,6 +526,28 @@ impl Client {
         let mut resp = req.call().context("cannot reach control plane")?;
         check_status(&mut resp, &url)?;
         Ok(())
+    }
+
+    /// DELETE that answers `Ok(Err(status))` instead of failing when the response status is one
+    /// of `expected`; every other failure still fails.
+    pub fn delete_or_status(
+        &self,
+        path: &str,
+        expected: &[u16],
+    ) -> Result<std::result::Result<(), u16>> {
+        let _spin = nasiko_utils::term::start_status(format!("DELETE {path}"));
+        let url = self.api_url(path);
+        let mut req = self.agent.delete(&url);
+        if let Some(ref t) = self.token {
+            req = req.header("Authorization", &format!("Bearer {t}"));
+        }
+        let mut resp = req.call().context("cannot reach control plane")?;
+        let status = resp.status().as_u16();
+        if expected.contains(&status) {
+            return Ok(Err(status));
+        }
+        check_status(&mut resp, &url)?;
+        Ok(Ok(()))
     }
 
     /// DELETE and parse the JSON response body (for endpoints that return
@@ -1570,6 +1625,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refused_change_is_named_as_one() {
+        // A bare `HTTP 402` reads as a bug.
+        let hint = status_hint(402);
+        assert!(hint.contains("refused this change"), "got: {hint}");
+        // ...and says what still works, so nobody assumes the fleet is down.
+        assert!(hint.contains("running agents are unaffected"));
+    }
+
+    #[test]
     fn urlencode_escapes_query_text() {
         assert_eq!(urlencode("nutrition planning"), "nutrition%20planning");
         assert_eq!(urlencode("a&b=c"), "a%26b%3Dc");
@@ -1615,6 +1679,21 @@ mod tests {
                 .get_json_or_status::<serde_json::Value>("/agents/broken", &[403, 404])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn post_void_or_status_answers_expected_statuses_and_fails_on_others() {
+        let mut srv = mockito::Server::new();
+        srv.mock("POST", "/api/ok").with_status(204).create();
+        srv.mock("POST", "/api/gone").with_status(404).create();
+        srv.mock("POST", "/api/broken").with_status(500).create();
+        let client = Client::for_test(&srv.url(), None);
+        assert!(client.post_void_or_status("/ok", &[404]).unwrap().is_ok());
+        assert_eq!(
+            client.post_void_or_status("/gone", &[404]).unwrap(),
+            Err(404)
+        );
+        assert!(client.post_void_or_status("/broken", &[404]).is_err());
     }
 
     #[test]
@@ -1901,5 +1980,33 @@ mod tests {
             err.to_string().contains("no Dockerfile found"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn image_namespace_returns_namespace_on_200() {
+        let mut srv = mockito::Server::new();
+        srv.mock("GET", "/api/agents/image-namespace")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"namespace":"u-a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}"#)
+            .create();
+        let client = Client::for_test(&srv.url(), Some("token"));
+        let namespace = client.image_namespace().unwrap();
+        assert_eq!(
+            namespace,
+            Some("u-a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".to_string())
+        );
+    }
+
+    #[test]
+    fn image_namespace_returns_none_on_404() {
+        let mut srv = mockito::Server::new();
+        srv.mock("GET", "/api/agents/image-namespace")
+            .with_status(404)
+            .with_body(r#"{"error":"not found"}"#)
+            .create();
+        let client = Client::for_test(&srv.url(), Some("token"));
+        let namespace = client.image_namespace().unwrap();
+        assert_eq!(namespace, None);
     }
 }

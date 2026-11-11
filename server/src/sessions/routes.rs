@@ -1,6 +1,5 @@
-//! `/api/harnesses` and `/api/sessions`: list harnesses, open a session on one (which creates the
-//! user's harness agent for it if they have none and starts the session's sandbox, `super::start`),
-//! read it back, list them, suspend a sandbox, and delete a session.
+//! `/api/harnesses` and `/api/sessions`: list harnesses, open a session on one, read it back,
+//! list them, suspend a sandbox, and delete a session.
 //!
 //! A session is owner-only. Anyone else gets the same 404 as for a session that does not
 //! exist, so ids cannot be probed. Bodies follow `docs/API_CONVENTIONS.md`: `{"data": ...}`
@@ -11,7 +10,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -19,19 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::admission::refuse_session;
 use super::catalog::{Harness, HarnessCatalog};
-use super::delete::Deleted;
-use super::model::{
-    ListedSession, RecordedTurnMode, SessionFilter, SessionRow, SessionRuntimeState, SessionStore,
-};
-use super::modes::{self, ModeContext, ModeError, ViewInputs};
-use super::own_agent;
+use super::model::{ListedSession, SessionFilter, SessionRow, SessionRuntimeState, SessionStore};
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
 use crate::auth::Claims;
-use crate::coding::proxy::{AgentTarget, load_agent_target, stored_ceiling};
 use crate::state::AppState;
-use nasiko_types::session_mode::SessionMode;
 
 const MAX_REPO_LEN: usize = 2048;
 const DEFAULT_LIST_LIMIT: i64 = 50;
@@ -43,10 +34,6 @@ pub fn router() -> Router<AppState> {
         .route("/sessions", post(create_session).get(list_sessions))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/suspend", post(suspend_session))
-        .route("/sessions/{id}/tools/{tool_id}/diff", get(get_tool_diff))
-        .route("/sessions/{id}/modes", get(get_session_modes))
-        .route("/sessions/{id}/mode", put(put_session_mode))
-        .route("/harness-agents/{id}/modes", get(get_new_session_modes))
 }
 
 /// A failed request: status, stable machine slug, human message.
@@ -59,12 +46,6 @@ impl ApiError {
         StatusCode::NOT_FOUND,
         "session_not_found",
         "session not found",
-    );
-
-    const AGENT_NOT_FOUND: Self = Self(
-        StatusCode::NOT_FOUND,
-        "agent_not_found",
-        "harness agent not found",
     );
 
     /// A 5xx whose cause is logged, never echoed.
@@ -107,19 +88,11 @@ impl From<Harness> for HarnessView {
     }
 }
 
-/// The harnesses a session can be opened on: none while coding sessions are switched off or
-/// cannot run on this server (`sessions::readiness`).
 async fn list_harnesses(State(state): State<AppState>, _claims: Claims) -> ApiResult<Response> {
-    let harnesses = if state.config.harness_sessions_enabled
-        && super::readiness::unavailable(&state).is_none()
-    {
-        HarnessCatalog::new(state.db.clone())
-            .list_enabled()
-            .await
-            .map_err(|e| ApiError::internal("list harnesses", e))?
-    } else {
-        Vec::new()
-    };
+    let harnesses = HarnessCatalog::new(state.db.clone())
+        .list_enabled()
+        .await
+        .map_err(|e| ApiError::internal("list harnesses", e))?;
     let data: Vec<HarnessView> = harnesses.into_iter().map(Into::into).collect();
     Ok(Json(json!({
         "data": data, "has_more": false, "next_cursor": null, "prev_cursor": null
@@ -131,11 +104,6 @@ async fn list_harnesses(State(state): State<AppState>, _claims: Claims) -> ApiRe
 struct CreateSession {
     harness: String,
     repo: Option<String>,
-    /// The session's mode from the start (`plan`, `ask`, `auto_edit`, `auto`), so the sandbox the
-    /// open starts is set up for it; the same as picking it with `PUT /sessions/{id}/mode` before
-    /// the first message, without the sandbox being made again on that message. An agent's own
-    /// mode (`agent:<id>`) is known only after the first turn.
-    mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -148,9 +116,6 @@ struct SessionView {
     last_turn_at: Option<DateTime<Utc>>,
     suspended_at: Option<DateTime<Utc>>,
     workspace_repo: Option<String>,
-    /// The mode the user picked (`plan`, `ask`, `auto_edit`, `auto`, `agent:<id>`); null until they
-    /// pick one. `GET /sessions/{id}/modes` has the rest.
-    desired_mode: Option<String>,
 }
 
 impl SessionView {
@@ -164,15 +129,6 @@ impl SessionView {
             last_turn_at: row.last_turn_at,
             suspended_at: row.suspended_at,
             workspace_repo: row.workspace_repo,
-            desired_mode: row.desired_mode,
-        }
-    }
-
-    /// The view another user's session gets in a superuser's listing: no repository.
-    fn without_repo(self) -> Self {
-        Self {
-            workspace_repo: None,
-            ..self
         }
     }
 }
@@ -185,45 +141,12 @@ async fn create_session(
     let user_id = claims.user_uuid().map_err(unauthorized)?;
     let repo = valid_repo(body.repo.as_deref(), &state.config.git_clone_allowed_hosts)?;
     let harness = enabled_harness(&state, &body.harness).await?;
-    if let Some(refusal) = refuse_session(&state, user_id, &harness.id).await {
-        return Ok(refusal.into_response());
-    }
-    if super::readiness::unavailable(&state).is_some() {
-        return Err(ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "harness_not_ready",
-            "coding sessions are not set up on this server",
-        ));
-    }
-    // Checked before anything is written: a mode the session cannot have creates neither the
-    // user's harness agent nor a session.
-    let pick = match body.mode.as_deref() {
-        Some(mode) => Some(open_mode(&state, user_id, &harness, mode).await?),
-        None => None,
-    };
-    let agent_id = own_harness_agent(&state, user_id, &harness).await?;
+    let agent_id = harness_agent(&state, &harness.id).await?;
 
-    let store = SessionStore::new(state.db.clone());
-    // One statement, so a session never exists without the mode it was opened in; the start below
-    // reads it, so the sandbox is set up for the mode from the outset.
-    let created = match &pick {
-        Some(pick) => store.create_in_mode(agent_id, user_id, repo, pick).await,
-        None => store.create(agent_id, user_id, repo).await,
-    };
-    let mut row = created
-        .map_err(|e| ApiError::internal("create harness session", e))?
-        .ok_or(ApiError(
-            StatusCode::CONFLICT,
-            "harness_agent_deleted",
-            "your agent for this harness was deleted while the session opened; try again",
-        ))?;
-    // The click that opened the session starts its sandbox; the row is answered as the start
-    // left it (`starting`, or `running` if it was quick).
-    if super::start::begin(&state, &row.session_id, agent_id).await
-        && let Ok(Some(started)) = store.get(&row.session_id).await
-    {
-        row = started;
-    }
+    let row = SessionStore::new(state.db.clone())
+        .create(agent_id, user_id, repo)
+        .await
+        .map_err(|e| ApiError::internal("create harness session", e))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "data": SessionView::new(row, Some(harness.id)) })),
@@ -279,43 +202,21 @@ async fn enabled_harness(state: &AppState, id: &str) -> ApiResult<Harness> {
     ))
 }
 
-/// The mode a new session of `harness` is opened in, checked against the user's harness agent for
-/// it without creating that agent: one that does not exist yet is judged as it will be created.
-/// No turn has run, so the agent's own modes are not known and an `agent:<id>` pick is refused.
-async fn open_mode(
-    state: &AppState,
-    user_id: Uuid,
-    harness: &Harness,
-    mode: &str,
-) -> ApiResult<String> {
-    let existing = own_agent::find(&state.db, user_id, &harness.id)
-        .await
-        .map_err(|e| ApiError::internal("find the user's harness agent", e))?;
-    let context = match existing {
-        Some(agent_id) => agent_mode_context(state, agent_id, harness).await?,
-        None => ModeContext::for_new_agent(harness),
-    };
-    Ok(modes::validate_pick(mode, &context, &[])?.to_string())
-}
-
-/// The user's own harness agent for `harness` (`own_agent`), created if they have none.
-async fn own_harness_agent(state: &AppState, user_id: Uuid, harness: &Harness) -> ApiResult<Uuid> {
-    own_agent::ensure(
-        &state.db,
-        user_id,
-        harness,
-        &state.config.harness_image_prefix,
+/// The platform's `agents` row for a harness; created by boot seeding.
+async fn harness_agent(state: &AppState, harness_id: &str) -> ApiResult<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM agents WHERE workload_kind = 'harness' AND harness_id = $1 \
+         AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
     )
+    .bind(harness_id)
+    .fetch_optional(&state.db)
     .await
-    .map_err(|e| match e {
-        own_agent::OwnAgentError::NameTaken(_) => ApiError(
-            StatusCode::CONFLICT,
-            "harness_agent_name_taken",
-            "you already have an agent named after this harness's agent \
-                 (harness-<harness id>); rename it to open a session of this harness",
-        ),
-        own_agent::OwnAgentError::Db(e) => ApiError::internal("create the user's harness agent", e),
-    })
+    .map_err(|e| ApiError::internal("resolve harness agent", e))?
+    .ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "harness_not_ready",
+        "harness agent is not registered yet",
+    ))
 }
 
 /// The caller's own harness session and its harness id, or the not-found response.
@@ -343,311 +244,6 @@ async fn get_session(
     Ok(Json(json!({ "data": SessionView::new(row, harness) })).into_response())
 }
 
-impl From<ModeError> for ApiError {
-    fn from(error: ModeError) -> Self {
-        match error {
-            ModeError::Unknown => Self(
-                StatusCode::BAD_REQUEST,
-                "unknown_mode",
-                "unknown session mode; use plan, ask, auto_edit, auto or agent:<id>",
-            ),
-            ModeError::UnknownAgentMode => Self(
-                StatusCode::BAD_REQUEST,
-                "unknown_agent_mode",
-                "the agent has no mode with that id",
-            ),
-            ModeError::AgentModesUnknown => Self(
-                StatusCode::CONFLICT,
-                "agent_modes_unknown",
-                "the agent's own modes are known only after the session's first turn; \
-                 pick a canonical mode now or the agent's mode after that turn",
-            ),
-            ModeError::AgentModeNotSelectable => Self(
-                StatusCode::BAD_REQUEST,
-                "agent_mode_not_selectable",
-                "this harness's own modes cannot be selected",
-            ),
-            ModeError::UnsupportedHarness => Self(
-                StatusCode::BAD_REQUEST,
-                "mode_unsupported_harness",
-                "this harness cannot be held to that session mode",
-            ),
-            ModeError::AboveCeiling { .. } => Self(
-                StatusCode::FORBIDDEN,
-                "mode_above_ceiling",
-                "that mode is above what this agent allows",
-            ),
-        }
-    }
-}
-
-/// What a session's mode is decided from: its agent's cap and HITL flag, and its harness's mode
-/// map. A session whose agent or harness is gone is not found, like one that is someone else's.
-async fn mode_context(state: &AppState, row: &SessionRow) -> ApiResult<ModeContext> {
-    let agent_id = row.agent_id.ok_or(ApiError::NOT_FOUND)?;
-    let target = harness_target(state, agent_id).await?;
-    let harness = HarnessCatalog::new(state.db.clone())
-        .get(&target.harness_id)
-        .await
-        .map_err(|e| ApiError::internal("get harness", e))?
-        .ok_or(ApiError::NOT_FOUND)?;
-    Ok(ModeContext::new(&target, &harness))
-}
-
-/// What a new session on `agent_id`, a harness agent of `harness`, has its mode decided from.
-async fn agent_mode_context(
-    state: &AppState,
-    agent_id: Uuid,
-    harness: &Harness,
-) -> ApiResult<ModeContext> {
-    let target = harness_target(state, agent_id).await?;
-    Ok(ModeContext::new(&target, harness))
-}
-
-/// What a new session on the caller's own harness agent `agent_id` has its mode decided from. An
-/// agent that is someone else's, gone, or not a harness agent is the same 404, so ids cannot be
-/// probed.
-async fn owned_agent_mode_context(
-    state: &AppState,
-    user_id: Uuid,
-    agent_id: Uuid,
-) -> ApiResult<ModeContext> {
-    let target = harness_target(state, agent_id).await.map_err(|e| {
-        if e.0 == StatusCode::NOT_FOUND {
-            ApiError::AGENT_NOT_FOUND
-        } else {
-            e
-        }
-    })?;
-    if target.owner_id != user_id {
-        return Err(ApiError::AGENT_NOT_FOUND);
-    }
-    let harness = HarnessCatalog::new(state.db.clone())
-        .get(&target.harness_id)
-        .await
-        .map_err(|e| ApiError::internal("get harness", e))?
-        .ok_or(ApiError::AGENT_NOT_FOUND)?;
-    Ok(ModeContext::new(&target, &harness))
-}
-
-/// `GET /api/harness-agents/{id}/modes`: the modes a new session on the caller's own harness agent
-/// would offer, before any session exists (the web's New chat picker). The same view as
-/// `GET /api/sessions/{id}/modes` for a session that has picked nothing and run no turn.
-async fn get_new_session_modes(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let user_id = claims.user_uuid().map_err(unauthorized)?;
-    let agent_id = id.parse::<Uuid>().map_err(|_| ApiError::AGENT_NOT_FOUND)?;
-    let context = owned_agent_mode_context(&state, user_id, agent_id).await?;
-    let view = modes::view(
-        &ViewInputs {
-            stored_pick: None,
-            current_agent_mode_id: None,
-            advertised: &[],
-        },
-        &context,
-    );
-    Ok(Json(json!({ "data": view })).into_response())
-}
-
-/// `mode` checked as the first pick of a new chat on the caller's own harness agent `agent_id`
-/// (`POST /api/chat/sessions` with a `mode`). No turn has run, so an `agent:<id>` pick is refused.
-/// The error is the response to send.
-pub(crate) async fn first_pick(
-    state: &AppState,
-    user_id: Uuid,
-    agent_id: Uuid,
-    mode: &str,
-) -> Result<String, Response> {
-    let context = owned_agent_mode_context(state, user_id, agent_id)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    modes::validate_pick(mode, &context, &[])
-        .map(|pick| pick.to_string())
-        .map_err(|e| ApiError::from(e).into_response())
-}
-
-/// The harness agent `agent_id`; not found when it is gone or not a harness agent.
-async fn harness_target(
-    state: &AppState,
-    agent_id: Uuid,
-) -> ApiResult<crate::coding::proxy::HarnessTarget> {
-    match load_agent_target(&state.db, agent_id)
-        .await
-        .map_err(|e| ApiError::internal("load the session's agent", e))?
-    {
-        Some(AgentTarget::Harness(target)) => Ok(target),
-        _ => Err(ApiError::NOT_FOUND),
-    }
-}
-
-/// The mode a harness session's MCP calls are held to (TECH-2026-019 §6): the mode the session's
-/// turn runs in, as the turn recorded it after taking its lease, so the agent's MCP calls and its
-/// own tools are held to the same mode and a pick reaches both at the next turn (§10). Held to the
-/// agent's ceiling as it is now as well: an administrator who lowers the cap takes effect on a
-/// turn already running, not at its next one. A session no turn has recorded a mode for yet is held
-/// to what its pick (or, with none, `ask`) resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
-/// modes: a harness session is always held to one.
-///
-/// An error, so the gateway refuses rather than run unheld, whenever a harness session's mode
-/// cannot be worked out: the store cannot be read, the token's agent does not exist or was
-/// deleted, its session is gone, the recorded mode is not one Nasiko knows, or (with nothing
-/// recorded) its harness is gone.
-pub async fn enforced_mode(
-    state: &AppState,
-    session_id: &str,
-    agent_id: Uuid,
-) -> Result<Option<SessionMode>, String> {
-    let inputs = mode_inputs(&state.db, agent_id, session_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (ceiling, recorded) = match inputs {
-        None => return Err("the session token's agent does not exist".to_owned()),
-        // The exec-based coding agents mint session tokens too, with or without a session row;
-        // they have no session modes.
-        Some(ModeInputs { harness: false, .. }) => return Ok(None),
-        Some(ModeInputs { deleted: true, .. }) => {
-            return Err("the session's harness agent was deleted".to_owned());
-        }
-        Some(inputs) => (inputs.ceiling, inputs.recorded),
-    };
-    match recorded.ok_or("the harness session no longer exists")? {
-        RecordedTurnMode::Held(mode) => mode
-            .parse::<SessionMode>()
-            .map(|held| Some(held.min(ceiling)))
-            .map_err(|_| format!("the session's turn mode {mode:?} is unknown")),
-        RecordedTurnMode::NotYet => {
-            let store = SessionStore::new(state.db.clone());
-            picked_mode(state, &store, session_id).await.map(Some)
-        }
-    }
-}
-
-/// The mode a session's pick (or `ask`) resolves to now, for a session no turn has
-/// recorded a mode for.
-async fn picked_mode(
-    state: &AppState,
-    store: &SessionStore,
-    session_id: &str,
-) -> Result<SessionMode, String> {
-    let row = store
-        .get(session_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("the harness session no longer exists")?;
-    let context = mode_context(state, &row)
-        .await
-        .map_err(|ApiError(_, _, message)| format!("the session's mode is unknown: {message}"))?;
-    Ok(modes::resolve(row.desired_mode.as_deref(), &context).effective)
-}
-
-/// What [`enforced_mode`] needs to know of a session token's agent and its session.
-struct ModeInputs {
-    harness: bool,
-    deleted: bool,
-    /// What the agent's settings allow a session now (`modes::ceiling_of`).
-    ceiling: SessionMode,
-    /// The mode the session's turns were last held to; `None` when there is no such session.
-    recorded: Option<RecordedTurnMode>,
-}
-
-/// Whether `agent_id` is a harness agent and whether it was deleted (a deleted harness agent's
-/// token must be refused, not taken for an agent with no modes), its ceiling, and the turn mode
-/// `session_id` recorded: one round trip on every gateway call a harness session makes. `None`
-/// when there is no such agent.
-async fn mode_inputs(
-    db: &sqlx::PgPool,
-    agent_id: Uuid,
-    session_id: &str,
-) -> sqlx::Result<Option<ModeInputs>> {
-    type Row = (bool, bool, bool, Option<String>, bool, Option<String>);
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT a.workload_kind = 'harness', a.deleted_at IS NOT NULL, a.hitl_enabled, \
-                a.max_session_mode, s.session_id IS NOT NULL, s.turn_mode \
-         FROM agents a \
-         LEFT JOIN chat_sessions s ON s.session_id = $2 AND s.deleted_at IS NULL \
-         WHERE a.id = $1",
-    )
-    .bind(agent_id)
-    .bind(session_id)
-    .fetch_optional(db)
-    .await?;
-    Ok(row.map(
-        |(harness, deleted, hitl_enabled, max_mode, has_session, turn_mode)| ModeInputs {
-            harness,
-            deleted,
-            // An unreadable cap reads as the strictest mode, never as no cap.
-            ceiling: modes::ceiling_of(hitl_enabled, stored_ceiling(max_mode.as_deref(), agent_id)),
-            recorded: has_session.then_some(match turn_mode {
-                Some(mode) => RecordedTurnMode::Held(mode),
-                None => RecordedTurnMode::NotYet,
-            }),
-        },
-    ))
-}
-
-/// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko
-/// modes can be picked, and the agent's own modes (as the agent last advertised them: empty until
-/// a turn has opened the session).
-async fn get_session_modes(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let (row, _) = owned_session(&state, &claims, &id).await?;
-    let context = mode_context(&state, &row).await?;
-    let advertised = modes::stored_agent_modes(row.available_modes.as_ref());
-    let view = modes::view(
-        &ViewInputs {
-            stored_pick: row.desired_mode.as_deref(),
-            current_agent_mode_id: row.current_agent_mode_id.as_deref(),
-            advertised: &advertised,
-        },
-        &context,
-    );
-    Ok(Json(json!({ "data": view })).into_response())
-}
-
-#[derive(Deserialize)]
-struct SetMode {
-    /// `plan`, `ask`, `auto_edit`, `auto`, or `agent:<id>`.
-    mode: String,
-}
-
-/// `PUT /api/sessions/{id}/mode`: pick the session's mode. It takes effect at the session's next
-/// turn; a turn already running keeps the mode it started in.
-async fn put_session_mode(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(id): Path<String>,
-    Json(body): Json<SetMode>,
-) -> ApiResult<Response> {
-    let (row, _) = owned_session(&state, &claims, &id).await?;
-    let context = mode_context(&state, &row).await?;
-    let advertised: Vec<String> = modes::stored_agent_modes(row.available_modes.as_ref())
-        .into_iter()
-        .map(|mode| mode.id)
-        .collect();
-    let pick = modes::validate_pick(&body.mode, &context, &advertised)?.to_string();
-    let stored = SessionStore::new(state.db.clone())
-        .set_desired_mode(&id, &pick)
-        .await
-        .map_err(|e| ApiError::internal("set the session's mode", e))?;
-    if !stored {
-        return Err(ApiError::NOT_FOUND);
-    }
-    let resolved = modes::resolve(Some(&pick), &context);
-    Ok(Json(json!({ "data": {
-        "desired": pick,
-        "effective": resolved.effective,
-        "applies": "next_turn",
-        "warnings": resolved.warnings,
-    }}))
-    .into_response())
-}
-
 #[derive(Deserialize)]
 struct ListParams {
     harness: Option<String>,
@@ -658,9 +254,7 @@ struct ListParams {
 }
 
 /// The caller's harness sessions, newest activity first. A superuser may pass `user_id` to list
-/// someone else's, as state only: each row's `workspace_repo` is left out, since a superuser sees
-/// other users' spend, never their conversations or what they work on. For anyone else that
-/// parameter is a 403.
+/// someone else's; for anyone else that parameter is a 403.
 async fn list_sessions(
     State(state): State<AppState>,
     claims: Claims,
@@ -695,13 +289,6 @@ async fn list_sessions(
     let data: Vec<SessionView> = rows
         .into_iter()
         .map(|l| SessionView::new(l.row, l.harness_id))
-        .map(|view| {
-            if user_id == caller {
-                view
-            } else {
-                view.without_repo()
-            }
-        })
         .collect();
     Ok(Json(json!({
         "data": data, "has_more": has_more, "next_cursor": next_cursor, "prev_cursor": null
@@ -759,153 +346,51 @@ fn decode_cursor(cursor: &str) -> ApiResult<(DateTime<Utc>, String)> {
     Ok((at.with_timezone(&Utc), id.to_owned()))
 }
 
-/// Delete a session with its attachments and archived messages: its sandbox is released and its
-/// sandbox token revoked (`delete::delete_session`). Only its owner may, superusers included;
-/// anyone else, and an unknown id, gets 404. A session a turn (or a suspend) holds is 409
-/// `session_busy`: a running turn is not killed, the caller suspends first. A session whose
-/// sandbox is still starting is deleted once the start ends.
+/// Delete a session: its sandbox is released, its sandbox token revoked, the row removed. The
+/// owner or a superuser may; anyone else, and an unknown id, gets 404. A session a turn (or a
+/// suspend) holds is 409 `session_busy`: a running turn is not killed, the caller suspends first.
 async fn delete_session(
     State(state): State<AppState>,
     claims: Claims,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let caller = claims.user_uuid().map_err(unauthorized)?;
-    let row = SessionStore::new(state.db.clone())
+    let store = SessionStore::new(state.db.clone());
+    let row = store
         .get(&id)
         .await
         .map_err(|e| ApiError::internal("get harness session", e))?
-        .filter(|row| row.user_id == caller)
+        .filter(|row| claims.is_superuser || row.user_id == caller)
         .ok_or(ApiError::NOT_FOUND)?;
-    match super::delete::delete_session(&state, row)
+    let deleted = store
+        .delete_idle(&id, row.turn_fence)
         .await
-        .map_err(|e| ApiError::internal("delete harness session", e))?
-    {
-        Deleted::Done => Ok(StatusCode::NO_CONTENT.into_response()),
-        Deleted::Busy => Err(busy_error()),
-        Deleted::NotFound => Err(ApiError::NOT_FOUND),
+        .map_err(|e| ApiError::internal("delete harness session", e))?;
+    let Some(jti) = deleted else {
+        return Err(if store.get(&id).await.ok().flatten().is_some() {
+            busy_error()
+        } else {
+            ApiError::NOT_FOUND
+        });
+    };
+    super::teardown::release_row_sandbox(&state, &row).await;
+    if let Some(jti) = jti {
+        super::teardown::revoke_deleted(&state, &id, &jti).await;
     }
-}
-
-#[derive(Deserialize)]
-struct DiffParams {
-    /// The file to diff; absent, every changed file in the workspace.
-    path: Option<String>,
-    /// The path a moved file had, so git sees both sides of the move.
-    old_path: Option<String>,
-}
-
-/// The whole diff behind a diff the turn's stream cut (TECH-2026-019 §7), as the session's
-/// workspace holds it: git's diff against `HEAD` of `?path=` (and `old_path`), or of every changed
-/// file without one. It is what a cut diff's `full_url` points at. Owner-only, like the session.
-/// `{"data": {"tool_id", "basis", "as_of", "turn_running", "files"}}`.
-///
-/// What this is not: a record of the call. The server keeps nothing of a past call, so `tool_id`
-/// is not looked up (an id it never saw is answered like any other) and only names the event the
-/// link came from. The answer is the workspace's change now (`basis: "workspace"`): it holds what
-/// later calls and earlier turns did to the file, and nothing of a proposal not yet applied. Past
-/// the sandbox's own 1 MB cap the last file is marked `truncated`, with no link: that is all there
-/// is. A suspended session is not woken to answer (`409 sandbox_not_running`).
-async fn get_tool_diff(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path((id, tool_id)): Path<(String, String)>,
-    Query(params): Query<DiffParams>,
-) -> ApiResult<Response> {
-    use crate::coding::files::SessionFiles;
-    let (row, _) = owned_session(&state, &claims, &id).await?;
-    let workspace = super::files::attach_running(&state, &row)
-        .await
-        .map_err(|e| workspace_error(e, &id))?;
-    let paths: Vec<String> = params.path.into_iter().chain(params.old_path).collect();
-    let files = workspace_diff(workspace.git_diff(&paths).await)?;
-    Ok(Json(json!({ "data": tool_diff_body(&tool_id, &row, files) })).into_response())
-}
-
-/// Why the session's workspace could not be reached.
-fn workspace_error(error: super::files::Unreachable, session_id: &str) -> ApiError {
-    use super::files::Unreachable;
-    match error {
-        Unreachable::NotRunning => ApiError(
-            StatusCode::CONFLICT,
-            "sandbox_not_running",
-            "the session's sandbox is suspended and is not woken to read a diff; send the session a message to start it again",
-        ),
-        Unreachable::Failed(cause) => {
-            tracing::warn!(%session_id, %cause, "could not reach the session's workspace");
-            ApiError(
-                StatusCode::BAD_GATEWAY,
-                "sandbox_error",
-                "could not reach the session's sandbox",
-            )
-        }
-    }
-}
-
-/// The files git reported, the last marked `truncated` when git's output hit the sandbox's cap, or
-/// why there are none.
-fn workspace_diff(
-    diff: crate::coding::files::GitDiff,
-) -> ApiResult<Vec<crate::coding::args::FileDiff>> {
-    use crate::coding::files::GitDiff;
-    match diff {
-        GitDiff::Patch { patch, truncated } => {
-            let mut files = crate::coding::args::parse_patch(&patch);
-            if truncated && let Some(last) = files.last_mut() {
-                last.truncated = Some(true);
-            }
-            Ok(files)
-        }
-        GitDiff::NoRepo => Err(ApiError(
-            StatusCode::CONFLICT,
-            "no_git_repo",
-            "the workspace is not a git repository, so there is no diff",
-        )),
-        GitDiff::Unavailable => Err(ApiError(
-            StatusCode::BAD_GATEWAY,
-            "sandbox_error",
-            "the session's sandbox could not diff its workspace",
-        )),
-    }
-}
-
-/// The route's answer. The workspace holds the real text; what leaves the server is masked.
-fn tool_diff_body(
-    tool_id: &str,
-    row: &SessionRow,
-    files: Vec<crate::coding::args::FileDiff>,
-) -> serde_json::Value {
-    json!({
-        "tool_id": tool_id,
-        "basis": "workspace",
-        "as_of": Utc::now(),
-        "turn_running": turn_running(row),
-        "files": crate::coding::args::mask_files(&files),
-    })
-}
-
-/// Whether a turn (not the start of the sandbox) holds the session: its lease is live.
-fn turn_running(row: &SessionRow) -> bool {
-    row.turn_owner.is_some()
-        && !super::start::is_starting(row)
-        && row.lease_expires_at.is_some_and(|until| until > Utc::now())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Suspend the session's sandbox. A session with no sandbox, or one parked whose sandbox the
 /// provider agrees is not running, has nothing to do (204), unless a turn is mid-start (409). A session a turn is using is `409`:
 /// the claim is fenced on the turn counter, so a turn that starts meanwhile wins. A session
 /// already being suspended is `202` while that claim's deadline holds; once it has lapsed the
-/// claim is taken over and finished. A session whose sandbox is still starting is suspended once
-/// the start ends (`start::wait_out`).
+/// claim is taken over and finished.
 async fn suspend_session(
     State(state): State<AppState>,
     claims: Claims,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let (row, _) = owned_session(&state, &claims, &id).await?;
-    let row = super::start::wait_out(&state, row)
-        .await
-        .map_err(|e| ApiError::internal("get harness session", e))?
-        .ok_or(ApiError::NOT_FOUND)?;
     if let Some(done) = nothing_to_suspend(&row) {
         return Ok(done);
     }
@@ -1067,153 +552,6 @@ mod tests {
             code(valid_repo(Some(&long), &hosts())),
             Some("invalid_repo")
         );
-    }
-
-    fn session_row(turn_owner: Option<&str>, turn: Option<&str>, lease_in_secs: i64) -> SessionRow {
-        SessionRow {
-            session_id: "s".into(),
-            user_id: Uuid::nil(),
-            agent_id: None,
-            acp_session_id: None,
-            runtime_handle: None,
-            runtime_state: "running".into(),
-            volume_ref: None,
-            turn_owner: turn_owner.map(Into::into),
-            lease_expires_at: Some(Utc::now() + chrono::Duration::seconds(lease_in_secs)),
-            turn_fence: 1,
-            last_turn_at: None,
-            active_turn_id: turn.map(Into::into),
-            sandbox_ref: None,
-            suspended_at: None,
-            workspace_repo: None,
-            pending_permission: None,
-            desired_mode: None,
-            current_agent_mode_id: None,
-            available_modes: None,
-            ask_posture: false,
-            sandbox_posture: None,
-            created_at: Utc::now(),
-        }
-    }
-
-    #[test]
-    fn a_turn_is_running_only_while_its_lease_is_live_and_a_start_is_not_a_turn() {
-        assert!(turn_running(&session_row(Some("r"), Some("task-1"), 30)));
-        assert!(
-            !turn_running(&session_row(Some("r"), Some("task-1"), -30)),
-            "a dead replica's lease"
-        );
-        assert!(
-            !turn_running(&session_row(Some("r"), Some("start:abc"), 30)),
-            "the sandbox starting"
-        );
-        assert!(
-            !turn_running(&session_row(None, None, 30)),
-            "nobody holds it"
-        );
-    }
-
-    #[test]
-    fn git_answers_become_files_or_the_error_that_says_why_there_are_none() {
-        use crate::coding::files::GitDiff;
-        let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\n-x\n+y\n\
-                     diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1,1 +1,1 @@\n-x\n+y\n";
-        let files = workspace_diff(GitDiff::Patch {
-            patch: patch.into(),
-            truncated: true,
-        })
-        .ok()
-        .unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].truncated, None);
-        assert_eq!(
-            files[1].truncated,
-            Some(true),
-            "git's own cut is the last file's"
-        );
-        assert!(
-            files.iter().all(|f| f.full_url.is_none()),
-            "this is all there is"
-        );
-        assert_eq!(
-            workspace_diff(GitDiff::NoRepo).err().map(|e| (e.0, e.1)),
-            Some((StatusCode::CONFLICT, "no_git_repo"))
-        );
-        assert_eq!(
-            workspace_diff(GitDiff::Unavailable)
-                .err()
-                .map(|e| (e.0, e.1)),
-            Some((StatusCode::BAD_GATEWAY, "sandbox_error"))
-        );
-    }
-
-    #[test]
-    fn the_answer_is_masked_and_names_its_basis() {
-        let patch = "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1,1 +1,2 @@\n HOST=x\n+API_KEY=sk-proj-AbCdEfGhIjKlMnOpQrStUvWx\n".to_owned();
-        let files = crate::coding::args::parse_patch(&patch);
-        let body = tool_diff_body("toolu_9", &session_row(None, None, 30), files);
-        assert_eq!(body["tool_id"], "toolu_9");
-        assert_eq!(body["basis"], "workspace");
-        assert_eq!(body["turn_running"], false);
-        let text = body.to_string();
-        assert!(
-            !text.contains("AbCdEf") && text.contains("API_KEY=••••"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_suspended_sandbox_says_to_send_a_message_and_is_not_a_failure() {
-        use super::super::files::Unreachable;
-        let err = workspace_error(Unreachable::NotRunning, "s");
-        assert_eq!(
-            (err.0, err.1),
-            (StatusCode::CONFLICT, "sandbox_not_running")
-        );
-        assert!(err.2.contains("send the session a message"));
-        let err = workspace_error(Unreachable::Failed("boom: secret detail".into()), "s");
-        assert_eq!((err.0, err.1), (StatusCode::BAD_GATEWAY, "sandbox_error"));
-        assert!(
-            !err.2.contains("secret detail"),
-            "the cause is logged, not echoed"
-        );
-    }
-
-    #[test]
-    fn a_cut_diffs_link_is_a_request_this_route_reads_back_to_the_same_files() {
-        use crate::coding::args::{AcpDiff, DiffLink, bounded, whole_file};
-        let mut file = whole_file(&AcpDiff {
-            path: "/workspace/src/a b&c=d.rs".into(),
-            old_text: None,
-            new_text: "x\n".repeat(100_000),
-        });
-        file.old_path = Some("/workspace/old é.rs".into());
-        let link = DiffLink {
-            session_id: "sess/1 x",
-            tool_id: "toolu 01/a",
-        };
-        let url = bounded(&[file], Some(link))[0]
-            .full_url
-            .clone()
-            .expect("a cut file links to its whole diff");
-
-        let uri: axum::http::Uri = url.parse().expect("a valid request target");
-        let segments: Vec<&str> = uri.path().split('/').collect();
-        assert_eq!(segments[..3], ["", "api", "sessions"], "{url}");
-        assert_eq!((segments[4], segments[6]), ("tools", "diff"), "{url}");
-        let decoded = |s: &str| {
-            percent_encoding::percent_decode_str(s)
-                .decode_utf8()
-                .unwrap()
-                .into_owned()
-        };
-        assert_eq!(decoded(segments[3]), "sess/1 x");
-        assert_eq!(decoded(segments[5]), "toolu 01/a");
-        let params = axum::extract::Query::<DiffParams>::try_from_uri(&uri)
-            .expect("the query is one this route reads")
-            .0;
-        assert_eq!(params.path.as_deref(), Some("/workspace/src/a b&c=d.rs"));
-        assert_eq!(params.old_path.as_deref(), Some("/workspace/old é.rs"));
     }
 
     #[test]

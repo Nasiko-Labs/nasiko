@@ -184,15 +184,6 @@ impl EventStore {
         }
     }
 
-    /// A connection of its own, outside the pool, for the tiering lock: the lock pins its session
-    /// for the whole locked run, while the run's own queries go through the pool. Held on a pooled
-    /// connection, it took one away from requests for that long, and a small pool (one connection
-    /// in tests) left the run waiting on itself and requests timing out behind it.
-    async fn tiering_lock_connection(&self) -> Result<sqlx::PgConnection> {
-        use sqlx::Connection as _;
-        Ok(sqlx::PgConnection::connect_with(&self.db.connect_options()).await?)
-    }
-
     /// Tiering stops at `hold`'s read position as well as the age window.
     pub fn with_hold(mut self, hold: Arc<dyn TieringHold>) -> Self {
         self.hold = hold;
@@ -252,10 +243,10 @@ impl EventStore {
     /// One locked run: recover unfinished batches, then tier everything past the cutoff.
     /// `None` when another replica holds the lock.
     pub async fn run_once(&self, now: DateTime<Utc>) -> Result<Option<TierReport>> {
-        let mut lock_conn = self.tiering_lock_connection().await?;
+        let mut lock_conn = self.db.acquire().await?;
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(TIERING_LOCK)
-            .fetch_one(&mut lock_conn)
+            .fetch_one(&mut *lock_conn)
             .await?;
         if !got {
             return Ok(None);
@@ -263,7 +254,7 @@ impl EventStore {
         let res = self.run_locked(now).await;
         sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(TIERING_LOCK)
-            .execute(&mut lock_conn)
+            .execute(&mut *lock_conn)
             .await?;
         res.map(Some)
     }
@@ -274,10 +265,10 @@ impl EventStore {
     /// Settles crashed batches first, as erasure needs. `None` when another replica
     /// holds the lock.
     pub async fn retry_pending_erasures(&self) -> Result<Option<usize>> {
-        let mut lock_conn = self.tiering_lock_connection().await?;
+        let mut lock_conn = self.db.acquire().await?;
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(TIERING_LOCK)
-            .fetch_one(&mut lock_conn)
+            .fetch_one(&mut *lock_conn)
             .await?;
         if !got {
             return Ok(None);
@@ -289,7 +280,7 @@ impl EventStore {
         .await;
         sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(TIERING_LOCK)
-            .execute(&mut lock_conn)
+            .execute(&mut *lock_conn)
             .await?;
         res.map(Some)
     }
@@ -321,10 +312,10 @@ impl EventStore {
     /// under the tiering lock, so it never races a tiering append.
     /// `None` when another replica holds the lock.
     pub async fn maintain(&self, grace: TimeDelta) -> Result<Option<()>> {
-        let mut lock_conn = self.tiering_lock_connection().await?;
+        let mut lock_conn = self.db.acquire().await?;
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(TIERING_LOCK)
-            .fetch_one(&mut lock_conn)
+            .fetch_one(&mut *lock_conn)
             .await?;
         if !got {
             return Ok(None);
@@ -332,7 +323,7 @@ impl EventStore {
         let res = self.purge(grace).await;
         sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(TIERING_LOCK)
-            .execute(&mut lock_conn)
+            .execute(&mut *lock_conn)
             .await?;
         res.map(Some)
     }
@@ -731,20 +722,8 @@ impl EventStore {
         if hot.is_some() {
             return Ok(hot);
         }
-        // Tiering never deletes a flow's row: it slims it and sets `tiered_at` once the cold
-        // copy is committed (`finish_flows_batch`). A flow with no such row has no cold copy,
-        // so the cold store isn't asked (NAS-1917).
-        let tiered: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM flows WHERE flow_id = $1 AND tiered_at IS NOT NULL)",
-        )
-        .bind(flow_id)
-        .fetch_one(&self.db)
-        .await?;
-        if !tiered {
-            return Ok(None);
-        }
         let filter = format!("flow_id = {}", cold::lit(flow_id));
-        let cold = hot_only_on_error(flows::TABLE, self.cold_flows(&filter).await);
+        let cold = self.cold_flows(&filter).await?;
         Ok(cold.into_iter().next())
     }
 
@@ -759,20 +738,8 @@ impl EventStore {
         .fetch_all(&self.db)
         .await?;
 
-        // Only a session with a tiered flow has anything in the cold store (see `load_flow`).
-        // Asking anyway costs an object-store round trip per view, and before the first flow is
-        // tiered the dataset doesn't exist and Lance logs every attempt as an error.
-        let any_tiered: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM flows WHERE session_id = $1 AND tiered_at IS NOT NULL)",
-        )
-        .bind(session_id)
-        .fetch_one(&self.db)
-        .await?;
-        if !any_tiered {
-            return Ok(hot);
-        }
         let filter = format!("session_id = {}", cold::lit(session_id));
-        let cold = hot_only_on_error(flows::TABLE, self.cold_flows(&filter).await);
+        let cold = self.cold_flows(&filter).await?;
         Ok(flows::merge(hot, cold))
     }
 
@@ -797,8 +764,11 @@ impl EventStore {
             let ids: Vec<String> = flow_ids.iter().map(|i| cold::lit(i)).collect();
             filter = format!("{filter} OR trace_id IN ({})", ids.join(", "));
         }
-        let cold = hot_only_on_error(trace_usage::TABLE, self.cold_trace_usage(&filter).await);
-        Ok(trace_usage::merge(hot, cold))
+        let mut cold_rows = Vec::new();
+        for b in cold::scan(&self.uri(trace_usage::TABLE), &filter).await? {
+            cold_rows.extend(trace_usage::from_record_batch(&b)?);
+        }
+        Ok(trace_usage::merge(hot, cold_rows))
     }
 
     /// One trace's `trace_usage` rows, hot Postgres merged with cold Lance.
@@ -811,17 +781,11 @@ impl EventStore {
         .fetch_all(&self.db)
         .await?;
         let filter = format!("trace_id = {}", cold::lit(trace_id));
-        let cold = hot_only_on_error(trace_usage::TABLE, self.cold_trace_usage(&filter).await);
-        Ok(trace_usage::merge(hot, cold))
-    }
-
-    /// Reads cold `trace_usage` rows matching a Lance filter.
-    async fn cold_trace_usage(&self, filter: &str) -> Result<Vec<TraceUsageRow>> {
-        let mut out = Vec::new();
-        for b in cold::scan(&self.uri(trace_usage::TABLE), filter).await? {
-            out.extend(trace_usage::from_record_batch(&b)?);
+        let mut cold_rows = Vec::new();
+        for b in cold::scan(&self.uri(trace_usage::TABLE), &filter).await? {
+            cold_rows.extend(trace_usage::from_record_batch(&b)?);
         }
-        Ok(out)
+        Ok(trace_usage::merge(hot, cold_rows))
     }
 
     /// Settles one `writing` `tool_calls` batch left by a crash.
@@ -1970,10 +1934,10 @@ impl EventStore {
     /// (still pending). Idempotent.
     pub async fn erase_user(&self, user_id: Uuid) -> Result<bool> {
         self.request_erasure(user_id).await?;
-        let mut lock_conn = self.tiering_lock_connection().await?;
+        let mut lock_conn = self.db.acquire().await?;
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(TIERING_LOCK)
-            .fetch_one(&mut lock_conn)
+            .fetch_one(&mut *lock_conn)
             .await?;
         if !got {
             return Ok(false);
@@ -1981,7 +1945,7 @@ impl EventStore {
         let res: Result<()> = self.erase_locked(user_id).await;
         sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(TIERING_LOCK)
-            .execute(&mut lock_conn)
+            .execute(&mut *lock_conn)
             .await?;
         res.map(|()| true)
     }
@@ -2255,17 +2219,6 @@ fn ts_lit(t: DateTime<Utc>) -> String {
     format!("TIMESTAMP '{}'", t.format("%Y-%m-%d %H:%M:%S%.6f"))
 }
 
-/// The cold half of a hot + cold read. An unreachable cold tier (a bucket the server lost access
-/// to, a storage outage) is logged and read as empty, so the hot rows still answer: failing the
-/// read instead turns every session and trace drill-down into a 500. Tiering keeps failing loudly.
-fn hot_only_on_error<T>(table: &str, cold: Result<Vec<T>>) -> Vec<T> {
-    cold.unwrap_or_else(|error| {
-        tracing::warn!(target: "nasiko::tiering", table, error = %format!("{error:#}"),
-            "cold tier unreadable; answering from hot rows only");
-        Vec::new()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2306,13 +2259,6 @@ mod tests {
         let hits: Vec<u32> = (1..=15).filter(|r| is_maintenance_run(*r, 7)).collect();
         assert_eq!(hits, [7, 14]);
         assert!(!is_maintenance_run(7, 0));
-    }
-
-    #[test]
-    fn unreadable_cold_tier_reads_as_empty() {
-        let failed: Result<Vec<u8>> = Err(anyhow::anyhow!("403 Forbidden"));
-        assert!(hot_only_on_error(flows::TABLE, failed).is_empty());
-        assert_eq!(hot_only_on_error(flows::TABLE, Ok(vec![1, 2])), [1, 2]);
     }
 
     #[test]

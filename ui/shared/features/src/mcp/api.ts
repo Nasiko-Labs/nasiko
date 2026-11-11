@@ -12,13 +12,14 @@ import {
 } from '@tanstack/react-query'
 import { createLimiter } from '@nasiko/features/observability/limiter'
 import { apiData, apiFetch, withQuery } from '@nasiko/data-access/client'
-import { isBuilding, rulesWith } from './logic'
+import { isAlwaysOn, isBuilding, rulesWith } from './logic'
 import {
   agentConnectorsSchema,
   agentToolsSchema,
   authorizeSchema,
   buildLogsSchema,
   buildStatusSchema,
+  callerConnectionsSchema,
   connectOutcomeSchema,
   connectorDetailSchema,
   connectorListSchema,
@@ -40,6 +41,7 @@ import {
   type Authorize,
   type BuildLogs,
   type BuildState,
+  type CallerConnections,
   type ConnectorDetail,
   type ConnectorList,
   type Consumers,
@@ -196,6 +198,10 @@ export const useBuildLogs = (id: string, enabled: boolean, poll: boolean) =>
     select: (r) => r.data,
   })
 
+// Every reader (the MCP tab, the server's Agents tab, the hub's Tools card) sees an always-on server as enabled.
+const withAlwaysOn = (r: AgentConnectors) =>
+  r.connectors.map((c) => ({ ...c, enabled: c.enabled || isAlwaysOn(c), alwaysOn: isAlwaysOn(c) }))
+
 export const useAgentConnectors = (agentId: string, enabled: boolean) =>
   useQuery({
     queryKey: mcpKeys.agent(agentId),
@@ -203,6 +209,19 @@ export const useAgentConnectors = (agentId: string, enabled: boolean) =>
       apiData<AgentConnectors>(`${A(agentId)}/connectors`, {
         signal,
         schema: agentConnectorsSchema,
+      }),
+    enabled,
+    select: withAlwaysOn,
+  })
+
+/** The agent's servers with where the viewer stands — for someone the agent is shared with. */
+export const useMyConnections = (agentId: string, enabled: boolean) =>
+  useQuery({
+    queryKey: [...mcpKeys.agent(agentId), 'mine'] as const,
+    queryFn: ({ signal }) =>
+      apiData<CallerConnections>(`${A(agentId)}/my-connections`, {
+        signal,
+        schema: callerConnectionsSchema,
       }),
     enabled,
     select: (r) => r.connectors,
@@ -297,7 +316,7 @@ export function useRegister() {
   const qc = useQueryClient()
   return useMutation({
     gcTime: 0,
-    mutationFn: (body: Record<string, string>) =>
+    mutationFn: (body: Record<string, string | boolean>) =>
       apiData<ConnectorDto>('/api/mcp/connectors', {
         ...json('POST', body),
         schema: connectorDtoSchema,
@@ -338,7 +357,7 @@ export function useUpload() {
 export function useUpdateConnector(id: string) {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (patch: Record<string, string | boolean>) =>
+    mutationFn: (patch: Record<string, string | boolean | null>) =>
       apiData<ConnectorDto>(C(id), { ...json('PATCH', patch), schema: connectorDtoSchema }),
     onSuccess: () => refreshAll(qc),
   })

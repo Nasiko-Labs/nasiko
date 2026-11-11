@@ -20,6 +20,7 @@ export const HARNESS_MOCK_VARIANTS = [
   'usage-500',
   'all-unpriced',
   'no-activity',
+  'no-harnesses',
   'no-spend',
   'server-down',
   'logout-unavailable',
@@ -60,7 +61,9 @@ export const HARNESS_MOCK_VARIANTS = [
   'home-budgets-absent',
   'overview-absent',
   'overview-quiet',
+  'overview-bare',
   'village-unlimited',
+  'try-run',
   // Chat page variants (v1c DX1); harmless here, listed so the lists stay equal.
   'no-agents',
   'many-chats',

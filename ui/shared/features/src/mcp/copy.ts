@@ -3,7 +3,7 @@
  * mcp-detail-page.js and the agent page's MCP section say it, except where the legacy wording didn't fit the new layout.
  */
 import { ApiError, isTimeoutError } from '@nasiko/data-access/client'
-import type { ServerStatus } from './logic'
+import type { SendResource, ServerStatus } from './logic'
 import type { Tab, View } from './search'
 import type { AuthType, Stance } from './types'
 
@@ -22,6 +22,13 @@ export const AUTH_OPTION: Record<AuthType, string> = {
   basic: 'Basic auth',
   oauth2: 'OAuth 2.1',
   url_param: 'URL parameter',
+}
+
+/** The resource-parameter select's options (`oauth_send_resource`: null, true, false). */
+export const SEND_RESOURCE_OPTION: Record<SendResource, string> = {
+  auto: 'Automatic',
+  always: 'Always',
+  never: 'Never',
 }
 
 export const STATUS_LABEL: Record<ServerStatus, string> = {
@@ -139,7 +146,18 @@ export const copy = {
       label: 'OAuth client ID',
       hint: 'Leave blank if the server supports automatic client registration (DCR).',
     },
-    oauth_client_secret: { label: 'OAuth client secret' },
+    oauth_client_secret: {
+      label: 'OAuth client secret',
+      hint: 'Only for confidential clients. Public clients need just the client ID.',
+    },
+    oauth_scopes: {
+      label: 'OAuth scopes',
+      hint: 'Optional. Space separated. Leave blank to use the scopes the server advertises. offline_access is added when the server offers it, so the connection can refresh.',
+    },
+    oauth_send_resource: {
+      label: 'Resource parameter',
+      hint: 'RFC 8707 resource indicator. Choose Never for Entra ID behind a proxy.',
+    },
     url_param_name: { label: 'URL parameter name', placeholder: 'api_key' },
     description: { label: 'Description', placeholder: "What this server's tools do" },
   },
@@ -267,6 +285,7 @@ export const copy = {
   disable: (name: string) => `Disable ${name}`,
   expand: (name: string) => `Show tools for ${name}`,
   collapse: (name: string) => `Hide tools for ${name}`,
+  filterToolsOf: (name: string) => `Filter tools for ${name}`,
   summaryDisabled: 'Disabled',
   enabled: 'Enabled',
   summaryNoTools: 'No tools synced yet',
@@ -277,10 +296,24 @@ export const copy = {
   viewServer: 'View server',
   viewLogs: 'View build logs',
   disabledNote: 'This server is disabled for this agent. Tool rules apply once it is re-enabled.',
+  alwaysOn: 'Always on',
+  alwaysOnNote:
+    'The platform turns this server on for every agent, so it can’t be switched off. Its tools still follow the rules below.',
   noToolsYet: 'This server exposes no tools yet.',
   stanceFor: (tool: string) => `Tool access for ${tool}`,
   toolsFailed: "Couldn't load this server's tools",
   agentFailed: "Couldn't load this agent's MCP servers",
+
+  // The MCP tab for someone the agent is shared with
+  sharedMcpSub:
+    "This agent's tools run on your own connections, never its owner's. Connect each server it uses to let it call that server's tools for you.",
+  noSharedServers: 'This agent uses no MCP servers.',
+  callerReady: 'Ready',
+  callerConnected: 'Connected as you',
+  callerNeedsConnection: 'Connect your account',
+  callerNotShared: 'Not shared with you',
+  callerNotSharedNote:
+    "Ask the agent's owner to share this server with you, then connect your own account.",
   accessFailed: (reason: string) => `Couldn't update access: ${reason}`,
   ruleFailed: (reason: string) => `Couldn't save the tool rule: ${reason}`,
 

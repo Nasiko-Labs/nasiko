@@ -21,6 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::process::Child;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -29,7 +30,6 @@ use crate::child::{self, Shutdown, Signalled, SpawnedChild, StdoutEnd};
 use crate::control::{self, child_state};
 use crate::handshake::{Handshake, Launch, Mode, NO_COMMAND_MESSAGE};
 use crate::procstats::Sampler;
-use crate::reaper::OwnChild;
 
 const CLOSE_SERVICE_RESTART: u16 = 1012;
 const CLOSE_UNSUPPORTED_DATA: u16 = 1003;
@@ -407,16 +407,13 @@ fn initialize_request(text: &str) -> Option<Value> {
     frame.get("id").cloned()
 }
 
-/// Builds the router: `/healthz`, `/acp`, `POST /control/restart`, the control routes and the
-/// workspace reads (`/control/file`, `/control/git-diff`).
+/// Builds the router: `/healthz`, `/acp`, `POST /control/restart` and the control routes.
 fn router(relay: Arc<Relay>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/acp", get(acp_upgrade))
         .route("/control/restart", post(restart_child))
         .merge(control::routes())
-        .merge(crate::inspect::routes())
-        .merge(crate::terminal::routes())
         .with_state(relay)
 }
 
@@ -662,7 +659,7 @@ enum Event {
 
 /// A running harness child and the task reading its stdout.
 struct Live {
-    process: OwnChild,
+    process: Child,
     reader: JoinHandle<StdoutEnd>,
     /// How many children the shim has started, this one included.
     generation: u64,
@@ -861,8 +858,7 @@ pub async fn run(config: Config, bound: Option<oneshot::Sender<SocketAddr>>) -> 
             let Some((started, wake)) =
                 start_when_configured(&relay, &mut shutdown, &mut restarts).await
             else {
-                let code = finish(&relay, None, Stop::Signalled(Signalled::Int)).await;
-                return Ok(leave(code).await);
+                return Ok(finish(&relay, None, Stop::Signalled(Signalled::Int)).await);
             };
             let settled = settle(&relay, mode, started)?;
             answer(wake.ack, &settled);
@@ -887,22 +883,15 @@ pub async fn run(config: Config, bound: Option<oneshot::Sender<SocketAddr>>) -> 
                 running.reader.abort();
                 let child_gone = matches!(stop, Stop::ChildExited(_) | Stop::StdoutClosed);
                 if mode == Mode::Env || !child_gone {
-                    return Ok(leave(code).await);
+                    return Ok(code);
                 }
             }
         }
     }
 }
 
-/// The last step before the shim exits with `code`: stops whatever the session left running in
-/// its tree (a backgrounded job, a daemonized server), so nothing outlives the session.
-async fn leave(code: i32) -> i32 {
-    crate::reaper::stop_tree(crate::reaper::TREE_STOP_GRACE).await;
-    code
-}
-
 /// Winds down for `stop`: tells the client why, and returns the exit code.
-async fn finish(relay: &Relay, process: Option<&mut OwnChild>, stop: Stop) -> i32 {
+async fn finish(relay: &Relay, process: Option<&mut Child>, stop: Stop) -> i32 {
     let (code, close, reason) = match stop {
         Stop::ChildExited(status) => {
             tracing::info!(%status, "harness exited");

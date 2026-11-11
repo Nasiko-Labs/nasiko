@@ -313,7 +313,7 @@ enum MetadataSource {
 
 /// An authorization server's metadata, already checked to name both
 /// endpoints the flow cannot run without.
-struct AuthorizationServerMetadata {
+pub struct AuthorizationServerMetadata {
     authorization_endpoint: String,
     token_endpoint: String,
     document: Value,
@@ -415,8 +415,21 @@ pub async fn discover_authorization(
     http: &reqwest::Client,
     mcp_url: &str,
 ) -> Result<DiscoveredAuthorization> {
-    let challenge = fetch_auth_challenge(http, mcp_url).await?;
-    let resource_metadata = fetch_resource_metadata_for(http, mcp_url, &challenge).await?;
+    let (challenge, open_status) = match fetch_auth_challenge(http, mcp_url).await? {
+        AuthProbe::Challenge(header) => (header, None),
+        AuthProbe::Open(status) => (String::new(), Some(status)),
+    };
+    let resource_metadata = match fetch_resource_metadata_for(http, mcp_url, &challenge).await {
+        Ok(document) => document,
+        Err(no_resource_metadata) => {
+            // A server that answered without a 401 and also publishes no OAuth metadata is
+            // not an OAuth server; say so in words the caller can act on.
+            let not_oauth = open_status.map(not_an_oauth_server);
+            return discover_from_origin(http, mcp_url, &challenge)
+                .await
+                .ok_or_else(|| not_oauth.unwrap_or(no_resource_metadata));
+        }
+    };
     let issuer = first_authorization_server(&resource_metadata).ok_or_else(|| {
         McpError::Oauth("no authorization_servers in resource metadata document".to_string())
     })?;
@@ -432,12 +445,85 @@ pub async fn discover_authorization(
         scope: requested_scope(&challenge, &resource_metadata, &server_metadata.document),
         resource: requested_resource(mcp_url, server_metadata.source),
     };
-    Ok(DiscoveredAuthorization {
+    Ok(discovered_from(server_metadata, requested_access))
+}
+
+fn discovered_from(
+    server_metadata: AuthorizationServerMetadata,
+    requested_access: RequestedAccess,
+) -> DiscoveredAuthorization {
+    DiscoveredAuthorization {
         registration_endpoint: first_str(&server_metadata.document, &["registration_endpoint"]),
         authorization_endpoint: server_metadata.authorization_endpoint,
         token_endpoint: server_metadata.token_endpoint,
         requested_access,
-    })
+    }
+}
+
+/// The MCP server's own origin as its authorization server, for a server that
+/// names no usable resource metadata but publishes authorization server
+/// metadata itself (Entra ID behind Azure API Management). `None` when the
+/// origin publishes none either.
+async fn discover_from_origin(
+    http: &reqwest::Client,
+    mcp_url: &str,
+    challenge: &str,
+) -> Option<DiscoveredAuthorization> {
+    let server_metadata = fetch_origin_authorization_server_metadata(http, mcp_url).await?;
+    let document = &server_metadata.document;
+    let scope = match authorization_server_host(mcp_url, document) {
+        // The MCP 2025-03-26 spec's clients send no scope unless the
+        // challenge names one: a self-hosted server's `scopes_supported` lists
+        // everything it can issue, not what this resource needs, and asking
+        // for all of it can be rejected as invalid_scope or over-grant consent.
+        AuthorizationServerHost::McpServer => {
+            challenge_scope(challenge).map(|scope| with_offline_access(scope, document))
+        }
+        // A proxy publishing a third-party IdP's metadata (Entra ID behind
+        // APIM): such IdPs reject a scope-less request, so fall back to the
+        // advertised scopes.
+        AuthorizationServerHost::ProxiedIdentityProvider => {
+            requested_scope(challenge, document, document)
+        }
+    };
+    // No resource metadata means no published resource identifier to assert,
+    // the 2025-03-26 spec had no resource indicator at all, and the live
+    // proxied case (Entra ID behind APIM) rejects one.
+    let requested_access = RequestedAccess {
+        scope,
+        resource: None,
+    };
+    Some(discovered_from(server_metadata, requested_access))
+}
+
+/// Who issues tokens for metadata read from the MCP server's own origin.
+enum AuthorizationServerHost {
+    /// The document's `issuer` is the MCP server's origin, or names none.
+    McpServer,
+    /// The `issuer` is another origin: the server fronts a third-party IdP.
+    ProxiedIdentityProvider,
+}
+
+fn authorization_server_host(mcp_url: &str, metadata: &Value) -> AuthorizationServerHost {
+    let issuer_origin = first_str(metadata, &["issuer"])
+        .and_then(|issuer| origin_and_path(&issuer))
+        .map(|(origin, _)| origin);
+    let mcp_origin = origin_and_path(mcp_url).map(|(origin, _)| origin);
+    match issuer_origin {
+        Some(issuer_origin) if Some(&issuer_origin) != mcp_origin.as_ref() => {
+            AuthorizationServerHost::ProxiedIdentityProvider
+        }
+        _ => AuthorizationServerHost::McpServer,
+    }
+}
+
+/// Authorization server metadata published at the MCP server's own origin.
+pub async fn fetch_origin_authorization_server_metadata(
+    http: &reqwest::Client,
+    mcp_url: &str,
+) -> Option<AuthorizationServerMetadata> {
+    let (origin, _) = origin_and_path(mcp_url)?;
+    fetch_authorization_server_metadata(http, &origin).await
 }
 
 /// Build the authorization URL the user opens in their browser. Parameters
@@ -594,6 +680,7 @@ pub async fn begin_authorization(
     let discovery = discover_authorization(&state.guarded_http_client, &server_url).await;
     let (connector, requested_access) = if connector.oauth_configured() {
         let requested_access = requested_access_or_fallback(discovery, &connector, &server_url);
+        let requested_access = apply_connector_overrides(requested_access, &connector, &server_url);
         (connector, requested_access)
     } else {
         let discovery = discovery?;
@@ -605,7 +692,9 @@ pub async fn begin_authorization(
             pre_client_id.as_deref(),
         )
         .await?;
-        (connector, discovery.requested_access)
+        let requested_access =
+            apply_connector_overrides(discovery.requested_access, &connector, &server_url);
+        (connector, requested_access)
     };
 
     let (Some(auth_endpoint), Some(client_id)) = (
@@ -647,6 +736,40 @@ fn requested_access_or_fallback(
             );
             RequestedAccess::without_scope(server_url)
         }
+    }
+}
+
+/// The owner's per-connector overrides beat discovery: identity providers
+/// behind proxies (Entra ID behind API Management) cannot be classified from
+/// metadata alone. An explicit scope replaces the discovered one, but keeps
+/// `offline_access` when discovery wanted it, so the grant stays refreshable.
+fn apply_connector_overrides(
+    requested: RequestedAccess,
+    connector: &McpConnector,
+    server_url: &str,
+) -> RequestedAccess {
+    let scope = match connector.oauth_scopes.as_deref().map(str::trim) {
+        Some(scopes) if !scopes.is_empty() => Some(keep_offline_access(scopes, &requested.scope)),
+        _ => requested.scope,
+    };
+    let resource = match connector.oauth_send_resource {
+        Some(true) => Some(server_url.to_string()),
+        Some(false) => None,
+        None => requested.resource,
+    };
+    RequestedAccess { scope, resource }
+}
+
+/// `scopes`, plus `offline_access` when the discovered scope carried it and
+/// `scopes` does not.
+fn keep_offline_access(scopes: &str, discovered: &Option<String>) -> String {
+    let has_offline_access =
+        |scope: &str| scope.split_whitespace().any(|s| s == OFFLINE_ACCESS_SCOPE);
+    let discovery_wanted_it = discovered.as_deref().is_some_and(has_offline_access);
+    if discovery_wanted_it && !has_offline_access(scopes) {
+        format!("{scopes} {OFFLINE_ACCESS_SCOPE}")
+    } else {
+        scopes.to_string()
     }
 }
 
@@ -834,8 +957,6 @@ pub async fn handle_callback(
         repo::set_connector_setup_status(&state.db, connector.id, status, status_error.as_deref())
             .await;
     if outcome.verified {
-        crate::connect::grant_user_agents_access(&state.db, oauth_state.user_id, connector.id)
-            .await;
         // The credential now works — resolve any hitl_requests rows that were
         // waiting on exactly this fix so MCP's dispatcher (already running)
         // nudges every paused conversation to retry. A plain function call,
@@ -883,17 +1004,51 @@ pub async fn handle_callback(
     CallbackOutcome::ClosePopup(safe_dest)
 }
 
-/// Check whether the authorization server for an OAuth-protected resource
-/// advertises a `registration_endpoint` (RFC 7591 DCR). Used by the probe
-/// endpoint so the frontend can decide whether to show client-credential fields.
-pub async fn as_supports_dcr(http: &reqwest::Client, resource_metadata: &Value) -> bool {
-    let Some(issuer) = first_authorization_server(resource_metadata) else {
-        return false;
-    };
-    fetch_authorization_server_metadata(http, issuer)
-        .await
-        .and_then(|metadata| first_str(&metadata.document, &["registration_endpoint"]))
-        .is_some_and(|endpoint| !endpoint.is_empty())
+/// What the probe learns about an authorization server's client onboarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientOnboarding {
+    /// RFC 7591: the server advertises a `registration_endpoint`.
+    pub supports_dcr: bool,
+    /// Whether `token_endpoint_auth_methods_supported` contains `none`
+    /// (public clients: PKCE, no secret); `None` when the document is silent.
+    pub public_client: Option<bool>,
+}
+
+impl ClientOnboarding {
+    pub fn from_metadata(metadata: &AuthorizationServerMetadata) -> Self {
+        let document = &metadata.document;
+        let public_client = document
+            .get("token_endpoint_auth_methods_supported")
+            .and_then(Value::as_array)
+            .map(|methods| methods.iter().any(|m| m.as_str() == Some("none")));
+        Self {
+            supports_dcr: first_str(document, &["registration_endpoint"])
+                .is_some_and(|endpoint| !endpoint.is_empty()),
+            public_client,
+        }
+    }
+}
+
+/// Client onboarding of the authorization server an OAuth-protected
+/// resource names, for the probe endpoint so the frontend can decide whether
+/// to show client-credential fields. `None` when it cannot be discovered.
+pub async fn as_client_onboarding(
+    http: &reqwest::Client,
+    resource_metadata: &Value,
+) -> Option<ClientOnboarding> {
+    let issuer = first_authorization_server(resource_metadata)?;
+    let metadata = fetch_authorization_server_metadata(http, issuer).await?;
+    Some(ClientOnboarding::from_metadata(&metadata))
+}
+
+/// Client onboarding of the MCP server's own origin, for servers that name no
+/// resource metadata (see [`discover_from_origin`]).
+pub async fn origin_client_onboarding(
+    http: &reqwest::Client,
+    mcp_url: &str,
+) -> Option<ClientOnboarding> {
+    let metadata = fetch_origin_authorization_server_metadata(http, mcp_url).await?;
+    Some(ClientOnboarding::from_metadata(&metadata))
 }
 
 /// RFC 9728 direct discovery: `GET /.well-known/oauth-protected-resource` at
@@ -938,7 +1093,7 @@ const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 /// POST a bare `initialize`. An OAuth-protected MCP server answers 401, and
 /// its `WWW-Authenticate` value (returned here) may name the resource
 /// metadata URL and the scope to request.
-async fn fetch_auth_challenge(http: &reqwest::Client, mcp_url: &str) -> Result<String> {
+async fn fetch_auth_challenge(http: &reqwest::Client, mcp_url: &str) -> Result<AuthProbe> {
     let probe = http
         .post(mcp_url)
         .timeout(DISCOVERY_TIMEOUT)
@@ -956,17 +1111,32 @@ async fn fetch_auth_challenge(http: &reqwest::Client, mcp_url: &str) -> Result<S
         .map_err(|e| McpError::Backend(format!("could not reach MCP server: {e}")))?;
 
     if probe.status() != reqwest::StatusCode::UNAUTHORIZED {
-        return Err(McpError::Oauth(format!(
-            "expected 401 from OAuth server, got {}. Try auth_type='none' or 'bearer'.",
-            probe.status().as_u16()
-        )));
+        return Ok(AuthProbe::Open(probe.status().as_u16()));
     }
-    Ok(probe
-        .headers()
-        .get(reqwest::header::WWW_AUTHENTICATE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string())
+    Ok(AuthProbe::Challenge(
+        probe
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string(),
+    ))
+}
+
+/// How a server answered an unauthenticated `initialize`.
+enum AuthProbe {
+    /// 401, with its `WWW-Authenticate` value.
+    Challenge(String),
+    /// Anything else. Servers that make authorization optional (exa, context7) answer 200 yet
+    /// publish OAuth metadata, so this is not yet a refusal.
+    Open(u16),
+}
+
+fn not_an_oauth_server(status: u16) -> McpError {
+    McpError::BadRequest(format!(
+        "expected 401 from OAuth server, got {status}, and it publishes no OAuth metadata. \
+         Try auth_type='none' or 'bearer'."
+    ))
 }
 
 /// The resource metadata document: from the URL the 401 challenge names,
@@ -1115,18 +1285,27 @@ fn requested_scope(
     resource_metadata: &Value,
     server_metadata: &Value,
 ) -> Option<String> {
-    let scope = auth_param(challenge, "scope")
-        .filter(|scope| !scope.trim().is_empty())
-        .or_else(|| {
-            let advertised = scopes_supported(resource_metadata);
-            (!advertised.is_empty()).then(|| advertised.join(" "))
-        })?;
+    let scope = challenge_scope(challenge).or_else(|| {
+        let advertised = scopes_supported(resource_metadata);
+        (!advertised.is_empty()).then(|| advertised.join(" "))
+    })?;
+    Some(with_offline_access(scope, server_metadata))
+}
+
+/// The scope the 401 challenge asks for, when it names one.
+fn challenge_scope(challenge: &str) -> Option<String> {
+    auth_param(challenge, "scope").filter(|scope| !scope.trim().is_empty())
+}
+
+/// `scope` plus `offline_access`, when the authorization server offers it and
+/// the scope does not already ask for it.
+fn with_offline_access(scope: String, server_metadata: &Value) -> String {
     let offline_access_offered = scopes_supported(server_metadata).contains(&OFFLINE_ACCESS_SCOPE);
     let offline_access_requested = scope.split_whitespace().any(|s| s == OFFLINE_ACCESS_SCOPE);
     if offline_access_offered && !offline_access_requested {
-        Some(format!("{scope} {OFFLINE_ACCESS_SCOPE}"))
+        format!("{scope} {OFFLINE_ACCESS_SCOPE}")
     } else {
-        Some(scope)
+        scope
     }
 }
 
@@ -1239,7 +1418,9 @@ mod tests {
     fn test_state() -> McpState {
         let db = sqlx::PgPool::connect_lazy("postgres://user:pass@127.0.0.1:1/db")
             .expect("lazy pool construction must not touch the network");
-        let redis = redis::Client::open("redis://127.0.0.1:1/").expect("lazy redis client");
+        let redis = nasiko_redis::SharedRedis::new(
+            redis::Client::open("redis://127.0.0.1:1/").expect("lazy redis client"),
+        );
         McpState {
             db,
             redis,
@@ -1266,9 +1447,10 @@ mod tests {
                 embedding_model: "".to_string(),
                 gateway_instructions: String::new(),
                 identity_signing_key: b"test-identity-signing-key".to_vec(),
+                capture_content: false,
             },
             providers: Providers {
-                composio: None,
+                composio: Default::default(),
                 mcp: GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new()),
             },
             authorizer: std::sync::Arc::new(crate::authorizer::OssConnectorAuthorizer),
@@ -1302,6 +1484,8 @@ mod tests {
             oauth_token_endpoint: Some(token_endpoint.to_string()),
             oauth_client_id: Some("client123".into()),
             oauth_client_secret: None,
+            oauth_scopes: None,
+            oauth_send_resource: None,
             source_kind: crate::repo::SourceKind::ExternalUrl,
             auto_enable: false,
             build_status: None,
@@ -1759,6 +1943,71 @@ mod tests {
         );
     }
 
+    /// `POST /mcp` answers 200 to an anonymous `initialize` (authorization is optional), yet the
+    /// server publishes resource metadata naming `issuer`.
+    async fn mount_optional_oauth_mcp(server: &mut mockito::ServerGuard, issuer: &str) {
+        server
+            .mock("POST", "/mcp")
+            .with_status(200)
+            .with_body("{}")
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/.well-known/oauth-protected-resource/mcp")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(json_body(json!({
+                "resource": format!("{}/mcp", server.url()),
+                "authorization_servers": [issuer],
+            })))
+            .create_async()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_answers_200_but_publishes_oauth_metadata_is_discovered() {
+        let mut server = mockito::Server::new_async().await;
+        let issuer = format!("{}/tenant/v2.0", server.url());
+        mount_optional_oauth_mcp(&mut server, &issuer).await;
+        mount_metadata(
+            &mut server,
+            "/tenant/v2.0/.well-known/openid-configuration",
+            json!({
+                "authorization_endpoint": "https://idp.example/authorize",
+                "token_endpoint": "https://idp.example/token",
+            }),
+        )
+        .await;
+
+        let discovered =
+            discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+                .await
+                .expect("published metadata is enough without a 401");
+
+        assert_eq!(
+            discovered.authorization_endpoint,
+            "https://idp.example/authorize"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_answers_200_and_publishes_no_metadata_is_a_bad_request() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/mcp")
+            .with_status(200)
+            .with_body("{}")
+            .create_async()
+            .await;
+
+        let err = discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+            .await
+            .expect_err("nothing to discover");
+
+        assert!(matches!(err, McpError::BadRequest(_)), "got {err:?}");
+        assert!(err.client_message().contains("expected 401"));
+    }
+
     #[tokio::test]
     async fn missing_authorization_server_metadata_is_an_oauth_error_not_a_500() {
         let mut server = mockito::Server::new_async().await;
@@ -1772,6 +2021,291 @@ mod tests {
         assert!(matches!(err, McpError::Oauth(_)), "got {err:?}");
         assert_eq!(err.http_status(), 502);
     }
+
+    /// `POST /mcp` answers 401 pointing at a resource metadata URL that itself
+    /// 401s, with no RFC 9728 document anywhere - Entra ID behind APIM.
+    async fn mount_unusable_resource_metadata(
+        server: &mut mockito::ServerGuard,
+        challenge_suffix: &str,
+    ) {
+        let pointer = format!(
+            "{}/p/.well-known/oauth-protected-resource/p/mcp",
+            server.url()
+        );
+        server
+            .mock("POST", "/mcp")
+            .with_status(401)
+            .with_header(
+                "www-authenticate",
+                &format!(r#"Bearer error="invalid_token", resource_metadata="{pointer}"{challenge_suffix}"#),
+            )
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/p/.well-known/oauth-protected-resource/p/mcp")
+            .with_status(401)
+            .create_async()
+            .await;
+        for path in [
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            server
+                .mock("GET", path)
+                .with_status(404)
+                .create_async()
+                .await;
+        }
+    }
+
+    fn apim_origin_metadata() -> Value {
+        json!({
+            "issuer": "https://login.example/tenant/v2.0",
+            "authorization_endpoint": "https://host.example/authorize",
+            "token_endpoint": "https://login.example/tenant/oauth2/v2.0/token",
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+            "scopes_supported": ["api://x/mcp.access", "openid", "offline_access"],
+        })
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_origin_as_authorization_server_without_resource() {
+        let mut server = mockito::Server::new_async().await;
+        mount_unusable_resource_metadata(&mut server, "").await;
+        mount_metadata(
+            &mut server,
+            "/.well-known/oauth-authorization-server",
+            apim_origin_metadata(),
+        )
+        .await;
+
+        let discovered =
+            discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+                .await
+                .expect("origin metadata is used");
+
+        assert_eq!(
+            discovered.authorization_endpoint,
+            "https://host.example/authorize"
+        );
+        assert_eq!(
+            discovered.token_endpoint,
+            "https://login.example/tenant/oauth2/v2.0/token"
+        );
+        assert_eq!(discovered.registration_endpoint, None);
+        assert_eq!(
+            discovered.requested_access,
+            RequestedAccess {
+                scope: Some("api://x/mcp.access openid offline_access".to_string()),
+                resource: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn origin_fallback_prefers_the_challenge_scope_and_adds_offline_access() {
+        let mut server = mockito::Server::new_async().await;
+        mount_unusable_resource_metadata(&mut server, r#", scope="a b""#).await;
+        mount_metadata(
+            &mut server,
+            "/.well-known/oauth-authorization-server",
+            apim_origin_metadata(),
+        )
+        .await;
+
+        let discovered =
+            discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+                .await
+                .expect("origin metadata is used");
+
+        assert_eq!(
+            discovered.requested_access.scope.as_deref(),
+            Some("a b offline_access")
+        );
+    }
+
+    /// `POST /mcp` answers a plain Bearer 401 with no `resource_metadata` and
+    /// no RFC 9728 document exists - Atlassian's shape.
+    async fn mount_plain_bearer_challenge(server: &mut mockito::ServerGuard, suffix: &str) {
+        server
+            .mock("POST", "/mcp")
+            .with_status(401)
+            .with_header(
+                "www-authenticate",
+                &format!(r#"Bearer realm="OAuth", error="invalid_token"{suffix}"#),
+            )
+            .create_async()
+            .await;
+        for path in [
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            server
+                .mock("GET", path)
+                .with_status(404)
+                .create_async()
+                .await;
+        }
+    }
+
+    fn self_hosted_origin_metadata(issuer: &str) -> Value {
+        json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/v1/authorize"),
+            "token_endpoint": format!("{issuer}/v1/token"),
+            "registration_endpoint": format!("{issuer}/v1/register"),
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+            "scopes_supported": ["read", "write", "offline_access"],
+        })
+    }
+
+    #[tokio::test]
+    async fn self_hosted_origin_as_requests_no_scope_and_keeps_registration() {
+        let mut server = mockito::Server::new_async().await;
+        mount_plain_bearer_challenge(&mut server, "").await;
+        let issuer = server.url();
+        mount_metadata(
+            &mut server,
+            "/.well-known/oauth-authorization-server",
+            self_hosted_origin_metadata(&issuer),
+        )
+        .await;
+
+        let discovered = discover_authorization(&reqwest::Client::new(), &format!("{issuer}/mcp"))
+            .await
+            .expect("origin metadata is used");
+
+        assert_eq!(
+            discovered.registration_endpoint.as_deref(),
+            Some(format!("{issuer}/v1/register").as_str())
+        );
+        assert_eq!(
+            discovered.requested_access,
+            RequestedAccess {
+                scope: None,
+                resource: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn self_hosted_origin_as_uses_only_the_challenge_scope() {
+        let mut server = mockito::Server::new_async().await;
+        mount_plain_bearer_challenge(&mut server, r#", scope="a b""#).await;
+        let issuer = server.url();
+        mount_metadata(
+            &mut server,
+            "/.well-known/oauth-authorization-server",
+            self_hosted_origin_metadata(&issuer),
+        )
+        .await;
+
+        let discovered = discover_authorization(&reqwest::Client::new(), &format!("{issuer}/mcp"))
+            .await
+            .expect("origin metadata is used");
+
+        assert_eq!(
+            discovered.requested_access,
+            RequestedAccess {
+                scope: Some("a b offline_access".to_string()),
+                resource: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_pointer_and_no_origin_metadata_keeps_the_original_error() {
+        let mut server = mockito::Server::new_async().await;
+        mount_unusable_resource_metadata(&mut server, "").await;
+
+        let err = discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+            .await
+            .expect_err("nothing to discover");
+
+        assert!(
+            matches!(&err, McpError::Oauth(m) if m.contains("no usable resource_metadata URL")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_metadata_path_still_sends_resource_for_rfc_8414() {
+        let mut server = mockito::Server::new_async().await;
+        let issuer = server.url();
+        mount_protected_mcp(&mut server, "", &issuer, &["a"]).await;
+        mount_metadata(
+            &mut server,
+            "/.well-known/oauth-authorization-server",
+            json!({
+                "authorization_endpoint": "https://idp.example/authorize",
+                "token_endpoint": "https://idp.example/token",
+            }),
+        )
+        .await;
+        let mcp_url = format!("{}/mcp", server.url());
+
+        let discovered = discover_authorization(&reqwest::Client::new(), &mcp_url)
+            .await
+            .expect("discovery succeeds");
+
+        assert_eq!(discovered.requested_access.resource, Some(mcp_url));
+    }
+
+    #[test]
+    fn connector_overrides_beat_discovery() {
+        let discovered = RequestedAccess {
+            scope: Some("auto offline_access".into()),
+            resource: Some("https://example.com/mcp".into()),
+        };
+        let url = "https://example.com/mcp";
+        let with = |scopes: Option<&str>, send: Option<bool>| {
+            let mut connector = oauth_connector("https://idp.example/token");
+            connector.oauth_scopes = scopes.map(str::to_string);
+            connector.oauth_send_resource = send;
+            apply_connector_overrides(discovered.clone(), &connector, url)
+        };
+
+        assert_eq!(with(None, None), discovered);
+        assert_eq!(
+            with(Some("api://x/.default"), None).scope.as_deref(),
+            Some("api://x/.default offline_access"),
+            "discovery wanted offline_access, so the explicit scope keeps it"
+        );
+        assert_eq!(
+            with(Some("api://x/.default offline_access"), None)
+                .scope
+                .as_deref(),
+            Some("api://x/.default offline_access"),
+            "offline_access is not duplicated"
+        );
+        let mut without_offline_access = discovered.clone();
+        without_offline_access.scope = Some("auto".into());
+        let mut connector = oauth_connector("https://idp.example/token");
+        connector.oauth_scopes = Some("api://x/.default".into());
+        assert_eq!(
+            apply_connector_overrides(without_offline_access, &connector, url)
+                .scope
+                .as_deref(),
+            Some("api://x/.default"),
+            "not added when discovery's scope lacked it"
+        );
+        assert_eq!(with(Some("  "), None).scope, discovered.scope);
+        assert_eq!(with(None, Some(false)).resource, None);
+        let mut no_resource = discovered.clone();
+        no_resource.resource = None;
+        let mut connector = oauth_connector("https://idp.example/token");
+        connector.oauth_send_resource = Some(true);
+        assert_eq!(
+            apply_connector_overrides(no_resource, &connector, url)
+                .resource
+                .as_deref(),
+            Some(url)
+        );
+    }
+
+    // The empty-string-clears-`oauth_scopes` behaviour lives in the SQL
+    // (`NULLIF(BTRIM(..), '')` in `repo::update_connector`), so it needs a
+    // database and is left to the server integration tests.
 
     #[test]
     fn requested_scope_adds_offline_access_only_when_offered_and_not_yet_asked_for() {

@@ -9,7 +9,8 @@ import { ApiError } from '@nasiko/data-access/client'
 import type { ChatRefusal, Slots } from '@nasiko/app-core/edition/edition'
 import { errorCopy, type ErrorKey } from './copy'
 
-export type ChatErrorPhase = 'create' | 'save-user' | 'dispatch' | 'stream' | 'save-assistant'
+export type ChatErrorPhase =
+  'create' | 'save-user' | 'upload' | 'dispatch' | 'stream' | 'save-assistant'
 export type Certainty = 'not-dispatched' | 'rejected-before-run' | 'unknown' | 'definite'
 
 export class ChatError extends Error {
@@ -85,6 +86,10 @@ export function dispatchError(
     return new ChatError({ ...base, key: 'forbidden', certainty: 'rejected-before-run' })
   if (status === 404)
     return new ChatError({ ...base, key: 'agentGone', certainty: 'rejected-before-run' })
+  // The agent, not OpenRuntime, refused the body (a2a_dispatch.rs's `AgentRejected`); it never
+  // ran, so this is one of the few failures the user can fix outright by dropping the file.
+  if (status === 413)
+    return new ChatError({ ...base, key: 'messageTooLarge', certainty: 'rejected-before-run' })
   // quirk: §10.11 — 429 has no Retry-After, so the copy says "a minute".
   if (status === 429)
     return new ChatError({ ...base, key: 'rateLimited', certainty: 'rejected-before-run' })
@@ -133,6 +138,15 @@ export function restError(phase: ChatErrorPhase, err: unknown): ChatError {
       status,
       serverDetail: detail,
     })
+  // The upload runs before anything is dispatched, so a failure here reached no agent either.
+  if (phase === 'upload')
+    return new ChatError({
+      phase,
+      key: 'uploadFailed',
+      certainty: 'not-dispatched',
+      status,
+      serverDetail: detail,
+    })
   if (phase === 'save-assistant') {
     // 4xx: the server refused the row, so it is definitely not saved. Anything else may have committed.
     const definite = status !== undefined && status >= 400 && status < 500 && status !== 408
@@ -153,10 +167,14 @@ export const failedTurnError = (
   detail: string | undefined,
 ): ChatError => new ChatError({ phase: 'stream', key, certainty: 'unknown', serverDetail: detail })
 
-/** The layer's words for a failed turn it recognises as a refusal (the `chatRefusal` slot), else null. */
+/**
+ * The layer's words for a failure it recognises as a refusal (the `chatRefusal` slot), else null: a turn that ended as
+ * failed, or a 503 whose words say why the agent couldn't take the turn.
+ */
 export function refusalOf(error: ChatError, read: Slots['chatRefusal']): ChatRefusal | null {
   if (!read || !error.serverDetail) return null
-  if (error.key !== 'agentFailed' && error.key !== 'routedFailed') return null
+  if (error.key !== 'agentFailed' && error.key !== 'routedFailed' && error.key !== 'noAgents')
+    return null
   return read(error.serverDetail)
 }
 

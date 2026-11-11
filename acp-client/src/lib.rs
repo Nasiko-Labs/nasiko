@@ -18,12 +18,11 @@
 //!
 //! let config = AcpConnectConfig { permission_policy: PermissionPolicy::ApproveAll, ..Default::default() };
 //! let conn = connect_local("opencode acp", config).await?;
-//! let session = conn.new_session(NewSessionParams::new(std::env::current_dir()?)).await?.id;
+//! let session = conn.new_session(NewSessionParams::new(std::env::current_dir()?)).await?;
 //! let mut turn = conn.prompt(session, "list the files here")?;
 //! while let Some(event) = turn.recv().await {
 //!     match event {
 //!         TurnEvent::Update(update) => { /* map to CodingAgentEventV1 / SSE */ }
-//!         TurnEvent::ModeChanged { mode_id } => { /* the agent switched its own mode */ }
 //!         TurnEvent::Finished(stop) => { println!("done: {stop:?}"); break; }
 //!         TurnEvent::Failed(err)    => { eprintln!("turn failed: {err}"); break; }
 //!     }
@@ -33,26 +32,22 @@
 //! NAS-836 · see `docs/TECH-2026-004-acp-coding-agent.md` §3.1/§3.4.
 
 mod capability;
-mod client_methods;
 mod connection;
 mod error;
-mod modes;
 mod permission;
 mod telemetry;
 mod transport;
 mod turn;
 
 pub use capability::{NegotiatedCapabilities, RequiredCapabilities};
-pub use client_methods::{ClientMethods, ClientOffer};
 pub use connection::{AcpConnectConfig, AcpConnection, TlsConfig, connect_local};
 pub use error::{AcpError, ConnectFailure};
-pub use modes::{AgentMode, ModeSurface, SessionModes, SetModeOutcome, current_mode_in};
 pub use permission::{
     PermissionDelegate, PermissionPolicy, select_allow_option, select_reject_option,
 };
 pub use telemetry::{TelemetryError, TurnTelemetry};
 pub use transport::connect_ws;
-pub use turn::{NewSessionParams, SessionInfo, TurnEvent, TurnStream};
+pub use turn::{NewSessionParams, TurnEvent, TurnStream};
 
 // Re-exported so callers can set the capture policy and consume the built event
 // without a separate `nasiko-types` import.

@@ -121,3 +121,7 @@ case ":${PATH}:" in
     echo "    export PATH=\"${dir}:\$PATH\""
     ;;
 esac
+echo
+echo "Next: point it at your Nasiko server (skip this for the hosted one), sign in, then connect your coding agents:"
+echo "    nasiko connect https://<your-server> --login=false"
+echo "    nasiko auth login"

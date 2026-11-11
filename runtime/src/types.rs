@@ -147,10 +147,6 @@ pub struct ResourceLimits {
     /// CPU limit in millicores (e.g. `500` = 0.5 CPU).
     /// K8s: emitted as `"<n>m"`. Docker: `nano_cpus = cpu_milli × 1_000_000`.
     pub cpu_milli: u32,
-    /// CPU the pod is guaranteed, in millicores, at most `cpu_milli`. `None` leaves it to the
-    /// backend's rule for the workload's kind. K8s only: Docker has no request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_request_milli: Option<u32>,
 }
 
 impl Default for ResourceLimits {
@@ -158,7 +154,6 @@ impl Default for ResourceLimits {
         ResourceLimits {
             memory: "512Mi".to_owned(),
             cpu_milli: 500,
-            cpu_request_milli: None,
         }
     }
 }
@@ -197,21 +192,12 @@ impl ResourceLimits {
             .ok_or_else(invalid)
     }
 
-    /// Validate that memory uses a recognized suffix, cpu_milli is non-zero, and a CPU request
-    /// is non-zero and within the limit.
+    /// Validate that memory uses a recognized suffix and cpu_milli is non-zero.
     pub(crate) fn validate(&self) -> Result<()> {
         if self.cpu_milli == 0 {
             return Err(RuntimeError::InvalidSpec(
                 "cpu_milli must be > 0".to_owned(),
             ));
-        }
-        if let Some(request) = self.cpu_request_milli
-            && (request == 0 || request > self.cpu_milli)
-        {
-            return Err(RuntimeError::InvalidSpec(format!(
-                "cpu_request_milli {request} must be > 0 and at most cpu_milli {}",
-                self.cpu_milli
-            )));
         }
         // suffix → multiplier (bytes) used to detect overflow before parse_memory_bytes runs
         let suffixes: &[(&str, i64)] = &[
@@ -254,33 +240,6 @@ impl ResourceLimits {
             }
         }
         Ok(())
-    }
-}
-
-/// The outcome of a successful image build.
-///
-/// `build()` returns the image reference it built (so the caller can pass it
-/// straight to `deploy()`) together with whatever build-time log output the
-/// runtime retained. `logs` is best-effort: a backend that cannot capture its
-/// builder's output leaves it empty, never fails the build for it. On a *failed*
-/// build the diagnostic log travels the error channel instead (`RuntimeError`),
-/// so callers can persist a record for success and failure alike.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuildReport {
-    /// The image reference that was built — `image_tag` verbatim.
-    pub image_tag: String,
-    /// Captured build-time output (empty when the runtime does not retain it).
-    pub logs: String,
-}
-
-impl BuildReport {
-    /// A report carrying only the image reference, for runtimes (or the
-    /// simulated backend) that keep no build log.
-    pub fn image_only(image_tag: impl Into<String>) -> Self {
-        Self {
-            image_tag: image_tag.into(),
-            logs: String::new(),
-        }
     }
 }
 
@@ -411,50 +370,6 @@ pub struct DeploymentSpec {
     /// defaults this to `false` (unchanged behavior: reuse the local cache).
     /// `DockerRuntime` reads this; `KubeRuntime` does not use it yet.
     pub force_pull: bool,
-    /// The platform scales this workload to zero when idle and back on demand,
-    /// so it runs one replica. A backend may run it on a workload that suspends
-    /// in place rather than one built to scale out. Defaults to `false`, an
-    /// always-running workload. Ignored by `DockerRuntime`.
-    #[serde(default)]
-    pub parkable: bool,
-    /// How this workload departs from the way a backend runs an uploaded agent's image. Every
-    /// uploaded agent leaves it at its default.
-    #[serde(default)]
-    pub overrides: WorkloadOverrides,
-}
-
-/// Departures from how a backend runs an uploaded agent's image, for a workload the platform
-/// builds itself from an image whose entrypoint serves another purpose (a user's harness agent
-/// runs the harness image's supervisor rather than its single-session shim). Each takes effect
-/// when the backend (re)creates the workload.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorkloadOverrides {
-    /// argv that replaces the image's entrypoint, dropping the image's `CMD` as well; empty runs
-    /// the image's own entrypoint and `CMD`.
-    pub command: Vec<String>,
-    /// Kubernetes `runtimeClassName` (e.g. `gvisor`) or Docker runtime (e.g. `runsc`) for this
-    /// workload alone; `None` runs it on the backend's default runtime.
-    pub runtime_class: Option<String>,
-    /// Bytes of node-local scratch mounted at [`crate::HARNESS_SCRATCH_DIR`], writable by the
-    /// workload's user; `None` mounts none. Kubernetes: an `emptyDir` of that size, which also
-    /// limits the pod's `ephemeral-storage`. Ignored by `DockerRuntime`.
-    pub scratch_bytes: Option<u64>,
-    /// How the backend stops an instance of the workload.
-    pub shutdown: Shutdown,
-}
-
-/// How a backend stops an instance of a workload.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Shutdown {
-    /// Keep serving through the backend's drain window before the stop signal, then allow its
-    /// full grace: an agent reached through the platform's proxy may have a request on its way.
-    #[default]
-    Drained,
-    /// The stop signal at once, with a short grace: for a workload whose work the platform has
-    /// already stopped before it stops the workload, where a drain only delays its next start.
-    /// Ignored by `DockerRuntime`, which never drains.
-    Prompt,
 }
 
 /// Validates a `--writable-path` mount target. Both backends consume the path
@@ -743,21 +658,6 @@ impl DeploymentSpec {
         }
         if let Some(ref r) = self.resources {
             r.validate()?;
-        }
-        if self
-            .overrides
-            .runtime_class
-            .as_deref()
-            .is_some_and(str::is_empty)
-        {
-            return Err(RuntimeError::InvalidSpec(
-                "runtime_class must not be empty; leave it unset for the default".to_owned(),
-            ));
-        }
-        if self.overrides.scratch_bytes == Some(0) {
-            return Err(RuntimeError::InvalidSpec(
-                "scratch_bytes must be positive; leave it unset for no scratch".to_owned(),
-            ));
         }
         for (key, value) in &self.env_vars {
             if key.is_empty() || !key.chars().all(|c| c != '=' && c.is_ascii_graphic()) {
