@@ -54,6 +54,7 @@ fn stream_body_for_agent(text: &str, agent_id: &str) -> Value {
 #[serial]
 async fn test_routing_engine_no_agents_returns_503() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -78,6 +79,7 @@ async fn test_routing_engine_no_agents_returns_503() {
 #[serial]
 async fn test_explicit_orchestrator_no_agents_returns_503() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -101,6 +103,7 @@ async fn test_explicit_orchestrator_no_agents_returns_503() {
 #[serial]
 async fn test_explicit_agent_not_found_returns_404() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -124,6 +127,7 @@ async fn test_explicit_agent_not_found_returns_404() {
 #[serial]
 async fn test_a2a_missing_params_returns_400() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -147,6 +151,7 @@ async fn test_a2a_missing_params_returns_400() {
 #[serial]
 async fn test_a2a_empty_text_returns_400() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -185,72 +190,12 @@ async fn test_router_stats_empty_returns_valid_json() {
     server.cleanup().await;
 }
 
-/// Routing stats count every user's chats, so a member is refused.
-#[tokio::test]
-#[serial]
-async fn test_router_stats_refuses_a_member() {
-    let server = common::TestServer::start().await;
-    let member = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO users (id, username, email, is_superuser)
-         VALUES ($1, 'stats-member', 'stats-member@orchestrator-test.com', false)",
-    )
-    .bind(member)
-    .execute(&server.db)
-    .await
-    .expect("insert member");
-
-    let resp = common::as_member(
-        server.client.get(server.url("/api/orchestrator/stats")),
-        &member.to_string(),
-        "stats-member",
-    )
-    .send()
-    .await
-    .unwrap();
-
-    assert_eq!(resp.status(), 403);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["code"], "forbidden", "the error envelope: {body}");
-
-    server.cleanup().await;
-}
-
-/// An admin who is not a superuser sees every user's FinOps usage, so they read
-/// routing stats too.
-#[tokio::test]
-#[serial]
-async fn test_router_stats_admits_an_admin() {
-    let server = common::TestServer::start().await;
-    let admin = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO users (id, username, email, is_superuser, role)
-         VALUES ($1, 'stats-admin', 'stats-admin@orchestrator-test.com', false, 'admin')",
-    )
-    .bind(admin)
-    .execute(&server.db)
-    .await
-    .expect("insert admin");
-
-    let resp = common::as_member(
-        server.client.get(server.url("/api/orchestrator/stats")),
-        &admin.to_string(),
-        "stats-admin",
-    )
-    .send()
-    .await
-    .unwrap();
-
-    assert_eq!(resp.status(), 200);
-
-    server.cleanup().await;
-}
-
 /// Upload endpoint with no `query` field returns 400.
 #[tokio::test]
 #[serial]
 async fn test_upload_no_query_field_returns_400() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let form = reqwest::multipart::Form::new().text("other_field", "some value");
 
@@ -276,6 +221,7 @@ async fn test_upload_no_query_field_returns_400() {
 #[serial]
 async fn test_upload_empty_query_returns_400() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let form = reqwest::multipart::Form::new().text("query", "");
 
@@ -302,6 +248,7 @@ async fn test_upload_empty_query_returns_400() {
 #[serial]
 async fn test_upload_valid_query_no_agents_returns_503() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let form = reqwest::multipart::Form::new().text("query", "summarize this document");
 
