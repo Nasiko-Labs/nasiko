@@ -38,6 +38,10 @@ pub struct AppState {
     pub genai_metrics: GenAiMetrics,
     /// Rate limit, concurrency cap and counters of the coding-agent ingest route.
     pub coding_agent_ingest: crate::coding_agent_ingest_guard::IngestGuard,
+    /// The LLM router's per-agent resolved-config cache, shared with the mounted router so
+    /// a config edit or attach can clear it and take effect on the next call instead of
+    /// after `LLM_CONFIG_CACHE_TTL`. Other server instances still wait out the TTL.
+    pub llm_config_cache: Arc<nasiko_llm_router::ConfigCache>,
     pub config: Arc<Config>,
     pub routing_engine: Arc<dyn RoutingEngine>,
     /// Where both orchestrators read the operator's policy from — the chat-path
@@ -413,6 +417,11 @@ impl AppState {
             coding_agent_ingest: crate::coding_agent_ingest_guard::IngestGuard::new(
                 &config.coding_agent_ingest,
             ),
+            llm_config_cache: Arc::new(nasiko_llm_router::ConfigCache::new(
+                std::time::Duration::from_secs(
+                    nasiko_llm_router::config::GatewayConfig::from_env().llm_config_cache_ttl_secs,
+                ),
+            )),
             config: Arc::new(config),
             routing_engine,
             orchestrator_policy,
