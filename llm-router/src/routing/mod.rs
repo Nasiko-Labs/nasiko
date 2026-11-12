@@ -36,6 +36,8 @@ mod price_corrections;
 // `price_gate`.
 mod price_provenance;
 pub mod pricing_sync;
+// Router picks a provider refused; kept out of rotation for a while.
+pub mod refusals;
 pub mod registry;
 pub mod salience;
 mod salience_classifier;
@@ -99,6 +101,10 @@ pub struct RouteInputs<'a> {
     /// Seed for Thompson tier sampling; `None` samples from entropy (see
     /// `GatewayConfig::router_tier_seed`).
     pub tier_seed: Option<u64>,
+    /// The request carries tool definitions. A model the registry derives for it must not
+    /// be one the provider lists as unable to call tools: Novita answers such a request
+    /// with a 400, so a cheap small-talk pick would fail a tool-using agent's every greeting.
+    pub needs_tools: bool,
 }
 
 impl RouteInputs<'_> {
@@ -217,8 +223,13 @@ pub async fn route_model_with(
     // model. Skipping Level 2 too means a conversation cached before the config lost its
     // tiers stops using that tier model at once.
     if inputs.routes_by_tier()
-        && let Some(conv_id) = inputs.signals.conv_id.as_deref()
+        && let Some(conversation) = inputs.signals.conv_id.as_deref()
     {
+        // A sticky decision names a model of one provider. Switching the agent to a config on
+        // another provider mid-conversation must not send that provider the old one's model,
+        // so decisions are kept per destination provider.
+        let conv_key = format!("{conversation}@{}", inputs.provider);
+        let conv_id = conv_key.as_str();
         // Level 2 — cache hit: the sticky decision for this conversation+agent.
         tracing::debug!(
             target: "nasiko::llm_router::routing",
@@ -340,7 +351,11 @@ pub async fn route_model_with(
                     );
                     Some(m.clone())
                 }
-                None => registry.model_for(inputs.provider, tier).await,
+                None => {
+                    registry
+                        .model_for(inputs.provider, tier, inputs.needs_tools)
+                        .await
+                }
             };
             match tier_model {
                 Some(model) => {
@@ -487,7 +502,10 @@ async fn small_talk_model(registry: &dyn TierRegistry, inputs: &RouteInputs<'_>)
     if let Some(m) = inputs.tier3_model {
         return m.to_string();
     }
-    if let Some(m) = registry.model_for(inputs.provider, Tier::Tier3).await {
+    if let Some(m) = registry
+        .model_for(inputs.provider, Tier::Tier3, inputs.needs_tools)
+        .await
+    {
         return m;
     }
     inputs.fallback_model.to_string()
@@ -625,6 +643,62 @@ mod tests {
         }
     }
 
+    /// A cache that answers by key, like the Redis one.
+    #[derive(Default)]
+    struct KeyedCache(Mutex<std::collections::HashMap<(String, String), CachedDecision>>);
+    #[async_trait]
+    impl DecisionCache for KeyedCache {
+        async fn get(&self, conv_id: &str, agent_id: &str) -> Option<CachedDecision> {
+            let key = (conv_id.to_string(), agent_id.to_string());
+            self.0.lock().unwrap().get(&key).cloned()
+        }
+        async fn put(&self, conv_id: &str, agent_id: &str, decision: &CachedDecision) {
+            let key = (conv_id.to_string(), agent_id.to_string());
+            self.0.lock().unwrap().insert(key, decision.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sticky_decision_never_follows_the_agent_to_another_provider() {
+        // A conversation's pick is cached on one provider; the agent then moves to a config on
+        // another. A tool-loop turn (not a boundary) reads the cache only: it must not hand the
+        // new provider the old one's model, and must find it again back on the old provider.
+        let cache = KeyedCache::default();
+        let boundary = signals(Some("c1"), Phase::Switch, Mode::FreeFlowing);
+        let first = route_model(
+            &cache,
+            &test_support::StubRegistry,
+            &InMemoryCellStore::new(),
+            &AllowAllGate,
+            &inputs("anthropic", &boundary, None),
+        )
+        .await;
+        assert_eq!(first.source, RouteSource::Classified);
+
+        let continuing = signals(Some("c1"), Phase::Continue, Mode::FreeFlowing);
+        let moved = route_model(
+            &cache,
+            &test_support::StubRegistry,
+            &InMemoryCellStore::new(),
+            &AllowAllGate,
+            &inputs("openai", &continuing, None),
+        )
+        .await;
+        assert_ne!(moved.source, RouteSource::CacheHit);
+        assert_ne!(moved.model, first.model);
+
+        let back = route_model(
+            &cache,
+            &test_support::StubRegistry,
+            &InMemoryCellStore::new(),
+            &AllowAllGate,
+            &inputs("anthropic", &continuing, None),
+        )
+        .await;
+        assert_eq!(back.source, RouteSource::CacheHit);
+        assert_eq!(back.model, first.model);
+    }
+
     /// A gate that always judges the turn small talk — exercises the Level 2.5 branch.
     struct DenyGate;
     #[async_trait]
@@ -664,6 +738,7 @@ mod tests {
             signals,
             query: Some("hello"),
             tier_seed: None,
+            needs_tools: false,
         }
     }
 
@@ -727,7 +802,7 @@ mod tests {
         );
         let puts = cache.puts.lock().unwrap();
         assert_eq!(puts.len(), 1);
-        assert_eq!(puts[0].0, "c1");
+        assert_eq!(puts[0].0, "c1@anthropic", "kept per destination provider");
         assert_eq!(puts[0].1, "agent-1");
         assert_eq!(puts[0].2, d.model);
     }
@@ -895,6 +970,59 @@ mod tests {
             cache.puts.lock().unwrap().is_empty(),
             "small talk must not pin"
         );
+    }
+
+    /// A registry whose cheapest tier model cannot call tools, as on Novita, where the
+    /// cheapest priced chat model is `meta-llama/llama-3.1-8b-instruct`.
+    struct ToolAwareRegistry;
+
+    #[async_trait]
+    impl TierRegistry for ToolAwareRegistry {
+        async fn model_for(
+            &self,
+            _provider: &str,
+            _tier: Tier,
+            needs_tools: bool,
+        ) -> Option<String> {
+            Some(
+                if needs_tools {
+                    "tool-model"
+                } else {
+                    "toolless-model"
+                }
+                .to_string(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn small_talk_with_tools_never_draws_a_toolless_model() {
+        // A greeting from an agent that sends tools: the cheap pick must still accept them,
+        // or the provider rejects the turn ("model features function calling not support").
+        let s = signals(Some("c1"), Phase::Switch, Mode::FreeFlowing);
+        let mut i = inputs("novita-demo", &s, None);
+        i.needs_tools = true;
+        let d = route_model(
+            &FakeCache::empty(),
+            &ToolAwareRegistry,
+            &InMemoryCellStore::new(),
+            &DenyGate,
+            &i,
+        )
+        .await;
+        assert_eq!(d.source, RouteSource::SmallTalk);
+        assert_eq!(d.model, "tool-model");
+
+        i.needs_tools = false;
+        let d = route_model(
+            &FakeCache::empty(),
+            &ToolAwareRegistry,
+            &InMemoryCellStore::new(),
+            &DenyGate,
+            &i,
+        )
+        .await;
+        assert_eq!(d.model, "toolless-model");
     }
 
     #[tokio::test]

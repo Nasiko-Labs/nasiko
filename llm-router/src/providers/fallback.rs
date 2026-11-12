@@ -781,6 +781,19 @@ mod tests {
     }
 
     #[test]
+    fn a_prefixed_fallback_keeps_the_slashes_of_its_model_id() {
+        // The router queues the configured model behind its own pick as
+        // `<provider>/<model>`; a Novita id such as `openai/gpt-oss-120b` must stay whole
+        // and on Novita, not be read as an OpenAI model.
+        let p = primary("novita-demo", vec!["novita-demo/openai/gpt-oss-120b"]);
+        let attempts = build_attempts(&p, &cfg("sk-platform"));
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[1].provider, "novita-demo");
+        assert_eq!(attempts[1].model, "openai/gpt-oss-120b");
+        assert_eq!(attempts[1].api_key, "primary-key");
+    }
+
+    #[test]
     fn cross_provider_fallback_skipped_without_platform_key() {
         let p = primary("anthropic", vec!["openai/gpt-4o-mini"]);
         let attempts = build_attempts(&p, &cfg("")); // no platform key

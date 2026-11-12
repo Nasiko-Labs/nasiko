@@ -96,6 +96,9 @@ pub struct LlmRouterCtx {
     /// and served: only those a trusted source prices. [`routing::price_gate::PgModelAdmission`]
     /// in production, mode from `PRICE_GATE_MODE`.
     pub price_gate: Arc<routing::price_gate::PriceGate>,
+    /// Router picks a provider refused, which routing passes over for
+    /// [`routing::refusals::REFUSAL_TTL`] in favour of the configured model.
+    pub refused_picks: Arc<routing::refusals::RefusedPicks>,
 }
 
 impl LlmRouterCtx {
@@ -165,6 +168,7 @@ impl LlmRouterCtx {
             classifier,
             pricing,
             price_gate,
+            refused_picks: Arc::default(),
         }
     }
 }

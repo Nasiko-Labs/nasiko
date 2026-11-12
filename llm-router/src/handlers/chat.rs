@@ -46,6 +46,9 @@ pub(crate) struct RoutedRequest {
     /// What payload compression did to this request, for its usage rows. Set by the Responses
     /// surface after routing; `chat_core` passes its own stats straight to its rows instead.
     pub compression: crate::compress::Ledger,
+    /// The model routing chose over the configured one, if it did; remembered as refused
+    /// when the provider turns it down (see [`routing::refusals`]).
+    pub router_pick: Option<String>,
 }
 
 /// Prompt-derived signals `resolve_routed_request` needs beyond the resolved config,
@@ -64,6 +67,9 @@ pub(crate) struct RequestSignals {
     /// in-flight tool loop sticky. Only used when the resolved agent is a coding-agent
     /// integration.
     pub is_tool_continuation: bool,
+    /// Whether the request carries tool definitions, so a model the router picks for it
+    /// must accept them (see [`RouteInputs::needs_tools`]).
+    pub needs_tools: bool,
 }
 
 /// Record a call's four token classes on its `gen_ai` span.
@@ -348,6 +354,7 @@ async fn chat_core(
         query: routing::latest_user_query(&req.messages),
         turn_ordinal: routing::user_turn_ordinal(&req.messages),
         is_tool_continuation: routing::is_tool_continuation(&req.messages),
+        needs_tools: req.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
     };
     // Capture the session id before `session` is moved into routing below; used to
     // stamp `session.id` on the gen_ai span so a coding agent's orphan LLM trace is
@@ -364,6 +371,7 @@ async fn chat_core(
         flow_id,
         attribution_source,
         compression: _,
+        router_pick,
     } = routed;
 
     // ── compression seam ──────────────────────────────────────────────────────────────────
@@ -545,7 +553,17 @@ async fn chat_core(
             fallback::execute_chat_stream(&ctx.http, &ctx.cfg, &resolved, &req, &mut attempts)
                 .instrument(llm_span.clone())
                 .await;
-        usage::spawn_log_failed(&ctx.db, &ctx.pricing, &failed_scope, attempts.take_failed());
+        usage::spawn_log_failed(
+            &ctx.db,
+            &ctx.pricing,
+            &failed_scope,
+            noted_failures(
+                ctx,
+                &resolved.provider,
+                router_pick.as_deref(),
+                &mut attempts,
+            ),
+        );
         let (stream, (provider, model)) = established?;
         llm_span.record("gen_ai.response.model", model.as_str());
         let renderer = inbound.chat_stream_renderer();
@@ -582,7 +600,17 @@ async fn chat_core(
     )
     .instrument(llm_span.clone())
     .await;
-    usage::spawn_log_failed(&ctx.db, &ctx.pricing, &failed_scope, attempts.take_failed());
+    usage::spawn_log_failed(
+        &ctx.db,
+        &ctx.pricing,
+        &failed_scope,
+        noted_failures(
+            ctx,
+            &resolved.provider,
+            router_pick.as_deref(),
+            &mut attempts,
+        ),
+    );
     let (mut resp, (mut provider, mut model)) = answered?;
 
     // Compact calls → native `tool_calls`. A reply that does not decode is never guessed at:
@@ -632,7 +660,17 @@ async fn chat_core(
         )
         .instrument(llm_span.clone())
         .await;
-        usage::spawn_log_failed(&ctx.db, &ctx.pricing, &failed_scope, attempts.take_failed());
+        usage::spawn_log_failed(
+            &ctx.db,
+            &ctx.pricing,
+            &failed_scope,
+            noted_failures(
+                ctx,
+                &resolved.provider,
+                router_pick.as_deref(),
+                &mut attempts,
+            ),
+        );
         (resp, (provider, model)) = resent?;
     }
     let latency_ms = started.elapsed().as_millis() as i64;
@@ -697,6 +735,7 @@ pub(crate) async fn resolve_routed_request(
     // otherwise pins every request to Level 4 (the agent's configured `llm_config`) and
     // makes the prompt classifier (Level 3) unreachable. Derive signals from the transcript
     // itself instead for these agents.
+    let needs_tools = signals.needs_tools;
     let (boundary, flow_id, billed_user_id, attribution_source, query, acting_user) =
         if let Some(s) = session.as_ref() {
             // Session-bound coding agent: the signed token names the user, so bill that
@@ -790,6 +829,7 @@ pub(crate) async fn resolve_routed_request(
             signals: &boundary,
             query: query.as_deref(),
             tier_seed: ctx.cfg.router_tier_seed,
+            needs_tools,
         },
     )
     .await;
@@ -803,13 +843,40 @@ pub(crate) async fn resolve_routed_request(
         model_overridden = decision.model != resolved.model,
         "chat_core: model routing decision"
     );
-    if decision.model != resolved.model {
+    // A pin is the user's lock, never a pick to second-guess or pass over.
+    let is_pick =
+        decision.model != resolved.model && decision.source != routing::RouteSource::Pinned;
+    let mut router_pick = None;
+    if is_pick
+        && ctx
+            .refused_picks
+            .contains(&resolved.provider, &decision.model)
+    {
+        tracing::info!(
+            target: "nasiko::llm_router::chat",
+            %agent_id,
+            refused = %decision.model, kept = %resolved.model,
+            "chat_core: the provider refused this pick recently; keeping the configured model"
+        );
+    } else if decision.model != resolved.model {
         tracing::info!(
             target: "nasiko::llm_router::chat",
             %agent_id,
             from = %resolved.model, to = %decision.model,
             "chat_core: router overrode the resolved model"
         );
+        if is_pick {
+            router_pick = Some(decision.model.clone());
+        }
+        // The configured model becomes the first fallback, so a router pick the provider
+        // refuses (a model that cannot take this request's tools or parameters, where the
+        // catalog never said so) still gets an answer from the model the user chose.
+        // Prefixed with the provider: model ids carry slashes of their own.
+        let configured = format!("{}/{}", resolved.provider, resolved.model);
+        resolved
+            .fallback_models
+            .retain(|entry| entry != &configured);
+        resolved.fallback_models.insert(0, configured);
         resolved.litellm_model = format!("{}/{}", resolved.provider, decision.model);
         resolved.model = decision.model;
     }
@@ -831,7 +898,21 @@ pub(crate) async fn resolve_routed_request(
         flow_id,
         attribution_source,
         compression: crate::compress::Ledger::default(),
+        router_pick,
     })
+}
+
+/// The failed attempts of this request, for billing, after noting a router pick among them
+/// that the provider refused (see [`routing::refusals`]).
+fn noted_failures(
+    ctx: &LlmRouterCtx,
+    provider: &str,
+    pick: Option<&str>,
+    attempts: &mut crate::providers::attempts::AttemptLog,
+) -> Vec<usage::FailedAttempt> {
+    let failed = attempts.take_failed();
+    ctx.refused_picks.note(provider, pick, &failed);
+    failed
 }
 
 /// A custom provider's model must pass the price gate. Refuse the resolved model when no trusted
@@ -1410,7 +1491,12 @@ mod tests {
     struct NoTiers;
     #[async_trait]
     impl routing::registry::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: routing::classifier::Tier) -> Option<String> {
+        async fn model_for(
+            &self,
+            _: &str,
+            _: routing::classifier::Tier,
+            _: bool,
+        ) -> Option<String> {
             None
         }
     }
@@ -1440,6 +1526,7 @@ mod tests {
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
             price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
+            refused_picks: Arc::default(),
         }
     }
 
@@ -2041,6 +2128,7 @@ mod tests {
                 query: Some("hello".into()),
                 turn_ordinal: 2,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             Some(claims),
         )
@@ -2102,6 +2190,7 @@ mod tests {
                 query: Some("write a function that reverses a string".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )
@@ -2153,6 +2242,7 @@ mod tests {
                 query: Some("write a function that reverses a string".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )
@@ -2571,6 +2661,7 @@ mod tests {
                 query: Some("hello".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )

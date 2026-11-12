@@ -54,8 +54,9 @@ impl Tier {
 #[async_trait]
 pub trait TierRegistry: Send + Sync {
     /// The model id for `(provider, tier)`, or `None` if no mapping can be derived
-    /// (caller falls through to the configured/default model).
-    async fn model_for(&self, provider: &str, tier: Tier) -> Option<String>;
+    /// (caller falls through to the configured/default model). With `needs_tools`, a
+    /// catalog-derived pick skips models the provider lists as unable to call tools.
+    async fn model_for(&self, provider: &str, tier: Tier, needs_tools: bool) -> Option<String>;
 }
 
 /// Model names that are never chat-completion models — excluded from tier candidacy.
@@ -155,8 +156,16 @@ impl PgTierRegistry {
 
     /// The catalog-derived tier mapping for `provider`: live `provider_models` joined
     /// to their current prices (model-name match, mirroring `DbPricing` semantics),
-    /// price-ranked and reduced to three tiers.
-    async fn catalog_derived(&self, provider: &str, tier: Tier) -> Option<String> {
+    /// price-ranked and reduced to three tiers. Models the listing says serve no chat
+    /// (embedding, image, audio) are never candidates; with `needs_tools`, nor are those it
+    /// says cannot call tools. A model the listing said nothing about stays, as most
+    /// providers publish no capabilities.
+    async fn catalog_derived(
+        &self,
+        provider: &str,
+        tier: Tier,
+        needs_tools: bool,
+    ) -> Option<String> {
         let rows: Vec<(String, f64)> = sqlx::query_as(
             r#"SELECT pm.model,
                       (mp.input_price_per_1m + mp.output_price_per_1m)::float8 AS price
@@ -170,9 +179,12 @@ impl PgTierRegistry {
                    ORDER BY mp.effective_from DESC
                    LIMIT 1
                ) mp ON true
-               WHERE pm.provider = $1"#,
+               WHERE pm.provider = $1
+                 AND pm.supports_chat IS NOT FALSE
+                 AND (NOT $2 OR pm.supports_tools IS NOT FALSE)"#,
         )
         .bind(provider)
+        .bind(needs_tools)
         .fetch_all(&self.db)
         .await
         .map_err(|e| {
@@ -194,6 +206,7 @@ impl PgTierRegistry {
         tracing::info!(
             target: "nasiko::llm_router::registry",
             provider = %provider, tier = ?tier, tier_level = tier.as_level(), model = %model,
+            needs_tools,
             "tier registry lookup — derived from live provider catalog (price-ranked)"
         );
         Some(model)
@@ -202,7 +215,7 @@ impl PgTierRegistry {
 
 #[async_trait]
 impl TierRegistry for PgTierRegistry {
-    async fn model_for(&self, provider: &str, tier: Tier) -> Option<String> {
+    async fn model_for(&self, provider: &str, tier: Tier, needs_tools: bool) -> Option<String> {
         let key = provider.trim().to_ascii_lowercase();
         if let Some(model) = self.operator_override(&key, tier).await {
             tracing::info!(
@@ -212,7 +225,7 @@ impl TierRegistry for PgTierRegistry {
             );
             return Some(model);
         }
-        self.catalog_derived(&key, tier).await
+        self.catalog_derived(&key, tier, needs_tools).await
     }
 }
 
@@ -226,7 +239,12 @@ pub(crate) mod test_support {
 
     #[async_trait]
     impl TierRegistry for StubRegistry {
-        async fn model_for(&self, provider: &str, tier: Tier) -> Option<String> {
+        async fn model_for(
+            &self,
+            provider: &str,
+            tier: Tier,
+            _needs_tools: bool,
+        ) -> Option<String> {
             match provider.trim().to_ascii_lowercase().as_str() {
                 "anthropic" => Some(
                     match tier {
@@ -366,9 +384,11 @@ mod tests {
     async fn stub_registry_serves_fixed_models() {
         let r = StubRegistry;
         assert_eq!(
-            r.model_for("anthropic", Tier::Tier1).await.as_deref(),
+            r.model_for("anthropic", Tier::Tier1, false)
+                .await
+                .as_deref(),
             Some("claude-opus-4-8")
         );
-        assert_eq!(r.model_for("gemini", Tier::Tier1).await, None);
+        assert_eq!(r.model_for("gemini", Tier::Tier1, false).await, None);
     }
 }

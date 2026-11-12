@@ -120,6 +120,10 @@ async fn responses_core(
         turn_ordinal: user_turn_ordinal(body.get("input")),
         is_tool_continuation: is_tool_continuation(body.get("input")),
         query,
+        needs_tools: body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty()),
     };
     let mut routed = resolve_routed_request(
         ctx,
@@ -1130,7 +1134,7 @@ mod tests {
 
     #[async_trait]
     impl crate::routing::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: crate::routing::Tier) -> Option<String> {
+        async fn model_for(&self, _: &str, _: crate::routing::Tier, _: bool) -> Option<String> {
             None
         }
     }
@@ -1229,6 +1233,7 @@ mod tests {
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
             price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
+            refused_picks: Arc::default(),
         }
     }
 
@@ -1667,6 +1672,7 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
         };
         let parsed = parse_request(&json!({"input":"hi"})).unwrap();
         let result = translated_attempt(&context, &routed, &attempt, &parsed, Instant::now()).await;
@@ -2053,6 +2059,7 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
         };
         let mut guard = AttemptGuard::new(
             &context,
@@ -2101,6 +2108,7 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
         };
         let mut guard = AttemptGuard::new(
             &context,

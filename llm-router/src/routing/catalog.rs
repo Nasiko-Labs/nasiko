@@ -19,7 +19,7 @@
 //! has no Gemini tier routing today. Unknown/absent catalogs degrade to no tier
 //! routing (the request's own model passes through), never to a wrong model.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -227,6 +227,109 @@ fn parse_models_response(body: &serde_json::Value) -> HashSet<String> {
     model_ids(body).into_iter().collect()
 }
 
+/// Where a `/models` entry states a capability, each pointer a JSON pointer into the entry.
+#[derive(Clone, Copy)]
+enum Signal {
+    /// A list that names the capability: Novita's `features` (`"function-calling"`),
+    /// OpenRouter's `supported_parameters` (`"tools"`).
+    Listed(&'static str, &'static str),
+    /// A boolean: Fireworks' `supports_tools`, Mistral's `capabilities.function_calling`.
+    Flag(&'static str),
+    /// A kind string, the capability holding for the listed kinds: Together's `type`.
+    Kind(&'static str, &'static [&'static str]),
+}
+
+/// Where each provider says a model can call tools.
+const TOOL_SIGNALS: [Signal; 4] = [
+    Signal::Listed("/features", "function-calling"),
+    Signal::Listed("/supported_parameters", "tools"),
+    Signal::Flag("/supports_tools"),
+    Signal::Flag("/capabilities/function_calling"),
+];
+
+/// Where each provider says a model serves chat completions: Fireworks' `supports_chat`,
+/// Mistral's `capabilities.completion_chat`, Novita's `model_type`, Together's `type`.
+const CHAT_SIGNALS: [Signal; 4] = [
+    Signal::Flag("/supports_chat"),
+    Signal::Flag("/capabilities/completion_chat"),
+    Signal::Kind("/model_type", &["chat"]),
+    Signal::Kind("/type", &["chat", "language", "code"]),
+];
+
+impl Signal {
+    /// Whether `entry` carries this signal at all.
+    fn present_in(self, entry: &serde_json::Value) -> bool {
+        match self {
+            Self::Listed(at, _) => entry.pointer(at).is_some_and(serde_json::Value::is_array),
+            Self::Flag(at) => entry.pointer(at).is_some_and(serde_json::Value::is_boolean),
+            Self::Kind(at, _) => entry.pointer(at).is_some_and(serde_json::Value::is_string),
+        }
+    }
+
+    /// What `entry` says, an entry without the signal counting as "no".
+    fn holds_for(self, entry: &serde_json::Value) -> bool {
+        match self {
+            Self::Listed(at, item) => entry
+                .pointer(at)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(item))),
+            Self::Flag(at) => entry.pointer(at).and_then(serde_json::Value::as_bool) == Some(true),
+            Self::Kind(at, kinds) => entry
+                .pointer(at)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| kinds.contains(&kind)),
+        }
+    }
+}
+
+/// What a listing states about one capability for each of its models, through the first of
+/// `signals` it uses. Once one entry carries that signal, an entry without it lacks the
+/// capability: Novita leaves `features` out for the models that refuse tools. A listing that
+/// uses none of them (OpenAI, Anthropic) yields nothing, so its models stay unknown.
+fn capability(body: &serde_json::Value, signals: &[Signal]) -> HashMap<String, bool> {
+    let entries = model_entries(body);
+    let Some(signal) = signals
+        .iter()
+        .copied()
+        .find(|signal| entries.iter().any(|entry| signal.present_in(entry)))
+    else {
+        return HashMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            Some((id.to_string(), signal.holds_for(entry)))
+        })
+        .collect()
+}
+
+/// Whether each listed model can call tools (see [`capability`]).
+fn tool_support(body: &serde_json::Value) -> HashMap<String, bool> {
+    capability(body, &TOOL_SIGNALS)
+}
+
+/// Whether each listed model serves chat completions (see [`capability`]).
+fn chat_support(body: &serde_json::Value) -> HashMap<String, bool> {
+    capability(body, &CHAT_SIGNALS)
+}
+
+/// What a listing states about each model's capabilities, for the catalog rows.
+#[derive(Default)]
+struct Capabilities {
+    tools: HashMap<String, bool>,
+    chat: HashMap<String, bool>,
+}
+
+impl Capabilities {
+    fn of(body: &serde_json::Value) -> Self {
+        Self {
+            tools: tool_support(body),
+            chat: chat_support(body),
+        }
+    }
+}
+
 /// Parse the Bedrock control-plane `ListFoundationModels` response:
 /// `{"modelSummaries": [{"modelId": "…", "inferenceAPIsSupported": {"converse": {"sync": true}}, …}]}`.
 /// Only models that support the Converse API and are ACTIVE are included.
@@ -301,39 +404,56 @@ pub(crate) async fn fetch_models_body(
     resp.json().await.ok()
 }
 
-/// Fetch one provider's model list. `None` on any failure — callers leave existing
-/// rows untouched.
+/// Fetch one provider's model list, with the capabilities its listing states (see
+/// [`capability`]). `None` on any failure — callers leave existing rows untouched.
 async fn fetch_models(
     http: &reqwest::Client,
     provider: &str,
     url: &str,
     api_key: &str,
     dialect: &ProviderDialect,
-) -> Option<HashSet<String>> {
+) -> Option<(HashSet<String>, Capabilities)> {
     let body = fetch_models_body(http, provider, url, api_key, dialect).await?;
     // Bedrock's control-plane API has a different response shape from the
     // OpenAI-compatible `/models` endpoint the other dialects use.
-    let models = match dialect {
-        ProviderDialect::BedrockConverse => parse_bedrock_foundation_models(&body),
-        _ => parse_models_response(&body),
+    let listed = match dialect {
+        ProviderDialect::BedrockConverse => (
+            parse_bedrock_foundation_models(&body),
+            Capabilities::default(),
+        ),
+        _ => (parse_models_response(&body), Capabilities::of(&body)),
     };
-    Some(models)
+    Some(listed)
 }
 
-/// Replace one provider's catalog rows with `models` (upsert + delete-stale).
+/// Replace one provider's catalog rows with `models` (upsert + delete-stale). A re-listed
+/// model takes its capabilities from this listing, so one the provider stops stating goes
+/// back to unknown.
 async fn sync_provider(
     db: &PgPool,
     provider: &str,
     models: &HashSet<String>,
+    capabilities: &Capabilities,
 ) -> Result<(), sqlx::Error> {
-    let models: Vec<&str> = models.iter().map(String::as_str).collect();
+    let mut models: Vec<&str> = models.iter().map(String::as_str).collect();
+    // One row order for every sync: two syncs of a provider at once (the startup loop and
+    // "Sync now") otherwise lock its rows in different orders and deadlock.
+    models.sort_unstable();
+    let stated = |of: &HashMap<String, bool>| -> Vec<Option<bool>> {
+        models.iter().map(|m| of.get(*m).copied()).collect()
+    };
+    let (tools, chat) = (stated(&capabilities.tools), stated(&capabilities.chat));
     sqlx::query(
-        "INSERT INTO provider_models (provider, model, last_seen_at) \
-         SELECT $1, m, now() FROM unnest($2::text[]) AS m \
-         ON CONFLICT (provider, model) DO UPDATE SET last_seen_at = now()",
+        "INSERT INTO provider_models (provider, model, supports_tools, supports_chat, last_seen_at) \
+         SELECT $1, m, t, c, now() FROM unnest($2::text[], $3::bool[], $4::bool[]) AS u(m, t, c) \
+         ON CONFLICT (provider, model) DO UPDATE \
+         SET last_seen_at = now(), supports_tools = EXCLUDED.supports_tools, \
+             supports_chat = EXCLUDED.supports_chat",
     )
     .bind(provider)
     .bind(&models)
+    .bind(&tools)
+    .bind(&chat)
     .execute(db)
     .await?;
     let deleted = sqlx::query(
@@ -375,13 +495,14 @@ async fn fetch_and_sync(
     dialect: &ProviderDialect,
 ) -> Result<(usize, HashSet<String>), SyncSkip> {
     let url = dialect.models_url(base);
-    let Some(models) = fetch_models(http, provider, &url, key, dialect).await else {
+    let Some((models, capabilities)) = fetch_models(http, provider, &url, key, dialect).await
+    else {
         return Err(SyncSkip::Unavailable);
     };
     if models.is_empty() {
         return Err(SyncSkip::NoModels);
     }
-    sync_provider(db, provider, &models)
+    sync_provider(db, provider, &models, &capabilities)
         .await
         .map_err(SyncSkip::Db)?;
     Ok((models.len(), models))
@@ -631,6 +752,96 @@ mod tests {
         let models = parse_models_response(&body);
         assert_eq!(models.len(), 2);
         assert!(models.contains("a") && models.contains("b"));
+    }
+
+    #[test]
+    fn tool_support_reads_novita_features() {
+        let novita = serde_json::json!({"data": [
+            {"id": "openai/gpt-oss-120b", "features": ["function-calling", "reasoning"]},
+            {"id": "meta-llama/llama-3.1-8b-instruct", "features": ["serverless"]},
+            // Novita omits `features` for these, and they answer tools with a 400.
+            {"id": "paddlepaddle/paddleocr-vl", "model_type": "chat"},
+            {"id": "google/gemma-3-12b-it", "features": null}
+        ]});
+        let tools = tool_support(&novita);
+        assert_eq!(tools.get("openai/gpt-oss-120b"), Some(&true));
+        assert_eq!(tools.get("meta-llama/llama-3.1-8b-instruct"), Some(&false));
+        assert_eq!(tools.get("paddlepaddle/paddleocr-vl"), Some(&false));
+        assert_eq!(tools.get("google/gemma-3-12b-it"), Some(&false));
+    }
+
+    #[test]
+    fn tool_support_reads_openrouter_supported_parameters() {
+        let openrouter = serde_json::json!({"data": [
+            {"id": "or/tool-model", "supported_parameters": ["tools", "temperature"]},
+            {"id": "or/plain-model", "supported_parameters": ["temperature"]}
+        ]});
+        let tools = tool_support(&openrouter);
+        assert_eq!(tools.get("or/tool-model"), Some(&true));
+        assert_eq!(tools.get("or/plain-model"), Some(&false));
+    }
+
+    #[test]
+    fn tool_support_reads_fireworks_and_mistral_flags() {
+        let fireworks = serde_json::json!({"data": [
+            {"id": "accounts/fireworks/models/gpt-oss-120b", "supports_tools": true},
+            {"id": "accounts/fireworks/models/flux", "supports_tools": false}
+        ]});
+        let tools = tool_support(&fireworks);
+        assert_eq!(
+            tools.get("accounts/fireworks/models/gpt-oss-120b"),
+            Some(&true)
+        );
+        assert_eq!(tools.get("accounts/fireworks/models/flux"), Some(&false));
+
+        let mistral = serde_json::json!({"data": [
+            {"id": "mistral-large-latest", "capabilities": {"function_calling": true}},
+            {"id": "mistral-ocr-latest", "capabilities": {"function_calling": false}}
+        ]});
+        let tools = tool_support(&mistral);
+        assert_eq!(tools.get("mistral-large-latest"), Some(&true));
+        assert_eq!(tools.get("mistral-ocr-latest"), Some(&false));
+    }
+
+    #[test]
+    fn chat_support_reads_each_providers_model_kind() {
+        let together = serde_json::json!([
+            {"id": "openai/gpt-oss-120b", "type": "chat"},
+            {"id": "BAAI/bge-base-en-v1.5", "type": "embedding"},
+            {"id": "black-forest-labs/FLUX.1-schnell", "type": "image"}
+        ]);
+        let chat = chat_support(&together);
+        assert_eq!(chat.get("openai/gpt-oss-120b"), Some(&true));
+        assert_eq!(chat.get("BAAI/bge-base-en-v1.5"), Some(&false));
+        assert_eq!(chat.get("black-forest-labs/FLUX.1-schnell"), Some(&false));
+
+        let novita = serde_json::json!({"data": [
+            {"id": "openai/gpt-oss-120b", "model_type": "chat"},
+            {"id": "baai/bge-m3", "model_type": "embedding"}
+        ]});
+        assert_eq!(chat_support(&novita).get("baai/bge-m3"), Some(&false));
+
+        let fireworks = serde_json::json!({"data": [
+            {"id": "accounts/fireworks/models/flux", "supports_chat": false}
+        ]});
+        assert_eq!(
+            chat_support(&fireworks).get("accounts/fireworks/models/flux"),
+            Some(&false)
+        );
+
+        let mistral = serde_json::json!({"data": [
+            {"id": "mistral-embed", "capabilities": {"completion_chat": false}}
+        ]});
+        assert_eq!(chat_support(&mistral).get("mistral-embed"), Some(&false));
+    }
+
+    #[test]
+    fn a_listing_without_capabilities_leaves_every_model_unknown() {
+        let openai = serde_json::json!({"data": [{"id": "gpt-4o", "object": "model"}]});
+        assert!(tool_support(&openai).is_empty());
+        // Together lists a model type, not tool support.
+        let together = serde_json::json!([{"id": "meta-llama/Llama-3.3-70B", "type": "chat"}]);
+        assert!(tool_support(&together).is_empty());
     }
 
     fn entry(label: &str, sync_enabled: bool) -> CustomProviderEntry {
