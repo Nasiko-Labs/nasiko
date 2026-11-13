@@ -15,20 +15,18 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use nasiko_hitl::rules::{self, RuleTarget, SigningRule};
 use nasiko_hitl::{
     AUTH_ACTION_CONFIRM, AUTH_ACTION_START, AUTH_OUTCOME_CONFIRMED, AUTH_OUTCOME_DENIED,
-    DECISION_APPROVE, DECISION_REJECT, DecisionProvenance, DecisionSurface, ExpectedDecision,
-    GRANT_SCOPE_ONCE, GRANT_SCOPE_SESSION, HitlAction, HitlIdentity, HitlKind, HitlOrigin,
-    HitlRequest, HitlStatus, ResolveDecision, ResolveOutcome, ResumeStatus, SignedDecision,
-    SignedRecord, authorize_hitl_action, chain,
+    DECISION_APPROVE, DECISION_REJECT, GRANT_SCOPE_ONCE, GRANT_SCOPE_SESSION, HitlAction,
+    HitlIdentity, HitlKind, HitlRequest, HitlStatus, ResolveDecision, ResolveOutcome, ResumeStatus,
+    authorize_hitl_action,
 };
 
 use crate::auth::Claims;
@@ -42,17 +40,6 @@ pub fn router() -> Router<AppState> {
         .route("/hitl/{id}/cancel", post(cancel))
         .route("/hitl/{id}/stream", get(stream_one))
         .route("/hitl/{id}/requeue", post(requeue_resume))
-        .route("/hitl/{id}/decision", get(get_decision))
-        .route(
-            "/hitl/signing-rules",
-            get(list_signing_rules).put(put_signing_rule),
-        )
-        .route("/hitl/signing-rules/{rule_id}", delete(delete_signing_rule))
-        .route("/hitl/agents/{agent_id}/approvals", get(list_approvals))
-        .route(
-            "/hitl/agents/{agent_id}/approvals/verify",
-            get(verify_approvals),
-        )
 }
 
 /// Covers every `HitlKind`'s resolve shape: `answer` for `input_required`, `auth_action` for
@@ -83,23 +70,12 @@ pub(crate) struct HitlResolveRequest {
     custom_answer: Option<String>,
     auth_action: Option<String>,
     decision: Option<String>,
-    /// `tool_approval` only: `once` (the default) or `session`. A coding agent's approval is
-    /// always answered once, so there `session` is accepted as an alias of `once` and recorded as
-    /// `once`; any other value is a `400`.
     scope: Option<String>,
-    /// Free-form note from the human, stored in `human_response` for `tool_approval` and never
-    /// interpreted by this handler. It is audit-only, except on a coding agent's rejection: there it
-    /// is the person's feedback, kept trimmed and masked (absent when blank), and the session's next
-    /// turn hands it to the agent (`coding::questions`).
+    /// Free-form, audit-only note from the human — stored verbatim in `human_response` for
+    /// `tool_approval`, never interpreted by this handler.
     note: Option<String>,
     #[allow(dead_code)]
     message: Option<String>,
-    /// A paired phone's attestation of this very decision (`nasiko_hitl::attest`): the
-    /// payload it signed and the signature. Only accepted with a device-bound session whose
-    /// device matches `payload.device_id`; verified before anything is resolved, and recorded
-    /// on the approval-chain row.
-    #[schema(value_type = Object)]
-    signature: Option<SignedDecision>,
 }
 
 /// `HitlResolveRequest.answer`'s wire shape — see that field's doc comment for what each variant
@@ -175,39 +151,6 @@ fn validate_resolve_payload_lengths(payload: &HitlResolveRequest) -> Result<(), 
         return Err("answer/custom_answer/note exceeds the maximum allowed length");
     }
     Ok(())
-}
-
-/// The scope a `tool_approval` resolve is recorded with, or the `400` message for one it refuses.
-///
-/// `session` is a standing grant, and only an MCP tool call has one (`mcp_session_tool_grants`,
-/// keyed by connector). A coding agent's approval is answered with one allow-once per call, so a
-/// `session` request on it — which the shipped web UI still sends — is honoured as `once`: the
-/// stored response, and the settled `approval` event built from it, then say what really happened.
-fn tool_approval_scope(
-    origin: HitlOrigin,
-    requested: Option<&str>,
-) -> Result<&'static str, &'static str> {
-    match (requested, origin) {
-        (None | Some(GRANT_SCOPE_ONCE), _)
-        | (Some(GRANT_SCOPE_SESSION), HitlOrigin::CodingAgent) => Ok(GRANT_SCOPE_ONCE),
-        (Some(GRANT_SCOPE_SESSION), _) => Ok(GRANT_SCOPE_SESSION),
-        (Some(_), _) => Err("scope must be \"once\" or \"session\""),
-    }
-}
-
-/// The note a `tool_approval` resolve is stored with.
-///
-/// Every note is stored as sent, except a coding agent's rejection: its note is what the person
-/// tells the agent, which the session's next turn passes on (`coding::questions`), so it is trimmed,
-/// dropped when blank (nothing to pass on) and masked like everything else a coding session shows or
-/// sends (`coding::args::mask_text`). Approvals and every other origin keep their audit-only note.
-fn stored_note(origin: HitlOrigin, approve: bool, note: Option<String>) -> Option<String> {
-    if approve || !matches!(origin, HitlOrigin::CodingAgent) {
-        return note;
-    }
-    let note = note?;
-    let text = note.trim();
-    (!text.is_empty()).then(|| crate::coding::args::mask_text(text))
 }
 
 /// Validates and shapes a structured `input_required` answer into the exact `human_response` JSON
@@ -304,7 +247,10 @@ fn internal_error(context: &'static str, error: impl std::fmt::Display) -> Respo
 
 fn identity(claims: &Claims) -> Result<HitlIdentity, (StatusCode, &'static str)> {
     let user_id = claims.user_uuid()?;
-    Ok(HitlIdentity { user_id })
+    Ok(HitlIdentity {
+        user_id,
+        is_superuser: claims.is_superuser,
+    })
 }
 
 fn allowed_actions(kind: HitlKind) -> &'static [&'static str] {
@@ -340,8 +286,6 @@ pub(crate) fn to_response(row: &HitlRequest) -> Value {
             "maf_step_index": row.maf_step_index,
         },
         "allowed_actions": allowed_actions(row.kind),
-        // What a phone binds its signature to; see `nasiko_hitl::attest::request_hash`.
-        "request_hash": nasiko_hitl::request_hash(row),
         "expires_at": row.expires_at,
         "created_at": row.created_at,
         "resolved_at": row.resolved_at,
@@ -353,32 +297,11 @@ async fn list_pending(State(state): State<AppState>, claims: Claims) -> Response
         Ok(i) => i,
         Err(e) => return e.into_response(),
     };
-    let rows = match state.hitl_store.list_pending_for(&identity).await {
-        Ok(rows) => rows,
-        Err(e) => return internal_error("list_pending: store error", e),
-    };
-    let rules = match rules::list(&state.db).await {
-        Ok(r) => r,
-        Err(e) => return internal_error("list_pending: rules", e),
-    };
-    let data: Vec<Value> = rows
-        .iter()
-        .map(|row| with_signature_flag(to_response(row), &rules, row))
-        .collect();
-    Json(json!({ "data": data })).into_response()
-}
-
-/// Adds `signature_required` to a request DTO: whether a decision on it must be signed by a
-/// paired device (`nasiko_hitl::rules`). Only the mobile-facing reads carry it; the chat and MAF
-/// session views reuse `to_response` without it, and an absent flag reads as `false`.
-fn with_signature_flag(mut body: Value, rules: &[SigningRule], row: &HitlRequest) -> Value {
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert(
-            "signature_required".to_owned(),
-            json!(nasiko_hitl::requires_signature(rules, row)),
-        );
+    match state.hitl_store.list_pending_for(&identity).await {
+        Ok(rows) => Json(json!({ "data": rows.iter().map(to_response).collect::<Vec<_>>() }))
+            .into_response(),
+        Err(e) => internal_error("list_pending: store error", e),
     }
-    body
 }
 
 async fn get_one(State(state): State<AppState>, claims: Claims, Path(id): Path<Uuid>) -> Response {
@@ -400,11 +323,7 @@ async fn get_one(State(state): State<AppState>, claims: Claims, Path(id): Path<U
         )
             .into_response();
     }
-    let rules = match rules::list(&state.db).await {
-        Ok(r) => r,
-        Err(e) => return internal_error("get_one: rules", e),
-    };
-    Json(with_signature_flag(to_response(&row), &rules, &row)).into_response()
+    Json(to_response(&row)).into_response()
 }
 
 async fn resolve(
@@ -435,33 +354,9 @@ async fn resolve(
         )
             .into_response();
     }
-    let provenance = match attested_provenance(&state, &claims, &row, &payload).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    // A request under a signing rule is decided only by a signed decision, from any surface:
-    // a browser click or a bare device token is not the person on a verified device.
-    let rules = match rules::list(&state.db).await {
-        Ok(r) => r,
-        Err(e) => return internal_error("resolve: rules", e),
-    };
-    let signature_required = nasiko_hitl::requires_signature(&rules, &row);
-    let decides = row.kind != HitlKind::AuthRequired
-        || payload.auth_action.as_deref() == Some(AUTH_ACTION_CONFIRM);
-    if signature_required && decides && provenance.signed.is_none() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "signature_required",
-                "message": "this request can only be decided with a decision signed by a paired device",
-            })),
-        )
-            .into_response();
-    }
     // The finalized three-action dialog: allow once, allow for this session, deny — no `always`.
     // `scope` only matters on `approve`; defaults to `once` when omitted, so an existing caller
-    // that never sends it keeps single-use behavior unchanged. A coding agent's approval has no
-    // session grant to give: see `tool_approval_scope`.
+    // that never sends it keeps single-use behavior unchanged.
     if row.kind == HitlKind::ToolApproval {
         let decision = match payload.decision.as_deref().and_then(ResolveDecision::parse) {
             Some(d) => d,
@@ -474,21 +369,28 @@ async fn resolve(
             }
         };
         let approve = decision == ResolveDecision::Approve;
-        let scope = match tool_approval_scope(row.origin, payload.scope.as_deref()) {
-            Ok(scope) => scope,
-            Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+        let scope = match payload.scope.as_deref() {
+            None | Some(GRANT_SCOPE_ONCE) => GRANT_SCOPE_ONCE,
+            Some(GRANT_SCOPE_SESSION) => GRANT_SCOPE_SESSION,
+            Some(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "scope must be \"once\" or \"session\"",
+                )
+                    .into_response();
+            }
         };
 
         let status = decision.target_status();
         let human_response = json!({
             "decision": decision.as_str(),
             "scope": if approve { Some(scope) } else { None },
-            "note": stored_note(row.origin, approve, payload.note),
+            "note": payload.note,
         });
 
         let outcome = match state
             .hitl_store
-            .resolve_with_provenance(id, human_response, user_id, status, provenance)
+            .resolve(id, human_response, user_id, status)
             .await
         {
             Ok(outcome) => outcome,
@@ -505,7 +407,7 @@ async fn resolve(
                 auto_resolve_linked_direct_chat_row(&state, &row, user_id, approve).await;
                 // Best-effort latency optimization — the dispatcher's own poll loop is
                 // the real delivery guarantee, same as the shared path below.
-                state.wake_hitl_resume();
+                let _ = state.hitl_resume_tx.try_send(());
                 (row, false)
             }
             // `Expired`/`Canceled` both mean the row died WITHOUT ever being decided through
@@ -529,7 +431,7 @@ async fn resolve(
             ResolveOutcome::AlreadyDecided(row) => (row, true),
         };
 
-        let mut body = with_signature_flag(to_response(&row), &rules, &row);
+        let mut body = to_response(&row);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("already_resolved".to_string(), json!(already_resolved));
         }
@@ -637,13 +539,7 @@ async fn resolve(
 
     let outcome = match state
         .hitl_store
-        .resolve_with_provenance(
-            id,
-            human_response,
-            user_id,
-            HitlStatus::Resolved,
-            provenance,
-        )
+        .resolve(id, human_response, user_id, HitlStatus::Resolved)
         .await
     {
         Ok(outcome) => outcome,
@@ -663,7 +559,7 @@ async fn resolve(
             }
             // Best-effort latency optimization — the dispatcher's own poll loop is the real
             // delivery guarantee (§ Phase 3 item 5).
-            state.wake_hitl_resume();
+            let _ = state.hitl_resume_tx.try_send(());
             (row, false)
         }
         // §11: 409 for resolve-after-expired-or-canceled — distinct from the
@@ -702,7 +598,7 @@ async fn resolve(
         }
     }
 
-    let mut body = with_signature_flag(to_response(&row), &rules, &row);
+    let mut body = to_response(&row);
     if let Some(obj) = body.as_object_mut() {
         obj.insert("already_resolved".to_string(), json!(already_resolved));
     }
@@ -744,298 +640,13 @@ fn spawn_answer_message_insert(
     });
 }
 
-/// Where an unsigned decision comes from: a phone's device-bound session is `Mobile`, anything
-/// else a browser/desktop/CLI session.
-fn unsigned_provenance(claims: &Claims) -> DecisionProvenance {
-    match claims.device_id {
-        Some(device_id) => DecisionProvenance {
-            surface: DecisionSurface::Mobile,
-            device_id: Some(device_id),
-            signed: None,
-        },
-        None => DecisionProvenance::web(),
-    }
-}
-
-/// The decision the resolve body expresses, in the vocabulary a signed payload uses
-/// (`decision`, `scope`, `answer_hash`) — what the payload must say to be accepted for this
-/// body. `None` for a body that resolves nothing by itself (`auth_action: start`).
-fn expected_decision(
-    row: &HitlRequest,
-    payload: &HitlResolveRequest,
-    user_id: Uuid,
-    device_id: Uuid,
-) -> Option<ExpectedDecision> {
-    let (decision, scope, answer_hash) = match row.kind {
-        HitlKind::ToolApproval => {
-            let decision = payload.decision.clone()?;
-            let scope = (decision == DECISION_APPROVE).then(|| {
-                payload
-                    .scope
-                    .clone()
-                    .unwrap_or_else(|| GRANT_SCOPE_ONCE.to_owned())
-            });
-            (decision, scope, None)
-        }
-        HitlKind::InputRequired => {
-            let answer = match &payload.answer {
-                Some(HitlAnswer::Single(a)) => json!(a),
-                Some(HitlAnswer::Multiple(a)) => json!(a),
-                None => Value::Null,
-            };
-            let hash = nasiko_hitl::attest::answer_hash(&answer, payload.custom_answer.as_deref());
-            ("answer".to_owned(), None, Some(hash))
-        }
-        HitlKind::AuthRequired => {
-            if payload.auth_action.as_deref() != Some(AUTH_ACTION_CONFIRM) {
-                return None;
-            }
-            ("auth".to_owned(), None, None)
-        }
-    };
-    Some(ExpectedDecision {
-        request_id: row.id,
-        request_hash: nasiko_hitl::request_hash(row),
-        decision,
-        scope,
-        answer_hash,
-        user_id,
-        device_id,
-    })
-}
-
-/// Turns the body's optional `signature` into the decision's provenance, verifying it first:
-/// the caller must hold a device-bound session for the device the payload names, the device must
-/// still be paired, the payload must describe exactly this body for exactly this request (hash
-/// and all), be fresh, and verify against the registered key. An `Err` is the response to send.
-async fn attested_provenance(
-    state: &AppState,
-    claims: &Claims,
-    row: &HitlRequest,
-    payload: &HitlResolveRequest,
-) -> Result<DecisionProvenance, Response> {
-    let Some(signed) = &payload.signature else {
-        return Ok(unsigned_provenance(claims));
-    };
-    let Some(device_id) = claims.device_id else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "a signed decision needs a device-bound session",
-        )
-            .into_response());
-    };
-    let user_id = claims.user_uuid().map_err(|e| e.into_response())?;
-    let Some(expected) = expected_decision(row, payload, user_id, device_id) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "this request body does not carry a decision to sign",
-        )
-            .into_response());
-    };
-    let key: Option<(Vec<u8>, String)> = sqlx::query_as(
-        "SELECT pubkey_spki, pubkey_fpr FROM user_devices
-          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
-    )
-    .bind(device_id)
-    .bind(user_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| internal_error("resolve: device key lookup", e))?;
-    let Some((spki, pubkey_fpr)) = key else {
-        return Err((StatusCode::UNAUTHORIZED, "device revoked").into_response());
-    };
-    let skew = chrono::Duration::seconds(state.config.device_signature_skew_secs);
-    if let Err(e) =
-        nasiko_hitl::attest::verify_decision(signed, &expected, &spki, chrono::Utc::now(), skew)
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "signature_rejected", "reason": e.to_string() })),
-        )
-            .into_response());
-    }
-    let payload_value = serde_json::to_value(&signed.payload)
-        .map_err(|e| internal_error("resolve: signed payload", e))?;
-    Ok(DecisionProvenance {
-        surface: DecisionSurface::Mobile,
-        device_id: Some(device_id),
-        signed: Some(SignedRecord {
-            payload: payload_value,
-            signature: signed.signature.clone(),
-            pubkey_fpr,
-        }),
-    })
-}
-
-/// Superuser, or whoever may manage users (OSS: `role = 'admin'`; EE: ≥ admin): the people who
-/// set workspace policy.
-async fn may_manage_rules(state: &AppState, claims: &Claims) -> bool {
-    if claims.is_superuser {
-        return true;
-    }
-    let identity: nasiko_auth::Identity = claims.clone().into();
-    state.auth.can_manage_users(&identity).await
-}
-
-/// `GET /api/hitl/signing-rules` — every rule, for admins.
-async fn list_signing_rules(State(state): State<AppState>, claims: Claims) -> Response {
-    if !may_manage_rules(&state, &claims).await {
-        return (
-            StatusCode::FORBIDDEN,
-            "not authorized to read signing rules",
-        )
-            .into_response();
-    }
-    match rules::list(&state.db).await {
-        Ok(rows) => Json(json!({ "data": rows })).into_response(),
-        Err(e) => internal_error("signing-rules: list", e),
-    }
-}
-
-#[derive(Deserialize, ToSchema)]
-pub(crate) struct SigningRuleRequest {
-    /// `agent` | `tool` | `action`.
-    target_kind: String,
-    /// The agent's UUID, `"<connector_id>:<tool_name>"`, or a coding-agent action type.
-    target_key: String,
-}
-
-const MAX_RULE_KEY_LEN: usize = 256;
-
-/// `PUT /api/hitl/signing-rules` — adds a rule (idempotent on its target).
-async fn put_signing_rule(
-    State(state): State<AppState>,
-    claims: Claims,
-    Json(req): Json<SigningRuleRequest>,
-) -> Response {
-    if !may_manage_rules(&state, &claims).await {
-        return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
-    }
-    let user_id = match claims.user_uuid() {
-        Ok(u) => u,
-        Err(e) => return e.into_response(),
-    };
-    let Some(target) = RuleTarget::parse(&req.target_kind) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "target_kind must be \"agent\", \"tool\" or \"action\"",
-        )
-            .into_response();
-    };
-    let key = req.target_key.trim();
-    if key.is_empty() || key.len() > MAX_RULE_KEY_LEN {
-        return (
-            StatusCode::BAD_REQUEST,
-            "target_key is required (at most 256 bytes)",
-        )
-            .into_response();
-    }
-    if target == RuleTarget::Agent && key.parse::<Uuid>().is_err() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "an agent rule's target_key is the agent's UUID",
-        )
-            .into_response();
-    }
-    match rules::upsert(&state.db, target, key, user_id).await {
-        Ok(rule) => (StatusCode::OK, Json(rule)).into_response(),
-        Err(e) => internal_error("signing-rules: upsert", e),
-    }
-}
-
-/// `DELETE /api/hitl/signing-rules/{rule_id}`.
-async fn delete_signing_rule(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(rule_id): Path<Uuid>,
-) -> Response {
-    if !may_manage_rules(&state, &claims).await {
-        return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
-    }
-    match rules::delete(&state.db, rule_id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (StatusCode::NOT_FOUND, "no such rule").into_response(),
-        Err(e) => internal_error("signing-rules: delete", e),
-    }
-}
-
-/// `GET /api/hitl/{id}/decision` — the approval-chain row for one request, for whoever may view
-/// the request.
-async fn get_decision(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(id): Path<Uuid>,
-) -> Response {
-    let identity = match identity(&claims) {
-        Ok(i) => i,
-        Err(e) => return e.into_response(),
-    };
-    let row = match state.hitl_store.get(id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => return (StatusCode::NOT_FOUND, "hitl request not found").into_response(),
-        Err(e) => return internal_error("decision: store error", e),
-    };
-    if authorize_hitl_action(&identity, &row, HitlAction::View).is_err() {
-        return (
-            StatusCode::FORBIDDEN,
-            "not authorized to view this HITL request",
-        )
-            .into_response();
-    }
-    match chain::for_request(&state.db, id).await {
-        Ok(Some(record)) => Json(record).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "this request has not been decided").into_response(),
-        Err(e) => internal_error("decision: chain read", e),
-    }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ApprovalsQuery {
-    before_seq: Option<i64>,
-    limit: Option<i64>,
-}
-
-/// `GET /api/hitl/agents/{agent_id}/approvals` — an agent's chain, newest first, for anyone who
-/// may see the agent.
-async fn list_approvals(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(agent_id): Path<Uuid>,
-    axum::extract::Query(q): axum::extract::Query<ApprovalsQuery>,
-) -> Response {
-    if !crate::acl::can_access_agent(&state, &claims, agent_id).await {
-        return (StatusCode::FORBIDDEN, "not authorized to view this agent").into_response();
-    }
-    match chain::list(&state.db, agent_id, q.before_seq, q.limit.unwrap_or(100)).await {
-        Ok(rows) => Json(json!({ "data": rows })).into_response(),
-        Err(e) => internal_error("approvals: chain read", e),
-    }
-}
-
-/// `GET /api/hitl/agents/{agent_id}/approvals/verify` — walks the chain and reports the first
-/// broken link, if any.
-async fn verify_approvals(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(agent_id): Path<Uuid>,
-) -> Response {
-    if !crate::acl::can_access_agent(&state, &claims, agent_id).await {
-        return (StatusCode::FORBIDDEN, "not authorized to view this agent").into_response();
-    }
-    match chain::verify(&state.db, agent_id).await {
-        Ok(report) => Json(report).into_response(),
-        Err(e) => internal_error("approvals: chain verify", e),
-    }
-}
-
 /// Best-effort: record the `mcp_session_tool_grants` row an approved `scope=session` decision
 /// promises. `connector_id`/`tool_name`/`context_id` are guaranteed present by
-/// `chk_hitl_tool_approval_identity` for any MCP-tool `tool_approval` row, which is the only kind
-/// the caller reaches this with: a coding agent's approval has no connector (migration `0064`) and
-/// is never given a `session` scope (`tool_approval_scope`). A failure here is logged but never
-/// turned into an error response — the resolution itself already succeeded and is the
-/// authoritative outcome; worst case the agent's retry finds no grant and gets asked again, which
-/// is safe (never silently over-permissive), just not maximally convenient.
+/// `chk_hitl_tool_approval_identity` for any `kind=tool_approval` row, which the caller has
+/// already confirmed `row` is. A failure here is logged but never turned into an error response —
+/// the resolution itself already succeeded and is the authoritative outcome; worst case the
+/// agent's retry finds no grant and gets asked again, which is safe (never silently
+/// over-permissive), just not maximally convenient.
 async fn grant_session_scope(state: &AppState, row: &HitlRequest) {
     let (Some(connector_id), Some(tool_name), Some(context_id)) = (
         row.connector_id,
@@ -1083,10 +694,11 @@ async fn grant_session_scope(state: &AppState, row: &HitlRequest) {
             context_id: session_context_id,
             // `has_active_session_grant` (the MCP gateway's own retry-matching lookup) filters
             // `granted_by = <the flow's real user>`, resolved off the traceparent — never the
-            // HTTP caller who happened to click resolve. While a superuser could still resolve
-            // another user's row, binding the resolver's own id here (the function's previous
-            // `granted_by` parameter) wrote a grant that lookup could never match: the real user
-            // was re-prompted for the same tool on every subsequent message, forever. `row.owner_user_id` is the same value
+            // HTTP caller who happened to click resolve. `authorize_hitl_action` lets a
+            // superuser resolve another user's row, so binding the resolver's own id here (the
+            // function's previous `granted_by` parameter) wrote a grant that lookup could never
+            // match: the real user was re-prompted for the same tool on every subsequent
+            // message, forever. `row.owner_user_id` is the same value
             // `resolve_stable_session_context` just above is already keyed on, and the same
             // value `NewSessionGrant::granted_by`'s own doc comment names as the invariant.
             granted_by: row.owner_user_id,
@@ -1164,8 +776,8 @@ async fn auto_resolve_linked_direct_chat_row(
             // The frontend reconnects using `mcp_row.id` (what `resolve_display_row` showed it),
             // but `deliver()` only ever runs on `linked.id` — alias the two so either id finds the
             // same continuation buffer (see `ContinuationRegistry::alias`'s own doc comment).
-            state.continuation_events.alias(mcp_row.id, linked.id).await;
-            state.wake_hitl_resume();
+            state.continuation_events.alias(mcp_row.id, linked.id);
+            let _ = state.hitl_resume_tx.try_send(());
             // `linked` is the real resume now — never let the `mcp_tool` dispatcher also fire
             // `mcp_row`'s own task_id-less nudge on top of it (see this function's own doc comment).
             if let Err(e) =
@@ -1208,11 +820,7 @@ async fn cancel(State(state): State<AppState>, claims: Claims, Path(id): Path<Uu
             .into_response();
     }
 
-    let outcome = match state
-        .hitl_store
-        .cancel_with_provenance(id, identity.user_id, unsigned_provenance(&claims))
-        .await
-    {
+    let outcome = match state.hitl_store.cancel(id, identity.user_id).await {
         Ok(outcome) => outcome,
         Err(e) => return internal_error("cancel: store error", e),
     };
@@ -1248,8 +856,7 @@ async fn cancel(State(state): State<AppState>, claims: Claims, Path(id): Path<Uu
 /// actually received the answer is unknown) is otherwise stuck forever — `claim_for_resume` never
 /// re-selects it, by design, since a resume push isn't naturally idempotent. Superuser-only: this
 /// is an explicit "I've confirmed it's safe to retry" judgment call about a specific delivery, not
-/// a row-ownership action, so the row's own owner is not authorized to make it themselves. The
-/// answer leaves out the question and the human's answer ([`requeue_response`]).
+/// a row-ownership action, so the row's own owner is not authorized to make it themselves.
 async fn requeue_resume(
     State(state): State<AppState>,
     claims: Claims,
@@ -1264,7 +871,7 @@ async fn requeue_resume(
     }
 
     match nasiko_hitl::repo::requeue_resume(&state.db, id).await {
-        Ok(Some(row)) => Json(requeue_response(&row)).into_response(),
+        Ok(Some(row)) => Json(to_response(&row)).into_response(),
         Ok(None) => (
             StatusCode::CONFLICT,
             "row not found, or not in delivery_outcome_unknown",
@@ -1272,18 +879,6 @@ async fn requeue_resume(
             .into_response(),
         Err(e) => internal_error("requeue_resume: store error", e),
     }
-}
-
-/// A requeued row's state without its `question` and `human_response`: the superuser who requeues
-/// it is usually not its owner, and both quote the owner's conversation. A superuser sees other
-/// users' spend, never their conversations.
-fn requeue_response(row: &HitlRequest) -> Value {
-    let mut body = to_response(row);
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("question");
-        fields.remove("human_response");
-    }
-    body
 }
 
 /// True once nothing further will ever happen to this row without a brand-new request from
@@ -1414,7 +1009,6 @@ mod structured_answer_tests {
             scope: None,
             note: None,
             message: None,
-            signature: None,
         }
     }
 
@@ -1674,126 +1268,5 @@ mod structured_answer_tests {
         )
         .unwrap_err();
         assert!(err.contains("array"));
-    }
-}
-
-#[cfg(test)]
-mod tool_approval_scope_tests {
-    use super::*;
-
-    const REFUSAL: &str = "scope must be \"once\" or \"session\"";
-
-    #[test]
-    fn a_coding_agent_approval_takes_session_as_once() {
-        let scope = tool_approval_scope(HitlOrigin::CodingAgent, Some(GRANT_SCOPE_SESSION));
-        assert_eq!(scope, Ok(GRANT_SCOPE_ONCE));
-    }
-
-    #[test]
-    fn a_coding_agent_approval_defaults_to_once() {
-        assert_eq!(
-            tool_approval_scope(HitlOrigin::CodingAgent, None),
-            Ok(GRANT_SCOPE_ONCE)
-        );
-        assert_eq!(
-            tool_approval_scope(HitlOrigin::CodingAgent, Some(GRANT_SCOPE_ONCE)),
-            Ok(GRANT_SCOPE_ONCE)
-        );
-    }
-
-    #[test]
-    fn a_coding_agent_approval_refuses_the_turn_scope_and_any_other() {
-        for requested in ["turn", "always", ""] {
-            assert_eq!(
-                tool_approval_scope(HitlOrigin::CodingAgent, Some(requested)),
-                Err(REFUSAL),
-                "{requested:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_mcp_tool_approval_keeps_the_session_scope() {
-        assert_eq!(
-            tool_approval_scope(HitlOrigin::McpTool, Some(GRANT_SCOPE_SESSION)),
-            Ok(GRANT_SCOPE_SESSION)
-        );
-        assert_eq!(
-            tool_approval_scope(HitlOrigin::McpTool, Some(GRANT_SCOPE_ONCE)),
-            Ok(GRANT_SCOPE_ONCE)
-        );
-        assert_eq!(
-            tool_approval_scope(HitlOrigin::McpTool, None),
-            Ok(GRANT_SCOPE_ONCE)
-        );
-    }
-
-    #[test]
-    fn an_mcp_tool_approval_refuses_the_turn_scope() {
-        assert_eq!(
-            tool_approval_scope(HitlOrigin::McpTool, Some("turn")),
-            Err(REFUSAL)
-        );
-    }
-}
-
-#[cfg(test)]
-mod stored_note_tests {
-    use super::*;
-
-    fn note(text: &str) -> Option<String> {
-        Some(text.to_owned())
-    }
-
-    #[test]
-    fn a_coding_agent_rejection_keeps_its_note_trimmed() {
-        assert_eq!(
-            stored_note(
-                HitlOrigin::CodingAgent,
-                false,
-                note("  use the staging db \n")
-            ),
-            note("use the staging db")
-        );
-    }
-
-    #[test]
-    fn a_blank_coding_agent_rejection_note_is_dropped() {
-        for blank in ["", "   ", "\n\t "] {
-            assert_eq!(
-                stored_note(HitlOrigin::CodingAgent, false, note(blank)),
-                None,
-                "{blank:?}"
-            );
-        }
-        assert_eq!(stored_note(HitlOrigin::CodingAgent, false, None), None);
-    }
-
-    #[test]
-    fn a_coding_agent_rejection_note_is_masked() {
-        let stored = stored_note(
-            HitlOrigin::CodingAgent,
-            false,
-            note("use staging.\nAuthorization: Bearer abc.def-ghi"),
-        )
-        .expect("a note with text is kept");
-        assert!(stored.starts_with("use staging."), "{stored}");
-        assert!(!stored.contains("abc.def-ghi"), "{stored}");
-    }
-
-    #[test]
-    fn every_other_note_is_stored_as_sent() {
-        let sent = "  keep me  ";
-        // A coding agent's approval, and every other origin's approval or rejection.
-        assert_eq!(
-            stored_note(HitlOrigin::CodingAgent, true, note(sent)),
-            note(sent)
-        );
-        for origin in [HitlOrigin::McpTool, HitlOrigin::Orchestrator] {
-            for approve in [true, false] {
-                assert_eq!(stored_note(origin, approve, note(sent)), note(sent));
-            }
-        }
-        assert_eq!(stored_note(HitlOrigin::McpTool, false, note("")), note(""));
     }
 }

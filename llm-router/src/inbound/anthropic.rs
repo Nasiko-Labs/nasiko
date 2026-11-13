@@ -430,6 +430,7 @@ fn tool_choice_from_anthropic(v: &Value) -> Option<Value> {
     match v.get("type").and_then(Value::as_str) {
         Some("auto") => Some(json!("auto")),
         Some("any") => Some(json!("required")),
+        Some("none") => Some(json!("none")),
         Some("tool") => v
             .get("name")
             .and_then(Value::as_str)
@@ -775,6 +776,20 @@ mod tests {
         assert_eq!(req.tool_choice, Some(json!("required")));
         assert_eq!(req.messages[0].role, "system");
         assert_eq!(req.tools.as_ref().unwrap()[0].function.name, "f");
+    }
+
+    #[test]
+    fn parse_keeps_tool_choice_none() {
+        let req = AnthropicInbound
+            .parse_chat(json!({
+                "model": "claude-3-5-sonnet-20241022",
+                "max_tokens": 1024,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "tools": [{ "name": "f", "input_schema": { "type": "object" } }],
+                "tool_choice": { "type": "none" }
+            }))
+            .unwrap();
+        assert_eq!(req.tool_choice, Some(json!("none")));
     }
 
     #[test]

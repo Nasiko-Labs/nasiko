@@ -52,6 +52,14 @@ pub(crate) struct AgentMetadata {
     /// generated `search_vector` column indexes — an agent with no tags is
     /// findable by name and description only.
     tags: Vec<String>,
+    /// `writable` / `writablePath` from the card: deploy the agent with a
+    /// persistent, private `/workspace` volume (the `--writable` flag's effect),
+    /// which some agents (e.g. an opencode harness whose `$HOME` is `/workspace`)
+    /// need to start at all under the read-only root filesystem. Absent = false =
+    /// read-only, so a card that doesn't ask for it deploys exactly as before.
+    writable: bool,
+    /// Container mount target for that volume; `None` = the default `/workspace`.
+    writable_path: Option<String>,
 }
 
 pub(crate) fn read_agent_card(dir: &std::path::Path) -> Result<AgentMetadata, String> {
@@ -68,6 +76,20 @@ pub(crate) fn read_agent_card(dir: &std::path::Path) -> Result<AgentMetadata, St
 /// out of the pushed manifest — so an agent describes itself identically in the
 /// catalog however it was published.
 pub(crate) fn agent_metadata_from_card(card: &serde_json::Value) -> AgentMetadata {
+    // Optional deploy hint: a card that needs a persistent writable workspace sets
+    // `writable` (and optionally `writablePath`). Accept the snake-case spelling too, so
+    // a hand-written card isn't silently ignored. Absent = read-only (unchanged behavior).
+    let writable_path = card
+        .get("writablePath")
+        .or_else(|| card.get("writable_path"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    // A path implies writable, matching the CLI's `--writable-path` (agents/deploy.rs).
+    let writable = card
+        .get("writable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || writable_path.is_some();
     AgentMetadata {
         // Slugified, because this feeds `build_image_tag` and an OCI repository
         // name may not contain spaces or uppercase. A card naming itself
@@ -126,6 +148,8 @@ pub(crate) fn agent_metadata_from_card(card: &serde_json::Value) -> AgentMetadat
             }
             seen
         },
+        writable,
+        writable_path,
     }
 }
 
@@ -460,9 +484,11 @@ pub(crate) async fn build_and_deploy(
         env_vars,
         &state.config.agent_default_memory,
         plan,
-        // Catalog import has no --writable equivalent yet.
-        false,
-        None,
+        // Honor the card's writable hint (default read-only): an agent that declares it
+        // needs a persistent /workspace (e.g. an opencode harness) installs working from
+        // one click, instead of deploying read-only and failing to start.
+        meta.writable,
+        meta.writable_path.clone(),
         owner_id,
     );
     crate::agents::attach_pull_credential(
@@ -1159,6 +1185,12 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
             crate::agents::deploy_env::StateModeOnDeploy::Reset,
         )
         .await;
+        // Honor the writable hint from the card the publisher embedded in the manifest
+        // (default read-only), the same as the source path above.
+        let (writable, writable_path) = match &described {
+            Some(m) => (m.writable, m.writable_path.clone()),
+            None => (false, None),
+        };
         let mut spec = crate::agents::build_agent_spec(
             agent_id,
             &agent_name,
@@ -1167,9 +1199,8 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
             env_vars,
             &state.config.agent_default_memory,
             plan,
-            // Catalog import has no --writable equivalent yet.
-            false,
-            None,
+            writable,
+            writable_path,
             owner_id,
         );
         crate::agents::attach_pull_credential(
@@ -1288,6 +1319,30 @@ mod tests {
         assert_eq!(meta.skills, serde_json::json!([]));
         // Slug and display name still come through, so the agent is nameable.
         assert_eq!(meta.name, "bare");
+    }
+
+    #[test]
+    fn writable_hint_is_read_off_the_card_and_defaults_off() {
+        // Default: a card that says nothing deploys read-only, as before.
+        let plain = agent_metadata_from_card(&serde_json::json!({"name": "a"}));
+        assert!(!plain.writable);
+        assert_eq!(plain.writable_path, None);
+
+        // Explicit opt-in.
+        let yes = agent_metadata_from_card(&serde_json::json!({"name": "a", "writable": true}));
+        assert!(yes.writable);
+        assert_eq!(yes.writable_path, None);
+
+        // Explicit opt-out stays off.
+        assert!(!agent_metadata_from_card(&serde_json::json!({"writable": false})).writable);
+
+        // A path implies writable and is carried through; snake_case is accepted too.
+        let path = agent_metadata_from_card(&serde_json::json!({"writablePath": "/data"}));
+        assert!(path.writable);
+        assert_eq!(path.writable_path.as_deref(), Some("/data"));
+        let snake = agent_metadata_from_card(&serde_json::json!({"writable_path": "/data"}));
+        assert!(snake.writable);
+        assert_eq!(snake.writable_path.as_deref(), Some("/data"));
     }
 
     #[test]

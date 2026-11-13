@@ -9,8 +9,8 @@ use std::time::Instant;
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -78,13 +78,23 @@ pub async fn responses(
 fn gateway_error_response(error: GatewayError) -> Response {
     let status = error.status();
     let code = error_code(&error);
+    let retry_after = match &error {
+        GatewayError::OwnerAllowanceSpent { retry_after_secs } => Some(*retry_after_secs),
+        _ => None,
+    };
     let message = if matches!(error, GatewayError::Internal(_)) {
         tracing::error!(error = %error, "Responses handler internal error");
         "Internal server error".to_string()
     } else {
         error.to_string()
     };
-    responses_error(status, message, code)
+    let mut response = responses_error(status, message, code);
+    if let Some(secs) = retry_after {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(secs));
+    }
+    response
 }
 
 async fn responses_core(
@@ -1031,14 +1041,17 @@ fn log_response_usage(
     );
 }
 
+/// The latest user message's text for routing, with coding-harness wrappers removed the
+/// same way the chat surface does (`routing::latest_user_query`, NAS-1257).
 fn latest_user_text(input: Option<&Value>) -> Option<String> {
-    input
+    let text = input
         .and_then(Value::as_array)?
         .iter()
         .rev()
         .find(|item| item.get("role").and_then(Value::as_str) == Some("user"))
         .and_then(|item| item.get("content"))
-        .and_then(content_text)
+        .and_then(content_text)?;
+    crate::routing::strip_harness_wrappers(&text)
 }
 
 /// Number of top-level user turns so far in a Responses-API `input` array — the
@@ -1094,6 +1107,7 @@ fn error_code(error: &GatewayError) -> &'static str {
         | GatewayError::SecretNotFound(_, _)
         | GatewayError::NoApiKey
         | GatewayError::NoSharedUserConfig => "routing_configuration_error",
+        GatewayError::OwnerAllowanceSpent { .. } => "allowance_exhausted",
         GatewayError::Upstream(_) => "upstream_error",
         GatewayError::Internal(_) => "internal_error",
     }
@@ -1246,6 +1260,7 @@ mod tests {
             price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
             refused_picks: Arc::default(),
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
+            payer: Arc::new(crate::payer::CallerPays),
         }
     }
 
@@ -1286,6 +1301,21 @@ mod tests {
         assert_eq!(value["error"]["message"], "Internal server error");
         assert_eq!(value["error"]["type"], "server_error");
         assert_eq!(value["error"]["code"], "internal_error");
+    }
+
+    #[tokio::test]
+    async fn a_spent_allowance_is_a_429_allowance_exhausted() {
+        let response = gateway_error_response(GatewayError::OwnerAllowanceSpent {
+            retry_after_secs: 120,
+        });
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "120");
+        let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(value["error"]["code"], "allowance_exhausted");
+        assert_eq!(value["error"]["type"], "invalid_request_error");
+        assert!(value["error"]["message"].as_str().is_some_and(|m| {
+            m.starts_with("Today's calls on this agent's own model are used up.")
+        }));
     }
 
     #[tokio::test]
@@ -1433,7 +1463,7 @@ mod tests {
             .match_header("x-goog-api-key", "gemini-key")
             .match_body(mockito::Matcher::PartialJson(json!({
                 "contents":[{"role":"user","parts":[{"text":"weather"}]}],
-                "tools":[{"functionDeclarations":[{"name":"weather","parameters":{"type":"object"}}]}]
+                "tools":[{"functionDeclarations":[{"name":"weather","parametersJsonSchema":{"type":"object"}}]}]
             })))
             .with_status(200).with_header("content-type", "application/json")
             .with_body(json!({
@@ -2020,6 +2050,25 @@ mod tests {
                 .as_deref(),
             Some("completed")
         );
+    }
+
+    #[test]
+    fn routing_query_drops_harness_reminders() {
+        let input = json!([
+            {"role": "user", "content": "first prompt"},
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "<system-reminder>harness rules</system-reminder>"},
+                {"type": "input_text", "text": "refactor this function"},
+            ]},
+        ]);
+        assert_eq!(
+            latest_user_text(Some(&input)).as_deref(),
+            Some("refactor this function")
+        );
+        let only_reminder = json!([
+            {"role": "user", "content": "<system-reminder>harness rules</system-reminder>"},
+        ]);
+        assert_eq!(latest_user_text(Some(&only_reminder)), None);
     }
 
     #[test]

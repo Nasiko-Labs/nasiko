@@ -483,6 +483,7 @@ where
     // SDK base URL (`LLM_GATEWAY_BASE_URL`) directly at these `/v1/...` routes.
     let mut llm_ctx = nasiko_llm_router::LlmRouterCtx {
         ledger: state.usage_tracker.ledger(),
+        payer: state.shared_call_payer.clone(),
         ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
     };
     // The config routes clear this same cache on every change (`AppState::llm_config_cache`).
