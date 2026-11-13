@@ -256,19 +256,25 @@ pub(crate) async fn register_coding_agent(
 /// A soft-deleted agent matches for nobody, the superuser included: `DELETE /api/agents/{id}`
 /// leaves the row in place for history, so a listing that relied on each call site to add its
 /// own `deleted_at IS NULL` (`search` and `by_skill` did not) kept offering a removed agent.
+///
+/// Neither grant disjunct reaches a harness agent (`nasiko_auth::sharing`): a
+/// non-superuser sees one only as its owner, or when it is public (the platform's
+/// catalog rows).
 pub(crate) fn agent_access_predicate(user_bind: &str, org_bind: &str, table_ref: &str) -> String {
+    let grants_reach = nasiko_auth::sharing::grants_reach_sql(table_ref);
     format!(
         r#"({table_ref}.deleted_at IS NULL
            AND ({user_bind}::uuid IS NULL
              OR {table_ref}.owner_id = {user_bind}
              OR {table_ref}.is_public = TRUE
-             OR {table_ref}.id::text = ANY({org_bind})
-             OR EXISTS (
-                 SELECT 1 FROM agent_grants ag
-                 WHERE ag.agent_id = {table_ref}.id
-                   AND ((ag.grant_type = 'public' AND ag.grantee_id = '*')
-                     OR (ag.grant_type = 'user'   AND ag.grantee_id = {user_bind}::text))
-             )))"#
+             OR ({grants_reach} AND (
+                 {table_ref}.id::text = ANY({org_bind})
+                 OR EXISTS (
+                     SELECT 1 FROM agent_grants ag
+                     WHERE ag.agent_id = {table_ref}.id
+                       AND ((ag.grant_type = 'public' AND ag.grantee_id = '*')
+                         OR (ag.grant_type = 'user'   AND ag.grantee_id = {user_bind}::text))
+                 )))))"#
     )
 }
 
@@ -655,7 +661,10 @@ pub(crate) async fn list(
 /// per agent. Read-only override on the response, not persisted — avoids
 /// racing the crash guardian's own DB writes on K8s, and a stale read here is
 /// harmless where a stale write would linger.
-async fn reconcile_running_status(state: &AppState, agents: &mut [Agent]) {
+///
+/// Public so a build that serves this listing with its own handler applies the
+/// same override; otherwise its list shows a stopped agent as running.
+pub async fn reconcile_running_status(state: &AppState, agents: &mut [Agent]) {
     for agent in agents.iter_mut() {
         if let Some(live) = live_status(state, agent.id, &agent.status).await {
             agent.status = live;
@@ -716,6 +725,16 @@ pub(crate) struct AgentDetailResponse {
     /// (NAS-842). Served so a client can show and toggle the current state.
     #[serde(rename = "hitl_enabled")]
     hitl_enabled: bool,
+    /// The owner's parking choice: `auto` (parked when idle, woken by the next call) or
+    /// `resident` (always on). The Settings choice renders from this, for the reason
+    /// compress_enabled gives above.
+    #[serde(rename = "parking_policy")]
+    parking_policy: String,
+    /// Whether this server keeps a `resident` agent always on. `false` where every framework
+    /// agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
+    /// so the UI shows the choice unavailable instead of offering one that has no effect.
+    #[serde(rename = "resident_available")]
+    resident_available: bool,
     /// Whether this agent's card reads as code work, and so should be offered minimal-code
     /// mode at all. Served rather than re-derived in the browser: the settings page used to
     /// run its own `/code/i` over the skills, mirroring a Postgres `ILIKE '%code%'` in the
@@ -825,19 +844,21 @@ pub(crate) async fn get_one(
     }
 
     let can_manage = crate::acl::can_manage_agent(&state, &claims, agent.id).await;
-    let coding_agent_integration_id = match sqlx::query_scalar::<_, Option<String>>(
-        "SELECT coding_agent_integration_id FROM agents WHERE id = $1",
-    )
-    .bind(agent.id)
-    .fetch_one(&state.db)
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::error!(%error, agent_id = %agent.id, "coding-agent identity lookup failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
+    // Columns the shared `Agent` row does not carry, so every query mapping into it keeps working.
+    let (coding_agent_integration_id, parking_policy) =
+        match sqlx::query_as::<_, (Option<String>, String)>(
+            "SELECT coding_agent_integration_id, parking_policy FROM agents WHERE id = $1",
+        )
+        .bind(agent.id)
+        .fetch_one(&state.db)
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!(%error, agent_id = %agent.id, "agent detail columns lookup failed");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
 
     let skills: Vec<serde_json::Value> = agent
         .skills
@@ -857,6 +878,8 @@ pub(crate) async fn get_one(
         compress_enabled: agent.compress_enabled,
         minimal_code_enabled: agent.minimal_code_enabled,
         hitl_enabled: agent.hitl_enabled,
+        parking_policy,
+        resident_available: state.agent_scaling.honours_resident_policy(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),
         metadata: agent.metadata.0.clone(),
         status: agent.status.clone(),
@@ -1224,8 +1247,7 @@ pub(crate) async fn update(
              skills = COALESCE($9, skills),
              tags = COALESCE($10, tags),
              metadata = COALESCE($11, metadata),
-             status = CASE WHEN $18::text = 'resident' AND status = 'parked' AND $12::text IS NULL
-                           THEN 'stopped' ELSE COALESCE($12, status) END,
+             status = COALESCE($12, status),
              image = COALESCE($13, image),
              minimal_code_enabled = COALESCE($14, minimal_code_enabled),
              compress_enabled = COALESCE($15, compress_enabled),
@@ -1280,7 +1302,12 @@ pub(crate) async fn update(
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
     }
     match tx.commit().await {
-        Ok(()) => Json(agent).into_response(),
+        Ok(()) => {
+            if parking_policy.is_some() {
+                state.agent_scaling.parking_policy_changed(agent.id);
+            }
+            Json(agent).into_response()
+        }
         Err(e) => {
             tracing::error!(%e, "update agent: commit failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -1375,13 +1402,6 @@ pub(crate) async fn delete(
     .await
     {
         tracing::warn!(%e, %id, "delete agent: state token revoke failed");
-    }
-
-    // A parkable agent may be resting in (or serving from) its own sandbox, which the container
-    // teardown below does not know about, with its credentials stored beside the row. Release the
-    // sandbox and forget the credentials. Best-effort, like the rest of the teardown.
-    if let Err(e) = crate::agents::parking::release_agent_sandbox(&state, id).await {
-        tracing::warn!(%e, %id, "delete agent: could not release the agent's sandbox");
     }
 
     // Let enterprise-only, agent-keyed state clean itself up (e.g. a reserved name that has no
@@ -1978,26 +1998,28 @@ pub(crate) async fn registry_user_agents(
     let limit = q.limit.clamp(1, 100);
     let offset = q.offset.max(0);
 
-    // All users (including admins) see: owned + public + explicitly granted agents.
+    // All users (including admins) see: owned + public + explicitly granted agents. No grant
+    // reaches a harness agent (`nasiko_auth::sharing`).
     let pattern = q.q.as_deref().map(|s| format!("%{}%", s));
-    let agents = sqlx::query_as::<_, Agent>(
+    let agents = sqlx::query_as::<_, Agent>(&format!(
         r#"SELECT * FROM agents
            WHERE deleted_at IS NULL
              AND (
                owner_id = $1
                OR is_public = true
-               OR EXISTS (
+               OR ({grants_reach} AND EXISTS (
                    SELECT 1 FROM agent_grants ag
                    WHERE ag.agent_id = agents.id
                      AND ((ag.grant_type = 'public' AND ag.grantee_id = '*')
                        OR (ag.grant_type = 'user'   AND ag.grantee_id = $1::text))
-               )
+               ))
            )
              AND ($2::text IS NULL OR (name ILIKE $2 OR description ILIKE $2))
              AND ($3::text IS NULL OR status = $3)
            ORDER BY created_at DESC
            LIMIT $4 OFFSET $5"#,
-    )
+        grants_reach = nasiko_auth::sharing::grants_reach_sql("agents"),
+    ))
     .bind(user_id)
     .bind(&pattern)
     .bind(&q.status)

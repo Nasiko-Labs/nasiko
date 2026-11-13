@@ -243,7 +243,11 @@ const BM25_B: f64 = 0.75;
 /// order: keep the caller's own tools, then spend what is left of the budget on the MCP
 /// tools whose name and description best match the current turn. Dropping is real
 /// capability loss, which is why it is ranked rather than arbitrary and logged loudly.
-fn fit_tools(tools: Vec<ToolDef>, cap: usize, query: &str) -> (Vec<ToolDef>, Vec<String>) {
+pub(crate) fn fit_tools(
+    tools: Vec<ToolDef>,
+    cap: usize,
+    query: &str,
+) -> (Vec<ToolDef>, Vec<String>) {
     if cap == 0 || tools.len() <= cap {
         return (tools, Vec::new());
     }
@@ -343,7 +347,7 @@ fn tokenize(text: &str) -> Vec<String> {
 }
 
 /// The latest user turn — what the tools for *this* request should be relevant to.
-fn latest_user_text(messages: &[Message]) -> String {
+pub(crate) fn latest_user_text(messages: &[Message]) -> String {
     messages
         .iter()
         .rev()

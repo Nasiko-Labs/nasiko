@@ -206,6 +206,16 @@ async fn process_event(
     event: &CodingAgentEventV1,
     tempo_cutoff: Option<DateTime<Utc>>,
 ) -> Result<CodingAgentEventStatus, ProcessError> {
+    // Chat history (prompt, response, session title, tool bodies) is kept only by a server that
+    // accepts it — a local open-source control plane. A hosted one keeps what prices the turn,
+    // whatever the client sends.
+    let stripped;
+    let event = if state.config.coding_agent_ingest.accept_chat_history {
+        event
+    } else {
+        stripped = event.clone().without_content();
+        &stripped
+    };
     event.validate().map_err(ProcessError::Rejected)?;
     let expected_session_id =
         coding_agent_session_id(&event.source.agent_id, &event.session.source_id);
@@ -329,7 +339,7 @@ async fn process_event(
         .bind(&event.event_id)
         .fetch_one(&mut *tx)
         .await?;
-        if stored != payload && !same_turn_but_parent(&stored, &payload) {
+        if !is_replay(&stored, &payload) {
             return Err(ProcessError::Rejected(
                 "event_id already exists with a different payload".into(),
             ));
@@ -404,6 +414,18 @@ async fn process_event(
     .await?;
     tx.commit().await?;
     Ok(CodingAgentEventStatus::Accepted)
+}
+
+/// Whether `incoming` is a replay of the receipt already `stored` for its event id: the same
+/// turn, perhaps now carrying its subagent parent, or — once chat history stopped being kept — a
+/// turn stored earlier with its chat history, received again without it.
+fn is_replay(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
+    let without_content = serde_json::from_value::<CodingAgentEventV1>(stored.clone())
+        .ok()
+        .and_then(|event| serde_json::to_value(event.without_content()).ok());
+    std::iter::once(stored)
+        .chain(without_content.as_ref())
+        .any(|stored| stored == incoming || same_turn_but_parent(stored, incoming))
 }
 
 /// The caller's live registration of the turn's coding agent, or the rejection
@@ -662,6 +684,21 @@ mod tests {
             },
             capture_policy: CapturePolicy::Content,
         }
+    }
+
+    #[test]
+    fn a_turn_stored_with_chat_history_is_replayed_without_it() {
+        // One event: the fixture stamps the current time, so two calls would differ.
+        let captured = event();
+        let stored = serde_json::to_value(&captured).unwrap();
+        let replay = serde_json::to_value(captured.clone().without_content()).unwrap();
+        assert!(is_replay(&stored, &replay));
+        assert!(is_replay(&replay, &replay));
+
+        let mut other = captured.without_content();
+        other.turn.llm_calls[0].input_tokens += 1;
+        let other = serde_json::to_value(other).unwrap();
+        assert!(!is_replay(&stored, &other));
     }
 
     #[tokio::test]

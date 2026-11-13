@@ -45,23 +45,15 @@ const SCRATCH_DEFAULTS: [(&str, &str); 1] = [
 ];
 
 /// The session's own directory in the scratch area: `<scratch>/<key name>`, the name the
-/// harness agent's supervisor gives the same session.
-pub(super) fn session_scratch_dir(key: &SandboxKey) -> String {
+/// shared runtime's supervisor gives the same session.
+fn session_scratch_dir(key: &SandboxKey) -> String {
     format!("{HARNESS_SCRATCH_DIR}/{}", key.name())
 }
 
-/// The env key that names the session's scratch directory to the harness shim, which lets the
-/// agent write there as the permission gate already does (`turn::session_roots`); the shim reads
-/// the same name (`harness_shim::handshake::SESSION_SCRATCH`).
-pub const SESSION_SCRATCH_ENV: &str = "HARNESS_SESSION_SCRATCH";
-
-/// Adds the [`SCRATCH_FOLDERS`] env to `env`, each under the session's scratch directory, the
-/// [`SCRATCH_DEFAULTS`], and [`SESSION_SCRATCH_ENV`]. A variable `env` already sets (the
-/// profile's, say) keeps its value, except [`SESSION_SCRATCH_ENV`], which is always the session's
-/// own directory.
+/// Adds the [`SCRATCH_FOLDERS`] env to `env`, each under the session's scratch directory, and
+/// the [`SCRATCH_DEFAULTS`]. A variable `env` already sets (the profile's, say) keeps its value.
 pub fn add_scratch_env(env: &mut HashMap<String, String>, key: &SandboxKey) {
     let dir = session_scratch_dir(key);
-    env.insert(SESSION_SCRATCH_ENV.to_owned(), dir.clone());
     for (name, folder) in SCRATCH_FOLDERS {
         env.entry(name.to_owned())
             .or_insert_with(|| format!("{dir}/{folder}"));
@@ -109,19 +101,7 @@ mod tests {
             assert_eq!(env[name], format!("{dir}/{folder}"), "{name}");
         }
         assert_eq!(env["UV_LINK_MODE"], "copy");
-        // The shim is told the directory itself, so it lets the agent write there.
-        assert_eq!(env[SESSION_SCRATCH_ENV], dir);
-        assert_eq!(
-            env.len(),
-            SCRATCH_FOLDERS.len() + SCRATCH_DEFAULTS.len() + 1
-        );
-    }
-
-    #[test]
-    fn the_shim_is_always_told_the_sessions_own_scratch_directory() {
-        let mut env = HashMap::from([(SESSION_SCRATCH_ENV.to_owned(), "/etc".to_owned())]);
-        add_scratch_env(&mut env, &key(1));
-        assert_eq!(env[SESSION_SCRATCH_ENV], session_scratch_dir(&key(1)));
+        assert_eq!(env.len(), SCRATCH_FOLDERS.len() + SCRATCH_DEFAULTS.len());
     }
 
     #[test]

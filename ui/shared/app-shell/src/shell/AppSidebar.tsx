@@ -112,7 +112,8 @@ export type NavBadges = Partial<Record<string, { count: number; label: string }>
 export function AppSidebar({
   badges,
   hidden,
-}: { badges?: NavBadges; hidden?: readonly string[] } = {}) {
+  assessment = false,
+}: { badges?: NavBadges; hidden?: readonly string[]; assessment?: boolean } = {}) {
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const href = useRouterState({ select: (s) => s.location.href })
   const navigate = useNavigate()
@@ -195,9 +196,10 @@ export function AppSidebar({
             </>
           )}
         </SidebarMenu>
-        {/* In the rail a layer's brand row goes under the mark, which keeps expanding the sidebar. */}
+        {/* In the rail a layer's brand row goes under the mark, which keeps expanding the sidebar. A brand with
+            nothing to add there renders nothing, and leaves no gap. */}
         {rail && Brand ? (
-          <SidebarMenu>
+          <SidebarMenu className="has-[>li:empty]:hidden">
             <SidebarMenuItem>
               <Brand />
             </SidebarMenuItem>
@@ -237,12 +239,11 @@ export function AppSidebar({
         />
       ) : null}
       {/* {holds ? null : <WaitlistCard />} */}
-      {/* A layer's card above the footer, hidden while a page's panel holds the sidebar. The core's own
-          assessment is a banner above the top bar now (AppShell), and gives way to this card. */}
+      {/* A layer's card above the footer, hidden while a page's panel holds the sidebar. */}
       {holds || !SidebarCard ? null : <SidebarCard />}
       <SidebarFooter className={cn(GROUP, 'gap-0 border-t border-sidebar-border py-2')}>
         <SidebarMenu>
-          <HelpRows pathname={pathname} onPick={pick} assessment={!SidebarCard} />
+          <HelpRows pathname={pathname} onPick={pick} assessment={assessment} />
           {SHOW_STATUS ? <StatusRow /> : null}
           <AccountMenu onPick={pick} />
         </SidebarMenu>
@@ -443,7 +444,6 @@ function HelpRows({
 }: {
   pathname: string
   onPick(): void
-  /** The assessment row; off where a layer's card takes the assessment's place. */
   assessment: boolean
 }) {
   const { setOpenMobile } = useSidebar()
@@ -488,7 +488,7 @@ function HelpRows({
           <span className={LABEL}>{copy.help.cli}</span>
         </SidebarMenuButton>
       </SidebarMenuItem>
-      {/* Here whenever the banner could be, so the assessment stays one click away after it is dismissed. */}
+      {/* Only once its banner is dismissed, so the assessment stays one click away without showing twice. */}
       {assessment ? (
         <SidebarMenuItem>
           <SidebarMenuButton

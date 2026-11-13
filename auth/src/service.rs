@@ -63,26 +63,23 @@ impl AuthServiceImpl {
         .await;
     }
 
-    /// The user this `(provider, provider_id)` OAuth login resolves to, if
-    /// one already exists — an exact identity match, a *verified* email that
-    /// already belongs to a user (how one person keeps a single CP user
-    /// across Google + GitHub), or a username that already belongs to a user
-    /// (a pre-seeded account, or one whose provider label changed since a
-    /// previous login) — the same conflict target `upsert_oauth_user`'s own
-    /// `INSERT ... ON CONFLICT (username)` uses. Synthetic email placeholders
+    /// Whether this `(provider, provider_id)` OAuth login resolves to a user
+    /// that already exists: an exact identity match, or a *verified* email that
+    /// already belongs to a user (how one person keeps a single CP user across
+    /// Google + GitHub). Synthetic email placeholders
     /// (`{username}@{provider}.users`) are never matched: callers only pass
-    /// emails they have verified. `None` means this login would create a
-    /// brand-new user. Backs `would_create_user` (a read-only check of that
-    /// question, used to enforce a creation cap before provisioning), which
-    /// must resolve "new" exactly as `upsert_oauth_user`'s own find-or-create
-    /// does, or the cap and the write would disagree.
-    async fn find_existing_or_linked_user(
+    /// emails they have verified. Backs `would_create_user`, which must resolve
+    /// "new" exactly as `upsert_oauth_user`'s own find-or-create does, or a cap
+    /// on new accounts and the write would disagree.
+    ///
+    /// A username never matches: `insert_oauth_user` gives a first-time
+    /// sign-in whose username is taken a numbered username of its own.
+    async fn resolves_to_existing_user(
         &self,
         provider: &str,
         provider_id: &str,
-        username: &str,
         verified_email: Option<&str>,
-    ) -> Result<Option<ExistingUser>, AuthError> {
+    ) -> Result<bool, AuthError> {
         let existing: Option<(uuid::Uuid,)> = sqlx::query_as(
             "SELECT user_id FROM user_identities WHERE provider = $1 AND provider_id = $2",
         )
@@ -91,7 +88,7 @@ impl AuthServiceImpl {
         .fetch_optional(&self.db)
         .await?;
         if existing.is_some() {
-            return Ok(Some(ExistingUser::ExactMatch));
+            return Ok(true);
         }
 
         let linked: Option<(uuid::Uuid,)> = match verified_email {
@@ -103,35 +100,8 @@ impl AuthServiceImpl {
             }
             None => None,
         };
-        if linked.is_some() {
-            return Ok(Some(ExistingUser::LinkedByEmail));
-        }
-
-        // No `deleted_at IS NULL` filter here, unlike the email lookup above:
-        // `users.username` is a plain, non-partial `UNIQUE` constraint
-        // (`oss/migrations/0001_schema.sql`), so it still reserves a
-        // soft-deleted user's username too. `upsert_oauth_user`'s own
-        // `ON CONFLICT (username)` will match that row regardless of
-        // `deleted_at` — this has to agree, or a soft-deleted user's old
-        // username would look like a genuinely new signup here and get
-        // wrongly capacity-gated for what the real write actually does
-        // (reactivate/relink the existing row, not insert a new one).
-        let linked_by_username: Option<(uuid::Uuid,)> =
-            sqlx::query_as("SELECT id FROM users WHERE username = $1")
-                .bind(username)
-                .fetch_optional(&self.db)
-                .await?;
-        Ok(linked_by_username.map(|_| ExistingUser::LinkedByUsername))
+        Ok(linked.is_some())
     }
-}
-
-/// The three ways `find_existing_or_linked_user` can resolve to an existing
-/// user. Only the presence of a match is read today (by `would_create_user`);
-/// the variant names record which lookup matched for anyone extending this.
-enum ExistingUser {
-    ExactMatch,
-    LinkedByEmail,
-    LinkedByUsername,
 }
 
 /// How many usernames `insert_oauth_user` tries: the provider's own, then
@@ -623,13 +593,12 @@ impl AuthService for AuthServiceImpl {
         &self,
         provider: &str,
         provider_id: &str,
-        username: &str,
         verified_email: Option<&str>,
     ) -> Result<bool, AuthError> {
-        let found = self
-            .find_existing_or_linked_user(provider, provider_id, username, verified_email)
+        let existing = self
+            .resolves_to_existing_user(provider, provider_id, verified_email)
             .await?;
-        Ok(found.is_none())
+        Ok(!existing)
     }
 
     async fn lookup_user(&self, user_id: &str) -> Result<Identity, AuthError> {
@@ -724,7 +693,8 @@ impl AuthService for AuthServiceImpl {
         Ok(result.rows_affected())
     }
 
-    /// OSS access rule: owner ∪ public ∪ user-grant (superuser sees all).
+    /// OSS access rule: owner ∪ public ∪ user-grant (superuser sees all), where no grant reaches a
+    /// harness agent ([`crate::sharing`]).
     /// Team/department grants are EE-only — `EeAuthService` overrides this with the
     /// fuller check. This is the single source of truth for per-agent access in OSS;
     /// handlers reach it via `state.auth.can_access_agent`, so the check is
@@ -740,7 +710,7 @@ impl AuthService for AuthServiceImpl {
             return false;
         };
 
-        sqlx::query_scalar::<_, bool>(
+        sqlx::query_scalar::<_, bool>(&format!(
             r#"SELECT EXISTS(
                 SELECT 1 FROM agents a
                 WHERE a.id = $2
@@ -748,17 +718,18 @@ impl AuthService for AuthServiceImpl {
                   AND (
                       a.owner_id = $1
                       OR a.is_public = TRUE
-                      OR EXISTS (
+                      OR ({grants_reach} AND EXISTS (
                           SELECT 1 FROM agent_grants ag
                           WHERE ag.agent_id = a.id
                             AND (
                                 (ag.grant_type = 'public' AND ag.grantee_id = '*')
                              OR (ag.grant_type = 'user'   AND ag.grantee_id = $1::text)
                             )
-                      )
+                      ))
                   )
             )"#,
-        )
+            grants_reach = crate::sharing::grants_reach_sql("a"),
+        ))
         .bind(user_uuid)
         .bind(agent_uuid)
         .fetch_one(&self.db)

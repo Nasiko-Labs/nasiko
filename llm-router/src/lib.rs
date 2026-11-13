@@ -21,7 +21,7 @@ use axum::{
     Json, Router,
     routing::{get, post},
 };
-use nasiko_pricing::PricingEngine;
+use nasiko_pricing::{NoUsageLedger, PricingEngine, UsageLedger};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower_http::decompression::RequestDecompressionLayer;
@@ -99,6 +99,9 @@ pub struct LlmRouterCtx {
     /// Router picks a provider refused, which routing passes over for
     /// [`routing::refusals::REFUSAL_TTL`] in favour of the configured model.
     pub refused_picks: Arc<routing::refusals::RefusedPicks>,
+    /// Receives each priced call on the transaction of its `trace_usage` write.
+    /// [`NoUsageLedger`] unless the host supplies its own.
+    pub ledger: Arc<dyn UsageLedger>,
 }
 
 impl LlmRouterCtx {
@@ -169,6 +172,7 @@ impl LlmRouterCtx {
             pricing,
             price_gate,
             refused_picks: Arc::default(),
+            ledger: Arc::new(NoUsageLedger),
         }
     }
 }

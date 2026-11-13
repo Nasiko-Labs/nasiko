@@ -202,9 +202,6 @@ pub struct Coverage {
     pub unoptimized_spend_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_unoptimized: Option<TopUnoptimized>,
-    /// Share of measured saved tokens whose chars-per-token was calibrated against real reported
-    /// usage rather than the fallback divisor.
-    pub calibrated_pct: Option<f64>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -290,8 +287,6 @@ struct LayerRow {
     saved_input: i64,
     saved_output: i64,
     saved_cost: f64,
-    calibrated: i64,
-    uncalibrated: i64,
     /// Saved tokens this layer could not put a price on — no LLM call in the flow, or no
     /// `model_pricing` row covering the model it used. Drives the note that keeps an unpriceable
     /// figure from reading as a free one.
@@ -307,7 +302,8 @@ struct LayerRow {
 /// multiply by; their rows carry tokens and `saved_cost_usd = 0`. The flow's first `token_usage` row
 /// names the model that then read the context they trimmed, which is the rate those tokens would
 /// have been billed at. Same join `context_savings.rs` already uses (`PRICE_JOIN` there), keyed on
-/// `flow_id` instead of `trace_id` — the same value under two names.
+/// `flow_id` instead of `trace_id` — the same value under two names. The MCP gateway's tool-search
+/// rows are priced the same way: the gateway never sees a model either.
 ///
 /// Rows that already carry a model are left alone: IP-1 priced itself at the **effective blended
 /// input rate**, which accounts for the cached prefix. Re-pricing those at list rate here would
@@ -428,8 +424,6 @@ async fn measured_by_layer(
         "SELECT ss.layer, ss.program,
                 COALESCE(SUM(ss.saved_input_tokens), 0)::BIGINT  AS saved_input,
                 COALESCE(SUM(ss.saved_output_tokens), 0)::BIGINT AS saved_output,
-                COALESCE(SUM(ss.calibrated_tokens), 0)::BIGINT   AS calibrated,
-                COALESCE(SUM(ss.uncalibrated_tokens), 0)::BIGINT AS uncalibrated,
                 COALESCE(SUM(ss.priced_cost_usd), 0)::FLOAT8     AS saved_cost,
                 COALESCE(SUM(ss.unpriced_tokens), 0)::BIGINT     AS unpriced
            FROM savings_spend ss",
@@ -657,6 +651,10 @@ fn program_label(program: &str) -> &'static str {
         "pacms" => "Shorter chat history",
         "ponytail" => "Less code written",
         "prompt_comments" => "Leaner agent instructions",
+        // Compact signatures and tool search: both shrink the tool definitions the model reads.
+        "tool_lists" => "Smaller tool lists",
+        // Context an edition injects into the prompt, packed under a token budget.
+        "context_budget" => "Smaller injected context",
         _ => "Other",
     }
 }
@@ -844,8 +842,6 @@ async fn coverage(
     db: &PgPool,
     q: &SavingsQuery<'_>,
     calls_in_window: i64,
-    calibrated: i64,
-    uncalibrated: i64,
 ) -> Result<Coverage, sqlx::Error> {
     #[derive(sqlx::FromRow)]
     struct Flags {
@@ -931,7 +927,6 @@ async fn coverage(
             agent_name: t.agent_name,
             spend_usd: t.spend_usd,
         }),
-        calibrated_pct: pct(calibrated as f64, (calibrated + uncalibrated) as f64),
     })
 }
 
@@ -939,9 +934,6 @@ async fn coverage(
 pub async fn get_savings(db: &PgPool, q: &SavingsQuery<'_>) -> Result<SavingsData, sqlx::Error> {
     let measured = measured_by_layer(db, q).await?;
     let spend = actual_spend(db, q).await?;
-
-    let calibrated: i64 = measured.iter().map(|r| r.calibrated).sum();
-    let uncalibrated: i64 = measured.iter().map(|r| r.uncalibrated).sum();
 
     // Measured layers, grouped into their programs.
     //
@@ -1077,7 +1069,7 @@ pub async fn get_savings(db: &PgPool, q: &SavingsQuery<'_>) -> Result<SavingsDat
             _ => by_session(db, q).await?,
         },
         by_program,
-        coverage: coverage(db, q, spend.calls, calibrated, uncalibrated).await?,
+        coverage: coverage(db, q, spend.calls).await?,
     })
 }
 
@@ -1379,6 +1371,8 @@ mod tests {
         assert_eq!(program_label("pacms"), "Shorter chat history");
         assert_eq!(program_label("caveman"), "Smaller prompts");
         assert_eq!(program_label("ponytail"), "Less code written");
+        assert_eq!(program_label("tool_lists"), "Smaller tool lists");
+        assert_eq!(program_label("context_budget"), "Smaller injected context");
     }
     // ── honesty of the zero/partial notes ────────────────────────────────────
 

@@ -1,7 +1,8 @@
 //! Fire-and-forget usage logging to the `trace_usage` spend table.
 //!
 //! Adds each LLM call to its `(trace_id, agent_name)` row, priced here in Rust
-//! through the platform's single cost engine. Failures are logged and swallowed — usage logging must
+//! through the platform's single cost engine, and hands the call to the host's
+//! [`UsageLedger`] on the same transaction. Failures are logged and swallowed — usage logging must
 //! never break or delay the response.
 //!
 //! Missing exact prices fall back through the shared engine. Pricing provenance
@@ -14,7 +15,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use nasiko_pricing::{PricingEngine, PromptConvention, RawUsage};
+use nasiko_pricing::{LedgerEntry, PricingEngine, PromptConvention, RawUsage, UsageLedger};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -61,6 +62,11 @@ pub struct UsageRecord {
     /// having: IP-1 leaves a row only when it acted, so a missing block is ambiguous between
     /// "off" and "nothing to do". This one always says which.
     pub brevity_metadata: Option<serde_json::Value>,
+    /// Pre-serialized `metadata.compact_tools` block (`compact_tools::to_metadata`): what this call
+    /// did with compact schemas and the tool-definition bytes it sent. Unlike the blocks above it
+    /// is added up across a flow's calls, not overwritten (see [`write_trace_usage`]). `None` on
+    /// a call that did not come through chat (embeddings, `/v1/responses`, a failed attempt).
+    pub compact_tools_metadata: Option<serde_json::Value>,
     /// `(bytes_in, bytes_out)` from IP-1 when it actually reduced the payload, for the
     /// `token_savings` ledger. Two integers rather than the compression module's type, so this
     /// module stays a pure DB concern.
@@ -70,6 +76,10 @@ pub struct UsageRecord {
     /// would price a saving at a different rate than the spend it is subtracted from, and the
     /// reduction percentage would stop being coherent.
     pub compress_bytes: Option<(usize, usize)>,
+    /// `(native, compact)` tool-definition bytes when this call was served by a compact-tools
+    /// request whose reply decoded. `None` when compaction was skipped, or when the reply did not
+    /// decode and the native request was re-sent: that call carried the full schemas.
+    pub compact_tools_bytes: Option<(usize, usize)>,
     /// Total text bytes actually sent, after compression and the brevity directive. Calibrates
     /// chars-per-token against this very call rather than a fixed divisor (see `savings.rs`).
     pub request_bytes: Option<usize>,
@@ -139,7 +149,9 @@ impl UsageRecord {
             platform_paid: attempt.platform_paid,
             compress_metadata: None,
             brevity_metadata: None,
+            compact_tools_metadata: None,
             compress_bytes: None,
+            compact_tools_bytes: None,
             request_bytes: scope.request_bytes,
             failure: Some(attempt.failure),
         }
@@ -151,6 +163,7 @@ impl UsageRecord {
 pub fn spawn_log_failed(
     db: &PgPool,
     pricing: &Arc<PricingEngine>,
+    ledger: &Arc<dyn UsageLedger>,
     scope: &CallScope,
     attempts: Vec<FailedAttempt>,
 ) {
@@ -158,6 +171,7 @@ pub fn spawn_log_failed(
         spawn_log(
             db.clone(),
             pricing.clone(),
+            ledger.clone(),
             UsageRecord::failed_attempt(scope, attempt),
         );
     }
@@ -185,18 +199,25 @@ fn estimated_prompt_tokens(
 }
 
 /// Spawn the usage write so it never blocks the response.
-pub fn spawn_log(db: PgPool, pricing: Arc<PricingEngine>, record: UsageRecord) {
+pub fn spawn_log(
+    db: PgPool,
+    pricing: Arc<PricingEngine>,
+    ledger: Arc<dyn UsageLedger>,
+    record: UsageRecord,
+) {
     tokio::spawn(async move {
-        if let Err(e) = log_usage(db, pricing.as_ref(), record).await {
+        if let Err(e) = log_usage(db, pricing.as_ref(), ledger.as_ref(), record).await {
             tracing::warn!(error = %e, "llm_usage write failed (swallowed)");
         }
     });
 }
 
-/// Add one priced call to its `trace_usage` row.
+/// Add one priced call to its `trace_usage` row, and hand it to `ledger` on the same
+/// transaction.
 pub async fn log_usage(
     db: PgPool,
     pricing: &PricingEngine,
+    ledger: &dyn UsageLedger,
     record: UsageRecord,
 ) -> Result<(), String> {
     // trace_usage.user_id and token_savings.user_id are FKs to users(id); without a valid owner we
@@ -267,6 +288,7 @@ pub async fn log_usage(
         provider: record.provider.clone(),
         model: record.model.clone(),
         compress_bytes: record.compress_bytes,
+        compact_tools_bytes: record.compact_tools_bytes,
         request_bytes: record.request_bytes,
     };
 
@@ -278,6 +300,7 @@ pub async fn log_usage(
         cache_creation: serde_json::to_value(&cache_details).unwrap_or(serde_json::Value::Null),
         compress: record.compress_metadata,
         brevity: record.brevity_metadata,
+        compact_tools: record.compact_tools_metadata,
         failure: record.failure.map(|failure| FailureMetadata {
             failure,
             reported_usage,
@@ -310,6 +333,25 @@ pub async fn log_usage(
     write_trace_usage(&mut tx, &live)
         .await
         .map_err(|e| e.to_string())?;
+    let entry = LedgerEntry {
+        user_id: owner,
+        agent_id: agent,
+        operation_type: record.operation_type,
+        provider: &live.provider,
+        model: &live.model,
+        input_tokens: live.input_tokens,
+        output_tokens: live.output_tokens,
+        total_tokens: total.unwrap_or(live.input_tokens + live.output_tokens),
+        cache_read_tokens: live.cache_read_tokens,
+        cache_creation_tokens: live.cache_creation_tokens,
+        cost_usd: Some(live.cost_usd),
+        finish_reason: record.finish_reason.as_deref(),
+        metadata: &live.metadata,
+    };
+    ledger
+        .record(&mut tx, &entry)
+        .await
+        .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
 
     write_savings(
@@ -327,7 +369,8 @@ pub async fn log_usage(
 /// One priced LLM call, added live to its `trace_usage` row so budgets read
 /// spend with no materializer lag.
 struct LiveSpend {
-    /// Per-call metadata, merged into `trace_usage.metadata` (later call wins per key).
+    /// Per-call metadata, merged into `trace_usage.metadata` (later call wins per key, except
+    /// `compact_tools`, whose counters add up).
     metadata: serde_json::Value,
     owner: Uuid,
     agent: Option<Uuid>,
@@ -459,7 +502,21 @@ async fn write_trace_usage(
                source                       = CASE WHEN EXCLUDED.source = 'agent' THEN trace_usage.source ELSE EXCLUDED.source END,
                priced_by                    = 'router',
                materialized_at              = now(),
-               metadata                     = trace_usage.metadata || EXCLUDED.metadata"#,
+               -- Later call wins per key, except `compact_tools`: its flat counters are added
+               -- key by key, so a flow that compacted its first call and skipped the rest keeps
+               -- both (`compact_tools::to_metadata`).
+               metadata                     = trace_usage.metadata || EXCLUDED.metadata
+                   || CASE WHEN trace_usage.metadata ? 'compact_tools'
+                            AND EXCLUDED.metadata ? 'compact_tools'
+                       THEN jsonb_build_object('compact_tools', (
+                           SELECT jsonb_object_agg(
+                                      k,
+                                      COALESCE((trace_usage.metadata->'compact_tools'->>k)::bigint, 0)
+                                      + COALESCE((EXCLUDED.metadata->'compact_tools'->>k)::bigint, 0))
+                             FROM (SELECT jsonb_object_keys(trace_usage.metadata->'compact_tools')
+                                   UNION
+                                   SELECT jsonb_object_keys(EXCLUDED.metadata->'compact_tools')) AS keys(k)))
+                       ELSE '{}'::jsonb END"#,
     )
     .bind(&trace_id)
     .bind(&agent_name)
@@ -494,10 +551,11 @@ struct SavingsIds {
     provider: String,
     model: String,
     compress_bytes: Option<(usize, usize)>,
+    compact_tools_bytes: Option<(usize, usize)>,
     request_bytes: Option<usize>,
 }
 
-/// Write the per-layer savings row for this call, if any layer saved anything.
+/// Write the per-layer savings rows for this call, one for each layer that saved anything.
 ///
 /// Separate from the `trace_usage` upsert and best-effort within an already best-effort path: a
 /// missing savings row costs a dashboard a data point, while a failed one must not cost a request
@@ -510,35 +568,36 @@ async fn write_savings(
     cache_read: Option<i64>,
     cache_creation: Option<i64>,
 ) {
-    let Some((bytes_in, bytes_out)) = ids.compress_bytes else {
+    if ids.compress_bytes.is_none() && ids.compact_tools_bytes.is_none() {
         return;
-    };
+    }
     // The denominator of the blended rate must match the numerator's scope: `input` is already
     // disjoint from the cache counts by this point (`normalize_openai_details`), so prompt-side
     // tokens is their sum, not `input` alone.
     let prompt_side_tokens =
         input.unwrap_or(0) + cache_read.unwrap_or(0) + cache_creation.unwrap_or(0);
-
-    let row = crate::savings::compress_payload_row(
-        bytes_in,
-        bytes_out,
-        crate::savings::CallContext {
-            user_id: ids.owner,
-            agent_id: ids.agent,
-            flow_id: ids.flow_id.clone(),
-            provider: ids.provider.clone(),
-            model: ids.model.clone(),
-            cost,
-            prompt_side_tokens,
-            calibration: crate::savings::CalibrationInputs {
-                request_bytes: ids.request_bytes,
-                input_tokens: Some(prompt_side_tokens).filter(|t| *t > 0),
-            },
+    let ctx = crate::savings::CallContext {
+        user_id: ids.owner,
+        agent_id: ids.agent,
+        flow_id: ids.flow_id.clone(),
+        provider: ids.provider.clone(),
+        model: ids.model.clone(),
+        cost,
+        prompt_side_tokens,
+        calibration: crate::savings::CalibrationInputs {
+            request_bytes: ids.request_bytes,
+            input_tokens: Some(prompt_side_tokens).filter(|t| *t > 0),
         },
-    );
+    };
 
-    if let Some(row) = row {
-        nasiko_savings::insert(db, &row).await;
+    let compress = ids.compress_bytes.and_then(|(bytes_in, bytes_out)| {
+        crate::savings::compress_payload_row(bytes_in, bytes_out, ctx.clone())
+    });
+    let compact = ids
+        .compact_tools_bytes
+        .and_then(|(native, compact)| crate::savings::compact_tools_row(native, compact, ctx));
+    for row in compress.iter().chain(compact.iter()) {
+        nasiko_savings::insert(db, row).await;
     }
 }
 
@@ -559,6 +618,8 @@ struct MetadataInputs {
     compress: Option<serde_json::Value>,
     /// Always `Some` once the brevity layer exists: it records "skipped, and why" too.
     brevity: Option<serde_json::Value>,
+    /// `Some` on every chat call, applied or skipped; summed across the flow on write.
+    compact_tools: Option<serde_json::Value>,
     /// `None` for a call that succeeded.
     failure: Option<FailureMetadata>,
 }
@@ -591,6 +652,9 @@ fn build_metadata(inputs: MetadataInputs) -> serde_json::Value {
     if let Some(brevity) = inputs.brevity {
         metadata["brevity"] = brevity;
     }
+    if let Some(compact_tools) = inputs.compact_tools {
+        metadata["compact_tools"] = compact_tools;
+    }
     if let Some(failure) = inputs.failure {
         metadata["failure"] = serde_json::json!({
             "class": failure.failure.class,
@@ -619,6 +683,7 @@ mod tests {
             cache_creation: serde_json::Value::Null,
             compress: None,
             brevity: None,
+            compact_tools: None,
             failure: None,
         }
     }
@@ -638,6 +703,16 @@ mod tests {
             })
         );
         assert_eq!(build_metadata(inputs(false))["key_source"], "user_secret");
+    }
+
+    #[test]
+    fn a_chat_calls_compact_tools_block_reaches_the_row_metadata() {
+        let block = serde_json::json!({ "calls": 1, "applied": 1, "tool_bytes_sent": 10 });
+        let metadata = build_metadata(MetadataInputs {
+            compact_tools: Some(block.clone()),
+            ..inputs(true)
+        });
+        assert_eq!(metadata["compact_tools"], block);
     }
 
     /// NAS-1018: only a failed call with no reported usage gets a prompt estimate, at the

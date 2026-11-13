@@ -48,17 +48,19 @@ pub struct ConnectOptions {
     /// Don't give the agent your MCP connectors through the Nasiko gateway
     #[arg(long, conflicts_with = "no_routing", help_heading = HELP_HEADING)]
     pub no_mcp: bool,
-    /// Report sessions to Nasiko observability — tokens, latency and cost; add --content for
-    /// prompt and response text (asked on a terminal, off otherwise)
+    /// Report sessions to Nasiko observability: usage (tokens, cost, latency, models, tools and
+    /// subagents) always; chat history only to a cluster that keeps it, when asked or with --content
     #[arg(long, conflicts_with = "no_reporting", help_heading = HELP_HEADING)]
     pub reporting: bool,
     /// Don't report sessions
     #[arg(long, help_heading = HELP_HEADING)]
     pub no_reporting: bool,
-    /// Report sessions including prompt and response text (implies --reporting)
+    /// Also sync chat history (prompts, responses, tool output), where the cluster keeps it; a
+    /// cluster that doesn't gets usage only (implies --reporting)
     #[arg(long, conflicts_with_all = ["no_reporting", "no_content"], help_heading = HELP_HEADING)]
     pub content: bool,
-    /// Report tokens, latency and cost only — no prompt or response text (implies --reporting)
+    /// Sync usage only (tokens, cost, latency, models, tools and subagents), never chat history
+    /// (implies --reporting)
     #[arg(long, conflicts_with = "no_reporting", help_heading = HELP_HEADING)]
     pub no_content: bool,
     /// Reconnect even when the coding agent is still running
@@ -1277,15 +1279,7 @@ fn build_plan(
             false
         };
         if report {
-            let capture_content = match options.content_choice() {
-                Some(choice) => choice,
-                None if prompter.interactive() => prompter.confirm(
-                    "Include prompt and response text? (No sends only tokens, latency and cost)",
-                    true,
-                )?,
-                // A script asked for reporting, not for text: that takes --content.
-                None => false,
-            };
+            let capture_content = chat_history_choice(options, destination, prompter)?;
             for &i in &unreported {
                 agents[i].reporting = ReportingStep::Install {
                     capture_content,
@@ -1301,12 +1295,48 @@ fn build_plan(
     })
 }
 
+/// Whether reporting installed (or moved) to `destination` syncs chat history — prompts,
+/// responses, tool output — as well as usage. Only to a control plane that keeps it (its own
+/// answer, [`ReportingDestination::accepts_chat_history`]): there `--content`/`--no-content`
+/// decide, else a terminal is asked (default no) and a script gets usage only. One that doesn't
+/// never gets it, whatever the flags, and is said so instead; nor does one that couldn't be asked.
+fn chat_history_choice(
+    options: &ConnectOptions,
+    destination: Option<&ReportingDestination>,
+    prompter: &dyn Prompter,
+) -> Result<bool> {
+    let cluster = destination.map_or("this cluster", |here| here.cluster_name.as_str());
+    let keeps = destination.map_or(Some(false), |here| here.accepts_chat_history);
+    if keeps.is_none() {
+        term::print_warning(&integration::privacy_unknown(cluster));
+        return Ok(false);
+    }
+    if keeps == Some(false) {
+        if options.content {
+            term::print_warning(&integration::content_refused(cluster));
+        } else {
+            term::print_info(&integration::usage_only_notice(cluster));
+        }
+        return Ok(false);
+    }
+    match options.content_choice() {
+        Some(choice) => Ok(choice),
+        None if prompter.interactive() => {
+            term::print_warning(&integration::chat_history_warning(cluster));
+            prompter.confirm(&integration::chat_history_question(cluster), false)
+        }
+        None => Ok(false),
+    }
+}
+
 /// Installed reporting stays as it is, unless it delivers to another cluster or account than
 /// the active one (moved when asked, or when the flags ask for reporting), its hook needs
 /// reinstalling (likewise), it runs under another agent than the LLM routing that is kept
 /// (likewise — one coding agent is one control-plane agent), or the flags ask for a different
 /// content setting. Whatever is reinstalled keeps the saved content setting unless `--content`
-/// or `--no-content` says otherwise, so prompt and response text is never turned on unasked.
+/// or `--no-content` says otherwise, so prompt and response text is never turned on unasked —
+/// and never kept for a hosted control plane: one saved with it is reinstalled without. When the
+/// control plane couldn't be asked, the saved setting stands (`--no-content` still turns it off).
 fn existing_reporting_step(
     agent: &AgentPlan,
     options: &ConnectOptions,
@@ -1317,26 +1347,46 @@ fn existing_reporting_step(
     if options.no_reporting {
         return Ok(ReportingStep::Keep);
     }
-    let capture_content = options.content_choice().unwrap_or(local.capture_content);
+    let here_keeps_chat_history = destination.map_or(Some(false), |here| here.accepts_chat_history);
     let asked = |question: String| -> Result<bool> {
         Ok(options.mentions_reporting()
             || (prompter.interactive() && prompter.confirm(&question, true)?))
-    };
-    let install = |moving_from: Option<String>| ReportingStep::Install {
-        capture_content,
-        moving_from,
     };
     if let Some((from, to)) = reporting_elsewhere(local, destination) {
         let question = format!(
             "{} reports sessions to {from}. Move reporting to {to}?",
             local.display_name
         );
-        return Ok(if asked(question)? {
-            install(Some(from))
-        } else {
-            ReportingStep::Keep
+        if !asked(question)? {
+            return Ok(ReportingStep::Keep);
+        }
+        // Asked like new reporting: an earlier yes was given for another cluster.
+        return Ok(ReportingStep::Install {
+            capture_content: chat_history_choice(options, destination, prompter)?,
+            moving_from: Some(from),
         });
     }
+    let cluster = destination.map_or("this cluster", |here| here.cluster_name.as_str());
+    let capture_content = match here_keeps_chat_history {
+        Some(true) => options.content_choice().unwrap_or(local.capture_content),
+        Some(false) => {
+            if options.content {
+                term::print_warning(&integration::content_refused(cluster));
+            }
+            false
+        }
+        // Unknown, not no: an outage or an expired login must not rewrite an earlier answer.
+        None => {
+            if options.content && !local.capture_content {
+                term::print_warning(&integration::content_unconfirmed(cluster));
+            }
+            local.capture_content && options.content_choice() != Some(false)
+        }
+    };
+    let install = |moving_from: Option<String>| ReportingStep::Install {
+        capture_content,
+        moving_from,
+    };
     if !local.reporting_active {
         let question = format!(
             "{}'s session reporting hook {}. Reinstall it?",
@@ -1685,13 +1735,7 @@ fn print_routing_line(agent: &AgentPlan, plan: &Plan) {
 fn reporting_line(agent: &AgentPlan, plan: &Plan) -> String {
     let local = &agent.view.local;
     let destination = plan.destination.as_ref();
-    let content = |capture: bool| {
-        if capture {
-            "with prompt and response text"
-        } else {
-            "tokens, latency and cost only"
-        }
-    };
+    let content = integration::synced;
     let turn_on = format!(
         "{} connect {} --no-routing --reporting",
         cli_name(),
@@ -2312,6 +2356,12 @@ pub fn status(target: Option<&str>) -> Result<()> {
     }
 }
 
+/// Whether `local`'s reporting syncs chat history: agreed to with this CLI, which only offers it
+/// for a control plane that keeps it (`capture_content` is that consent, `integration::local_agents`).
+fn syncs_chat_history(local: &LocalAgent) -> bool {
+    local.capture_content
+}
+
 /// Where an installed reporting hook lives and where it delivers — what `agents discover`
 /// used to show as its CONFIG column, plus the cluster a rebind would move it from.
 fn print_reporting_details(local: &LocalAgent) {
@@ -2321,14 +2371,10 @@ fn print_reporting_details(local: &LocalAgent) {
     println!("Reporting hook:    {}", local.hook_location);
     match &local.reporting_destination {
         Some(destination) => println!(
-            "Reporting to:      {} ({}){}",
+            "Reporting to:      {} ({}), {}",
             destination.cluster_name,
             destination.cluster_url,
-            if local.capture_content {
-                ""
-            } else {
-                ", tokens, latency and cost only"
-            }
+            integration::synced(syncs_chat_history(local))
         ),
         None => println!(
             "Reporting to:      no cluster recorded; reinstall with: {} connect {} --no-routing --reporting",
@@ -2386,11 +2432,10 @@ fn agent_row(view: &AgentView) -> AgentRow {
         ),
     };
     let reporting = if view.local.reporting_active {
-        if view.local.capture_content {
-            "on".to_string()
-        } else {
-            "on (no content)".to_string()
-        }
+        format!(
+            "on ({})",
+            integration::synced(syncs_chat_history(&view.local))
+        )
     } else if view.local.reporting_installed {
         view.local.reporting_status.clone()
     } else {
@@ -2518,7 +2563,7 @@ mod tests {
             routing_error: None,
             routing: routed.then(|| RoutingSummary {
                 cluster: "prod".into(),
-                cluster_url: "https://cp.example".into(),
+                cluster_url: "http://localhost:8080".into(),
                 principal_id: Some("me".into()),
                 agent_id: format!("id-{id}"),
                 agent_name: format!("me-{id}"),
@@ -2531,8 +2576,10 @@ mod tests {
     fn here() -> ReportingDestination {
         ReportingDestination {
             cluster_name: "prod".into(),
-            cluster_url: "https://cp.example".into(),
+            cluster_url: "http://localhost:8080".into(),
             principal_id: "me".into(),
+            // A server that keeps chat history (an open-source one): the other fixtures differ.
+            accepts_chat_history: Some(true),
         }
     }
 
@@ -2757,6 +2804,240 @@ mod tests {
         view
     }
 
+    fn hosted() -> ReportingDestination {
+        ReportingDestination {
+            cluster_url: "https://nasiko.example".into(),
+            accepts_chat_history: Some(false),
+            ..here()
+        }
+    }
+
+    fn hosted_plan(target: AgentView, options: &ConnectOptions, prompter: &dyn Prompter) -> Plan {
+        build_plan(
+            vec![target],
+            options,
+            Some(&hosted()),
+            prompter,
+            &no_configs_expected,
+        )
+        .unwrap()
+    }
+
+    const TOKENS_ONLY: ReportingStep = ReportingStep::Install {
+        capture_content: false,
+        moving_from: None,
+    };
+
+    #[test]
+    fn an_enterprise_cluster_that_keeps_chat_history_asks_like_a_local_one() {
+        // Not localhost, but its server says it keeps chat history (an admin turned it on).
+        let enterprise = ReportingDestination {
+            cluster_url: "https://nasiko.acme.example".into(),
+            accepts_chat_history: Some(true),
+            ..here()
+        };
+        // Report? yes · sync chat history? yes.
+        let plan = build_plan(
+            vec![view("claude", false, false)],
+            &ConnectOptions {
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            Some(&enterprise),
+            &Scripted::new(&[true, true], &[]),
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.agents[0].reporting,
+            ReportingStep::Install {
+                capture_content: true,
+                moving_from: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_hosted_cluster_is_never_offered_chat_history() {
+        // Asked about reporting only: a chat-history question would be an unexpected confirm.
+        let asked = hosted_plan(
+            view("claude", false, false),
+            &ConnectOptions {
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            &Scripted::new(&[true], &[]),
+        );
+        assert_eq!(asked.agents[0].reporting, TOKENS_ONLY);
+
+        let content_flag = hosted_plan(
+            view("claude", false, false),
+            &ConnectOptions {
+                content: true,
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            &Unattended,
+        );
+        assert_eq!(content_flag.agents[0].reporting, TOKENS_ONLY);
+    }
+
+    #[test]
+    fn reporting_saved_with_chat_history_to_a_hosted_cluster_is_reinstalled_without_it() {
+        let mut saved = view("claude", false, true);
+        saved.local.capture_content = true;
+        saved.local.reporting_destination = Some(hosted());
+        let plan = hosted_plan(
+            saved,
+            &ConnectOptions {
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            &Unattended,
+        );
+        assert_eq!(plan.agents[0].reporting, TOKENS_ONLY);
+    }
+
+    /// The active cluster when its privacy answer couldn't be fetched (down, an expired login).
+    fn unreachable() -> ReportingDestination {
+        ReportingDestination {
+            accepts_chat_history: None,
+            ..here()
+        }
+    }
+
+    #[test]
+    fn a_cluster_that_cant_be_asked_keeps_the_saved_chat_history_setting() {
+        let mut saved = view("claude", false, true);
+        saved.local.capture_content = true;
+        saved.local.reporting_destination = Some(unreachable());
+        let plan = build_plan(
+            vec![saved.clone()],
+            &ConnectOptions {
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            Some(&unreachable()),
+            &Unattended,
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert_eq!(plan.agents[0].reporting, ReportingStep::Keep);
+
+        // `--no-content` still turns it off.
+        let off = build_plan(
+            vec![saved],
+            &ConnectOptions {
+                no_content: true,
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            Some(&unreachable()),
+            &Unattended,
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert_eq!(off.agents[0].reporting, TOKENS_ONLY);
+    }
+
+    #[test]
+    fn new_reporting_to_a_cluster_that_cant_be_asked_is_usage_only_unasked() {
+        // Report? yes · no chat-history question: it would be an unexpected confirm.
+        let plan = build_plan(
+            vec![view("claude", false, false)],
+            &ConnectOptions {
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            Some(&unreachable()),
+            &Scripted::new(&[true], &[]),
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert_eq!(plan.agents[0].reporting, TOKENS_ONLY);
+    }
+
+    #[test]
+    fn moving_reporting_from_a_hosted_cluster_to_localhost_asks_about_chat_history_again() {
+        // Saved with chat history while reporting to a hosted cluster (the old default), where it
+        // never applied: that yes doesn't carry over to localhost.
+        let mut from_hosted = view("claude", false, true);
+        from_hosted.local.capture_content = true;
+        from_hosted.local.reporting_destination = Some(hosted());
+
+        // Yes to the move, no to chat history.
+        let asked = plan_for(
+            vec![from_hosted.clone()],
+            &ConnectOptions {
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            &Scripted::new(&[true, false], &[]),
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert!(matches!(
+            asked.agents[0].reporting,
+            ReportingStep::Install {
+                capture_content: false,
+                moving_from: Some(_)
+            }
+        ));
+
+        let script = plan_for(
+            vec![from_hosted],
+            &ConnectOptions {
+                reporting: true,
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            &Unattended,
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert!(matches!(
+            script.agents[0].reporting,
+            ReportingStep::Install {
+                capture_content: false,
+                moving_from: Some(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn localhost_asks_about_chat_history_and_a_script_gets_tokens_only() {
+        let yes_to_both = plan_for(
+            vec![view("claude", false, false)],
+            &ConnectOptions {
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            &Scripted::new(&[true, true], &[]),
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert_eq!(
+            yes_to_both.agents[0].reporting,
+            ReportingStep::Install {
+                capture_content: true,
+                moving_from: None
+            }
+        );
+
+        let script = plan_for(
+            vec![view("claude", false, false)],
+            &ConnectOptions {
+                reporting: true,
+                no_routing: true,
+                ..ConnectOptions::default()
+            },
+            &Unattended,
+            &no_configs_expected,
+        )
+        .unwrap();
+        assert_eq!(script.agents[0].reporting, TOKENS_ONLY);
+    }
+
     fn elsewhere() -> ReportingDestination {
         ReportingDestination {
             cluster_name: "staging".into(),
@@ -2781,7 +3062,8 @@ mod tests {
         assert_eq!(
             moved.agents[0].reporting,
             ReportingStep::Install {
-                capture_content: true,
+                // A script moving reporting gets usage only: chat history isn't asked for.
+                capture_content: false,
                 moving_from: Some("staging".into())
             }
         );
@@ -2799,14 +3081,14 @@ mod tests {
         .unwrap();
         assert_eq!(kept.agents[0].reporting, ReportingStep::Keep);
 
-        // On a terminal, it asks.
+        // On a terminal, it asks: move? yes · chat history? no.
         let asked = plan_for(
             vec![reporting_to("claude", Some(elsewhere()))],
             &ConnectOptions {
                 no_routing: true,
                 ..ConnectOptions::default()
             },
-            &Scripted::new(&[true], &[]),
+            &Scripted::new(&[true, false], &[]),
             &no_configs_expected,
         )
         .unwrap();
@@ -2992,7 +3274,7 @@ mod tests {
     fn connected(principal_id: Option<&str>, mcp_installed: bool) -> Option<RoutingSummary> {
         Some(RoutingSummary {
             cluster: "prod".into(),
-            cluster_url: "https://cp.example/".into(),
+            cluster_url: "http://localhost:8080/".into(),
             principal_id: principal_id.map(str::to_string),
             agent_id: "id-mine".into(),
             agent_name: "my-agent".into(),
@@ -3641,15 +3923,17 @@ mod tests {
     }
 
     #[test]
-    fn after_logging_in_picked_agents_move_here_keeping_their_content_setting() {
-        let mut no_text = reporting_to("codex", Some(elsewhere()));
-        no_text.local.capture_content = false;
-        let targets = vec![reporting_to("claude", Some(elsewhere())), no_text];
+    fn after_logging_in_picked_agents_move_here_and_are_asked_about_chat_history() {
+        // Both saved with chat history elsewhere; moving here asks each again (yes, then no).
+        let targets = vec![
+            reporting_to("claude", Some(elsewhere())),
+            reporting_to("codex", Some(elsewhere())),
+        ];
 
         let (offer, declined) = login_offer(
             targets,
             Some(&here()),
-            &Scripted::new(&[], &[]).picking(&[0, 1], &[false, false]),
+            &Scripted::new(&[true, false], &[]).picking(&[0, 1], &[false, false]),
             &no_configs_expected,
         )
         .unwrap();

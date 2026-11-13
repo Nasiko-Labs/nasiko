@@ -6,10 +6,7 @@ use async_trait::async_trait;
 use crate::{
     ContainerRuntime,
     error::{Result, RuntimeError},
-    types::{
-        BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, RuntimeState,
-        validate_build_inputs,
-    },
+    types::{ContainerId, DeploymentSpec, DeploymentStatus, RuntimeState, validate_build_inputs},
 };
 
 /// `ContainerRuntime` backend for benchmarking control-plane throughput without
@@ -156,9 +153,9 @@ impl ContainerRuntime for SimulatedRuntime {
         ])
     }
 
-    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport> {
+    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<String> {
         validate_build_inputs(tar_context, image_tag)?;
-        Ok(BuildReport::image_only(image_tag))
+        Ok(image_tag.to_owned())
     }
 }
 

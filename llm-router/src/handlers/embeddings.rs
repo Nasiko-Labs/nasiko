@@ -106,7 +106,13 @@ async fn embeddings_core(
         // The input as sent, for the prompt estimate when the provider reports no usage.
         request_bytes: serde_json::to_string(&req.input).ok().map(|s| s.len()),
     };
-    usage::spawn_log_failed(&ctx.db, &ctx.pricing, &failed_scope, attempts.take_failed());
+    usage::spawn_log_failed(
+        &ctx.db,
+        &ctx.pricing,
+        &ctx.ledger,
+        &failed_scope,
+        attempts.take_failed(),
+    );
     let resp = answered?;
     let latency_ms = started.elapsed().as_millis() as i64;
     let (provider, model) = (resolved.provider.clone(), resolved.model.clone());
@@ -114,6 +120,7 @@ async fn embeddings_core(
     usage::spawn_log(
         ctx.db.clone(),
         ctx.pricing.clone(),
+        ctx.ledger.clone(),
         UsageRecord {
             owner_id,
             agent_id,
@@ -132,8 +139,10 @@ async fn embeddings_core(
             compress_metadata: None,
             // Embeddings are not chat completions; IP-2 never runs here.
             brevity_metadata: None,
+            compact_tools_metadata: None,
             // Nothing was compressed, so there is nothing to credit to a savings layer.
             compress_bytes: None,
+            compact_tools_bytes: None,
             request_bytes: None,
             platform_paid: resolved.platform_paid,
             failure: None,
@@ -271,6 +280,7 @@ mod tests {
             )),
             price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
             refused_picks: Arc::default(),
+            ledger: Arc::new(nasiko_pricing::NoUsageLedger),
         }
     }
 

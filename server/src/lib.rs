@@ -34,6 +34,7 @@ mod coding_agent_usage;
 pub mod composio_settings;
 pub mod context_selection;
 pub mod embedding_change;
+pub mod error_reporting;
 pub mod flow_sweeper;
 pub mod flows;
 pub mod github;
@@ -193,6 +194,7 @@ where
                 base_url: state.config.openai_base_url.clone(),
                 model: state.config.openai_model.clone(),
             },
+            ledger: state.usage_tracker.ledger(),
             concurrency: state.config.maf_worker_concurrency,
             heartbeat: std::time::Duration::from_secs(state.config.maf_heartbeat_secs),
         };
@@ -433,12 +435,19 @@ where
         });
     }
     let oci_pull_limiter = RateLimiter::new(300, Duration::from_secs(60));
+    // Every in-cluster build pushes as the one `build-service` identity, so it gets a budget of
+    // its own sized for overlapping builds instead of one agent's pull budget.
+    let build_push_limiter = RateLimiter::new(
+        state.config.build_push_rate_limit_per_minute,
+        Duration::from_secs(60),
+    );
     let build_push_token_hash = (!state.config.build_push_token.is_empty())
         .then(|| nasiko_oci::pull_credentials::hash_token(&state.config.build_push_token));
     let oci_auth_state = OciAuthState {
         app: state.clone(),
         bearer_limiter: oci_limiter,
         agent_credential_limiter: oci_pull_limiter,
+        build_push_limiter,
         build_push_token_hash,
     };
     let oci_routes = nasiko_oci::axum_routes(oci_state).layer(middleware::from_fn_with_state(
@@ -472,7 +481,10 @@ where
     // top level (outside `/api` and `auth::require_auth`) — it verifies the agent's
     // own identity JWT internally, not the user session. Deployed agents point their
     // SDK base URL (`LLM_GATEWAY_BASE_URL`) directly at these `/v1/...` routes.
-    let mut llm_ctx = nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone());
+    let mut llm_ctx = nasiko_llm_router::LlmRouterCtx {
+        ledger: state.usage_tracker.ledger(),
+        ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
+    };
     // The config routes clear this same cache on every change (`AppState::llm_config_cache`).
     llm_ctx.cache = state.llm_config_cache.clone();
     // Both sync loops below read the router's effective config, resolved once here
@@ -531,6 +543,11 @@ where
         .merge(github::public_router())
         .merge(mcp::composio_callback_router())
         .merge(registry_routes)
+        // Public: the UI's error-reporting settings and its Sentry tunnel (off unless configured).
+        .merge(error_reporting::router(
+            error_reporting::current_config(),
+            state.http_client.clone(),
+        ))
         .nest("/api", protected)
         .nest("/api", proxy_routes)
         .with_state(state)
@@ -576,6 +593,9 @@ where
                 span
             },
         ))
+        // Outermost, so the request's Sentry transaction is the parent of the span above. A
+        // pass-through unless this server reports to Sentry (see `error_reporting`).
+        .layer(middleware::from_fn(error_reporting::trace_requests))
 }
 
 /// The 404 for an unmatched `/api` path, in the envelope every other API error
@@ -601,6 +621,9 @@ struct OciAuthState {
     app: AppState,
     bearer_limiter: RateLimiter,
     agent_credential_limiter: RateLimiter,
+    /// The build service's own budget (`BUILD_PUSH_RATE_LIMIT_PER_MINUTE`): every build pushes
+    /// under one identity, so sharing a per-agent budget throttled overlapping builds.
+    build_push_limiter: RateLimiter,
     /// SHA-256 hex of `state.config.build_push_token`, precomputed once at
     /// router-build time (not per-request) — `None` when unconfigured
     /// (`AGENT_RUNTIME=local`, where no in-cluster build path exists), so the
@@ -668,11 +691,11 @@ async fn authenticate_oci_request(
             && username == nasiko_oci::BUILD_SERVICE_USERNAME
             && nasiko_oci::pull_credentials::hash_token(&password) == *expected_hash
         {
-            if !auth_state
-                .agent_credential_limiter
-                .allow(nasiko_oci::BUILD_SERVICE_USERNAME)
+            if let Err(retry_after) = auth_state
+                .build_push_limiter
+                .check(nasiko_oci::BUILD_SERVICE_USERNAME)
             {
-                return rate_limit::too_many_requests();
+                return rate_limit::too_many_requests_after(retry_after);
             }
             req.extensions_mut()
                 .insert(nasiko_oci::BuildServiceIdentity);
@@ -683,11 +706,11 @@ async fn authenticate_oci_request(
             .await
         {
             Ok(Some(agent_id)) => {
-                if !auth_state
+                if let Err(retry_after) = auth_state
                     .agent_credential_limiter
-                    .allow(&agent_id.to_string())
+                    .check(&agent_id.to_string())
                 {
-                    return rate_limit::too_many_requests();
+                    return rate_limit::too_many_requests_after(retry_after);
                 }
                 req.extensions_mut()
                     .insert(nasiko_oci::PullOnlyIdentity { agent_id });
@@ -717,8 +740,8 @@ async fn authenticate_oci_request(
             };
         }
     };
-    if !auth_state.bearer_limiter.allow(&claims.sub) {
-        return rate_limit::too_many_requests();
+    if let Err(retry_after) = auth_state.bearer_limiter.check(&claims.sub) {
+        return rate_limit::too_many_requests_after(retry_after);
     }
     req.extensions_mut().insert(nasiko_oci::CallerIdentity {
         user_id: claims.sub.clone(),

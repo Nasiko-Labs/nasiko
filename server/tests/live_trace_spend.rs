@@ -9,7 +9,7 @@
 mod common;
 
 use nasiko_llm_router::usage::{CallFailure, UsageRecord, log_usage};
-use nasiko_pricing::PricingEngine;
+use nasiko_pricing::{NoUsageLedger, PricingEngine};
 use serde_json::json;
 use serial_test::serial;
 use sqlx::PgPool;
@@ -42,7 +42,9 @@ fn record(owner: Uuid, agent: Uuid, flow_id: Option<&str>, input: i64, output: i
         platform_paid: true,
         compress_metadata: None,
         brevity_metadata: None,
+        compact_tools_metadata: None,
         compress_bytes: None,
+        compact_tools_bytes: None,
         request_bytes: None,
         failure: None,
     }
@@ -119,6 +121,64 @@ async fn rows(db: &PgPool, agent: Uuid) -> Vec<Row> {
     .unwrap()
 }
 
+/// A flow's `metadata.compact_tools` adds its calls' counters together, where every other block
+/// keeps the last call's: a flow that compacted its first call and skipped the rest must show
+/// both, or the last skip would read as "compact schemas never ran".
+#[tokio::test]
+#[serial]
+async fn compact_tools_counters_add_up_across_a_flows_calls() {
+    let server = common::TestServer::start().await;
+    let (user, agent, _) = seed(&server.db, None, json!({})).await;
+    let pricing = PricingEngine::offline();
+
+    // The block `compact_tools::to_metadata` writes for one call.
+    let call = |outcome: &str, sent: i64, brevity: &str| UsageRecord {
+        compact_tools_metadata: Some(json!({
+            "calls": 1, outcome: 1, "tool_bytes_sent": sent, "tool_bytes_native": 10_270,
+        })),
+        brevity_metadata: Some(json!({ "skipped": brevity })),
+        ..record(user, agent, Some(TRACE), 100, 10)
+    };
+    // A call that is not a chat call (an embedding, a `/v1/responses` call) carries no block, and
+    // must leave the counters the chat calls before and after it wrote.
+    let not_chat = UsageRecord {
+        brevity_metadata: Some(json!({ "skipped": "not_chat" })),
+        ..record(user, agent, Some(TRACE), 100, 10)
+    };
+    for record in [
+        call("applied", 7_430, "first"),
+        call("skipped_tool_history", 10_270, "second"),
+        not_chat,
+        call("skipped_tool_history", 10_270, "third"),
+    ] {
+        log_usage(server.db.clone(), &pricing, &NoUsageLedger, record)
+            .await
+            .unwrap();
+    }
+
+    let metadata: serde_json::Value =
+        sqlx::query_scalar("SELECT metadata FROM trace_usage WHERE agent_id = $1")
+            .bind(agent)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        metadata["compact_tools"],
+        json!({
+            "calls": 3,
+            "applied": 1,
+            "skipped_tool_history": 2,
+            "tool_bytes_sent": 27_970,
+            "tool_bytes_native": 30_810,
+        })
+    );
+    assert_eq!(
+        metadata["brevity"],
+        json!({ "skipped": "third" }),
+        "every other block still keeps the last call's"
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn router_calls_accumulate_on_one_trace_row() {
@@ -129,6 +189,7 @@ async fn router_calls_accumulate_on_one_trace_row() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -136,6 +197,7 @@ async fn router_calls_accumulate_on_one_trace_row() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 200, 20),
     )
     .await
@@ -194,6 +256,7 @@ async fn router_spend_adds_to_tempo_spend_and_keeps_source() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -222,6 +285,7 @@ async fn tempo_pass_keeps_router_spend() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -349,13 +413,19 @@ async fn failed_calls_count_as_errors_without_inventing_spend() {
 
     // Two failed attempts (4000 bytes ≈ 1000 tokens each), then the fallback that succeeded.
     for _ in 0..2 {
-        log_usage(server.db.clone(), &pricing, failed(user, agent, 4000))
-            .await
-            .unwrap();
+        log_usage(
+            server.db.clone(),
+            &pricing,
+            &NoUsageLedger,
+            failed(user, agent, 4000),
+        )
+        .await
+        .unwrap();
     }
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 100, 10),
     )
     .await
@@ -450,6 +520,7 @@ async fn a_successful_call_leaves_error_count_uncounted() {
     log_usage(
         server.db.clone(),
         &PricingEngine::offline(),
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 10, 1),
     )
     .await
@@ -476,6 +547,7 @@ async fn acp_agent_call_writes_one_acp_row() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 50, 5),
     )
     .await
@@ -505,6 +577,7 @@ async fn local_coding_agent_without_traceparent_gets_direct_row() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, None, 40, 4),
     )
     .await
@@ -512,6 +585,7 @@ async fn local_coding_agent_without_traceparent_gets_direct_row() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, None, 40, 4),
     )
     .await
@@ -539,6 +613,7 @@ async fn owner_editable_metadata_cannot_label_spend_coding() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, Some(TRACE), 40, 4),
     )
     .await
@@ -567,6 +642,7 @@ async fn coding_turn_row_nets_out_calls_the_router_booked() {
     log_usage(
         server.db.clone(),
         &pricing,
+        &NoUsageLedger,
         record(user, agent, None, 40, 4),
     )
     .await

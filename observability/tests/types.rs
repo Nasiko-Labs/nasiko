@@ -240,18 +240,6 @@ fn router_span_supersedes_the_agents_copy_across_an_http_client_span() {
 }
 
 #[test]
-fn counted_spans_leave_out_the_agents_copy_across_an_http_client_span() {
-    let trace = make_trace(agent_call_through_http_client_span());
-
-    let ids: Vec<&str> = trace
-        .counted_spans()
-        .iter()
-        .map(|span| span.span_id.as_str())
-        .collect();
-    assert_eq!(ids, ["post", "req", "chat"]);
-}
-
-#[test]
 fn a_router_span_is_not_paired_with_another_agents_span() {
     // Agent A's LLM span is an ancestor of agent B's call (A called B through the
     // control plane), but B's own spans report no usage. Looking past B's

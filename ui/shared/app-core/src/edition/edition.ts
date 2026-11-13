@@ -113,20 +113,27 @@ export interface SettingsSection {
   after?: string
   /** Admin-only, like the core's workspace sections. It draws its own page header (its words load with it). */
   Section: ComponentType
+  /** The layer's own check that the section exists on this server; listed once it answers true. Always listed when absent. */
+  available?: (userId: string) => SlotQuery<boolean>
 }
 
 /**
- * A layer's own personal (non-admin) settings row, e.g. EE's memory L2-proxy-consent toggle. Unlike
+ * A layer's own personal (non-admin) settings row. Unlike
  * `SettingsSection` — which renders at `/settings?section=<key>`, a page the core redirects every non-superuser
  * away from — this is a plain nav link to the layer's own dedicated route (its own file under `routes/_app/`,
  * same as the core's Chat context), so every user, admin or not, can reach it. Placed in the Security group,
- * after Chat context: a data/recall preference, the same bucket as that one, not an Account (UI/auth) one.
+ * after Chat context: a data preference, the same bucket as that one, not an Account (UI/auth) one.
  */
 export interface PersonalSettingsLink {
   key: string
   label: string
-  /** The layer's own route, e.g. `/settings/memory` — not `/settings?section=`. */
+  /** The layer's own route, e.g. `/settings/<name>` — not `/settings?section=`. */
   to: string
+  /**
+   * Its nav group: Security (after Secrets) when absent. Workspace puts it after the admin's sections, and shows the
+   * group to a member for it (MT: the Free plan's admin-only Registry and MCP toolkits, which say so).
+   */
+  group?: 'workspace' | 'security'
   /** The layer's own check that the page exists on this server; the link is listed once it answers true. */
   available?: (userId: string) => SlotQuery<boolean>
 }
@@ -215,6 +222,18 @@ export type BudgetSource<T> =
   | { state: 'absent' }
   | { state: 'failed' }
   | { state: 'ok'; value: T; incomplete?: boolean }
+
+/** One section a layer adds to an agent's Settings tab. */
+export interface AgentSettingsSection {
+  key: string
+  Section: ComponentType<{ agent: AgentSettingsRef }>
+}
+
+/** The agent an `agentSettingsSections` entry renders for. */
+export interface AgentSettingsRef {
+  id: string
+  name: string
+}
 
 /** The fields the hub's Budget section needs; the core passes them rather than its own `AgentView`. */
 export interface HubBudgetAgent {
@@ -354,6 +373,12 @@ export interface Slots {
   connectorGranteeKinds: ConnectorGranteeKind[]
   settingsSections: SettingsSection[]
   personalSettingsLinks: PersonalSettingsLink[]
+  /**
+   * Sections a layer adds to an agent's Settings tab (managers only, after Token optimization; EE: Memory recall).
+   * A section decides for itself who sees it and renders nothing otherwise. Not shown for coding harnesses, which
+   * have no Settings tab.
+   */
+  agentSettingsSections: AgentSettingsSection[]
   loginMethods: ComponentType<LoginMethodsProps> | null
   /** /login's username and password form. false when an edition signs in only through `loginMethods`. */
   passwordSignIn: boolean
@@ -366,9 +391,8 @@ export interface Slots {
    */
   sidebarBrand: ComponentType | null
   /**
-   * A layer's card above the sidebar footer, in the free assessment's place: while a layer fills it,
-   * the assessment banner and help row are off. Hidden while a page's panel holds the sidebar; it draws its own
-   * collapsed-rail form.
+   * A layer's card above the sidebar footer (MT: the plan). Hidden while a page's panel holds the sidebar; it draws
+   * its own collapsed-rail form.
    */
   sidebarCard: ComponentType | null
   /**
@@ -458,6 +482,7 @@ export const OSS_SLOTS: Slots = {
   connectorGranteeKinds: [],
   settingsSections: [],
   personalSettingsLinks: [],
+  agentSettingsSections: [],
   loginMethods: null,
   passwordSignIn: true,
   tokenopsOrgUnitFilter: null,
@@ -509,6 +534,7 @@ export function resolveSlots(layers: readonly EditionLayer[]): Slots {
     connectorGranteeKinds: [],
     settingsSections: [],
     personalSettingsLinks: [],
+    agentSettingsSections: [],
     accessSections: [],
     tours: [],
   }
@@ -528,6 +554,8 @@ export function resolveSlots(layers: readonly EditionLayer[]): Slots {
     }
     if (s.personalSettingsLinks)
       out.personalSettingsLinks = [...out.personalSettingsLinks, ...s.personalSettingsLinks]
+    if (s.agentSettingsSections)
+      out.agentSettingsSections = [...out.agentSettingsSections, ...s.agentSettingsSections]
     if (s.tours) out.tours = [...out.tours, ...s.tours]
     if (s.accessSections) out.accessSections = [...out.accessSections, ...s.accessSections]
     if (s.harnessOrgScope !== undefined) out.harnessOrgScope = s.harnessOrgScope

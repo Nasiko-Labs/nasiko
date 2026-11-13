@@ -156,67 +156,36 @@ export const copy = {
     calls: (n: string) => `${n} tool calls`,
     failed: (pct: string) => `${pct} failed`,
   },
-  /** The coding harness preview (HarnessPreview.tsx): Home a month into connecting, on sample data, shown while no
-   *  coding harness is connected (2026-11-06). */
+  /** The coding harness preview (HarnessPreview.tsx): Home plays in place, Today to Month 1 on sample data, while no
+   *  coding harness is connected (2026-11-06, canvas D). */
   harnessPreview: {
-    title: "Coding harnesses aren't connected yet",
-    body: 'See what Home shows once your developers connect Claude Code or Codex: a 20-second preview with sample data.',
     watch: 'Watch the preview',
+    bar: 'Preview with sample data',
     timeline: 'Preview timeline',
     jump: (stop: string) => `Jump to ${stop}`,
     sample: 'Sample data',
-    close: 'Close the preview',
-    prev: 'Previous step',
-    next: 'Next step',
-    play: 'Play',
-    pause: 'Pause',
-    replay: 'Replay',
+    play: 'Play the preview',
+    pause: 'Pause the preview',
+    exit: 'Exit preview',
+    exitNow: 'Exit the preview now',
     day: (n: number) => `Day ${n}`,
     stops: [
-      {
-        label: 'Today',
-        title: 'One command on a developer’s laptop',
-        body: 'Each developer signs in once. The CLI finds Claude Code and Codex, starts reporting, and imports their past sessions.',
-      },
-      {
-        label: 'Day 1',
-        title: 'Sessions start arriving',
-        body: 'Every session shows up within minutes, with its turns and estimated cost.',
-      },
-      {
-        label: 'Week 1',
-        title: 'Home fills in',
-        body: 'Coding harness spend sits beside your agents’ runs, and grows as more developers connect.',
-      },
-      {
-        label: 'Month 1',
-        title: 'How your team codes',
-        body: 'Which models they lean on, how many subagents they spawn, and the tools they call most.',
-      },
+      { label: 'Today', title: 'One command on a developer’s laptop' },
+      { label: 'Day 1', title: 'Sessions start arriving' },
+      { label: 'Week 1', title: 'Home fills in' },
+      { label: 'Month 1', title: 'How your team codes' },
     ],
     terminal: [
       'Logged in as dev@yourcompany.com',
       'Found Claude Code and Codex, now reporting',
       'Importing past sessions in the background',
     ],
-    sessions: 'Recent sessions',
-    sessionsMeta: 'Turns · Cost',
-    turns: (n: number) => `${n} turns`,
-    harnesses: 'Coding harnesses used',
-    developers: (n: string) => `${n} developers`,
-    est: 'est.',
-    connected: (n: number) => `${n} connected`,
-    notYet: 'not yet',
-    runs: 'Agent runs',
-    runsLine: (perDay: string, calls: string) => `${perDay} per day · ${calls} tool calls`,
-    models: 'Models',
-    topModel: (model: string) => `of turns on ${model}`,
-    subagents: 'Subagents',
-    subagentsLine: 'runs spawned by a session',
-    tools: 'Tools',
-    toolsLine: 'tool calls · 2.8% failed',
-    ending: 'Each developer connects on their own machine.',
-    copyCommands: 'Copy the commands for your team',
+    back: (secs: number) => `Back to your Home in ${secs}s`,
+    /** Said once, as the countdown starts. */
+    backSoon: (secs: number) =>
+      `Home comes back in ${secs} seconds. Choose Stay to keep the preview.`,
+    stay: 'Stay',
+    copyCommands: 'Copy commands',
     copied: 'Copied',
     connectYours: 'Connect yours',
   },
@@ -466,14 +435,17 @@ export const copy = {
   setUpNow: {
     title: 'Works before your first agent',
     orchestrator: 'Chat now. Once agents run, it routes each question to the right one.',
-    model: 'Connect a model',
+    // An empty cell says what it asks for and why, never only that nothing is there (NAS-1448).
+    model: 'Add your model key',
     models: (n: number) => `${n} model config${n === 1 ? '' : 's'} ready`,
-    noModel: 'No model connected yet',
+    noModel:
+      'Agents call their LLM with your own API key. Add one from OpenAI, Anthropic or another provider.',
     tools: 'Connect an MCP server',
     serversOn: (n: number) => `${n} tool server${n === 1 ? '' : 's'} connected`,
-    serversOff: (n: number) => `${n} available, none connected yet`,
-    noServers: 'No MCP servers yet',
-    noHarnesses: 'None connected yet',
+    serversOff: (n: number) => `${n} available. Connect one to give your agents its tools.`,
+    noServers: 'Optional. Give your agents tools to call, such as GitHub or your own API.',
+    noHarnesses:
+      'Optional. Install the CLI and sign in to see your Claude Code, Codex and Cursor sessions here.',
     unknown: "Couldn't check. Open the page for details.",
   },
   firstRun: {
@@ -610,6 +582,13 @@ export const copy = {
     retry: 'Try again',
     notDeployed: (agent: string) =>
       `${agent} isn't deployed yet. Deploy it from the Setup guide, then run it here.`,
+    // While the Setup guide's deploy of it runs, and when it didn't start (NAS-1450).
+    deployingTitle: (agent: string) => `Your ${agent} is deploying`,
+    deploying: 'Deploying your agent…',
+    deployingHint: 'Usually 1–5 min. You can run it here once it is up.',
+    deployFailed: (agent: string, reason: string | null) =>
+      reason ? `${agent} didn't start: ${reason}` : `${agent} was deployed, but didn't start.`,
+    openAgents: 'Open Agents',
   },
   rating: {
     healthy: 'Healthy',

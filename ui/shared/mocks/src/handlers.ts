@@ -66,6 +66,7 @@ import {
   listRow,
   liveStatus,
   logLines,
+  withFleetSize,
   type AgentsState,
   type MockAgent,
 } from './agents'
@@ -111,6 +112,7 @@ import {
   queueUpload,
   readMultipart,
   recordAt,
+  registerImport,
   settleUploads,
   uploadAt,
   type DeployState,
@@ -236,6 +238,9 @@ const PAGE_VARIANTS: readonly string[] = [
   ...AGENTS_ONBOARDING_VARIANTS,
   'village-unlimited',
   'overview-bare',
+  'fleet-empty',
+  'fleet-100',
+  'fleet-1000',
   'try-run',
 ]
 
@@ -330,6 +335,13 @@ export const MOCK_VARIANTS = [
   // Overview: agents deployed and nothing else yet (the village's and the Map's empty states). Combines with others
   // (`?mock=onboarding-done,overview-bare,no-spend`), so it is a page variant.
   'overview-bare',
+  // No agents at all: Home's first-run layout (hero, setup guide, "Works before your first agent"). Combines with
+  // `router-empty`, `mcp-empty` and `no-harnesses` for a brand-new user (NAS-1448).
+  'fleet-empty',
+  // A fleet of 100 or 1,000 agents (NAS-1519; the seed has 19), copies of the seed's (agents.ts `withFleetSize`). Read
+  // when the agents state is built, so load a page with it; they combine (`?mock=onboarding-done,fleet-1000`).
+  'fleet-100',
+  'fleet-1000',
   // The village on a paid plan (plans/feat-village-overview.md V17): every plot a district has is open.
   'village-unlimited',
   // Home's try-a-run card (mocks/tryRun.ts): a workspace with no activity until the card's simulated runs, each of
@@ -480,7 +492,11 @@ function freshlyImported(state: AgentsState): AgentsState {
 // Agents pages: mutable state derived from both seeds, rebuilt on reset (plan §8).
 let agentsState: AgentsState | null = null
 const getAgents = (): AgentsState => {
-  agentsState ??= freshlyImported(buildAgentsState(getSeed(), getHarnessSeed(), nowFn()))
+  if (!agentsState) {
+    const built = buildAgentsState(getSeed(), getHarnessSeed(), nowFn())
+    const size = hasVariant('fleet-1000') ? 1000 : hasVariant('fleet-100') ? 100 : 0
+    agentsState = freshlyImported(size ? withFleetSize(built, size) : built)
+  }
   // Uploads that finished since the last read change their agent rows (plans/feat-deploy.md §9).
   if (deployState?.pending.length) settleUploads(deployState, agentsState, nowFn())
   return agentsState
@@ -1099,8 +1115,9 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       const asLive = personaLocked && !!p.owner
       if (asLive) liveOwner = p.owner!
       const owner = asLive ? ADMIN_ID : p.owner
-      const rows = getAgents()
-        .agents.filter((a) => !a.deleted && (!owner || a.owner_id === owner))
+      // `?mock=fleet-empty`: a workspace with no agents yet (Home's first-run layout).
+      const rows = (hasVariant('fleet-empty') ? [] : getAgents().agents)
+        .filter((a) => !a.deleted && (!owner || a.owner_id === owner))
         .sort((a, b) => b.created_at.localeCompare(a.created_at))
       // `?mock=no-agents` (v1c): nothing is running, so Chat has no agent to offer.
       const stopped = hasVariant('no-agents')
@@ -1577,7 +1594,6 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
               calls_with_any_layer_enabled: 0,
               optimized_spend_usd: 0,
               unoptimized_spend_usd: 0,
-              calibrated_pct: null,
             },
           }
         const live = getAgents().agents.filter((a) => !a.deleted)
@@ -2684,6 +2700,8 @@ function deployHandlers(): HttpHandler[] {
           `version ${version} already exists in this agent's history — choose a new version`,
           409,
         )
+      // The row is there, `deploying`, while the import runs (NAS-1450).
+      registerImport(agents, { name, version, ownerId: ADMIN_ID, now: nowFn() })
       if (import.meta.env.MODE !== 'test') await new Promise((r) => setTimeout(r, 6_000))
       const running = variant() !== 'deploy-registry-not-running'
       const ids = completeImport(getDeploy(), agents, {

@@ -451,6 +451,126 @@ async fn accepts_content_and_metadata_and_handles_replays_independently() {
     server.cleanup().await;
 }
 
+async fn privacy(server: &common::TestServer, user_id: Uuid) -> Value {
+    common::as_member(
+        server
+            .client
+            .get(server.url("/api/me/coding-agents/privacy")),
+        &user_id.to_string(),
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn a_local_server_says_it_keeps_chat_history() {
+    let server = common::TestServer::start().await;
+    let (user_id, _) = setup(&server).await;
+    assert_eq!(
+        privacy(&server, user_id).await,
+        json!({"chat_history": true})
+    );
+    server.cleanup().await;
+}
+
+/// A hosted server (`accept_chat_history` off) keeps what prices a turn and nothing else, whatever
+/// the client sends — an older CLI may still send a turn's chat history.
+#[tokio::test]
+#[serial]
+async fn without_chat_history_only_what_prices_a_turn_is_kept() {
+    let server = common::TestServer::start_with(|config| {
+        config.coding_agent_ingest.accept_chat_history = false;
+    })
+    .await;
+    let (user_id, agent_id) = setup(&server).await;
+    assert_eq!(
+        privacy(&server, user_id).await,
+        json!({"chat_history": false})
+    );
+
+    let mut content = event("hosted-session", "turn-1", CapturePolicy::Content);
+    content.session.title = Some("Private session title".into());
+    content.turn.tool_calls.push(CodingAgentToolCall {
+        id: "native-tool".into(),
+        name: "read_file".into(),
+        kind: "tool".into(),
+        model_call_id: Some("call-turn-1".into()),
+        status: CodingAgentToolCallStatus::Failed,
+        arguments: Some(json!({"path": "secret.rs"})),
+        output: Some(json!("fn secret() {}")),
+        raw: None,
+        error: Some("permission denied: secret.rs".into()),
+        started_at: Some(content.turn.started_at),
+        ended_at: Some(content.turn.ended_at),
+        duration_ms: Some(2000),
+        association: CodingAgentToolAssociation::Exact,
+        timestamp_quality: CodingAgentTimestampQuality::Exact,
+    });
+    let first = post(&server, user_id, std::slice::from_ref(&content)).await;
+    assert_eq!(first["data"]["results"][0]["status"], "accepted");
+
+    // The receipt is the turn without its chat history.
+    let (session_id, payload): (String, Value) = sqlx::query_as(
+        "SELECT session_id, payload FROM coding_agent_telemetry_events \
+         WHERE user_id = $1 AND event_id = $2",
+    )
+    .bind(user_id)
+    .bind(&content.event_id)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        payload,
+        serde_json::to_value(content.clone().without_content()).unwrap()
+    );
+
+    // No chat messages, no session title, no tool bodies or error text.
+    let messages: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_messages WHERE session_id = $1")
+            .bind(&session_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(messages, 0);
+    assert_eq!(session_title(&server, agent_id).await, "Coding session");
+    let tool: (String, Option<String>, Option<Value>, Option<Value>) = sqlx::query_as(
+        "SELECT status, error, arguments, output FROM tool_calls WHERE call_id = $1",
+    )
+    .bind("native-tool")
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(tool, ("failed".into(), None, None, None));
+
+    // What prices the turn is all there.
+    let usage: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT input_tokens::bigint, output_tokens::bigint, cache_read_tokens::bigint, \
+                cache_creation_tokens::bigint FROM trace_usage WHERE session_id = $1",
+    )
+    .bind(&session_id)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(usage, (10, 5, 2, 3));
+
+    // Resent with other text — which is dropped — it is the same turn; other usage is not.
+    let mut other_text = content.clone();
+    other_text.turn.response = Some("changed".into());
+    let replay = post(&server, user_id, &[other_text]).await;
+    assert_eq!(replay["data"]["results"][0]["status"], "duplicate");
+    let mut other_usage = content;
+    other_usage.turn.llm_calls[0].output_tokens += 1;
+    let conflict = post(&server, user_id, &[other_usage]).await;
+    assert_eq!(conflict["data"]["results"][0]["status"], "rejected");
+    server.cleanup().await;
+}
+
 async fn session_title(server: &common::TestServer, agent_id: Uuid) -> String {
     sqlx::query_scalar("SELECT title FROM chat_sessions WHERE agent_id = $1")
         .bind(agent_id)
