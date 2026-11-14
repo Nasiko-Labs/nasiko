@@ -235,9 +235,28 @@ enum Signal {
     Listed(&'static str, &'static str),
     /// A boolean: Fireworks' `supports_tools`, Mistral's `capabilities.function_calling`.
     Flag(&'static str),
-    /// A kind string, the capability holding for the listed kinds: Together's `type`.
-    Kind(&'static str, &'static [&'static str]),
+    /// A kind string: the capability holds for the first list of kinds and not for the second.
+    /// Any other value says nothing: Anthropic and OpenAI-compatible listings put a generic
+    /// `"type": "model"` on every entry, which is no statement about the model.
+    Kind(
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    ),
 }
+
+/// Model kinds that never serve chat completions, as Together's `type` and Novita's `model_type`
+/// name them.
+const NON_CHAT_KINDS: &[&str] = &[
+    "embedding",
+    "image",
+    "video",
+    "audio",
+    "transcribe",
+    "tts",
+    "rerank",
+    "moderation",
+];
 
 /// Where each provider says a model can call tools.
 const TOOL_SIGNALS: [Signal; 4] = [
@@ -252,40 +271,55 @@ const TOOL_SIGNALS: [Signal; 4] = [
 const CHAT_SIGNALS: [Signal; 4] = [
     Signal::Flag("/supports_chat"),
     Signal::Flag("/capabilities/completion_chat"),
-    Signal::Kind("/model_type", &["chat"]),
-    Signal::Kind("/type", &["chat", "language", "code"]),
+    Signal::Kind("/model_type", &["chat"], NON_CHAT_KINDS),
+    Signal::Kind("/type", &["chat", "language", "code"], NON_CHAT_KINDS),
 ];
 
 impl Signal {
-    /// Whether `entry` carries this signal at all.
+    /// Whether `entry` makes a statement through this signal.
     fn present_in(self, entry: &serde_json::Value) -> bool {
         match self {
             Self::Listed(at, _) => entry.pointer(at).is_some_and(serde_json::Value::is_array),
             Self::Flag(at) => entry.pointer(at).is_some_and(serde_json::Value::is_boolean),
-            Self::Kind(at, _) => entry.pointer(at).is_some_and(serde_json::Value::is_string),
+            Self::Kind(at, yes, no) => entry
+                .pointer(at)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| yes.contains(&kind) || no.contains(&kind)),
         }
     }
 
-    /// What `entry` says, an entry without the signal counting as "no".
-    fn holds_for(self, entry: &serde_json::Value) -> bool {
+    /// What `entry` says, or `None` when it says nothing. A list or flag the entry leaves out
+    /// counts as "no" (Novita leaves `features` out for the models that refuse tools); a kind
+    /// the entry leaves out, or one not recognised, stays unknown.
+    fn holds_for(self, entry: &serde_json::Value) -> Option<bool> {
         match self {
-            Self::Listed(at, item) => entry
-                .pointer(at)
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(item))),
-            Self::Flag(at) => entry.pointer(at).and_then(serde_json::Value::as_bool) == Some(true),
-            Self::Kind(at, kinds) => entry
-                .pointer(at)
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|kind| kinds.contains(&kind)),
+            Self::Listed(at, item) => Some(
+                entry
+                    .pointer(at)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(item))),
+            ),
+            Self::Flag(at) => {
+                Some(entry.pointer(at).and_then(serde_json::Value::as_bool) == Some(true))
+            }
+            Self::Kind(at, yes, no) => {
+                let kind = entry.pointer(at)?.as_str()?;
+                if yes.contains(&kind) {
+                    Some(true)
+                } else if no.contains(&kind) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
         }
     }
 }
 
 /// What a listing states about one capability for each of its models, through the first of
-/// `signals` it uses. Once one entry carries that signal, an entry without it lacks the
-/// capability: Novita leaves `features` out for the models that refuse tools. A listing that
-/// uses none of them (OpenAI, Anthropic) yields nothing, so its models stay unknown.
+/// `signals` some entry makes a statement with. A listing that makes none (OpenAI, and
+/// Anthropic, whose `"type": "model"` names no kind) yields nothing, so its models stay
+/// unknown, and an unknown model stays a tier candidate.
 fn capability(body: &serde_json::Value, signals: &[Signal]) -> HashMap<String, bool> {
     let entries = model_entries(body);
     let Some(signal) = signals
@@ -299,7 +333,7 @@ fn capability(body: &serde_json::Value, signals: &[Signal]) -> HashMap<String, b
         .iter()
         .filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
-            Some((id.to_string(), signal.holds_for(entry)))
+            Some((id.to_string(), signal.holds_for(entry)?))
         })
         .collect()
 }
@@ -833,6 +867,29 @@ mod tests {
             {"id": "mistral-embed", "capabilities": {"completion_chat": false}}
         ]});
         assert_eq!(chat_support(&mistral).get("mistral-embed"), Some(&false));
+    }
+
+    #[test]
+    fn anthropics_generic_type_leaves_its_models_unknown() {
+        // Anthropic's `/v1/models` puts `"type": "model"` on every entry. Read as a model kind it
+        // would mark every Claude model as not serving chat and empty the provider's tiers.
+        let anthropic = serde_json::json!({"data": [
+            {"type": "model", "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6"},
+            {"type": "model", "id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5"}
+        ], "has_more": false});
+        assert!(chat_support(&anthropic).is_empty());
+        assert!(tool_support(&anthropic).is_empty());
+
+        // A kind nobody listed is unknown, never "no", even beside kinds that are known.
+        let mixed = serde_json::json!([
+            {"id": "a", "type": "chat"},
+            {"id": "b", "type": "embedding"},
+            {"id": "c", "type": "something-new"}
+        ]);
+        let chat = chat_support(&mixed);
+        assert_eq!(chat.get("a"), Some(&true));
+        assert_eq!(chat.get("b"), Some(&false));
+        assert_eq!(chat.get("c"), None);
     }
 
     #[test]
