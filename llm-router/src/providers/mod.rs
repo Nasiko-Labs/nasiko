@@ -4,7 +4,7 @@
 //! provider, returning IR. Per-provider impls (OpenAI / Anthropic / Gemini) land in
 //! steps 4–6 and own the OpenAI⇄provider translation; the ordered fallback executor
 //! lands in step 8. Errors are [`ProviderError`] (carrying retryability) and convert
-//! to `GatewayError::Upstream` once fallbacks are exhausted.
+//! to a `GatewayError` once fallbacks are exhausted (see `From<ProviderError>`).
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -40,7 +40,9 @@ pub fn provider_for(
         "openai" => Ok(Box::new(
             OpenAiProvider::new(http.clone(), cfg.openai_api_base.clone())
                 .with_max_tools(cfg.openai_max_tools)
-                .with_cache_key(cfg.cache_markers_enabled),
+                .with_cache_key(cfg.cache_markers_enabled)
+                .with_document_urls_refused(true)
+                .with_strict_media(true),
         )),
         "anthropic" => Ok(Box::new(
             AnthropicProvider::new(http.clone(), cfg.anthropic_api_base.clone())
@@ -121,7 +123,7 @@ pub async fn execute_embeddings_once(
     }
     match result {
         Ok(resp) => {
-            tracing::info!(
+            tracing::debug!(
                 target: "nasiko::llm_router::provider",
                 op = "embeddings",
                 provider = %resolved.provider,
@@ -153,6 +155,7 @@ pub mod dialect;
 pub mod fallback;
 pub mod gemini;
 mod gemini_cache;
+pub(crate) mod media;
 pub mod openai;
 pub mod openrouter;
 pub(crate) mod sse;
@@ -244,6 +247,10 @@ pub enum ProviderError {
     /// surfaces as a 400 — a 502 would read as a provider fault and invite SDK retries.
     #[error("{0}")]
     Rejected(String),
+    /// The model did not answer within its share of the chain's deadline, so the chain moved
+    /// on (or, as the last attempt, gave up). Ends as a 504.
+    #[error("{0}")]
+    TimedOut(String),
 }
 
 impl ProviderError {
@@ -251,16 +258,62 @@ impl ProviderError {
     pub fn retryable(&self) -> bool {
         match self {
             ProviderError::Status { retryable, .. } => *retryable,
-            ProviderError::Transport(_) => true,
+            ProviderError::Transport(_) | ProviderError::TimedOut(_) => true,
             ProviderError::Parse(_) | ProviderError::Rejected(_) => false,
         }
     }
+}
+
+/// Whether a provider 400 is Gemini refusing the API key. Gemini answers a bad key with 400
+/// `API_KEY_INVALID` where other providers send 401, so it is a key fault, not a bad request:
+/// it stays a 502 (the owner's stored key is wrong, not the caller's token) and a fallback
+/// may still answer.
+pub(crate) fn is_bad_key_400(status: u16, message: &str) -> bool {
+    status == 400 && (message.contains("API_KEY_INVALID") || message.contains("API key not valid"))
+}
+
+pub(crate) fn param_rejection(detail: &str) -> Option<String> {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("doesn't support the temperature field") {
+        return Some("temperature".to_string());
+    }
+    if ![
+        "deprecated",
+        "unsupported",
+        "not supported",
+        "does not support",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return None;
+    }
+    let start = detail.find('`')? + 1;
+    let end = start + detail[start..].find('`')?;
+    let param = detail[start..end].trim();
+    (!param.is_empty()).then(|| param.to_string())
+}
+
+fn passes_through(status: u16) -> bool {
+    matches!(status, 400 | 404 | 409 | 413 | 415 | 422 | 429)
 }
 
 impl From<ProviderError> for GatewayError {
     fn from(e: ProviderError) -> Self {
         match e {
             ProviderError::Rejected(message) => GatewayError::BadRequest(message),
+            ProviderError::Status {
+                status,
+                ref message,
+                ..
+            } if passes_through(status) && !is_bad_key_400(status, message) => {
+                GatewayError::Provider {
+                    status: axum::http::StatusCode::from_u16(status)
+                        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                    message: format!("Upstream LLM error: {e}"),
+                }
+            }
+            ProviderError::TimedOut(message) => GatewayError::UpstreamTimeout(message),
             other => GatewayError::Upstream(other.to_string()),
         }
     }
@@ -347,6 +400,57 @@ mod tests {
         let g: GatewayError = ProviderError::Transport("boom".into()).into();
         assert!(matches!(g, GatewayError::Upstream(_)));
         assert_eq!(g.status(), axum::http::StatusCode::BAD_GATEWAY);
+    }
+
+    fn status_error(status: u16, message: &str) -> GatewayError {
+        ProviderError::Status {
+            status,
+            message: message.into(),
+            retryable: status == 429 || status >= 500,
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_provider_status_the_caller_can_act_on_reaches_the_caller_unchanged() {
+        for status in [400u16, 404, 409, 413, 415, 422, 429] {
+            let g = status_error(status, r#"{"error":{"message":"bad image"}}"#);
+            assert_eq!(g.status().as_u16(), status, "provider status {status}");
+            assert_eq!(
+                g.to_string(),
+                format!(
+                    r#"Upstream LLM error: provider returned {status}: {{"error":{{"message":"bad image"}}}}"#
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_credential_or_server_failure_stays_a_502() {
+        for status in [401u16, 403, 405, 500, 502, 503, 529] {
+            assert_eq!(
+                status_error(status, "x").status(),
+                axum::http::StatusCode::BAD_GATEWAY,
+                "provider status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gemini_bad_key_400_stays_a_502_with_the_provider_message() {
+        let gemini_bad_key = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        let g = status_error(400, gemini_bad_key);
+        assert!(matches!(g, GatewayError::Upstream(_)), "{g}");
+        assert_eq!(g.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert!(g.to_string().contains("API key not valid"), "{g}");
+    }
+
+    #[test]
+    fn a_timed_out_attempt_is_a_504() {
+        let g: GatewayError =
+            ProviderError::TimedOut("model m did not answer within 2.0s".into()).into();
+        assert_eq!(g.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
+        assert!(g.to_string().contains("did not answer within"));
     }
 
     #[test]

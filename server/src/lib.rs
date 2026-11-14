@@ -481,13 +481,13 @@ where
     // top level (outside `/api` and `auth::require_auth`) — it verifies the agent's
     // own identity JWT internally, not the user session. Deployed agents point their
     // SDK base URL (`LLM_GATEWAY_BASE_URL`) directly at these `/v1/...` routes.
-    let mut llm_ctx = nasiko_llm_router::LlmRouterCtx {
+    let llm_ctx = nasiko_llm_router::LlmRouterCtx {
         ledger: state.usage_tracker.ledger(),
         payer: state.shared_call_payer.clone(),
         ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
+            .with_config_cache(state.llm_config_cache.clone())
+            .with_attachment_store(state.attachment_store.clone())
     };
-    // The config routes clear this same cache on every change (`AppState::llm_config_cache`).
-    llm_ctx.cache = state.llm_config_cache.clone();
     // Both sync loops below read the router's effective config, resolved once here
     // rather than re-read from env per loop.
     let llm_cfg = llm_ctx.cfg.clone();

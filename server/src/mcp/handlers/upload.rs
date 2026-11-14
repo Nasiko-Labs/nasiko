@@ -232,40 +232,6 @@ pub async fn upload_status(
     ))
 }
 
-/// `POST /api/mcp/connectors/{id}/stop` — stop an uploaded connector's workload, keep its row.
-#[utoipa::path(
-    post,
-    path = "/api/mcp/connectors/{id}/stop",
-    tag = "mcp",
-    params(("id" = Uuid, Path, description = "Connector id")),
-    responses(
-        (status = 200, description = "Workload scaled to zero; the connector is kept, inactive", body = McpEnvelope),
-        (status = 400, description = "Not an uploaded connector, so there is no workload to stop", body = McpEnvelope),
-        (status = 403, description = "Neither the connector's owner nor a superuser, or below the deployer role", body = McpEnvelope),
-        (status = 404, description = "No such connector", body = McpEnvelope),
-        (status = 409, description = "A build of the connector is queued or running (`build_in_progress`); stop it once the build is done", body = McpEnvelope),
-    ),
-)]
-pub async fn stop(
-    State(state): State<AppState>,
-    claims: Claims,
-    AppPath(id): AppPath<Uuid>,
-) -> Result<ApiResponse, ApiError> {
-    let caller = parse_user(&claims)?;
-    crate::mcp::build::stop_uploaded_connector(
-        &state.db,
-        &state.runtime,
-        caller,
-        claims.is_superuser,
-        id,
-    )
-    .await?;
-    Ok(ApiResponse::ok(
-        serde_json::Value::Null,
-        "Connector stopped successfully",
-    ))
-}
-
 #[derive(Debug, Deserialize)]
 pub struct LogsQuery {
     #[serde(default = "default_tail")]

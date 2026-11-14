@@ -659,7 +659,6 @@ pub(crate) async fn create(
     if let Err(e) = tx.commit().await {
         return db_error("commit", e);
     }
-    // A new default changes what every unattached agent of this owner resolves to.
     state.llm_config_cache.clear();
 
     match fetch_config(&state.db, id, user_id).await {
