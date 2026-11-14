@@ -86,7 +86,15 @@ async fn embeddings_core(
     )
     .await
     .map_err(|e| payer::allowance_error(e, retry_after))?;
-    if resolved.custom_endpoint.is_some() {
+    // The gate judges a model by prices drawn from the provider's own model list. An embedding
+    // model that list never names (Novita's `/models` holds chat models only) cannot be judged,
+    // so it is served, as the gate serves a provider it cannot judge; a failed read still judges.
+    if resolved.custom_endpoint.is_some()
+        && store
+            .lists_model(&resolved.provider, &resolved.model)
+            .await
+            .unwrap_or(true)
+    {
         ctx.price_gate
             .ensure(&resolved.provider, &resolved.model)
             .await?;
@@ -191,6 +199,8 @@ mod tests {
         custom: Option<(String, String)>,
         /// The user the flow belongs to; `None` is unattributed.
         flow_user: Option<Uuid>,
+        /// Models the custom provider's own model list does not name.
+        unlisted: Vec<String>,
     }
 
     /// An agent configured for *chat* against Anthropic — which has no embeddings API at
@@ -264,6 +274,9 @@ mod tests {
                     api_key: "provider-key".into(),
                     default_model: None,
                 }))
+        }
+        async fn lists_model(&self, _: &str, model: &str) -> Result<bool, sqlx::Error> {
+            Ok(!self.unlisted.iter().any(|unlisted| unlisted == model))
         }
         async fn fetch_org_embedding_default(
             &self,
@@ -620,6 +633,33 @@ mod tests {
             "{err:?}"
         );
         never_called.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_embedding_model_the_providers_list_never_names_is_not_judged() {
+        // Novita's `/models` lists chat models only, so no trusted price can ever exist for its
+        // embedding models: the gate cannot judge them and must not refuse calls that work.
+        let (upstream, mock) = openai_embeddings_mock("baai/bge-m3").await;
+        let mut ctx = ctx_with("http://unused".into());
+        gated(&mut ctx, &["priced-chat-model"]);
+        let token =
+            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
+        let store = Store {
+            unlisted: vec!["baai/bge-m3".into()],
+            ..together_store("baai/bge-m3", &upstream.url())
+        };
+
+        let resp = embeddings_core(
+            &ctx,
+            &store,
+            &auth_headers(&token),
+            json!({ "input": "hi" }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(body_json(resp).await["model"], "baai/bge-m3");
+        mock.assert_async().await;
     }
 
     #[tokio::test]

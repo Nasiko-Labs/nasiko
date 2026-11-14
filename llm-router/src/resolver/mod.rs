@@ -322,6 +322,14 @@ pub trait RegistryStore: Send + Sync {
         Ok(false)
     }
 
+    /// Whether `provider`'s own model list, as last synced (`provider_models`), names `model`.
+    /// The price gate judges a model by prices drawn from that list, so a model it never names
+    /// (Novita's `/models` holds chat models only, never its embedding models) cannot be judged.
+    /// The default answers `true`, so a store that does not implement it leaves the gate judging.
+    async fn lists_model(&self, _provider: &str, _model: &str) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
     /// The config `user` runs `agent` on: the one they chose for it, else their default, or `None`
     /// when they have neither. The default skips the choice and answers their default.
     async fn fetch_user_agent_config(
@@ -552,6 +560,16 @@ impl RegistryStore for PgRegistry {
         )
         .bind(user_id)
         .bind(agent_id)
+        .fetch_one(&self.db)
+        .await
+    }
+
+    async fn lists_model(&self, provider: &str, model: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM provider_models WHERE provider = $1 AND model = $2)",
+        )
+        .bind(provider)
+        .bind(model)
         .fetch_one(&self.db)
         .await
     }
