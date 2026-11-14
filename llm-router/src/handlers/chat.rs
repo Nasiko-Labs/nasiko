@@ -1101,7 +1101,7 @@ pub(crate) async fn resolve_routed_request(
         );
         resolved.fallback_models.clear();
     }
-    apply_price_gate(ctx, &mut resolved).await?;
+    apply_price_gate(ctx, &mut resolved, &mut router_pick).await?;
     Ok(RoutedRequest {
         agent_id,
         owner_id: billed_user_id,
@@ -1164,16 +1164,48 @@ pub(crate) async fn forget_route_that_did_not_answer(
 /// source prices it, and drop the same-provider fallbacks that none prices, so a retry never
 /// lands on a model the first attempt could not. A cross-provider fallback is a built-in
 /// provider's, which the gate does not cover.
+///
+/// A model the router picked (`router_pick`) is not the user's choice, and nothing filtered an
+/// operator override or a config tier model through the gate. When the gate refuses such a pick
+/// the turn moves to the first same-provider fallback it admits (the configured model is queued
+/// first) rather than failing, and `router_pick` is cleared: that model is no longer the one sent.
 async fn apply_price_gate(
     ctx: &LlmRouterCtx,
     resolved: &mut crate::resolver::ResolvedConfig,
+    router_pick: &mut Option<String>,
 ) -> Result<(), GatewayError> {
     if resolved.custom_endpoint.is_none() {
         return Ok(());
     }
-    ctx.price_gate
+    if let Err(refused) = ctx
+        .price_gate
         .ensure(&resolved.provider, &resolved.model)
-        .await?;
+        .await
+    {
+        if router_pick.as_deref() != Some(resolved.model.as_str()) {
+            return Err(refused);
+        }
+        let mut admitted = None;
+        for (i, entry) in resolved.fallback_models.iter().enumerate() {
+            let (provider, model) = fallback::split_prefixed(entry, &resolved.provider);
+            if provider == resolved.provider && ctx.price_gate.permits(&provider, &model).await {
+                admitted = Some((i, model));
+                break;
+            }
+        }
+        let Some((i, model)) = admitted else {
+            return Err(refused);
+        };
+        tracing::warn!(
+            target: "nasiko::llm_router::chat",
+            provider = %resolved.provider, refused = %resolved.model, served = %model,
+            "chat_core: the router's pick has no verified price; serving the first admitted fallback"
+        );
+        resolved.fallback_models.remove(i);
+        resolved.litellm_model = format!("{}/{}", resolved.provider, model);
+        resolved.model = model;
+        *router_pick = None;
+    }
     let mut kept = Vec::new();
     for entry in std::mem::take(&mut resolved.fallback_models) {
         let (provider, model) = fallback::split_prefixed(&entry, &resolved.provider);
@@ -3427,7 +3459,9 @@ mod tests {
         ctx.price_gate = gate(GateMode::Enforce, &["priced"]);
 
         let mut resolved = custom_resolved("unpriced", &[]);
-        let error = apply_price_gate(&ctx, &mut resolved).await.unwrap_err();
+        let error = apply_price_gate(&ctx, &mut resolved, &mut None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&error, GatewayError::BadRequest(text)
@@ -3435,9 +3469,51 @@ mod tests {
             "{error:?}"
         );
         assert!(
-            apply_price_gate(&ctx, &mut custom_resolved("priced", &[]))
+            apply_price_gate(&ctx, &mut custom_resolved("priced", &[]), &mut None)
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_router_pick_without_a_trusted_price_falls_back_to_an_admitted_model() {
+        // An operator override or a config tier model is never filtered through the gate: when
+        // the router picks one the gate refuses, the configured model (queued first) answers.
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["configured"]);
+
+        let mut resolved = custom_resolved(
+            "override",
+            &["together-demo/unpriced", "together-demo/configured"],
+        );
+        let mut pick = Some("override".to_string());
+        apply_price_gate(&ctx, &mut resolved, &mut pick)
+            .await
+            .unwrap();
+
+        assert_eq!(resolved.model, "configured");
+        assert_eq!(resolved.litellm_model, "together-demo/configured");
+        assert!(
+            resolved.fallback_models.is_empty(),
+            "{:?}",
+            resolved.fallback_models
+        );
+        assert_eq!(pick, None, "the refused pick is not the model sent");
+    }
+
+    #[tokio::test]
+    async fn a_router_pick_without_a_trusted_price_and_no_admitted_fallback_is_refused() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &[]);
+
+        let mut resolved = custom_resolved("override", &["together-demo/unpriced"]);
+        let error = apply_price_gate(&ctx, &mut resolved, &mut Some("override".into()))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, GatewayError::BadRequest(text) if text.contains("'override'")),
+            "{error:?}"
         );
     }
 
@@ -3455,7 +3531,9 @@ mod tests {
                 "openai/gpt-4o-mini",        // another provider: not the gate's to judge
             ],
         );
-        apply_price_gate(&ctx, &mut resolved).await.unwrap();
+        apply_price_gate(&ctx, &mut resolved, &mut None)
+            .await
+            .unwrap();
 
         assert_eq!(
             resolved.fallback_models,
@@ -3478,7 +3556,9 @@ mod tests {
             ..custom_resolved("gpt-4o", &["gpt-4o-mini"])
         };
 
-        apply_price_gate(&ctx, &mut resolved).await.unwrap();
+        apply_price_gate(&ctx, &mut resolved, &mut None)
+            .await
+            .unwrap();
         assert_eq!(resolved.fallback_models, ["gpt-4o-mini"]);
     }
 
@@ -3490,7 +3570,9 @@ mod tests {
 
             let mut resolved = custom_resolved("unpriced", &["together-demo/also-unpriced"]);
 
-            apply_price_gate(&ctx, &mut resolved).await.unwrap();
+            apply_price_gate(&ctx, &mut resolved, &mut None)
+                .await
+                .unwrap();
             assert_eq!(resolved.fallback_models.len(), 1, "{mode:?}");
         }
     }
