@@ -168,7 +168,7 @@ export function identifySignIn(email: string | null | undefined, displayName?: s
 /**
  * Product events (doc "Website tracking plan: revised events", product section; add a name there
  * first). The core names what happened; an edition decides where it goes. The multi-tenant
- * dashboard sends them to nasiko.dev's `POST /relay/events` (`ee/mt/app/src/features/privacy`);
+ * dashboard sends them to nasiko.dev's `POST /relay/events` from its own privacy feature;
  * OSS and self-hosted EE register nothing, so every call is a no-op there.
  */
 export type ProductEvent =
