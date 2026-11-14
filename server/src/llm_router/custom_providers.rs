@@ -156,6 +156,28 @@ pub(crate) struct UpdateRequest {
     pub catalog_sync_enabled: Option<bool>,
 }
 
+/// Refuse an update that supplies a field but leaves it blank. Omitting a field keeps its
+/// stored value; a blank one would store an empty name, URL, key or default model, which
+/// `create` refuses and which leaves the provider unreachable. `base_url` is the normalized
+/// value, so a URL that normalizes to nothing counts as blank.
+fn validate_update(body: &UpdateRequest, base_url: Option<&str>) -> Result<(), String> {
+    let supplied = [
+        ("display_name", body.display_name.as_deref()),
+        ("base_url", base_url),
+        ("api_key", body.api_key.as_deref()),
+        ("default_model", body.default_model.as_deref()),
+    ];
+    match supplied
+        .into_iter()
+        .find(|(_, value)| value.is_some_and(|v| v.trim().is_empty()))
+    {
+        Some((field, _)) => Err(format!(
+            "{field} cannot be blank; omit it to keep the current value"
+        )),
+        None => Ok(()),
+    }
+}
+
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, msg.into()).into_response()
 }
@@ -690,6 +712,9 @@ pub(crate) async fn update(
         .as_deref()
         .map(|k| SecretsCrypto::for_platform_settings().encrypt(k.trim()));
     let base_url = body.base_url.as_deref().map(|b| dialect.normalize_base(b));
+    if let Err(msg) = validate_update(&body, base_url.as_deref()) {
+        return err(StatusCode::BAD_REQUEST, msg);
+    }
     let result = sqlx::query(
         "UPDATE custom_providers SET \
            display_name = COALESCE($2, display_name), \
@@ -833,6 +858,67 @@ mod tests {
             Ok(ProviderDialect::BedrockConverse)
         );
         assert!(validate_dialect("bedrock", None).is_err());
+    }
+
+    fn update_request() -> UpdateRequest {
+        UpdateRequest {
+            display_name: None,
+            base_url: None,
+            api_version: None,
+            api_key: None,
+            default_model: None,
+            catalog_sync_enabled: None,
+        }
+    }
+
+    #[test]
+    fn update_validation_refuses_blank_fields_but_not_omitted_ones() {
+        // Nothing supplied keeps every stored value.
+        assert_eq!(validate_update(&update_request(), None), Ok(()));
+        let filled = UpdateRequest {
+            display_name: Some("Together".into()),
+            api_key: Some("sk-new".into()),
+            default_model: Some("meta-llama/Llama-3-8b".into()),
+            ..update_request()
+        };
+        assert_eq!(
+            validate_update(&filled, Some("https://api.together.xyz/v1")),
+            Ok(())
+        );
+
+        let blank_name = UpdateRequest {
+            display_name: Some("   ".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_name, None)
+                .unwrap_err()
+                .starts_with("display_name cannot be blank")
+        );
+        let blank_key = UpdateRequest {
+            api_key: Some("".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_key, None)
+                .unwrap_err()
+                .starts_with("api_key cannot be blank")
+        );
+        let blank_default = UpdateRequest {
+            default_model: Some(" ".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_default, None)
+                .unwrap_err()
+                .starts_with("default_model cannot be blank")
+        );
+        // The URL is judged after normalization: one that normalizes to nothing is blank.
+        assert!(
+            validate_update(&update_request(), Some(""))
+                .unwrap_err()
+                .starts_with("base_url cannot be blank")
+        );
     }
 
     /// Serve `body` from `GET /v1/models` behind a bearer check and run the endpoint
