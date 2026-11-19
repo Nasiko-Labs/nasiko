@@ -29,6 +29,9 @@ enum AgentCallOutcome {
     Paused { task_id: String, raw_data: String },
 }
 
+use super::dag::StepDag;
+use super::scheduler::{DriveOutcome, StepEnd, drive, max_parallel_from_env, scoped};
+
 /// What one step's execution produced — shared between a fresh step (`execute_step`) and a
 /// resumed one (`continue_paused_step`), so `run_maf`/`run_maf_from` branch on the same three
 /// outcomes regardless of which path produced them. `Advance` carries the agent's raw reply.
@@ -568,7 +571,7 @@ async fn run_maf_inner(
     // platform's priced `token_usage` rows once the run finishes (see
     // `platform_spend`), because a call's cost isn't known until it has been
     // made and metered.
-    let mut total_cost = 0f64;
+    let total_cost = 0f64;
     // Carry the resumed steps' token figures into the running tally so the
     // live number in the UI doesn't visibly drop at the start of a retry. The
     // final value is re-read from `token_usage` regardless.
@@ -620,45 +623,69 @@ async fn run_maf_inner(
     // planned — otherwise only held in this function's local `output_generation`, lost on resume.
     persist_output_generation(db, execution_id, &output_generation).await;
 
-    for (i, (step, plan)) in maf_def.steps.iter().zip(step_plans.iter()).enumerate() {
-        // Carried over from an earlier attempt. Skipping is not just an
-        // optimisation: agent calls are not idempotent, so re-running a step
-        // that already succeeded can repeat its side effects (a sent mail, a
-        // filed ticket) once per attempt. Its `extracted_info` is already in
-        // `step_results`, so `build_context` below still feeds it to the
-        // steps that follow.
-        if step_results[i].status == "success" {
-            continue;
+    // Steps run as a DAG (`depends_on`; none = depends on every earlier step,
+    // i.e. the old linear order). Independent steps run concurrently, capped by
+    // `NASIKO_FLOW_MAX_FAN_OUT`. Steps carried over from an earlier attempt are
+    // `done` and never re-run (agent calls are not idempotent). Each step sees
+    // only its dependencies' results, and persists only its own row
+    // (`persist_step`), so concurrent steps never overwrite each other.
+    let dag = StepDag::from_steps(&maf_def.steps).map_err(|e| RunError::from(e.to_string()))?;
+    let done: Vec<bool> = step_results.iter().map(|s| s.status == "success").collect();
+    let shared = std::sync::Mutex::new(step_results);
+    let added_tokens = std::sync::atomic::AtomicI64::new(0);
+    let (shared_ref, added_ref, dag_ref) = (&shared, &added_tokens, &dag);
+    let prefix = outbound_prefix.as_deref();
+    let plans_ref: &[StepPlan] = &step_plans;
+    let outcome = drive(&dag, done, max_parallel_from_env(), move |i| {
+        let (mut local, context) = {
+            let all = shared_ref.lock().expect("step results lock");
+            let deps: Vec<StepResult> = scoped(dag_ref, i, &all).into_iter().cloned().collect();
+            (all.clone(), build_context(&deps))
+        };
+        let step = &maf_def.steps[i];
+        let plan = &plans_ref[i];
+        async move {
+            let mut step_tokens = 0i64;
+            let mut step_cost = 0f64;
+            let out = execute_step(
+                client,
+                db,
+                flow_guard,
+                agent_calls,
+                targets,
+                execution_id,
+                user_id,
+                step,
+                plan,
+                &mut local,
+                i,
+                &context,
+                &mut step_tokens,
+                &mut step_cost,
+                llm,
+                prefix,
+                clock,
+            )
+            .await;
+            added_ref.fetch_add(step_tokens, std::sync::atomic::Ordering::Relaxed);
+            shared_ref.lock().expect("step results lock")[i] = local[i].clone();
+            let end = match out {
+                StepLoopOutcome::Advance(_) => StepEnd::Done,
+                StepLoopOutcome::AwaitingHuman(paused) => StepEnd::Stop(Ok(paused)),
+                StepLoopOutcome::Failed(e) => StepEnd::Stop(Err(e)),
+            };
+            (i, end)
         }
-
-        let context = build_context(&step_results[..i]);
-        match execute_step(
-            client,
-            db,
-            flow_guard,
-            agent_calls,
-            targets,
-            execution_id,
-            user_id,
-            step,
-            plan,
-            &mut step_results,
-            i,
-            &context,
-            &mut total_tokens,
-            &mut total_cost,
-            llm,
-            outbound_prefix.as_deref(),
-            clock,
-        )
-        .await
-        {
-            StepLoopOutcome::Advance(_) => {}
-            StepLoopOutcome::AwaitingHuman(paused) => {
-                return Ok(StepOutcome::AwaitingHuman(paused));
-            }
-            StepLoopOutcome::Failed(e) => return Err(e),
+    })
+    .await;
+    let step_results = shared.into_inner().expect("step results lock");
+    total_tokens += added_tokens.into_inner();
+    match outcome {
+        DriveOutcome::Completed => {}
+        DriveOutcome::Stopped { reason: Ok(paused), .. } => {
+            return Ok(StepOutcome::AwaitingHuman(paused));
         }
+        DriveOutcome::Stopped { reason: Err(e), .. } => return Err(e),
     }
 
     finish_run(
@@ -829,6 +856,10 @@ pub async fn run_maf_from(
     }
 
     for i in (resume_index + 1)..maf_def.steps.len() {
+        // A parallel run may have finished later steps before this one paused.
+        if step_results[i].status == "success" {
+            continue;
+        }
         let context = build_context(&step_results[..i]);
         match execute_step(
             client,
@@ -939,7 +970,7 @@ pub async fn execute_step(
     clock: AgentClock,
 ) -> StepLoopOutcome {
     step_results[i].status = "running".to_string();
-    persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+    persist_step(db, execution_id, step_results, i, 0).await;
 
     // ── LLM call 2: fill <placeholders> with context from previous steps ─
     let (actual_prompt, prompt_usage) = match metered_llm(
@@ -958,7 +989,7 @@ pub async fn execute_step(
             let err = step_llm_failure(step.step_index, "prompt generation", &e);
             step_results[i].status = "failed".to_string();
             step_results[i].error = Some(err.clone());
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::Failed(err.into());
         }
     };
@@ -1116,7 +1147,7 @@ pub async fn execute_step(
         step_results[i].status = "failed".to_string();
         step_results[i].prompt = actual_prompt;
         step_results[i].error = Some(err.clone());
-        persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+        persist_step(db, execution_id, step_results, i, 0).await;
         return StepLoopOutcome::Failed(err.into());
     }
     if let Err(rejection) = flow_guard
@@ -1130,7 +1161,7 @@ pub async fn execute_step(
         step_results[i].status = "failed".to_string();
         step_results[i].prompt = actual_prompt;
         step_results[i].error = Some(err.clone());
-        persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+        persist_step(db, execution_id, step_results, i, 0).await;
         return StepLoopOutcome::Failed(err.into());
     }
 
@@ -1147,7 +1178,7 @@ pub async fn execute_step(
             step_results[i].status = "failed".to_string();
             step_results[i].prompt = actual_prompt;
             step_results[i].error = Some(err.clone());
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::Failed(err.into());
         }
     };
@@ -1216,7 +1247,7 @@ pub async fn execute_step(
         Ok(AgentCallOutcome::Paused { task_id, raw_data }) => {
             step_results[i].status = nasiko_types::maf::AWAITING_HUMAN.to_string();
             step_results[i].prompt = actual_prompt;
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::AwaitingHuman(build_paused_step(
                 step.step_index,
                 task_id,
@@ -1229,7 +1260,7 @@ pub async fn execute_step(
             step_results[i].status = "failed".to_string();
             step_results[i].prompt = actual_prompt;
             step_results[i].error = Some(err.to_string());
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::Failed(err);
         }
     };
@@ -1333,7 +1364,7 @@ pub async fn continue_paused_step(
             );
             step_results[i].status = "failed".to_string();
             step_results[i].error = Some(err.clone());
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::Failed(err.into());
         }
     };
@@ -1359,7 +1390,7 @@ pub async fn continue_paused_step(
             // Sequential HITL on the same step: still
             // awaiting a human, on a fresh question — the step's status was already
             // "awaiting_human" and stays that way.
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::AwaitingHuman(build_paused_step(
                 step.step_index,
                 task_id,
@@ -1371,7 +1402,7 @@ pub async fn continue_paused_step(
             let err = e.into_run_error(step, "resume failed");
             step_results[i].status = "failed".to_string();
             step_results[i].error = Some(err.to_string());
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::Failed(err);
         }
     };
@@ -1417,7 +1448,7 @@ async fn finish_step(
     i: usize,
     context: &str,
     total_tokens: &mut i64,
-    total_cost: &mut f64,
+    _total_cost: &mut f64,
     llm: &LlmClient,
     actual_prompt: String,
     raw_response: String,
@@ -1450,7 +1481,7 @@ async fn finish_step(
             step_results[i].prompt = actual_prompt;
             step_results[i].latency_ms = latency_ms;
             step_results[i].error = Some(err.clone());
-            persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+            persist_step(db, execution_id, step_results, i, 0).await;
             return StepLoopOutcome::Failed(err.into());
         }
     };
@@ -1525,7 +1556,7 @@ async fn finish_step(
     // above.
     step_results[i].latency_ms = latency_ms;
     step_results[i].context = Some(new_context);
-    persist_progress(db, execution_id, step_results, *total_tokens, *total_cost).await;
+    persist_step(db, execution_id, step_results, i, step_tokens).await;
 
     StepLoopOutcome::Advance(raw_response)
 }
@@ -1852,6 +1883,34 @@ fn resume_from(steps: &[MafStep], prior: &[StepResult]) -> Vec<StepResult> {
             }
         })
         .collect()
+}
+
+/// Writes ONE step's row (`step_results[i]`) and adds `tokens_delta` to the
+/// running total, atomically in SQL — concurrent steps of a parallel run each
+/// touch only their own row, so none overwrites another's progress.
+async fn persist_step(
+    db: &PgPool,
+    execution_id: Uuid,
+    step_results: &[StepResult],
+    i: usize,
+    tokens_delta: i64,
+) {
+    let row = serde_json::to_value(&step_results[i]).unwrap_or_default();
+    if let Err(e) = sqlx::query(
+        "UPDATE maf_executions \
+         SET step_results = jsonb_set(step_results, ARRAY[$2::text], $3::jsonb), \
+             tokens_used = COALESCE(tokens_used, 0) + $4 \
+         WHERE id = $1",
+    )
+    .bind(execution_id)
+    .bind(i.to_string())
+    .bind(row)
+    .bind(tokens_delta)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(error = %e, execution_id = %execution_id, step = i, "maf: step progress write failed");
+    }
 }
 
 /// Writes the current step progress snapshot to `maf_executions.step_results`.
