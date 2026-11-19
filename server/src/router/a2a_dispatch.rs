@@ -2253,24 +2253,29 @@ pub(crate) struct RouterStatsResponse {
 /// Aggregated agent-selection stats from the `agent_selection_stats`
 /// materialized view (newest date, most-selected agent first; max 200 rows).
 ///
-/// Superuser only: the counts cover every user's chats, not the caller's.
+/// The counts cover every user's chats, so only a user manager (superuser or
+/// admin, `AuthService::can_manage_users`) reads them: the same rule that lets
+/// them see every user's FinOps usage.
 #[utoipa::path(
     get,
     path = "/api/orchestrator/stats",
     tag = "orchestrator",
     responses(
         (status = 200, description = "Routing/selection stats", body = RouterStatsResponse),
-        (status = 403, description = "Caller is not a superuser"),
+        (status = 403, description = "Caller is not a superuser or admin"),
     ),
 )]
 pub async fn router_stats_handler(
     State(state): State<AppState>,
     claims: Claims,
-) -> Result<axum::Json<serde_json::Value>, (StatusCode, String)> {
-    if !claims.is_superuser {
+) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
+    if !state.auth.can_manage_users(&claims.clone().into()).await {
         return Err((
             StatusCode::FORBIDDEN,
-            "only a superuser may read routing stats".to_string(),
+            axum::Json(serde_json::json!({
+                "error": "only a superuser or admin may read routing stats",
+                "code": "forbidden",
+            })),
         ));
     }
     let rows = sqlx::query_as::<_, StatsRow>(
@@ -2294,7 +2299,7 @@ pub async fn router_stats_handler(
         tracing::error!(%e, "router_stats_handler: db error");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "internal error".to_string(),
+            axum::Json(serde_json::json!({ "error": "internal error", "code": "internal" })),
         )
     })?;
 
