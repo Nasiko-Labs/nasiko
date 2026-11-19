@@ -2252,18 +2252,27 @@ pub(crate) struct RouterStatsResponse {
 
 /// Aggregated agent-selection stats from the `agent_selection_stats`
 /// materialized view (newest date, most-selected agent first; max 200 rows).
+///
+/// Superuser only: the counts cover every user's chats, not the caller's.
 #[utoipa::path(
     get,
     path = "/api/orchestrator/stats",
     tag = "orchestrator",
     responses(
         (status = 200, description = "Routing/selection stats", body = RouterStatsResponse),
+        (status = 403, description = "Caller is not a superuser"),
     ),
 )]
 pub async fn router_stats_handler(
     State(state): State<AppState>,
-    _claims: Claims,
+    claims: Claims,
 ) -> Result<axum::Json<serde_json::Value>, (StatusCode, String)> {
+    if !claims.is_superuser {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only a superuser may read routing stats".to_string(),
+        ));
+    }
     let rows = sqlx::query_as::<_, StatsRow>(
         r#"SELECT
             selected_agent_name AS agent_name,

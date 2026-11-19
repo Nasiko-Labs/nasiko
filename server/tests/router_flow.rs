@@ -170,6 +170,7 @@ async fn test_a2a_empty_text_returns_400() {
 #[serial]
 async fn test_router_stats_empty_returns_valid_json() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let resp = as_superuser(server.client.get(server.url("/api/orchestrator/stats")))
         .send()
@@ -180,6 +181,35 @@ async fn test_router_stats_empty_returns_valid_json() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["data"], json!([]));
     assert_eq!(body["total"], 0);
+
+    server.cleanup().await;
+}
+
+/// Routing stats count every user's chats, so a member is refused.
+#[tokio::test]
+#[serial]
+async fn test_router_stats_refuses_a_member() {
+    let server = common::TestServer::start().await;
+    let member = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, username, email, is_superuser)
+         VALUES ($1, 'stats-member', 'stats-member@orchestrator-test.com', false)",
+    )
+    .bind(member)
+    .execute(&server.db)
+    .await
+    .expect("insert member");
+
+    let resp = common::as_member(
+        server.client.get(server.url("/api/orchestrator/stats")),
+        &member.to_string(),
+        "stats-member",
+    )
+    .send()
+    .await
+    .unwrap();
+
+    assert_eq!(resp.status(), 403);
 
     server.cleanup().await;
 }
