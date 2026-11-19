@@ -9,6 +9,7 @@
 //!     not just fetchable directly by id (CAT-3 regression coverage)
 //!   - POST /api/agents           — skill tags are merged into agent.tags on create
 //!   - PUT  /api/agents/{id}      — skill tags are merged into agent.tags on update
+//!   - GET /api/agents             — `x-total-count` is the full filtered count, not the page
 //!
 //! Requires infra (Postgres :5432, Redis, S3):
 //!   cargo test -p nasiko-server --test catalog_acl -- --test-threads=1
@@ -854,5 +855,105 @@ async fn coding_agent_registration_is_server_managed_idempotent_and_conflict_saf
     .unwrap();
     assert_eq!(unsupported.status(), 400);
 
+    server.cleanup().await;
+}
+
+/// One page of `GET /api/agents{query}` and its `x-total-count`.
+async fn list_page(
+    server: &common::TestServer,
+    uid: &str,
+    is_super: bool,
+    query: &str,
+) -> (Vec<Value>, i64) {
+    let rb = server
+        .client
+        .get(server.url(&format!("/api/agents{query}")));
+    let res = if is_super {
+        common::as_superuser(rb, uid, "u")
+    } else {
+        common::as_member(rb, uid, "u")
+    }
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let total = res
+        .headers()
+        .get("x-total-count")
+        .expect("a listing carries its total")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (res.json::<Vec<Value>>().await.unwrap(), total)
+}
+
+/// A script or page that read one page of the list had no way to tell it was not the whole
+/// list. The total rides a header, so the body stays the bare array every client reads.
+#[tokio::test]
+#[serial]
+async fn list_says_how_many_agents_match_across_every_page() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let uid = admin["user_id"].as_str().unwrap();
+    for n in 0..3 {
+        create_agent(
+            &server,
+            uid,
+            json!({"name": format!("paged-{n}"), "version": "1.0.0"}),
+        )
+        .await;
+    }
+    let mine = format!("?owner={uid}");
+
+    let (first, total) = list_page(&server, uid, true, &format!("{mine}&limit=2")).await;
+    assert_eq!((first.len(), total), (2, 3));
+    let (last, total) = list_page(&server, uid, true, &format!("{mine}&limit=2&offset=2")).await;
+    assert_eq!((last.len(), total), (1, 3));
+    let (past_the_end, total) =
+        list_page(&server, uid, true, &format!("{mine}&limit=2&offset=10")).await;
+    assert_eq!((past_the_end.len(), total), (0, 3));
+    server.cleanup().await;
+}
+
+/// The total counts what the caller may see, under the same filter as the rows.
+#[tokio::test]
+#[serial]
+async fn list_total_counts_only_the_agents_the_caller_can_see() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let uid = admin["user_id"].as_str().unwrap();
+    let public = create_agent(
+        &server,
+        uid,
+        json!({"name": "total-pub", "version": "1.0.0"}),
+    )
+    .await;
+    sqlx::query("UPDATE agents SET is_public = true WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(public["id"].as_str().unwrap()).unwrap())
+        .execute(&server.db)
+        .await
+        .unwrap();
+    create_agent(
+        &server,
+        uid,
+        json!({"name": "total-priv", "version": "1.0.0"}),
+    )
+    .await;
+    let bob = create_user(&server, uid, "total-bob").await;
+    let bob_id = bob["id"].as_str().unwrap();
+
+    let (all_bob_sees, total) = list_page(&server, bob_id, false, "?limit=100").await;
+    assert_eq!(total, i64::try_from(all_bob_sees.len()).unwrap());
+    assert!(
+        all_bob_sees.iter().all(|a| a["name"] != "total-priv"),
+        "precondition: bob cannot see the private agent"
+    );
+    let (one, total_again) = list_page(&server, bob_id, false, "?limit=1").await;
+    assert!(one.len() <= 1);
+    assert_eq!(
+        total_again, total,
+        "the page size does not change the total"
+    );
     server.cleanup().await;
 }
