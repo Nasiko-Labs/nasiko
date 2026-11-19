@@ -477,6 +477,57 @@ pub(crate) async fn store_build_logs(
     }
 }
 
+/// How many of a failed build's last output lines its upload keeps.
+const BUILD_LOG_TAIL_LINES: usize = 50;
+
+/// The most bytes of a failed build's output its upload keeps.
+const BUILD_LOG_TAIL_BYTES: usize = 8 * 1024;
+
+/// Records a failed build's output: on its build row, as every build's is ([`store_build_logs`]),
+/// and its last lines on the upload's own row (`upload_status.metadata.build_log_tail`), which
+/// `GET /api/agents/uploads/{id}` returns. The build row alone is not enough: a failed first upload
+/// removes the agent it created, and its build rows with it, while the upload row stays.
+pub(crate) async fn record_failed_build_output(
+    db: &sqlx::PgPool,
+    storage: &dyn nasiko_runtime::BlobStore,
+    build_id: Uuid,
+    upload_id: &str,
+    output: &str,
+) {
+    store_build_logs(db, storage, build_id, output).await;
+    let tail = log_tail(output);
+    if tail.is_empty() {
+        return;
+    }
+    if let Err(e) = sqlx::query(
+        "UPDATE upload_status \
+            SET metadata = jsonb_set(metadata, '{build_log_tail}', to_jsonb($2::text)) \
+          WHERE upload_id = $1",
+    )
+    .bind(upload_id)
+    .bind(tail)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(%e, upload_id, "failed to keep the build output's tail on the upload");
+    }
+}
+
+/// The last [`BUILD_LOG_TAIL_LINES`] lines of `output`, at most [`BUILD_LOG_TAIL_BYTES`] of them
+/// (cut at a character boundary, keeping the end, where the error is).
+fn log_tail(output: &str) -> &str {
+    let output = output.trim_end();
+    let from_lines = output
+        .rmatch_indices('\n')
+        .nth(BUILD_LOG_TAIL_LINES - 1)
+        .map_or(0, |(at, _)| at + 1);
+    let mut from = from_lines.max(output.len().saturating_sub(BUILD_LOG_TAIL_BYTES));
+    while !output.is_char_boundary(from) {
+        from += 1;
+    }
+    &output[from..]
+}
+
 pub(crate) async fn set_upload_status(
     db: &sqlx::PgPool,
     upload_id: &str,
@@ -510,6 +561,28 @@ pub(crate) async fn set_upload_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_log_tail_keeps_the_last_lines() {
+        let output: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+
+        let tail = log_tail(&output);
+
+        assert!(tail.starts_with("line 31\n"), "{tail}");
+        assert!(tail.ends_with("line 80"), "{tail}");
+        assert_eq!(tail.lines().count(), BUILD_LOG_TAIL_LINES);
+    }
+
+    #[test]
+    fn a_build_log_tail_keeps_the_end_of_one_long_line_whole_characters_only() {
+        let output = format!("{}é error at the end", "x".repeat(BUILD_LOG_TAIL_BYTES));
+
+        let tail = log_tail(&output);
+
+        assert!(tail.len() <= BUILD_LOG_TAIL_BYTES);
+        assert!(tail.ends_with("é error at the end"), "{tail}");
+        assert_eq!(log_tail("  \n"), "");
+    }
 
     #[test]
     fn build_logs_key_is_stable_and_namespaced() {

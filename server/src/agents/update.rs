@@ -18,7 +18,9 @@ use crate::build::{self, BuildStatus, download_repo_tarball, routes::extract_zip
 use crate::github::load_github_token;
 use crate::state::AppState;
 
-use super::utils::{set_build_status, set_upload_status, store_build_logs};
+use super::utils::{
+    record_failed_build_output, set_build_status, set_upload_status, store_build_logs,
+};
 
 /// Max multipart body for an agent update (mirrors the upload router). Without
 /// this the update route inherited axum's 2 MiB default, and `field.bytes()`
@@ -756,10 +758,11 @@ pub async fn execute_agent_update(
             // built, otherwise the error text, which carries the builder's own log for a build
             // failure. The `upload_status.error_message` column stays a generic reason because
             // clients read it via GET /agents/uploads; the detail lives in the build logs.
-            store_build_logs(
+            record_failed_build_output(
                 db,
                 state.oci_storage.as_ref(),
                 build_id,
+                &upload_id,
                 if build_logs.trim().is_empty() {
                     &e
                 } else {
