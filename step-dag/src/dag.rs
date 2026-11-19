@@ -1,11 +1,8 @@
-//! Step dependency graph for MAF runs — pure logic, no IO.
+//! Step dependency graph — pure logic, no IO.
 //!
-//! A step may declare `"depends_on": [<step position>, ...]` in its extension
-//! fields (`MafStep::ext`). Positions index `MafDefinition::steps`. A step
-//! without `depends_on` depends on every earlier step, so existing workflows
-//! keep their exact linear behaviour and context.
-
-use super::types::MafStep;
+//! A step may declare `"depends_on": [<step position>, ...]`. Positions index
+//! the step list. A step without `depends_on` depends on every earlier step,
+//! so existing workflows keep their exact linear behaviour and context.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DagError {
@@ -38,17 +35,20 @@ pub struct StepDag {
 }
 
 impl StepDag {
-    pub fn from_steps(steps: &[MafStep]) -> Result<Self, DagError> {
-        let deps = steps
-            .iter()
+    /// Builds a graph from each step's raw `depends_on` value (`None` = absent).
+    pub fn from_depends_on<'a, I>(raw: I) -> Result<Self, DagError>
+    where
+        I: IntoIterator<Item = Option<&'a serde_json::Value>>,
+    {
+        let deps = raw
+            .into_iter()
             .enumerate()
-            .map(|(i, s)| parse_deps(i, s.ext.get("depends_on")))
+            .map(|(i, r)| parse_deps(i, r))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { deps })
     }
 
-    /// Builds a graph directly from dependency lists (tests, callers with
-    /// their own source).
+    /// Builds a graph directly from dependency lists.
     pub fn from_deps(deps: Vec<Vec<usize>>) -> Result<Self, DagError> {
         let mut out = Vec::with_capacity(deps.len());
         for (i, mut d) in deps.into_iter().enumerate() {
@@ -76,8 +76,7 @@ impl StepDag {
     }
 
     /// Steps that may start now: not done, not running, all deps done.
-    /// Capped at `max_parallel - running.len()` (at least the order is kept:
-    /// lowest positions first, so behaviour is deterministic).
+    /// Capped at `max_parallel - running`; lowest positions first (deterministic).
     pub fn ready(&self, done: &[bool], running: &[bool], max_parallel: usize) -> Vec<usize> {
         let in_flight = running.iter().filter(|r| **r).count();
         let slots = max_parallel.max(1).saturating_sub(in_flight);
@@ -125,44 +124,30 @@ fn parse_deps(i: usize, raw: Option<&serde_json::Value>) -> Result<Vec<usize>, D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use uuid::Uuid;
+    use serde_json::{Value, json};
 
-    fn step(i: i32, depends_on: Option<serde_json::Value>) -> MafStep {
-        let mut ext = serde_json::Map::new();
-        if let Some(d) = depends_on {
-            ext.insert("depends_on".into(), d);
-        }
-        MafStep {
-            step_id: Uuid::nil(),
-            step_index: i,
-            agent_id: Uuid::nil(),
-            agent_name: format!("a{i}"),
-            agent_endpoint: String::new(),
-            task_description: String::new(),
-            ext,
-        }
+    fn dag(raw: &[Option<Value>]) -> Result<StepDag, DagError> {
+        StepDag::from_depends_on(raw.iter().map(|r| r.as_ref()))
     }
 
     #[test]
     fn steps_without_depends_on_stay_linear() {
-        let dag = StepDag::from_steps(&[step(0, None), step(1, None), step(2, None)]).unwrap();
+        let dag = dag(&[None, None, None]).unwrap();
         assert_eq!(dag.deps_of(2), &[0, 1]);
         assert_eq!(dag.layers(), vec![vec![0], vec![1], vec![2]]);
     }
 
     #[test]
     fn fan_out_then_merge_has_three_layers() {
-        // planner -> 4 workers -> synthesizer
-        let steps = vec![
-            step(0, None),
-            step(1, Some(json!([0]))),
-            step(2, Some(json!([0]))),
-            step(3, Some(json!([0]))),
-            step(4, Some(json!([0]))),
-            step(5, Some(json!([1, 2, 3, 4]))),
-        ];
-        let dag = StepDag::from_steps(&steps).unwrap();
+        let dag = dag(&[
+            None,
+            Some(json!([0])),
+            Some(json!([0])),
+            Some(json!([0])),
+            Some(json!([0])),
+            Some(json!([1, 2, 3, 4])),
+        ])
+        .unwrap();
         assert_eq!(dag.layers(), vec![vec![0], vec![1, 2, 3, 4], vec![5]]);
         assert_eq!(dag.deps_of(3), &[0]);
     }
@@ -202,13 +187,13 @@ mod tests {
 
     #[test]
     fn duplicate_deps_are_collapsed() {
-        let dag = StepDag::from_steps(&[step(0, None), step(1, Some(json!([0, 0])))]).unwrap();
+        let dag = dag(&[None, Some(json!([0, 0]))]).unwrap();
         assert_eq!(dag.deps_of(1), &[0]);
     }
 
     #[test]
     fn forward_or_self_dependency_is_rejected() {
-        let err = StepDag::from_steps(&[step(0, Some(json!([0])))]).unwrap_err();
+        let err = dag(&[Some(json!([0]))]).unwrap_err();
         assert_eq!(err, DagError::ForwardDependency { step: 0, dep: 0 });
         let err = StepDag::from_deps(vec![vec![1], vec![]]).unwrap_err();
         assert_eq!(err, DagError::ForwardDependency { step: 0, dep: 1 });
@@ -216,16 +201,15 @@ mod tests {
 
     #[test]
     fn malformed_depends_on_is_rejected() {
-        let err = StepDag::from_steps(&[step(0, None), step(1, Some(json!("0")))]).unwrap_err();
+        let err = dag(&[None, Some(json!("0"))]).unwrap_err();
         assert_eq!(err, DagError::Malformed { step: 1 });
-        let err = StepDag::from_steps(&[step(0, None), step(1, Some(json!([-1])))]).unwrap_err();
+        let err = dag(&[None, Some(json!([-1]))]).unwrap_err();
         assert_eq!(err, DagError::Malformed { step: 1 });
     }
 
     #[test]
     fn empty_depends_on_makes_independent_steps() {
-        let steps = vec![step(0, None), step(1, Some(json!([]))), step(2, Some(json!([])))];
-        let dag = StepDag::from_steps(&steps).unwrap();
+        let dag = dag(&[None, Some(json!([])), Some(json!([]))]).unwrap();
         assert_eq!(dag.layers(), vec![vec![0, 1, 2]]);
     }
 }

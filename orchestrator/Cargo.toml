@@ -25,6 +25,7 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 nasiko-agent-proxy.workspace = true
 nasiko-config.workspace = true
 nasiko-flow.workspace = true
+nasiko-step-dag.workspace = true
 nasiko-types.workspace = true
 nasiko-hitl.workspace = true
 # Decrypts the key a user saved from the UI (`user_key`)

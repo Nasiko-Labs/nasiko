@@ -29,8 +29,7 @@ enum AgentCallOutcome {
     Paused { task_id: String, raw_data: String },
 }
 
-use super::dag::StepDag;
-use super::scheduler::{DriveOutcome, StepEnd, drive, max_parallel_from_env, scoped};
+use nasiko_step_dag::{DriveOutcome, StepDag, StepEnd, drive, max_parallel_from_env, scoped};
 
 /// What one step's execution produced — shared between a fresh step (`execute_step`) and a
 /// resumed one (`continue_paused_step`), so `run_maf`/`run_maf_from` branch on the same three
@@ -629,7 +628,7 @@ async fn run_maf_inner(
     // `done` and never re-run (agent calls are not idempotent). Each step sees
     // only its dependencies' results, and persists only its own row
     // (`persist_step`), so concurrent steps never overwrite each other.
-    let dag = StepDag::from_steps(&maf_def.steps).map_err(|e| RunError::from(e.to_string()))?;
+    let dag = StepDag::from_depends_on(maf_def.steps.iter().map(|s| s.ext.get("depends_on"))).map_err(|e| RunError::from(e.to_string()))?;
     let done: Vec<bool> = step_results.iter().map(|s| s.status == "success").collect();
     let shared = std::sync::Mutex::new(step_results);
     let added_tokens = std::sync::atomic::AtomicI64::new(0);

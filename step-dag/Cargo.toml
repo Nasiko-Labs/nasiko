@@ -1,0 +1,11 @@
+[package]
+name = "nasiko-step-dag"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+futures = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }

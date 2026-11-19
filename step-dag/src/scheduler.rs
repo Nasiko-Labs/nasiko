@@ -1,4 +1,4 @@
-//! Parallel step driver for MAF runs.
+//! Parallel step driver for multi-step agent runs.
 //!
 //! Generic over the step runner so the scheduling logic is tested with fake
 //! runners (no DB, no HTTP). Uses `FuturesUnordered`, so step futures may
@@ -8,7 +8,7 @@ use std::future::Future;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use super::dag::StepDag;
+use crate::dag::StepDag;
 
 /// How one step ended, as reported by the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]

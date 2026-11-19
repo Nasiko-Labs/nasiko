@@ -23,6 +23,7 @@ members = [
     "coding-policy",
     "oci",
     "flow",
+    "step-dag",
     "redis",
     "leader",
     "hitl",
@@ -50,6 +51,7 @@ nasiko-pricing = { path = "pricing" }
 nasiko-event-store = { path = "event-store" }
 nasiko-savings = { path = "savings" }
 nasiko-flow = { path = "flow" }
+nasiko-step-dag = { path = "step-dag" }
 nasiko-redis = { path = "redis" }
 nasiko-leader = { path = "leader" }
 nasiko-hitl = { path = "hitl" }
