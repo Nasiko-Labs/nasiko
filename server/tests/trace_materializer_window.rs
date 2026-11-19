@@ -340,36 +340,47 @@ async fn a_unique_name_still_resolves_without_a_uuid() {
     assert_eq!(materialize_row(&server.db, row).await, Some(agent));
 }
 
-/// An agent deleted and created again under its old name: the name is unique
-/// among live agents again and now names the new agent. A rescan of a call the
-/// router booked to the old agent must keep it there, not move its spend to the
-/// agent that took the name.
-#[tokio::test]
-#[serial]
-async fn a_rescan_keeps_the_agent_id_already_on_the_row() {
-    let server = common::TestServer::start().await;
-    let name = format!("reborn-{}", Uuid::new_v4().simple());
-    let owner = insert_user(&server.db, &format!("owner-{}", Uuid::new_v4().simple())).await;
-    let deleted = insert_agent(&server.db, &name, owner).await;
+/// An agent, then deleted and another created under its name: the name is unique
+/// among live agents again and now names the successor.
+async fn deleted_and_succeeded(db: &PgPool, name: &str) -> (Uuid, Uuid) {
+    let owner = insert_user(db, &format!("owner-{}", Uuid::new_v4().simple())).await;
+    let deleted = insert_agent(db, name, owner).await;
     sqlx::query("UPDATE agents SET deleted_at = now() WHERE id = $1")
         .bind(deleted)
-        .execute(&server.db)
+        .execute(db)
         .await
         .unwrap();
-    let successor = insert_agent(&server.db, &name, owner).await;
+    (deleted, insert_agent(db, name, owner).await)
+}
 
-    let trace_id = Uuid::new_v4().simple().to_string();
+/// A row written as the router writes one: priced by the router, booked to the
+/// agent whose credential made the call.
+async fn router_row(db: &PgPool, trace_id: &str, name: &str, agent: Uuid) {
     sqlx::query(
         "INSERT INTO trace_usage (trace_id, agent_name, agent_id, model, provider,
-                                  input_tokens, output_tokens, cost_usd, started_at)
-         VALUES ($1, $2, $3, 'gpt-4o', 'openai', 100, 10, 0.01, now() - interval '2 minutes')",
+                                  input_tokens, output_tokens, cost_usd, started_at, priced_by,
+                                  router_input_tokens, router_output_tokens, router_cost_usd)
+         VALUES ($1, $2, $3, 'gpt-4o', 'openai', 100, 10, 0.01, now() - interval '2 minutes',
+                 'router', 100, 10, 0.01)",
     )
-    .bind(&trace_id)
-    .bind(&name)
-    .bind(deleted)
-    .execute(&server.db)
+    .bind(trace_id)
+    .bind(name)
+    .bind(agent)
+    .execute(db)
     .await
     .unwrap();
+}
+
+/// A rescan that finds the agent only by name must not move a call the router
+/// booked to a deleted agent onto the agent that took its name.
+#[tokio::test]
+#[serial]
+async fn a_name_guess_never_moves_a_row_off_its_agent() {
+    let server = common::TestServer::start().await;
+    let name = format!("reborn-{}", Uuid::new_v4().simple());
+    let (deleted, successor) = deleted_and_succeeded(&server.db, &name).await;
+    let trace_id = Uuid::new_v4().simple().to_string();
+    router_row(&server.db, &trace_id, &name, deleted).await;
 
     let rescanned = TraceUsageRow {
         agent_name: name,
@@ -382,4 +393,53 @@ async fn a_rescan_keeps_the_agent_id_already_on_the_row() {
         "the rescan moved the spend to the new agent"
     );
     assert_eq!(booked, Some(deleted));
+}
+
+/// A call the agent's own spans vouch for stays with that agent after it is
+/// deleted, even on the first pass, with no row to keep it.
+#[tokio::test]
+#[serial]
+async fn a_vouched_call_stays_with_a_deleted_agent() {
+    let server = common::TestServer::start().await;
+    let name = format!("reborn-{}", Uuid::new_v4().simple());
+    let (deleted, _successor) = deleted_and_succeeded(&server.db, &name).await;
+
+    let vouched = TraceUsageRow {
+        agent_name: name,
+        agent_uuid: Some(deleted),
+        ..usage(&Uuid::new_v4().simple().to_string(), 100)
+    };
+    assert_eq!(materialize_row(&server.db, vouched).await, Some(deleted));
+}
+
+/// A row an earlier pass booked by a wrong name guess is corrected once the
+/// spans vouch for the agent that made the call.
+#[tokio::test]
+#[serial]
+async fn a_vouched_id_corrects_a_row_a_guess_booked() {
+    let server = common::TestServer::start().await;
+    let name = format!("shared-{}", Uuid::new_v4().simple());
+    let alice = insert_user(&server.db, &format!("alice-{}", Uuid::new_v4().simple())).await;
+    let bob = insert_user(&server.db, &format!("bob-{}", Uuid::new_v4().simple())).await;
+    let alices = insert_agent(&server.db, &name, alice).await;
+    let bobs = insert_agent(&server.db, &name, bob).await;
+    let trace_id = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO trace_usage (trace_id, agent_name, agent_id, model, provider,
+                                  input_tokens, output_tokens, cost_usd, started_at)
+         VALUES ($1, $2, $3, 'gpt-4o', 'openai', 100, 10, 0.01, now() - interval '2 minutes')",
+    )
+    .bind(&trace_id)
+    .bind(&name)
+    .bind(bobs)
+    .execute(&server.db)
+    .await
+    .unwrap();
+
+    let vouched = TraceUsageRow {
+        agent_name: name,
+        agent_uuid: Some(alices),
+        ..usage(&trace_id, 100)
+    };
+    assert_eq!(materialize_row(&server.db, vouched).await, Some(alices));
 }
