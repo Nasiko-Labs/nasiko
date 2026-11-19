@@ -129,7 +129,89 @@ pub async fn limit_by_user(
     }
 }
 
-/// Rate-limit a route with no authenticated identity yet (e.g. login) against
+/// How many sign-ins one account may attempt per window ([`SignInLimiter`]).
+pub const SIGN_INS_PER_ACCOUNT: u32 = 30;
+
+/// How many sign-ins the whole server takes per window ([`SignInLimiter`]): bounds the bcrypt
+/// (cost 12) CPU a caller can burn by naming a new account on every attempt.
+pub const SIGN_INS_OVERALL: u32 = 120;
+
+/// The largest sign-in body read for its account name; a credential pair is far smaller.
+const SIGN_IN_BODY_LIMIT: usize = 64 * 1024;
+
+/// The bucket of a sign-in that names no account (an assertion exchange, a malformed body).
+const UNNAMED_SIGN_IN: &str = "-";
+
+/// The sign-in limit: each account named in a sign-in (`username` or `access_key`) has its own
+/// budget, under one ceiling for the whole server. One shared bucket let one caller's burst, or
+/// a crowd of CLI users on a shared plane, refuse everyone else's sign-in. The account, not the
+/// address, is the key: behind the edge proxy every caller has the proxy's address. Failed
+/// attempts per account are also bounded by the account lockout, which this does not replace.
+#[derive(Clone)]
+pub struct SignInLimiter {
+    per_account: RateLimiter,
+    overall: RateLimiter,
+}
+
+impl SignInLimiter {
+    pub fn new(per_account: u32, overall: u32, window: Duration) -> Self {
+        Self {
+            per_account: RateLimiter::new(per_account, window),
+            overall: RateLimiter::new(overall, window),
+        }
+    }
+
+    /// [`SIGN_INS_PER_ACCOUNT`] and [`SIGN_INS_OVERALL`] a minute.
+    pub fn per_minute() -> Self {
+        Self::new(
+            SIGN_INS_PER_ACCOUNT,
+            SIGN_INS_OVERALL,
+            Duration::from_secs(60),
+        )
+    }
+
+    /// Records one sign-in for `account`; on refusal, how long until a retry can succeed. The
+    /// account's own budget is checked first, so one account over it spends nothing of the
+    /// ceiling.
+    fn check(&self, account: &str) -> Result<(), Duration> {
+        self.per_account.check(account)?;
+        self.overall.check("overall")
+    }
+}
+
+/// The account a sign-in body names, case-folded so spelling an account differently does not
+/// buy it another budget. `None` when the body names none.
+fn sign_in_account(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    ["username", "access_key"]
+        .iter()
+        .find_map(|field| value.get(field)?.as_str())
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+}
+
+/// Rate-limit sign-ins ([`SignInLimiter`]). Reads the body for the account it names, then hands
+/// it on unchanged.
+pub async fn limit_sign_ins(
+    State(limiter): State<SignInLimiter>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, SIGN_IN_BODY_LIMIT).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "sign-in body too large").into_response();
+    };
+    let account = sign_in_account(&bytes);
+    match limiter.check(account.as_deref().unwrap_or(UNNAMED_SIGN_IN)) {
+        Ok(()) => {
+            next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                .await
+        }
+        Err(retry_after) => too_many_requests_after(retry_after),
+    }
+}
+
+/// Rate-limit a route with no authenticated identity yet (e.g. initialize-admin) against
 /// one shared, global bucket. Cruder than per-caller limiting — there's no
 /// caller identity to key on before credentials are verified, and this
 /// process doesn't see the real client IP without reverse-proxy trust
@@ -253,5 +335,77 @@ mod tests {
         assert!(!limiter.allow("a"));
         std::thread::sleep(Duration::from_millis(30));
         assert!(limiter.allow("a"), "a new window must reset the budget");
+    }
+
+    #[test]
+    fn a_sign_in_names_its_account_case_folded() {
+        let named = |body: serde_json::Value| sign_in_account(body.to_string().as_bytes());
+        assert_eq!(
+            named(serde_json::json!({"username": " Alice ", "password": "x"})).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            named(serde_json::json!({"access_key": "AK1", "access_secret": "x"})).as_deref(),
+            Some("ak1")
+        );
+        assert_eq!(named(serde_json::json!({"assertion": "jwt"})), None);
+        assert_eq!(named(serde_json::json!({"username": "  "})), None);
+        assert_eq!(sign_in_account(b"not json"), None);
+    }
+
+    #[test]
+    fn each_account_has_its_own_sign_in_budget_under_one_ceiling() {
+        let limiter = SignInLimiter::new(2, 3, Duration::from_secs(60));
+        assert_eq!(limiter.check("alice"), Ok(()));
+        assert_eq!(limiter.check("alice"), Ok(()));
+        assert!(limiter.check("alice").is_err(), "alice is over her budget");
+
+        assert_eq!(limiter.check("bob"), Ok(()), "alice's burst leaves bob his");
+        assert!(
+            limiter.check("carol").is_err(),
+            "the ceiling counts every account: alice's two and bob's one"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_limit_hands_the_body_on_unchanged() {
+        use axum::body::Body;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .route("/", post(|body: String| async move { body }))
+            .layer(axum::middleware::from_fn_with_state(
+                SignInLimiter::new(1, 10, Duration::from_secs(60)),
+                limit_sign_ins,
+            ));
+        let sign_in = |username: &str| {
+            let body = serde_json::json!({"username": username, "password": "pw"}).to_string();
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+
+        let first = sign_in("alice").await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let echoed = axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&echoed).unwrap()["username"],
+            "alice"
+        );
+        let refused = sign_in("ALICE").await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            refused
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
+        assert_eq!(sign_in("bob").await.unwrap().status(), StatusCode::OK);
     }
 }
