@@ -8,10 +8,25 @@
 //! Every forward asks, so the common case is one indexed read: anything but a parked agent goes
 //! straight through, with no lock and no runtime call. A parked one is woken once per process:
 //! concurrent callers of the same agent wait behind the first, holding no wake slot and no pooled
-//! connection, and find the row `running` when it is done. The wake itself runs in one transaction
-//! holding the agent's advisory lock ([`lock_agent`]), so wakes on other replicas wait for it too,
-//! and the lock is released at commit or rollback, including when a caller drops the future. A
-//! wake holds a pooled connection while it waits, so only a few run at once (`wake_slots`).
+//! connection, and find the row `running` when it is done.
+//!
+//! The wake itself has three steps, and holds the agent's advisory lock ([`lock_agent`]) and a
+//! pooled connection only for the two short ones:
+//!
+//! 1. **Start**: under the lock, check the row is still `parked`, record how long this wake may
+//!    wait (`agents.wake_until`), and scale the workload up. Commit, which releases the lock.
+//! 2. **Wait** until the agent answers, holding no lock, no connection and no wake slot. The
+//!    wait is most of a wake (15-25 s on GKE), so a burst of calls to many parked agents starts
+//!    them all at once instead of a few at a time.
+//! 3. **Finish**: under the lock again, mark the row `running` if it is still `parked`.
+//!
+//! The short steps take a wake slot (`wake_slots`), which bounds how many connections wakes hold
+//! at once. A lock is released at commit or rollback, including when a caller drops the future.
+//! While a wake waits, nothing else may change the agent behind its back: the idle reaper parks
+//! only `running` rows, a lifecycle change (Stop) wins and the finish leaves the row as it found it,
+//! and a wake of the same agent on another replica scales the same workload up again and waits
+//! too. A wake that fails scales the workload back down ([`ParkAgainUnlessWoken`]) unless a later
+//! wake has recorded a later `wake_until`, which then owns the workload.
 //!
 //! A row parked before parking scaled workloads to zero has no workload at all (that parking
 //! destroyed it): `scale` answers `ContainerNotFound`, and the wake deploys the workload from the
@@ -23,6 +38,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use nasiko_flow::{FlowEvent, FlowEventBus};
 use nasiko_runtime::{ContainerId, ContainerRuntime, RuntimeError};
 use sqlx::{PgConnection, PgPool};
@@ -37,9 +53,15 @@ use crate::agents::utils::answers_http;
 /// How often a wake asks a woken agent whether it answers yet.
 const ANSWER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The most wakes that run at once in one process, each holding one pooled connection for up to
-/// the wake budget. Fewer on a small pool: see [`wake_slots`].
+/// The most wakes that start or finish at once in one process, each holding one pooled connection
+/// for one scale call or one row update. Fewer on a small pool: see [`wake_slots`]. Wakes that are
+/// waiting for their agent to answer hold no slot, so this does not bound how many agents wake.
 const MAX_CONCURRENT_WAKES: usize = 8;
+
+/// How long a wake whose agent answered may still take to mark the row running, past its budget.
+/// The agent is up by then; refusing the call for want of a row update would throw that away and
+/// scale it back down.
+const FINISH_GRACE: Duration = Duration::from_secs(5);
 
 /// What a client is told when a wake fails; the cause stays in the logs.
 const COULD_NOT_START: &str = "the agent could not be started, try again shortly";
@@ -139,9 +161,10 @@ impl ParkedAgentWake {
         self.wake(agent_id, flow_id, deadline).await
     }
 
-    /// Wakes the agent under its lock. On any failure the transaction rolls back, the row stays
-    /// `parked`, the workload is scaled back to zero ([`ParkAgainUnlessWoken`]) so nothing runs
-    /// under a parked row, and the next call tries again.
+    /// Wakes the agent: starts its workload, waits for it to answer, and marks the row running
+    /// (see the module docs for which step holds what). On any failure the row stays `parked`,
+    /// the workload is scaled back to zero ([`ParkAgainUnlessWoken`]) so nothing runs under a
+    /// parked row, and the next call tries again.
     async fn wake(
         &self,
         agent_id: Uuid,
@@ -149,6 +172,35 @@ impl ParkedAgentWake {
         deadline: Instant,
     ) -> Result<(), String> {
         let started = Instant::now();
+        let Some(undo) = self.start(agent_id, deadline).await? else {
+            // Woken by a caller on another replica that held the lock first.
+            return Ok(());
+        };
+        announce_waking(&self.deps.flow_events, agent_id, flow_id).await;
+        let container_id = ContainerId::from_uuid(agent_id);
+        let Some(address) = self.wait_answering(&container_id, deadline).await else {
+            return Err(not_in_time(agent_id));
+        };
+        self.finish(
+            agent_id,
+            &address,
+            deadline.max(Instant::now() + FINISH_GRACE),
+        )
+        .await?;
+        undo.disarm();
+        let wake_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        info!(%agent_id, wake_ms, "agent wake: agent answers");
+        Ok(())
+    }
+
+    /// The wake's first step, under the agent's lock: claims the wake until `deadline` and scales
+    /// the workload up, or deploys it when there is none. `None` when the row is no longer
+    /// `parked`. The returned guard scales the workload back down unless the wake is disarmed.
+    async fn start(
+        &self,
+        agent_id: Uuid,
+        deadline: Instant,
+    ) -> Result<Option<ParkAgainUnlessWoken>, String> {
         let _slot = self.wake_slot(agent_id, deadline).await?;
         let mut tx = self
             .deps
@@ -163,38 +215,55 @@ impl ParkedAgentWake {
             .await
             .map_err(|e| unavailable(agent_id, "status re-read", e))?
         {
-            // Woken by a caller on another replica that held the lock first.
-            return Ok(());
+            return Ok(None);
         }
-        let container_id = ContainerId::from_uuid(agent_id);
+        let wake_until = claim_wake(&mut tx, agent_id, deadline)
+            .await
+            .map_err(|e| unavailable(agent_id, "claim", e))?;
         // Armed before scaling: a scale that times out may still have reached the runtime.
         let undo = ParkAgainUnlessWoken {
             db: self.deps.db.clone(),
             runtime: self.deps.runtime.clone(),
             agent_id,
+            wake_until,
             armed: true,
         };
-        match self.scale_up(&container_id, deadline).await {
+        match self
+            .scale_up(&ContainerId::from_uuid(agent_id), deadline)
+            .await
+        {
             Ok(ScaleUp::Started) => {
                 info!(%agent_id, "agent wake: scaled a parked agent up; waiting until it answers");
             }
             Ok(ScaleUp::NoWorkload) => self.deploy_workload(agent_id, deadline).await?,
             Err(e) => return Err(unavailable(agent_id, "scale", e)),
         }
-        announce_waking(&self.deps.flow_events, agent_id, flow_id).await;
-        let Some(address) = self.wait_answering(&container_id, deadline).await else {
-            return Err(not_in_time(agent_id));
-        };
-        mark_running(&mut tx, agent_id, &address)
+        tx.commit()
+            .await
+            .map_err(|e| unavailable(agent_id, "commit start", e))?;
+        Ok(Some(undo))
+    }
+
+    /// The wake's last step, under the agent's lock: the park is undone if the row is still
+    /// `parked`. A row that moved on while the wake waited (woken on another replica, stopped by
+    /// its owner) is left as it is, and the resolver answers for it.
+    async fn finish(&self, agent_id: Uuid, address: &str, deadline: Instant) -> Result<(), String> {
+        let _slot = self.wake_slot(agent_id, deadline).await?;
+        let mut tx = self
+            .deps
+            .db
+            .begin()
+            .await
+            .map_err(|e| unavailable(agent_id, "begin finish", e))?;
+        lock_agent(&mut tx, agent_id, deadline)
+            .await
+            .map_err(|e| unavailable(agent_id, "lock finish", e))?;
+        mark_running(&mut tx, agent_id, address)
             .await
             .map_err(|e| unavailable(agent_id, "mark running", e))?;
         tx.commit()
             .await
-            .map_err(|e| unavailable(agent_id, "commit", e))?;
-        undo.disarm();
-        let wake_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        info!(%agent_id, wake_ms, "agent wake: agent answers");
-        Ok(())
+            .map_err(|e| unavailable(agent_id, "commit finish", e))
     }
 
     async fn wake_slot(
@@ -277,14 +346,16 @@ impl ParkedAgentWake {
 /// How long undoing a failed wake waits for the agent's lock.
 const PARK_AGAIN_LOCK_WAIT: Duration = Duration::from_secs(60);
 
-/// Scales a wake's workload back to zero unless the wake committed. A failed wake rolls its row
-/// back to `parked`, and the idle reaper parks only `running` rows, so a workload it left up
-/// would keep running, and billing, until the next call. Runs on drop, so a caller that went
-/// away mid-wake is covered too.
+/// Scales a wake's workload back to zero unless the wake finished. A failed wake leaves its row
+/// `parked`, and the idle reaper parks only `running` rows, so a workload it left up would keep
+/// running, at a cost, until the next call. Runs on drop, so a caller that went away mid-wake is
+/// covered too.
 struct ParkAgainUnlessWoken {
     db: PgPool,
     runtime: Arc<dyn ContainerRuntime>,
     agent_id: Uuid,
+    /// This wake's claim ([`claim_wake`]): a later one recorded on the row owns the workload.
+    wake_until: DateTime<Utc>,
     armed: bool,
 }
 
@@ -304,25 +375,33 @@ impl Drop for ParkAgainUnlessWoken {
             return;
         };
         let (db, runtime, agent_id) = (self.db.clone(), self.runtime.clone(), self.agent_id);
+        let wake_until = self.wake_until;
         handle.spawn(async move {
-            if let Err(e) = park_again(&db, runtime.as_ref(), agent_id).await {
+            if let Err(e) = park_again(&db, runtime.as_ref(), agent_id, wake_until).await {
                 warn!(%agent_id, %e, "agent wake: could not scale a failed wake back down; the next call retries the wake");
             }
         });
     }
 }
 
-/// Scales a parked agent's workload to zero, under the agent's lock so it cannot undo a wake
-/// that a later caller has since completed: once the lock is held, a row that is no longer
-/// `parked` belongs to that wake (or to the owner) and is left alone.
+/// Scales a parked agent's workload to zero after the wake that claimed it until `wake_until`
+/// failed, under the agent's lock so it cannot undo a wake that a later caller has since
+/// completed: once the lock is held, a row that is no longer `parked` belongs to that wake (or to
+/// the owner) and is left alone. So is a row whose recorded claim is later than this wake's: a
+/// later wake is still waiting on the same workload, and scales it down itself if it fails.
 async fn park_again(
     db: &PgPool,
     runtime: &dyn ContainerRuntime,
     agent_id: Uuid,
+    wake_until: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     let mut tx = db.begin().await?;
     lock_agent(&mut tx, agent_id, Instant::now() + PARK_AGAIN_LOCK_WAIT).await?;
     if !still_parked(&mut tx, agent_id).await? {
+        return Ok(());
+    }
+    if claimed_after(&mut tx, agent_id, wake_until).await? {
+        info!(%agent_id, "agent wake: a later wake owns the workload; leaving it up");
         return Ok(());
     }
     match runtime.scale(&ContainerId::from_uuid(agent_id), 0).await {
@@ -367,14 +446,53 @@ async fn still_parked(tx: &mut PgConnection, agent_id: Uuid) -> sqlx::Result<boo
     Ok(status.as_deref() == Some("parked"))
 }
 
+/// Records that a wake may wait for the agent until `deadline`, as the database's clock reads it
+/// (so replicas with skewed clocks compare alike), and returns that instant. The row keeps the
+/// latest claim of every wake in flight.
+async fn claim_wake(
+    tx: &mut PgConnection,
+    agent_id: Uuid,
+    deadline: Instant,
+) -> sqlx::Result<DateTime<Utc>> {
+    let remaining_ms = i64::try_from(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    sqlx::query_scalar(
+        "UPDATE agents \
+            SET wake_until = GREATEST(wake_until, now() + $2::bigint * interval '1 millisecond') \
+          WHERE id = $1 \
+         RETURNING now() + $2::bigint * interval '1 millisecond'",
+    )
+    .bind(agent_id)
+    .bind(remaining_ms)
+    .fetch_one(&mut *tx)
+    .await
+}
+
+/// Whether a wake claimed the agent later than `wake_until` ([`claim_wake`]).
+async fn claimed_after(
+    tx: &mut PgConnection,
+    agent_id: Uuid,
+    wake_until: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT COALESCE(wake_until > $2, false) FROM agents WHERE id = $1")
+        .bind(agent_id)
+        .bind(wake_until)
+        .fetch_one(&mut *tx)
+        .await
+}
+
 /// Undoes the park: the agent serves again at `address` (the park cleared it, and a row with an
-/// address is one a workload serves), its idle clock starts from this call, and its newest
-/// deployment is live again (the park stopped it). Guarded so a status that moved on during the
-/// wake (the owner stopped the agent) is not overwritten.
+/// address is one a workload serves), its idle clock starts from this call, its newest
+/// deployment is live again (the park stopped it), and no wake claims it any more. Guarded so a status that moved on during the
+/// wake (woken on another replica, or the owner stopped the agent) is not overwritten.
 async fn mark_running(tx: &mut PgConnection, agent_id: Uuid, address: &str) -> sqlx::Result<()> {
     let marked = sqlx::query(
         "UPDATE agents SET status = 'running', url = $2, last_request_at = now(), \
-                updated_at = now() \
+                updated_at = now(), wake_until = NULL \
          WHERE id = $1 AND status = 'parked'",
     )
     .bind(agent_id)
@@ -383,7 +501,7 @@ async fn mark_running(tx: &mut PgConnection, agent_id: Uuid, address: &str) -> s
     .await?
     .rows_affected();
     if marked == 0 {
-        warn!(%agent_id, "agent wake: the agent's status changed during the wake; left as it is");
+        info!(%agent_id, "agent wake: the agent's status changed during the wake; left as it is");
         return Ok(());
     }
     record_newest_deployment_status(&mut *tx, agent_id, "running").await

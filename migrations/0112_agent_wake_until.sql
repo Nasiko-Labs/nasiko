@@ -1,0 +1,13 @@
+-- How long the latest wake of a parked agent may still be waiting for it to answer.
+--
+-- A wake (`agent_wake::parked`) holds the agent's advisory lock only while it scales the workload
+-- up and while it marks the row running, not while it waits for the agent to answer, so wakes of
+-- many agents do not each hold a pooled connection for the whole startup. While one waits, a wake
+-- of the same agent on another server replica can start too. A wake that fails scales the workload
+-- back to zero so nothing runs under a parked row; it must not do that while a later wake still
+-- waits on the same workload. Each wake records its own deadline here (the latest one wins), and a
+-- failed wake leaves the workload up when a later deadline is recorded: that wake cleans up after
+-- itself if it fails too.
+--
+-- NULL for every existing row: no wake is in flight.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS wake_until TIMESTAMPTZ;

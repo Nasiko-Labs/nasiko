@@ -250,7 +250,7 @@ pub async fn agent_proxy(
             .await
         {
             tracing::warn!(%agent_id, %msg, "agent proxy: before_forward refused");
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+            return Ok(wake_refusal(&msg));
         }
         let caller = Caller {
             flow_id: Some(flow_ctx.flow_id.clone()),
@@ -810,9 +810,40 @@ pub async fn agent_proxy(
 /// The answer to a request whose agent could not be resolved: its status, and a `Retry-After`
 /// when a retry can get past it (the agent was parked as the request reached it).
 fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = e.http_status();
-    if let Some(secs) = e.retry_after_secs() {
+    refusal(
+        e.http_status(),
+        &e.client_message(),
+        e.code(),
+        e.retry_after_secs(),
+    )
+}
+
+/// The `Retry-After` a call is told when waking its parked agent failed. The failed wake has
+/// scaled the workload back down, so the retry wakes it again; by then a queue of wakes has moved.
+const WAKE_REFUSED_RETRY_AFTER_SECS: u64 = 5;
+
+/// The answer when the agent could not be prepared (a parked agent that did not wake): the wake's
+/// own message, which carries no internal detail, and when to try again.
+fn wake_refusal(message: &str) -> Response {
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        message,
+        "agent_unavailable",
+        Some(WAKE_REFUSED_RETRY_AFTER_SECS),
+    )
+}
+
+/// A refusal in the one error shape (`{"error", "code"}`), with `Retry-After` when a retry can
+/// get past it.
+fn refusal(status: StatusCode, message: &str, code: &str, retry_after: Option<u64>) -> Response {
+    let body = serde_json::json!({ "error": message, "code": code });
+    let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    if let Some(secs) = retry_after {
         response.headers_mut().insert(
             axum::http::header::RETRY_AFTER,
             axum::http::HeaderValue::from(secs),
@@ -1888,9 +1919,15 @@ impl Drop for SseReplyTap {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal};
+    use super::{
+        SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal,
+        wake_refusal,
+    };
     use crate::agent_resolver::ResolveError;
-    use axum::http::{StatusCode, header::RETRY_AFTER};
+    use axum::http::{
+        StatusCode,
+        header::{CONTENT_TYPE, RETRY_AFTER},
+    };
 
     #[test]
     fn a_request_that_met_a_park_is_told_when_to_try_again() {
@@ -1901,6 +1938,44 @@ mod tests {
         let gone = resolve_refusal(&ResolveError::NotFound);
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
         assert!(gone.headers().get(RETRY_AFTER).is_none());
+    }
+
+    async fn json_body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read the body");
+        serde_json::from_slice(&bytes).expect("a JSON body")
+    }
+
+    #[tokio::test]
+    async fn a_refused_resolve_says_why_in_the_error_shape() {
+        let parked = resolve_refusal(&ResolveError::ParkedMidRequest);
+        assert_eq!(parked.headers()[CONTENT_TYPE], "application/json");
+
+        let body = json_body(parked).await;
+
+        assert_eq!(body["code"], "agent_parked_mid_request");
+        assert!(
+            body["error"].as_str().unwrap().contains("try again"),
+            "{body}"
+        );
+    }
+
+    /// A wake that failed (the queue of wakes was full, or the agent did not start within the
+    /// budget) used to answer a bare 503: the caller could not tell why or when to retry.
+    #[tokio::test]
+    async fn a_refused_wake_says_why_and_when_to_try_again() {
+        let refused = wake_refusal("the agent did not start in time, try again shortly");
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[RETRY_AFTER], "5");
+        assert_eq!(
+            json_body(refused).await,
+            serde_json::json!({
+                "error": "the agent did not start in time, try again shortly",
+                "code": "agent_unavailable",
+            })
+        );
     }
 
     #[test]
