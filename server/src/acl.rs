@@ -358,7 +358,8 @@ impl CallGuard for CpCallGuard {
             // or depth budget. The candidate lookup above already resolved the target UUID.
             self.agent_wake
                 .before_forward(target_id, Some(&ctx.flow_id))
-                .await?;
+                .await
+                .map_err(|refused| refused.to_string())?;
 
             if let Err(rejection) = self.flow_guard.record_invocation(&ctx, &target_key).await {
                 return Err(rejection.to_string());

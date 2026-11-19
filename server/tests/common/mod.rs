@@ -463,18 +463,25 @@ impl RowWake {
 
 #[async_trait]
 impl nasiko_server::agent_wake::AgentWake for RowWake {
-    async fn before_forward(&self, agent_id: Uuid, _flow_id: Option<&str>) -> Result<(), String> {
+    async fn before_forward(
+        &self,
+        agent_id: Uuid,
+        _flow_id: Option<&str>,
+    ) -> Result<(), nasiko_server::agent_wake::WakeRefusal> {
+        use nasiko_server::agent_wake::WakeRefusal;
         let status: Option<String> = sqlx::query_scalar("SELECT status FROM agents WHERE id = $1")
             .bind(agent_id)
             .fetch_optional(&self.db)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| WakeRefusal::Unavailable(e.to_string()))?;
         if status.as_deref() != Some("parked") {
             return Ok(());
         }
         let address = self.addresses.lock().unwrap().get(&agent_id).cloned();
         let Some(address) = address else {
-            return Err("the agent could not be started, try again shortly".to_owned());
+            return Err(WakeRefusal::Unavailable(
+                "the agent could not be started, try again shortly".to_owned(),
+            ));
         };
         sqlx::query(
             "UPDATE agents SET status = 'running', url = $2, last_request_at = now() \
@@ -484,7 +491,7 @@ impl nasiko_server::agent_wake::AgentWake for RowWake {
         .bind(address)
         .execute(&self.db)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| WakeRefusal::Unavailable(e.to_string()))?;
         self.woken.lock().unwrap().push(agent_id);
         Ok(())
     }

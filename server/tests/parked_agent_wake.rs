@@ -22,8 +22,8 @@ use nasiko_runtime::{
     RuntimeError, RuntimeState,
 };
 use nasiko_server::agent_resolver::{Caller, ResolveError, resolve_target};
-use nasiko_server::agent_wake::AgentWake;
 use nasiko_server::agent_wake::parked::{ParkedAgentWake, WakeDeps, WorkloadDeployer};
+use nasiko_server::agent_wake::{AgentWake, WakeRefusal};
 use nasiko_server::agents::catalog_deploy;
 use serde_json::json;
 use serial_test::serial;
@@ -41,6 +41,9 @@ struct WakeableRuntime {
     replicas: Mutex<HashMap<ContainerId, u32>>,
     /// A started workload that never reaches Running.
     never_runs: AtomicBool,
+    /// Every scale-up is declined, as a layer in front of the runtime does when a limit does
+    /// not allow it.
+    declines: AtomicBool,
     /// How long `scale` takes, so concurrent wakes overlap.
     scale_delay: Duration,
     /// How long a workload takes from its scale-up to answering, as a pod's startup does.
@@ -169,6 +172,9 @@ impl ContainerRuntime for WakeableRuntime {
 
     async fn scale(&self, id: &ContainerId, replicas: u32) -> RuntimeResult<()> {
         self.runtime_calls.fetch_add(1, Ordering::SeqCst);
+        if replicas > 0 && self.declines.load(Ordering::SeqCst) {
+            return Err(declined());
+        }
         if replicas > 0 {
             self.scale_ups.fetch_add(1, Ordering::SeqCst);
         }
@@ -244,14 +250,44 @@ impl ContainerRuntime for WakeableRuntime {
 
 const BUDGET: Duration = Duration::from_secs(5);
 
+const DECLINED_CODE: &str = "limit_reached";
+const DECLINED_REASON: &str =
+    "This workspace cannot start more agents right now. Ask an admin to raise its limit.";
+
+fn declined() -> RuntimeError {
+    RuntimeError::Declined {
+        code: DECLINED_CODE.to_owned(),
+        message: DECLINED_REASON.to_owned(),
+    }
+}
+
+fn declined_refusal() -> WakeRefusal {
+    WakeRefusal::Declined {
+        code: DECLINED_CODE.to_owned(),
+        message: DECLINED_REASON.to_owned(),
+    }
+}
+
+/// A deployer whose deploy a layer in front of the runtime declines.
+struct DecliningDeploy;
+
+#[async_trait]
+impl WorkloadDeployer for DecliningDeploy {
+    async fn deploy(&self, _agent_id: Uuid) -> Result<(), WakeRefusal> {
+        Err(declined_refusal())
+    }
+}
+
 /// A deployer that cannot deploy: the tests that use it have a workload to scale, or show what a
 /// failed deploy leaves.
 struct NoDeploy;
 
 #[async_trait]
 impl WorkloadDeployer for NoDeploy {
-    async fn deploy(&self, _agent_id: Uuid) -> Result<(), String> {
-        Err("the agent's workload could not be deployed".to_owned())
+    async fn deploy(&self, _agent_id: Uuid) -> Result<(), WakeRefusal> {
+        Err(WakeRefusal::Unavailable(
+            "the agent's workload could not be deployed".to_owned(),
+        ))
     }
 }
 
@@ -606,7 +642,9 @@ async fn an_agent_that_does_not_come_up_in_time_is_refused_and_stays_parked() {
 
     assert_eq!(
         refused,
-        Err("the agent did not start in time, try again shortly".to_owned())
+        Err(WakeRefusal::Unavailable(
+            "the agent did not start in time, try again shortly".to_owned()
+        ))
     );
     assert!(
         started.elapsed() < BUDGET + Duration::from_secs(2),
@@ -939,7 +977,9 @@ async fn a_failed_wake_leaves_the_workload_up_for_a_later_wake_of_the_agent() {
 
     assert_eq!(
         first.await.expect("the first call task"),
-        Err("the agent did not start in time, try again shortly".to_owned())
+        Err(WakeRefusal::Unavailable(
+            "the agent did not start in time, try again shortly".to_owned()
+        ))
     );
     assert_eq!(second, Ok(()));
     // The first's cleanup runs on its own task: give it time to have scaled down, had it.
@@ -982,6 +1022,93 @@ async fn a_failed_wake_with_no_later_wake_scales_the_workload_back_down() {
     assert_eq!(
         status_and_fresh_stamp(&server, agent).await,
         ("parked".to_owned(), false)
+    );
+    server.cleanup().await;
+}
+
+/// A limit that does not allow the agent declines its scale-up: the caller is told the reason,
+/// not that the agent "could not be started", and the row stays parked.
+#[tokio::test]
+#[serial]
+async fn a_declined_scale_up_refuses_the_call_with_the_plans_reason() {
+    let server = common::TestServer::start().await;
+    let agent = seed_agent(&server, "parked", None).await;
+    let runtime = Arc::new(WakeableRuntime::default().with_parked_workload(agent));
+    runtime.declines.store(true, Ordering::SeqCst);
+    let wake = wake_over(&server, runtime.clone()).await;
+
+    let refused = wake.before_forward(agent, None).await;
+
+    assert_eq!(refused, Err(declined_refusal()));
+    assert_eq!(runtime.replicas_of(agent), Some(0), "nothing was started");
+    assert_eq!(
+        status_and_fresh_stamp(&server, agent).await,
+        ("parked".to_owned(), false)
+    );
+    server.cleanup().await;
+}
+
+/// The same for a row parked before parking scaled workloads, whose wake deploys a workload: a
+/// declined deploy reaches the caller with its reason.
+#[tokio::test]
+#[serial]
+async fn a_declined_deploy_of_a_missing_workload_refuses_the_call_with_the_plans_reason() {
+    let server = common::TestServer::start().await;
+    let agent = seed_agent(&server, "parked", None).await;
+    let runtime = Arc::new(WakeableRuntime::default());
+    let wake = wake_with(&server, runtime.clone(), Arc::new(DecliningDeploy)).await;
+
+    let refused = wake.before_forward(agent, None).await;
+
+    assert_eq!(refused, Err(declined_refusal()));
+    assert_eq!(
+        status_and_fresh_stamp(&server, agent).await,
+        ("parked".to_owned(), false)
+    );
+    server.cleanup().await;
+}
+
+/// Through the proxy: the call answers with the reason in the error body, and no
+/// `Retry-After`, since retrying does not help until the user acts.
+#[tokio::test]
+#[serial]
+async fn the_proxy_answers_a_declined_wake_with_the_plans_reason() {
+    let runtime = Arc::new(WakeableRuntime::default());
+    runtime.declines.store(true, Ordering::SeqCst);
+    let server = common::TestServer::start_with_runtime(|_| {}, runtime.clone()).await;
+    let agent = seed_agent(&server, "parked", None).await;
+    runtime
+        .replicas
+        .lock()
+        .unwrap()
+        .insert(ContainerId::from_uuid(agent), 0);
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM agents WHERE id = $1")
+        .bind(agent)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    server
+        .state
+        .agent_wake
+        .install(Arc::new(wake_over(&server, runtime.clone()).await));
+
+    let res = common::as_superuser(
+        server
+            .client
+            .get(server.url(&format!("/api/agents/{agent}/.well-known/agent-card.json"))),
+        &owner.to_string(),
+        "parked-wake",
+    )
+    .send()
+    .await
+    .expect("request");
+
+    assert_eq!(res.status(), 503);
+    assert!(res.headers().get("retry-after").is_none());
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"error": DECLINED_REASON, "code": DECLINED_CODE})
     );
     server.cleanup().await;
 }

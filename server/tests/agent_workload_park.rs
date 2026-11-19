@@ -874,6 +874,50 @@ async fn a_request_that_resolved_a_workload_as_it_was_parked_wakes_it_again() {
     server.cleanup().await;
 }
 
+/// A wake that declines, as a limit that does not allow the agent does.
+struct DecliningWake;
+
+#[async_trait::async_trait]
+impl nasiko_server::agent_wake::AgentWake for DecliningWake {
+    async fn before_forward(
+        &self,
+        _agent_id: Uuid,
+        _flow_id: Option<&str>,
+    ) -> Result<(), nasiko_server::agent_wake::WakeRefusal> {
+        Err(nasiko_server::agent_wake::WakeRefusal::Declined {
+            code: "limit_reached".to_owned(),
+            message: "This workspace's limit does not allow this agent.".to_owned(),
+        })
+    }
+}
+
+/// The race again, when waking the agent a second time is declined: the caller gets its
+/// reason, not "parked as this request reached it".
+#[tokio::test]
+#[serial]
+async fn a_request_that_lost_the_park_race_gets_the_reason_a_declined_wake_gives() {
+    let runtime = WorkloadRuntime::answering_at("http://127.0.0.1:1".to_owned());
+    let server = server_over(&runtime).await;
+    server.state.agent_wake.install(Arc::new(DecliningWake));
+    let agent = seed_agent(&server, &runtime, Seed::idle()).await;
+    let read_as_running = load_agent(&server.state, agent).await.unwrap();
+    park_row_only(&server, agent).await;
+
+    let refused = resolve_loaded(&server.state, &read_as_running, &Caller::default()).await;
+
+    let err = refused.expect_err("the wake was declined");
+    assert!(matches!(err, ResolveError::WakeRefused(_)), "{err:?}");
+    assert_eq!(err.http_status().as_u16(), 503);
+    assert_eq!(err.code(), "limit_reached");
+    assert_eq!(
+        err.client_message(),
+        "This workspace's limit does not allow this agent."
+    );
+    assert_eq!(err.retry_after_secs(), None);
+    assert_eq!(status(&server, agent).await, "parked");
+    server.cleanup().await;
+}
+
 /// The same race when the wake cannot bring the agent back in this request (no platform wake is
 /// installed here): a 503 to retry on, and the row stays parked for the next call to wake.
 #[tokio::test]

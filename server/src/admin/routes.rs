@@ -591,8 +591,8 @@ async fn start(
     // and the answer waits until it serves, or it stays parked. Before the lifecycle lock, which
     // the wake takes itself; inline, so a wake seam that refuses the wake can still answer.
     if is_parked(&state, agent_id).await {
-        if let Err(message) = state.agent_wake.before_forward(agent_id, None).await {
-            return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+        if let Err(refused) = state.agent_wake.before_forward(agent_id, None).await {
+            return (StatusCode::SERVICE_UNAVAILABLE, refused.to_string()).into_response();
         }
         // Still parked: no wake applies to it (a harness agent's); it is started below as before.
         if !is_parked(&state, agent_id).await {
