@@ -1,10 +1,22 @@
+//! Deploy-time instrumentation decorators.
+//!
+//! [`InstrumentedRuntime`] wraps a [`ContainerRuntime`] and patches every [`DeploymentSpec`];
+//! [`InstrumentedSandbox`] wraps a [`SandboxProvider`] and patches every [`SandboxSpec`] at
+//! `acquire`. Both run the same [`InstrumentationInjector`]s, so a deployed agent, a woken
+//! framework agent and a harness session export telemetry the same way.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use nasiko_runtime::{
-    ContainerId, ContainerRuntime, DeploymentSpec, DeploymentStatus, InstanceInfo, Result,
+    BuildReport, ContainerId, ContainerRuntime, DeploymentSpec, DeploymentStatus, InstanceInfo,
+    Result, SandboxHandle, SandboxInfo, SandboxKey, SandboxProvider, SandboxProviderKind,
+    SandboxSpec, SandboxState, SandboxStats, SandboxTransport, SessionAttach, StdioHandle,
     WorkspaceEntry, WorkspaceFile, WorkspaceRef,
 };
 
-use crate::injector::{AgentContext, InstrumentationInjector};
+use crate::injector::{AgentContext, InstrumentationInjector, OtelInjector};
 
 /// Wraps any [`ContainerRuntime`] and injects OTEL environment variables into
 /// every [`DeploymentSpec`] before forwarding to the inner runtime.
@@ -61,6 +73,7 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
         let mut patched = spec.clone();
         let ctx = AgentContext {
             agent_id: spec.name.clone(),
+            agent_uuid: workload_uuid(&spec.container_id),
             tenant_id: self.tenant_id.clone(),
             version: None,
             capture_content: self.capture_content,
@@ -95,11 +108,24 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
         self.inner.endpoint(container_id).await
     }
 
+    /// Forward the stdio attach to the inner runtime. MUST be overridden here —
+    /// the trait's default is `Unsupported`, so without this a coding-agent
+    /// attach would be rejected at the decorator and never reach the backend
+    /// that supports it (RUN-1). Injection does not apply: the stream carries
+    /// JSON-RPC, not a `DeploymentSpec`.
+    async fn attach_stdio(
+        &self,
+        container_id: &ContainerId,
+        attach: SessionAttach,
+    ) -> Result<StdioHandle> {
+        self.inner.attach_stdio(container_id, attach).await
+    }
+
     async fn logs(&self, container_id: &ContainerId, tail: u32) -> Result<Vec<String>> {
         self.inner.logs(container_id, tail).await
     }
 
-    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<String> {
+    async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport> {
         self.inner.build(tar_context, image_tag).await
     }
 
@@ -151,6 +177,8 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
         let mut patched = env_vars;
         let ctx = AgentContext {
             agent_id: name.to_string(),
+            // The same value `deploy` injected, or a refresh would change the env and drop it.
+            agent_uuid: workload_uuid(id),
             tenant_id: self.tenant_id.clone(),
             version: None,
             capture_content: self.capture_content,
@@ -167,6 +195,22 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
     /// UIDs, true start times) would be silently bypassed (RUN-1).
     async fn list_instances(&self) -> Result<Vec<InstanceInfo>> {
         self.inner.list_instances().await
+    }
+
+    async fn troubled(&self) -> Result<Option<Vec<ContainerId>>> {
+        self.inner.troubled().await
+    }
+
+    async fn is_serving(&self, container_id: &ContainerId) -> Result<bool> {
+        self.inner.is_serving(container_id).await
+    }
+
+    async fn wait_routable(
+        &self,
+        container_id: &ContainerId,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        self.inner.wait_routable(container_id, timeout).await
     }
 
     /// Forward workspace listing to the inner runtime. MUST be overridden here —
@@ -188,8 +232,195 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
     }
 }
 
+/// Wraps any [`SandboxProvider`] and injects instrumentation env into every [`SandboxSpec`]
+/// at `acquire`, like [`InstrumentedRuntime`] does for deployments. Every other method
+/// delegates unchanged.
+///
+/// [`OtelInjector`] runs for every [`SandboxKey`]. Injectors added with
+/// [`Self::with_agent_injector`] (the MCP injector) run **only** for `Agent` and
+/// `AgentContext` keys: a harness session already carries its own `MCP_GATEWAY_*` from its
+/// session env, and the per-agent injector would overwrite it. Like the runtime decorator,
+/// injectors overwrite any value already in the spec.
+pub struct InstrumentedSandbox<P: ?Sized> {
+    inner: Arc<P>,
+    agent_injectors: Vec<Box<dyn InstrumentationInjector>>,
+    otel_collector_endpoint: String,
+    otel_protocol: String,
+    capture_content: bool,
+    tenant_id: Option<String>,
+}
+
+impl<P: SandboxProvider + ?Sized> InstrumentedSandbox<P> {
+    pub fn new(
+        inner: Arc<P>,
+        otel_collector_endpoint: String,
+        otel_protocol: String,
+        capture_content: bool,
+        tenant_id: Option<String>,
+    ) -> Self {
+        Self {
+            inner,
+            agent_injectors: Vec::new(),
+            otel_collector_endpoint,
+            otel_protocol,
+            capture_content,
+            tenant_id,
+        }
+    }
+
+    /// Add an injector that runs for agent-keyed sandboxes only.
+    pub fn with_agent_injector(mut self, injector: impl InstrumentationInjector + 'static) -> Self {
+        self.agent_injectors.push(Box::new(injector));
+        self
+    }
+
+    fn patched(&self, spec: &SandboxSpec) -> SandboxSpec {
+        let mut patched = spec.clone();
+        patched.env.extend(sandbox_env_additions(
+            &spec.key,
+            &self.otel_collector_endpoint,
+            &self.otel_protocol,
+            self.capture_content,
+            self.tenant_id.as_deref(),
+        ));
+        if !matches!(spec.key, SandboxKey::Session { .. }) {
+            let ctx = agent_context(
+                &spec.key,
+                &self.otel_collector_endpoint,
+                &self.otel_protocol,
+                self.capture_content,
+                self.tenant_id.as_deref(),
+            );
+            for injector in &self.agent_injectors {
+                injector.inject(&mut patched.env, &ctx);
+            }
+        }
+        patched
+    }
+}
+
+/// A workload's container id as the UUID it was made from, or `None` for one that is not one.
+fn workload_uuid(id: &ContainerId) -> Option<String> {
+    uuid::Uuid::parse_str(id.as_str())
+        .ok()
+        .map(|u| u.to_string())
+}
+
+fn agent_context(
+    key: &SandboxKey,
+    otel_collector_endpoint: &str,
+    otel_protocol: &str,
+    capture_content: bool,
+    tenant_id: Option<&str>,
+) -> AgentContext {
+    AgentContext {
+        agent_id: service_name(key),
+        // A sandbox's service name already is its UUID (or `harness-<session>`).
+        agent_uuid: None,
+        tenant_id: tenant_id.map(str::to_owned),
+        version: None,
+        capture_content,
+        otel_collector_endpoint: otel_collector_endpoint.to_owned(),
+        otel_protocol: otel_protocol.to_owned(),
+    }
+}
+
+/// The env [`InstrumentedSandbox`] adds to every sandbox of `key` at `acquire`. A caller that
+/// hands the sandbox its settings some other way than the spec's env (a shim configured over
+/// HTTP) applies the same additions with this function, so the two cannot drift.
+pub fn sandbox_env_additions(
+    key: &SandboxKey,
+    otel_collector_endpoint: &str,
+    otel_protocol: &str,
+    capture_content: bool,
+    tenant_id: Option<&str>,
+) -> HashMap<String, String> {
+    let ctx = agent_context(
+        key,
+        otel_collector_endpoint,
+        otel_protocol,
+        capture_content,
+        tenant_id,
+    );
+    let mut env = HashMap::new();
+    OtelInjector.inject(&mut env, &ctx);
+    env
+}
+
+/// The OTEL service name: the agent id for agent sandboxes (as for deployed agents),
+/// `harness-<session id>` for a session.
+fn service_name(key: &SandboxKey) -> String {
+    match key {
+        SandboxKey::Session { session_id } => format!("harness-{session_id}"),
+        SandboxKey::Agent { agent_id } | SandboxKey::AgentContext { agent_id, .. } => {
+            agent_id.to_string()
+        }
+    }
+}
+
+#[async_trait]
+impl<P: SandboxProvider + ?Sized> SandboxProvider for InstrumentedSandbox<P> {
+    fn kind(&self) -> SandboxProviderKind {
+        self.inner.kind()
+    }
+
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+
+    fn is_available_for(&self, key: &SandboxKey) -> bool {
+        self.inner.is_available_for(key)
+    }
+
+    async fn acquire(&self, spec: &SandboxSpec) -> Result<SandboxHandle> {
+        self.inner.acquire(&self.patched(spec)).await
+    }
+
+    async fn attach(&self, handle: &SandboxHandle) -> Result<SandboxTransport> {
+        self.inner.attach(handle).await
+    }
+
+    async fn status(&self, handle: &SandboxHandle) -> Result<SandboxState> {
+        self.inner.status(handle).await
+    }
+
+    async fn suspend(&self, handle: &SandboxHandle) -> Result<()> {
+        self.inner.suspend(handle).await
+    }
+
+    async fn release(&self, handle: &SandboxHandle) -> Result<()> {
+        self.inner.release(handle).await
+    }
+
+    async fn resume_takes_new_env(&self, handle: &SandboxHandle) -> Result<bool> {
+        self.inner.resume_takes_new_env(handle).await
+    }
+
+    async fn stats(&self, handle: &SandboxHandle) -> Result<SandboxStats> {
+        self.inner.stats(handle).await
+    }
+
+    async fn list(&self) -> Result<Vec<SandboxInfo>> {
+        self.inner.list().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_additions_are_what_the_decorator_injects_into_a_session_sandbox() {
+        let key = SandboxKey::Session {
+            session_id: uuid::Uuid::nil(),
+        };
+        let env = sandbox_env_additions(&key, "http://collector:4317", "grpc", true, Some("t1"));
+        assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://collector:4317");
+        assert_eq!(
+            env["OTEL_SERVICE_NAME"],
+            format!("harness-{}", uuid::Uuid::nil())
+        );
+        assert!(env["OTEL_RESOURCE_ATTRIBUTES"].contains("tenant.id=t1"));
+    }
+
     use super::*;
     use crate::injector::{AgentContext, OtelInjector};
     use nasiko_runtime::RuntimeState;
@@ -238,8 +469,8 @@ mod tests {
         async fn logs(&self, _id: &ContainerId, _t: u32) -> Result<Vec<String>> {
             Ok(vec![])
         }
-        async fn build(&self, _c: &[u8], _t: &str) -> Result<String> {
-            Ok(String::new())
+        async fn build(&self, _c: &[u8], t: &str) -> Result<BuildReport> {
+            Ok(BuildReport::image_only(t))
         }
         async fn refresh_secrets(
             &self,
@@ -273,6 +504,14 @@ mod tests {
                 started_at: None,
                 ready: true,
             }])
+        }
+        async fn troubled(&self) -> Result<Option<Vec<ContainerId>>> {
+            Ok(Some(vec![ContainerId::new("crashing-agent")]))
+        }
+        /// Answers without `status()`, which this double does not implement: the decorator
+        /// reaching the trait's default instead would panic.
+        async fn is_serving(&self, _id: &ContainerId) -> Result<bool> {
+            Ok(true)
         }
         async fn list_workspace(&self, _w: &WorkspaceRef) -> Result<Vec<WorkspaceEntry>> {
             Ok(vec![WorkspaceEntry {
@@ -331,6 +570,8 @@ mod tests {
             writable_path: None,
             owner_id: uuid::Uuid::nil(),
             force_pull: false,
+            parkable: false,
+            overrides: Default::default(),
         }
     }
 
@@ -540,6 +781,47 @@ mod tests {
         assert_eq!(file.size, 3);
     }
 
+    /// The decorator must forward `troubled`: the trait default answers `None`, which
+    /// would silently send a periodic sweep back to checking every agent.
+    #[tokio::test]
+    async fn troubled_forwards_to_inner() {
+        let rt = InstrumentedRuntime::new(
+            RecordingRuntime {
+                refreshed: Arc::new(AtomicBool::new(false)),
+                refresh_env: Arc::new(Mutex::new(HashMap::new())),
+            },
+            NoopInjector,
+            "http://collector:4318".to_string(),
+            "http/protobuf".to_string(),
+            false,
+            None,
+        );
+        assert_eq!(
+            rt.troubled().await.expect("troubled should succeed"),
+            Some(vec![ContainerId::new("crashing-agent")])
+        );
+    }
+
+    #[tokio::test]
+    async fn is_serving_forwards_to_inner() {
+        let rt = InstrumentedRuntime::new(
+            RecordingRuntime {
+                refreshed: Arc::new(AtomicBool::new(false)),
+                refresh_env: Arc::new(Mutex::new(HashMap::new())),
+            },
+            NoopInjector,
+            "http://collector:4318".to_string(),
+            "http/protobuf".to_string(),
+            false,
+            None,
+        );
+        assert!(
+            rt.is_serving(&ContainerId::new("agent"))
+                .await
+                .expect("is_serving should succeed")
+        );
+    }
+
     /// RUN-1 regression guard: the decorator must forward `list_instances` to the
     /// inner runtime. The trait's default synthesizes entries from `list()` — which
     /// returns `[]` for `RecordingRuntime` — so an empty result here would mean
@@ -571,5 +853,131 @@ mod tests {
             }],
             "InstrumentedRuntime must forward list_instances to the inner runtime (RUN-1)"
         );
+    }
+
+    mod sandbox {
+        use super::super::*;
+        use nasiko_runtime::TransportKind;
+        use nasiko_runtime::sandbox_fake::FakeSandboxProvider;
+        use std::collections::HashMap;
+        use uuid::Uuid;
+
+        struct MarkerInjector;
+        impl InstrumentationInjector for MarkerInjector {
+            fn inject(&self, env: &mut HashMap<String, String>, _ctx: &AgentContext) {
+                env.insert("MCP_GATEWAY_URL".into(), "http://gw".into());
+                env.insert("MCP_GATEWAY_TOKEN".into(), "agent-token".into());
+            }
+        }
+
+        fn spec(key: SandboxKey, env: &[(&str, &str)]) -> SandboxSpec {
+            SandboxSpec {
+                key,
+                image: "img:1".into(),
+                command: vec![],
+                env: env
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                resources: None,
+                workspace: None,
+                runtime_class: None,
+                ports: vec![8080],
+                transport: TransportKind::Http,
+                image_pull_secret: None,
+            }
+        }
+
+        fn wrapped() -> (
+            Arc<FakeSandboxProvider>,
+            InstrumentedSandbox<FakeSandboxProvider>,
+        ) {
+            let fake = Arc::new(FakeSandboxProvider::default());
+            let sandbox = InstrumentedSandbox::new(
+                fake.clone(),
+                "http://collector:4317".into(),
+                "grpc".into(),
+                false,
+                None,
+            )
+            .with_agent_injector(MarkerInjector);
+            (fake, sandbox)
+        }
+
+        #[tokio::test]
+        async fn session_gets_otel_but_not_agent_injector_env() {
+            let (fake, sandbox) = wrapped();
+            let id = Uuid::new_v4();
+            let key = SandboxKey::Session { session_id: id };
+            sandbox
+                .acquire(&spec(
+                    key.clone(),
+                    &[("MCP_GATEWAY_TOKEN", "session-token")],
+                ))
+                .await
+                .unwrap();
+            let env = fake.last_acquire_spec(&key).unwrap().env;
+            assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://collector:4317");
+            assert_eq!(env["OTEL_SERVICE_NAME"], format!("harness-{id}"));
+            assert_eq!(env["MCP_GATEWAY_TOKEN"], "session-token");
+            assert!(!env.contains_key("MCP_GATEWAY_URL"));
+        }
+
+        #[tokio::test]
+        async fn agent_keys_get_otel_and_agent_injector_env() {
+            let (fake, sandbox) = wrapped();
+            let id = Uuid::new_v4();
+            for key in [
+                SandboxKey::Agent { agent_id: id },
+                SandboxKey::AgentContext {
+                    agent_id: id,
+                    context_id: "c1".into(),
+                },
+            ] {
+                sandbox.acquire(&spec(key.clone(), &[])).await.unwrap();
+                let env = fake.last_acquire_spec(&key).unwrap().env;
+                assert_eq!(env["OTEL_SERVICE_NAME"], id.to_string());
+                assert_eq!(env["MCP_GATEWAY_URL"], "http://gw");
+                assert_eq!(env["MCP_GATEWAY_TOKEN"], "agent-token");
+            }
+        }
+
+        #[tokio::test]
+        async fn injectors_overwrite_existing_env_like_the_runtime_decorator() {
+            let (fake, sandbox) = wrapped();
+            let key = SandboxKey::Agent {
+                agent_id: Uuid::new_v4(),
+            };
+            sandbox
+                .acquire(&spec(
+                    key.clone(),
+                    &[("OTEL_SERVICE_NAME", "mine"), ("KEEP", "1")],
+                ))
+                .await
+                .unwrap();
+            let env = fake.last_acquire_spec(&key).unwrap().env;
+            assert_ne!(env["OTEL_SERVICE_NAME"], "mine");
+            assert_eq!(env["KEEP"], "1");
+        }
+
+        #[tokio::test]
+        async fn other_methods_delegate() {
+            let (fake, sandbox) = wrapped();
+            assert_eq!(sandbox.kind(), SandboxProviderKind::Fake);
+            assert!(sandbox.is_available());
+            let key = SandboxKey::Agent {
+                agent_id: Uuid::new_v4(),
+            };
+            assert!(sandbox.is_available_for(&key));
+            fake.set_unavailable(true);
+            assert!(!sandbox.is_available_for(&key));
+            fake.set_unavailable(false);
+            let handle = sandbox.acquire(&spec(key, &[])).await.unwrap();
+            assert!(!sandbox.resume_takes_new_env(&handle).await.unwrap());
+            fake.set_resume_takes_new_env(true);
+            assert!(sandbox.resume_takes_new_env(&handle).await.unwrap());
+            assert_eq!(sandbox.list().await.unwrap().len(), 1);
+            sandbox.release(&handle).await.unwrap();
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! The estate (OV-1): every node the Overview's map draws, the flows between its six cards, and
 //! what the viewer owns or touches. Pure: built from a [`Snapshot`].
 //!
-//! The wire shape is the UI's `estateSchema` (`ui/common/src/features/overview/estate/types.ts`).
+//! The wire shape is the UI's `estateSchema` (`ui/shared/features/src/overview/estate/types.ts`).
 //! Ids: people, agents, harnesses, workflows, tools and routers are their own UUIDs; a model is
 //! `model:<name>`, a provider `provider:<name>`, and the path coding harnesses take with no router
 //! is `router:direct`.
@@ -303,8 +303,9 @@ fn agent(
         runs: u.runs,
         success_pct: success_pct(u.checked, u.failed),
         p95_ms: u.p95_ms.map(f64::round),
-        // Deployed but not answering, or answering nothing in the range: drawn grey.
-        idle: a.status != "running" || u.runs == 0,
+        // Deployed but not answering, or answering nothing in the range: drawn grey. Anyone's
+        // calls to an agent the caller owns count, so an agent in use by others is not idle.
+        idle: a.status != "running" || u.health_runs == 0,
         failed_spend_usd: round2(u.failed_spend),
     }
 }

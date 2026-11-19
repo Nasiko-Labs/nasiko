@@ -14,14 +14,25 @@
 //! Selecting on role alone, with compression a pure function of the message's own content, makes
 //! each message render to identical bytes on every turn it appears in. The prefix stays stable
 //! from message 1, and tool results are where the JSON/logs/diffs live anyway.
+//!
+//! The precise invariant is narrower than "role only": a message's rendering may depend only on
+//! bytes that never change once sent. One input besides the content meets it — the tool call that
+//! produced the result. A result whose call asked for an exact line range is sent whole
+//! ([`crate::range_view`]): the agent asked for those lines, and cutting them only makes it read
+//! them again. So is the result of a `recover_compressed` call: it is an original this layer
+//! already cut, and cutting it again returns the same text under the same handle. Recovery handles
+//! meet it too: they are derived from the flow and the content, and minted only when the request
+//! offers the recovery tool, which is fixed for an agent.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use nasiko_compress::{Compressed, ContentType, Policy, compress};
 use serde_json::Value;
 
 use crate::config::GatewayConfig;
-use crate::ir::ChatRequest;
+use crate::ir::{ChatRequest, Message};
+use crate::range_view;
 use crate::resolver::ResolvedConfig;
 
 /// Build the policy for one request.
@@ -50,10 +61,81 @@ pub(crate) struct Original {
     pub content_type: &'static str,
 }
 
+/// The tool an agent calls to fetch an elided original back (served by the MCP gateway).
+const RECOVER_TOOL: &str = "recover_compressed";
+
 /// Mint a recovery handle for any payload at least this large.
+///
+/// The handle is **derived, not minted**: it is a UUIDv5 over a fixed namespace with the
+/// `"{flow}|{content}"` name, so the same payload inside the same flow always yields the same
+/// handle — and therefore the same elision marker — and the provider prefix cache keeps holding.
+/// A random UUIDv4 per call drifted the marker bytes every turn, which is what re-broke the
+/// prefix cache on every compressed message (the P1 regression in the eval handoff).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Recovery {
+pub(crate) struct Recovery<'a> {
     pub min_bytes: usize,
+    /// The flow the payload belongs to. Recovery is scoped to the flow, so the handle is too:
+    /// identical content in two flows must not land on one row only the first flow can read.
+    pub flow_id: &'a str,
+}
+
+impl<'a> Recovery<'a> {
+    /// Recovery for this request, or `None` when a handle could never be used.
+    ///
+    /// A handle is only worth minting when the agent can call [`RECOVER_TOOL`] and the request is
+    /// flow-scoped (originals are stored per flow). Without the tool the marker advertises a path
+    /// the agent cannot take, and every call stores an original nobody reads.
+    pub(crate) fn for_request(
+        enabled: bool,
+        min_bytes: usize,
+        flow_id: Option<&'a str>,
+        req: &ChatRequest,
+    ) -> Option<Self> {
+        if !enabled || !offers_recovery_tool(req) {
+            return None;
+        }
+        flow_id.map(|flow_id| Recovery { min_bytes, flow_id })
+    }
+
+    /// [`Self::for_request`] for a Responses body, whose tools name themselves at the top level.
+    pub(crate) fn for_responses(
+        enabled: bool,
+        min_bytes: usize,
+        flow_id: Option<&'a str>,
+        body: &Value,
+    ) -> Option<Self> {
+        let offered = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                tools.iter().any(|t| {
+                    t.get("name")
+                        .or_else(|| t.pointer("/function/name"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.ends_with(RECOVER_TOOL))
+                })
+            });
+        if !enabled || !offered {
+            return None;
+        }
+        flow_id.map(|flow_id| Recovery { min_bytes, flow_id })
+    }
+}
+
+/// Whether the request lists the recovery tool. A suffix match, because MCP clients commonly
+/// prefix tool names with their server (`nasiko__recover_compressed`).
+fn offers_recovery_tool(req: &ChatRequest) -> bool {
+    req.tools.as_deref().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|t| t.function.name.ends_with(RECOVER_TOOL))
+    })
+}
+
+/// Deterministic recovery handle: UUIDv5 (SHA-1) over the payload, namespaced by flow.
+fn mint_handle(flow_id: &str, content: &str) -> uuid::Uuid {
+    let name = format!("{flow_id}|{content}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes())
 }
 
 /// What ran, for `token_usage.metadata` and the span.
@@ -105,7 +187,7 @@ impl CompressionStats {
 pub(crate) fn apply(
     req: &mut ChatRequest,
     policy: &Policy<'_>,
-    recovery: Option<Recovery>,
+    recovery: Option<Recovery<'_>>,
 ) -> CompressionStats {
     let mut stats = CompressionStats {
         level: policy.level.as_label(),
@@ -117,9 +199,18 @@ pub(crate) fn apply(
     }
 
     let started = Instant::now();
+    let mut sent_whole = range_view::requested_range_call_ids(&req.messages);
+    sent_whole.extend(recovery_call_ids(&req.messages));
     for msg in req.messages.iter_mut() {
         // Assistant turns carrying tool calls are never tool results, whatever their role says.
         if msg.role != "tool" || msg.tool_calls.is_some() {
+            continue;
+        }
+        if msg
+            .tool_call_id
+            .as_ref()
+            .is_some_and(|id| sent_whole.contains(id))
+        {
             continue;
         }
         if let Some(content) = msg.content.as_mut() {
@@ -129,6 +220,18 @@ pub(crate) fn apply(
     stats.applied = !policy.dry_run && stats.bytes_out < stats.bytes_in;
     stats.elapsed_us = started.elapsed().as_micros() as u64;
     stats
+}
+
+/// The ids of every call to [`RECOVER_TOOL`]. Its result is an original this layer already cut
+/// once; cutting it again hands the model the same text under the same handle, so recovery could
+/// never deliver the original and the agent loops on it.
+fn recovery_call_ids(messages: &[Message]) -> impl Iterator<Item = String> + '_ {
+    messages
+        .iter()
+        .filter_map(|m| m.tool_calls.as_deref())
+        .flatten()
+        .filter(|call| call.function.name.ends_with(RECOVER_TOOL))
+        .map(|call| call.id.clone())
 }
 
 /// What a compression pass leaves for the usage row: its metadata block and, when it really reduced
@@ -174,12 +277,30 @@ pub(crate) fn apply_responses_input(
     };
 
     let started = Instant::now();
+    // Same rule as `recovery_call_ids`: a recovered original is sent whole.
+    let recovered: HashSet<String> = items
+        .iter()
+        .filter(|item| {
+            item.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.ends_with(RECOVER_TOOL))
+        })
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
     for item in items.iter_mut() {
         let is_output = item
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|kind| RESPONSES_TOOL_OUTPUTS.contains(&kind));
         if !is_output {
+            continue;
+        }
+        if item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| recovered.contains(id))
+        {
             continue;
         }
         match item.get_mut("output") {
@@ -210,11 +331,13 @@ pub(crate) fn apply_responses_input(
 fn compress_content(
     content: &mut Value,
     policy: &Policy<'_>,
-    recovery: Option<Recovery>,
+    recovery: Option<Recovery<'_>>,
     stats: &mut CompressionStats,
 ) {
     match content {
-        // Anthropic and Gemini inbound always flatten to this shape.
+        // Anthropic and Gemini inbound flatten to this shape for a lone text block; multimodal
+        // turns, and turns where the agent set a cache marker, arrive as part arrays and take
+        // the branch below.
         Value::String(s) => compress_str(s, policy, recovery, stats),
 
         // OpenAI inbound preserves whatever the caller sent, including multimodal part arrays.
@@ -242,7 +365,7 @@ fn compress_content(
 fn compress_str(
     text: &mut String,
     policy: &Policy<'_>,
-    recovery: Option<Recovery>,
+    recovery: Option<Recovery<'_>>,
     stats: &mut CompressionStats,
 ) {
     // The handle has to exist *before* compression, because the marker builder interpolates it
@@ -250,7 +373,7 @@ fn compress_str(
     // never reaches the store.
     let minted = recovery
         .filter(|r| text.len() >= r.min_bytes)
-        .map(|_| uuid::Uuid::new_v4());
+        .map(|r| mint_handle(r.flow_id, text));
     let handle_ref = minted.map(|h| h.to_string());
 
     let policy = match handle_ref.as_deref() {
@@ -332,8 +455,11 @@ mod tests {
 
     // ── IP-5: recovery handles ──────────────────────────────────────────────
 
-    fn recovery() -> Option<Recovery> {
-        Some(Recovery { min_bytes: 0 })
+    fn recovery() -> Option<Recovery<'static>> {
+        Some(Recovery {
+            min_bytes: 0,
+            flow_id: "flow-1",
+        })
     }
 
     // ── the Responses surface (Codex) ───────────────────────────────────────
@@ -390,6 +516,26 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_tool_result_compresses_to_the_same_bytes_as_an_unmarked_one() {
+        // An agent moves its marker to the latest tool result each turn, so the same result
+        // arrives marked (a text part) one turn and unmarked (a string) the next. The cached
+        // prefix holds only if both compress to the same text.
+        let marker = json!({ "type": "ephemeral" });
+        let mut marked = req(vec![msg(
+            "tool",
+            json!([{ "type": "text", "text": noisy_log(), "cache_control": marker }]),
+        )]);
+        let mut unmarked = req(vec![msg("tool", json!(noisy_log()))]);
+
+        apply(&mut marked, &on(), recovery());
+        apply(&mut unmarked, &on(), recovery());
+
+        let part = &marked.messages[0].content.as_ref().unwrap()[0];
+        assert_eq!(part["text"], unmarked.messages[0].content.clone().unwrap());
+        assert_eq!(part["cache_control"], marker);
+    }
+
+    #[test]
     fn no_recovery_policy_mints_no_handles() {
         let mut r = req(vec![msg("tool", json!(noisy_log()))]);
 
@@ -433,6 +579,7 @@ mod tests {
             &on(),
             Some(Recovery {
                 min_bytes: usize::MAX,
+                flow_id: "flow-1",
             }),
         );
 
@@ -457,7 +604,11 @@ mod tests {
     }
 
     #[test]
-    fn each_compressed_message_gets_its_own_handle() {
+    fn identical_payloads_in_one_flow_mint_the_same_stable_handle() {
+        // The handoff plan (Remedy 1 / P1): the handle is derived from the payload, so identical
+        // content compresses to byte-identical markers and the provider prefix cache holds across
+        // calls. A fresh UUIDv4 per call made the marker — and the compressed prefix — drift on
+        // every turn, so the cache broke after the first compression.
         let mut r = req(vec![
             msg("tool", json!(noisy_log())),
             msg("tool", json!(noisy_log())),
@@ -465,11 +616,241 @@ mod tests {
 
         let stats = apply(&mut r, &on(), recovery());
 
+        assert_eq!(stats.originals.len(), 2, "two elisions recorded");
+        assert_eq!(
+            stats.originals[0].handle, stats.originals[1].handle,
+            "identical content in one flow must derive one stable handle"
+        );
+        let sent = r.messages[0].content.as_ref().unwrap().as_str().unwrap();
+        let sent2 = r.messages[1].content.as_ref().unwrap().as_str().unwrap();
+        assert_eq!(
+            sent, sent2,
+            "markers must be byte-identical for identical content"
+        );
+    }
+
+    #[test]
+    fn handles_are_scoped_by_flow_so_content_does_not_leak_across_flows() {
+        let in_flow = |flow_id| {
+            let mut r = req(vec![msg("tool", json!(noisy_log()))]);
+            apply(
+                &mut r,
+                &on(),
+                Some(Recovery {
+                    min_bytes: 0,
+                    flow_id,
+                }),
+            )
+        };
+        let stats_a = in_flow("flow-a");
+        let stats_b = in_flow("flow-b");
+
+        assert_eq!(stats_a.originals.len(), 1);
+        assert_eq!(stats_b.originals.len(), 1);
+        assert_ne!(
+            stats_a.originals[0].handle, stats_b.originals[0].handle,
+            "the same content in two flows must not share a handle"
+        );
+    }
+
+    #[test]
+    fn different_payloads_in_one_flow_get_different_handles() {
+        let mut r = req(vec![
+            msg("tool", json!(noisy_log())),
+            msg(
+                "tool",
+                json!(noisy_log().replace("handled request", "served page")),
+            ),
+        ]);
+
+        let stats = apply(&mut r, &on(), recovery());
+
         assert_eq!(stats.originals.len(), 2);
         assert_ne!(
             stats.originals[0].handle, stats.originals[1].handle,
-            "one handle for two payloads would make recovery ambiguous"
+            "distinct payloads must never alias each other's handle"
         );
+    }
+
+    fn tool(name: &str) -> crate::ir::chat::ToolDef {
+        serde_json::from_value(json!({"type": "function", "function": {"name": name}})).unwrap()
+    }
+
+    #[test]
+    fn recovery_needs_the_recovery_tool_and_a_flow() {
+        let mut with_tool = req(vec![]);
+        with_tool.tools = Some(vec![tool("bash"), tool("nasiko__recover_compressed")]);
+        let mut bash_only = req(vec![]);
+        bash_only.tools = Some(vec![tool("bash")]);
+
+        assert!(Recovery::for_request(true, 0, Some("f"), &with_tool).is_some());
+        assert!(Recovery::for_request(true, 0, Some("f"), &bash_only).is_none());
+        assert!(Recovery::for_request(true, 0, None, &with_tool).is_none());
+        assert!(Recovery::for_request(false, 0, Some("f"), &with_tool).is_none());
+    }
+
+    #[test]
+    fn a_responses_body_needs_the_recovery_tool_and_a_flow_too() {
+        let with_tool = json!({"tools": [
+            {"type": "function", "name": "bash"},
+            {"type": "function", "name": "nasiko__recover_compressed"},
+        ]});
+        let bash_only = json!({"tools": [{"type": "function", "name": "bash"}]});
+
+        assert!(Recovery::for_responses(true, 0, Some("f"), &with_tool).is_some());
+        assert!(Recovery::for_responses(true, 0, Some("f"), &bash_only).is_none());
+        assert!(Recovery::for_responses(true, 0, Some("f"), &json!({})).is_none());
+        assert!(Recovery::for_responses(true, 0, None, &with_tool).is_none());
+        assert!(Recovery::for_responses(false, 0, Some("f"), &with_tool).is_none());
+    }
+
+    fn call(id: &str, command: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: crate::ir::chat::FunctionCall {
+                name: "bash".into(),
+                arguments: json!({ "command": command }).to_string(),
+            },
+            extra: Default::default(),
+        }
+    }
+
+    fn result_of(id: &str, content: &str) -> Message {
+        let mut m = msg("tool", json!(content));
+        m.tool_call_id = Some(id.into());
+        m
+    }
+
+    #[test]
+    fn a_requested_line_range_is_sent_whole() {
+        let log = noisy_log();
+        let mut assistant = msg("assistant", Value::Null);
+        assistant.tool_calls = Some(vec![
+            call("ranged", "cd /repo && sed -n '1,300p' app.log"),
+            call("whole", "cat app.log"),
+        ]);
+        let mut r = req(vec![
+            assistant,
+            result_of("ranged", &log),
+            result_of("whole", &log),
+        ]);
+
+        let stats = apply(&mut r, &on(), None);
+
+        assert_eq!(
+            stats.messages_touched, 1,
+            "only the whole-file read is compressed"
+        );
+        assert_eq!(
+            r.messages[1].content.as_ref().unwrap().as_str().unwrap(),
+            log
+        );
+        assert!(
+            r.messages[2]
+                .content
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .len()
+                < log.len()
+        );
+    }
+
+    #[test]
+    fn a_recovered_original_is_sent_whole() {
+        let log = noisy_log();
+        let mut recover = call("recover", "");
+        recover.function.name = "nasiko__recover_compressed".into();
+        let mut assistant = msg("assistant", Value::Null);
+        assistant.tool_calls = Some(vec![call("read", "cat app.log"), recover]);
+        let mut r = req(vec![
+            assistant,
+            result_of("read", &log),
+            result_of("recover", &log),
+        ]);
+
+        let stats = apply(&mut r, &on(), recovery());
+
+        assert_eq!(stats.messages_touched, 1, "only the first read is cut");
+        assert!(
+            r.messages[1]
+                .content
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .len()
+                < log.len()
+        );
+        assert_eq!(
+            r.messages[2].content.as_ref().unwrap().as_str().unwrap(),
+            log
+        );
+        assert_eq!(
+            stats.originals.len(),
+            1,
+            "the recovered copy mints no handle"
+        );
+    }
+
+    #[test]
+    fn a_recovered_original_is_sent_whole_on_the_responses_surface() {
+        let log = noisy_log();
+        let mut input = json!([
+            {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": log},
+            {"type": "function_call", "call_id": "c2", "name": "recover_compressed", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": log},
+        ]);
+
+        let stats = apply_responses_input(&mut input, &on(), None);
+
+        assert_eq!(stats.messages_touched, 1);
+        assert!(input[1]["output"].as_str().unwrap().len() < log.len());
+        assert_eq!(input[3]["output"], log.as_str());
+    }
+
+    #[test]
+    fn json_for_an_agent_that_cannot_recover_keeps_every_item() {
+        // No recovery handle: cutting 96 of 100 search results would lose them for good.
+        let items: Vec<String> = (0..100)
+            .map(|i| format!(r#"{{"repo": "org/r{i}", "stars": {i}}}"#))
+            .collect();
+        let payload = format!(r#"{{"items": [{}]}}"#, items.join(", "));
+        let mut r = req(vec![msg("tool", json!(payload.clone()))]);
+
+        apply(&mut r, &on(), None);
+
+        let sent = r.messages[0].content.as_ref().unwrap().as_str().unwrap();
+        let before: Value = serde_json::from_str(&payload).unwrap();
+        let after = nasiko_compress::expand_tables(sent).unwrap();
+        assert_eq!(after, before, "an item went missing");
+        assert!(
+            sent.contains("table: 100 rows"),
+            "the list should be tabled: {sent}"
+        );
+        assert!(
+            sent.len() < payload.len() / 2,
+            "keys written once: {} bytes",
+            sent.len()
+        );
+    }
+
+    #[test]
+    fn json_with_a_recovery_handle_may_collapse_its_list() {
+        let items: Vec<String> = (0..100)
+            .map(|i| format!(r#"{{"repo": "org/r{i}", "stars": {i}}}"#))
+            .collect();
+        let payload = format!(r#"{{"items": [{}]}}"#, items.join(", "));
+        let mut r = req(vec![msg("tool", json!(payload))]);
+
+        let stats = apply(&mut r, &on(), recovery());
+
+        let sent = r.messages[0].content.as_ref().unwrap().as_str().unwrap();
+        assert!(sent.contains("items elided"), "{sent}");
+        assert_eq!(stats.originals.len(), 1, "the dropped items are stored");
     }
 
     #[test]
@@ -593,15 +974,33 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_over_the_input_ceiling_reports_without_mutating() {
+        let mut r = req(vec![msg("tool", json!(noisy_log()))]);
+        let before = serde_json::to_string(&r).unwrap();
+        let policy = Policy {
+            dry_run: true,
+            max_input_bytes: 1000,
+            ..on()
+        };
+
+        let stats = apply(&mut r, &policy, None);
+
+        assert_eq!(serde_json::to_string(&r).unwrap(), before);
+        assert!(!stats.applied);
+        assert!(stats.bytes_out < stats.bytes_in);
+    }
+
+    #[test]
     fn metadata_carries_counts_per_content_type() {
+        // Spaced out, so the lossless rewrite (no recovery handle here) has whitespace to drop.
         let items: Vec<String> = (0..80)
-            .map(|i| format!(r#"{{"id":{i},"ok":true}}"#))
+            .map(|i| format!(r#"{{"id": {i}, "ok": true}}"#))
             .collect();
         let mut r = req(vec![
             msg("tool", json!(noisy_log())),
             msg(
                 "tool",
-                json!(format!(r#"{{"items":[{}]}}"#, items.join(","))),
+                json!(format!(r#"{{"items": [{}]}}"#, items.join(", "))),
             ),
         ]);
 

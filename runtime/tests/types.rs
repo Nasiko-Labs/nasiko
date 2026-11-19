@@ -130,6 +130,7 @@ fn resource_limits_custom_construction() {
     let limits = ResourceLimits {
         memory: "1Gi".to_owned(),
         cpu_milli: 1000,
+        cpu_request_milli: None,
     };
     assert_eq!(limits.memory, "1Gi");
     assert_eq!(limits.cpu_milli, 1000);
@@ -140,6 +141,7 @@ fn resource_limits_serialization_roundtrip() {
     let limits = ResourceLimits {
         memory: "256Mi".to_owned(),
         cpu_milli: 250,
+        cpu_request_milli: None,
     };
     let json = serde_json::to_string(&limits).unwrap();
     let back: ResourceLimits = serde_json::from_str(&json).unwrap();
@@ -217,6 +219,8 @@ fn minimal_spec() -> DeploymentSpec {
         writable_path: None,
         owner_id: uuid::Uuid::nil(),
         force_pull: false,
+        parkable: false,
+        overrides: Default::default(),
     }
 }
 
@@ -251,6 +255,7 @@ fn deployment_spec_with_all_fields() {
         resources: Some(ResourceLimits {
             memory: "1Gi".to_owned(),
             cpu_milli: 1000,
+            cpu_request_milli: None,
         }),
         image_pull_secret_name: None,
         image_pull_credential_seed: None,
@@ -261,6 +266,8 @@ fn deployment_spec_with_all_fields() {
         writable_path: None,
         owner_id: uuid::Uuid::nil(),
         force_pull: false,
+        parkable: false,
+        overrides: Default::default(),
     };
 
     assert_eq!(spec.min_replicas, 2);
@@ -295,6 +302,26 @@ fn deployment_spec_validate_port_zero_fails() {
     let mut spec = minimal_spec();
     spec.ports = vec![0];
     assert!(spec.validate().is_err());
+}
+
+#[test]
+fn coding_agent_may_have_no_ports() {
+    use nasiko_runtime::WorkloadKind;
+    // A coding agent is driven over stdio and exposes no inbound HTTP port, so
+    // an empty `ports` list is valid for it — unlike every other workload.
+    let mut spec = minimal_spec();
+    spec.workload_kind = WorkloadKind::AcpCodingAgent;
+    spec.ports = vec![];
+    assert!(
+        spec.validate().is_ok(),
+        "coding agent with no ports should validate"
+    );
+    // A declared port is still checked when present.
+    spec.ports = vec![0];
+    assert!(
+        spec.validate().is_err(),
+        "port 0 is invalid even for a coding agent"
+    );
 }
 
 #[test]
@@ -347,6 +374,33 @@ fn deployment_spec_validate_env_value_with_control_char_fails() {
     spec.env_vars
         .insert("KEY".to_owned(), "val\x01ue".to_owned());
     assert!(spec.validate().is_err());
+}
+
+#[test]
+fn deployment_spec_validate_empty_runtime_class_fails() {
+    let mut spec = minimal_spec();
+    spec.overrides.runtime_class = Some(String::new());
+    assert!(spec.validate().is_err());
+    spec.overrides.runtime_class = Some("gvisor".to_owned());
+    assert!(spec.validate().is_ok());
+}
+
+#[test]
+fn deployment_spec_validate_zero_scratch_fails() {
+    let mut spec = minimal_spec();
+    spec.overrides.scratch_bytes = Some(0);
+    assert!(spec.validate().is_err());
+    spec.overrides.scratch_bytes = Some(1 << 30);
+    assert!(spec.validate().is_ok());
+}
+
+#[test]
+fn deployment_spec_without_overrides_deserializes_to_the_defaults() {
+    let mut json = serde_json::to_value(minimal_spec()).unwrap();
+    json.as_object_mut().unwrap().remove("overrides");
+    let back: DeploymentSpec = serde_json::from_value(json).unwrap();
+    assert_eq!(back.overrides, nasiko_runtime::WorkloadOverrides::default());
+    assert_eq!(back.overrides.shutdown, nasiko_runtime::Shutdown::Drained);
 }
 
 #[test]
@@ -455,6 +509,25 @@ fn workload_kind_default_is_agent() {
         WorkloadKind::Agent,
         "default must be Agent for backward compatibility with existing callers"
     );
+}
+
+#[test]
+fn workload_kind_db_str_roundtrips_and_matches_check_constraint() {
+    use nasiko_runtime::WorkloadKind;
+    // These exact strings are the `agents.workload_kind` CHECK set
+    // (migration 0054); if a variant's token drifts, an INSERT would be
+    // rejected at runtime, so pin them here.
+    for (kind, token) in [
+        (WorkloadKind::Agent, "agent"),
+        (WorkloadKind::McpConnector, "mcp_connector"),
+        (WorkloadKind::AcpCodingAgent, "acp_coding_agent"),
+    ] {
+        assert_eq!(kind.as_db_str(), token);
+        assert_eq!(WorkloadKind::from_db_str(token), Some(kind));
+    }
+    // Anything outside the CHECK set is rejected rather than silently mapped.
+    assert_eq!(WorkloadKind::from_db_str("bogus"), None);
+    assert_eq!(WorkloadKind::from_db_str(""), None);
 }
 
 #[test]

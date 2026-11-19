@@ -60,7 +60,7 @@ pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
     let mut recovery_tick = tokio::time::interval_at(recovery_start, Duration::from_secs(10 * 60));
     recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Config clamps this to 1..=16, but the field is a plain `usize` that test
+    // Config clamps this to 1..=256, but the field is a plain `usize` that test
     // and bench harnesses set by struct literal — a 0 would make the drain loop
     // body unreachable and silently park the worker forever.
     let concurrency = state.config.build_concurrency.max(1);
@@ -374,6 +374,7 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
             env_encrypted,
             writable,
             writable_path,
+            workload_kind,
         } => {
             let job_env = match open_job_env(owner_id, env, env_encrypted) {
                 Ok(env) => env,
@@ -390,6 +391,10 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                     return;
                 }
             };
+            // Empty (old job rows) or unrecognized → `Agent`, the pre-existing
+            // behavior.
+            let workload_kind =
+                nasiko_runtime::WorkloadKind::from_db_str(&workload_kind).unwrap_or_default();
             execute_upload_and_deploy(
                 &state,
                 build_id,
@@ -403,6 +408,7 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                 job_env,
                 writable,
                 writable_path,
+                workload_kind,
             )
             .await;
         }
@@ -579,6 +585,7 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                 state.http_client.clone(),
                 state.config.git_clone_allowed_hosts.clone(),
                 state.config.capability_generator_model.clone(),
+                state.llm_backend.clone(),
             )
             .await;
         }
@@ -656,6 +663,9 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
     };
 
     mark_job(&state.db, job.id, status, err.as_deref()).await;
+    if let (Some(agent_id), "done") = (job.agent_id, status) {
+        super::sandbox_smoke::smoke_after_build(&state, agent_id, build_id).await;
+    }
     // If the agent was deleted mid-build, the cascade will have deleted this build_jobs row —
     // the UPDATE above is a no-op (0 rows affected) and that's fine.
 }
@@ -781,6 +791,7 @@ fn decrypt_build_secrets(env: &HashMap<String, String>, owner_id: Uuid) -> HashM
 mod tests {
     use super::super::upload::McpBuildSourcePayload;
     use super::*;
+    use serial_test::serial;
 
     #[test]
     fn mcp_server_upload_payload_round_trips_through_json() {
@@ -801,7 +812,10 @@ mod tests {
         assert_eq!(payload.label(), restored.label());
     }
 
+    /// Mutates process environment, so it must not overlap another test in
+    /// this binary that sets the same variable.
     #[test]
+    #[serial]
     fn decrypt_build_secrets_recovers_encrypted_values_and_drops_bad_ones() {
         // 32 bytes of 0x41 ('A'), base64-encoded — same fixture value used by
         // oss/server/tests/common/mod.rs's test harness.

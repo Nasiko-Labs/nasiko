@@ -1,21 +1,13 @@
-//! Agent-identity JWT verification, and reading a caller's credential.
+//! Agent-identity JWT verification.
 //!
 //! The agent's `OPENAI_API_KEY` is a Nasiko-issued JWT (NOT a provider key) carrying
 //! `{agent_id, owner_id, iat, exp}`. The orchestrator mints it (1-year `exp`, rotated
 //! on redeploy); this gateway only *verifies* it. See `RUST_PLAN_V1.md` §3 (auth).
 //!
-//! A coding agent's session token arrives the same way and is tried first
-//! ([`verify_session_credential`]). Both are read from whichever of [`CREDENTIAL_HEADERS`] the
-//! caller's SDK sends ([`caller_credential`]). These are public so that a layer in front of the
-//! router identifies a call exactly as the router will, never with a copy of the rule.
-//!
 //! A dev/test minting helper ([`mint_agent_token`]) lives here too — used by the test
 //! suite and the `mint_token` example for manual curl smoke runs.
 
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, HeaderName};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use nasiko_session_token::{SessionClaims, SessionTokenError, verify_session_token};
 use serde::{Deserialize, Serialize};
 
 use crate::config::GatewayConfig;
@@ -23,66 +15,6 @@ use crate::error::GatewayError;
 
 /// Default agent-token TTL when minting: 1 year (matches the orchestrator).
 pub const DEFAULT_TTL_SECONDS: u64 = 365 * 24 * 60 * 60;
-
-/// The headers a caller's credential is read from, in this order: the OpenAI SDK's
-/// `Authorization`, the Anthropic SDK's `x-api-key` (Claude Code sends its key there), and the
-/// Gemini SDK's `x-goog-api-key`.
-pub const CREDENTIAL_HEADERS: [HeaderName; 3] = [
-    AUTHORIZATION,
-    HeaderName::from_static("x-api-key"),
-    HeaderName::from_static("x-goog-api-key"),
-];
-
-/// The caller's credential: the first of [`CREDENTIAL_HEADERS`] the request carries.
-pub fn caller_credential(headers: &HeaderMap) -> Option<&str> {
-    CREDENTIAL_HEADERS
-        .iter()
-        .find_map(|name| headers.get(name).and_then(|value| value.to_str().ok()))
-}
-
-/// The coding-agent session token in `credential`, verified and not revoked.
-///
-/// `Ok(None)` when it is not one of our session tokens, or this server issues none (no
-/// `AGENT_JWT_SECRET`): the caller then tries it as an agent-identity token. An expired or
-/// revoked session token is an error, never a fall-through (fail closed), and so is a revocation
-/// check the store cannot answer.
-pub async fn verify_session_credential(
-    credential: Option<&str>,
-    cfg: &GatewayConfig,
-    db: &sqlx::PgPool,
-) -> Result<Option<SessionClaims>, GatewayError> {
-    let Some(raw) = credential.filter(|_| !cfg.agent_jwt_secret.is_empty()) else {
-        return Ok(None);
-    };
-    let algorithm = parse_algorithm(&cfg.agent_jwt_algorithm);
-    match verify_session_token(raw, &cfg.agent_jwt_secret, algorithm) {
-        Ok(claims) => {
-            if is_session_token_revoked(db, &claims.jti).await? {
-                return Err(GatewayError::Forbidden("session token revoked".into()));
-            }
-            Ok(Some(claims))
-        }
-        Err(SessionTokenError::Expired) => Err(GatewayError::TokenExpired),
-        // Not one of ours, or (with the secret set and a token present, so this cannot really
-        // happen) unusable: try it as an agent-identity token rather than hard-fail.
-        Err(_) => Ok(None),
-    }
-}
-
-/// True if this session token's `jti` has been revoked. Fails closed (a store
-/// error denies the request) rather than letting a possibly-revoked token through.
-async fn is_session_token_revoked(db: &sqlx::PgPool, jti: &str) -> Result<bool, GatewayError> {
-    let found: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM revoked_session_tokens WHERE jti = $1")
-            .bind(jti)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "llm-router: revocation check failed — failing closed");
-                GatewayError::Forbidden("identity store unavailable".into())
-            })?;
-    Ok(found.is_some())
-}
 
 /// Claims we read off an incoming agent token. `agent_id` is required (checked after
 /// decode so we can return the precise "missing agent_id" message); `owner_id` is
@@ -96,10 +28,6 @@ struct AgentClaims {
     owner_id: Option<String>,
     #[serde(default)]
     iat: Option<i64>,
-    #[serde(default)]
-    eval_attempt: Option<String>,
-    #[serde(default)]
-    eval_llm_config_id: Option<String>,
 }
 
 /// A verified agent token's identity: who it speaks for, and when it was issued (`iat`, Unix
@@ -110,18 +38,6 @@ pub struct AgentToken {
     pub agent_id: String,
     pub owner_id: String,
     pub issued_at: Option<i64>,
-    /// What an eval-attempt token is scoped to; `None` on every other token.
-    pub eval: Option<EvalScope>,
-}
-
-/// One replay-eval attempt, as the server minted its token: the attempt its calls are filed
-/// under, and the owner's model config they run on. Honoured only for the `eval` coding-agent
-/// identity (`crate::eval_tag`), and the config only when the token's owner owns it, so the
-/// server can run several models for one user at once without re-pinning the identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvalScope {
-    pub attempt: String,
-    pub llm_config_id: Option<uuid::Uuid>,
 }
 
 /// Verify an `Authorization` header value and extract `(agent_id, owner_id)`.
@@ -169,21 +85,10 @@ pub fn verify_agent_token(
         .filter(|s| !s.is_empty())
         .ok_or(GatewayError::MissingAgentId)?;
     let owner_id = data.claims.owner_id.unwrap_or_default();
-    let llm_config_id =
-        match data.claims.eval_llm_config_id.as_deref() {
-            None => None,
-            Some(id) => Some(uuid::Uuid::parse_str(id).map_err(|_| {
-                GatewayError::InvalidToken("eval_llm_config_id is not a UUID".into())
-            })?),
-        };
     Ok(AgentToken {
         agent_id,
         owner_id,
         issued_at: data.claims.iat,
-        eval: data.claims.eval_attempt.map(|attempt| EvalScope {
-            attempt,
-            llm_config_id,
-        }),
     })
 }
 
@@ -214,36 +119,6 @@ struct MintClaims {
     owner_id: String,
     iat: usize,
     exp: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    eval_attempt: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    eval_llm_config_id: Option<String>,
-}
-
-/// Mint a token for one replay-eval attempt of the `eval` identity `agent_id`: its calls are
-/// filed under `scope.attempt` and run on `scope.llm_config_id` (one of `owner_id`'s configs).
-pub fn mint_eval_token(
-    agent_id: &str,
-    owner_id: &str,
-    secret: &str,
-    ttl_seconds: u64,
-    algorithm: Algorithm,
-    scope: &EvalScope,
-) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = now_unix();
-    let claims = MintClaims {
-        agent_id: agent_id.to_string(),
-        owner_id: owner_id.to_string(),
-        iat: now,
-        exp: now + ttl_seconds as usize,
-        eval_attempt: Some(scope.attempt.clone()),
-        eval_llm_config_id: scope.llm_config_id.map(|id| id.to_string()),
-    };
-    encode(
-        &Header::new(algorithm),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
 }
 
 /// Mint an agent-identity JWT valid for `ttl_seconds` from now. Dev/test only — the
@@ -280,8 +155,6 @@ fn mint_with_times(
         owner_id: owner_id.to_string(),
         iat,
         exp,
-        eval_attempt: None,
-        eval_llm_config_id: None,
     };
     encode(
         &Header::new(algorithm),
@@ -310,24 +183,6 @@ mod tests {
             agent_jwt_secret: secret.to_string(),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn an_eval_token_carries_its_attempt_and_config() {
-        let config = uuid::Uuid::new_v4();
-        let scope = EvalScope {
-            attempt: "run:task:1".into(),
-            llm_config_id: Some(config),
-        };
-        let token =
-            mint_eval_token("agent", "owner", SECRET, 60, Algorithm::HS256, &scope).unwrap();
-        let verified = verify_agent_token(Some(&format!("Bearer {token}")), &cfg(SECRET)).unwrap();
-        assert_eq!(verified.eval, Some(scope));
-        assert_eq!(verified.owner_id, "owner");
-
-        let plain = mint_agent_token("agent", "owner", SECRET, 60, Algorithm::HS256).unwrap();
-        let verified = verify_agent_token(Some(&plain), &cfg(SECRET)).unwrap();
-        assert_eq!(verified.eval, None);
     }
 
     fn bearer(token: &str) -> String {

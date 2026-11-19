@@ -21,7 +21,7 @@ use super::agents::{Agent, PastSession, SessionSource};
 use super::backlog::{self, Backlog};
 use super::courier::{Courier, Outcome};
 use super::ledger::Ledger;
-use super::queue;
+use super::queue::{self, QueueDestination};
 use super::report::{self, CaptureMode, Captured, REPORT_BUDGET};
 use super::state::{self, IntegrationState};
 use super::sync::{self, Backoff};
@@ -204,6 +204,13 @@ type Capture = fn(Agent, SessionSource) -> Result<Captured>;
 fn importer<O: FnMut(&ImportRun)>(observe: O, backoff: Backoff) -> Importer<Capture, O> {
     Importer {
         root: state::integrations_dir(),
+        reports_to: super::control_plane::installation_binding()
+            .ok()
+            .map(|binding| QueueDestination {
+                cluster_name: binding.cluster_name,
+                cluster_url: binding.cluster_url,
+                principal_id: binding.principal_id,
+            }),
         ledger: Ledger::load(),
         courier: paced_courier(backoff, sync::deliver_paced),
         capture: capture_past,
@@ -242,6 +249,9 @@ fn capture_past(agent: Agent, source: SessionSource) -> Result<Captured> {
 /// One import: where its queue is, how it captures, delivers and reports.
 struct Importer<C, O> {
     root: PathBuf,
+    /// The server and account its progress is reported to: the backlog counts only their turns.
+    /// `None` (nobody signed in) counts every destination's.
+    reports_to: Option<QueueDestination>,
     ledger: Ledger,
     courier: Courier,
     capture: C,
@@ -389,7 +399,7 @@ where
                     .map(|(agent, key, at)| (agent.spec().id, key.as_str(), *at)),
             )?;
         }
-        self.run.backlog = backlog::backlog_at(&self.root)?;
+        self.run.backlog = backlog::backlog_at(&self.root, self.reports_to.as_ref())?;
         Ok(())
     }
 
@@ -572,6 +582,7 @@ mod tests {
     {
         Importer {
             root: root.to_path_buf(),
+            reports_to: None,
             ledger: Ledger::load_at(root),
             courier: courier(root, up),
             capture: capture_into(root, reads),
@@ -796,15 +807,31 @@ mod tests {
         observe: O,
         backoff: Backoff,
     ) -> Importer<impl FnMut(Agent, SessionSource) -> Result<Captured>, O> {
+        let capture = capture_once(root, url, captured);
+        delivering_importer_capturing(root, url, capture, observe, backoff)
+    }
+
+    fn delivering_importer_capturing<C, O>(
+        root: &Path,
+        url: &str,
+        capture: C,
+        observe: O,
+        backoff: Backoff,
+    ) -> Importer<C, O>
+    where
+        C: FnMut(Agent, SessionSource) -> Result<Captured>,
+        O: FnMut(&ImportRun),
+    {
         let config = signed_in(url);
         let queue_root = root.to_path_buf();
         Importer {
             root: root.to_path_buf(),
+            reports_to: None,
             ledger: Ledger::load_at(root),
             courier: paced_courier(backoff, move |pace, backoff| {
                 sync::deliver_at(&queue_root, || Ok(config.clone()), pace, backoff)
             }),
-            capture: capture_once(root, url, captured),
+            capture,
             observe,
             run: ImportRun::default(),
             last_pass: None,
@@ -820,13 +847,37 @@ mod tests {
         let captured = Rc::new(RefCell::new(HashSet::new()));
         let now = Utc::now();
 
-        // Killed as soon as the newest window is done (the next is being read or sent).
+        // Killed as soon as the newest window is done (the next is being read or sent). Delivery runs
+        // on the courier's thread, so on a slow machine every window could be read before the newest
+        // is done: each capture first waits for the newest turn to leave the queue, which makes the
+        // window's end mark it done before the oldest window is read.
+        let root = dir.path().to_path_buf();
+        let url = server.url();
+        let newest = coding_agent_event_id("claude", "new", "t");
+        let mut capture = capture_once(dir.path(), &url, captured.clone());
+        let after_newest_delivered = move |agent, source| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while queue::queued_ids_at(&root).unwrap().contains(&newest) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the newest turn was never delivered"
+                );
+                std::thread::sleep(FAST_TICK);
+            }
+            capture(agent, source)
+        };
         let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            delivering_importer(dir.path(), &server.url(), captured.clone(), |run| {
-                if run.windows[0].status == WindowStatus::Done {
-                    panic!("killed after the first window");
-                }
-            })
+            delivering_importer_capturing(
+                dir.path(),
+                &url,
+                after_newest_delivered,
+                |run| {
+                    if run.windows[0].status == WindowStatus::Done {
+                        panic!("killed after the first window");
+                    }
+                },
+                Backoff::Honour,
+            )
             .run(sessions(now), Drain::UntilEmpty)
         }));
         assert!(killed.is_err());

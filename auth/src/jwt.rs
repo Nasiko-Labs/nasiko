@@ -14,12 +14,6 @@ const TOKEN_TYPE_AGENT: &str = "agent";
 /// Rejected by every session decoder below; accepted only by
 /// [`decode_delegated_jwt`].
 const TOKEN_TYPE_DELEGATED: &str = "delegated";
-/// A user session bound to one paired mobile device (`dev` claim). Decoded by
-/// the session decoders like a `user` token — it *is* the user's session —
-/// but the server additionally refuses it once that device is revoked, and
-/// only ever accepts it from an `Authorization: Bearer` header (never a
-/// cookie), see `oss/server/src/auth/middleware.rs`.
-const TOKEN_TYPE_DEVICE: &str = "device";
 
 fn default_user_token_type() -> String {
     TOKEN_TYPE_USER.to_owned()
@@ -39,10 +33,6 @@ pub(crate) struct JwtClaims {
     /// decode correctly — they carry no token_type claim.
     #[serde(default = "default_user_token_type")]
     pub token_type: String,
-    /// The paired device this session is bound to; set only on `device`
-    /// tokens. Absent (not `null`) on every other token type.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dev: Option<String>,
 }
 
 /// Encode a user session JWT (token_type = "user").
@@ -51,26 +41,7 @@ pub fn encode_jwt(
     expiry_secs: u64,
     identity: &Identity,
 ) -> Result<String, AuthError> {
-    encode_jwt_inner(secret, expiry_secs, TOKEN_TYPE_USER, identity, None)
-}
-
-/// Encode a device-bound session JWT (token_type = "device", `dev` = the
-/// paired device's id). Accepted by the session decoders exactly like a user
-/// token; the extra `dev` claim is what the server's revocation check reads
-/// through [`extract_device_id`].
-pub fn encode_device_jwt(
-    secret: &str,
-    expiry_secs: u64,
-    identity: &Identity,
-    device_id: &str,
-) -> Result<String, AuthError> {
-    encode_jwt_inner(
-        secret,
-        expiry_secs,
-        TOKEN_TYPE_DEVICE,
-        identity,
-        Some(device_id.to_owned()),
-    )
+    encode_jwt_inner(secret, expiry_secs, TOKEN_TYPE_USER, identity)
 }
 
 /// Encode an agent service-account JWT (token_type = "agent").
@@ -81,7 +52,7 @@ pub fn encode_agent_jwt(
     expiry_secs: u64,
     identity: &Identity,
 ) -> Result<String, AuthError> {
-    encode_jwt_inner(secret, expiry_secs, TOKEN_TYPE_AGENT, identity, None)
+    encode_jwt_inner(secret, expiry_secs, TOKEN_TYPE_AGENT, identity)
 }
 
 fn encode_jwt_inner(
@@ -89,7 +60,6 @@ fn encode_jwt_inner(
     expiry_secs: u64,
     token_type: &str,
     identity: &Identity,
-    device_id: Option<String>,
 ) -> Result<String, AuthError> {
     let now = Utc::now().timestamp() as u64;
     let claims = JwtClaims {
@@ -100,7 +70,6 @@ fn encode_jwt_inner(
         username: identity.username.clone(),
         is_superuser: identity.is_superuser,
         token_type: token_type.to_owned(),
-        dev: device_id,
     };
     encode(
         &Header::default(),
@@ -296,25 +265,6 @@ pub fn peek_token_type(token: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The device a `device`-typed token is bound to, read WITHOUT verifying the
-/// signature: only meaningful for a token the caller has just verified with a
-/// session decoder on the very same string (the claims are then the signed
-/// ones). `None` for every other token type, even one carrying a stray `dev`
-/// claim — a `user` token is never device-bound.
-pub fn extract_device_id(token: &str) -> Option<String> {
-    use base64::prelude::*;
-    let payload = token.split('.').nth(1)?;
-    let decoded = BASE64_URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    if claims.get("token_type").and_then(|v| v.as_str()) != Some(TOKEN_TYPE_DEVICE) {
-        return None;
-    }
-    claims
-        .get("dev")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-}
-
 /// SHA-256 hex digest of a jti string — used as token_hash in auth_tokens table.
 pub fn hash_jti(jti: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -422,47 +372,5 @@ mod delegated_tests {
             decode_delegated_jwt("s", &tok, "cp-a"),
             Err(AuthError::Expired)
         ));
-    }
-}
-
-#[cfg(test)]
-mod device_tests {
-    use super::*;
-
-    fn ident() -> Identity {
-        Identity {
-            user_id: "u1".into(),
-            username: "satya".into(),
-            is_superuser: false,
-        }
-    }
-
-    #[test]
-    fn device_token_decodes_as_the_users_session_and_names_its_device() {
-        let tok = encode_device_jwt("s", 60, &ident(), "dev-1").unwrap();
-        let (identity, jti) = decode_jwt_with_jti("s", &tok).unwrap();
-        assert_eq!(identity.user_id, "u1");
-        assert!(!jti.is_empty());
-        assert_eq!(peek_token_type(&tok).as_deref(), Some("device"));
-        assert_eq!(extract_device_id(&tok).as_deref(), Some("dev-1"));
-    }
-
-    #[test]
-    fn a_user_token_is_never_device_bound() {
-        let tok = encode_jwt("s", 60, &ident()).unwrap();
-        assert_eq!(extract_device_id(&tok), None);
-        // The claim is absent, not null: legacy decoders that reject unknown
-        // nulls keep working.
-        use base64::prelude::*;
-        let payload = tok.split('.').nth(1).unwrap();
-        let raw = String::from_utf8(BASE64_URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
-        assert!(!raw.contains("\"dev\""));
-    }
-
-    #[test]
-    fn device_token_expiry_is_literal() {
-        let tok = encode_device_jwt("s", 0, &ident(), "dev-1").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(matches!(decode_jwt("s", &tok), Err(AuthError::Expired)));
     }
 }

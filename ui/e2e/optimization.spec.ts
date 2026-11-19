@@ -78,10 +78,13 @@ test('the bulk turn-on confirm keeps focus, passes axe and announces the end', a
   await expectAccessible(page)
   for (let i = 0; i < 6; i++) {
     await page.keyboard.press('Tab')
-    expect(
-      await dialog.evaluate((d) => d.contains(document.activeElement)),
-      'focus stays in the dialog',
-    ).toBe(true)
+    // Tab past the last control lands on Base UI's focus guard, which moves focus back to the first
+    // one on the next animation frame; a busy runner can look in between, so wait for it.
+    await expect
+      .poll(() => dialog.evaluate((d) => d.contains(document.activeElement)), {
+        message: 'focus stays in the dialog',
+      })
+      .toBe(true)
   }
   await dialog.getByRole('button', { name: /^Turn on for \d+$/ }).click()
   await expect(page.getByText(/^Turned on Token optimization for \d+ agents\.$/)).toBeAttached()
@@ -132,6 +135,8 @@ test('a tap on a weekly bar picks its week @phone', async ({ page }) => {
   await page.goto('/optimization')
   const chart = page.locator('figure div[role="presentation"]').first()
   await expect(chart).toBeVisible()
+  // Below the fold on a phone, and a tap lands where it is told without scrolling there first.
+  await chart.scrollIntoViewIfNeeded()
   const box = await chart.boundingBox()
   if (!box) throw new Error('the chart has no box')
   // The last bar (the latest week) sits just inside the right margin.

@@ -21,8 +21,6 @@ use super::sync as delivery;
 
 /// Bounds each progress and retry-request call, so a server that stops answering can't stall the run.
 const SERVER_CALL_TIMEOUT: Duration = Duration::from_secs(10);
-const SETUP_HINT: &str =
-    "To discover your coding agents and load your previous sessions, run: nasiko agents setup";
 const ALREADY_IMPORTING: &str = "An import is already running on this computer; follow it with \
      `nasiko agents status` or in Nasiko (Coding harnesses).";
 /// The progress line's width when the terminal's can't be read.
@@ -59,7 +57,10 @@ pub fn setup(options: SetupOptions) -> Result<()> {
         return started;
     }
     tracker.phase(Phase::Importing, super::agent_rows());
-    println!("\nImporting past sessions, newest first...");
+    println!(
+        "\nImporting the past sessions of {}, newest first...",
+        connected_agents().join(", ")
+    );
     let imported = import_here(|run| tracker.import(run));
     // An import already running elsewhere reports for itself.
     if !matches!(imported, Ok(None)) {
@@ -145,11 +146,6 @@ pub fn sync(retry_rejected: bool) -> Result<()> {
     Ok(())
 }
 
-/// What a login says about coding agents: it connects none of them itself.
-pub fn print_setup_hint() {
-    println!("{SETUP_HINT}");
-}
-
 fn signed_in_client() -> Result<Client> {
     let (cluster, entry) = crate::config::active_cluster()?;
     let Some(token) = entry.token.as_deref() else {
@@ -207,7 +203,7 @@ fn connect(tracker: &mut Tracker) -> Result<()> {
 
 /// Starts the import as a background process, unless one is running already, and says where to
 /// follow it.
-fn start_background_import() -> Result<()> {
+pub(super) fn start_background_import() -> Result<()> {
     let dir = state::integrations_dir();
     if background::import_running(&dir)? {
         println!("\n{ALREADY_IMPORTING}");
@@ -229,13 +225,21 @@ fn start_background_import() -> Result<()> {
     Ok(())
 }
 
-/// The display names of the connected coding agents.
-fn connected_agents() -> Vec<&'static str> {
+/// The connected coding agents, each with what its sessions sync — "Claude Code (usage only)" —
+/// in the words every command uses (`super::synced`).
+fn connected_agents() -> Vec<String> {
     let settings = IntegrationState::load().unwrap_or_default();
     Agent::ALL
         .iter()
-        .filter(|agent| settings.get(agent.spec().id).is_some())
-        .map(|agent| agent.spec().display_name)
+        .filter_map(|agent| {
+            let state = settings.get(agent.spec().id)?;
+            let chat_history = state.capture_content && state.chat_history;
+            Some(format!(
+                "{} ({})",
+                agent.spec().display_name,
+                super::synced(chat_history)
+            ))
+        })
         .collect()
 }
 

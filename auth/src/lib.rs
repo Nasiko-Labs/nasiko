@@ -2,6 +2,7 @@ pub mod assertion;
 pub mod csrf;
 pub mod jwt;
 pub mod service;
+pub mod sharing;
 
 pub use service::AuthServiceImpl;
 
@@ -103,22 +104,6 @@ pub struct Identity {
 pub trait AuthService: Send + Sync + 'static {
     async fn validate_token(&self, token: &str) -> Result<Identity, AuthError>;
     async fn issue_token(&self, identity: &Identity) -> Result<String, AuthError>;
-    /// Mint a session token bound to a paired mobile device (`token_type =
-    /// "device"`, `dev` = `device_id`), valid for `ttl_secs`, recorded like a
-    /// session so per-jti and per-user revocation cover it. The server refuses
-    /// it once the device is revoked, whatever the token's own expiry. The
-    /// default refuses: an auth service that cannot record tokens cannot
-    /// issue one that must be revocable.
-    async fn issue_device_token(
-        &self,
-        _identity: &Identity,
-        _device_id: &str,
-        _ttl_secs: u64,
-    ) -> Result<String, AuthError> {
-        Err(AuthError::InvalidToken(
-            "device tokens are not supported by this auth service".into(),
-        ))
-    }
     /// Mint a short-lived, scoped, audience-bound token FROM an authenticated
     /// session (ui/docs/adr/0001a). The token is recorded like a session so
     /// per-user and per-jti revocation cover it. Scopes outside
@@ -146,6 +131,23 @@ pub trait AuthService: Send + Sync + 'static {
         username: &str,
         verified_email: Option<&str>,
     ) -> Result<LoginResult, AuthError>;
+    /// Whether calling `upsert_oauth_user` with these same arguments would
+    /// create a brand-new user, without writing anything. Lets a caller that
+    /// can't complete the write transactionally (an OIDC callback redirect,
+    /// say) check a creation cap *before* provisioning happens, instead of
+    /// only after — a plain user/agent-count would let an over-limit login
+    /// through as easily as an under-limit one.
+    ///
+    /// Must answer what `upsert_oauth_user` then does: only an existing
+    /// identity or a verified email resolves to an existing user. The username
+    /// plays no part, because a first-time sign-in whose username is taken gets
+    /// a numbered username of its own, so it takes no argument for it.
+    async fn would_create_user(
+        &self,
+        provider: &str,
+        provider_id: &str,
+        verified_email: Option<&str>,
+    ) -> Result<bool, AuthError>;
     async fn lookup_user(&self, user_id: &str) -> Result<Identity, AuthError>;
     async fn record_user_token(&self, token: &str, user_id: &str) -> Result<(), AuthError>;
     /// Revoke a single session by its token `jti` — used by logout, so signing
@@ -240,6 +242,9 @@ pub enum AuthError {
     /// Account is deactivated. Maps to 401/403.
     #[error("account disabled")]
     Disabled,
+    /// Sign-in is members-only and this account has not been invited. Maps to 403.
+    #[error("this account has not been invited")]
+    NotInvited,
     /// Too many failed login attempts — account temporarily locked.
     /// `retry_after_secs` is the number of seconds until the lockout expires.
     #[error("account locked")]
@@ -250,6 +255,12 @@ pub enum AuthError {
     /// Uniqueness / state conflict. Maps to 409.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// Refused for a policy reason distinct from bad credentials, e.g. a
+    /// capacity gate declining to auto-provision a new user. The payload is
+    /// a caller-facing reason code, never raw internal detail (the same
+    /// convention as `Conflict`).
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     /// A backend/database failure — must surface as 500, NEVER as 401. Previously
     /// these were coerced to `InvalidToken(e.to_string())`, so a DB outage looked
     /// like an auth failure (and leaked the raw error).
@@ -509,6 +520,15 @@ impl AuthService for SimpleJwtAuth {
         _username: &str,
         _verified_email: Option<&str>,
     ) -> Result<LoginResult, AuthError> {
+        Err(AuthError::Unsupported)
+    }
+
+    async fn would_create_user(
+        &self,
+        _provider: &str,
+        _provider_id: &str,
+        _verified_email: Option<&str>,
+    ) -> Result<bool, AuthError> {
         Err(AuthError::Unsupported)
     }
 

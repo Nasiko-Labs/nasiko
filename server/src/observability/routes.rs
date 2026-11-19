@@ -106,6 +106,26 @@ pub(super) async fn agent_name_fully_accessible(
     true
 }
 
+/// Whether no one else has, or had, an agent by any name the caller's live agents bear. Spend rows
+/// are matched by agent name, and names are unique per owner only, so a "my agents" read that
+/// counts every caller's calls is safe only while this holds.
+///
+/// Deleted agents count: spend rows are keyed by agent name and outlive the agent.
+pub(super) async fn agent_names_owned_by_caller(state: &AppState, claims: &Claims) -> bool {
+    let Ok(caller_id) = claims.user_uuid() else {
+        return false;
+    };
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM agents mine JOIN agents other ON other.name = mine.name \
+         WHERE mine.owner_id = $1 AND mine.deleted_at IS NULL \
+           AND other.owner_id IS DISTINCT FROM $1)",
+    )
+    .bind(caller_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Public orchestrator factories
 // ---------------------------------------------------------------------------
@@ -133,6 +153,7 @@ pub fn protected_router(state: AppState) -> Router<AppState> {
     let finops_routes = Router::new()
         .route("/finops/dashboard", get(handler::get_finops_dashboard))
         .route("/finops/savings", get(handler::get_finops_savings))
+        .route("/finops/model-routing", get(handler::get_model_routing))
         .route("/finops/context-savings", get(handler::get_context_savings))
         .route(
             "/finops/context-savings/agents",
@@ -165,9 +186,19 @@ pub fn protected_router(state: AppState) -> Router<AppState> {
         .route("/session/list", get(handler::get_all_sessions))
         .route("/session/ensure", post(handler::ensure_session))
         .route("/session/{session_id}", get(handler::get_session_details))
+        .route(
+            "/session/{session_id}/tool-calls",
+            get(handler::get_session_tool_calls),
+        )
+        .route(
+            "/session/{session_id}/turns",
+            get(handler::get_session_turns),
+        )
         .route("/trace/{trace_id}", get(handler::get_trace_details))
         .route("/span/{trace_id}/{span_id}", get(handler::get_span_details))
         .route("/agent/{agent_id}/stats", get(handler::get_agent_stats))
+        // Superuser-only: one locked tiering run now (local/live lakehouse testing).
+        .route("/lakehouse/tier", post(handler::trigger_tiering))
         // Coding-harness usage (H-1). Any signed-in caller, narrowed inside the
         // handler: OSS answers only the caller's own level.
         .route(
@@ -444,16 +475,19 @@ struct Metrics {
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let agents_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-
-    let agents_running: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE status = 'running'")
+    // A deleted agent's row stays for history; it is not an agent any more.
+    let agents_total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE deleted_at IS NULL")
             .fetch_one(&state.db)
             .await
             .unwrap_or(0);
+
+    let agents_running: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agents WHERE status = 'running' AND deleted_at IS NULL",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
 
     let containers_total = state
         .runtime
@@ -484,10 +518,13 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         .await
         .unwrap_or(0);
 
-    let token_usage_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM token_usage")
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
+    let token_usage_total: i64 = sqlx::query_scalar(
+        // Hot trace_usage rows plus tiered trace_usage_daily rows.
+        "SELECT COALESCE(SUM(traces), 0)::bigint FROM trace_spend",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
 
     Json(Metrics {
         agents_total,
@@ -512,7 +549,7 @@ struct ReadinessCheck {
 async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
     let pg_ok = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
 
-    let redis_ok = match state.redis.get_multiplexed_async_connection().await {
+    let redis_ok = match state.redis.connection().await {
         Ok(mut conn) => redis::cmd("PING")
             .query_async::<String>(&mut conn)
             .await
