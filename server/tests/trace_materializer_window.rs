@@ -339,3 +339,47 @@ async fn a_unique_name_still_resolves_without_a_uuid() {
     };
     assert_eq!(materialize_row(&server.db, row).await, Some(agent));
 }
+
+/// An agent deleted and created again under its old name: the name is unique
+/// among live agents again and now names the new agent. A rescan of a call the
+/// router booked to the old agent must keep it there, not move its spend to the
+/// agent that took the name.
+#[tokio::test]
+#[serial]
+async fn a_rescan_keeps_the_agent_id_already_on_the_row() {
+    let server = common::TestServer::start().await;
+    let name = format!("reborn-{}", Uuid::new_v4().simple());
+    let owner = insert_user(&server.db, &format!("owner-{}", Uuid::new_v4().simple())).await;
+    let deleted = insert_agent(&server.db, &name, owner).await;
+    sqlx::query("UPDATE agents SET deleted_at = now() WHERE id = $1")
+        .bind(deleted)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let successor = insert_agent(&server.db, &name, owner).await;
+
+    let trace_id = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO trace_usage (trace_id, agent_name, agent_id, model, provider,
+                                  input_tokens, output_tokens, cost_usd, started_at)
+         VALUES ($1, $2, $3, 'gpt-4o', 'openai', 100, 10, 0.01, now() - interval '2 minutes')",
+    )
+    .bind(&trace_id)
+    .bind(&name)
+    .bind(deleted)
+    .execute(&server.db)
+    .await
+    .unwrap();
+
+    let rescanned = TraceUsageRow {
+        agent_name: name,
+        ..usage(&trace_id, 120)
+    };
+    let booked = materialize_row(&server.db, rescanned).await;
+    assert_ne!(
+        booked,
+        Some(successor),
+        "the rescan moved the spend to the new agent"
+    );
+    assert_eq!(booked, Some(deleted));
+}

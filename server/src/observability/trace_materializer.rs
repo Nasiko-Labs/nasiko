@@ -543,7 +543,12 @@ pub async fn write_usage_row(
                    -- and adds the own-key remainder once Tempo has seen more.
                    source = CASE WHEN EXCLUDED.source = 'agent' THEN trace_usage.source ELSE EXCLUDED.source END,
                    session_id = COALESCE(EXCLUDED.session_id, trace_usage.session_id),
-                   agent_id = COALESCE(EXCLUDED.agent_id, trace_usage.agent_id),
+                   -- An id already on the row came from the router, which saw the
+                   -- agent's own credential, or from an earlier pass; a later pass
+                   -- only fills a row that has none. Resolving a name again can
+                   -- name a different agent once the original is deleted and
+                   -- another takes its name.
+                   agent_id = COALESCE(trace_usage.agent_id, EXCLUDED.agent_id),
                    user_id = COALESCE(EXCLUDED.user_id, trace_usage.user_id),
                    model = CASE WHEN trace_usage.priced_by = 'router' THEN trace_usage.model ELSE EXCLUDED.model END,
                    provider = CASE WHEN trace_usage.priced_by = 'router' THEN trace_usage.provider ELSE EXCLUDED.provider END,
