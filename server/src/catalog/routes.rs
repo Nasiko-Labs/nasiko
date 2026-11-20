@@ -605,12 +605,14 @@ fn default_limit() -> i64 {
 }
 
 /// The response header carrying how many agents a listing matches across all its pages. The
-/// body stays a bare array, which every client already reads; a page shorter than `limit` is
-/// still the last one, and the header lets a client tell how many there are without paging.
+/// conventions put a list's `total_count` in its envelope (`oss/docs/API_CONVENTIONS.md`,
+/// section 1); this list predates the envelope and its body stays the bare array every client
+/// reads, so the count rides a header instead. A page shorter than `limit` is still the last one.
 pub const TOTAL_COUNT_HEADER: &str = "x-total-count";
 
-/// `response` with [`TOTAL_COUNT_HEADER`] set to `total`: the full filtered count, never the
-/// size of the page (`oss/docs/API_CONVENTIONS.md`, section 1).
+/// `response` with [`TOTAL_COUNT_HEADER`] set to `total`: the full filtered count, never the size
+/// of the page. Counted by its own statement, so a write between the two can leave it one off the
+/// rows; a client pages by short page, not by the total.
 pub fn with_total_count(mut response: Response, total: i64) -> Response {
     response.headers_mut().insert(
         axum::http::HeaderName::from_static(TOTAL_COUNT_HEADER),
@@ -656,24 +658,22 @@ pub(crate) async fn list(
     let page_sql = format!("SELECT * {filter} ORDER BY created_at DESC LIMIT $5 OFFSET $6");
     let count_sql = format!("SELECT count(*) {filter}");
 
-    let agents = sqlx::query_as::<_, Agent>(&page_sql)
+    let page = sqlx::query_as::<_, Agent>(&page_sql)
         .bind(q.owner)
         .bind(&q.status)
         .bind(scope.user)
         .bind(&scope.org_granted)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&state.db)
-        .await;
+        .fetch_all(&state.db);
     let total = sqlx::query_scalar::<_, i64>(&count_sql)
         .bind(q.owner)
         .bind(&q.status)
         .bind(scope.user)
         .bind(&scope.org_granted)
-        .fetch_one(&state.db)
-        .await;
+        .fetch_one(&state.db);
 
-    match agents.and_then(|list| Ok((list, total?))) {
+    match tokio::try_join!(page, total) {
         Ok((mut list, total)) => {
             reconcile_running_status(&state, &mut list).await;
             with_total_count(Json(list).into_response(), total)
