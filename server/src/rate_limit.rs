@@ -93,6 +93,15 @@ impl RateLimiter {
             Err(self.window - elapsed)
         }
     }
+
+    /// Drops every key whose window has closed; its next request starts a fresh one anyway. For
+    /// a limiter keyed on names a caller chooses, which would otherwise keep one entry per name
+    /// for the life of the process.
+    fn forget_closed_windows(&self) {
+        let now = Instant::now();
+        self.buckets
+            .retain(|_, (started, _)| now.duration_since(*started) <= self.window);
+    }
 }
 
 /// A 429 that says how long until the caller's window resets.
@@ -132,15 +141,19 @@ pub async fn limit_by_user(
 /// How many sign-ins one account may attempt per window ([`SignInLimiter`]).
 pub const SIGN_INS_PER_ACCOUNT: u32 = 30;
 
-/// How many sign-ins the whole server takes per window ([`SignInLimiter`]): bounds the bcrypt
-/// (cost 12) CPU a caller can burn by naming a new account on every attempt.
-pub const SIGN_INS_OVERALL: u32 = 120;
+/// How many sign-ins the whole server takes per window ([`SignInLimiter`]): a backstop against a
+/// flood of lookups from a caller naming a new account on every attempt. Kept high, because any
+/// caller can fill it and refuse everyone: an unknown name costs no bcrypt (the lookup fails
+/// first), and a real account locks after a few failures, so the bcrypt (cost 12) CPU is bounded
+/// per account by the lockout, not by this.
+pub const SIGN_INS_OVERALL: u32 = 600;
 
 /// The largest sign-in body read for its account name; a credential pair is far smaller.
 const SIGN_IN_BODY_LIMIT: usize = 64 * 1024;
 
-/// The bucket of a sign-in that names no account (an assertion exchange, a malformed body).
-const UNNAMED_SIGN_IN: &str = "-";
+/// The longest account name a bucket is keyed on; a longer name is cut to it, so a caller cannot
+/// make the limiter hold a large key per request.
+const SIGN_IN_ACCOUNT_MAX_CHARS: usize = 256;
 
 /// The sign-in limit: each account named in a sign-in (`username` or `access_key`) has its own
 /// budget, under one ceiling for the whole server. One shared bucket let one caller's burst, or
@@ -151,6 +164,8 @@ const UNNAMED_SIGN_IN: &str = "-";
 pub struct SignInLimiter {
     per_account: RateLimiter,
     overall: RateLimiter,
+    /// When `per_account` last dropped its closed windows (once a window at most).
+    last_forget: Arc<std::sync::Mutex<Instant>>,
 }
 
 impl SignInLimiter {
@@ -158,6 +173,7 @@ impl SignInLimiter {
         Self {
             per_account: RateLimiter::new(per_account, window),
             overall: RateLimiter::new(overall, window),
+            last_forget: Arc::new(std::sync::Mutex::new(Instant::now())),
         }
     }
 
@@ -174,19 +190,44 @@ impl SignInLimiter {
     /// account's own budget is checked first, so one account over it spends nothing of the
     /// ceiling.
     fn check(&self, account: &str) -> Result<(), Duration> {
+        self.forget_closed_windows();
         self.per_account.check(account)?;
         self.overall.check("overall")
+    }
+
+    /// Every sign-in names its own account, so without this the per-account map would keep one
+    /// entry for every name ever tried.
+    fn forget_closed_windows(&self) {
+        let Ok(mut last) = self.last_forget.try_lock() else {
+            return;
+        };
+        if last.elapsed() > self.per_account.window {
+            self.per_account.forget_closed_windows();
+            *last = Instant::now();
+        }
     }
 }
 
 /// The account a sign-in body names, case-folded so spelling an account differently does not
-/// buy it another budget. `None` when the body names none.
+/// buy it another budget. `None` when the body names none. Picks the field the login handler
+/// authenticates: `username` when it comes with a `password`, else `access_key` when it comes
+/// with an `access_secret` (`LoginRequest`'s untagged order), so a body cannot name one account
+/// to the limiter and sign in as another.
 fn sign_in_account(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    ["username", "access_key"]
-        .iter()
-        .find_map(|field| value.get(field)?.as_str())
-        .map(|name| name.trim().to_lowercase())
+    let paired = |name: &str, secret: &str| {
+        value.get(secret)?.as_str()?;
+        value.get(name)?.as_str()
+    };
+    paired("username", "password")
+        .or_else(|| paired("access_key", "access_secret"))
+        .map(|name| {
+            name.trim()
+                .to_lowercase()
+                .chars()
+                .take(SIGN_IN_ACCOUNT_MAX_CHARS)
+                .collect::<String>()
+        })
         .filter(|name| !name.is_empty())
 }
 
@@ -201,8 +242,10 @@ pub async fn limit_sign_ins(
     let Ok(bytes) = axum::body::to_bytes(body, SIGN_IN_BODY_LIMIT).await else {
         return (StatusCode::PAYLOAD_TOO_LARGE, "sign-in body too large").into_response();
     };
-    let account = sign_in_account(&bytes);
-    match limiter.check(account.as_deref().unwrap_or(UNNAMED_SIGN_IN)) {
+    // A sign-in naming no account (an assertion exchange, a malformed body) shares its route's
+    // bucket, so malformed logins cannot spend the assertion exchanges' budget.
+    let account = sign_in_account(&bytes).unwrap_or_else(|| format!("-{}", parts.uri.path()));
+    match limiter.check(&account) {
         Ok(()) => {
             next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
                 .await
@@ -349,7 +392,23 @@ mod tests {
             Some("ak1")
         );
         assert_eq!(named(serde_json::json!({"assertion": "jwt"})), None);
-        assert_eq!(named(serde_json::json!({"username": "  "})), None);
+        assert_eq!(
+            named(serde_json::json!({"username": "  ", "password": "x"})),
+            None
+        );
+        assert_eq!(
+            named(serde_json::json!({
+                "username": "decoy", "access_key": "AK1", "access_secret": "x"
+            }))
+            .as_deref(),
+            Some("ak1"),
+            "the handler signs in with the access key when the username has no password"
+        );
+        assert_eq!(
+            named(serde_json::json!({"username": "a".repeat(10_000), "password": "x"}))
+                .map(|name| name.len()),
+            Some(SIGN_IN_ACCOUNT_MAX_CHARS)
+        );
         assert_eq!(sign_in_account(b"not json"), None);
     }
 
@@ -364,6 +423,21 @@ mod tests {
         assert!(
             limiter.check("carol").is_err(),
             "the ceiling counts every account: alice's two and bob's one"
+        );
+    }
+
+    #[test]
+    fn closed_sign_in_windows_are_forgotten() {
+        let limiter = SignInLimiter::new(5, 1000, Duration::from_millis(10));
+        for name in ["a", "b", "c"] {
+            assert_eq!(limiter.check(name), Ok(()));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(limiter.check("d"), Ok(()));
+        assert_eq!(
+            limiter.per_account.buckets.len(),
+            1,
+            "only d's window is open"
         );
     }
 
