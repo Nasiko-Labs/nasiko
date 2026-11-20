@@ -20,11 +20,17 @@ pub async fn run_prompt(
     root: &Path,
     prompt: &str,
 ) -> anyhow::Result<mpsc::Receiver<OrchestratorEvent>> {
-    let ws = Workspace::new(root).map_err(|e| anyhow::anyhow!("workspace {}: {e}", root.display()))?;
-    let tools: Vec<Arc<dyn ToolDyn>> = builtin_tools_with_policy(ws, ToolPolicy { read_only: cfg.read_only })
-        .into_iter()
-        .map(Arc::from)
-        .collect();
+    let ws =
+        Workspace::new(root).map_err(|e| anyhow::anyhow!("workspace {}: {e}", root.display()))?;
+    let tools: Vec<Arc<dyn ToolDyn>> = builtin_tools_with_policy(
+        ws,
+        ToolPolicy {
+            read_only: cfg.read_only,
+        },
+    )
+    .into_iter()
+    .map(Arc::from)
+    .collect();
     let oc = OrchestratorConfig {
         model: cfg.model.clone(),
         base_url: cfg.base_url.clone(),
@@ -33,7 +39,10 @@ pub async fn run_prompt(
         preamble: Some(PREAMBLE.to_string()),
         ..Default::default()
     };
-    let mut orch = Orchestrator::new(oc, RegistrySource::Static(cfg.agents.clone())).with_extra_tools(tools);
-    orch.init().await.map_err(|e| anyhow::anyhow!("orchestrator init: {e}"))?;
+    let mut orch =
+        Orchestrator::new(oc, RegistrySource::Static(cfg.agents.clone())).with_extra_tools(tools);
+    orch.init()
+        .await
+        .map_err(|e| anyhow::anyhow!("orchestrator init: {e}"))?;
     Ok(orch.run_stream(prompt, Vec::new()))
 }

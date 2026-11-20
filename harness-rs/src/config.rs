@@ -25,14 +25,21 @@ fn truthy(v: &str) -> bool {
 
 impl HarnessConfig {
     pub fn from_map(env: &HashMap<String, String>) -> anyhow::Result<Self> {
-        let get = |k: &str| env.get(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let get = |k: &str| {
+            env.get(k)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         let agents = match get("NASIKO_HARNESS_AGENTS") {
-            Some(j) => serde_json::from_str(&j)
-                .map_err(|e| anyhow::anyhow!("NASIKO_HARNESS_AGENTS is not valid JSON agent list: {e}"))?,
+            Some(j) => serde_json::from_str(&j).map_err(|e| {
+                anyhow::anyhow!("NASIKO_HARNESS_AGENTS is not valid JSON agent list: {e}")
+            })?,
             None => Vec::new(),
         };
         let max_turns = match get("NASIKO_HARNESS_MAX_TURNS") {
-            Some(v) => v.parse().map_err(|e| anyhow::anyhow!("NASIKO_HARNESS_MAX_TURNS: {e}"))?,
+            Some(v) => v
+                .parse()
+                .map_err(|e| anyhow::anyhow!("NASIKO_HARNESS_MAX_TURNS: {e}"))?,
             None => DEFAULT_MAX_TURNS,
         };
         Ok(Self {
@@ -56,7 +63,9 @@ mod tests {
     use super::*;
 
     fn m(p: &[(&str, &str)]) -> HashMap<String, String> {
-        p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]

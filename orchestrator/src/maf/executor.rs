@@ -628,14 +628,88 @@ async fn run_maf_inner(
     // `done` and never re-run (agent calls are not idempotent). Each step sees
     // only its dependencies' results, and persists only its own row
     // (`persist_step`), so concurrent steps never overwrite each other.
-    let dag = StepDag::from_depends_on(maf_def.steps.iter().map(|s| s.ext.get("depends_on")))
-        .map_err(|e| RunError::from(e.to_string()))?;
-    let done: Vec<bool> = step_results.iter().map(|s| s.status == "success").collect();
+    let (step_results, added, stopped) = drive_steps(
+        client,
+        db,
+        flow_guard,
+        agent_calls,
+        targets,
+        execution_id,
+        user_id,
+        maf_def,
+        &step_plans,
+        step_results,
+        llm,
+        outbound_prefix.as_deref(),
+        clock,
+    )
+    .await?;
+    total_tokens += added;
+    if let Some(early) = stopped {
+        return Ok(early);
+    }
+
+    finish_run(
+        db,
+        execution_id,
+        user_id,
+        step_results,
+        total_tokens,
+        total_cost,
+        &output_generation,
+        llm,
+        outbound,
+        outbound_prefix.as_deref(),
+    )
+    .await
+}
+
+/// Done flags for `drive`: a step already `success` (earlier attempt, or finished before a HITL
+/// pause) is never re-run.
+pub fn done_flags(step_results: &[StepResult]) -> Vec<bool> {
+    step_results.iter().map(|s| s.status == "success").collect()
+}
+
+/// Builds the step DAG from each step's `depends_on`.
+pub fn step_dag(maf_def: &MafDefinition) -> Result<StepDag, RunError> {
+    StepDag::from_depends_on(maf_def.steps.iter().map(|s| s.ext.get("depends_on")))
+        .map_err(|e| RunError::from(e.to_string()))
+}
+
+/// Shared parallel driver for `run_maf_inner` and `run_maf_from`: runs every not-yet-`success`
+/// step of `maf_def` as a DAG, capped by `NASIKO_FLOW_MAX_FAN_OUT`. Returns the updated results,
+/// tokens added, and `Some(outcome)` when a step paused for a human (caller returns it as-is).
+#[allow(clippy::too_many_arguments)]
+pub async fn drive_steps(
+    client: &reqwest::Client,
+    db: &PgPool,
+    flow_guard: &Arc<FlowGuard>,
+    agent_calls: &Arc<dyn AgentCallMeter>,
+    targets: &dyn AgentTargetResolver,
+    execution_id: Uuid,
+    user_id: Uuid,
+    maf_def: &MafDefinition,
+    step_plans: &[StepPlan],
+    step_results: Vec<StepResult>,
+    llm: &LlmClient,
+    prefix: Option<&str>,
+    clock: AgentClock,
+) -> Result<(Vec<StepResult>, i64, Option<StepOutcome>), RunError> {
+    let dag = step_dag(maf_def)?;
+    if step_results.len() != dag.len() || step_plans.len() != dag.len() {
+        return Err(format!(
+            "step count mismatch: {} steps, {} results, {} plans",
+            dag.len(),
+            step_results.len(),
+            step_plans.len()
+        )
+        .into());
+    }
+    let done = done_flags(&step_results);
     let shared = std::sync::Mutex::new(step_results);
     let added_tokens = std::sync::atomic::AtomicI64::new(0);
     let (shared_ref, added_ref, dag_ref) = (&shared, &added_tokens, &dag);
-    let prefix = outbound_prefix.as_deref();
-    let plans_ref: &[StepPlan] = &step_plans;
+    let plans_ref: &[StepPlan] = step_plans;
     let outcome = drive(&dag, done, max_parallel_from_env(), move |i| {
         let (mut local, context) = {
             let all = shared_ref.lock().expect("step results lock");
@@ -679,30 +753,18 @@ async fn run_maf_inner(
     })
     .await;
     let step_results = shared.into_inner().expect("step results lock");
-    total_tokens += added_tokens.into_inner();
+    let added = added_tokens.into_inner();
     match outcome {
-        DriveOutcome::Completed => {}
+        DriveOutcome::Completed => Ok((step_results, added, None)),
         DriveOutcome::Stopped {
             reason: Ok(paused), ..
-        } => {
-            return Ok(StepOutcome::AwaitingHuman(paused));
-        }
-        DriveOutcome::Stopped { reason: Err(e), .. } => return Err(e),
+        } => Ok((
+            step_results,
+            added,
+            Some(StepOutcome::AwaitingHuman(paused)),
+        )),
+        DriveOutcome::Stopped { reason: Err(e), .. } => Err(e),
     }
-
-    finish_run(
-        db,
-        execution_id,
-        user_id,
-        step_results,
-        total_tokens,
-        total_cost,
-        &output_generation,
-        llm,
-        outbound,
-        outbound_prefix.as_deref(),
-    )
-    .await
 }
 
 /// Registers a run as a platform session (a `chat_sessions` row keyed by the execution id).
@@ -829,7 +891,13 @@ pub async fn run_maf_from(
         })
         .collect();
 
-    let context = build_context(&step_results[..resume_index]);
+    // Same scoping as `drive_steps`: the resumed step sees only its declared dependencies.
+    let dag = step_dag(maf_def)?;
+    let deps: Vec<StepResult> = scoped(&dag, resume_index, &step_results)
+        .into_iter()
+        .cloned()
+        .collect();
+    let context = build_context(&deps);
     match continue_paused_step(
         client,
         db,
@@ -857,39 +925,28 @@ pub async fn run_maf_from(
         StepLoopOutcome::Failed(e) => return Err(e),
     }
 
-    for i in (resume_index + 1)..maf_def.steps.len() {
-        // A parallel run may have finished later steps before this one paused.
-        if step_results[i].status == "success" {
-            continue;
-        }
-        let context = build_context(&step_results[..i]);
-        match execute_step(
-            client,
-            db,
-            flow_guard,
-            agent_calls,
-            targets,
-            execution_id,
-            user_id,
-            &maf_def.steps[i],
-            &plans[i],
-            &mut step_results,
-            i,
-            &context,
-            &mut total_tokens,
-            &mut total_cost,
-            llm,
-            outbound_prefix.as_deref(),
-            clock,
-        )
-        .await
-        {
-            StepLoopOutcome::Advance(_) => {}
-            StepLoopOutcome::AwaitingHuman(paused) => {
-                return Ok(StepOutcome::AwaitingHuman(paused));
-            }
-            StepLoopOutcome::Failed(e) => return Err(e),
-        }
+    // Same parallel path as a fresh run: every step already `success` (including the one just
+    // finished, and any siblings a parallel run completed before the pause) is `done`; the rest
+    // run as a DAG. Sibling steps that were still pending when the pause happened run here too.
+    let (step_results, added, stopped) = drive_steps(
+        client,
+        db,
+        flow_guard,
+        agent_calls,
+        targets,
+        execution_id,
+        user_id,
+        maf_def,
+        &plans,
+        step_results,
+        llm,
+        outbound_prefix.as_deref(),
+        clock,
+    )
+    .await?;
+    total_tokens += added;
+    if let Some(early) = stopped {
+        return Ok(early);
     }
 
     finish_run(
@@ -1728,7 +1785,7 @@ pub async fn persist_output_generation(db: &PgPool, execution_id: Uuid, output_g
 ///
 /// Returns zeroes on error — a missing figure must never fail a run, or turn
 /// a real failure into a different one.
-pub(super) async fn platform_spend(db: &PgPool, execution_id: Uuid) -> PlatformSpend {
+pub async fn platform_spend(db: &PgPool, execution_id: Uuid) -> PlatformSpend {
     /// `(step_index, tokens, cost_usd)` — step_index is NULL for run-level phases.
     type SpendRow = (Option<i32>, Option<i64>, Option<f64>);
 
@@ -1776,7 +1833,7 @@ pub(super) async fn platform_spend(db: &PgPool, execution_id: Uuid) -> PlatformS
 
 /// One execution's orchestration spend, split the way the platform recorded it.
 #[derive(Default)]
-pub(super) struct PlatformSpend {
+pub struct PlatformSpend {
     pub total_tokens: i64,
     pub total_cost_usd: f64,
     /// `step_index -> (tokens, cost_usd)`. Excludes run-level phases, so these

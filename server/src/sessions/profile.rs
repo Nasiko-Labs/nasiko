@@ -396,7 +396,10 @@ mod tests {
         let user = choice("openai", "gpt-4o", ModelSource::UserDefault);
         let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), false));
         assert!(profile.files.is_empty());
-        assert_eq!(profile.env["OPENAI_BASE_URL"], "https://cp.example/api/llm/v1");
+        assert_eq!(
+            profile.env["OPENAI_BASE_URL"],
+            "https://cp.example/api/llm/v1"
+        );
         assert_eq!(profile.env["NASIKO_HARNESS_MODEL"], "gpt-4o");
         assert_eq!(profile.env["NASIKO_HARNESS_READ_ONLY"], "0");
         let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), true));

@@ -26,7 +26,9 @@ pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let Ok(ft) = e.file_type() else { continue };
             let p = e.path();
@@ -65,7 +67,11 @@ tool_struct!(GrepTool);
 tool_struct!(BashTool);
 
 fn def(name: &str, description: &str, parameters: serde_json::Value) -> ToolDefinition {
-    ToolDefinition { name: name.into(), description: description.into(), parameters }
+    ToolDefinition {
+        name: name.into(),
+        description: description.into(),
+        parameters,
+    }
 }
 
 // ─── read_file ────────────────────────────────────────────────────────────────
@@ -99,7 +105,11 @@ impl Tool for ReadFileTool {
         let p = self.ws.resolve(&a.path)?;
         let bytes = tokio::fs::read(&p).await.map_err(|e| io_err(&p, e))?;
         let s = String::from_utf8_lossy(&bytes);
-        let out = number_lines(&s, a.offset.unwrap_or(1), a.limit.unwrap_or(DEFAULT_READ_LIMIT));
+        let out = number_lines(
+            &s,
+            a.offset.unwrap_or(1),
+            a.limit.unwrap_or(DEFAULT_READ_LIMIT),
+        );
         Ok(truncate_output(&out, OUTPUT_CAP))
     }
 }
@@ -130,10 +140,18 @@ impl Tool for WriteFileTool {
     async fn call(&self, a: Self::Args) -> Result<String, ToolError> {
         let p = self.ws.resolve(&a.path)?;
         if let Some(parent) = p.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| io_err(parent, e))?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| io_err(parent, e))?;
         }
-        tokio::fs::write(&p, &a.content).await.map_err(|e| io_err(&p, e))?;
-        Ok(format!("wrote {} bytes to {}", a.content.len(), self.ws.relative(&p)))
+        tokio::fs::write(&p, &a.content)
+            .await
+            .map_err(|e| io_err(&p, e))?;
+        Ok(format!(
+            "wrote {} bytes to {}",
+            a.content.len(),
+            self.ws.relative(&p)
+        ))
     }
 }
 
@@ -167,10 +185,16 @@ impl Tool for EditFileTool {
 
     async fn call(&self, a: Self::Args) -> Result<String, ToolError> {
         let p = self.ws.resolve(&a.path)?;
-        let content = tokio::fs::read_to_string(&p).await.map_err(|e| io_err(&p, e))?;
+        let content = tokio::fs::read_to_string(&p)
+            .await
+            .map_err(|e| io_err(&p, e))?;
         let (new, n) = apply_edit(&content, &a.old_string, &a.new_string, a.replace_all)?;
         tokio::fs::write(&p, new).await.map_err(|e| io_err(&p, e))?;
-        Ok(format!("edited {} ({n} replacement{})", self.ws.relative(&p), if n == 1 { "" } else { "s" }))
+        Ok(format!(
+            "edited {} ({n} replacement{})",
+            self.ws.relative(&p),
+            if n == 1 { "" } else { "s" }
+        ))
     }
 }
 
@@ -205,13 +229,21 @@ impl Tool for GlobTool {
             let hits: Vec<String> = walk_files(&base)
                 .into_iter()
                 .filter(|f| {
-                    let rel = f.strip_prefix(&base).unwrap_or(f).to_string_lossy().replace('\\', "/");
+                    let rel = f
+                        .strip_prefix(&base)
+                        .unwrap_or(f)
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     re.is_match(&rel)
                 })
                 .take(MAX_MATCHES)
                 .map(|f| ws.relative(&f))
                 .collect();
-            if hits.is_empty() { "no files matched".to_string() } else { truncate_output(&hits.join("\n"), OUTPUT_CAP) }
+            if hits.is_empty() {
+                "no files matched".to_string()
+            } else {
+                truncate_output(&hits.join("\n"), OUTPUT_CAP)
+            }
         })
         .await
         .map_err(|e| ToolError::Io(e.to_string()))
@@ -249,17 +281,30 @@ impl Tool for GrepTool {
         let filter = a.glob.as_deref().map(glob_to_regex).transpose()?;
         let ws = self.ws.clone();
         tokio::task::spawn_blocking(move || {
-            let files = if base.is_file() { vec![base.clone()] } else { walk_files(&base) };
+            let files = if base.is_file() {
+                vec![base.clone()]
+            } else {
+                walk_files(&base)
+            };
             let mut out = Vec::new();
             'files: for f in files {
                 if let Some(g) = &filter {
-                    let rel = f.strip_prefix(&base).unwrap_or(&f).to_string_lossy().replace('\\', "/");
-                    let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let rel = f
+                        .strip_prefix(&base)
+                        .unwrap_or(&f)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let name = f
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     if !g.is_match(&rel) && !g.is_match(&name) {
                         continue;
                     }
                 }
-                let Ok(bytes) = std::fs::read(&f) else { continue };
+                let Ok(bytes) = std::fs::read(&f) else {
+                    continue;
+                };
                 if bytes.contains(&0) {
                     continue; // binary
                 }
@@ -274,7 +319,11 @@ impl Tool for GrepTool {
                     }
                 }
             }
-            if out.is_empty() { "no matches".to_string() } else { truncate_output(&out.join("\n"), OUTPUT_CAP) }
+            if out.is_empty() {
+                "no matches".to_string()
+            } else {
+                truncate_output(&out.join("\n"), OUTPUT_CAP)
+            }
         })
         .await
         .map_err(|e| ToolError::Io(e.to_string()))
@@ -307,7 +356,10 @@ impl Tool for BashTool {
     }
 
     async fn call(&self, a: Self::Args) -> Result<String, ToolError> {
-        let secs = a.timeout_secs.unwrap_or(DEFAULT_BASH_TIMEOUT).clamp(1, MAX_BASH_TIMEOUT);
+        let secs = a
+            .timeout_secs
+            .unwrap_or(DEFAULT_BASH_TIMEOUT)
+            .clamp(1, MAX_BASH_TIMEOUT);
         let child = tokio::process::Command::new("bash")
             .arg("-c")
             .arg(&a.command)
@@ -322,7 +374,10 @@ impl Tool for BashTool {
             .await
             .map_err(|_| ToolError::Timeout(secs))?
             .map_err(|e| ToolError::Io(e.to_string()))?;
-        let code = out.status.code().map_or("signal".to_string(), |c| c.to_string());
+        let code = out
+            .status
+            .code()
+            .map_or("signal".to_string(), |c| c.to_string());
         let s = format!(
             "exit_code: {code}\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stdout),
@@ -347,7 +402,14 @@ mod tests {
         let (d, ws) = setup();
         std::fs::write(d.path().join("f.txt"), "a\nb\nc\n").unwrap();
         let t = ReadFileTool::new(ws);
-        let out = t.call(ReadFileArgs { path: "f.txt".into(), offset: Some(2), limit: Some(1) }).await.unwrap();
+        let out = t
+            .call(ReadFileArgs {
+                path: "f.txt".into(),
+                offset: Some(2),
+                limit: Some(1),
+            })
+            .await
+            .unwrap();
         assert_eq!(out, "     2\tb");
     }
 
@@ -355,9 +417,21 @@ mod tests {
     async fn read_file_rejects_escape_and_missing() {
         let (_d, ws) = setup();
         let t = ReadFileTool::new(ws);
-        let e = t.call(ReadFileArgs { path: "../x".into(), offset: None, limit: None }).await;
+        let e = t
+            .call(ReadFileArgs {
+                path: "../x".into(),
+                offset: None,
+                limit: None,
+            })
+            .await;
         assert!(matches!(e, Err(ToolError::OutsideWorkspace(_))));
-        let e = t.call(ReadFileArgs { path: "nope".into(), offset: None, limit: None }).await;
+        let e = t
+            .call(ReadFileArgs {
+                path: "nope".into(),
+                offset: None,
+                limit: None,
+            })
+            .await;
         assert!(matches!(e, Err(ToolError::Io(_))));
     }
 
@@ -366,7 +440,11 @@ mod tests {
         let (d, ws) = setup();
         std::fs::write(d.path().join("big"), "line\n".repeat(10_000)).unwrap();
         let out = ReadFileTool::new(ws)
-            .call(ReadFileArgs { path: "big".into(), offset: None, limit: Some(10_000) })
+            .call(ReadFileArgs {
+                path: "big".into(),
+                offset: None,
+                limit: Some(10_000),
+            })
             .await
             .unwrap();
         assert!(out.contains("truncated"));
@@ -376,17 +454,28 @@ mod tests {
     async fn write_file_creates_parents() {
         let (d, ws) = setup();
         let out = WriteFileTool::new(ws)
-            .call(WriteFileArgs { path: "a/b/c.txt".into(), content: "hey".into() })
+            .call(WriteFileArgs {
+                path: "a/b/c.txt".into(),
+                content: "hey".into(),
+            })
             .await
             .unwrap();
         assert!(out.contains("a/b/c.txt"));
-        assert_eq!(std::fs::read_to_string(d.path().join("a/b/c.txt")).unwrap(), "hey");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("a/b/c.txt")).unwrap(),
+            "hey"
+        );
     }
 
     #[tokio::test]
     async fn write_file_rejects_absolute_outside() {
         let (_d, ws) = setup();
-        let e = WriteFileTool::new(ws).call(WriteFileArgs { path: "/tmp/evil".into(), content: "x".into() }).await;
+        let e = WriteFileTool::new(ws)
+            .call(WriteFileArgs {
+                path: "/tmp/evil".into(),
+                content: "x".into(),
+            })
+            .await;
         assert!(matches!(e, Err(ToolError::OutsideWorkspace(_))));
     }
 
@@ -404,10 +493,16 @@ mod tests {
         assert!(t.call(args("x", "z", false)).await.is_err());
         assert!(t.call(args("q", "z", false)).await.is_err());
         t.call(args("y", "Y", false)).await.unwrap();
-        assert_eq!(std::fs::read_to_string(d.path().join("f")).unwrap(), "x Y x");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("f")).unwrap(),
+            "x Y x"
+        );
         let out = t.call(args("x", "z", true)).await.unwrap();
         assert!(out.contains("2 replacements"));
-        assert_eq!(std::fs::read_to_string(d.path().join("f")).unwrap(), "z Y z");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("f")).unwrap(),
+            "z Y z"
+        );
     }
 
     #[tokio::test]
@@ -420,11 +515,29 @@ mod tests {
         std::fs::write(d.path().join("c.md"), "").unwrap();
         std::fs::write(d.path().join(".git/x.rs"), "").unwrap();
         let t = GlobTool::new(ws);
-        let out = t.call(GlobArgs { pattern: "**/*.rs".into(), path: None }).await.unwrap();
+        let out = t
+            .call(GlobArgs {
+                pattern: "**/*.rs".into(),
+                path: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(out, "b.rs\nsrc/m/a.rs");
-        let out = t.call(GlobArgs { pattern: "*.rs".into(), path: Some("src/m".into()) }).await.unwrap();
+        let out = t
+            .call(GlobArgs {
+                pattern: "*.rs".into(),
+                path: Some("src/m".into()),
+            })
+            .await
+            .unwrap();
         assert_eq!(out, "src/m/a.rs");
-        let out = t.call(GlobArgs { pattern: "*.zz".into(), path: None }).await.unwrap();
+        let out = t
+            .call(GlobArgs {
+                pattern: "*.zz".into(),
+                path: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(out, "no files matched");
     }
 
@@ -436,20 +549,56 @@ mod tests {
         std::fs::write(d.path().join("b.md"), "fn in markdown\n").unwrap();
         std::fs::write(d.path().join("bin"), b"fn\0").unwrap();
         let t = GrepTool::new(ws);
-        let out = t.call(GrepArgs { pattern: "^fn".into(), path: None, glob: None }).await.unwrap();
+        let out = t
+            .call(GrepArgs {
+                pattern: "^fn".into(),
+                path: None,
+                glob: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(out, "b.md:1:fn in markdown\ns/a.rs:1:fn main() {}");
-        let out = t.call(GrepArgs { pattern: "fn".into(), path: None, glob: Some("*.rs".into()) }).await.unwrap();
+        let out = t
+            .call(GrepArgs {
+                pattern: "fn".into(),
+                path: None,
+                glob: Some("*.rs".into()),
+            })
+            .await
+            .unwrap();
         assert_eq!(out, "s/a.rs:1:fn main() {}");
-        let out = t.call(GrepArgs { pattern: "let".into(), path: Some("s/a.rs".into()), glob: None }).await.unwrap();
+        let out = t
+            .call(GrepArgs {
+                pattern: "let".into(),
+                path: Some("s/a.rs".into()),
+                glob: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(out, "s/a.rs:2:let x = 1;");
-        assert!(t.call(GrepArgs { pattern: "(".into(), path: None, glob: None }).await.is_err());
+        assert!(
+            t.call(GrepArgs {
+                pattern: "(".into(),
+                path: None,
+                glob: None
+            })
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
     async fn grep_caps_matches() {
         let (d, ws) = setup();
         std::fs::write(d.path().join("f"), "m\n".repeat(MAX_MATCHES + 10)).unwrap();
-        let out = GrepTool::new(ws).call(GrepArgs { pattern: "m".into(), path: None, glob: None }).await.unwrap();
+        let out = GrepTool::new(ws)
+            .call(GrepArgs {
+                pattern: "m".into(),
+                path: None,
+                glob: None,
+            })
+            .await
+            .unwrap();
         assert!(out.ends_with(&format!("[... stopped at {MAX_MATCHES} matches]")));
     }
 
@@ -458,7 +607,10 @@ mod tests {
         let (d, ws) = setup();
         std::fs::write(d.path().join("marker"), "").unwrap();
         let out = BashTool::new(ws)
-            .call(BashArgs { command: "ls; echo err >&2; exit 3".into(), timeout_secs: None })
+            .call(BashArgs {
+                command: "ls; echo err >&2; exit 3".into(),
+                timeout_secs: None,
+            })
             .await
             .unwrap();
         assert!(out.starts_with("exit_code: 3"));
@@ -469,7 +621,12 @@ mod tests {
     #[tokio::test]
     async fn bash_times_out() {
         let (_d, ws) = setup();
-        let e = BashTool::new(ws).call(BashArgs { command: "sleep 5".into(), timeout_secs: Some(1) }).await;
+        let e = BashTool::new(ws)
+            .call(BashArgs {
+                command: "sleep 5".into(),
+                timeout_secs: Some(1),
+            })
+            .await;
         assert!(matches!(e, Err(ToolError::Timeout(1))));
     }
 
@@ -477,7 +634,10 @@ mod tests {
     async fn bash_caps_output() {
         let (_d, ws) = setup();
         let out = BashTool::new(ws)
-            .call(BashArgs { command: "yes | head -c 100000".into(), timeout_secs: None })
+            .call(BashArgs {
+                command: "yes | head -c 100000".into(),
+                timeout_secs: None,
+            })
             .await
             .unwrap();
         assert!(out.contains("truncated"));

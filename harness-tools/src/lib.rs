@@ -7,8 +7,8 @@ mod workspace;
 
 pub use text::{OUTPUT_CAP, apply_edit, glob_to_regex, number_lines, truncate_output};
 pub use tools::{
-    BashArgs, BashTool, EditFileArgs, EditFileTool, GlobArgs, GlobTool, GrepArgs, GrepTool, ReadFileArgs,
-    ReadFileTool, WriteFileArgs, WriteFileTool, walk_files,
+    BashArgs, BashTool, EditFileArgs, EditFileTool, GlobArgs, GlobTool, GrepArgs, GrepTool,
+    ReadFileArgs, ReadFileTool, WriteFileArgs, WriteFileTool, walk_files,
 };
 pub use workspace::{Workspace, resolve_lexical};
 
@@ -45,7 +45,10 @@ pub fn builtin_tools(ws: Workspace) -> Vec<Box<dyn rig::tool::ToolDyn>> {
 }
 
 /// Built-in tools filtered by `policy`.
-pub fn builtin_tools_with_policy(ws: Workspace, policy: ToolPolicy) -> Vec<Box<dyn rig::tool::ToolDyn>> {
+pub fn builtin_tools_with_policy(
+    ws: Workspace,
+    policy: ToolPolicy,
+) -> Vec<Box<dyn rig::tool::ToolDyn>> {
     let mut v: Vec<Box<dyn rig::tool::ToolDyn>> = vec![
         Box::new(ReadFileTool::new(ws.clone())),
         Box::new(GlobTool::new(ws.clone())),
@@ -71,13 +74,26 @@ mod tests {
     fn full_policy_has_all_tools() {
         let d = tempfile::tempdir().unwrap();
         let n = names(&builtin_tools(Workspace::new(d.path()).unwrap()));
-        assert_eq!(n, ["read_file", "glob", "grep", "write_file", "edit_file", "bash"]);
+        assert_eq!(
+            n,
+            [
+                "read_file",
+                "glob",
+                "grep",
+                "write_file",
+                "edit_file",
+                "bash"
+            ]
+        );
     }
 
     #[test]
     fn read_only_policy_omits_mutating_tools() {
         let d = tempfile::tempdir().unwrap();
-        let n = names(&builtin_tools_with_policy(Workspace::new(d.path()).unwrap(), ToolPolicy::READ_ONLY));
+        let n = names(&builtin_tools_with_policy(
+            Workspace::new(d.path()).unwrap(),
+            ToolPolicy::READ_ONLY,
+        ));
         assert_eq!(n, ["read_file", "glob", "grep"]);
     }
 

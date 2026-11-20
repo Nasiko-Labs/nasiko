@@ -14,10 +14,14 @@ impl Workspace {
     /// Opens a workspace at `root`, which must be an existing directory. The root is
     /// canonicalized so symlink checks compare real paths.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, ToolError> {
-        let root = std::fs::canonicalize(root.as_ref())
-            .map_err(|e| ToolError::Io(format!("workspace root {}: {e}", root.as_ref().display())))?;
+        let root = std::fs::canonicalize(root.as_ref()).map_err(|e| {
+            ToolError::Io(format!("workspace root {}: {e}", root.as_ref().display()))
+        })?;
         if !root.is_dir() {
-            return Err(ToolError::Io(format!("workspace root {} is not a directory", root.display())));
+            return Err(ToolError::Io(format!(
+                "workspace root {} is not a directory",
+                root.display()
+            )));
         }
         Ok(Self { root })
     }
@@ -72,7 +76,11 @@ impl Workspace {
 /// the result leaves `root`. Does not touch the filesystem.
 pub fn resolve_lexical(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
     let p = Path::new(path);
-    let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    };
     let mut out = PathBuf::new();
     for c in joined.components() {
         match c {
@@ -98,7 +106,10 @@ mod tests {
     #[test]
     fn lexical_accepts_inside() {
         let r = Path::new("/ws");
-        assert_eq!(resolve_lexical(r, "a/b.txt").unwrap(), Path::new("/ws/a/b.txt"));
+        assert_eq!(
+            resolve_lexical(r, "a/b.txt").unwrap(),
+            Path::new("/ws/a/b.txt")
+        );
         assert_eq!(resolve_lexical(r, "a/../c").unwrap(), Path::new("/ws/c"));
         assert_eq!(resolve_lexical(r, "/ws/x").unwrap(), Path::new("/ws/x"));
         assert_eq!(resolve_lexical(r, ".").unwrap(), Path::new("/ws"));
@@ -129,8 +140,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), d.path().join("link")).unwrap();
         let ws = Workspace::new(d.path()).unwrap();
-        assert!(matches!(ws.resolve("link/f"), Err(ToolError::OutsideWorkspace(_))));
-        assert!(matches!(ws.resolve("link"), Err(ToolError::OutsideWorkspace(_))));
+        assert!(matches!(
+            ws.resolve("link/f"),
+            Err(ToolError::OutsideWorkspace(_))
+        ));
+        assert!(matches!(
+            ws.resolve("link"),
+            Err(ToolError::OutsideWorkspace(_))
+        ));
     }
 
     #[cfg(unix)]

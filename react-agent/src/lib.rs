@@ -24,4 +24,8 @@ pub use react_loop::{
     ApiKeySource, OrchestrationResult, Orchestrator, OrchestratorConfig, TurnTrace,
 };
 pub use registry::{AgentInfo, AgentRegistry, AgentSkill, RegistrySource};
+/// The tool seam `Orchestrator::with_extra_tools` takes, re-exported so callers need no direct
+/// `rig-core` dependency to implement one.
+pub use rig::completion::ToolDefinition;
+pub use rig::tool::{ToolDyn, ToolError};
 pub use tool::A2aTool;

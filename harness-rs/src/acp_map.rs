@@ -3,7 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use agent_client_protocol::schema::v1::{
-    ContentChunk, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    ContentChunk, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 use nasiko_react_agent::OrchestratorEvent;
 
@@ -41,13 +42,21 @@ pub struct AcpMapper {
 impl AcpMapper {
     pub fn map(&mut self, ev: &OrchestratorEvent) -> AcpStep {
         match ev {
-            OrchestratorEvent::Content { content } => {
-                AcpStep::Update(Box::new(SessionUpdate::AgentMessageChunk(ContentChunk::new(content.clone().into()))))
-            }
-            OrchestratorEvent::ToolCall { agent, message, turn, .. } => {
+            OrchestratorEvent::Content { content } => AcpStep::Update(Box::new(
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(content.clone().into())),
+            )),
+            OrchestratorEvent::ToolCall {
+                agent,
+                message,
+                turn,
+                ..
+            } => {
                 self.counter += 1;
                 let id = format!("{turn}-{}", self.counter);
-                self.pending.entry(agent.clone()).or_default().push_back(id.clone());
+                self.pending
+                    .entry(agent.clone())
+                    .or_default()
+                    .push_back(id.clone());
                 AcpStep::Update(Box::new(SessionUpdate::ToolCall(
                     ToolCall::new(id, agent.clone())
                         .kind(tool_kind(agent))
@@ -55,18 +64,34 @@ impl AcpMapper {
                         .raw_input(parse_json(message)),
                 )))
             }
-            OrchestratorEvent::ToolResult { agent, result, success, turn, .. } => {
-                let id = self.pending.get_mut(agent).and_then(|q| q.pop_front()).unwrap_or_else(|| {
-                    self.counter += 1;
-                    format!("{turn}-{}", self.counter)
-                });
-                let status = if *success { ToolCallStatus::Completed } else { ToolCallStatus::Failed };
-                AcpStep::Update(Box::new(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                    id,
-                    ToolCallUpdateFields::new()
-                        .status(status)
-                        .raw_output(serde_json::Value::String(result.clone())),
-                ))))
+            OrchestratorEvent::ToolResult {
+                agent,
+                result,
+                success,
+                turn,
+                ..
+            } => {
+                let id = self
+                    .pending
+                    .get_mut(agent)
+                    .and_then(|q| q.pop_front())
+                    .unwrap_or_else(|| {
+                        self.counter += 1;
+                        format!("{turn}-{}", self.counter)
+                    });
+                let status = if *success {
+                    ToolCallStatus::Completed
+                } else {
+                    ToolCallStatus::Failed
+                };
+                AcpStep::Update(Box::new(SessionUpdate::ToolCallUpdate(
+                    ToolCallUpdate::new(
+                        id,
+                        ToolCallUpdateFields::new()
+                            .status(status)
+                            .raw_output(serde_json::Value::String(result.clone())),
+                    ),
+                )))
             }
             OrchestratorEvent::Done { .. } => AcpStep::Done,
             OrchestratorEvent::Error { message } => AcpStep::Error(message.clone()),
@@ -88,8 +113,12 @@ mod tests {
             turn: 0,
             policy_score: None,
         });
-        let AcpStep::Update(b) = c else { panic!("{c:?}") };
-        let SessionUpdate::ToolCall(tc) = *b else { panic!() };
+        let AcpStep::Update(b) = c else {
+            panic!("{c:?}")
+        };
+        let SessionUpdate::ToolCall(tc) = *b else {
+            panic!()
+        };
         assert_eq!(tc.tool_call_id.0.as_ref(), "0-1");
         assert_eq!(tc.kind, ToolKind::Edit);
         assert_eq!(tc.raw_input, Some(serde_json::json!({"path":"a"})));
@@ -100,8 +129,12 @@ mod tests {
             turn: 0,
             duration_ms: 1,
         });
-        let AcpStep::Update(b) = r else { panic!("{r:?}") };
-        let SessionUpdate::ToolCallUpdate(u) = *b else { panic!() };
+        let AcpStep::Update(b) = r else {
+            panic!("{r:?}")
+        };
+        let SessionUpdate::ToolCallUpdate(u) = *b else {
+            panic!()
+        };
         assert_eq!(u.tool_call_id.0.as_ref(), "0-1");
         assert_eq!(u.fields.status, Some(ToolCallStatus::Failed));
     }
@@ -113,9 +146,25 @@ mod tests {
             m.map(&OrchestratorEvent::Content { content: "hi".into() }),
             AcpStep::Update(b) if matches!(*b, SessionUpdate::AgentMessageChunk(_))
         ));
-        assert!(matches!(m.map(&OrchestratorEvent::Done { turns: 1, context_compacted: false }), AcpStep::Done));
-        assert!(matches!(m.map(&OrchestratorEvent::Error { message: "x".into() }), AcpStep::Error(_)));
-        assert!(matches!(m.map(&OrchestratorEvent::Thinking { content: "t".into() }), AcpStep::Skip));
+        assert!(matches!(
+            m.map(&OrchestratorEvent::Done {
+                turns: 1,
+                context_compacted: false
+            }),
+            AcpStep::Done
+        ));
+        assert!(matches!(
+            m.map(&OrchestratorEvent::Error {
+                message: "x".into()
+            }),
+            AcpStep::Error(_)
+        ));
+        assert!(matches!(
+            m.map(&OrchestratorEvent::Thinking {
+                content: "t".into()
+            }),
+            AcpStep::Skip
+        ));
     }
 
     #[test]

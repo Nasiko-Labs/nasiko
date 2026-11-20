@@ -82,7 +82,11 @@ where
     }
 }
 
-/// Fan-out cap for one run: `NASIKO_FLOW_MAX_FAN_OUT`, defaulting to 8, never 0.
+/// Default fan-out cap; matches FlowGuard's `NASIKO_FLOW_MAX_FAN_OUT` default
+/// (`nasiko_flow::FlowConfig`, `nasiko_config`).
+pub const DEFAULT_MAX_PARALLEL: usize = 20;
+
+/// Fan-out cap for one run: `NASIKO_FLOW_MAX_FAN_OUT`, defaulting to [`DEFAULT_MAX_PARALLEL`], never 0.
 pub fn max_parallel_from_env() -> usize {
     parse_max_parallel(std::env::var("NASIKO_FLOW_MAX_FAN_OUT").ok().as_deref())
 }
@@ -90,7 +94,7 @@ pub fn max_parallel_from_env() -> usize {
 fn parse_max_parallel(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(8)
+        .unwrap_or(DEFAULT_MAX_PARALLEL)
 }
 
 /// Selects the results a step may see: only its declared dependencies.
@@ -246,9 +250,9 @@ mod tests {
 
     #[test]
     fn max_parallel_parsing() {
-        assert_eq!(parse_max_parallel(None), 8);
+        assert_eq!(parse_max_parallel(None), DEFAULT_MAX_PARALLEL);
         assert_eq!(parse_max_parallel(Some("4")), 4);
-        assert_eq!(parse_max_parallel(Some("0")), 8);
-        assert_eq!(parse_max_parallel(Some("x")), 8);
+        assert_eq!(parse_max_parallel(Some("0")), DEFAULT_MAX_PARALLEL);
+        assert_eq!(parse_max_parallel(Some("x")), DEFAULT_MAX_PARALLEL);
     }
 }

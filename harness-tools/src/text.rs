@@ -33,12 +33,19 @@ pub fn number_lines(content: &str, offset: usize, limit: usize) -> String {
 
 /// Replaces `old` with `new` in `content`. Without `replace_all`, `old` must occur exactly
 /// once. Returns the new content and the number of replacements.
-pub fn apply_edit(content: &str, old: &str, new: &str, replace_all: bool) -> Result<(String, usize), ToolError> {
+pub fn apply_edit(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, usize), ToolError> {
     if old.is_empty() {
         return Err(ToolError::Edit("old_string must not be empty".into()));
     }
     if old == new {
-        return Err(ToolError::Edit("old_string and new_string are identical".into()));
+        return Err(ToolError::Edit(
+            "old_string and new_string are identical".into(),
+        ));
     }
     let count = content.matches(old).count();
     match count {
@@ -123,18 +130,34 @@ mod tests {
 
     #[test]
     fn edit_unique() {
-        assert_eq!(apply_edit("foo bar", "bar", "baz", false).unwrap(), ("foo baz".into(), 1));
+        assert_eq!(
+            apply_edit("foo bar", "bar", "baz", false).unwrap(),
+            ("foo baz".into(), 1)
+        );
     }
 
     #[test]
     fn edit_not_found() {
-        assert!(apply_edit("foo", "x", "y", false).unwrap_err().to_string().contains("not found"));
+        assert!(
+            apply_edit("foo", "x", "y", false)
+                .unwrap_err()
+                .to_string()
+                .contains("not found")
+        );
     }
 
     #[test]
     fn edit_not_unique_unless_replace_all() {
-        assert!(apply_edit("a a", "a", "b", false).unwrap_err().to_string().contains("2 times"));
-        assert_eq!(apply_edit("a a", "a", "b", true).unwrap(), ("b b".into(), 2));
+        assert!(
+            apply_edit("a a", "a", "b", false)
+                .unwrap_err()
+                .to_string()
+                .contains("2 times")
+        );
+        assert_eq!(
+            apply_edit("a a", "a", "b", true).unwrap(),
+            ("b b".into(), 2)
+        );
     }
 
     #[test]
