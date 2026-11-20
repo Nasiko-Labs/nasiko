@@ -1,6 +1,6 @@
 # Platform harness images
 
-Coding-agent harnesses (OpenCode, Claude Code, Codex) speak ACP: newline-delimited JSON-RPC over
+Coding-agent harnesses (OpenCode, Claude Code, Codex, Nasiko's own `nasiko-harness`) speak ACP: newline-delimited JSON-RPC over
 stdio. Sandboxes are reached only over the network, so each image runs `harness-shim`
 (`harness-shim/`), which starts the harness's ACP command and exposes its stdio as a WebSocket.
 
@@ -77,7 +77,8 @@ On SIGTERM or SIGINT it stops every session the same way before exiting.
 No model, provider, endpoint or permission setting is baked in. The server renders those per
 session from the user's default LLM config and the HITL toggle (the *harness profile*,
 `server/src/sessions/profile.rs`): `OPENCODE_CONFIG_CONTENT` for OpenCode, `CODEX_HOME` plus
-a written `config.toml` for Codex, `ANTHROPIC_MODEL` for Claude Code. The images only pin the
+a written `config.toml` for Codex, `ANTHROPIC_MODEL` for Claude Code, `OPENAI_BASE_URL`/`NASIKO_HARNESS_MODEL`/`NASIKO_HARNESS_READ_ONLY`
+(`1` with HITL on) for the Nasiko harness. The images only pin the
 harness and turn off what an immutable, egress-restricted sandbox cannot do (self-update, catalog
 fetches).
 
@@ -103,5 +104,6 @@ The image names and tags the platform's harness catalog points at (`nasiko/harne
 placeholders: set `HARNESS_IMAGE_PREFIX`, or edit the catalog rows, to point at images you built
 and pushed.
 
-The recipe builds the static shim and supervisor, copies both into each image directory for the
-build (git-ignored), and tags `nasiko/harness-{opencode,claude-code,codex}:TAG`.
+The recipe builds the static shim, supervisor and `nasiko-harness`, copies the first two into each
+image directory (and `nasiko-harness` into `nasiko/`) for the build (git-ignored), and tags
+`nasiko/harness-{opencode,claude-code,codex,nasiko}:TAG`.

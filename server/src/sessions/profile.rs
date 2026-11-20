@@ -173,13 +173,14 @@ pub fn render(inputs: ProfileInputs<'_>) -> HarnessProfile {
         CodingAgentKind::OpenCode => opencode(inputs),
         CodingAgentKind::Codex => codex(inputs),
         CodingAgentKind::ClaudeCode => claude_code(inputs),
+        CodingAgentKind::Nasiko => nasiko(inputs),
     }
 }
 
 /// The provider dialect a harness speaks to the router, by the router's provider label.
 fn dialect(kind: CodingAgentKind) -> &'static str {
     match kind {
-        CodingAgentKind::OpenCode | CodingAgentKind::Codex => "openai",
+        CodingAgentKind::OpenCode | CodingAgentKind::Codex | CodingAgentKind::Nasiko => "openai",
         CodingAgentKind::ClaudeCode => "anthropic",
     }
 }
@@ -314,6 +315,26 @@ fn claude_code(inputs: ProfileInputs<'_>) -> HarnessProfile {
     }
 }
 
+/// Nasiko's harness: env only. `OPENAI_API_KEY` (the session token) comes from the base env;
+/// this pins the router endpoint and model, and turns on read-only mode when HITL is on.
+fn nasiko(inputs: ProfileInputs<'_>) -> HarnessProfile {
+    let mut env = HashMap::new();
+    if let Some(base_url) = router_v1(inputs.llm_base_url) {
+        env.insert("OPENAI_BASE_URL".to_owned(), base_url);
+    }
+    if let Some(model) = model_for(&inputs) {
+        env.insert("NASIKO_HARNESS_MODEL".to_owned(), model);
+    }
+    env.insert(
+        "NASIKO_HARNESS_READ_ONLY".to_owned(),
+        if inputs.hitl { "1" } else { "0" }.to_owned(),
+    );
+    HarnessProfile {
+        env,
+        files: Vec::new(),
+    }
+}
+
 /// A TOML basic string: quoted, with the characters TOML requires escaped.
 fn toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
@@ -368,6 +389,29 @@ mod tests {
 
     fn opencode_config(profile: &HarnessProfile) -> serde_json::Value {
         serde_json::from_str(&profile.env["OPENCODE_CONFIG_CONTENT"]).unwrap()
+    }
+
+    #[test]
+    fn nasiko_renders_router_model_and_read_only_env() {
+        let user = choice("openai", "gpt-4o", ModelSource::UserDefault);
+        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), false));
+        assert!(profile.files.is_empty());
+        assert_eq!(profile.env["OPENAI_BASE_URL"], "https://cp.example/api/llm/v1");
+        assert_eq!(profile.env["NASIKO_HARNESS_MODEL"], "gpt-4o");
+        assert_eq!(profile.env["NASIKO_HARNESS_READ_ONLY"], "0");
+        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), true));
+        assert_eq!(profile.env["NASIKO_HARNESS_READ_ONLY"], "1");
+    }
+
+    #[test]
+    fn nasiko_off_dialect_model_falls_back_to_platform_default() {
+        let user = choice("anthropic", "claude-sonnet-4-6", ModelSource::UserDefault);
+        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), false));
+        assert_eq!(profile.env["NASIKO_HARNESS_MODEL"], "gpt-4o-mini");
+        let plat = platform();
+        let mut i = inputs(CodingAgentKind::Nasiko, &user, &plat, false);
+        i.llm_base_url = "";
+        assert!(!render(i).env.contains_key("OPENAI_BASE_URL"));
     }
 
     #[test]
