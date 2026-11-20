@@ -22,6 +22,7 @@ use nasiko_runtime::RuntimeError;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::agent_wake::WakeRefusal;
 use crate::agent_wake::parked::WorkloadDeployer;
 use crate::state::AppState;
 
@@ -133,8 +134,8 @@ pub async fn deploy(
     Ok(Deployed { url, image })
 }
 
-/// How a deploy for the wake went: `Err` carries the message its caller is refused with.
-type DeployOutcome = Result<(), String>;
+/// How a deploy for the wake went: `Err` is the refusal its caller gets.
+type DeployOutcome = Result<(), WakeRefusal>;
 
 /// What a caller is told when its agent's workload could not be deployed; the cause is logged.
 const COULD_NOT_DEPLOY: &str = "the agent's workload could not be deployed";
@@ -161,14 +162,14 @@ pub fn deployer() -> (CatalogDeployer, DeployRequests) {
 
 #[async_trait]
 impl WorkloadDeployer for CatalogDeployer {
-    async fn deploy(&self, agent_id: Uuid) -> Result<(), String> {
+    async fn deploy(&self, agent_id: Uuid) -> Result<(), WakeRefusal> {
         let (reply, answer) = oneshot::channel();
         self.requests
             .send(DeployRequest { agent_id, reply })
-            .map_err(|_| "the deploy worker has stopped".to_owned())?;
-        answer
-            .await
-            .map_err(|_| "the deploy worker dropped the request".to_owned())?
+            .map_err(|_| WakeRefusal::Unavailable("the deploy worker has stopped".to_owned()))?;
+        answer.await.map_err(|_| {
+            WakeRefusal::Unavailable("the deploy worker dropped the request".to_owned())
+        })?
     }
 }
 
@@ -206,7 +207,7 @@ where
         tokio::spawn(async move {
             let outcome = deploying.await.unwrap_or_else(|e| {
                 tracing::error!(%agent_id, error = %e, "agent wake: the deploy of a parked agent's missing workload panicked");
-                Err(COULD_NOT_DEPLOY.to_owned())
+                Err(could_not_deploy())
             });
             let waiting = in_flight
                 .lock()
@@ -239,7 +240,11 @@ fn join_or_start(
 async fn deploy_missing_workload(state: &AppState, agent_id: Uuid) -> DeployOutcome {
     let agent = match load(&state.db, agent_id).await {
         Ok(Some(agent)) => agent,
-        Ok(None) => return Err("the agent no longer exists".to_owned()),
+        Ok(None) => {
+            return Err(WakeRefusal::Unavailable(
+                "the agent no longer exists".to_owned(),
+            ));
+        }
         Err(e) => return Err(logged(agent_id, &CatalogDeployError::Db(e))),
     };
     let deployed = deploy(state, &agent)
@@ -257,9 +262,19 @@ async fn deploy_missing_workload(state: &AppState, agent_id: Uuid) -> DeployOutc
     Ok(())
 }
 
-fn logged(agent_id: Uuid, e: &CatalogDeployError) -> String {
+/// The refusal for a failed deploy, its cause logged: a declined one keeps its reason, so the
+/// caller learns what the user can do about it.
+fn logged(agent_id: Uuid, e: &CatalogDeployError) -> WakeRefusal {
+    if let CatalogDeployError::Runtime(error @ RuntimeError::Declined { .. }) = e {
+        tracing::info!(%agent_id, %error, "agent wake: deploying a parked agent's missing workload was declined");
+        return WakeRefusal::from_runtime(error, COULD_NOT_DEPLOY);
+    }
     tracing::warn!(%agent_id, error = %e, "agent wake: could not deploy a parked agent's missing workload");
-    COULD_NOT_DEPLOY.to_owned()
+    could_not_deploy()
+}
+
+fn could_not_deploy() -> WakeRefusal {
+    WakeRefusal::Unavailable(COULD_NOT_DEPLOY.to_owned())
 }
 
 #[cfg(test)]
@@ -373,7 +388,7 @@ mod tests {
 
         assert_eq!(
             WorkloadDeployer::deploy(&deployer, agent).await,
-            Err(COULD_NOT_DEPLOY.to_owned())
+            Err(could_not_deploy())
         );
         assert_eq!(WorkloadDeployer::deploy(&deployer, agent).await, Ok(()));
 
@@ -416,6 +431,28 @@ mod tests {
         assert_eq!(
             agent(Some("nasiko/echo:1.0.0")).qualified_image("registry.example.com"),
             Some("registry.example.com/nasiko/echo:1.0.0".to_owned())
+        );
+    }
+
+    /// A legacy row with no workload is deployed on its wake; when a layer declines that deploy
+    /// (a limit does not allow it), the caller gets the reason, not the generic refusal.
+    #[test]
+    fn a_declined_deploy_keeps_its_reason() {
+        let declined = CatalogDeployError::Runtime(RuntimeError::Declined {
+            code: "limit_reached".into(),
+            message: "This workspace's limit does not allow this agent.".into(),
+        });
+
+        assert_eq!(
+            logged(Uuid::new_v4(), &declined),
+            WakeRefusal::Declined {
+                code: "limit_reached".into(),
+                message: "This workspace's limit does not allow this agent.".into(),
+            }
+        );
+        assert_eq!(
+            logged(Uuid::new_v4(), &CatalogDeployError::NoImage),
+            could_not_deploy()
         );
     }
 }
