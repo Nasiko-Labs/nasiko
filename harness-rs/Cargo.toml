@@ -1,0 +1,37 @@
+[package]
+name = "nasiko-harness"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nasiko-harness"
+path = "src/main.rs"
+
+[lib]
+name = "nasiko_harness"
+path = "src/lib.rs"
+
+[dependencies]
+nasiko-react-agent = { workspace = true }
+nasiko-harness-tools = { workspace = true }
+nasiko-types = { workspace = true }
+agent-client-protocol = { workspace = true }
+rig-core = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+futures = { workspace = true }
+async-stream = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+mockito = { workspace = true }
+tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }

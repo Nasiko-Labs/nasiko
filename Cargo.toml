@@ -14,6 +14,8 @@ members = [
     "react-agent",
     "acp-client",
     "harness-shim",
+    "harness-tools",
+    "harness-rs",
     "session-token",
     "orchestrator",
     "types",
@@ -64,6 +66,7 @@ nasiko-runtime = { path = "runtime", default-features = false }
 nasiko-react-agent = { path = "react-agent" }
 nasiko-acp-client = { path = "acp-client" }
 nasiko-harness-shim = { path = "harness-shim" }
+nasiko-harness-tools = { path = "harness-tools" }
 nasiko-session-token = { path = "session-token" }
 nasiko-orchestrator = { path = "orchestrator" }
 nasiko-types = { path = "types" }
