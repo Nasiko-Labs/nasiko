@@ -818,18 +818,17 @@ fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
     )
 }
 
-/// The `Retry-After` a call is told when waking its parked agent failed. The failed wake has
-/// scaled the workload back down, so the retry wakes it again; by then a queue of wakes has moved.
-const WAKE_REFUSED_RETRY_AFTER_SECS: u64 = 5;
-
-/// The answer when the agent could not be prepared (a parked agent that did not wake): the wake's
-/// own message, which carries no internal detail, and when to try again.
-fn wake_refusal(message: &str) -> Response {
+/// The answer when the agent could not be prepared (a parked agent that did not wake): the
+/// refusal's own message and code, which carry no internal detail, and when to try again if a
+/// retry can help. A declined start is a 503 too: the HTTP status says the agent is not serving,
+/// the body says why, and an edition that restates such refusals at its HTTP layer still sees the
+/// server error it looks for.
+fn wake_refusal(refused: &crate::agent_wake::WakeRefusal) -> Response {
     refusal(
         StatusCode::SERVICE_UNAVAILABLE,
-        message,
-        "agent_unavailable",
-        Some(WAKE_REFUSED_RETRY_AFTER_SECS),
+        refused.message(),
+        refused.code(),
+        refused.retry_after_secs(),
     )
 }
 
@@ -1921,6 +1920,7 @@ mod tests {
         wake_refusal,
     };
     use crate::agent_resolver::ResolveError;
+    use crate::agent_wake::WakeRefusal;
     use axum::http::{
         StatusCode,
         header::{CONTENT_TYPE, RETRY_AFTER},
@@ -1935,6 +1935,26 @@ mod tests {
         let gone = resolve_refusal(&ResolveError::NotFound);
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
         assert!(gone.headers().get(RETRY_AFTER).is_none());
+    }
+
+    /// A start a layer declined (a limit) says why, and no `Retry-After`: retrying does
+    /// not help until the user acts.
+    #[tokio::test]
+    async fn a_declined_wake_says_why_and_promises_no_retry() {
+        let refused = wake_refusal(&WakeRefusal::Declined {
+            code: "limit_reached".into(),
+            message: "This workspace cannot start more agents right now. Ask an admin to raise its limit.".into(),
+        });
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.headers().get(RETRY_AFTER).is_none());
+        assert_eq!(
+            json_body(refused).await,
+            serde_json::json!({
+                "error": "This workspace cannot start more agents right now. Ask an admin to raise its limit.",
+                "code": "limit_reached",
+            })
+        );
     }
 
     async fn json_body(response: axum::response::Response) -> serde_json::Value {
@@ -1962,7 +1982,9 @@ mod tests {
     /// budget) used to answer a bare 503: the caller could not tell why or when to retry.
     #[tokio::test]
     async fn a_refused_wake_says_why_and_when_to_try_again() {
-        let refused = wake_refusal("the agent did not start in time, try again shortly");
+        let refused = wake_refusal(&WakeRefusal::Unavailable(
+            "the agent did not start in time, try again shortly".into(),
+        ));
 
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[RETRY_AFTER], "5");

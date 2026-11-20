@@ -50,7 +50,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::{AgentWake, lock_agent};
+use super::{AgentWake, WakeRefusal, lock_agent};
 use crate::agents::deployments::record_newest_deployment_status;
 use crate::agents::utils::answers_http;
 
@@ -77,8 +77,9 @@ const NOT_STARTED_IN_TIME: &str = "the agent did not start in time, try again sh
 #[async_trait]
 pub trait WorkloadDeployer: Send + Sync {
     /// Returns once the runtime has accepted the deploy, not once the agent answers. An `Err`
-    /// carries the message the caller is refused with; the cause is logged where it happened.
-    async fn deploy(&self, agent_id: Uuid) -> Result<(), String>;
+    /// is the refusal the caller gets (a declined deploy keeps its reason); the cause of any other
+    /// failure is logged where it happened.
+    async fn deploy(&self, agent_id: Uuid) -> Result<(), WakeRefusal>;
 }
 
 /// What a wake works with, all received from the composition root.
@@ -126,7 +127,7 @@ impl ParkedAgentWake {
 
     /// The one read every forward pays. An unknown or deleted agent is not parked: the resolver
     /// answers for it.
-    async fn is_parked(&self, agent_id: Uuid) -> Result<bool, String> {
+    async fn is_parked(&self, agent_id: Uuid) -> Result<bool, WakeRefusal> {
         let row: Option<(String, String)> = sqlx::query_as(
             "SELECT status, workload_kind FROM agents WHERE id = $1 AND deleted_at IS NULL",
         )
@@ -151,7 +152,7 @@ impl ParkedAgentWake {
 
     /// Wakes the agent, or waits for the wake another caller in this process already started and
     /// then sees what it left.
-    async fn wake_once(&self, agent_id: Uuid, flow_id: Option<&str>) -> Result<(), String> {
+    async fn wake_once(&self, agent_id: Uuid, flow_id: Option<&str>) -> Result<(), WakeRefusal> {
         let deadline = Instant::now() + self.budget;
         let gate = self.gate_of(agent_id);
         let _turn = match gate.try_lock() {
@@ -178,7 +179,7 @@ impl ParkedAgentWake {
         agent_id: Uuid,
         flow_id: Option<&str>,
         deadline: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<(), WakeRefusal> {
         let started = Instant::now();
         let Some(undo) = self.start(agent_id, deadline).await? else {
             // Woken by a caller on another replica that held the lock first.
@@ -206,7 +207,7 @@ impl ParkedAgentWake {
         &self,
         agent_id: Uuid,
         deadline: Instant,
-    ) -> Result<Option<ParkAgainUnlessWoken>, String> {
+    ) -> Result<Option<ParkAgainUnlessWoken>, WakeRefusal> {
         let _slot = slot(&self.start_slots, agent_id, deadline).await?;
         let mut tx = self
             .deps
@@ -242,7 +243,7 @@ impl ParkedAgentWake {
                 info!(%agent_id, "agent wake: scaled a parked agent up; waiting until it answers");
             }
             Ok(ScaleUp::NoWorkload) => self.deploy_workload(agent_id, deadline).await?,
-            Err(e) => return Err(unavailable(agent_id, "scale", e)),
+            Err(e) => return Err(refused_start(agent_id, &e)),
         }
         tx.commit()
             .await
@@ -254,7 +255,12 @@ impl ParkedAgentWake {
     /// `parked`, and no wake claims the agent any more. A row that moved on while the wake waited
     /// (woken on another replica, stopped or deleted by its owner) is left as it is, and the
     /// resolver answers for it.
-    async fn finish(&self, agent_id: Uuid, address: &str, deadline: Instant) -> Result<(), String> {
+    async fn finish(
+        &self,
+        agent_id: Uuid,
+        address: &str,
+        deadline: Instant,
+    ) -> Result<(), WakeRefusal> {
         let _slot = slot(&self.finish_slots, agent_id, deadline).await?;
         let mut tx = self
             .deps
@@ -275,7 +281,7 @@ impl ParkedAgentWake {
 
     /// Deploys the workload a parked agent does not have, within the wake's budget. A deploy that
     /// outlasts the budget still finishes, and the next call scales up what it left.
-    async fn deploy_workload(&self, agent_id: Uuid, deadline: Instant) -> Result<(), String> {
+    async fn deploy_workload(&self, agent_id: Uuid, deadline: Instant) -> Result<(), WakeRefusal> {
         info!(%agent_id, "agent wake: a parked agent has no workload; deploying it");
         let deployed = self.deps.deployer.deploy(agent_id);
         match tokio::time::timeout_at(deadline.into(), deployed).await {
@@ -416,7 +422,11 @@ async fn park_again(
 
 #[async_trait]
 impl AgentWake for ParkedAgentWake {
-    async fn before_forward(&self, agent_id: Uuid, flow_id: Option<&str>) -> Result<(), String> {
+    async fn before_forward(
+        &self,
+        agent_id: Uuid,
+        flow_id: Option<&str>,
+    ) -> Result<(), WakeRefusal> {
         if self.is_parked(agent_id).await? {
             return self.wake_once(agent_id, flow_id).await;
         }
@@ -493,7 +503,7 @@ async fn slot(
     slots: &Semaphore,
     agent_id: Uuid,
     deadline: Instant,
-) -> Result<SemaphorePermit<'_>, String> {
+) -> Result<SemaphorePermit<'_>, WakeRefusal> {
     match tokio::time::timeout_at(deadline.into(), slots.acquire()).await {
         Ok(Ok(slot)) => Ok(slot),
         Ok(Err(e)) => Err(unavailable(agent_id, "queue", e)),
@@ -547,14 +557,24 @@ async fn announce_waking(bus: &FlowEventBus, agent_id: Uuid, flow_id: Option<&st
 }
 
 /// Logs the cause and returns the message the caller sees, which carries no internal detail.
-fn unavailable(agent_id: Uuid, step: &str, cause: impl std::fmt::Display) -> String {
+fn unavailable(agent_id: Uuid, step: &str, cause: impl std::fmt::Display) -> WakeRefusal {
     warn!(%agent_id, step, %cause, "agent wake failed");
-    COULD_NOT_START.to_owned()
+    WakeRefusal::Unavailable(COULD_NOT_START.to_owned())
 }
 
-fn not_in_time(agent_id: Uuid) -> String {
+/// The refusal for a scale-up the runtime did not make: a declined one keeps its reason, so the
+/// caller learns what the user can do about it; any other is the generic one.
+fn refused_start(agent_id: Uuid, error: &RuntimeError) -> WakeRefusal {
+    if matches!(error, RuntimeError::Declined { .. }) {
+        info!(%agent_id, %error, "agent wake: starting the agent was declined");
+        return WakeRefusal::from_runtime(error, COULD_NOT_START);
+    }
+    unavailable(agent_id, "scale", error)
+}
+
+fn not_in_time(agent_id: Uuid) -> WakeRefusal {
     warn!(%agent_id, "agent wake: the agent did not answer within the wake budget");
-    NOT_STARTED_IN_TIME.to_owned()
+    WakeRefusal::Unavailable(NOT_STARTED_IN_TIME.to_owned())
 }
 
 #[cfg(test)]
@@ -674,7 +694,7 @@ mod tests {
 
     #[async_trait]
     impl WorkloadDeployer for RecordingDeployer {
-        async fn deploy(&self, agent_id: Uuid) -> Result<(), String> {
+        async fn deploy(&self, agent_id: Uuid) -> Result<(), WakeRefusal> {
             tokio::time::sleep(self.delay).await;
             self.deployed.lock().unwrap().push(agent_id);
             Ok(())
@@ -827,7 +847,10 @@ mod tests {
             .deploy_workload(Uuid::new_v4(), started + Duration::from_millis(50))
             .await;
 
-        assert_eq!(outcome, Err(NOT_STARTED_IN_TIME.to_owned()));
+        assert_eq!(
+            outcome,
+            Err(WakeRefusal::Unavailable(NOT_STARTED_IN_TIME.to_owned()))
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
