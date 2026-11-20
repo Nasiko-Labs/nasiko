@@ -60,6 +60,12 @@ impl RequestOutcome {
         if success { Self::Ok } else { Self::Error }
     }
 
+    /// The outcome of an agent's JSON-RPC reply, or of one event of its stream: a success status
+    /// that carries no failure ([`reports_failure`]).
+    pub fn from_reply(status_ok: bool, reply: &serde_json::Value) -> Self {
+        Self::from_success(status_ok && !reports_failure(reply))
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -182,6 +188,16 @@ impl AgentCallMeter for AgentRequestMetrics {
     }
 }
 
+/// Whether an agent's JSON-RPC reply (or one event of its stream) reports a failure: a JSON-RPC
+/// `error`, or a task that ended failed, canceled or rejected. The task state is read with the
+/// wire-shape classifier the streaming relays end their exchange on, which also reads the
+/// task-wrapped reply a non-streaming agent sends.
+pub fn reports_failure(reply: &serde_json::Value) -> bool {
+    reply.get("error").is_some()
+        || nasiko_types::a2a::classify_stream_disposition(&reply.to_string())
+            == nasiko_types::a2a::StreamDisposition::Failed
+}
+
 /// Holds one in-flight count. Dropping it on any path (normal return, `?`, a streamed body that
 /// ends, a client that disconnects mid-stream) decrements the count and records the duration and
 /// outcome, so no path can leak a count.
@@ -245,6 +261,45 @@ impl Drop for AgentRequestGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_is_ok_only_without_an_error_or_a_failed_task() {
+        let completed = serde_json::json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
+            "id": "t", "status": {"state": "TASK_STATE_COMPLETED"}}}});
+        let flat_message = serde_json::json!({"jsonrpc": "2.0", "id": "1",
+            "result": {"kind": "message", "parts": [{"kind": "text", "text": "ok"}]}});
+        let failed = serde_json::json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
+            "id": "t", "status": {"state": "TASK_STATE_FAILED"}}}});
+        let failed_event = serde_json::json!({"jsonrpc": "2.0", "id": "1", "result": {
+            "kind": "status-update", "final": true, "status": {"state": "failed"}}});
+        let rpc_error = serde_json::json!({"jsonrpc": "2.0", "id": "1",
+            "error": {"code": -32601, "message": "method not found"}});
+
+        assert_eq!(
+            RequestOutcome::from_reply(true, &completed),
+            RequestOutcome::Ok
+        );
+        assert_eq!(
+            RequestOutcome::from_reply(true, &flat_message),
+            RequestOutcome::Ok
+        );
+        assert_eq!(
+            RequestOutcome::from_reply(false, &completed),
+            RequestOutcome::Error
+        );
+        assert_eq!(
+            RequestOutcome::from_reply(true, &failed),
+            RequestOutcome::Error
+        );
+        assert_eq!(
+            RequestOutcome::from_reply(true, &failed_event),
+            RequestOutcome::Error
+        );
+        assert_eq!(
+            RequestOutcome::from_reply(true, &rpc_error),
+            RequestOutcome::Error
+        );
+    }
 
     fn metrics() -> AgentRequestMetrics {
         // The global provider is a no-op in tests; the count under test is in-process.

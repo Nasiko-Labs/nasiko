@@ -100,16 +100,33 @@ impl TelemetryConfig {
     }
 }
 
+/// Whether the operator already named this process in `OTEL_RESOURCE_ATTRIBUTES`. When not, each
+/// process gets its own `service.instance.id`, so its metric series are its own: counters restart
+/// at zero with the process, and a restarted or second server writing into the same series would
+/// read as a count that went down.
+fn names_instance_id(resource_attributes: Option<&str>) -> bool {
+    resource_attributes.is_some_and(|attrs| {
+        attrs
+            .split(',')
+            .any(|pair| pair.split('=').next().map(str::trim) == Some("service.instance.id"))
+    })
+}
+
 /// Initialize OpenTelemetry tracing + metrics pipeline.
 /// If no OTLP endpoint is configured, only local tracing-subscriber is set up.
 /// Call `error_reporting::init` first: its Sentry layer joins here only if it is on.
 pub fn init_telemetry(config: &TelemetryConfig) {
-    let resource = Resource::builder()
-        .with_attributes([
-            KeyValue::new("service.name", config.service_name.clone()),
-            KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-        ])
-        .build();
+    let mut attributes = vec![
+        KeyValue::new("service.name", config.service_name.clone()),
+        KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+    ];
+    if !names_instance_id(std::env::var("OTEL_RESOURCE_ATTRIBUTES").ok().as_deref()) {
+        attributes.push(KeyValue::new(
+            "service.instance.id",
+            uuid::Uuid::new_v4().to_string(),
+        ));
+    }
+    let resource = Resource::builder().with_attributes(attributes).build();
 
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,nasiko_cp_lib=debug"));
@@ -200,6 +217,15 @@ fn build_meter_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_id_is_left_to_the_operator_only_when_set() {
+        assert!(!names_instance_id(None));
+        assert!(!names_instance_id(Some("deployment.environment=prod")));
+        assert!(names_instance_id(Some(
+            "deployment.environment=prod, service.instance.id=cp-0"
+        )));
+    }
 
     #[test]
     fn metric_export_interval_defaults_when_unset() {

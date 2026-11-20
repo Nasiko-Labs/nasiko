@@ -502,14 +502,21 @@ pub async fn agent_proxy(
                 .await
             }
         };
-        return turn.map_err(|e| {
-            tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
-            match e {
-                crate::coding::turn::CodingTurnError::Busy
-                | crate::coding::turn::CodingTurnError::Superseded => StatusCode::CONFLICT,
-                _ => StatusCode::BAD_GATEWAY,
+        return match turn {
+            Ok(response) => Ok(response),
+            Err(crate::coding::turn::CodingTurnError::NotConfigured(message)) => {
+                tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
+                Ok(not_configured_answer(&message))
             }
-        });
+            Err(e) => {
+                tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
+                Err(match e {
+                    crate::coding::turn::CodingTurnError::Busy
+                    | crate::coding::turn::CodingTurnError::Superseded => StatusCode::CONFLICT,
+                    _ => StatusCode::BAD_GATEWAY,
+                })
+            }
+        };
     }
 
     // Explicit allowlist, not a denylist: the agent container is unvetted, so anything not named
@@ -647,7 +654,11 @@ pub async fn agent_proxy(
                     RelayStep::Inject(extra) => Some((Ok(extra), RelayStep::Done)),
                     RelayStep::Read(mut stream, mut tap, mut guard) => {
                         let Some(chunk_result) = stream.next().await else {
-                            guard.settle(upstream_outcome);
+                            guard.settle(if tap.collector.reported_failure() {
+                                RequestOutcome::Error
+                            } else {
+                                upstream_outcome
+                            });
                             return None;
                         };
                         match &chunk_result {
@@ -685,9 +696,16 @@ pub async fn agent_proxy(
         tracing::error!(error = %e, %agent_id, "agent proxy: failed to read agent response body");
         StatusCode::BAD_GATEWAY
     })?;
+    // Parsed once: the outcome, the open-task note and the pause check below all read it.
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+
     // The agent's work is done once its reply is fully read; the pause check and persistence
-    // below are not load on the agent.
-    request_guard.set_outcome(upstream_outcome);
+    // below are not load on the agent. A JSON-RPC error or a failed task in a 2xx reply is
+    // still the agent failing.
+    request_guard.set_outcome(match &parsed {
+        Some(reply) => RequestOutcome::from_reply(status.is_success(), reply),
+        None => upstream_outcome,
+    });
     drop(request_guard);
 
     // A non-streaming reply can pause too — same check `agent_stream()`'s own non-streaming
@@ -701,9 +719,6 @@ pub async fn agent_proxy(
     // `completed` usually won since it's the shorter path — made a paused flow read as finished in
     // the UI, with the resumed hop unattributable to it.
     let mut is_paused = false;
-
-    // Parsed once: the open-task note and the pause check below both read it.
-    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
 
     // A task the agent answered with but did not finish keeps it awake: noted so the idle
     // reaper does not park it mid-task. A harness never reaches here (it is diverted above).
@@ -950,6 +965,20 @@ async fn refuse_agent_driving_coding_target(
     ))
 }
 
+/// A coding turn this server is not set up to run, answered as a `503` JSON-RPC error carrying the
+/// setup message, in the same shape the orchestrator dispatch uses, instead of an empty `502`.
+fn not_configured_answer(message: &str) -> Response {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -32603, "message": message },
+    });
+    axum::response::IntoResponse::into_response((
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(error),
+    ))
+}
+
 /// What [`answer_harness_task`] decided.
 enum EarlyAnswer {
     /// A task request to a harness session, already answered.
@@ -1172,9 +1201,10 @@ fn append_org_context(
     Some(org.len())
 }
 
-/// The body of an agent→agent message send, with organization policy appended exactly as on a
-/// user's chat: policy governs every agent invocation, whoever made it. Everything else about the
-/// caller's chat (session, history, contextId, transcript) is left alone.
+/// The body of an agent→agent message send, with organization policy and the current time
+/// appended exactly as on a user's chat: both concern every agent invocation, whoever made it.
+/// Everything else about the caller's chat (session, history, contextId, transcript) is left
+/// alone.
 async fn prepare_agent_call(state: &AppState, body_bytes: axum::body::Bytes) -> PreparedRequest {
     let Ok(mut rpc) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
         return PreparedRequest::passthrough(body_bytes);
@@ -1192,7 +1222,12 @@ async fn prepare_agent_call(state: &AppState, body_bytes: axum::body::Bytes) -> 
     };
     let org = org_context_for(state, message).await;
     let tagging = nasiko_agent_proxy::context_part::tagging_for_method(&method);
-    if append_org_context(message, org.as_deref(), tagging).is_none() {
+    let org_added = append_org_context(message, org.as_deref(), tagging).is_some();
+    // After the policy, as on a user's chat. An agent forwarding its own input already carries
+    // the time, and is not given a second one (`append_current_time`).
+    let time_added =
+        crate::current_time::append_current_time(message, state.agent_clock(), tagging);
+    if !org_added && !time_added {
         return PreparedRequest::passthrough(body_bytes);
     }
     match serde_json::to_vec(&rpc) {
@@ -1202,7 +1237,7 @@ async fn prepare_agent_call(state: &AppState, body_bytes: axum::body::Bytes) -> 
             context_report: None,
         },
         Err(e) => {
-            tracing::error!(error = %e, "agent proxy: failed to re-serialize an agent call with org policy");
+            tracing::error!(error = %e, "agent proxy: failed to re-serialize an agent call with platform context");
             PreparedRequest::passthrough(body_bytes)
         }
     }
@@ -1431,6 +1466,12 @@ async fn ensure_chat_session(
         persist_info.org_applied = true;
         persist_info.org_policy_chars = chars;
     }
+    // The current time, its own part after the policy, for the same reason. Skipped on a task
+    // continuation like the policy is. A harness or coding turn reads only `user_text`, never
+    // these parts.
+    if crate::current_time::append_current_time(message, state.agent_clock(), tagging) {
+        rewrite_needed = true;
+    }
 
     if injected {
         message["contextId"] = serde_json::Value::String(session_id);
@@ -1516,6 +1557,9 @@ struct SseReplyText {
     /// The last task state any event reported; a terminal one closes the task, anything else
     /// leaves it open (see `open_tasks::note_observed`).
     last_task: Option<crate::agents::open_tasks::Observed>,
+    /// Set once any event reported a failure (a JSON-RPC error or a failed task): the
+    /// per-agent metrics count the request as an error even though the HTTP status was 2xx.
+    failed: bool,
 }
 
 impl SseReplyText {
@@ -1540,6 +1584,7 @@ impl SseReplyText {
             if let Some(observed) = crate::agents::open_tasks::observe(&event) {
                 self.last_task = Some(observed);
             }
+            self.failed |= crate::telemetry::agent_request::reports_failure(&event);
             let result = event.get("result").unwrap_or(&event);
             if let Some(text) = artifact_chunk_text(result) {
                 self.artifact_text.push_str(&text);
@@ -1553,6 +1598,10 @@ impl SseReplyText {
 
     fn is_paused(&self) -> bool {
         self.pause_data.is_some()
+    }
+
+    fn reported_failure(&self) -> bool {
+        self.failed
     }
 
     fn finish(&mut self) -> Option<String> {
@@ -1918,6 +1967,22 @@ mod tests {
             resolve_forwarded_path("/.well-known/agent-card.json", Some("/a2a")),
             "/.well-known/agent-card.json"
         );
+    }
+
+    #[test]
+    fn a_stream_that_reports_a_failure_is_remembered_as_one() {
+        let mut ok = SseReplyText::default();
+        ok.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"status\":{\"state\":\"working\"}}}\n");
+        ok.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"final\":true,\"status\":{\"state\":\"completed\"}}}\n");
+        assert!(!ok.reported_failure());
+
+        let mut failed = SseReplyText::default();
+        failed.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"final\":true,\"status\":{\"state\":\"failed\"}}}\n");
+        assert!(failed.reported_failure());
+
+        let mut rpc_error = SseReplyText::default();
+        rpc_error.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"boom\"}}\n");
+        assert!(rpc_error.reported_failure());
     }
 
     #[test]

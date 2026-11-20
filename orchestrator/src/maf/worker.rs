@@ -9,13 +9,14 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use nasiko_types::maf::STOPPED;
+use nasiko_types::signal::{Signal, SignalEntity, SignalSink};
 
 use super::{
     executor,
     llm::LlmClient,
     runner::{MafExecutor, MafResume, MafRunContext},
     stop,
-    types::{MafDefinition, PausedStep, StepOutcome, StepResult},
+    types::{MafDefinition, PausedStep, RunError, StepOutcome, StepResult},
 };
 
 /// Redis stream this worker consumes from. `pub` (not just crate-visible) so every producer —
@@ -148,6 +149,7 @@ pub(super) struct JobDeps {
     pub(super) llm: LlmClient,
     pub(super) hitl_store: Arc<dyn HitlStore>,
     pub(super) maf_executor: Arc<dyn MafExecutor>,
+    pub(super) signals: Arc<dyn SignalSink>,
 }
 
 /// Main MAF worker loop. Spawned once at server startup.
@@ -530,6 +532,7 @@ async fn process_job(
         llm,
         hitl_store,
         maf_executor,
+        signals,
     } = deps;
     let execution_id = job.execution_id;
     let user_id = job.user_id;
@@ -561,7 +564,7 @@ async fn process_job(
         let stops = job.deliveries - 1;
         let reason =
             format!("the worker running it stopped {stops} times while running it; not retrying");
-        mark_failed(db, execution_id, &reason).await;
+        mark_failed(db, signals.as_ref(), execution_id, &reason).await;
         ack(conn, msg_id).await;
         warn!("MAF execution {execution_id}: {reason}");
         return;
@@ -571,7 +574,7 @@ async fn process_job(
         Ok(d) => d,
         Err(e) => {
             let err = format!("invalid maf_json: {e}");
-            mark_failed(db, execution_id, &err).await;
+            mark_failed(db, signals.as_ref(), execution_id, &err).await;
             ack(conn, msg_id).await;
             return;
         }
@@ -589,13 +592,19 @@ async fn process_job(
     // The key the execution's owner saved from the UI wins over the worker's own.
     let owner_llm = match crate::user_key::saved_openai_key(db, user_id).await {
         Some(key) => llm.with_api_key(key),
-        None => llm.clone(),
+        // Platform key: routed calls are billed to the run owner under this execution.
+        None => llm.with_call(crate::llm_backend::LlmCallContext {
+            user_id,
+            component: "maf".into(),
+            session_id: Some(execution_id.to_string()),
+        }),
     };
     let ctx = MafRunContext {
         client: &agent_calls.client,
         agent_calls: &agent_calls.meter,
         targets: agent_calls.targets.as_ref(),
         outbound: agent_calls.outbound.as_ref(),
+        clock: agent_calls.clock,
         db,
         flow_guard,
         llm: &owner_llm,
@@ -619,7 +628,9 @@ async fn process_job(
                     };
                     maf_executor.resume(&ctx, &maf_def, resume).await
                 }
-                Err(e) => Err(format!("failed to load resume state: {e}")),
+                Err(e) => Err(RunError::Failed(format!(
+                    "failed to load resume state: {e}"
+                ))),
             },
         }
     })
@@ -632,7 +643,7 @@ async fn process_job(
     let outcome = tokio::select! {
         outcome = run => outcome.unwrap_or_else(|_| {
             error!("MAF execution {execution_id}: executor panicked");
-            Err("MAF executor panicked".to_string())
+            Err(RunError::Failed("MAF executor panicked".to_string()))
         }),
         () = hold_message(conn.clone(), msg_id, lease) => {
             warn!("MAF execution {execution_id}: another worker took over message {msg_id}; stopping this run");
@@ -661,6 +672,7 @@ async fn process_job(
         msg_id,
         conn,
         db,
+        signals.as_ref(),
         hitl_store,
         user_id,
         &maf_json_str,
@@ -774,11 +786,12 @@ async fn fetch_resume_state(
 /// run and a resumed one so the two paths never diverge in how they finish.
 #[allow(clippy::too_many_arguments)]
 async fn finish_job(
-    outcome: Result<StepOutcome, String>,
+    outcome: Result<StepOutcome, RunError>,
     execution_id: Uuid,
     msg_id: &str,
     conn: &mut redis::aio::MultiplexedConnection,
     db: &PgPool,
+    signals: &dyn SignalSink,
     hitl_store: &Arc<dyn HitlStore>,
     user_id: Uuid,
     maf_json_str: &str,
@@ -862,6 +875,7 @@ async fn finish_job(
                     // and re-runnable, unlike a silent, permanently unresolvable pause.
                     mark_failed(
                         db,
+                        signals,
                         execution_id,
                         &format!(
                             "paused at step {step_index} but failed to record the HITL request: {e}"
@@ -875,14 +889,16 @@ async fn finish_job(
                 }
             }
         }
-        Err(e) => {
+        Err(run_error) => {
+            let e = run_error.to_string();
             // A resumed job's failure is never retried by restarting from step 0 — that would
             // silently redo already-succeeded steps' agent calls and discard the human's answer.
             // Terminal failure here, not a re-enqueue, is the safe default (resume-retry
             // semantics aren't specified yet; hardening that is a follow-up, not required
-            // for this phase).
-            if is_resume || new_attempt >= max_attempts {
-                mark_failed(db, execution_id, &e).await;
+            // for this phase). Nor is a timed-out run: another attempt calls the agent that just
+            // hung, so it would most likely wait out the whole agent-call budget again.
+            if is_resume || !run_error.is_retryable() || new_attempt >= max_attempts {
+                mark_failed(db, signals, execution_id, &e).await;
                 ack(conn, msg_id).await;
                 warn!(
                     "MAF execution {execution_id} terminal failure after {new_attempt} attempt(s): {e}"
@@ -956,7 +972,9 @@ async fn create_hitl_request(
     })
 }
 
-async fn mark_failed(db: &PgPool, execution_id: Uuid, error: &str) {
+/// Fails a run and counts the failure against its workflow. A run its owner stopped meanwhile
+/// keeps its stop and is not counted.
+async fn mark_failed(db: &PgPool, signals: &dyn SignalSink, execution_id: Uuid, error: &str) {
     // A failed run still spent real money — planning and any completed steps
     // all made billed LLM calls before the failure. Recording 0 here would
     // under-report spend on exactly the runs that are most likely to be
@@ -964,7 +982,8 @@ async fn mark_failed(db: &PgPool, execution_id: Uuid, error: &str) {
     // the priced rows; read them back the same way a successful run does.
     let spend = executor::platform_spend(db, execution_id).await;
 
-    let written = sqlx::query(
+    // `maf_id` is NULL once its workflow is deleted (`ON DELETE SET NULL`).
+    let failed = sqlx::query_scalar::<_, Option<Uuid>>(
         r#"UPDATE maf_executions
            SET status = 'failed',
                error = $1,
@@ -972,17 +991,25 @@ async fn mark_failed(db: &PgPool, execution_id: Uuid, error: &str) {
                cost_usd = $3,
                completed_at = now(),
                duration_ms = EXTRACT(EPOCH FROM (now() - COALESCE(started_at, now())))::BIGINT * 1000
-           WHERE id = $4 AND status <> $5"#,
+           WHERE id = $4 AND status <> $5
+           RETURNING maf_id"#,
     )
     .bind(error)
     .bind(spend.total_tokens)
     .bind(spend.total_cost_usd)
     .bind(execution_id)
     .bind(STOPPED)
-    .execute(db)
+    .fetch_optional(db)
     .await;
-    if skipped_as_stopped(&written) {
-        write_spend_of_stopped(db, execution_id, &spend).await;
+    match failed {
+        Ok(Some(Some(maf_id))) => {
+            signals.record(SignalEntity::Workflow(maf_id), Signal::WorkflowFailure, 1);
+        }
+        // Failed, but its workflow is gone: nothing to count it against.
+        Ok(Some(None)) => {}
+        // Stopped meanwhile (or the row is gone): the stop stands and keeps its spend.
+        Ok(None) => write_spend_of_stopped(db, execution_id, &spend).await,
+        Err(e) => error!("MAF execution {execution_id}: failed to mark failed: {e}"),
     }
 }
 

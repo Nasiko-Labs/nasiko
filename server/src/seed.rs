@@ -290,6 +290,7 @@ pub async fn seed_agents_if_configured(state: &AppState) {
                     state.db.clone(),
                     state.http_client.clone(),
                     state.runtime.clone(),
+                    state.llm_backend.clone(),
                     agent.id,
                     agent_url.clone(),
                 ));
@@ -416,6 +417,9 @@ pub struct InternalAgentSeed {
     /// redeploy (restart, reconcile) gives the container the same environment.
     pub env: HashMap<String, String>,
     pub public: bool,
+    /// Shown in the agent lists and open to direct chat for whoever may access it, while staying out of routing
+    /// and discovery (`agents.listed`, migration 0112). For a platform agent people work with by name.
+    pub listed: bool,
     /// Where the agent's persistent writable volume is mounted — the internal
     /// agent's `--writable-path`. `None` deploys without one, which leaves no
     /// writable path at all where the runtime makes the root filesystem
@@ -435,6 +439,7 @@ pub async fn seed_internal_agent(state: &AppState, seed: InternalAgentSeed) {
         force_pull,
         env: extra_env,
         public,
+        listed,
         writable_path,
     } = seed;
     if let Some(path) = writable_path.as_deref()
@@ -482,10 +487,12 @@ pub async fn seed_internal_agent(state: &AppState, seed: InternalAgentSeed) {
                     || stored_writable(&state.db, agent.id).await.ok()
                         != Some((writable_path.is_some(), writable_path.clone()));
             let _ = sqlx::query(
-                "UPDATE agents SET is_public = $2 WHERE id = $1 AND is_public IS DISTINCT FROM $2",
+                "UPDATE agents SET is_public = $2, listed = $3 WHERE id = $1 \
+                 AND (is_public IS DISTINCT FROM $2 OR listed IS DISTINCT FROM $3)",
             )
             .bind(agent.id)
             .bind(public)
+            .bind(listed)
             .execute(&state.db)
             .await;
             if image_changed || settings_changed || force_pull {
@@ -523,8 +530,8 @@ pub async fn seed_internal_agent(state: &AppState, seed: InternalAgentSeed) {
         }
         None => {
             let inserted = sqlx::query_as::<_, Agent>(
-                r#"INSERT INTO agents (name, owner_id, image, status, is_public, is_internal, writable, writable_path, parking_policy, metadata)
-                   VALUES ($1, $2, $3, 'deploying', $4, true, $5, $6, $7, '{"seed": true}')
+                r#"INSERT INTO agents (name, owner_id, image, status, is_public, is_internal, listed, writable, writable_path, parking_policy, metadata)
+                   VALUES ($1, $2, $3, 'deploying', $4, true, $8, $5, $6, $7, '{"seed": true}')
                    RETURNING *"#,
             )
             .bind(&agent_name)
@@ -534,6 +541,7 @@ pub async fn seed_internal_agent(state: &AppState, seed: InternalAgentSeed) {
             .bind(writable_path.is_some())
             .bind(&writable_path)
             .bind(ParkingPolicy::Resident.as_str())
+            .bind(listed)
             .fetch_one(&state.db)
             .await;
             match inserted {
@@ -635,6 +643,7 @@ async fn deploy_internal_agent(
         state.db.clone(),
         state.http_client.clone(),
         state.runtime.clone(),
+        state.llm_backend.clone(),
         agent_id,
         agent_url,
     ));
@@ -1073,6 +1082,78 @@ pub(crate) async fn register_toolkits(
     failed
 }
 
+/// What a seed agent may never do through a toolkit, whoever calls it: delete, and send mail (a
+/// reply is saved as a draft). Lowercase, as the gateway compares (`permissions::get_stance`).
+const SEED_AGENT_TOOL_RULES: &[&str] = &[
+    "*delete*",
+    "*remove*",
+    "*trash*",
+    "gmail_send*",
+    "gmail_reply*",
+    "gmail_forward*",
+];
+
+/// Turn the platform's Composio toolkits on for the seed agents, so they can read and write the
+/// apps a user names. Each call still runs on the CALLER's own connection: the gateway resolves
+/// tools per user, and a user who has not connected the app gets a connect card instead.
+///
+/// A connector without an access row is off for an agent (`PermissionContext::decide`), and only
+/// the agent's owner can add one, so without this no user could reach a toolkit through a seed
+/// agent. Existing rows are left alone, so a toolkit an admin switched off for a seed agent stays
+/// off.
+/// Runs at boot after the toolkits are registered; a toolkit added later is turned on at the next
+/// start.
+pub async fn grant_toolkits_to_seed_agents(state: &AppState) {
+    let names: Vec<String> = std::env::var("SEED_AGENTS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(extract_name)
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let rules: Vec<serde_json::Value> = SEED_AGENT_TOOL_RULES
+        .iter()
+        .map(|pattern| serde_json::json!({ "pattern": pattern, "stance": "block" }))
+        .collect();
+    // The seed's own rows only (as in `seed_agents_if_configured`): another user's agent may
+    // share a seed agent's name.
+    let granted = sqlx::query_scalar::<_, Uuid>(
+        r#"INSERT INTO mcp_agent_connector_access (agent_id, connector_id, enabled, tool_rules)
+           SELECT a.id, c.id, true, $2
+           FROM agents a
+           CROSS JOIN mcp_connectors c
+           WHERE a.name = ANY($1)
+             AND a.deleted_at IS NULL
+             AND a.owner_id = (SELECT id FROM users WHERE is_superuser = true AND deleted_at IS NULL
+                               ORDER BY created_at LIMIT 1)
+             AND c.provider_type = 'composio'
+             AND COALESCE(c.is_active, true)
+           ON CONFLICT (agent_id, connector_id) DO NOTHING
+           RETURNING agent_id"#,
+    )
+    .bind(&names)
+    .bind(serde_json::Value::Array(rules))
+    .fetch_all(&state.db)
+    .await;
+    match granted {
+        Ok(rows) => {
+            let agents: HashSet<Uuid> = rows.into_iter().collect();
+            for agent_id in &agents {
+                nasiko_mcp_gateway::permissions::invalidate_permission_cache(&state.mcp, *agent_id)
+                    .await;
+            }
+            if !agents.is_empty() {
+                info!(
+                    agents = agents.len(),
+                    "seed agents: Composio toolkits turned on"
+                );
+            }
+        }
+        Err(e) => warn!(%e, "seed agents: turning on Composio toolkits failed"),
+    }
+}
+
 #[cfg(test)]
 mod registry_address_pending_tests {
     use super::registry_address_pending;
@@ -1110,7 +1191,7 @@ mod unmatched_settings_tests {
             .into_iter()
             .map(|name| (name.to_owned(), SeedAgentSettings::default()))
             .collect();
-        let images = "registry.nasiko.dev/nasiko/summarizer:1.0.0 nasiko/translator:1.0.0";
+        let images = "registry.nasiko.com/nasiko/summarizer:1.0.0 nasiko/translator:1.0.0";
         assert_eq!(unmatched_settings(&settings, images), ["summariser"]);
     }
 }

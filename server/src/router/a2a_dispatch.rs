@@ -232,10 +232,8 @@ pub async fn a2a_dispatch_handler(
     // turn hands it to every agent the orchestrator calls, a direct one puts it in the A2A
     // message. Resolved before either, because an attachment belongs to the turn, not to the
     // target that happens to answer it.
-    let InboundAttachments {
-        parts: file_parts,
-        files: attached_files,
-    } = inbound_file_parts(&state, &params, session_id.as_deref(), user_id).await?;
+    let mut attachments =
+        inbound_file_parts(&state, &params, session_id.as_deref(), user_id).await?;
 
     // Resolved before the history fetch: the target's switch decides IP-4.
     let target_agent = if is_orchestrator {
@@ -303,6 +301,13 @@ pub async fn a2a_dispatch_handler(
     // multi-turn chats keep their history either way. An unknown id simply
     // fetches zero rows.
     let history_sid = session_id.as_deref().unwrap_or(&context_id);
+    // The history below is text: a file sent on an earlier turn rides along with this one, or an
+    // agent without a memory of its own answers a follow-up about it without the file.
+    carry_earlier_attachments(&state, history_sid, user_id, &params, &mut attachments).await;
+    let InboundAttachments {
+        parts: file_parts,
+        files: attached_files,
+    } = attachments;
     let history_store = state.history_vector_store(user_id).await;
     let history = context_selection::fetch_for_user(
         &state.db,
@@ -749,6 +754,11 @@ pub(crate) async fn orchestrator_stream(
     // Whose key pays for this turn's model calls, recorded on each usage row it writes.
     let saved_key = nasiko_orchestrator::user_key::saved_openai_key(&state.db, user_id).await;
     let key_source = super::usage_meta::KeySource::for_saved_key(saved_key.is_some());
+    let api_key_source = if saved_key.is_some() {
+        nasiko_react_agent::ApiKeySource::Saved
+    } else {
+        nasiko_react_agent::ApiKeySource::Server
+    };
     let mut config = OrchestratorConfig {
         // `state.config.openai_model` is already loaded via `env_or("OPENAI_MODEL",
         // "gpt-4o-mini")` (oss/config/src/lib.rs) — read that shared, validated
@@ -756,15 +766,30 @@ pub(crate) async fn orchestrator_stream(
         // fallback ("deepseek-v4-flash") that doesn't exist on a real OpenAI
         // endpoint and silently 404s every orchestrator call when OPENAI_MODEL
         // is unset.
-        model: state.config.openai_model.clone(),
+        // Unset `OPENAI_MODEL` → empty, so a router-backed turn uses the router's default
+        // model instead of the compiled `gpt-4o-mini` (unservable on e.g. Vertex-only).
+        model: crate::state::explicit_openai_model(&state.config.openai_model).unwrap_or_else(
+            || {
+                let has_openai_key: bool = saved_key.is_some();
+                if has_openai_key {
+                    state.config.openai_model.clone()
+                } else {
+                    String::new()
+                }
+            },
+        ),
         base_url: std::env::var("OPENAI_BASE_URL").ok(),
-        api_key: saved_key.or_else(|| std::env::var("OPENAI_API_KEY").ok()),
+        // Only the user's saved key goes direct to OpenAI; platform credentials (including
+        // `OPENAI_API_KEY`) are picked by the router via `DEFAULT_PROVIDER`.
+        api_key: saved_key,
+        api_key_source,
         max_turns: 10,
         temperature: Some(0.2),
         policy: policy.clone(),
         preamble,
         outbound_prefix: org_context,
         attachment_note: None,
+        clock: state.agent_clock(),
         // IP-3. Read here rather than defaulted, because `ContextConfig::default()` is
         // deliberately inert — without this the compressor is compiled in but unreachable.
         context: nasiko_react_agent::ContextConfig {
@@ -1430,12 +1455,13 @@ fn foreign_flow_rejection(flow_id: &str, user_id: Uuid) -> A2aDispatchError {
 }
 
 async fn resolve_agent(state: &AppState, target: &str) -> Result<AgentRow, A2aDispatchError> {
-    // Excludes `is_internal` agents unconditionally, including for the owning
-    // superuser — this is the platform's only generic A2A entry point, and an
-    // internal agent (e.g. Weave's dashboard-generator) must be reachable
-    // exclusively through its own dedicated route, never here, or the
-    // superuser-ACL-bypass would leak it into ordinary chat
-    // history/usage tracking.
+    // Excludes `is_internal` agents, including for the owning superuser — this is
+    // the platform's only generic A2A entry point, and an internal agent (e.g.
+    // Weave's dashboard-generator) must be reachable exclusively through its own
+    // dedicated route, never here, or the superuser-ACL-bypass would leak it into
+    // ordinary chat history/usage tracking. The one exception is an internal agent
+    // that is `listed` (migration 0112): shown in the agent lists, so chatting with
+    // it by name is expected. Routing (`routable_agents` below) never picks one.
     //
     // Also reads the columns `agent_resolver` routes on, so the forward resolves from this row
     // instead of reading it again. `keeps_session_memory` is only ever true for an internal
@@ -1445,7 +1471,8 @@ async fn resolve_agent(state: &AppState, target: &str) -> Result<AgentRow, A2aDi
                 owner_id, workload_kind, image, url, transport_path, writable, deleted_at, \
                 is_internal, false AS keeps_session_memory \
          FROM agents \
-         WHERE (id::text = $1 OR name = $1) AND status IN ('running', 'parked') AND NOT is_internal \
+         WHERE (id::text = $1 OR name = $1) AND status IN ('running', 'parked') \
+           AND (NOT is_internal OR listed) \
            AND deleted_at IS NULL",
     )
     .bind(target)
@@ -1475,6 +1502,19 @@ fn append_org_policy_part(req: &mut JsonRpcRequest, org_context: Option<&str>) {
     // `org_context()` already returns a complete, self-headed block ("## Organization
     // Policy\n\n..."), unlike L1A's raw facts — no extra heading to add here.
     let _ = nasiko_agent_proxy::context_part::append_context_part(message, org, tagging);
+}
+
+/// Appends the current date and time as its own part, after organization policy, on the same
+/// terms the agent proxy does (`crate::current_time`). Every request this path builds opens a
+/// task, so none is a continuation.
+fn append_current_time_part(
+    req: &mut JsonRpcRequest,
+    clock: nasiko_types::agent_clock::AgentClock,
+) {
+    let tagging = nasiko_agent_proxy::context_part::tagging_for_method(&req.method);
+    if let Some(message) = req.params.as_mut().and_then(|p| p.get_mut("message")) {
+        crate::current_time::append_current_time(message, clock, tagging);
+    }
 }
 
 /// Orchestrator tool names of the agents whose Token optimization switch is off.
@@ -1717,8 +1757,9 @@ async fn agent_stream(
             file_parts,
         )
     };
-    append_attachment_note_part(&mut req_body, attachment_note.as_deref());
+    append_attachment_note(&mut req_body, attachment_note.as_deref());
     append_org_policy_part(&mut req_body, org_context);
+    append_current_time_part(&mut req_body, state.agent_clock());
 
     // No per-request MCP credential: the agent authenticates to /api/mcp with
     // its own deploy-time MCP_GATEWAY_TOKEN; the forwarded traceparent + the
@@ -2044,8 +2085,9 @@ async fn agent_stream(
                 Some(&context_id),
                 file_parts,
             );
-            append_attachment_note_part(&mut retry_body, attachment_note.as_deref());
+            append_attachment_note(&mut retry_body, attachment_note.as_deref());
             append_org_policy_part(&mut retry_body, org_context);
+            append_current_time_part(&mut retry_body, state.agent_clock());
             let retry = build_agent_req()
                 .json(&retry_body)
                 .send()
@@ -2063,7 +2105,7 @@ async fn agent_stream(
         // much as it does to the streaming branch; without this check the pause was silently
         // flattened into `extract_text`'s ordinary-reply fallback and lost entirely.
         // A transport or parse failure above returned early with the guard still `Error`.
-        request_guard.set_outcome(non_streaming_reply_outcome(reply_status_ok, &resp_body));
+        request_guard.set_outcome(RequestOutcome::from_reply(reply_status_ok, &resp_body));
 
         crate::agents::open_tasks::note_response(&db, agent_id_for_hitl, &resp_body).await;
 
@@ -2434,24 +2476,7 @@ async fn inbound_file_parts(
         })
         .sum();
 
-    let mut ids: Vec<Uuid> = Vec::new();
-    let listed = params
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("file_ids"))
-        .and_then(|v| v.as_array());
-    for value in listed.into_iter().flatten() {
-        let raw = value
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| value.to_string());
-        let id = Uuid::parse_str(&raw).map_err(|_| {
-            A2aDispatchError::InvalidRequest(format!("attachment {raw} was not found"))
-        })?;
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
+    let ids = listed_file_ids(params)?;
     if ids.len() + parts.len() > MAX_ATTACHED_FILES {
         return Err(A2aDispatchError::InvalidRequest(format!(
             "at most {MAX_ATTACHED_FILES} attachments per message"
@@ -2543,18 +2568,137 @@ async fn inbound_file_parts(
                 )));
             }
         }
-        files.push(AttachedFile {
-            reference: AttachmentRef::ChatUpload {
-                session_id: row.session_id,
-                file_id: row.id,
-            },
-            filename: row.filename,
-            media_type: row.mime_type,
-            size_bytes: row.size_bytes.max(0) as u64,
-        });
+        files.push(row.into_chat_upload());
     }
 
     Ok(InboundAttachments { parts, files })
+}
+
+/// The stored uploads `metadata.file_ids` names, without repeats, in the caller's order.
+fn listed_file_ids(
+    params: &nasiko_types::a2a::SendMessageRequest,
+) -> Result<Vec<Uuid>, A2aDispatchError> {
+    let mut ids: Vec<Uuid> = Vec::new();
+    let listed = params
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("file_ids"))
+        .and_then(|v| v.as_array());
+    for value in listed.into_iter().flatten() {
+        let raw = value
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| value.to_string());
+        let id = Uuid::parse_str(&raw).map_err(|_| {
+            A2aDispatchError::InvalidRequest(format!("attachment {raw} was not found"))
+        })?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Put the files attached on earlier turns of `session_id` ahead of this turn's own.
+///
+/// The history a turn carries is text, so an agent that keeps no conversation of its own would
+/// otherwise meet a follow-up question about a PDF without the PDF. Only files a saved user
+/// message claimed count (an upload dropped before sending never does). They are taken newest
+/// first while they fit what this turn's own files leave of `MAX_ATTACHED_FILES` and
+/// `MAX_ATTACHED_BYTES`, and sent in the order the user sent them. Best effort: a file that can
+/// no longer be read is left out with a warning, rather than refusing every later turn of the
+/// chat over a file the user did not send with it.
+async fn carry_earlier_attachments(
+    state: &AppState,
+    session_id: &str,
+    user_id: Uuid,
+    params: &nasiko_types::a2a::SendMessageRequest,
+    turn: &mut InboundAttachments,
+) {
+    // Already validated by `inbound_file_parts`; listed here only to leave them out.
+    let this_turn = listed_file_ids(params).unwrap_or_default();
+    let rows = sqlx::query_as::<_, AttachedRow>(
+        "SELECT cmf.id, cmf.session_id, cmf.filename, cmf.mime_type, cmf.size_bytes, \
+                cmf.storage_uri \
+           FROM chat_message_files cmf \
+           JOIN chat_sessions cs ON cs.session_id = cmf.session_id \
+          WHERE cmf.session_id = $1 AND cs.user_id = $2 \
+            AND cmf.message_id IS NOT NULL AND cmf.id <> ALL($3) \
+          ORDER BY cmf.created_at DESC, cmf.id",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(&this_turn)
+    .fetch_all(&state.db)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(%e, "earlier attachments lookup failed; the turn goes without them");
+            return;
+        }
+    };
+
+    let (mut room_files, mut room_bytes) = turn.room_left();
+    let mut chosen = Vec::new();
+    for row in rows {
+        if room_files == 0 {
+            break;
+        }
+        let size = row.size_bytes.max(0) as u64;
+        if size > room_bytes {
+            continue;
+        }
+        room_files -= 1;
+        room_bytes -= size;
+        chosen.push(row);
+    }
+    chosen.reverse();
+
+    let carried: Vec<_> = futures::stream::iter(
+        chosen
+            .into_iter()
+            .map(|row| carried_attachment(state, user_id, row)),
+    )
+    .buffered(ATTACHMENT_READ_CONCURRENCY)
+    .collect()
+    .await;
+    let (parts, files): (Vec<_>, Vec<_>) = carried.into_iter().flatten().unzip();
+    turn.parts.splice(0..0, parts.into_iter().flatten());
+    turn.files.splice(0..0, files);
+}
+
+/// One earlier file read for this turn: its bytes as a part when it is a chat upload, and what
+/// the agent is told about it. `None`, with a warning, when it can no longer be read.
+async fn carried_attachment(
+    state: &AppState,
+    user_id: Uuid,
+    row: AttachedRow,
+) -> Option<(Option<a2a::Part>, AttachedFile)> {
+    let id = row.id;
+    if !row.storage_uri.starts_with(CHAT_UPLOAD_PREFIX) {
+        return match elsewhere_attachment(state, user_id, row).await {
+            Ok(file) => Some((None, file)),
+            Err(e) => {
+                tracing::warn!(%id, error = ?e, "an earlier attachment is left out of this turn");
+                None
+            }
+        };
+    }
+    match state.oci_storage.get_blob(&row.storage_uri).await {
+        Ok(bytes) => Some((
+            Some(a2a::file_part(
+                Vec::from(bytes),
+                Some(row.filename.clone()),
+                Some(row.mime_type.clone()),
+            )),
+            row.into_chat_upload(),
+        )),
+        Err(e) => {
+            tracing::warn!(%id, %e, "an earlier attachment is left out of this turn");
+            None
+        }
+    }
 }
 
 enum Resolved {
@@ -2619,9 +2763,51 @@ struct AttachedRow {
     storage_uri: String,
 }
 
+impl AttachedRow {
+    /// A chat upload as the agent is told about it.
+    fn into_chat_upload(self) -> AttachedFile {
+        AttachedFile {
+            reference: AttachmentRef::ChatUpload {
+                session_id: self.session_id,
+                file_id: self.id,
+            },
+            filename: self.filename,
+            media_type: self.mime_type,
+            size_bytes: self.size_bytes.max(0) as u64,
+        }
+    }
+}
+
 pub(crate) struct InboundAttachments {
     pub(crate) parts: Vec<a2a::Part>,
     pub(crate) files: Vec<AttachedFile>,
+}
+
+impl InboundAttachments {
+    /// What these files leave of the per-turn limits: a count, then bytes. A chat upload is in
+    /// both lists (its bytes in `parts`, its reference in `files`), an inline part only in
+    /// `parts`, and a file read from elsewhere only in `files`.
+    fn room_left(&self) -> (usize, u64) {
+        let inline_bytes: u64 = self
+            .parts
+            .iter()
+            .map(|p| match &p.content {
+                PartContent::Raw(data) => data.len() as u64,
+                _ => 0,
+            })
+            .sum();
+        let (count, bytes) = self
+            .files
+            .iter()
+            .filter(|f| !matches!(f.reference, AttachmentRef::ChatUpload { .. }))
+            .fold((self.parts.len(), inline_bytes), |(n, b), f| {
+                (n + 1, b + f.size_bytes)
+            });
+        (
+            MAX_ATTACHED_FILES.saturating_sub(count),
+            MAX_ATTACHED_BYTES.saturating_sub(bytes),
+        )
+    }
 }
 
 pub(crate) struct AttachedFile {
@@ -2686,13 +2872,13 @@ fn with_attachment_list<'q>(
     ))
 }
 
-fn append_attachment_note_part(req: &mut JsonRpcRequest, note: Option<&str>) {
+fn append_attachment_note(req: &mut JsonRpcRequest, note: Option<&str>) {
     let Some(note) = note else { return };
     let tagging = nasiko_agent_proxy::context_part::tagging_for_method(&req.method);
     let Some(message) = req.params.as_mut().and_then(|p| p.get_mut("message")) else {
         return;
     };
-    let _ = nasiko_agent_proxy::context_part::append_context_part(message, note, tagging);
+    let _ = nasiko_agent_proxy::context_part::append_user_text(message, note, tagging);
 }
 
 const CHAT_UPLOAD_PREFIX: &str = "chat-files/";
@@ -2924,9 +3110,14 @@ async fn coding_agent_stream(
         turn.task_id,
     )
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, agent_id = %turn.agent.id, "coding-agent dispatch turn failed to start");
-        A2aDispatchError::Internal(e.to_string())
+    .map_err(|e| match e {
+        crate::coding::turn::CodingTurnError::NotConfigured(message) => {
+            A2aDispatchError::Unavailable(message)
+        }
+        e => {
+            tracing::error!(error = %e, agent_id = %turn.agent.id, "coding-agent dispatch turn failed to start");
+            A2aDispatchError::Internal(e.to_string())
+        }
     })
 }
 
@@ -2978,6 +3169,9 @@ async fn harness_agent_stream(
     .map_err(|e| match e {
         crate::coding::turn::CodingTurnError::Busy
         | crate::coding::turn::CodingTurnError::Superseded => A2aDispatchError::SessionBusy,
+        crate::coding::turn::CodingTurnError::NotConfigured(message) => {
+            A2aDispatchError::Unavailable(message)
+        }
         e => {
             tracing::error!(error = %e, agent_id = %turn.agent.id, "harness dispatch turn failed to start");
             A2aDispatchError::Internal(e.to_string())
@@ -3081,18 +3275,6 @@ async fn ensure_coding_chat_session(
 /// resolved by id in `CpCallGuard::before_call`.
 const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
 
-/// Normalize a Python a2a-sdk JSONRPC event to CP native StreamResponse format.
-/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
-/// The per-agent metrics outcome of a non-streaming agent reply: a success status, no JSON-RPC
-/// `error`, and a task that did not end failed. The task state is read with the same wire-shape
-/// classifier the streaming relay ends its exchange on, which (unlike `extract_failure_message`)
-/// also reads the task-wrapped reply a non-streaming agent sends.
-fn non_streaming_reply_outcome(status_ok: bool, body: &serde_json::Value) -> RequestOutcome {
-    let task_failed =
-        a2a::classify_stream_disposition(&body.to_string()) == a2a::StreamDisposition::Failed;
-    RequestOutcome::from_success(status_ok && body.get("error").is_none() && !task_failed)
-}
-
 /// Why the agent's reply stream ended before its final event, in words for the user.
 fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     if err.is_timeout() {
@@ -3104,6 +3286,7 @@ fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     }
 }
 
+/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
 fn extract_failure_message(data: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(data).ok()?;
     let status_update = parsed
@@ -3787,44 +3970,6 @@ mod build_preamble_tests {
             preamble.matches("##").count(),
             1,
             "agent_facts must not be re-headed: {preamble:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod reply_outcome_tests {
-    use super::*;
-
-    #[test]
-    fn a_non_streaming_reply_is_ok_only_without_an_error_or_a_failed_task() {
-        let completed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
-            "id": "t", "status": {"state": "TASK_STATE_COMPLETED"}}}});
-        let flat_message = json!({"jsonrpc": "2.0", "id": "1",
-            "result": {"kind": "message", "parts": [{"kind": "text", "text": "ok"}]}});
-        let failed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
-            "id": "t", "status": {"state": "TASK_STATE_FAILED"}}}});
-        let rpc_error = json!({"jsonrpc": "2.0", "id": "1",
-            "error": {"code": -32601, "message": "method not found"}});
-
-        assert_eq!(
-            non_streaming_reply_outcome(true, &completed),
-            RequestOutcome::Ok
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &flat_message),
-            RequestOutcome::Ok
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(false, &completed),
-            RequestOutcome::Error
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &failed),
-            RequestOutcome::Error
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &rpc_error),
-            RequestOutcome::Error
         );
     }
 }

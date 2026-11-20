@@ -362,7 +362,7 @@ pub(crate) async fn by_skill(
                   a.version, a.status, a.tags, a.created_at
            FROM agents a
            WHERE ({access})
-             AND NOT a.is_internal
+             AND (NOT a.is_internal OR a.listed)
              AND EXISTS (
                  SELECT 1 FROM agent_skills s
                  WHERE s.agent_id = a.id AND s.tags @> ARRAY[$1]::text[]
@@ -631,7 +631,7 @@ pub(crate) async fn list(
     let sql = format!(
         r#"SELECT * FROM agents
            WHERE deleted_at IS NULL
-             AND NOT is_internal
+             AND (NOT is_internal OR listed)
              AND ($1::uuid IS NULL OR owner_id = $1)
              AND ({access})
              AND ($2::text IS NULL OR status = $2)
@@ -688,11 +688,14 @@ pub(crate) async fn live_status(state: &AppState, agent_id: Uuid, status: &str) 
     if status != "running" {
         return None;
     }
-    let live = state
-        .runtime
-        .status(&ContainerId::from_uuid(agent_id))
-        .await
-        .ok()?;
+    let container = ContainerId::from_uuid(agent_id);
+    // A serving agent is running: `is_serving` is answered from the runtime's own view (the
+    // Kubernetes pod watch) where `status` asks the cluster's API, once per agent per listing.
+    // Only an agent that isn't serving pays for the full `status`.
+    if state.runtime.is_serving(&container).await.unwrap_or(false) {
+        return None;
+    }
+    let live = state.runtime.status(&container).await.ok()?;
     use nasiko_runtime::RuntimeState;
     matches!(
         live.state,
