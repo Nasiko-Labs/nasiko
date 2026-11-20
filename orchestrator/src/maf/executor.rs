@@ -628,7 +628,8 @@ async fn run_maf_inner(
     // `done` and never re-run (agent calls are not idempotent). Each step sees
     // only its dependencies' results, and persists only its own row
     // (`persist_step`), so concurrent steps never overwrite each other.
-    let dag = StepDag::from_depends_on(maf_def.steps.iter().map(|s| s.ext.get("depends_on"))).map_err(|e| RunError::from(e.to_string()))?;
+    let dag = StepDag::from_depends_on(maf_def.steps.iter().map(|s| s.ext.get("depends_on")))
+        .map_err(|e| RunError::from(e.to_string()))?;
     let done: Vec<bool> = step_results.iter().map(|s| s.status == "success").collect();
     let shared = std::sync::Mutex::new(step_results);
     let added_tokens = std::sync::atomic::AtomicI64::new(0);
@@ -681,7 +682,9 @@ async fn run_maf_inner(
     total_tokens += added_tokens.into_inner();
     match outcome {
         DriveOutcome::Completed => {}
-        DriveOutcome::Stopped { reason: Ok(paused), .. } => {
+        DriveOutcome::Stopped {
+            reason: Ok(paused), ..
+        } => {
             return Ok(StepOutcome::AwaitingHuman(paused));
         }
         DriveOutcome::Stopped { reason: Err(e), .. } => return Err(e),

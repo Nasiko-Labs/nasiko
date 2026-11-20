@@ -16,7 +16,10 @@ impl std::fmt::Display for DagError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DagError::Malformed { step } => {
-                write!(f, "step {step}: depends_on must be an array of step positions")
+                write!(
+                    f,
+                    "step {step}: depends_on must be an array of step positions"
+                )
             }
             DagError::ForwardDependency { step, dep } => {
                 write!(f, "step {step}: depends_on {dep} must name an earlier step")
@@ -92,7 +95,11 @@ impl StepDag {
     pub fn layers(&self) -> Vec<Vec<usize>> {
         let mut depth = vec![0usize; self.deps.len()];
         for i in 0..self.deps.len() {
-            depth[i] = self.deps[i].iter().map(|&d| depth[d] + 1).max().unwrap_or(0);
+            depth[i] = self.deps[i]
+                .iter()
+                .map(|&d| depth[d] + 1)
+                .max()
+                .unwrap_or(0);
         }
         let n_layers = depth.iter().max().map_or(0, |m| m + 1);
         let mut layers = vec![Vec::new(); n_layers];
@@ -154,7 +161,8 @@ mod tests {
 
     #[test]
     fn ready_respects_deps_and_fan_out_cap() {
-        let dag = StepDag::from_deps(vec![vec![], vec![0], vec![0], vec![0], vec![1, 2, 3]]).unwrap();
+        let dag =
+            StepDag::from_deps(vec![vec![], vec![0], vec![0], vec![0], vec![1, 2, 3]]).unwrap();
         let mut done = vec![false; 5];
         let mut running = vec![false; 5];
         assert_eq!(dag.ready(&done, &running, 8), vec![0]);

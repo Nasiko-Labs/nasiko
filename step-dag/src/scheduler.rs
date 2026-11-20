@@ -137,8 +137,10 @@ mod tests {
         for n in [1, 2, 4, 16, 32] {
             let dag = fan_out(n);
             let t0 = Instant::now();
-            let out =
-                drive(&dag, vec![false; n + 2], 64, |i| sleep_runner(i, Default::default())).await;
+            let out = drive(&dag, vec![false; n + 2], 64, |i| {
+                sleep_runner(i, Default::default())
+            })
+            .await;
             assert_eq!(out, DriveOutcome::Completed);
             assert_eq!(t0.elapsed(), Duration::from_millis(300), "n={n}");
         }
@@ -148,7 +150,10 @@ mod tests {
     async fn fan_out_cap_bounds_concurrency() {
         let dag = fan_out(4);
         let t0 = Instant::now();
-        drive(&dag, vec![false; 6], 2, |i| sleep_runner(i, Default::default())).await;
+        drive(&dag, vec![false; 6], 2, |i| {
+            sleep_runner(i, Default::default())
+        })
+        .await;
         // 4 workers, 2 at a time = 2 waves.
         assert_eq!(t0.elapsed(), Duration::from_millis(400));
     }
@@ -179,7 +184,10 @@ mod tests {
     async fn resumed_steps_are_skipped() {
         let dag = fan_out(2);
         let log = Arc::new(Mutex::new(Vec::new()));
-        drive(&dag, vec![true, true, false, false], 8, |i| sleep_runner(i, log.clone())).await;
+        drive(&dag, vec![true, true, false, false], 8, |i| {
+            sleep_runner(i, log.clone())
+        })
+        .await;
         let log = log.lock().unwrap();
         assert!(!log.contains(&"start0".to_string()));
         assert!(!log.contains(&"start1".to_string()));
@@ -198,12 +206,22 @@ mod tests {
                 let ms = if i == 1 { 10 } else { 100 };
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 log.lock().unwrap().push(format!("end{i}"));
-                let end = if i == 1 { StepEnd::Stop("boom".to_string()) } else { StepEnd::Done };
+                let end = if i == 1 {
+                    StepEnd::Stop("boom".to_string())
+                } else {
+                    StepEnd::Done
+                };
                 (i, end)
             }
         })
         .await;
-        assert_eq!(out, DriveOutcome::Stopped { step: 1, reason: "boom".into() });
+        assert_eq!(
+            out,
+            DriveOutcome::Stopped {
+                step: 1,
+                reason: "boom".into()
+            }
+        );
         let log = log.lock().unwrap();
         assert!(log.contains(&"end2".to_string()));
         assert!(log.contains(&"end3".to_string()));
@@ -213,7 +231,8 @@ mod tests {
     #[tokio::test]
     async fn empty_dag_completes() {
         let dag = StepDag::from_deps(vec![]).unwrap();
-        let out: DriveOutcome<()> = drive(&dag, vec![], 4, |i| async move { (i, StepEnd::Done) }).await;
+        let out: DriveOutcome<()> =
+            drive(&dag, vec![], 4, |i| async move { (i, StepEnd::Done) }).await;
         assert_eq!(out, DriveOutcome::Completed);
     }
 
