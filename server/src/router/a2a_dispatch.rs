@@ -950,7 +950,7 @@ pub(crate) async fn orchestrator_stream(
     // traceparent + the flow_participants record `CpCallGuard` writes per leg.
     // `delegate_parallel` (opt-in): fans independent tasks out through the MAF DAG driver.
     // Never on a continuation, which may not reach any agent.
-    let extra_tools: Vec<Arc<dyn nasiko_react_agent::ToolDyn>> = if kind == TurnKind::User
+    let mut extra_tools: Vec<Arc<dyn nasiko_react_agent::ToolDyn>> = if kind == TurnKind::User
         && super::delegate_tool::offered(
             std::env::var(super::delegate_tool::ENV_FLAG)
                 .ok()
@@ -974,6 +974,14 @@ pub(crate) async fn orchestrator_stream(
     } else {
         Vec::new()
     };
+    if kind == TurnKind::User {
+        let cp_claims = crate::auth::Claims {
+            sub: user_id.to_string(),
+            username: String::new(),
+            is_superuser: false,
+        };
+        extra_tools.extend(crate::cp_mcp::tools::build_react_tools(state, &cp_claims));
+    }
     let mut orchestrator = Orchestrator::new(config, RegistrySource::Static(agents))
         .with_a2a_client(a2a_client)
         .with_guard(guard)
