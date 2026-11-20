@@ -1,0 +1,15 @@
+[package]
+name = "nasiko-harness-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rig-core = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
