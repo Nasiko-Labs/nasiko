@@ -39,6 +39,15 @@ pub fn read_json_body<T: for<'de> Deserialize<'de>>(
     })
 }
 
+/// Build output made safe to print: control characters (an ANSI or OSC escape a build echoed)
+/// are dropped, so they cannot recolour or rewrite the terminal; lines and tabs stay.
+fn printable_log(output: &str) -> String {
+    output
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 /// The message for a request that never got an HTTP answer (DNS, refused, TLS, timeout).
 fn unreachable(base_url: &str) -> String {
     format!("cannot reach control plane at {base_url}")
@@ -1259,8 +1268,11 @@ impl Client {
                 .map(str::to_owned)
         });
         let message = match detail {
-            Some(detail) => Self::version_conflict_message(&detail)
-                .unwrap_or_else(|| format!("build {build_id} failed: {detail}")),
+            Some(detail) => match Self::version_conflict_message(&detail) {
+                // A version clash never ran a build: there is no output to show.
+                Some(conflict) => return conflict,
+                None => format!("build {build_id} failed: {detail}"),
+            },
             None => format!(
                 "build {build_id} failed (no detail from server) — check the build's logs on the \
                  server, or the agent's with: nasiko logs <agent>"
@@ -1271,7 +1283,10 @@ impl Client {
             .and_then(|item| item.get("build_log_tail")?.as_str())
             .filter(|tail| !tail.trim().is_empty());
         match log_tail {
-            Some(tail) => format!("{message}\n\nlast lines of the build output:\n{tail}"),
+            Some(tail) => format!(
+                "{message}\n\nlast lines of the build output:\n{}",
+                printable_log(tail)
+            ),
             None => message,
         }
     }
@@ -2132,6 +2147,14 @@ mod tests {
              step 40\nerror[E0425]: cannot find value `x`"
         );
         status.assert();
+    }
+
+    #[test]
+    fn build_output_is_printed_without_terminal_escapes() {
+        assert_eq!(
+            printable_log("\u{1b}[31merror\u{1b}[0m\n\tat x\u{1b}]0;title\u{7}"),
+            "[31merror[0m\n\tat x]0;title"
+        );
     }
 
     #[test]

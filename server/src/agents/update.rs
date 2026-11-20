@@ -754,20 +754,16 @@ pub async fn execute_agent_update(
             .await;
 
             set_build_status(db, build_id, BuildStatus::Failed).await;
-            // Persist what explains the failure on the build row: the build output when the image
-            // built, otherwise the error text, which carries the builder's own log for a build
-            // failure. The `upload_status.error_message` column stays a generic reason because
-            // clients read it via GET /agents/uploads; the detail lives in the build logs.
+            // Persist what explains the failure on the build row and its last lines on the upload
+            // (`record_failed_build_output`). `upload_status.error_message` stays a generic reason;
+            // the detail is the upload's `build_log_tail` and the build logs.
             record_failed_build_output(
                 db,
                 state.oci_storage.as_ref(),
                 build_id,
                 &upload_id,
-                if build_logs.trim().is_empty() {
-                    &e
-                } else {
-                    &build_logs
-                },
+                &build_logs,
+                &e,
             )
             .await;
             set_upload_status(

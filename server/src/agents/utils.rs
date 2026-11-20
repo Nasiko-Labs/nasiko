@@ -483,19 +483,36 @@ const BUILD_LOG_TAIL_LINES: usize = 50;
 /// The most bytes of a failed build's output its upload keeps.
 const BUILD_LOG_TAIL_BYTES: usize = 8 * 1024;
 
-/// Records a failed build's output: on its build row, as every build's is ([`store_build_logs`]),
-/// and its last lines on the upload's own row (`upload_status.metadata.build_log_tail`), which
-/// `GET /api/agents/uploads/{id}` returns. The build row alone is not enough: a failed first upload
-/// removes the agent it created, and its build rows with it, while the upload row stays.
+/// Records what explains a failed build: on its build row, as every build's output is
+/// ([`store_build_logs`]), the build output when the image built (a later step failed), otherwise
+/// `error`, which carries the builder's own log for a build failure; and the last lines on the
+/// upload's own row (`upload_status.metadata.build_log_tail`), which
+/// `GET /api/agents/uploads/{id}` returns, with `error` after the build output when the image built,
+/// so a deploy failure is not hidden behind a successful build's last lines. The build row alone is
+/// not enough: a failed first upload removes the agent it created, and its build rows with it,
+/// while the upload row stays.
 pub(crate) async fn record_failed_build_output(
     db: &sqlx::PgPool,
     storage: &dyn nasiko_runtime::BlobStore,
     build_id: Uuid,
     upload_id: &str,
-    output: &str,
+    build_logs: &str,
+    error: &str,
 ) {
-    store_build_logs(db, storage, build_id, output).await;
-    let tail = log_tail(output);
+    let built = !build_logs.trim().is_empty();
+    store_build_logs(
+        db,
+        storage,
+        build_id,
+        if built { build_logs } else { error },
+    )
+    .await;
+    let output = if built {
+        format!("{}\n{error}", build_logs.trim_end())
+    } else {
+        error.to_owned()
+    };
+    let tail = log_tail(&output);
     if tail.is_empty() {
         return;
     }
@@ -575,12 +592,11 @@ mod tests {
 
     #[test]
     fn a_build_log_tail_keeps_the_end_of_one_long_line_whole_characters_only() {
-        let output = format!("{}é error at the end", "x".repeat(BUILD_LOG_TAIL_BYTES));
+        let output = format!("é{}", "x".repeat(BUILD_LOG_TAIL_BYTES - 1));
 
         let tail = log_tail(&output);
 
-        assert!(tail.len() <= BUILD_LOG_TAIL_BYTES);
-        assert!(tail.ends_with("é error at the end"), "{tail}");
+        assert_eq!(tail, "x".repeat(BUILD_LOG_TAIL_BYTES - 1));
         assert_eq!(log_tail("  \n"), "");
     }
 
