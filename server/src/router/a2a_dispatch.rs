@@ -1618,7 +1618,7 @@ async fn agent_stream(
         .agent_wake
         .before_forward(agent.id, Some(&flow_id))
         .await
-        .map_err(|refused| A2aDispatchError::Unavailable(refused.to_string()))?;
+        .map_err(A2aDispatchError::Unavailable)?;
     let caller = Caller {
         flow_id: Some(flow_id.clone()),
     };

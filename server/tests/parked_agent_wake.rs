@@ -22,8 +22,8 @@ use nasiko_runtime::{
     RuntimeError, RuntimeState,
 };
 use nasiko_server::agent_resolver::{Caller, ResolveError, resolve_target};
+use nasiko_server::agent_wake::AgentWake;
 use nasiko_server::agent_wake::parked::{ParkedAgentWake, WakeDeps, WorkloadDeployer};
-use nasiko_server::agent_wake::{AgentWake, WakeRefusal};
 use nasiko_server::agents::catalog_deploy;
 use serde_json::json;
 use serial_test::serial;
@@ -41,15 +41,8 @@ struct WakeableRuntime {
     replicas: Mutex<HashMap<ContainerId, u32>>,
     /// A started workload that never reaches Running.
     never_runs: AtomicBool,
-    /// Every scale-up is declined, as a layer in front of the runtime does when a limit does
-    /// not allow it.
-    declines: AtomicBool,
     /// How long `scale` takes, so concurrent wakes overlap.
     scale_delay: Duration,
-    /// How long a workload takes from its scale-up to answering, as a pod's startup does.
-    startup: Duration,
-    /// When each workload was last scaled up from zero.
-    started_at: Mutex<HashMap<ContainerId, std::time::Instant>>,
     /// While set, every `scale` waits on it until `release_scales`.
     scale_hold: Mutex<Option<Arc<Notify>>>,
     /// Scales that reached the hold.
@@ -80,11 +73,6 @@ impl WakeableRuntime {
 
     fn scaling_slowly(mut self) -> Self {
         self.scale_delay = Duration::from_millis(300);
-        self
-    }
-
-    fn starting_in(mut self, startup: Duration) -> Self {
-        self.startup = startup;
         self
     }
 
@@ -129,10 +117,7 @@ impl WakeableRuntime {
 
     fn serving(&self, id: &ContainerId) -> bool {
         let replicas = self.replicas.lock().unwrap().get(id).copied();
-        let started = self.started_at.lock().unwrap().get(id).copied();
-        replicas.is_some_and(|n| n > 0)
-            && !self.never_runs.load(Ordering::SeqCst)
-            && started.is_none_or(|at| at.elapsed() >= self.startup)
+        replicas.is_some_and(|n| n > 0) && !self.never_runs.load(Ordering::SeqCst)
     }
 
     fn status_of(&self, id: &ContainerId) -> DeploymentStatus {
@@ -172,9 +157,6 @@ impl ContainerRuntime for WakeableRuntime {
 
     async fn scale(&self, id: &ContainerId, replicas: u32) -> RuntimeResult<()> {
         self.runtime_calls.fetch_add(1, Ordering::SeqCst);
-        if replicas > 0 && self.declines.load(Ordering::SeqCst) {
-            return Err(declined());
-        }
         if replicas > 0 {
             self.scale_ups.fetch_add(1, Ordering::SeqCst);
         }
@@ -186,12 +168,6 @@ impl ContainerRuntime for WakeableRuntime {
         }
         match self.replicas.lock().unwrap().get_mut(id) {
             Some(current) => {
-                let mut started_at = self.started_at.lock().unwrap();
-                if replicas == 0 {
-                    started_at.remove(id);
-                } else if *current == 0 {
-                    started_at.insert(id.clone(), std::time::Instant::now());
-                }
                 *current = replicas;
                 Ok(())
             }
@@ -221,20 +197,6 @@ impl ContainerRuntime for WakeableRuntime {
         }
     }
 
-    /// Asks often, so a test's timing is the workload's startup, not the default's 3 s poll.
-    async fn wait_routable(&self, id: &ContainerId, timeout: Duration) -> RuntimeResult<String> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if self.serving(id) {
-                return Ok(self.address.clone());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(RuntimeError::Timeout(format!("{id} to become routable")));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
     async fn logs(&self, _id: &ContainerId, _tail: u32) -> RuntimeResult<Vec<String>> {
         Ok(Vec::new())
     }
@@ -250,44 +212,14 @@ impl ContainerRuntime for WakeableRuntime {
 
 const BUDGET: Duration = Duration::from_secs(5);
 
-const DECLINED_CODE: &str = "limit_reached";
-const DECLINED_REASON: &str =
-    "This workspace cannot start more agents right now. Ask an admin to raise its limit.";
-
-fn declined() -> RuntimeError {
-    RuntimeError::Declined {
-        code: DECLINED_CODE.to_owned(),
-        message: DECLINED_REASON.to_owned(),
-    }
-}
-
-fn declined_refusal() -> WakeRefusal {
-    WakeRefusal::Declined {
-        code: DECLINED_CODE.to_owned(),
-        message: DECLINED_REASON.to_owned(),
-    }
-}
-
-/// A deployer whose deploy a layer in front of the runtime declines.
-struct DecliningDeploy;
-
-#[async_trait]
-impl WorkloadDeployer for DecliningDeploy {
-    async fn deploy(&self, _agent_id: Uuid) -> Result<(), WakeRefusal> {
-        Err(declined_refusal())
-    }
-}
-
 /// A deployer that cannot deploy: the tests that use it have a workload to scale, or show what a
 /// failed deploy leaves.
 struct NoDeploy;
 
 #[async_trait]
 impl WorkloadDeployer for NoDeploy {
-    async fn deploy(&self, _agent_id: Uuid) -> Result<(), WakeRefusal> {
-        Err(WakeRefusal::Unavailable(
-            "the agent's workload could not be deployed".to_owned(),
-        ))
+    async fn deploy(&self, _agent_id: Uuid) -> Result<(), String> {
+        Err("the agent's workload could not be deployed".to_owned())
     }
 }
 
@@ -302,16 +234,6 @@ async fn wake_with(
     runtime: Arc<WakeableRuntime>,
     deployer: Arc<dyn WorkloadDeployer>,
 ) -> ParkedAgentWake {
-    wake_within(server, runtime, deployer, BUDGET).await
-}
-
-/// A wake with its own budget: one server replica's, beside another's with a different one.
-async fn wake_within(
-    server: &common::TestServer,
-    runtime: Arc<WakeableRuntime>,
-    deployer: Arc<dyn WorkloadDeployer>,
-    budget: Duration,
-) -> ParkedAgentWake {
     let db = PgPoolOptions::new()
         .max_connections(4)
         .connect_with((*server.db.connect_options()).clone())
@@ -324,7 +246,7 @@ async fn wake_within(
         flow_events: server.flow_events.clone(),
         deployer,
     };
-    ParkedAgentWake::new(deps, budget)
+    ParkedAgentWake::new(deps, BUDGET)
 }
 
 /// The platform's deployer over `server`'s state, as the composition root wires it.
@@ -422,15 +344,6 @@ async fn advisory_locks_held(db: &PgPool) -> i64 {
     .expect("read pg_locks")
 }
 
-/// How many wakes claim `agent` (`agent_wake_claims`).
-async fn wake_claims(server: &common::TestServer, agent: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM agent_wake_claims WHERE agent_id = $1")
-        .bind(agent)
-        .fetch_one(&server.db)
-        .await
-        .expect("count wake claims")
-}
-
 async fn eventually<F, Fut>(what: &str, check: F)
 where
     F: Fn() -> Fut,
@@ -506,11 +419,6 @@ async fn a_parked_agent_is_scaled_up_waited_for_and_its_park_undone() {
         deployment_statuses(&server, agent).await,
         vec!["running".to_owned(), "stopped".to_owned()],
         "the newest deployment is live again; history stays as it was"
-    );
-    assert_eq!(
-        wake_claims(&server, agent).await,
-        0,
-        "a finished wake claims the agent no longer"
     );
     let event = events
         .try_recv()
@@ -619,13 +527,7 @@ async fn a_parked_agent_whose_missing_workload_cannot_be_deployed_is_refused_and
         status_and_fresh_stamp(&server, agent).await,
         ("parked".to_owned(), false)
     );
-    // The failed wake's cleanup (`ParkAgainUnlessWoken`) takes the agent's lock on a task of its
-    // own as the call returns; it must let go of it.
-    eventually(
-        "the failed wake's cleanup to release the agent's lock",
-        || async { advisory_locks_held(&server.db).await == 0 },
-    )
-    .await;
+    assert_eq!(advisory_locks_held(&server.db).await, 0);
     server.cleanup().await;
 }
 
@@ -646,9 +548,7 @@ async fn an_agent_that_does_not_come_up_in_time_is_refused_and_stays_parked() {
 
     assert_eq!(
         refused,
-        Err(WakeRefusal::Unavailable(
-            "the agent did not start in time, try again shortly".to_owned()
-        ))
+        Err("the agent did not start in time, try again shortly".to_owned())
     );
     assert!(
         started.elapsed() < BUDGET + Duration::from_secs(2),
@@ -841,332 +741,6 @@ async fn serving_from_a_workload_stamps_the_idle_clock_at_most_once_a_minute() {
     assert_eq!(
         status_and_fresh_stamp(&server, agent).await,
         ("stopped".to_owned(), false)
-    );
-    server.cleanup().await;
-}
-
-/// A burst of calls to many parked agents at once, as a morning start or a broadcast makes. A wake
-/// holds a wake slot only to start the workload and to mark the row, not while the agent starts,
-/// so the agents start together and every call is served within the budget. Holding the slot for
-/// the whole startup ran the wakes a few at a time: on GKE, 400 calls in two minutes woke 77.
-#[tokio::test]
-#[serial]
-async fn a_burst_of_calls_to_many_parked_agents_wakes_them_together() {
-    const AGENTS: usize = 12;
-    const STARTUP: Duration = Duration::from_secs(1);
-    let (address, _hits) = start_counting_agent().await;
-    let server = common::TestServer::start().await;
-    let mut runtime = WakeableRuntime::answering_at(address).starting_in(STARTUP);
-    let mut agents = Vec::with_capacity(AGENTS);
-    for _ in 0..AGENTS {
-        let agent = seed_agent(&server, "parked", None).await;
-        runtime = runtime.with_parked_workload(agent);
-        agents.push(agent);
-    }
-    let runtime = Arc::new(runtime);
-    // A pool of 4: one wake slot, the fewest any server runs with.
-    let wake = Arc::new(wake_over(&server, runtime.clone()).await);
-    let started = std::time::Instant::now();
-
-    let calls = agents.iter().map(|&agent| {
-        let wake = wake.clone();
-        tokio::spawn(async move { wake.before_forward(agent, None).await })
-    });
-    let outcomes = futures::future::join_all(calls).await;
-
-    let refused: Vec<_> = outcomes
-        .into_iter()
-        .map(|outcome| outcome.expect("the call task"))
-        .filter(Result::is_err)
-        .collect();
-    assert!(
-        refused.is_empty(),
-        "{} of {AGENTS} calls refused: {refused:?}",
-        refused.len()
-    );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < STARTUP * 3,
-        "the agents started one after another: {elapsed:?}"
-    );
-    for agent in agents {
-        assert_eq!(
-            status_and_fresh_stamp(&server, agent).await,
-            ("running".to_owned(), true)
-        );
-    }
-    server.cleanup().await;
-}
-
-/// While its agent starts, a wake holds neither the agent's lock nor a pooled connection: those
-/// are what bounded how many agents could wake at once.
-#[tokio::test]
-#[serial]
-async fn a_wake_waiting_for_its_agent_holds_no_lock() {
-    let (address, _hits) = start_counting_agent().await;
-    let server = common::TestServer::start().await;
-    let agent = seed_agent(&server, "parked", None).await;
-    let runtime = Arc::new(
-        WakeableRuntime::answering_at(address)
-            .with_parked_workload(agent)
-            .starting_in(Duration::from_secs(2)),
-    );
-    let wake = Arc::new(wake_over(&server, runtime.clone()).await);
-    let waking = tokio::spawn({
-        let wake = wake.clone();
-        async move { wake.before_forward(agent, None).await }
-    });
-    eventually("the wake to scale the workload up", || async {
-        runtime.scale_ups() == 1
-    })
-    .await;
-
-    eventually("the started wake to release the agent's lock", || async {
-        advisory_locks_held(&server.db).await == 0
-    })
-    .await;
-    assert!(
-        !waking.is_finished(),
-        "precondition: the agent is still starting"
-    );
-    assert_eq!(
-        status_and_fresh_stamp(&server, agent).await.0,
-        "parked",
-        "the row is marked only once the agent answers"
-    );
-
-    assert_eq!(waking.await.expect("the call task"), Ok(()));
-    assert_eq!(
-        status_and_fresh_stamp(&server, agent).await,
-        ("running".to_owned(), true)
-    );
-    assert_eq!(advisory_locks_held(&server.db).await, 0);
-    server.cleanup().await;
-}
-
-/// Two server replicas wake the same agent: the first gives up at the end of its shorter budget
-/// while the second still waits. The first's cleanup must not scale the workload down under the
-/// second, which then answers its call; had it, the second would be refused too.
-#[tokio::test]
-#[serial]
-async fn a_failed_wake_leaves_the_workload_up_for_a_later_wake_of_the_agent() {
-    let (address, _hits) = start_counting_agent().await;
-    let server = common::TestServer::start().await;
-    let agent = seed_agent(&server, "parked", None).await;
-    let runtime = Arc::new(
-        WakeableRuntime::answering_at(address)
-            .with_parked_workload(agent)
-            .starting_in(Duration::from_secs(2)),
-    );
-    let impatient = Arc::new(
-        wake_within(
-            &server,
-            runtime.clone(),
-            Arc::new(NoDeploy),
-            Duration::from_millis(800),
-        )
-        .await,
-    );
-    let patient = wake_over(&server, runtime.clone()).await;
-    let first = tokio::spawn({
-        let impatient = impatient.clone();
-        async move { impatient.before_forward(agent, None).await }
-    });
-    eventually("the first wake to scale the workload up", || async {
-        runtime.scale_ups() == 1
-    })
-    .await;
-
-    let second = patient.before_forward(agent, None).await;
-
-    assert_eq!(
-        first.await.expect("the first call task"),
-        Err(WakeRefusal::Unavailable(
-            "the agent did not start in time, try again shortly".to_owned()
-        ))
-    );
-    assert_eq!(second, Ok(()));
-    // The first's cleanup runs on its own task: give it time to have scaled down, had it.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(runtime.replicas_of(agent), Some(1));
-    assert_eq!(
-        status_and_fresh_stamp(&server, agent).await,
-        ("running".to_owned(), true)
-    );
-    server.cleanup().await;
-}
-
-/// The other half of the claim: a wake that fails with no later wake behind it still scales the
-/// workload back down, so nothing runs, and bills, under a parked row.
-#[tokio::test]
-#[serial]
-async fn a_failed_wake_with_no_later_wake_scales_the_workload_back_down() {
-    let server = common::TestServer::start().await;
-    let agent = seed_agent(&server, "parked", None).await;
-    let runtime = Arc::new(
-        WakeableRuntime::answering_at("http://127.0.0.1:1")
-            .with_parked_workload(agent)
-            .never_running(),
-    );
-    let wake = wake_within(
-        &server,
-        runtime.clone(),
-        Arc::new(NoDeploy),
-        Duration::from_millis(500),
-    )
-    .await;
-
-    assert!(wake.before_forward(agent, None).await.is_err());
-
-    eventually(
-        "the failed wake to scale its workload back down",
-        || async { runtime.replicas_of(agent) == Some(0) },
-    )
-    .await;
-    assert_eq!(
-        status_and_fresh_stamp(&server, agent).await,
-        ("parked".to_owned(), false)
-    );
-    server.cleanup().await;
-}
-
-/// Two replicas wake the same agent, and the one that started later (so its deadline is the later
-/// one) goes away mid-wait: its client disconnected. Its cleanup must leave the workload to the
-/// wake that is still waiting, which then serves its call; a single "latest deadline" on the row
-/// could not tell that wake from a finished one.
-#[tokio::test]
-#[serial]
-async fn a_dropped_wake_leaves_the_workload_to_an_earlier_wake_still_waiting() {
-    let (address, _hits) = start_counting_agent().await;
-    let server = common::TestServer::start().await;
-    let agent = seed_agent(&server, "parked", None).await;
-    let runtime = Arc::new(
-        WakeableRuntime::answering_at(address)
-            .with_parked_workload(agent)
-            .starting_in(Duration::from_secs(2)),
-    );
-    let earlier = Arc::new(wake_over(&server, runtime.clone()).await);
-    let later = Arc::new(wake_over(&server, runtime.clone()).await);
-    let first = tokio::spawn({
-        let earlier = earlier.clone();
-        async move { earlier.before_forward(agent, None).await }
-    });
-    eventually("the first wake to claim the agent", || async {
-        wake_claims(&server, agent).await == 1
-    })
-    .await;
-    let dropped = tokio::spawn({
-        let later = later.clone();
-        async move { later.before_forward(agent, None).await }
-    });
-    eventually("the second wake to claim the agent", || async {
-        wake_claims(&server, agent).await == 2
-    })
-    .await;
-
-    dropped.abort();
-    eventually("the dropped wake's cleanup to drop its claim", || async {
-        wake_claims(&server, agent).await == 1
-    })
-    .await;
-
-    assert_eq!(
-        runtime.replicas_of(agent),
-        Some(1),
-        "left up for the first wake"
-    );
-    assert_eq!(first.await.expect("the first call task"), Ok(()));
-    assert_eq!(
-        status_and_fresh_stamp(&server, agent).await,
-        ("running".to_owned(), true)
-    );
-    assert_eq!(wake_claims(&server, agent).await, 0);
-    server.cleanup().await;
-}
-
-/// A limit that does not allow the agent declines its scale-up: the caller is told the reason,
-/// not that the agent "could not be started", and the row stays parked.
-#[tokio::test]
-#[serial]
-async fn a_declined_scale_up_refuses_the_call_with_the_plans_reason() {
-    let server = common::TestServer::start().await;
-    let agent = seed_agent(&server, "parked", None).await;
-    let runtime = Arc::new(WakeableRuntime::default().with_parked_workload(agent));
-    runtime.declines.store(true, Ordering::SeqCst);
-    let wake = wake_over(&server, runtime.clone()).await;
-
-    let refused = wake.before_forward(agent, None).await;
-
-    assert_eq!(refused, Err(declined_refusal()));
-    assert_eq!(runtime.replicas_of(agent), Some(0), "nothing was started");
-    assert_eq!(
-        status_and_fresh_stamp(&server, agent).await,
-        ("parked".to_owned(), false)
-    );
-    server.cleanup().await;
-}
-
-/// The same for a row parked before parking scaled workloads, whose wake deploys a workload: a
-/// declined deploy reaches the caller with its reason.
-#[tokio::test]
-#[serial]
-async fn a_declined_deploy_of_a_missing_workload_refuses_the_call_with_the_plans_reason() {
-    let server = common::TestServer::start().await;
-    let agent = seed_agent(&server, "parked", None).await;
-    let runtime = Arc::new(WakeableRuntime::default());
-    let wake = wake_with(&server, runtime.clone(), Arc::new(DecliningDeploy)).await;
-
-    let refused = wake.before_forward(agent, None).await;
-
-    assert_eq!(refused, Err(declined_refusal()));
-    assert_eq!(
-        status_and_fresh_stamp(&server, agent).await,
-        ("parked".to_owned(), false)
-    );
-    server.cleanup().await;
-}
-
-/// Through the proxy: the call answers with the reason in the error body, and no
-/// `Retry-After`, since retrying does not help until the user acts.
-#[tokio::test]
-#[serial]
-async fn the_proxy_answers_a_declined_wake_with_the_plans_reason() {
-    let runtime = Arc::new(WakeableRuntime::default());
-    runtime.declines.store(true, Ordering::SeqCst);
-    let server = common::TestServer::start_with_runtime(|_| {}, runtime.clone()).await;
-    let agent = seed_agent(&server, "parked", None).await;
-    runtime
-        .replicas
-        .lock()
-        .unwrap()
-        .insert(ContainerId::from_uuid(agent), 0);
-    let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM agents WHERE id = $1")
-        .bind(agent)
-        .fetch_one(&server.db)
-        .await
-        .unwrap();
-    server
-        .state
-        .agent_wake
-        .install(Arc::new(wake_over(&server, runtime.clone()).await));
-
-    let res = common::as_superuser(
-        server
-            .client
-            .get(server.url(&format!("/api/agents/{agent}/.well-known/agent-card.json"))),
-        &owner.to_string(),
-        "parked-wake",
-    )
-    .send()
-    .await
-    .expect("request");
-
-    assert_eq!(res.status(), 503);
-    assert!(res.headers().get("retry-after").is_none());
-    let body: serde_json::Value = res.json().await.unwrap();
-    assert_eq!(
-        body,
-        json!({"error": DECLINED_REASON, "code": DECLINED_CODE})
     );
     server.cleanup().await;
 }

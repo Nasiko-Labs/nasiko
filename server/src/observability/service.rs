@@ -1549,14 +1549,15 @@ impl ObservabilityService {
                 .map_err(|e| ObservabilityError::Internal(e.to_string()))?,
             ),
         };
-        // `Some(&[])` (an org unit with no members) filters to nobody, not everybody.
+        let user_ids = access
+            .user_ids
+            .filter(|ids| !ids.is_empty())
+            .map(<[uuid::Uuid]>::to_vec)
+            .unwrap_or_default();
         Ok(ScopeBinds {
             agent_names,
-            has_user_filter: access.user_ids.is_some(),
-            user_ids: access
-                .user_ids
-                .map(<[uuid::Uuid]>::to_vec)
-                .unwrap_or_default(),
+            has_user_filter: !user_ids.is_empty(),
+            user_ids,
         })
     }
 
@@ -2852,11 +2853,13 @@ impl ObservabilityService {
         let agent_filter: Option<&str> = agent_name;
         let model_filter: Option<&str> = model;
         let provider_filter: Option<&str> = provider;
-        // `None` means no filter. `Some(&[])` (an org unit with no members) binds an empty array,
-        // and `= ANY('{}'::uuid[])` matches nobody, which is what it should see.
-        let has_user_filter = user_ids.is_some();
-        let user_id_list: Vec<uuid::Uuid> =
-            user_ids.map(<[uuid::Uuid]>::to_vec).unwrap_or_default();
+        // Empty slice means "no filter" — sqlx binds it as an empty array,
+        // and `= ANY('{}'::uuid[])` matches nothing, so we use a NULL flag.
+        let has_user_filter = user_ids.is_some_and(|ids| !ids.is_empty());
+        let user_id_list: Vec<uuid::Uuid> = user_ids
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.to_vec())
+            .unwrap_or_default();
 
         // Shared WHERE fragment: agent, model, provider, user_id filters.
         // $1/$2 = time window, $3 = agent, $4 = model, $5 = provider,
@@ -3895,6 +3898,7 @@ impl ObservabilityService {
     ) -> Result<Vec<WorkflowFinopsRow>, ObservabilityError> {
         let org_user_ids = access
             .user_ids
+            .filter(|ids| !ids.is_empty())
             .map(<[uuid::Uuid]>::to_vec)
             .unwrap_or_default();
         #[derive(sqlx::FromRow)]
@@ -3926,7 +3930,7 @@ impl ObservabilityService {
         .bind(end)
         .bind(agent_name)
         .bind(access.workflow_owner)
-        .bind(access.user_ids.is_some())
+        .bind(!org_user_ids.is_empty())
         .bind(&org_user_ids)
         .fetch_all(&self.db)
         .await

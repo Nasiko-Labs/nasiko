@@ -604,23 +604,6 @@ fn default_limit() -> i64 {
     50
 }
 
-/// The response header carrying how many agents a listing matches across all its pages. The
-/// conventions put a list's `total_count` in its envelope (`oss/docs/API_CONVENTIONS.md`,
-/// section 1); this list predates the envelope and its body stays the bare array every client
-/// reads, so the count rides a header instead. A page shorter than `limit` is still the last one.
-pub const TOTAL_COUNT_HEADER: &str = "x-total-count";
-
-/// `response` with [`TOTAL_COUNT_HEADER`] set to `total`: the full filtered count, never the size
-/// of the page. Counted by its own statement, so a write between the two can leave it one off the
-/// rows; a client pages by short page, not by the total.
-pub fn with_total_count(mut response: Response, total: i64) -> Response {
-    response.headers_mut().insert(
-        axum::http::HeaderName::from_static(TOTAL_COUNT_HEADER),
-        axum::http::HeaderValue::from(total),
-    );
-    response
-}
-
 /// List agents visible to the caller (superuser → all; otherwise owner ∪
 /// public ∪ user-grant — see `agent_access_predicate`).
 #[utoipa::path(
@@ -629,8 +612,7 @@ pub fn with_total_count(mut response: Response, total: i64) -> Response {
     tag = "catalog",
     params(ListQuery),
     responses(
-        (status = 200, description = "One page of the agents visible to the caller", body = [Agent],
-            headers(("x-total-count" = i64, description = "How many agents match across all pages"))),
+        (status = 200, description = "Agents visible to the caller", body = [Agent]),
     ),
 )]
 pub(crate) async fn list(
@@ -646,37 +628,32 @@ pub(crate) async fn list(
         Err(resp) => return resp,
     };
 
-    let filter = format!(
-        r#"FROM agents
+    let sql = format!(
+        r#"SELECT * FROM agents
            WHERE deleted_at IS NULL
              AND NOT is_internal
              AND ($1::uuid IS NULL OR owner_id = $1)
              AND ({access})
-             AND ($2::text IS NULL OR status = $2)"#,
-        access = agent_access_predicate("$3", "$4", "agents")
+             AND ($2::text IS NULL OR status = $2)
+           ORDER BY created_at DESC
+           LIMIT $4 OFFSET $5"#,
+        access = agent_access_predicate("$3", "$6", "agents")
     );
-    let page_sql = format!("SELECT * {filter} ORDER BY created_at DESC LIMIT $5 OFFSET $6");
-    let count_sql = format!("SELECT count(*) {filter}");
 
-    let page = sqlx::query_as::<_, Agent>(&page_sql)
+    let agents = sqlx::query_as::<_, Agent>(&sql)
         .bind(q.owner)
         .bind(&q.status)
         .bind(scope.user)
-        .bind(&scope.org_granted)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&state.db);
-    let total = sqlx::query_scalar::<_, i64>(&count_sql)
-        .bind(q.owner)
-        .bind(&q.status)
-        .bind(scope.user)
         .bind(&scope.org_granted)
-        .fetch_one(&state.db);
+        .fetch_all(&state.db)
+        .await;
 
-    match tokio::try_join!(page, total) {
-        Ok((mut list, total)) => {
+    match agents {
+        Ok(mut list) => {
             reconcile_running_status(&state, &mut list).await;
-            with_total_count(Json(list).into_response(), total)
+            Json(list).into_response()
         }
         Err(e) => {
             tracing::error!(%e, "list agents: db error");

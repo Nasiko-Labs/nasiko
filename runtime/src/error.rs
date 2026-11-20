@@ -48,13 +48,6 @@ pub enum RuntimeError {
     #[error("unsupported operation: {0}")]
     Unsupported(String),
 
-    /// A layer in front of the backend refused the change for a reason the user can act on (a
-    /// limit they can lift), and nothing was changed. `message` is written for the
-    /// user and safe to show; `code` is a stable slug a client switches on. Retrying does not help
-    /// until the user acts.
-    #[error("declined [{code}]: {message}")]
-    Declined { code: String, message: String },
-
     /// An unexpected error from the backend that does not fit a more specific variant.
     #[error("internal error: {0}")]
     Internal(String),

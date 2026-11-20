@@ -81,10 +81,6 @@ pub enum ResolveError {
     /// parked it as the request reached it, or the wake that ran first did not finish.
     #[error("agent was parked as this request reached it")]
     ParkedMidRequest,
-    /// The agent was parked as this request reached it, and waking it again was refused: the
-    /// refusal says why (a declined start keeps its reason).
-    #[error("waking the agent was refused: {0}")]
-    WakeRefused(crate::agent_wake::WakeRefusal),
     #[error("no endpoint found for agent '{0}'")]
     NoEndpoint(String),
     #[error("database error: {0}")]
@@ -96,10 +92,9 @@ impl ResolveError {
     pub fn http_status(&self) -> StatusCode {
         match self {
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::NotRunning(_)
-            | Self::WorkloadDown(_)
-            | Self::ParkedMidRequest
-            | Self::WakeRefused(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NotRunning(_) | Self::WorkloadDown(_) | Self::ParkedMidRequest => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::NoEndpoint(_) => StatusCode::BAD_GATEWAY,
             Self::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -108,24 +103,7 @@ impl ResolveError {
     /// How many seconds a client should wait before it tries again, for a refusal that a retry
     /// can get past: a park that raced the request is settled, or the agent woken, by then.
     pub fn retry_after_secs(&self) -> Option<u64> {
-        match self {
-            Self::ParkedMidRequest => Some(PARKED_MID_REQUEST_RETRY_AFTER_SECS),
-            Self::WakeRefused(refused) => refused.retry_after_secs(),
-            _ => None,
-        }
-    }
-
-    /// The stable slug a client switches on (`oss/docs/API_CONVENTIONS.md` section 2).
-    pub fn code(&self) -> &str {
-        match self {
-            Self::NotFound => "agent_not_found",
-            Self::NotRunning(_) => "agent_not_running",
-            Self::WorkloadDown(_) => "agent_workload_down",
-            Self::ParkedMidRequest => "agent_parked_mid_request",
-            Self::WakeRefused(refused) => refused.code(),
-            Self::NoEndpoint(_) => "agent_unreachable",
-            Self::Db(_) => "internal_error",
-        }
+        matches!(self, Self::ParkedMidRequest).then_some(PARKED_MID_REQUEST_RETRY_AFTER_SECS)
     }
 
     /// What a client is told. Backend and database text stays in the logs.
@@ -139,7 +117,6 @@ impl ResolveError {
             Self::ParkedMidRequest => {
                 "the agent was parked as this request reached it; try again shortly".into()
             }
-            Self::WakeRefused(refused) => refused.message().to_owned(),
             Self::NoEndpoint(_) => "agent has no reachable endpoint".into(),
             Self::Db(_) => "internal error".into(),
         }
@@ -286,7 +263,7 @@ async fn resolve_after_park(
         .await
     {
         tracing::warn!(agent_id = %row.id, %msg, "agent resolver: waking a just-parked agent failed");
-        return Err(ResolveError::WakeRefused(msg));
+        return Err(ResolveError::ParkedMidRequest);
     }
     let current = load_agent(state, row.id).await?;
     if current.status != "running" {
@@ -441,7 +418,7 @@ impl nasiko_hitl::AgentTargetResolver for ServerTargetResolver {
             tracing::warn!(%agent_id, %msg, "agent target resolution: before_forward refused");
             return Err(nasiko_hitl::ResolveFailure::new(
                 StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                msg.to_string(),
+                msg,
             ));
         }
         let caller = Caller {
@@ -531,29 +508,6 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.http_status().as_u16(), expected, "{error}");
         }
-    }
-
-    /// A request that met a park and whose second wake was declined used to get the generic
-    /// "parked as this request reached it"; it now gets the reason.
-    #[test]
-    fn a_refused_second_wake_carries_its_reason() {
-        let declined = ResolveError::WakeRefused(crate::agent_wake::WakeRefusal::Declined {
-            code: "workspace_stopped".into(),
-            message: "This workspace is stopped.".into(),
-        });
-        assert_eq!(declined.http_status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(declined.code(), "workspace_stopped");
-        assert_eq!(declined.client_message(), "This workspace is stopped.");
-        assert_eq!(declined.retry_after_secs(), None);
-
-        let unavailable = ResolveError::WakeRefused(crate::agent_wake::WakeRefusal::Unavailable(
-            "try again shortly".into(),
-        ));
-        assert_eq!(unavailable.code(), "agent_unavailable");
-        assert_eq!(
-            unavailable.retry_after_secs(),
-            Some(crate::agent_wake::WAKE_UNAVAILABLE_RETRY_AFTER_SECS)
-        );
     }
 
     #[test]

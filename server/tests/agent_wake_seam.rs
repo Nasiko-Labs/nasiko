@@ -3,8 +3,7 @@
 //! `ServerTargetResolver` MAF steps and HITL nudges resolve through): a seam that refuses must stop
 //! the call before anything reaches the agent, it is asked before the agent's address is resolved
 //! (a parked agent has none until it is woken), and it is asked only about an agent that is really
-//! about to be called, never about one the orchestrator merely lists. The seam here refuses as a
-//! limit would (a declined start), and every path hands the caller the refusal's own reason.
+//! about to be called, never about one the orchestrator merely lists.
 //!
 //! Requires infra (Postgres, Redis, S3) like the rest of the suite:
 //!   cargo test -p nasiko-server --test agent_wake_seam -- --test-threads=1
@@ -22,15 +21,12 @@ use nasiko_hitl::{AgentTargetResolver, ResolveCaller, ResolveFailure};
 use nasiko_react_agent::CallGuard;
 use nasiko_server::acl::{CpCallGuard, TurnCandidates, TurnLegs};
 use nasiko_server::agent_resolver::ServerTargetResolver;
-use nasiko_server::agent_wake::{AgentWake, WakeRefusal};
+use nasiko_server::agent_wake::AgentWake;
 use serde_json::{Value, json};
 use serial_test::serial;
 use uuid::Uuid;
 
-/// The reason a limit's refusal gives, which every path must pass on to its caller.
-const REFUSAL: &str =
-    "This workspace cannot start more agents right now. Ask an admin to raise its limit.";
-const REFUSAL_CODE: &str = "limit_reached";
+const REFUSAL: &str = "the agent is not ready";
 
 /// Refuses while `refuse` is set, and records every agent it was asked about.
 struct ScriptedWake {
@@ -60,17 +56,10 @@ impl ScriptedWake {
 
 #[async_trait]
 impl AgentWake for ScriptedWake {
-    async fn before_forward(
-        &self,
-        agent_id: Uuid,
-        _flow_id: Option<&str>,
-    ) -> Result<(), WakeRefusal> {
+    async fn before_forward(&self, agent_id: Uuid, _flow_id: Option<&str>) -> Result<(), String> {
         self.asked.lock().unwrap().push(agent_id);
         if self.refuse.load(Ordering::SeqCst) {
-            return Err(WakeRefusal::Declined {
-                code: REFUSAL_CODE.to_owned(),
-                message: REFUSAL.to_owned(),
-            });
+            return Err(REFUSAL.to_string());
         }
         Ok(())
     }
@@ -195,12 +184,6 @@ async fn a_refusing_seam_answers_503_before_the_agent_proxy_forwards() {
     let refused = post_as(&server, owner, &path, &body).await;
 
     assert_eq!(refused.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        refused.headers().get("retry-after").is_none(),
-        "a retry does not get past a declined start"
-    );
-    let reason: Value = refused.json().await.unwrap();
-    assert_eq!(reason, json!({"error": REFUSAL, "code": REFUSAL_CODE}));
     assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the agent");
     assert_eq!(
         wake.asked(),

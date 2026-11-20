@@ -104,6 +104,22 @@ pub struct Identity {
 pub trait AuthService: Send + Sync + 'static {
     async fn validate_token(&self, token: &str) -> Result<Identity, AuthError>;
     async fn issue_token(&self, identity: &Identity) -> Result<String, AuthError>;
+    /// Mint a session token bound to a paired mobile device (`token_type =
+    /// "device"`, `dev` = `device_id`), valid for `ttl_secs`, recorded like a
+    /// session so per-jti and per-user revocation cover it. The server refuses
+    /// it once the device is revoked, whatever the token's own expiry. The
+    /// default refuses: an auth service that cannot record tokens cannot
+    /// issue one that must be revocable.
+    async fn issue_device_token(
+        &self,
+        _identity: &Identity,
+        _device_id: &str,
+        _ttl_secs: u64,
+    ) -> Result<String, AuthError> {
+        Err(AuthError::InvalidToken(
+            "device tokens are not supported by this auth service".into(),
+        ))
+    }
     /// Mint a short-lived, scoped, audience-bound token FROM an authenticated
     /// session (ui/docs/adr/0001a). The token is recorded like a session so
     /// per-user and per-jti revocation cover it. Scopes outside

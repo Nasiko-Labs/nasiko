@@ -256,6 +256,14 @@ pub struct Config {
     /// loop expires it. `oss/hitl`'s own store applies this at row-creation time — see
     /// `PgHitlStore::with_ttl_days`.
     pub hitl_request_ttl_days: i64,
+    /// Lifetime of a paired phone's device-bound session token (`oss/server/src/router/devices.rs`).
+    /// Renewed by a signed refresh before it lapses; revoking the device ends it at once.
+    pub device_token_ttl_days: u64,
+    /// How long a pairing code shown on a phone stays confirmable.
+    pub device_pairing_ttl_secs: i64,
+    /// Accepted clock difference, either way, between a phone's `signed_at` and the server on a
+    /// signed decision or refresh proof.
+    pub device_signature_skew_secs: i64,
     /// `nasiko_hitl::dispatcher::DispatcherConfig`'s remaining tunables (the `mcp_tool`-origin
     /// resume dispatcher, `oss/hitl/src/dispatcher.rs`) — every comparable tunable elsewhere in
     /// this codebase goes through this single `Config` struct, and `hitl_request_ttl_days` right
@@ -926,6 +934,9 @@ impl Config {
             // it has to live at least as long.
             flow_timeout_secs: env_parse("NASIKO_FLOW_TIMEOUT_SECS", 600),
             hitl_request_ttl_days: env_parse("HITL_REQUEST_TTL_DAYS", 7),
+            device_token_ttl_days: env_parse("DEVICE_TOKEN_TTL_DAYS", 30),
+            device_pairing_ttl_secs: env_parse("DEVICE_PAIRING_TTL_SECS", 300),
+            device_signature_skew_secs: env_parse("DEVICE_SIGNATURE_SKEW_SECS", 300),
             // Defaults match `nasiko_hitl::dispatcher::DispatcherConfig::default()` exactly, so
             // an unset env var changes nothing.
             hitl_resume_poll_interval_secs: env_parse("HITL_RESUME_POLL_INTERVAL_SECS", 5),

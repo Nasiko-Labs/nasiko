@@ -398,6 +398,50 @@ export default tseslint.config(
       }),
     },
   },
+  // ADR-0002: the companion app composes the shared foundations like the registry, never the control plane's shell or
+  // mocks, and nothing of the EE layer (no Weave: `genui/*`, `assistant/*`). An EE module it needs is imported by path
+  // once Phase 2 needs one; until then the whole layer is banned. The Tauri bridge lives in `src/platform/` only.
+  {
+    files: ['ee/mobile/**/*.{ts,tsx}'],
+    ignores: ['**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': restrictedImports({
+        group: [
+          '@nasiko/features/*',
+          '@nasiko/app-shell',
+          '@nasiko/app-shell/*',
+          '@nasiko/mocks/*',
+          '@nasiko-ee/*',
+          '@tauri-apps/*',
+        ],
+        message:
+          'The companion app composes the shared foundations only (ui, app-core, data-access); the host bridge is src/platform/.',
+      }),
+    },
+  },
+  {
+    files: ['ee/mobile/app/src/platform/**/*.{ts,tsx}'],
+    ignores: ['**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': restrictedImports({
+        group: [
+          '@nasiko/features/*',
+          '@nasiko/app-shell',
+          '@nasiko/app-shell/*',
+          '@nasiko/mocks/*',
+          '@nasiko-ee/*',
+        ],
+        message: 'The platform adapters depend on nothing above data-access.',
+      }),
+    },
+  },
+  // The companion app has its own visual language (the mobile design hand-off), so its controls are its own thin
+  // elements styled by class, not the control plane's shadcn primitives. They live in one folder, which is to that app
+  // what shared/ui/src/primitives is to the rest: the only place a raw control or a hand-rolled ARIA widget is written.
+  {
+    files: ['ee/mobile/app/src/ui/**/*.{ts,tsx}'],
+    rules: { 'no-restricted-syntax': ['error', ...banned] },
+  },
   // shadcn primitives: the raw elements live here, and upstream owns their compiler-rule findings.
   {
     files: ['shared/ui/src/primitives/**'],

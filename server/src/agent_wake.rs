@@ -24,70 +24,10 @@ use uuid::Uuid;
 #[async_trait]
 pub trait AgentWake: Send + Sync {
     /// Called just before resolving where a request to an agent goes and forwarding it. Returns
-    /// `Ok(())` if the agent is ready to receive traffic. An `Err` refuses the call, and the
-    /// forward is not attempted; every caller passes the refusal's message on to whoever made the
-    /// call. `flow_id` is the flow the call belongs to, so a wake can be announced on its event
-    /// stream.
-    async fn before_forward(
-        &self,
-        agent_id: Uuid,
-        flow_id: Option<&str>,
-    ) -> Result<(), WakeRefusal>;
-}
-
-/// The `Retry-After` a call is told when its agent could not be started now. A failed wake scales
-/// the workload back down, so the retry wakes it again; by then a queue of wakes has moved.
-pub const WAKE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
-
-/// Why an agent was not prepared for a call. Both messages are written for the caller and carry
-/// no internal detail.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum WakeRefusal {
-    /// The agent could not be started now (the wake queue was full, it did not answer within the
-    /// budget, the runtime failed); a retry may succeed.
-    #[error("{0}")]
-    Unavailable(String),
-    /// A layer refused to start the agent for a reason the user can act on
-    /// ([`nasiko_runtime::RuntimeError::Declined`]: a limit the user can lift). A retry
-    /// does not help until they do.
-    #[error("{message}")]
-    Declined { code: String, message: String },
-}
-
-impl WakeRefusal {
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Unavailable(message) | Self::Declined { message, .. } => message,
-        }
-    }
-
-    /// The stable slug a client switches on.
-    pub fn code(&self) -> &str {
-        match self {
-            Self::Unavailable(_) => "agent_unavailable",
-            Self::Declined { code, .. } => code,
-        }
-    }
-
-    /// When a retry can succeed; `None` for a refusal a retry does not get past.
-    pub fn retry_after_secs(&self) -> Option<u64> {
-        match self {
-            Self::Unavailable(_) => Some(WAKE_UNAVAILABLE_RETRY_AFTER_SECS),
-            Self::Declined { .. } => None,
-        }
-    }
-
-    /// The refusal for a runtime error met while starting the agent: a declined change keeps its
-    /// reason, anything else is `unavailable`'s message (its cause stays in the caller's log).
-    pub fn from_runtime(error: &nasiko_runtime::RuntimeError, unavailable: &str) -> Self {
-        match error {
-            nasiko_runtime::RuntimeError::Declined { code, message } => Self::Declined {
-                code: code.clone(),
-                message: message.clone(),
-            },
-            _ => Self::Unavailable(unavailable.to_owned()),
-        }
-    }
+    /// `Ok(())` if the agent is ready to receive traffic. An `Err` refuses the call with the given
+    /// message (a 503 for an HTTP caller) and the forward is not attempted. `flow_id` is the flow
+    /// the call belongs to, so a wake can be announced on its event stream.
+    async fn before_forward(&self, agent_id: Uuid, flow_id: Option<&str>) -> Result<(), String>;
 }
 
 /// Prepares nothing: every agent is taken as ready.
@@ -95,11 +35,7 @@ pub struct NoAgentWake;
 
 #[async_trait]
 impl AgentWake for NoAgentWake {
-    async fn before_forward(
-        &self,
-        _agent_id: Uuid,
-        _flow_id: Option<&str>,
-    ) -> Result<(), WakeRefusal> {
+    async fn before_forward(&self, _agent_id: Uuid, _flow_id: Option<&str>) -> Result<(), String> {
         Ok(())
     }
 }
@@ -182,11 +118,7 @@ impl SwappableAgentWake {
 
 #[async_trait]
 impl AgentWake for SwappableAgentWake {
-    async fn before_forward(
-        &self,
-        agent_id: Uuid,
-        flow_id: Option<&str>,
-    ) -> Result<(), WakeRefusal> {
+    async fn before_forward(&self, agent_id: Uuid, flow_id: Option<&str>) -> Result<(), String> {
         self.current().before_forward(agent_id, flow_id).await
     }
 }
@@ -203,8 +135,8 @@ mod tests {
             &self,
             _agent_id: Uuid,
             _flow_id: Option<&str>,
-        ) -> Result<(), WakeRefusal> {
-            Err(WakeRefusal::Unavailable("not ready".to_string()))
+        ) -> Result<(), String> {
+            Err("not ready".to_string())
         }
     }
 
@@ -231,38 +163,7 @@ mod tests {
 
         assert_eq!(
             pre_install_clone.before_forward(Uuid::new_v4(), None).await,
-            Err(WakeRefusal::Unavailable("not ready".to_string()))
-        );
-    }
-
-    #[test]
-    fn a_declined_start_keeps_its_reason_and_is_not_retried() {
-        let declined = nasiko_runtime::RuntimeError::Declined {
-            code: "limit_reached".into(),
-            message: "This workspace cannot start more agents right now. Ask an admin to raise its limit.".into(),
-        };
-
-        let refusal = WakeRefusal::from_runtime(&declined, "could not start");
-
-        assert_eq!(refusal.code(), "limit_reached");
-        assert_eq!(
-            refusal.message(),
-            "This workspace cannot start more agents right now. Ask an admin to raise its limit."
-        );
-        assert_eq!(refusal.retry_after_secs(), None);
-    }
-
-    #[test]
-    fn any_other_runtime_error_is_unavailable_with_the_callers_message() {
-        let failed = nasiko_runtime::RuntimeError::BackendUnreachable("api down".into());
-
-        let refusal = WakeRefusal::from_runtime(&failed, "could not start");
-
-        assert_eq!(refusal, WakeRefusal::Unavailable("could not start".into()));
-        assert_eq!(refusal.code(), "agent_unavailable");
-        assert_eq!(
-            refusal.retry_after_secs(),
-            Some(WAKE_UNAVAILABLE_RETRY_AFTER_SECS)
+            Err("not ready".to_string())
         );
     }
 
