@@ -478,8 +478,58 @@ pub struct OrchestrationResult {
     pub context_compacted: bool,
 }
 
+/// Adapter letting a shared `Arc<dyn ToolDyn>` be registered in a fresh rig `ToolSet` each run
+/// (rig's `ToolSet` takes owned `impl ToolDyn`, and `Arc<dyn ToolDyn>` isn't one).
+struct SharedTool(Arc<dyn ToolDyn>);
+
+impl ToolDyn for SharedTool {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+
+    fn definition(
+        &self,
+        prompt: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolDefinition> + Send + Sync + '_>>
+    {
+        self.0.definition(prompt)
+    }
+
+    fn call(
+        &self,
+        args: String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + Sync + '_>,
+    > {
+        self.0.call(args)
+    }
+}
+
+/// A run needs at least one tool: an A2A agent or a caller-registered extra tool.
+fn ensure_tools_available(agent_count: usize, extra_count: usize) -> Result<(), OrchestratorError> {
+    if agent_count == 0 && extra_count == 0 {
+        Err(OrchestratorError::NoAgents)
+    } else {
+        Ok(())
+    }
+}
+
+/// Registers caller-supplied local tools after the agent tools, appending their definitions.
+async fn add_extra_tools(
+    mut builder: rig::tool::ToolSetBuilder,
+    defs: &mut Vec<ToolDefinition>,
+    extra: &[Arc<dyn ToolDyn>],
+) -> rig::tool::ToolSetBuilder {
+    for tool in extra {
+        defs.push(tool.definition(String::new()).await);
+        builder = builder.static_tool(SharedTool(tool.clone()));
+    }
+    builder
+}
+
 /// The ReAct orchestrator. Holds the registry, context, and LLM config.
 pub struct Orchestrator {
+    extra_tools: Vec<Arc<dyn ToolDyn>>,
     config: OrchestratorConfig,
     registry: AgentRegistry,
     a2a_client: Arc<A2aClient>,
@@ -501,7 +551,16 @@ impl Orchestrator {
             a2a_client,
             context,
             guard: None,
+            extra_tools: Vec::new(),
         }
+    }
+
+    /// Register local built-in tools (file read/write, ...) offered to the model alongside the
+    /// A2A agent tools in both `run` and `run_stream`. With extra tools present, an empty agent
+    /// registry is no longer an error.
+    pub fn with_extra_tools(mut self, tools: Vec<Arc<dyn ToolDyn>>) -> Self {
+        self.extra_tools.extend(tools);
+        self
     }
 
     /// This turn's IP-3 measurement (tool-result bytes in and out), shared with the clone
@@ -553,9 +612,7 @@ impl Orchestrator {
         }
 
         let agents = self.registry.agents().await;
-        if agents.is_empty() {
-            return Err(OrchestratorError::NoAgents);
-        }
+        ensure_tools_available(agents.len(), self.extra_tools.len())?;
 
         let model = self.build_model()?;
         let (toolset, tool_defs) = self.build_tools(&agents).await;
@@ -872,6 +929,7 @@ impl Orchestrator {
         };
         let mut context = self.context.clone();
         let guard = self.guard.clone();
+        let extra_tools = self.extra_tools.clone();
 
         use tracing::Instrument;
         tokio::spawn(
@@ -885,6 +943,7 @@ impl Orchestrator {
                     &tx,
                     guard.as_deref(),
                     &file_parts_json,
+                    &extra_tools,
                 )
                 .await;
             }
@@ -916,6 +975,7 @@ impl Orchestrator {
             defs.push(ToolDyn::definition(&tool, String::new()).await);
             builder = builder.static_tool(tool);
         }
+        builder = add_extra_tools(builder, &mut defs, &self.extra_tools).await;
 
         (builder.build(), defs)
     }
@@ -939,6 +999,7 @@ async fn run_stream_inner(
     tx: &mpsc::Sender<OrchestratorEvent>,
     guard: Option<&dyn CallGuard>,
     file_parts: &[serde_json::Value],
+    extra_tools: &[Arc<dyn ToolDyn>],
 ) -> Result<(), OrchestratorError> {
     context.push_user(user_query);
 
@@ -947,13 +1008,13 @@ async fn run_stream_inner(
     }
 
     let agents = registry.agents().await;
-    if agents.is_empty() {
+    if let Err(e) = ensure_tools_available(agents.len(), extra_tools.len()) {
         let _ = tx
             .send(OrchestratorEvent::Error {
                 message: "no agents available".into(),
             })
             .await;
-        return Err(OrchestratorError::NoAgents);
+        return Err(e);
     }
 
     let model = match agents_ctx.model.clone() {
@@ -984,6 +1045,7 @@ async fn run_stream_inner(
         tool_defs.push(ToolDyn::definition(&tool, String::new()).await);
         builder = builder.static_tool(tool);
     }
+    builder = add_extra_tools(builder, &mut tool_defs, extra_tools).await;
     let toolset = builder.build();
 
     let preamble = build_preamble(config, &agents);
@@ -2359,5 +2421,96 @@ mod policy_seam_tests {
             .check_tool_call(&serde_json::json!({"message": "hi"}))
             .expect_err("the stub rejects anything without ok=true");
         assert_eq!(err, "stub rejected this call");
+    }
+}
+
+#[cfg(test)]
+mod extra_tools_tests {
+    use super::*;
+
+    struct EchoTool;
+
+    impl ToolDyn for EchoTool {
+        fn name(&self) -> String {
+            "read_file".into()
+        }
+
+        fn definition(
+            &self,
+            _prompt: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolDefinition> + Send + Sync + '_>>
+        {
+            Box::pin(async {
+                ToolDefinition {
+                    name: "read_file".into(),
+                    description: "read a local file".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            })
+        }
+
+        fn call(
+            &self,
+            args: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + Sync + '_>,
+        > {
+            Box::pin(async move { Ok(args) })
+        }
+    }
+
+    fn orchestrator(extra: Vec<Arc<dyn ToolDyn>>) -> Orchestrator {
+        Orchestrator::new(
+            OrchestratorConfig::default(),
+            RegistrySource::Static(vec![]),
+        )
+        .with_extra_tools(extra)
+    }
+
+    #[test]
+    fn ensure_tools_available_logic() {
+        assert!(matches!(
+            ensure_tools_available(0, 0),
+            Err(OrchestratorError::NoAgents)
+        ));
+        assert!(ensure_tools_available(0, 1).is_ok());
+        assert!(ensure_tools_available(2, 0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn extra_tools_appear_in_tool_defs_and_toolset() {
+        let orch = orchestrator(vec![Arc::new(EchoTool)]);
+        let (toolset, defs) = orch.build_tools(&[]).await;
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "read_file");
+        assert!(toolset.contains("read_file"));
+        let out = toolset.call("read_file", "{\"p\":1}".into()).await.unwrap();
+        assert_eq!(out, "{\"p\":1}");
+    }
+
+    #[tokio::test]
+    async fn zero_agents_with_extra_tools_does_not_error_no_agents() {
+        let mut orch = orchestrator(vec![Arc::new(EchoTool)]);
+        orch.init().await.unwrap();
+        let res = orch.run("hi").await;
+        assert!(
+            !matches!(res, Err(OrchestratorError::NoAgents)),
+            "got {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_agents_and_zero_extra_tools_still_errors() {
+        let mut orch = orchestrator(vec![]);
+        orch.init().await.unwrap();
+        assert!(matches!(
+            orch.run("hi").await,
+            Err(OrchestratorError::NoAgents)
+        ));
+        let mut rx = orch.run_stream("hi", vec![]);
+        assert!(matches!(
+            rx.recv().await,
+            Some(OrchestratorEvent::Error { .. })
+        ));
     }
 }
