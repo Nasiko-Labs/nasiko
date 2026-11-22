@@ -17,6 +17,7 @@ use super::handlers;
         handlers::upload::upload_github,
         handlers::upload::build_status,
         handlers::upload::build_logs,
+        handlers::upload::stop,
         handlers::upload::list_my_uploads,
         handlers::catalog::get_catalog,
         handlers::catalog::list_toolkits,

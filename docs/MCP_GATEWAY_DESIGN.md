@@ -883,6 +883,7 @@ owner or a superuser via `DELETE`.
 | POST | `/api/mcp/connectors/upload-github` | Same, from a GitHub repository (deployer+) |
 | GET | `/api/mcp/connectors/{id}/build-status` | Build status of an uploaded server |
 | GET | `/api/mcp/connectors/{id}/build-logs` | Build logs of an uploaded server (`?tail=`, default 200 lines) |
+| POST | `/api/mcp/connectors/{id}/stop` | Stop an uploaded server: its workload is scaled to zero and the connector is kept but inactive, so no tool listing offers it (owner or admin; `400` for a connector the platform does not run) |
 | GET | `/api/mcp/connectors/my-uploads` | The caller's uploaded MCP servers |
 | GET | `/api/mcp/connectors/uploads/{upload_id}` | One upload's durable status (survives the connector's deletion on a failed build) |
 | GET / PATCH / DELETE | `/api/mcp/connectors/{id}` | Read / update / delete an owned connector |

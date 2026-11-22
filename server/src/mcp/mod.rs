@@ -174,6 +174,7 @@ pub fn router() -> Router<AppState> {
             "/mcp/connectors/{id}/build-logs",
             get(handlers::upload::build_logs),
         )
+        .route("/mcp/connectors/{id}/stop", post(handlers::upload::stop))
         // Catalog + platform Composio connector registration.
         .route("/mcp/catalog", get(handlers::catalog::get_catalog))
         .route(

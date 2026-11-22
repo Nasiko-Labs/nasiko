@@ -78,6 +78,8 @@ pub struct FakeRuntime {
     reported_state: std::sync::Mutex<Option<RuntimeState>>,
     /// Every `restart` call, in order.
     restarted: std::sync::Mutex<Vec<ContainerId>>,
+    /// Every `scale` call, in order: the container and the replica count it was given.
+    scaled: std::sync::Mutex<Vec<(ContainerId, u32)>>,
     /// Every `refresh_secrets` call, in order: the container and the env it was given.
     refreshed: std::sync::Mutex<Vec<(ContainerId, std::collections::HashMap<String, String>)>>,
     /// When set, the next `destroy` waits this long first, once.
@@ -183,6 +185,12 @@ impl FakeRuntime {
         self.restarted.lock().unwrap().clone()
     }
 
+    /// Every `scale` call so far, in order.
+    #[allow(dead_code)]
+    pub fn scaled(&self) -> Vec<(ContainerId, u32)> {
+        self.scaled.lock().unwrap().clone()
+    }
+
     /// The env most recently given to `refresh_secrets` for `container_id`, if any.
     #[allow(dead_code)]
     pub fn last_refreshed_env(
@@ -263,7 +271,11 @@ impl ContainerRuntime for FakeRuntime {
         Ok(())
     }
 
-    async fn scale(&self, _container_id: &ContainerId, _replicas: u32) -> RuntimeResult<()> {
+    async fn scale(&self, container_id: &ContainerId, replicas: u32) -> RuntimeResult<()> {
+        self.scaled
+            .lock()
+            .unwrap()
+            .push((container_id.clone(), replicas));
         Ok(())
     }
 
@@ -988,9 +1000,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         flow_max_tokens: 100_000,
         flow_timeout_secs: 120,
         hitl_request_ttl_days: 7,
-        device_token_ttl_days: 30,
-        device_pairing_ttl_secs: 300,
-        device_signature_skew_secs: 300,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,

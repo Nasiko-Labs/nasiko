@@ -285,6 +285,49 @@ pub async fn destroy_uploaded_connector_container(
     }
 }
 
+/// `POST /api/mcp/connectors/{id}/stop` — the connector counterpart of stopping an agent: scales
+/// an `uploaded_build` connector's workload to zero and keeps its row, so its builds, grants and
+/// image stay and it can be moved or redeployed. The row is marked inactive, which takes it out
+/// of every tool listing, so no caller reaches the stopped server and the endpoint self-heal (run
+/// only after a failed tool call) never looks for it. Nothing restarts it: no reconciler deploys
+/// connectors; a new build or [`deploy_and_verify_uploaded_connector`] is what runs one again.
+/// Owner or admin, as for [`get_build_status`]. A workload already gone counts as stopped, so a
+/// retry succeeds.
+pub async fn stop_uploaded_connector(
+    db: &PgPool,
+    runtime: &Arc<dyn ContainerRuntime>,
+    caller: Uuid,
+    is_admin: bool,
+    connector_id: Uuid,
+) -> Result<(), McpError> {
+    let connector = nasiko_mcp_gateway::repo::get_connector_by_id(db, connector_id)
+        .await?
+        .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
+    if !is_admin && connector.owner_id != Some(caller) {
+        return Err(McpError::Forbidden(
+            "this connector does not belong to you".into(),
+        ));
+    }
+    if !connector.is_uploaded_build() {
+        return Err(McpError::BadRequest(
+            "only an uploaded MCP server runs on the platform and can be stopped".into(),
+        ));
+    }
+    match runtime
+        .scale(&ContainerId::from_uuid(connector_id), 0)
+        .await
+    {
+        Ok(()) | Err(nasiko_runtime::RuntimeError::ContainerNotFound(_)) => {}
+        Err(e) => return Err(McpError::Internal(e.to_string())),
+    }
+    sqlx::query("UPDATE mcp_connectors SET is_active = false, updated_at = now() WHERE id = $1")
+        .bind(connector_id)
+        .execute(db)
+        .await?;
+    tracing::info!(%connector_id, "stopped uploaded mcp connector");
+    Ok(())
+}
+
 /// `GET /api/mcp/connectors/{id}/build-logs` — same ownership check as
 /// `get_build_status`, then the exact same `ContainerRuntime::logs` call the
 /// existing agent logs route (`admin/routes.rs::logs`) already exposes.
