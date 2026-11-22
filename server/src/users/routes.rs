@@ -653,13 +653,20 @@ pub async fn update_user(
 fn limit_refused(e: &sqlx::Error, id: Uuid) -> Option<axum::response::Response> {
     let refusal = nasiko_auth::limit::LimitRefusal::from_db_error(e)?;
     tracing::info!(%id, code = refusal.code(), "a database limit refused the account");
-    Some(
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": refusal.message(), "code": refusal.code()})),
-        )
-            .into_response(),
+    Some(limit_refusal_response(&refusal))
+}
+
+/// The one wire shape of a limit refusal on a JSON route: `409 {"error": <sentence>, "code":
+/// <slug>}`. Every route that writes a user row answers a refusal through this, so the shape the
+/// UI switches on lives in one place.
+pub fn limit_refusal_response(
+    refusal: &nasiko_auth::limit::LimitRefusal,
+) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"error": refusal.message(), "code": refusal.code()})),
     )
+        .into_response()
 }
 
 /// The database's own reason when it refused a value the caller sent (Q3-15): an invalid enum
