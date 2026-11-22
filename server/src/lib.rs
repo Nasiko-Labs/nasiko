@@ -313,7 +313,7 @@ where
         ));
 
     // MCP-server-upload MUTATIONS (build a container from user-supplied
-    // source): deployer+ only, same reasoning as `build_routes` above —
+    // source, stop the workload one runs): deployer+ only, same reasoning as `build_routes` above —
     // building a container is a privileged, resource-consuming operation.
     // Build-status/build-logs reads stay in `mcp::router()` below, at plain
     // `require_auth` (ownership-checked inside the handler).
@@ -336,9 +336,6 @@ where
     let a2a_limiter = RateLimiter::new(30, Duration::from_secs(60));
     let oci_limiter = RateLimiter::new(300, Duration::from_secs(60));
     let non_login_limiter = RateLimiter::new(30, Duration::from_secs(60));
-    // A pairing start mints a code and a poll is an unauthenticated lookup:
-    // both sit under a global window of their own, like login.
-    let pairing_limiter = RateLimiter::new(30, Duration::from_secs(60));
     let registry_limiter = RateLimiter::new(60, Duration::from_secs(60));
     // Per-caller, not global: /auth/change-password is authenticated, and it
     // costs two bcrypt cost-12 hashes. 10/min is generous for a human changing
@@ -404,7 +401,6 @@ where
         .merge(usage::routes::router())
         .merge(flows::router())
         .merge(router::hitl::router())
-        .merge(router::devices::router())
         .nest(
             "/observability",
             observability::protected_router(state.clone()),
@@ -571,7 +567,6 @@ where
         .merge(observability::router())
         .merge(openapi::router())
         .merge(auth::login::non_login_public_router(non_login_limiter))
-        .merge(router::devices::public_router(pairing_limiter))
         .merge(github::public_router())
         .merge(mcp::composio_callback_router())
         .merge(registry_routes)

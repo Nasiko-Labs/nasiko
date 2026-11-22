@@ -4,6 +4,7 @@
 //! Verifies that `require_deployer` is enforced on:
 //!   POST /api/mcp/connectors/upload
 //!   POST /api/mcp/connectors/upload-github
+//!   POST /api/mcp/connectors/{id}/stop
 //! and that the read-only build-status/build-logs routes stay at plain
 //! `require_auth` (ownership-checked inside the handler, not role-gated).
 //!
@@ -188,6 +189,36 @@ async fn oss_any_identity_reaches_upload_github_handler() {
         status, 403,
         "OSS allow-all authorizer must not block any identity with a 403"
     );
+
+    server.cleanup().await;
+}
+
+// ─── Tests: POST /api/mcp/connectors/{id}/stop ─────────────────────────────
+
+/// Mounted behind the deployer gate with the other upload mutations: a member
+/// and a superuser both reach the handler, which answers an unknown connector
+/// with its own 404, never the gate's 403.
+#[tokio::test]
+#[serial]
+async fn member_and_superuser_reach_the_stop_handler() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let admin_id = admin["user_id"].as_str().unwrap();
+    let user = create_user(&server, admin_id, "user-mcp-stop").await;
+    let user_id = user["id"].as_str().unwrap();
+    let unknown = server.url(&format!("/api/mcp/connectors/{}/stop", Uuid::new_v4()));
+
+    for (caller, is_superuser, role) in [(user_id, false, "member"), (admin_id, true, "admin")] {
+        let status = server
+            .client
+            .post(&unknown)
+            .bearer_auth(common::sign_token(caller, "u", is_superuser, role))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 404, "{role} reaches the handler");
+    }
 
     server.cleanup().await;
 }

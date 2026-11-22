@@ -241,8 +241,9 @@ pub async fn upload_status(
     responses(
         (status = 200, description = "Workload scaled to zero; the connector is kept, inactive", body = McpEnvelope),
         (status = 400, description = "Not an uploaded connector, so there is no workload to stop", body = McpEnvelope),
-        (status = 403, description = "Not the connector's owner", body = McpEnvelope),
+        (status = 403, description = "Neither the connector's owner nor a superuser, or below the deployer role", body = McpEnvelope),
         (status = 404, description = "No such connector", body = McpEnvelope),
+        (status = 409, description = "A build of the connector is queued or running (`build_in_progress`); stop it once the build is done", body = McpEnvelope),
     ),
 )]
 pub async fn stop(

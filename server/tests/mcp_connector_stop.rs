@@ -207,3 +207,63 @@ async fn a_connector_with_no_workload_cannot_be_stopped() {
 
     server.cleanup().await;
 }
+
+async fn insert_build_job(
+    db: &sqlx::PgPool,
+    connector: Uuid,
+    owner_id: &str,
+    status: &str,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO build_jobs (connector_id, owner_id, payload, status) \
+         VALUES ($1, $2::uuid, '{}'::jsonb, $3) RETURNING id",
+    )
+    .bind(connector)
+    .bind(owner_id)
+    .bind(status)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// A build that lands marks its connector active and deploys it, so a stop taken while one is
+/// queued or running would be undone: it is refused until the build is done.
+#[tokio::test]
+#[serial]
+async fn a_connector_with_a_build_in_flight_is_not_stopped_until_the_build_is_done() {
+    let server = common::TestServer::start().await;
+    let admin_id = init_admin(&server).await;
+    let owner = create_user(&server, &admin_id, "stop-owner").await;
+    let connector = insert_running_upload(&server.db, &owner).await;
+    insert_build_job(&server.db, connector, &owner, "done").await;
+
+    for in_flight in ["pending", "in_progress"] {
+        let job = insert_build_job(&server.db, connector, &owner, in_flight).await;
+
+        assert_eq!(
+            stop_as_member(&server, &owner, connector).await,
+            409,
+            "a {in_flight} build refuses the stop"
+        );
+        assert!(!scaled_to_zero(&server, connector));
+        assert_eq!(
+            connector_row(&server.db, connector).await.map(|row| row.0),
+            Some(true)
+        );
+
+        sqlx::query("UPDATE build_jobs SET status = 'done' WHERE id = $1")
+            .bind(job)
+            .execute(&server.db)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        stop_as_member(&server, &owner, connector).await,
+        200,
+        "once the build is done the stop goes through"
+    );
+    assert!(scaled_to_zero(&server, connector));
+
+    server.cleanup().await;
+}
