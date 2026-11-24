@@ -47,6 +47,8 @@ export interface Service {
   connected: boolean
   /** A custom server someone else owns. */
   shared: boolean
+  /** Owned by the platform (a superuser); a shared server that isn't is community-made and unverified. */
+  official: boolean
   owner: string | null
   version: string | null
   status: ServerStatus | null
@@ -76,6 +78,7 @@ export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[])
     toolCount: c.tool_count,
     connected: c.is_connected,
     shared,
+    official: c.official ?? false,
     owner: c.owner_username ?? null,
     version: c.version ?? null,
     status: serverStatus(c),
@@ -93,6 +96,7 @@ export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[])
       toolCount: t.tool_count,
       connected: t.is_connected,
       shared: false,
+      official: true,
       owner: null,
       version: null,
       status: null,

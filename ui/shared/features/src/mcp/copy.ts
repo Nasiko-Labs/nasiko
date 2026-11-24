@@ -66,6 +66,8 @@ export const copy = {
   tools: (n: number) => `${n} ${n === 1 ? 'tool' : 'tools'}`,
   yours: 'Yours',
   sharedBy: (owner: string | null) => `Shared by ${owner || 'someone'}`,
+  official: 'Official',
+  community: 'Community · unverified',
   sharedWithYou: 'Shared with you',
   toolkit: 'Toolkit',
   publicChip: 'Public',

@@ -362,6 +362,11 @@ const ServiceCard = memo(function ServiceCard({
         <Badge variant="outline" className="font-normal">
           {s.kind === 'toolkit' ? copy.toolkit : s.shared ? copy.sharedBy(s.owner) : copy.yours}
         </Badge>
+        {s.kind === 'server' && s.shared ? (
+          <Badge variant={s.official ? 'success' : 'muted'} className="font-normal">
+            {s.official ? copy.official : copy.community}
+          </Badge>
+        ) : null}
       </div>
     </Card>
   )

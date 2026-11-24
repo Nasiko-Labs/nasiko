@@ -1099,13 +1099,14 @@ async fn tool_block_set_by_one_manager_is_seen_by_a_different_manager() {
     disallow_private_urls();
 
     // Share publicly so the admin — a different manager who doesn't own this
-    // connector — also passes the Layer-1 reachability check.
-    let res = common::as_member(
+    // connector — also passes the Layer-1 reachability check. Only an admin may
+    // make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        owner_id,
-        "shared-owner",
+        &admin_id,
+        "admin",
     )
     .send()
     .await
@@ -1178,13 +1179,14 @@ async fn connector_disabled_by_one_manager_is_seen_by_a_different_manager() {
     let agent_id = seed_agent(&server, owner_uuid, "shared-agent2").await;
 
     // Share publicly so the admin — a different manager who doesn't own this
-    // connector — also passes the Layer-1 reachability check.
-    let res = common::as_member(
+    // connector — also passes the Layer-1 reachability check. Only an admin may
+    // make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        owner_id,
-        "shared-owner2",
+        &admin_id,
+        "admin",
     )
     .send()
     .await

@@ -177,16 +177,17 @@ async fn only_owner_can_share() {
 async fn public_share_visible_to_everyone() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;
-    let (owner_id, owner_uuid) = create_user(&server, &admin, "pub-owner").await;
+    let (_owner_id, owner_uuid) = create_user(&server, &admin, "pub-owner").await;
     let (other_id, _) = create_user(&server, &admin, "pub-other").await;
     let cid = seed_connector(&server, owner_uuid, "public-tool").await;
 
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "pub-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -489,12 +490,13 @@ async fn list_shares_access_reasons_cover_owner_and_direct_grant_not_public() {
 
     // Make it public too — access_reasons must stay exactly the same two
     // people (public is a flag, not a third "everyone" reason).
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "ar-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -673,12 +675,13 @@ async fn consumers_lists_only_agents_that_configured_the_connector() {
 
     // Make the connector public; a public-ONLY user (no direct grant) configures
     // their agent — this is the case the old access_reasons path silently dropped.
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "cons-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -1441,12 +1444,13 @@ async fn public_connector_cannot_be_attached_to_an_unrelated_agent() {
     let agent_id = seed_agent(&server, agent_owner_uuid, "pc-agent").await;
 
     // Make the connector public — reachable by literally everyone.
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "pc-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -1532,18 +1536,39 @@ async fn public_connector_on_someone_elses_agent_is_managed_by_its_owner_only() 
 
     let grants_public = format!("/api/mcp/connectors/{cid}/grants/public");
     let grants_agent = format!("/api/mcp/connectors/{cid}/grants/agents/{agent_id}");
-    for path in [&grants_public, &grants_agent] {
-        let status = member_status(
-            &server,
-            reqwest::Method::POST,
-            path,
-            &owner_id,
-            "po-owner",
-            None,
-        )
-        .await;
-        assert_eq!(status, 201, "owner POST {path}");
-    }
+    // The owner shares with an agent; making the connector public is the admin's alone.
+    let status = member_status(
+        &server,
+        reqwest::Method::POST,
+        &grants_agent,
+        &owner_id,
+        "po-owner",
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "owner POST {grants_agent}");
+    let status = member_status(
+        &server,
+        reqwest::Method::POST,
+        &grants_public,
+        &owner_id,
+        "po-owner",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "a non-admin owner cannot make a connector public"
+    );
+    let res = common::as_superuser(
+        server.client.post(server.url(&grants_public)),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 201, "the admin makes it public");
 
     let toggle = format!("/api/mcp/agents/{agent_id}/connectors/{cid}");
     let tools = format!("/api/mcp/agents/{agent_id}/connectors/{cid}/tools");
