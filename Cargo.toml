@@ -24,6 +24,7 @@ members = [
     "oci",
     "flow",
     "redis",
+    "leader",
     "hitl",
     "agent-proxy",
     "llm-router",
@@ -49,6 +50,7 @@ nasiko-event-store = { path = "event-store" }
 nasiko-savings = { path = "savings" }
 nasiko-flow = { path = "flow" }
 nasiko-redis = { path = "redis" }
+nasiko-leader = { path = "leader" }
 nasiko-hitl = { path = "hitl" }
 nasiko-agent-proxy = { path = "agent-proxy" }
 nasiko-mcp-gateway = { path = "mcp-gateway" }
@@ -80,7 +82,7 @@ axum = { version = "0.8", features = ["json", "query", "multipart", "ws"] }
 tower = "0.5"
 # Already in the tree through axum; named for the server's own accept loop (`nasiko_server::serve`).
 hyper = { version = "1", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "server-graceful", "service", "http1", "http2"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "decompression-zstd"] }
 
 # ─── OpenAPI docs ───────────────────────────────────────────────────────────
@@ -159,7 +161,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # ureq + rustls: the HTTP stack and TLS the workspace already locks, instead of the default
 # reqwest 0.13 + native-tls. `tower-axum-matched-path` names transactions by route template, so a
 # credential in a path (`/api/mcp/s/{token}`) never becomes a transaction name.
-sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "contexts", "panic", "tracing", "tower", "tower-http", "tower-axum-matched-path", "ureq", "rustls"] }
+sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "contexts", "panic", "tracing", "tower", "tower-http", "tower-axum-matched-path", "ureq", "rustls", "logs"] }
 
 # ─── AWS ────────────────────────────────────────────────────────────────────
 aws-sdk-s3 = "1"
@@ -167,6 +169,9 @@ aws-config = "1"
 
 # ─── Crypto ─────────────────────────────────────────────────────────────────
 sha2 = "0.10"
+# Already resolved transitively via jsonwebtoken; a direct dep for Ed25519
+# keygen (ring::signature::Ed25519KeyPair).
+ring = "0.17"
 hkdf = "0.12"
 hmac = "0.12"
 hex = "0.4"
@@ -179,6 +184,8 @@ tempfile = "3"
 # ─── Archive ────────────────────────────────────────────────────────────────
 zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
+# Word/Excel XML parts (llm-router). 0.42 is the copy the lock already holds.
+quick-xml = { version = "0.42", default-features = false }
 
 # ─── Versioning ─────────────────────────────────────────────────────────────
 semver = "1"
@@ -233,6 +240,7 @@ anyhow = "1"
 base64 = "0.22"
 dotenvy = "0.15"
 http = "1"
+http-body = "1"
 
 # ─── Embedding / registry ──────────────────────────────────────────────────
 rust-embed = { version = "8", features = ["mime-guess", "include-exclude", "interpolate-folder-path"] }

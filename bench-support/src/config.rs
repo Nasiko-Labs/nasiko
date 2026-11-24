@@ -53,6 +53,8 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
 
     Config {
         bind: "127.0.0.1:0".into(),
+        shutdown_drain_delay_secs: 0,
+        shutdown_grace_secs: 0,
         domain: None,
         delegation_audience: "nasiko-cp-test".to_string(),
         delegation_enabled: true,
@@ -130,6 +132,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         injection_proxy_token: String::new(),
         seed_agents: None,
         seed_agent_settings: Default::default(),
+        seed_workflows: String::new(),
         tiering_enabled: false,
         tiering_interval_secs: 86400,
         cold_path: String::new(),
@@ -221,6 +224,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         cors_allowed_origins: vec![],
         // Bench agents are loopback mock servers.
         agent_allow_private_urls: true,
+        agent_current_time: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
         oidc_client_secret: None,

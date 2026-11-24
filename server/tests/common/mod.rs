@@ -26,6 +26,27 @@ fn s3_endpoint() -> String {
     std::env::var("TEST_S3_ENDPOINT").unwrap_or_else(|_| "http://localhost:9000".into())
 }
 
+/// Rate limits are counted in Redis, which every test server shares, so without this a test
+/// would start on whatever budget the tests before it spent (30 logins a minute, run-wide).
+async fn clear_rate_limits(redis: &nasiko_redis::SharedRedis) {
+    let mut connection = redis
+        .connection()
+        .await
+        .expect("connect to redis — is it running? (set TEST_REDIS_URL to override)");
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg("nasiko:rl:*")
+        .query_async(&mut connection)
+        .await
+        .expect("list rate-limit keys");
+    if !keys.is_empty() {
+        let () = redis::cmd("DEL")
+            .arg(keys)
+            .query_async(&mut connection)
+            .await
+            .expect("clear rate-limit keys");
+    }
+}
+
 // ─── FakeRuntime ─────────────────────────────────────────────────────────────
 
 /// No-op ContainerRuntime for integration tests.
@@ -560,6 +581,7 @@ impl TestServer {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -572,6 +594,7 @@ impl TestServer {
             fake_runtime.clone(),
             fake_runtime,
             Some(oci_storage),
+            None,
             None,
             None,
         )
@@ -591,6 +614,7 @@ impl TestServer {
             None,
             None,
             Some(spend_gate),
+            None,
         )
         .await
     }
@@ -608,6 +632,27 @@ impl TestServer {
             None,
             Some(agent_wake),
             None,
+            None,
+        )
+        .await
+    }
+
+    /// Same as [`start`](Self::start), with `entitlements` installed on the
+    /// server's MCP state - how a test plays an edition that restricts users'
+    /// tools (the OSS default is unrestricted).
+    #[allow(dead_code)]
+    pub async fn start_with_entitlements(
+        entitlements: Arc<dyn nasiko_mcp_gateway::ToolEntitlements>,
+    ) -> Self {
+        let fake_runtime = Arc::new(FakeRuntime::default());
+        Self::start_with_runtime_and_handle(
+            |_| {},
+            fake_runtime.clone(),
+            fake_runtime,
+            None,
+            None,
+            None,
+            Some(entitlements),
         )
         .await
     }
@@ -629,6 +674,7 @@ impl TestServer {
             configure,
             runtime,
             Arc::new(FakeRuntime::default()),
+            None,
             None,
             None,
             None,
@@ -708,6 +754,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
+        clear_rate_limits(&state.redis).await;
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -744,6 +791,7 @@ impl TestServer {
         oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
         agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
         spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
+        entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
     ) -> Self {
         let pg_admin = pg_admin_url();
         let db_name = format!("nasiko_test_{}", Uuid::new_v4().simple());
@@ -806,6 +854,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
+        clear_rate_limits(&state.redis).await;
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
         }
@@ -816,6 +865,9 @@ impl TestServer {
         state.agent_wake.install(
             agent_wake.unwrap_or_else(|| Arc::new(nasiko_server::agent_wake::NoAgentWake)),
         );
+        if let Some(entitlements) = entitlements {
+            state.mcp.entitlements = entitlements;
+        }
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -889,6 +941,8 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
 
     Config {
         bind: "127.0.0.1:0".into(),
+        shutdown_drain_delay_secs: 0,
+        shutdown_grace_secs: 0,
         domain: None,
         delegation_audience: "nasiko-cp-test".to_string(),
         delegation_enabled: true,
@@ -919,6 +973,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         injection_proxy_token: String::new(),
         seed_agents: None,
         seed_agent_settings: Default::default(),
+        seed_workflows: String::new(),
         tiering_enabled: false,
         tiering_interval_secs: 86400,
         cold_path: String::new(),
@@ -1023,6 +1078,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,
+        agent_current_time: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
         oidc_client_secret: None,

@@ -116,6 +116,10 @@ fn names_instance_id(resource_attributes: Option<&str>) -> bool {
 /// If no OTLP endpoint is configured, only local tracing-subscriber is set up.
 /// Call `error_reporting::init` first: its Sentry layer joins here only if it is on.
 pub fn init_telemetry(config: &TelemetryConfig) {
+    // `service.instance.id` keeps each replica's metric series apart: without it two replicas
+    // export the same series, the collector keeps one, and a sum across replicas (the agent
+    // autoscaler's in-flight count, the server's own, the signal counters) reads one replica's
+    // share. An operator who names one in `OTEL_RESOURCE_ATTRIBUTES` keeps theirs.
     let mut attributes = vec![
         KeyValue::new("service.name", config.service_name.clone()),
         KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
@@ -123,7 +127,7 @@ pub fn init_telemetry(config: &TelemetryConfig) {
     if !names_instance_id(std::env::var("OTEL_RESOURCE_ATTRIBUTES").ok().as_deref()) {
         attributes.push(KeyValue::new(
             "service.instance.id",
-            uuid::Uuid::new_v4().to_string(),
+            crate::coding::turn::replica_id().to_owned(),
         ));
     }
     let resource = Resource::builder().with_attributes(attributes).build();

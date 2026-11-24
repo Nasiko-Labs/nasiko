@@ -818,7 +818,7 @@ pub(crate) async fn upload_and_deploy(
     }
 
     // Notify the build worker immediately so it doesn't wait for the 5s poll interval.
-    let _ = state.build_tx.send(()).await;
+    state.wake_build_worker().await;
 
     // Seed the upload_status row now (with the real agent_id) so that
     // GET /api/agents/my-uploads returns the correct agent_id immediately.
@@ -1248,6 +1248,7 @@ pub async fn execute_upload_and_deploy(
                 db.clone(),
                 state.http_client.clone(),
                 state.runtime.clone(),
+                state.llm_backend.clone(),
                 agent_id,
                 agent_url.clone(),
             ));
@@ -1618,6 +1619,7 @@ pub async fn execute_clone_and_deploy(
                 db.clone(),
                 state.http_client.clone(),
                 state.runtime.clone(),
+                state.llm_backend.clone(),
                 agent_id,
                 agent_url.clone(),
             ));

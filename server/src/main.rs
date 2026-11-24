@@ -75,10 +75,12 @@ async fn main() {
     let telemetry_config = TelemetryConfig::from_env();
     init_telemetry(&telemetry_config);
 
-    let config = nasiko_config::Config::from_env().expect("invalid config");
-    config
-        .validate_secrets_key()
-        .expect("invalid SECRETS_ENCRYPTION_KEY at startup");
+    let config = nasiko_config::Config::from_env()
+        .unwrap_or_else(|e| nasiko_config::exit_invalid_config(format!("{e:#}")));
+    if let Err(e) = config.validate_secrets_key() {
+        nasiko_config::exit_invalid_config(format!("SECRETS_ENCRYPTION_KEY: {e}"));
+    }
+    config.warn_unset_optional_keys();
     let bind = config.bind.clone();
 
     // Build DB pool early so it can be shared with auth services. Raised from sqlx's
@@ -88,7 +90,8 @@ async fn main() {
     let db =
         connect_to_postgres_with_retry(&config.database_url, config.database_max_connections).await;
 
-    let jwt_secret = std::env::var("JWT_SECRET").expect("JWT_SECRET must be set");
+    let jwt_secret = nasiko_utils::required_env("JWT_SECRET")
+        .unwrap_or_else(|e| nasiko_config::exit_invalid_config(e));
     let auth: Arc<dyn nasiko_auth::AuthService> =
         Arc::new(nasiko_auth::AuthServiceImpl::new(db.clone(), jwt_secret));
 
@@ -157,20 +160,31 @@ async fn main() {
     tokio::spawn(nasiko_server::coding::revocation::sweep_loop(
         state.db.clone(),
     ));
+    let shutdown = state.shutdown.clone();
+    let drain_delay = std::time::Duration::from_secs(state.config.shutdown_drain_delay_secs);
+    let grace = std::time::Duration::from_secs(state.config.shutdown_grace_secs);
+    tokio::spawn(nasiko_server::shutdown::drain_on_terminate(
+        shutdown.clone(),
+        drain_delay,
+    ));
     let app = nasiko_server::build_app(state, static_handler);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.unwrap();
     tracing::info!("nasiko-server (OSS) listening on {bind}");
-    // Peer addresses (for per-address limits) and an idle-connection limit: see `serve`.
-    nasiko_server::serve::serve(listener, app).await;
+    // Peer addresses (for per-address limits), an idle-connection limit and a drain on SIGTERM:
+    // see `serve` and `shutdown`.
+    nasiko_server::serve::serve(listener, app, shutdown, grace).await;
+    tracing::info!("nasiko-server stopped");
 }
 
-/// The open-source shell loads no third-party script, so the CSP names no extra host. Its inline
-/// scripts are pinned by hash from `csp.json`.
+/// The open-source shell loads no third-party script; its inline scripts are pinned by hash from
+/// `csp.json`. The one extra host is the Calendly frame on the free assessment's last step.
 const CSP_EXTRAS: spa::CspExtras = spa::CspExtras {
     script_src: &[],
     connect_src: &[],
     img_src: &[],
+    // The free assessment's last step embeds the sales Calendly as a plain iframe (no script).
+    frame_src: &["https://calendly.com"],
 };
 
 /// Release caches the parsed manifest here; debug re-reads it per request so a

@@ -455,7 +455,9 @@ async fn reconnect_stream(
     // dedicated `mcp_tool` resume dispatcher (`oss/hitl::dispatcher`) never touches
     // `continuation_events` at all. A standalone, never-mirrored `mcp_tool` row's id would
     // otherwise `watch()` the same kind of buffer nothing will ever terminate.
-    if row.origin == nasiko_hitl::HitlOrigin::McpTool && !state.continuation_events.exists(row.id) {
+    if row.origin == nasiko_hitl::HitlOrigin::McpTool
+        && !state.continuation_events.exists(row.id).await
+    {
         return Err(A2aDispatchError::InvalidRequest(
             "this HITL request has no agent-visible continuation to reconnect to — poll GET /api/hitl/pending instead"
                 .into(),
@@ -1460,7 +1462,7 @@ async fn resolve_agent(state: &AppState, target: &str) -> Result<AgentRow, A2aDi
     // Weave's dashboard-generator) must be reachable exclusively through its own
     // dedicated route, never here, or the superuser-ACL-bypass would leak it into
     // ordinary chat history/usage tracking. The one exception is an internal agent
-    // that is `listed` (migration 0112): shown in the agent lists, so chatting with
+    // that is `listed` (migration 0114): shown in the agent lists, so chatting with
     // it by name is expected. Routing (`routable_agents` below) never picks one.
     //
     // Also reads the columns `agent_resolver` routes on, so the forward resolves from this row
