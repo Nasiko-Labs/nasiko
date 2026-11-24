@@ -73,7 +73,9 @@ async fn t01_state_build_verify() {
     };
 
     let user_id = "integration-test-user-42";
-    let state = svc.build_state(user_id).expect("build_state failed");
+    let state = svc
+        .build_state(user_id, "test-nonce")
+        .expect("build_state failed");
 
     println!("  state string  : {state}");
     assert!(
@@ -105,7 +107,7 @@ async fn t02_state_tampered_rejected() {
         }
     };
 
-    let state = svc.build_state("user-1").unwrap();
+    let state = svc.build_state("user-1", "test-nonce").unwrap();
     let tampered = {
         let mut s = state.clone();
         let last = s.pop().unwrap();
@@ -190,7 +192,7 @@ async fn t04_authorization_url() {
     };
 
     let url = svc
-        .authorization_url("test-user-99")
+        .authorization_url("test-user-99", "test-nonce")
         .expect("authorization_url failed");
 
     println!("  authorization URL: {url}");
