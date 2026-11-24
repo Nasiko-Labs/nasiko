@@ -111,6 +111,15 @@ async fn patch(server: &common::TestServer, bearer: &str, id: &str, body: Value)
     (res.status().as_u16(), res.text().await.unwrap())
 }
 
+/// The `may_decide` flag of problem `id` in an estate response, `None` when it is not listed.
+fn may_decide(estate: &Value, id: &str) -> Option<bool> {
+    estate["data"]["problems"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"] == id)?["may_decide"]
+        .as_bool()
+}
+
 fn ids(list: &Value) -> Vec<String> {
     list.as_array()
         .unwrap()
@@ -482,9 +491,10 @@ async fn only_the_owner_decides_a_shared_agents_problem() {
 
     let member_bearer = token(member, "ov-dec-member", false);
     let (_, e) = estate(&server, &member_bearer, "7d").await;
-    assert!(
-        ids(&e["data"]["problems"]).contains(&id),
-        "the member sees the problem: {e}"
+    assert_eq!(
+        may_decide(&e, &id),
+        Some(false),
+        "the member sees the problem but may not decide it: {e}"
     );
     for body in [
         json!({"handled": true}),
@@ -503,6 +513,8 @@ async fn only_the_owner_decides_a_shared_agents_problem() {
     assert_eq!(decided, 0, "a refused patch records nothing");
 
     let owner_bearer = token(owner, "ov-dec-owner", false);
+    let (_, e) = estate(&server, &owner_bearer, "7d").await;
+    assert_eq!(may_decide(&e, &id), Some(true), "{e}");
     let (status, text) = patch(&server, &owner_bearer, &id, json!({"owner_id": stranger})).await;
     assert_eq!(
         (status, text.as_str()),
@@ -515,6 +527,8 @@ async fn only_the_owner_decides_a_shared_agents_problem() {
     assert_eq!(status, 200, "{text}");
 
     let superuser = seed_user(&server, "ov-dec-admin").await;
+    let (_, e) = estate(&server, &token(superuser, "ov-dec-admin", true), "7d").await;
+    assert_eq!(may_decide(&e, &id), Some(true), "{e}");
     let (status, text) = patch(
         &server,
         &token(superuser, "ov-dec-admin", true),

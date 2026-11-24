@@ -187,6 +187,9 @@ pub(super) struct Problem {
     handled_at: Option<DateTime<Utc>>,
     pub score: f64,
     pub mine: bool,
+    /// Whether the caller may decide the problem (assign, snooze, mark handled): see
+    /// `overview::may_decide`. The page offers those controls only when this is set.
+    pub may_decide: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -507,6 +510,7 @@ impl Draft {
             snoozed_until: None,
             handled_at: None,
             mine: false,
+            may_decide: false,
         }
     }
 }

@@ -233,6 +233,11 @@ const problemSchema = z.looseObject({
   score: z.number(),
   /** It involves something the viewer owns or touches (Mine scope). */
   mine: z.boolean(),
+  /**
+   * OV-2: whether the viewer may decide it (assign, snooze, mark handled): the owner of what it is about, or a
+   * superuser. A server from before the flag let anyone decide, so absent reads as yes (`mayDecide`).
+   */
+  may_decide: z.boolean().optional(),
 })
 const chainSchema = z.looseObject({
   id: z.string(),

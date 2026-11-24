@@ -95,7 +95,7 @@ pub async fn agent_proxy(
 
     // Any other agent's task methods name a task by id alone: on an agent others may call, only
     // the task's starter, the agent's owner or a superuser may send one (`agents::task_owners`).
-    let req = match refuse_foreign_task(&state, &claims, agent_id, req).await? {
+    let req = match refuse_foreign_task(&state, &claims, agent_id, &forwarded_path, req).await? {
         EarlyAnswer::Answered(response) => return Ok(response),
         EarlyAnswer::Continue(req) => req,
     };
@@ -202,8 +202,12 @@ pub async fn agent_proxy(
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     // The user a task this message starts is recorded under, so its task methods answer them
-    // (`agents::task_owners`). Read before `ensure_chat_session` rewrites the body.
-    let task_starter = message_send_id(&body_bytes).and(claims.user_uuid().ok());
+    // (`agents::task_owners`). Only a send naming no task starts one: a continuation records
+    // nothing. Read before `ensure_chat_session` rewrites the body.
+    let task_starter = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        .is_ok_and(|rpc| crate::agents::task_owners::starts_task(&rpc, MESSAGE_SEND_METHODS))
+        .then(|| claims.user_uuid().ok())
+        .flatten();
 
     // A message to a harness starts a turn, which the session admission may refuse (it can need
     // an agent of the caller's own). Asked before anything is written for the turn: a refused
@@ -1035,13 +1039,29 @@ async fn answer_harness_task(
 /// Answers a request about a task the caller may not send it for (`agents::task_owners`) with the
 /// `TaskNotFound` error an unknown task gets, on a 200 like the agent's own JSON-RPC errors, so a
 /// task id is never confirmed. Every other request goes on with its body intact.
+///
+/// Two shapes the JSON-RPC check cannot read are kept to the agent's owner as well: a path with a
+/// `tasks` segment (the A2A HTTP+JSON binding, `GET /v1/tasks/{id}`, `POST /v1/tasks/{id}:cancel`,
+/// under any method), answered `404`, and a JSON-RPC batch (an array body), which A2A does not use.
 async fn refuse_foreign_task(
     state: &AppState,
     claims: &Claims,
     agent_id: Uuid,
+    forwarded_path: &str,
     req: Request,
 ) -> Result<EarlyAnswer, StatusCode> {
-    if req.method() != axum::http::Method::POST || claims.is_superuser {
+    if claims.is_superuser {
+        return Ok(EarlyAnswer::Continue(req));
+    }
+    if names_task_path(forwarded_path) {
+        let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if owns_agent(state, agent_id, user_id).await? {
+            return Ok(EarlyAnswer::Continue(req));
+        }
+        tracing::info!(%agent_id, %user_id, "agent proxy: refused a task path to a non-owner");
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if req.method() != axum::http::Method::POST {
         return Ok(EarlyAnswer::Continue(req));
     }
     let (parts, body) = req.into_parts();
@@ -1049,44 +1069,83 @@ async fn refuse_foreign_task(
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let rpc = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-    let request = rpc
-        .as_ref()
-        .and_then(|rpc| crate::agents::task_owners::task_request(rpc, MESSAGE_SEND_METHODS));
     let restored = Request::from_parts(parts, axum::body::Body::from(bytes));
-    let (Some(rpc), Some(request)) = (rpc, request) else {
+    let Some(rpc) = rpc else {
+        return Ok(EarlyAnswer::Continue(restored));
+    };
+    if rpc.is_array() {
+        let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if owns_agent(state, agent_id, user_id).await? {
+            return Ok(EarlyAnswer::Continue(restored));
+        }
+        tracing::info!(%agent_id, %user_id, "agent proxy: refused a JSON-RPC batch from a non-owner");
+        return Ok(json_rpc_error(
+            serde_json::Value::Null,
+            INVALID_REQUEST,
+            "Batch requests are not accepted",
+        ));
+    }
+    let Some(request) = crate::agents::task_owners::task_request(&rpc, MESSAGE_SEND_METHODS) else {
         return Ok(EarlyAnswer::Continue(restored));
     };
     let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let owns_agent = sqlx::query_scalar::<_, bool>(
+    let owns_agent = owns_agent(state, agent_id, user_id).await?;
+    let allowed =
+        crate::agents::task_owners::may_send(&state.db, agent_id, user_id, owns_agent, &request)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, %agent_id, "agent proxy: task starter check failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+    if allowed {
+        return Ok(EarlyAnswer::Continue(restored));
+    }
+    tracing::info!(%agent_id, %user_id, "agent proxy: refused a request about another user's task");
+    Ok(json_rpc_error(
+        rpc.get("id").cloned().unwrap_or(serde_json::Value::Null),
+        crate::sessions::tasks::TASK_NOT_FOUND,
+        "Task not found",
+    ))
+}
+
+/// JSON-RPC's code for a request that is not a valid request object.
+const INVALID_REQUEST: i32 = -32600;
+
+fn json_rpc_error(id: serde_json::Value, code: i32, message: &str) -> EarlyAnswer {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    });
+    EarlyAnswer::Answered(axum::response::IntoResponse::into_response(axum::Json(
+        error,
+    )))
+}
+
+/// Whether `user_id` owns `agent_id`.
+async fn owns_agent(state: &AppState, agent_id: Uuid, user_id: Uuid) -> Result<bool, StatusCode> {
+    sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND owner_id = $2)",
     )
     .bind(agent_id)
     .bind(user_id)
     .fetch_one(&state.db)
-    .await;
-    let allowed = match owns_agent {
-        Ok(owns_agent) => {
-            crate::agents::task_owners::may_send(&state.db, agent_id, user_id, owns_agent, &request)
-                .await
-        }
-        Err(e) => Err(e),
-    }
+    .await
     .map_err(|e| {
-        tracing::error!(error = %e, %agent_id, "agent proxy: task starter check failed");
+        tracing::error!(error = %e, %agent_id, "agent proxy: agent owner check failed");
         StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    if allowed {
-        return Ok(EarlyAnswer::Continue(restored));
-    }
-    tracing::info!(%agent_id, %user_id, "agent proxy: refused a request about another user's task");
-    let error = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": rpc.get("id").cloned().unwrap_or(serde_json::Value::Null),
-        "error": { "code": -32001, "message": "Task not found" },
-    });
-    Ok(EarlyAnswer::Answered(
-        axum::response::IntoResponse::into_response(axum::Json(error)),
-    ))
+    })
+}
+
+/// Whether a forwarded path addresses a task the way the A2A HTTP+JSON binding does: a `tasks`
+/// segment (`/v1/tasks/{id}`, `/v1/tasks:list`), read percent-decoded and case-insensitively, as
+/// an agent's router might.
+fn names_task_path(forwarded_path: &str) -> bool {
+    let decoded = percent_encoding::percent_decode_str(forwarded_path).decode_utf8_lossy();
+    decoded.split('/').any(|segment| {
+        let name = segment.split(':').next().unwrap_or_default();
+        name.eq_ignore_ascii_case("tasks")
+    })
 }
 
 /// The task request in `body`, if it is one: its method and the parsed JSON-RPC request.
@@ -1982,9 +2041,35 @@ impl Drop for SseReplyTap {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal};
+    use super::{
+        SseReplyText, message_send_context_id, names_task_path, resolve_forwarded_path,
+        resolve_refusal,
+    };
     use crate::agent_resolver::ResolveError;
     use axum::http::{StatusCode, header::RETRY_AFTER};
+
+    #[test]
+    fn a_tasks_segment_names_a_task_path_under_any_spelling() {
+        for path in [
+            "/v1/tasks/t1",
+            "/v1/tasks/t1:cancel",
+            "/tasks",
+            "/v1/tasks:list",
+            "/v1/Tasks/t1",
+            "/v1/%74asks/t1",
+            "/a2a/v1/tasks/t1/pushNotificationConfigs/c",
+        ] {
+            assert!(names_task_path(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/.well-known/agent-card.json",
+            "/v1/message:send",
+            "/v1/taskset",
+        ] {
+            assert!(!names_task_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn a_request_that_met_a_park_is_told_when_to_try_again() {

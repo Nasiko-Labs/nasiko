@@ -272,6 +272,25 @@ pub struct AccessReason {
     pub via_label: Option<String>,
 }
 
+impl AccessReason {
+    /// The reason with no email address in it, for a caller who cannot manage users: a
+    /// connector's owner learns who can reach it, not those people's addresses. On a plane where
+    /// users sign up by email the username is the address, so a username that holds one becomes
+    /// the display name, or the redaction placeholder when that holds one too.
+    pub fn hide_address(&mut self) {
+        use nasiko_utils::redact::redact_text;
+        self.email = None;
+        self.display_name = self
+            .display_name
+            .take()
+            .filter(|name| !name.trim().is_empty() && redact_text(name) == *name);
+        let redacted = redact_text(&self.username);
+        if redacted != self.username {
+            self.username = self.display_name.clone().unwrap_or(redacted);
+        }
+    }
+}
+
 /// A team or department with a direct grant on a connector — the entity
 /// itself, not exploded per member (contrast [`AccessReason`], which lists
 /// the individual people reachable through that grant). Feeds the
@@ -413,6 +432,38 @@ pub struct ToolInfo {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn reason(username: &str, display_name: Option<&str>) -> AccessReason {
+        let mut reason = AccessReason {
+            user_id: Uuid::nil(),
+            username: username.to_owned(),
+            display_name: display_name.map(str::to_owned),
+            email: Some("someone@corp.example".to_owned()),
+            role: None,
+            via: "direct".to_owned(),
+            via_label: None,
+        };
+        reason.hide_address();
+        reason
+    }
+
+    #[test]
+    fn hiding_addresses_leaves_none_in_a_reason() {
+        let plain = reason("alice", Some("Alice"));
+        assert_eq!((plain.username.as_str(), plain.email), ("alice", None));
+        let named = reason("alice@corp.example", Some("Alice"));
+        assert_eq!(named.username, "Alice");
+        let unnamed = reason("alice@corp.example", None);
+        assert_eq!(unnamed.username, "[email]");
+        let address_for_a_name = reason("alice@corp.example", Some("alice@home.example"));
+        assert_eq!(
+            (
+                address_for_a_name.username.as_str(),
+                address_for_a_name.display_name
+            ),
+            ("[email]", None)
+        );
+    }
 
     #[test]
     fn auth_type_round_trips_and_rejects_unknown() {

@@ -14,6 +14,7 @@ import {
   flowBadges,
   indexEstate,
   isOpen,
+  mayDecide,
   nodeState,
   pace,
   related,
@@ -216,6 +217,14 @@ const view = (over: Partial<View> = {}): View => ({
   filters: {},
   now: NOW,
   ...over,
+})
+
+describe('who may decide a problem', () => {
+  it('follows the server’s may_decide, and an older server without it lets anyone', () => {
+    expect(mayDecide(problem({ id: 'p', may_decide: true }))).toBe(true)
+    expect(mayDecide(problem({ id: 'p', may_decide: false }))).toBe(false)
+    expect(mayDecide(problem({ id: 'p' }))).toBe(true)
+  })
 })
 
 describe('which problems show', () => {

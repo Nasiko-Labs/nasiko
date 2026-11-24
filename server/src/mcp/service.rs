@@ -153,8 +153,14 @@ pub mod connectors {
     ) -> R<()> {
         connectors::revoke_share(&s.mcp, caller, is_admin, id, target).await
     }
-    pub async fn list_shares(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<Value> {
-        connectors::list_shares_view(&s.mcp, caller, is_admin, id).await
+    pub async fn list_shares(
+        s: &AppState,
+        caller: Uuid,
+        is_admin: bool,
+        shows_emails: bool,
+        id: Uuid,
+    ) -> R<Value> {
+        connectors::list_shares_view(&s.mcp, caller, is_admin, shows_emails, id).await
     }
     pub async fn search_share_targets(
         s: &AppState,

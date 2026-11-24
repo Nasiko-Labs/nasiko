@@ -19,15 +19,23 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// The longest task id recorded. A task id is the agent's to choose; one longer than this is not
+/// recorded (it would not fit the primary key's index), so only the agent's owner and a
+/// superuser may ask after that task.
+const MAX_TASK_ID_BYTES: usize = 512;
+
 /// The task a request is about, as far as who may send it goes.
 #[derive(Debug, PartialEq, Eq)]
-pub enum TaskRequest {
+pub(crate) enum TaskRequest {
     /// A task method naming one task.
     Named(String),
     /// A task method naming no task (a listing of the agent's tasks, or a malformed one).
     Unnamed,
     /// A message send continuing an existing task (`params.message.taskId`).
     Continues(String),
+    /// A request naming two different tasks in different fields. The agent picks one of them by
+    /// its own rules, so it cannot be told which one to check.
+    Conflicting,
 }
 
 /// Task methods under both spellings: the pre-1.0 `tasks/...` paths (matched by prefix below)
@@ -45,24 +53,95 @@ const TASK_METHODS: &[&str] = &[
     "DeleteTaskPushNotificationConfig",
 ];
 
+/// The 1.0 task methods whose `params.id` is the task. Every pre-1.0 `tasks/...` method names
+/// its task by `id` too; the 1.0 push-notification methods use `id` for the config instead and
+/// name the task by `taskId`.
+const ID_IS_TASK_METHODS: &[&str] = &["GetTask", "CancelTask", "SubscribeToTask"];
+
 /// What `rpc` asks of an existing task, `None` for a request that names none (a new message, an
 /// agent-card read, anything not JSON-RPC).
-pub fn task_request(rpc: &Value, message_send_methods: &[&str]) -> Option<TaskRequest> {
+pub(crate) fn task_request(rpc: &Value, message_send_methods: &[&str]) -> Option<TaskRequest> {
     let method = rpc.get("method")?.as_str()?;
+    let params = rpc.get("params");
     if message_send_methods.contains(&method) {
-        return non_empty(rpc.pointer("/params/message/taskId")).map(TaskRequest::Continues);
+        let ids = ["/message/taskId", "/message/task_id"]
+            .into_iter()
+            .filter_map(|field| task_id(params?.pointer(field)));
+        return match one_task(ids) {
+            Named::None => None,
+            Named::One(task) => Some(TaskRequest::Continues(task)),
+            Named::Several => Some(TaskRequest::Conflicting),
+        };
     }
     if !method.starts_with("tasks/") && !TASK_METHODS.contains(&method) {
         return None;
     }
-    let named = non_empty(rpc.pointer("/params/id"))
-        .or_else(|| non_empty(rpc.pointer("/params/taskId")))
-        .or_else(|| task_of_resource_name(rpc.pointer("/params/name")));
-    Some(named.map_or(TaskRequest::Unnamed, TaskRequest::Named))
+    Some(match one_task(named_tasks(method, params)) {
+        Named::None => TaskRequest::Unnamed,
+        Named::One(task) => TaskRequest::Named(task),
+        Named::Several => TaskRequest::Conflicting,
+    })
 }
 
-fn non_empty(value: Option<&Value>) -> Option<String> {
-    value?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+/// Whether `rpc` is a message send that starts a task rather than continuing one: only such a
+/// send records its caller as the starter of the task the agent answers with. A continuation
+/// never does, or continuing a task with no recorded starter would hand it to whoever sent the
+/// continuation.
+pub(crate) fn starts_task(rpc: &Value, message_send_methods: &[&str]) -> bool {
+    rpc.get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|method| message_send_methods.contains(&method))
+        && task_request(rpc, message_send_methods).is_none()
+}
+
+/// Every task id a task method's params name, in any field an agent may read it from: `taskId`
+/// (and the snake_case `task_id` the SDKs also accept), `id` where it is the task, and the task of
+/// a resource name (`name`, `parent`, and the same fields of a nested push-notification `config`).
+fn named_tasks(method: &str, params: Option<&Value>) -> Vec<String> {
+    let Some(params) = params else {
+        return Vec::new();
+    };
+    let id_is_task = method.starts_with("tasks/") || ID_IS_TASK_METHODS.contains(&method);
+    let mut ids = Vec::new();
+    if id_is_task {
+        ids.extend(task_id(params.get("id")));
+    }
+    for holder in [Some(params), params.get("config")].into_iter().flatten() {
+        ids.extend(task_id(holder.get("taskId")));
+        ids.extend(task_id(holder.get("task_id")));
+        ids.extend(task_of_resource_name(holder.get("name")));
+    }
+    ids.extend(task_of_resource_name(params.get("parent")));
+    ids
+}
+
+enum Named {
+    None,
+    One(String),
+    Several,
+}
+
+fn one_task(ids: impl IntoIterator<Item = String>) -> Named {
+    let mut named = Named::None;
+    for id in ids {
+        named = match named {
+            Named::None => Named::One(id),
+            Named::One(seen) if seen == id => Named::One(seen),
+            _ => return Named::Several,
+        };
+    }
+    named
+}
+
+/// A task id field's value: a non-empty string as itself, any other present value (a number, an
+/// object) as its JSON text, so a malformed one is still checked rather than skipped.
+fn task_id(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
 }
 
 /// The task id of a resource name (`tasks/{id}` or `tasks/{id}/pushNotificationConfigs/...`),
@@ -76,7 +155,11 @@ fn task_of_resource_name(value: Option<&Value>) -> Option<String> {
 /// Record `user_id` as the starter of `task_id` on `agent_id`. The first record stands: a later
 /// message naming the same task (a continuation, or someone else's guess) never takes it over.
 /// A failure is logged only; it costs that user only their own task requests through the proxy.
-pub async fn record(db: &PgPool, agent_id: Uuid, task_id: &str, user_id: Uuid) {
+pub(crate) async fn record(db: &PgPool, agent_id: Uuid, task_id: &str, user_id: Uuid) {
+    if task_id.len() > MAX_TASK_ID_BYTES {
+        tracing::debug!(%agent_id, len = task_id.len(), "task owners: task id too long to record");
+        return;
+    }
     let done = sqlx::query(
         "INSERT INTO agent_task_owners (agent_id, task_id, user_id) VALUES ($1, $2, $3) \
          ON CONFLICT (agent_id, task_id) DO NOTHING",
@@ -92,7 +175,7 @@ pub async fn record(db: &PgPool, agent_id: Uuid, task_id: &str, user_id: Uuid) {
 }
 
 /// The user who started `task_id` on `agent_id`, if one was recorded.
-pub async fn starter_of(db: &PgPool, agent_id: Uuid, task_id: &str) -> sqlx::Result<Option<Uuid>> {
+async fn starter_of(db: &PgPool, agent_id: Uuid, task_id: &str) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar("SELECT user_id FROM agent_task_owners WHERE agent_id = $1 AND task_id = $2")
         .bind(agent_id)
         .bind(task_id)
@@ -101,9 +184,10 @@ pub async fn starter_of(db: &PgPool, agent_id: Uuid, task_id: &str) -> sqlx::Res
 }
 
 /// Whether `user_id` may send `request` to `agent_id`, which they own when `owns_agent`.
-/// A continuation of an unrecorded task passes: it carries a contextId, which the proxy has
-/// already bound to the caller's own session, and the agent matches the task against it.
-pub async fn may_send(
+/// A continuation of an unrecorded task passes, as it did before starters were recorded: whether
+/// the message belongs to that task is the agent's to decide (from its contextId). It does not
+/// make its sender the task's starter (`starts_task`), so it cannot take the task over.
+pub(crate) async fn may_send(
     db: &PgPool,
     agent_id: Uuid,
     user_id: Uuid,
@@ -114,7 +198,7 @@ pub async fn may_send(
         return Ok(true);
     }
     Ok(match request {
-        TaskRequest::Unnamed => false,
+        TaskRequest::Unnamed | TaskRequest::Conflicting => false,
         TaskRequest::Named(task) => starter_of(db, agent_id, task).await? == Some(user_id),
         TaskRequest::Continues(task) => starter_of(db, agent_id, task)
             .await?
@@ -123,7 +207,7 @@ pub async fn may_send(
 }
 
 /// Delete records older than `max_age`; returns how many.
-pub async fn prune(db: &PgPool, max_age: Duration) -> sqlx::Result<u64> {
+pub(crate) async fn prune(db: &PgPool, max_age: Duration) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "DELETE FROM agent_task_owners WHERE created_at <= now() - make_interval(secs => $1)",
     )
@@ -188,5 +272,107 @@ mod tests {
             None
         );
         assert_eq!(request("agent/getCard", json!({})), None);
+    }
+
+    #[test]
+    fn push_config_methods_check_the_task_not_the_config_id() {
+        // 1.0: `id` is the push config, `taskId` the task. A starter's own request is about
+        // their task, not about a task named like the config.
+        for method in [
+            "CreateTaskPushNotificationConfig",
+            "GetTaskPushNotificationConfig",
+            "DeleteTaskPushNotificationConfig",
+        ] {
+            assert_eq!(
+                request(method, json!({"id": "cfg-1", "taskId": "t1"})),
+                Some(TaskRequest::Named("t1".into())),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            request("ListTaskPushNotificationConfigs", json!({"task_id": "t1"})),
+            Some(TaskRequest::Named("t1".into()))
+        );
+    }
+
+    #[test]
+    fn snake_case_task_ids_are_read_too() {
+        assert_eq!(
+            request("tasks/pushNotificationConfig/set", json!({"task_id": "t1"})),
+            Some(TaskRequest::Named("t1".into()))
+        );
+        assert_eq!(
+            request("message/send", json!({"message": {"task_id": "t1"}})),
+            Some(TaskRequest::Continues("t1".into()))
+        );
+    }
+
+    #[test]
+    fn a_request_naming_two_different_tasks_conflicts() {
+        let conflicting = Some(TaskRequest::Conflicting);
+        // Pre-1.0 `id` is the task, so a different `task_id` beside it names a second task.
+        assert_eq!(
+            request(
+                "tasks/pushNotificationConfig/set",
+                json!({"id": "mine", "task_id": "victim"})
+            ),
+            conflicting
+        );
+        assert_eq!(
+            request("tasks/get", json!({"id": "mine", "taskId": "victim"})),
+            conflicting
+        );
+        assert_eq!(
+            request(
+                "GetTaskPushNotificationConfig",
+                json!({"taskId": "mine", "name": "tasks/victim/pushNotificationConfigs/c"})
+            ),
+            conflicting
+        );
+        assert_eq!(
+            request(
+                "CreateTaskPushNotificationConfig",
+                json!({"parent": "tasks/mine", "config": {"taskId": "victim"}})
+            ),
+            conflicting
+        );
+        assert_eq!(
+            request(
+                "message/send",
+                json!({"message": {"taskId": "mine", "task_id": "victim"}})
+            ),
+            conflicting
+        );
+        // The same task named twice is still one task.
+        assert_eq!(
+            request("tasks/get", json!({"id": "t1", "taskId": "t1"})),
+            Some(TaskRequest::Named("t1".into()))
+        );
+    }
+
+    #[test]
+    fn a_malformed_task_id_is_still_checked() {
+        assert_eq!(
+            request("tasks/get", json!({"id": 7})),
+            Some(TaskRequest::Named("7".into()))
+        );
+    }
+
+    #[test]
+    fn only_a_send_naming_no_task_starts_one() {
+        let rpc = |params: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": params});
+        assert!(starts_task(&rpc(json!({"message": {"parts": []}})), SENDS));
+        assert!(!starts_task(
+            &rpc(json!({"message": {"taskId": "t1"}})),
+            SENDS
+        ));
+        assert!(!starts_task(
+            &rpc(json!({"message": {"task_id": "t1"}})),
+            SENDS
+        ));
+        assert!(!starts_task(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": "t1"}}),
+            SENDS
+        ));
     }
 }

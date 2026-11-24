@@ -23,6 +23,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch},
 };
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use nasiko_mcp_gateway::error::McpError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -88,6 +90,7 @@ async fn estate_for(
     let ids: Vec<String> = estate.problems.iter().map(|p| p.id.clone()).collect();
     let decisions = decisions(&state.db, &ids).await?;
     rules::apply_decisions(&mut estate.problems, &decisions, now);
+    mark_decidable(&state.db, scope, &mut estate.problems).await?;
     Ok(estate)
 }
 
@@ -111,7 +114,7 @@ async fn apply_patch(
         .into_iter()
         .find(|p| p.id == id)
         .ok_or(OverviewError::NoSuchProblem)?;
-    if !may_decide(&state.db, &scope, &problem).await? {
+    if !problem.may_decide {
         return Err(OverviewError::NotYours);
     }
     if let rules::Change::Owner(Some(owner)) = change
@@ -225,34 +228,53 @@ impl Scope {
     }
 }
 
-/// Whether the caller may decide `problem` for everyone who sees it: a superuser may decide any;
-/// anyone else only one about an agent, harness, workflow or MCP server they own, or about their
-/// own sign-in (which no one else sees). Problems about a model or a provider are the whole
-/// workspace's, so only a superuser decides those.
-async fn may_decide(db: &PgPool, scope: &Scope, problem: &Problem) -> Result<bool, OverviewError> {
+/// Marks each of `problems` the caller may decide for everyone who sees it (`may_decide`): a
+/// superuser may decide any; anyone else only one about an agent, harness, workflow or MCP server
+/// they own, or about their own sign-in (which no one else sees). Problems about a model or a
+/// provider are the whole workspace's, so only a superuser decides those. One query for them all.
+async fn mark_decidable(
+    db: &PgPool,
+    scope: &Scope,
+    problems: &mut [Problem],
+) -> Result<(), OverviewError> {
     if scope.superuser {
-        return Ok(true);
+        problems.iter_mut().for_each(|p| p.may_decide = true);
+        return Ok(());
     }
+    let subjects: Vec<Uuid> = problems
+        .iter()
+        .filter_map(|p| Uuid::parse_str(p.entities.first()?).ok())
+        .collect();
+    let owned: HashSet<Uuid> = if subjects.is_empty() {
+        HashSet::new()
+    } else {
+        // Harnesses are agent rows too, so the agents table covers them.
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM agents WHERE id = ANY($1) AND owner_id = $2 \
+             UNION SELECT id FROM mafs WHERE id = ANY($1) AND user_id = $2 \
+             UNION SELECT id FROM mcp_connectors WHERE id = ANY($1) AND owner_id = $2",
+        )
+        .bind(&subjects)
+        .bind(scope.me)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    for problem in problems {
+        problem.may_decide = may_decide(scope.me, problem, &owned);
+    }
+    Ok(())
+}
+
+/// Whether `me`, not a superuser, may decide `problem`, given the subjects among the problems'
+/// that `me` owns.
+fn may_decide(me: Uuid, problem: &Problem, owned: &HashSet<Uuid>) -> bool {
     let Some(subject) = problem.entities.first() else {
-        return Ok(false);
+        return false;
     };
-    if problem.id == format!("tool-signin:{subject}:{}", scope.me) {
-        return Ok(true);
-    }
-    let Ok(subject) = Uuid::parse_str(subject) else {
-        return Ok(false);
-    };
-    // Harnesses are agent rows too, so the agents table covers them.
-    let owns: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND owner_id = $2) \
-             OR EXISTS(SELECT 1 FROM mafs WHERE id = $1 AND user_id = $2) \
-             OR EXISTS(SELECT 1 FROM mcp_connectors WHERE id = $1 AND owner_id = $2)",
-    )
-    .bind(subject)
-    .bind(scope.me)
-    .fetch_one(db)
-    .await?;
-    Ok(owns)
+    problem.id == format!("tool-signin:{subject}:{me}")
+        || Uuid::parse_str(subject).is_ok_and(|subject| owned.contains(&subject))
 }
 
 /// OV-2's body: exactly one change. `null` clears an owner or a snooze; `handled: false` reopens.

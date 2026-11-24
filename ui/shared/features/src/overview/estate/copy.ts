@@ -214,6 +214,7 @@ export const estateCopy = {
       failed: 'Couldn’t save that. Try again.',
     },
     readOnly: 'Assigning needs a newer Open Runtime server.',
+    notYours: 'Only its owner can assign, snooze or close this.',
   },
   filters: {
     team: 'Team',

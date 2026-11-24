@@ -30,7 +30,8 @@ pub fn grant_response(
     }
 }
 
-/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants.
+/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants. The people who can reach
+/// it come with their email addresses only for a caller who can manage users.
 #[utoipa::path(
     get,
     path = "/api/mcp/connectors/{id}/grants",
@@ -47,8 +48,10 @@ pub async fn list(
     AppPath(id): AppPath<Uuid>,
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
+    let shows_emails = state.auth.can_manage_users(&claims.clone().into()).await;
     Ok(ApiResponse::ok(
-        service::connectors::list_shares(&state, caller, claims.is_superuser, id).await?,
+        service::connectors::list_shares(&state, caller, claims.is_superuser, shows_emails, id)
+            .await?,
         "Connector grants retrieved successfully",
     ))
 }

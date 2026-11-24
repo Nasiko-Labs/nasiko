@@ -1959,8 +1959,10 @@ pub(crate) async fn deploy_status_sse(
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
     }
-    if !build::routes::may_read_build(&state.db, &claims, build_id).await {
-        return build::routes::build_not_found_stream();
+    match build::routes::may_read_build(&state.db, &claims, build_id).await {
+        Ok(true) => {}
+        Ok(false) => return build::routes::build_not_found_stream(),
+        Err(e) => return build::routes::build_check_failed(&e, build_id),
     }
     let db = state.db.clone();
 

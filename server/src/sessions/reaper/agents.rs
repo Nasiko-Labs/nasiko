@@ -21,9 +21,10 @@ use crate::agents::{open_tasks, task_owners};
 use crate::sessions::suspend::ReapError;
 use crate::state::AppState;
 
-/// Delete open-task rows and task starters past their bounds, once per tick. A row is kept at least as long as an
-/// open pause can hold a workload park ([`super::workloads::PAUSE_HOLDS_PARK_AT_MOST`]), and longer
-/// when `AGENT_OPEN_TASK_MAX_AGE_SECS` says so. A failure is logged, never fatal.
+/// Delete open-task rows and task starters past their bounds, once per tick. An open-task row is
+/// kept at least as long as an open pause can hold a workload park
+/// ([`super::workloads::PAUSE_HOLDS_PARK_AT_MOST`]), and longer when `AGENT_OPEN_TASK_MAX_AGE_SECS`
+/// says so; a task starter for `HITL_REQUEST_TTL_DAYS`. A failure is logged, never fatal.
 pub(super) async fn prune_open_tasks(state: &AppState) {
     let max_age = Duration::from_secs(state.config.agent_open_task_max_age_secs)
         .max(super::workloads::PAUSE_HOLDS_PARK_AT_MOST);
@@ -31,8 +32,9 @@ pub(super) async fn prune_open_tasks(state: &AppState) {
         tracing::warn!(error = %e, "reaper: pruning expired open tasks failed");
     }
     // A task's starter is kept as long as a paused task stays answerable.
-    let starter_age =
-        Duration::from_secs(state.config.hitl_request_ttl_days.max(1) as u64 * 86_400);
+    let starter_age = Duration::from_secs(
+        (state.config.hitl_request_ttl_days.max(1) as u64).saturating_mul(86_400),
+    );
     if let Err(e) = task_owners::prune(&state.db, starter_age).await {
         tracing::warn!(error = %e, "reaper: pruning expired task starters failed");
     }
