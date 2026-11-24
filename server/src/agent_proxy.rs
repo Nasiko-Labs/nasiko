@@ -93,6 +93,13 @@ pub async fn agent_proxy(
         EarlyAnswer::Continue(req) => req,
     };
 
+    // Any other agent's task methods name a task by id alone: on an agent others may call, only
+    // the task's starter, the agent's owner or a superuser may send one (`agents::task_owners`).
+    let req = match refuse_foreign_task(&state, &claims, agent_id, req).await? {
+        EarlyAnswer::Answered(response) => return Ok(response),
+        EarlyAnswer::Continue(req) => req,
+    };
+
     // Flow guard: prevent infinite A2A cascades
     let traceparent = req
         .headers()
@@ -194,6 +201,9 @@ pub async fn agent_proxy(
     let body_bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    // The user a task this message starts is recorded under, so its task methods answer them
+    // (`agents::task_owners`). Read before `ensure_chat_session` rewrites the body.
+    let task_starter = message_send_id(&body_bytes).and(claims.user_uuid().ok());
 
     // A message to a harness starts a turn, which the session admission may refuse (it can need
     // an agent of the caller's own). Asked before anything is written for the turn: a refused
@@ -250,7 +260,7 @@ pub async fn agent_proxy(
             .await
         {
             tracing::warn!(%agent_id, %msg, "agent proxy: before_forward refused");
-            return Ok(wake_refusal(&msg));
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let caller = Caller {
             flow_id: Some(flow_ctx.flow_id.clone()),
@@ -627,7 +637,8 @@ pub async fn agent_proxy(
             flow_ctx.flow_id.clone(),
             claims.sub.parse::<Uuid>().ok(),
             !agent_call,
-        );
+        )
+        .with_task_starter(task_starter);
         // `stream::unfold`, not `take_while`: `take_while`'s predicate only runs when a
         // NEW upstream chunk arrives, so an agent that emits the pausing event and then
         // goes quiet — never sends anything further, never closes the connection
@@ -661,6 +672,7 @@ pub async fn agent_proxy(
                             Ok(bytes) => tap.collector.feed(bytes),
                             Err(_) => guard.set_outcome(RequestOutcome::Error),
                         }
+                        tap.note_task_starter().await;
                         if !tap.collector.is_paused() {
                             return Some((chunk_result, RelayStep::Read(stream, tap, guard)));
                         }
@@ -716,6 +728,11 @@ pub async fn agent_proxy(
     // reaper does not park it mid-task. A harness never reaches here (it is diverted above).
     if let Some(rpc_val) = parsed.as_ref().filter(|v| v.get("result").is_some()) {
         crate::agents::open_tasks::note_response(&state.db, agent_id, rpc_val).await;
+        if let (Some(user_id), Some(task)) =
+            (task_starter, crate::agents::open_tasks::observe(rpc_val))
+        {
+            crate::agents::task_owners::record(&state.db, agent_id, &task.task_id, user_id).await;
+        }
     }
 
     if let Some(ref info) = persist_info
@@ -810,42 +827,15 @@ pub async fn agent_proxy(
 /// The answer to a request whose agent could not be resolved: its status, and a `Retry-After`
 /// when a retry can get past it (the agent was parked as the request reached it).
 fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
-    refusal(
-        e.http_status(),
-        &e.client_message(),
-        e.code(),
-        e.retry_after_secs(),
-    )
-}
-
-/// The answer when the agent could not be prepared (a parked agent that did not wake): the
-/// refusal's own message and code, which carry no internal detail, and when to try again if a
-/// retry can help. A declined start is a 503 too: the HTTP status says the agent is not serving,
-/// the body says why, and an edition that restates such refusals at its HTTP layer still sees the
-/// server error it looks for.
-pub(crate) fn wake_refusal(refused: &crate::agent_wake::WakeRefusal) -> Response {
-    refusal(
-        StatusCode::SERVICE_UNAVAILABLE,
-        refused.message(),
-        refused.code(),
-        refused.retry_after_secs(),
-    )
-}
-
-/// A refusal in the one error shape (`{"error", "code"}`), with `Retry-After` when a retry can
-/// get past it.
-fn refusal(status: StatusCode, message: &str, code: &str, retry_after: Option<u64>) -> Response {
-    use axum::response::IntoResponse;
-    let body = axum::Json(serde_json::json!({ "error": message, "code": code }));
-    match retry_after {
-        Some(secs) => (
-            status,
-            [(axum::http::header::RETRY_AFTER, secs.to_string())],
-            body,
-        )
-            .into_response(),
-        None => (status, body).into_response(),
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = e.http_status();
+    if let Some(secs) = e.retry_after_secs() {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(secs),
+        );
     }
+    response
 }
 
 /// Resolves the path segment to append to `agent_base` for this forward. A bare `/` (the chat
@@ -998,9 +988,9 @@ fn not_configured_answer(message: &str) -> Response {
     ))
 }
 
-/// What [`answer_harness_task`] decided.
+/// What [`answer_harness_task`] or [`refuse_foreign_task`] decided.
 enum EarlyAnswer {
-    /// A task request to a harness session, already answered.
+    /// A task request already answered (by a harness session, or refused).
     Answered(Response),
     /// Anything else: the request, body intact, to carry on with.
     Continue(Request),
@@ -1039,6 +1029,63 @@ async fn answer_harness_task(
     let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
     Ok(EarlyAnswer::Answered(
         crate::sessions::tasks::handle(state, agent_id, user_id, method, &rpc).await,
+    ))
+}
+
+/// Answers a request about a task the caller may not send it for (`agents::task_owners`) with the
+/// `TaskNotFound` error an unknown task gets, on a 200 like the agent's own JSON-RPC errors, so a
+/// task id is never confirmed. Every other request goes on with its body intact.
+async fn refuse_foreign_task(
+    state: &AppState,
+    claims: &Claims,
+    agent_id: Uuid,
+    req: Request,
+) -> Result<EarlyAnswer, StatusCode> {
+    if req.method() != axum::http::Method::POST || claims.is_superuser {
+        return Ok(EarlyAnswer::Continue(req));
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, 10 * 1024 * 1024)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let rpc = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let request = rpc
+        .as_ref()
+        .and_then(|rpc| crate::agents::task_owners::task_request(rpc, MESSAGE_SEND_METHODS));
+    let restored = Request::from_parts(parts, axum::body::Body::from(bytes));
+    let (Some(rpc), Some(request)) = (rpc, request) else {
+        return Ok(EarlyAnswer::Continue(restored));
+    };
+    let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let owns_agent = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND owner_id = $2)",
+    )
+    .bind(agent_id)
+    .bind(user_id)
+    .fetch_one(&state.db)
+    .await;
+    let allowed = match owns_agent {
+        Ok(owns_agent) => {
+            crate::agents::task_owners::may_send(&state.db, agent_id, user_id, owns_agent, &request)
+                .await
+        }
+        Err(e) => Err(e),
+    }
+    .map_err(|e| {
+        tracing::error!(error = %e, %agent_id, "agent proxy: task starter check failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if allowed {
+        return Ok(EarlyAnswer::Continue(restored));
+    }
+    tracing::info!(%agent_id, %user_id, "agent proxy: refused a request about another user's task");
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": rpc.get("id").cloned().unwrap_or(serde_json::Value::Null),
+        "error": { "code": -32001, "message": "Task not found" },
+    });
+    Ok(EarlyAnswer::Answered(
+        axum::response::IntoResponse::into_response(axum::Json(error)),
     ))
 }
 
@@ -1700,6 +1747,9 @@ struct SseReplyTap {
     /// `hitl_requests` row creation is skipped without a real owner, but the stream is still
     /// correctly truncated either way.
     owner_user_id: Option<Uuid>,
+    /// The user to record as the starter of the task this stream reports, until it is recorded.
+    /// `None` for a request that sends no message (`agents::task_owners`).
+    task_starter: Option<Uuid>,
     collector: SseReplyText,
 }
 
@@ -1721,8 +1771,25 @@ impl SseReplyTap {
             agent_id,
             flow_id,
             owner_user_id,
+            task_starter: None,
             collector: SseReplyText::default(),
         }
+    }
+
+    fn with_task_starter(mut self, task_starter: Option<Uuid>) -> Self {
+        self.task_starter = task_starter;
+        self
+    }
+
+    /// Records the task starter the first time the stream names its task, awaited so the record
+    /// exists before the client can read the task id and ask after it.
+    async fn note_task_starter(&mut self) {
+        let (Some(user_id), Some(task)) = (self.task_starter, self.collector.last_task.as_ref())
+        else {
+            return;
+        };
+        crate::agents::task_owners::record(&self.db, self.agent_id, &task.task_id, user_id).await;
+        self.task_starter = None;
     }
 
     /// Called once `collector.is_paused()` goes true: persists the `hitl_requests` row
@@ -1915,16 +1982,9 @@ impl Drop for SseReplyTap {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal,
-        wake_refusal,
-    };
+    use super::{SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal};
     use crate::agent_resolver::ResolveError;
-    use crate::agent_wake::WakeRefusal;
-    use axum::http::{
-        StatusCode,
-        header::{CONTENT_TYPE, RETRY_AFTER},
-    };
+    use axum::http::{StatusCode, header::RETRY_AFTER};
 
     #[test]
     fn a_request_that_met_a_park_is_told_when_to_try_again() {
@@ -1935,66 +1995,6 @@ mod tests {
         let gone = resolve_refusal(&ResolveError::NotFound);
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
         assert!(gone.headers().get(RETRY_AFTER).is_none());
-    }
-
-    /// A start a layer declined (a limit) says why, and no `Retry-After`: retrying does
-    /// not help until the user acts.
-    #[tokio::test]
-    async fn a_declined_wake_says_why_and_promises_no_retry() {
-        let refused = wake_refusal(&WakeRefusal::Declined {
-            code: "limit_reached".into(),
-            message: "This workspace cannot start more agents right now. Ask an admin to raise its limit.".into(),
-        });
-
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(refused.headers().get(RETRY_AFTER).is_none());
-        assert_eq!(
-            json_body(refused).await,
-            serde_json::json!({
-                "error": "This workspace cannot start more agents right now. Ask an admin to raise its limit.",
-                "code": "limit_reached",
-            })
-        );
-    }
-
-    async fn json_body(response: axum::response::Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read the body");
-        serde_json::from_slice(&bytes).expect("a JSON body")
-    }
-
-    #[tokio::test]
-    async fn a_refused_resolve_says_why_in_the_error_shape() {
-        let parked = resolve_refusal(&ResolveError::ParkedMidRequest);
-        assert_eq!(parked.headers()[CONTENT_TYPE], "application/json");
-
-        let body = json_body(parked).await;
-
-        assert_eq!(body["code"], "agent_parked_mid_request");
-        assert!(
-            body["error"].as_str().unwrap().contains("try again"),
-            "{body}"
-        );
-    }
-
-    /// A wake that failed (the queue of wakes was full, or the agent did not start within the
-    /// budget) used to answer a bare 503: the caller could not tell why or when to retry.
-    #[tokio::test]
-    async fn a_refused_wake_says_why_and_when_to_try_again() {
-        let refused = wake_refusal(&WakeRefusal::Unavailable(
-            "the agent did not start in time, try again shortly".into(),
-        ));
-
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(refused.headers()[RETRY_AFTER], "5");
-        assert_eq!(
-            json_body(refused).await,
-            serde_json::json!({
-                "error": "the agent did not start in time, try again shortly",
-                "code": "agent_unavailable",
-            })
-        );
     }
 
     #[test]

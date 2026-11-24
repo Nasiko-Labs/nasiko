@@ -1936,7 +1936,8 @@ async fn fail_github_clone_terminal(
 
 /// Server-Sent Events stream of `{"status": ..., "build_id": ...}` on each
 /// status change, polling every 3s until the build reaches `success`/`failed`
-/// (or `{"status": "not_found"}` once, if the build id doesn't exist).
+/// (or `{"status": "not_found"}` once, if the build id doesn't exist or the
+/// caller neither owns its agent nor is a superuser).
 /// Callers below deployer role get `200 {"available": false}` instead.
 #[utoipa::path(
     get,
@@ -1957,6 +1958,9 @@ pub(crate) async fn deploy_status_sse(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
+    }
+    if !build::routes::may_read_build(&state.db, &claims, build_id).await {
+        return build::routes::build_not_found_stream();
     }
     let db = state.db.clone();
 

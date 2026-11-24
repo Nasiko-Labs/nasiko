@@ -461,6 +461,72 @@ async fn a_patch_is_refused_for_an_unknown_problem_person_or_shape() {
     server.cleanup().await;
 }
 
+/// A decision on a problem is everyone's view of it, so on a shared agent only its owner (or a
+/// superuser) makes one, and a new owner must be someone the caller can see: anyone else could
+/// hide the problem from the owner, or probe whether a guessed id is a user.
+#[tokio::test]
+#[serial]
+async fn only_the_owner_decides_a_shared_agents_problem() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "ov-dec-owner").await;
+    let member = seed_user(&server, "ov-dec-member").await;
+    let stranger = seed_user(&server, "ov-dec-stranger").await;
+    let public = seed_agent(&server, owner, "ov-dec-agent").await;
+    sqlx::query("UPDATE agents SET is_public = TRUE WHERE id = $1")
+        .bind(public)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    seed_runs(&server, public, member, 40, 20).await;
+    let id = format!("agent-failing:{public}");
+
+    let member_bearer = token(member, "ov-dec-member", false);
+    let (_, e) = estate(&server, &member_bearer, "7d").await;
+    assert!(
+        ids(&e["data"]["problems"]).contains(&id),
+        "the member sees the problem: {e}"
+    );
+    for body in [
+        json!({"handled": true}),
+        json!({"snoozed_until": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339()}),
+        json!({"owner_id": member}),
+    ] {
+        let (status, text) = patch(&server, &member_bearer, &id, body).await;
+        assert_eq!(status, 403, "{text}");
+    }
+    let decided: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM overview_problem_state WHERE problem_id = $1")
+            .bind(&id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(decided, 0, "a refused patch records nothing");
+
+    let owner_bearer = token(owner, "ov-dec-owner", false);
+    let (status, text) = patch(&server, &owner_bearer, &id, json!({"owner_id": stranger})).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (422, "no such person"),
+        "someone the owner cannot see reads as no one"
+    );
+    let (status, text) = patch(&server, &owner_bearer, &id, json!({"owner_id": owner})).await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = patch(&server, &owner_bearer, &id, json!({"handled": true})).await;
+    assert_eq!(status, 200, "{text}");
+
+    let superuser = seed_user(&server, "ov-dec-admin").await;
+    let (status, text) = patch(
+        &server,
+        &token(superuser, "ov-dec-admin", true),
+        &id,
+        json!({"owner_id": stranger}),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn a_coding_harness_turn_never_makes_its_model_slow() {

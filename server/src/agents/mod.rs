@@ -12,6 +12,7 @@ pub mod reconcile;
 pub mod rehost;
 pub mod sandbox_smoke;
 pub mod sharing;
+pub mod task_owners;
 pub mod update;
 pub mod upload;
 pub(crate) mod utils;

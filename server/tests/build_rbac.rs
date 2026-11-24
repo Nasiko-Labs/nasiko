@@ -320,3 +320,104 @@ async fn superuser_sees_all_agent_builds() {
 
     server.cleanup().await;
 }
+
+// ─── Tests: reading one build by id ──────────────────────────────────────────
+
+/// A build whose agent `owner` owns, with logs on the row.
+async fn seed_build(server: &common::TestServer, owner: &str) -> Uuid {
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (name, owner_id) VALUES ($1, $2::uuid) RETURNING id",
+    )
+    .bind(format!("agent-{}", Uuid::new_v4().simple()))
+    .bind(owner)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO agent_builds (agent_id, version_tag, image_reference, status, logs) \
+         VALUES ($1, 'v1', 'img:v1', 'success', 'secret build output') RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+/// GET `path` as `user`; the status and the body as text.
+async fn read_as(
+    server: &common::TestServer,
+    user: &str,
+    is_superuser: bool,
+    path: &str,
+) -> (u16, String) {
+    let token = common::sign_token(user, "u", is_superuser, "member");
+    let response = server
+        .client
+        .get(server.url(path))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap())
+}
+
+/// A build, its logs and both of its status streams are readable by the agent's owner and a
+/// superuser only. Anyone else gets what a build that does not exist gets, so an id is never
+/// confirmed.
+#[tokio::test]
+#[serial]
+async fn only_the_owner_or_a_superuser_reads_a_build_by_id() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let admin_id = admin["user_id"].as_str().unwrap();
+    let alice = create_user(&server, admin_id, "build-alice").await;
+    let alice = alice["id"].as_str().unwrap();
+    let bob = create_user(&server, admin_id, "build-bob").await;
+    let bob = bob["id"].as_str().unwrap();
+    let build = seed_build(&server, alice).await;
+
+    for (who, user, superuser) in [("owner", alice, false), ("superuser", admin_id, true)] {
+        let (status, body) =
+            read_as(&server, user, superuser, &format!("/api/builds/{build}")).await;
+        assert_eq!(status, 200, "{who}: build");
+        assert!(body.contains(&build.to_string()), "{who}: build body");
+        let (status, body) = read_as(
+            &server,
+            user,
+            superuser,
+            &format!("/api/builds/{build}/logs"),
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (200, "secret build output"),
+            "{who}: logs"
+        );
+        for stream in [
+            format!("/api/builds/{build}/progress"),
+            format!("/api/agents/deploys/{build}/stream"),
+        ] {
+            let (status, body) = read_as(&server, user, superuser, &stream).await;
+            assert_eq!(status, 200, "{who}: {stream}");
+            assert!(body.contains("\"success\""), "{who}: {stream}: {body}");
+        }
+    }
+
+    let (status, _) = read_as(&server, bob, false, &format!("/api/builds/{build}")).await;
+    assert_eq!(status, 404, "another user must not read the build");
+    let (status, body) = read_as(&server, bob, false, &format!("/api/builds/{build}/logs")).await;
+    assert_eq!(status, 404, "another user must not read the logs");
+    assert!(!body.contains("secret"), "{body}");
+    for stream in [
+        format!("/api/builds/{build}/progress"),
+        format!("/api/agents/deploys/{build}/stream"),
+    ] {
+        let (status, body) = read_as(&server, bob, false, &stream).await;
+        assert_eq!(status, 200, "{stream}");
+        assert!(body.contains("not_found"), "{stream}: {body}");
+        assert!(!body.contains("success"), "{stream}: {body}");
+    }
+
+    server.cleanup().await;
+}

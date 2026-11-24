@@ -549,6 +549,43 @@ pub async fn execute_build(
 // the exact same logic for MCP-server-upload validation instead of duplicating it.
 pub use nasiko_utils::zip::{extract_zip_from_file, extract_zip_to_dir};
 
+// ─── Reading one build ──────────────────────────────────────────────────────
+
+/// Whether `claims` may read build `id`: a superuser, or the owner of the agent it built, the
+/// rule the build lists below follow. A build someone else owns reads as `false`, exactly like
+/// one that does not exist, so the routes answer both the same way and never confirm an id. A
+/// failed lookup is also `false`: a build's logs and image reference are not served on a guess.
+pub(crate) async fn may_read_build(db: &sqlx::PgPool, claims: &Claims, id: Uuid) -> bool {
+    if claims.is_superuser {
+        return true;
+    }
+    let Ok(user_id) = claims.user_uuid() else {
+        return false;
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_builds b JOIN agents a ON a.id = b.agent_id \
+          WHERE b.id = $1 AND a.owner_id = $2)",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(%e, build_id = %id, "build ownership check failed");
+        false
+    })
+}
+
+/// The answer a build status stream gives for a build the caller may not read: the same single
+/// `not_found` event a build that does not exist gets.
+pub(crate) fn build_not_found_stream() -> axum::response::Response {
+    let event = Event::default().data(serde_json::json!({"status": "not_found"}).to_string());
+    Sse::new(futures::stream::once(
+        async move { Ok::<_, Infallible>(event) },
+    ))
+    .into_response()
+}
+
 // ─── GET /builds/{id} ───────────────────────────────────────────────────────
 
 async fn get_build(
@@ -559,6 +596,9 @@ async fn get_build(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
+    }
+    if !may_read_build(&state.db, &claims, id).await {
+        return StatusCode::NOT_FOUND.into_response();
     }
     match sqlx::query_as::<_, BuildRecord>("SELECT * FROM agent_builds WHERE id = $1")
         .bind(id)
@@ -584,6 +624,9 @@ async fn build_progress_sse(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
+    }
+    if !may_read_build(&state.db, &claims, id).await {
+        return build_not_found_stream();
     }
     let db = state.db.clone();
 
@@ -640,6 +683,9 @@ async fn get_build_logs(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
+    }
+    if !may_read_build(&state.db, &claims, id).await {
+        return (StatusCode::NOT_FOUND, "no logs available").into_response();
     }
     // Prefer the offloaded log where one was stored; otherwise serve the captured build output
     // persisted on the row itself. `logs_url` holds a `blob:<key>` pointer for logs stored in
