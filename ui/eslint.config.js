@@ -86,9 +86,19 @@ const PUBLIC = {
   // The home's last change links a marker on the hub inside the hub's default window (PR2b).
   hub: ['components/HubTimeline', 'events', 'search'],
   // The agent hub's Tools card counts connectors and blocked tools (plans/feat-agent-centric.md PR1c).
-  mcp: ['components/AgentMcpTab', 'components/SharedMcpTab', 'api'],
+  mcp: [
+    'components/AgentMcpTab',
+    'components/SharedMcpTab',
+    'api',
+    // Chat's "Works with" row and reply Connect (chat/components/AgentApps.tsx) connect an app in place.
+    'components/ConnectControl',
+    'oauth',
+    'logic',
+    'types',
+  ],
   narrative: ['tokenops', 'trace', 'harness', 'overview', 'flows', 'agentHub', 'home'],
-  onboarding: ['api', 'GuideCard', 'GuideHost', 'index', 'logic', 'types'],
+  // Coding harnesses' empty state shows the guide's own harness step.
+  onboarding: ['api', 'GuideCard', 'GuideHost', 'HarnessSetup', 'index', 'logic', 'types'],
   // The product tour (shared/features/src/tour): the shell's `_app` route mounts its host.
   tour: ['TourHost'],
   // Context optimization (plans/feat-context-optimization.md eng D1): its rules, copy, the trace's Optimization block
@@ -457,8 +467,6 @@ export default tseslint.config(
       'scripts/**',
       '*/scripts/**',
       '*/*/scripts/**',
-      // The desktop shell's build script (its .js sources are ignored above; this is .mjs).
-      'desktop/scripts/**',
       'vite.shared.ts',
       'vitest.config.ts',
       '**/vite.config.ts',
