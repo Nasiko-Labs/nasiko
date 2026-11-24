@@ -23,7 +23,9 @@ use nasiko_types::a2a::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::events::{self, EventStream, PlanEntry};
+use super::args::{self, FileRead};
+use super::events::{self, ApprovalWarning, EventStream, FileWork, PlanEntry};
+use super::files::SessionFiles;
 use super::turn::CodingTurnEvent;
 
 /// Which turn a stream belongs to, and which agent runs it.
@@ -32,6 +34,9 @@ pub struct StreamIds {
     pub context_id: String,
     /// The agent's name, reported as each tool call's `source.agent`.
     pub agent: String,
+    /// The session's workspace, read to make diffs exact and to diff an edit that came without
+    /// one. `None` keeps diffs as the agent sent them.
+    pub files: Option<std::sync::Arc<dyn SessionFiles>>,
 }
 
 /// Stream a running turn's events back as A2A `message/stream` SSE.
@@ -62,6 +67,7 @@ pub fn frames(
         task_id,
         context_id,
         agent,
+        files,
     } = ids;
     async_stream::stream! {
         let mut stream = EventStream::new(context_id.clone(), task_id.clone(), agent);
@@ -81,6 +87,9 @@ pub fn frames(
                     }
                     for frame in update_frames(&mut stream, &task_id, &context_id, &update) {
                         yield frame;
+                    }
+                    for e in file_events(&mut stream, files.as_deref()).await {
+                        yield event_sse(&task_id, &context_id, &e, None);
                     }
                 }
                 CodingTurnEvent::Turn(TurnEvent::Finished(_)) => {
@@ -111,7 +120,8 @@ pub fn frames(
                 // card live, then keep streaming — the turn resumes on its own once
                 // the delegate is answered.
                 CodingTurnEvent::AwaitingApproval { hitl_id, question, expires_at } => {
-                    for e in stream.approval_pending(hitl_id, &question, expires_at) {
+                    let warnings = approval_warnings(&stream, files.as_deref(), &question).await;
+                    for e in stream.approval_pending(hitl_id, &question, expires_at, warnings) {
                         yield event_sse(&task_id, &context_id, &e, None);
                     }
                     yield hitl_frame_sse(&task_id, &context_id, hitl_id, &question);
@@ -133,6 +143,60 @@ pub fn frames(
             yield failed_sse(&task_id, &context_id, message);
         }
     }
+}
+
+/// Do the workspace reads the stream asked for, and return what they let it say: an exact diff,
+/// or git's diff of an edit that came without one. Without a workspace the reads are dropped.
+async fn file_events(
+    stream: &mut EventStream,
+    files: Option<&dyn SessionFiles>,
+) -> Vec<events::Event> {
+    let work = stream.take_work();
+    let Some(files) = files else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in work {
+        match item {
+            FileWork::Read { tool_id, paths } => {
+                let mut reads = std::collections::HashMap::new();
+                for path in paths {
+                    let read = files.read(&path).await;
+                    reads.insert(path, read);
+                }
+                out.extend(stream.upgraded(&tool_id, &reads));
+            }
+            FileWork::GitDiff { tool_id, paths } => {
+                let diff = files.git_diff(&paths).await;
+                out.extend(stream.git_diffed(&tool_id, diff));
+            }
+        }
+    }
+    out
+}
+
+/// A warning for each file an approval's diff was made from that no longer holds what it did at
+/// the preview. A file that can't be read is not reported as changed.
+async fn approval_warnings(
+    stream: &EventStream,
+    files: Option<&dyn SessionFiles>,
+    question: &serde_json::Value,
+) -> Vec<ApprovalWarning> {
+    let Some(files) = files else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for (path, hash) in stream.preview_hashes(events::approval_tool_id(question)) {
+        let changed = match files.read(&path).await {
+            FileRead::Text(text) => args::base_hash(&text) != hash,
+            FileRead::Missing => true,
+            FileRead::Unreadable => false,
+        };
+        if changed {
+            warnings.push(ApprovalWarning::changed_since_preview(&path));
+        }
+    }
+    warnings
 }
 
 /// The frames one agent update produces: its normalized event, and for a tool call the
@@ -301,6 +365,14 @@ mod tests {
 
     /// Run `events` through [`frames`] and parse every frame.
     fn run(events: Vec<CodingTurnEvent>) -> Vec<serde_json::Value> {
+        run_with(events, None)
+    }
+
+    /// [`run`], with a workspace to read.
+    fn run_with(
+        events: Vec<CodingTurnEvent>,
+        files: Option<std::sync::Arc<dyn SessionFiles>>,
+    ) -> Vec<serde_json::Value> {
         let (tx, rx) = mpsc::unbounded_channel();
         for e in events {
             tx.send(e).unwrap();
@@ -310,6 +382,7 @@ mod tests {
             task_id: "t1".into(),
             context_id: "c1".into(),
             agent: "opencode".into(),
+            files,
         };
         let frames: Vec<String> =
             futures::executor::block_on(futures::StreamExt::collect(frames(rx, ids)));
@@ -553,6 +626,230 @@ mod tests {
         assert!(
             err.contains("boom"),
             "error text must ride the event: {err}"
+        );
+    }
+
+    /// A workspace whose files hold what the test says, read once each in order: the second
+    /// read of a file gets its second content, so a test can change a file between reads.
+    struct FakeFiles {
+        reads: std::sync::Mutex<std::collections::HashMap<String, Vec<FileRead>>>,
+        diff: crate::coding::files::GitDiff,
+    }
+
+    impl FakeFiles {
+        fn workspace(
+            files: &[(&str, &[&str])],
+            diff: crate::coding::files::GitDiff,
+        ) -> std::sync::Arc<dyn SessionFiles> {
+            let reads = files
+                .iter()
+                .map(|(path, texts)| {
+                    let texts = texts
+                        .iter()
+                        .rev()
+                        .map(|t| FileRead::Text((*t).to_owned()))
+                        .collect();
+                    ((*path).to_owned(), texts)
+                })
+                .collect();
+            std::sync::Arc::new(Self {
+                reads: std::sync::Mutex::new(reads),
+                diff,
+            })
+        }
+    }
+
+    impl SessionFiles for FakeFiles {
+        fn read<'a>(&'a self, path: &'a str) -> futures::future::BoxFuture<'a, FileRead> {
+            let mut reads = self.reads.lock().unwrap();
+            let read = match reads.get_mut(path) {
+                None => FileRead::Missing,
+                Some(texts) if texts.len() > 1 => texts.pop().unwrap(),
+                Some(texts) => texts.first().cloned().unwrap_or(FileRead::Missing),
+            };
+            Box::pin(async move { read })
+        }
+
+        fn git_diff<'a>(
+            &'a self,
+            _paths: &'a [String],
+        ) -> futures::future::BoxFuture<'a, crate::coding::files::GitDiff> {
+            let diff = self.diff.clone();
+            Box::pin(async move { diff })
+        }
+    }
+
+    const AUTH_RS: &str = "fn verify() {\n    let user = find().unwrap();\n    Ok(user)\n}\n";
+
+    fn claude_edit() -> agent_client_protocol::schema::v1::ToolCall {
+        use agent_client_protocol::schema::v1::{ToolCall, ToolCallStatus, ToolKind};
+        ToolCall::new("t_edit", "Edit auth.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Pending)
+            .raw_input(serde_json::json!({
+                "file_path": "/workspace/auth.rs",
+                "old_string": "find().unwrap()",
+                "new_string": "find()?"
+            }))
+    }
+
+    /// Every normalized `tool` event's data, in order.
+    fn tool_events(frames: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        frames
+            .iter()
+            .filter_map(|f| match tagged(f) {
+                (Some("tool"), Some(data)) => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_snippet_edit_is_made_exact_from_the_workspace() {
+        let files = FakeFiles::workspace(
+            &[("/workspace/auth.rs", &[AUTH_RS])],
+            crate::coding::files::GitDiff::Unavailable,
+        );
+        let frames = run_with(
+            vec![update(SessionUpdate::ToolCall(claude_edit()))],
+            Some(files),
+        );
+        let tools = tool_events(&frames);
+        assert_eq!(tools[0]["args"]["files"][0]["exact_reason"], "snippet_only");
+        let exact = &tools[1]["args"]["files"][0];
+        assert_eq!(exact["exact"], true, "{exact}");
+        assert_eq!(exact["exact_upgraded_from"], "snippet");
+        assert_eq!(exact["hunks"][0]["old_start"], 1);
+        assert_eq!(exact["base_hash"], crate::coding::args::base_hash(AUTH_RS));
+        assert_eq!(tools[1]["tool_id"], "t_edit");
+        assert!(tools[1].get("status").is_none(), "only the view changed");
+    }
+
+    #[test]
+    fn without_a_workspace_the_snippet_stays_as_sent() {
+        let frames = run(vec![update(SessionUpdate::ToolCall(claude_edit()))]);
+        assert_eq!(tool_events(&frames).len(), 1);
+    }
+
+    #[test]
+    fn an_approval_warns_when_the_file_changed_since_the_preview() {
+        let question = serde_json::json!({
+            "tool_call": {"toolCallId": "t_edit"},
+            "options": [{"optionId": "a", "name": "Allow", "kind": "allow_once"}]
+        });
+        let changed = AUTH_RS.replace("verify", "verify_v2");
+        let files = FakeFiles::workspace(
+            &[("/workspace/auth.rs", &[AUTH_RS, &changed])],
+            crate::coding::files::GitDiff::Unavailable,
+        );
+        let frames = run_with(
+            vec![
+                update(SessionUpdate::ToolCall(claude_edit())),
+                CodingTurnEvent::AwaitingApproval {
+                    hitl_id: Uuid::from_u128(1),
+                    question,
+                    expires_at: None,
+                },
+            ],
+            Some(files),
+        );
+        let approval = frames
+            .iter()
+            .find_map(|f| match tagged(f) {
+                (Some("approval"), Some(data)) => Some(data.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            approval["warnings"][0]["code"], "file_changed_since_preview",
+            "{approval}"
+        );
+        assert_eq!(approval["warnings"][0]["path"], "/workspace/auth.rs");
+    }
+
+    #[test]
+    fn an_unchanged_file_raises_no_warning() {
+        let question = serde_json::json!({"tool_call": {"toolCallId": "t_edit"}, "options": []});
+        let files = FakeFiles::workspace(
+            &[("/workspace/auth.rs", &[AUTH_RS])],
+            crate::coding::files::GitDiff::Unavailable,
+        );
+        let frames = run_with(
+            vec![
+                update(SessionUpdate::ToolCall(claude_edit())),
+                CodingTurnEvent::AwaitingApproval {
+                    hitl_id: Uuid::from_u128(1),
+                    question,
+                    expires_at: None,
+                },
+            ],
+            Some(files),
+        );
+        let approval = frames
+            .iter()
+            .find_map(|f| match tagged(f) {
+                (Some("approval"), Some(data)) => Some(data.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(approval.get("warnings").is_none(), "{approval}");
+    }
+
+    /// An edit the agent describes only by title and location, as a loosely-typed adapter does.
+    fn edit_without_a_diff() -> Vec<CodingTurnEvent> {
+        use agent_client_protocol::schema::v1::{
+            ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+            ToolKind,
+        };
+        let call = ToolCall::new("t_w", "Write handler.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::InProgress)
+            .locations(vec![ToolCallLocation::new("/workspace/src/handler.rs")]);
+        let mut done = ToolCallUpdateFields::default();
+        done.status = Some(ToolCallStatus::Completed);
+        vec![
+            update(SessionUpdate::ToolCall(call)),
+            update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "t_w".to_owned(),
+                done,
+            ))),
+        ]
+    }
+
+    #[test]
+    fn an_edit_sent_without_a_diff_gets_git_diff_hunks() {
+        let patch = "diff --git a/src/handler.rs b/src/handler.rs\n--- a/src/handler.rs\n+++ b/src/handler.rs\n@@ -4,1 +4,1 @@\n-let x = compute();\n+let x = compute()?;\n";
+        let files = FakeFiles::workspace(
+            &[],
+            crate::coding::files::GitDiff::Patch {
+                patch: patch.into(),
+                truncated: false,
+            },
+        );
+        let frames = run_with(edit_without_a_diff(), Some(files));
+        let tools = tool_events(&frames);
+        let git = tools.last().unwrap();
+        let file = &git["blocks"][0]["files"][0];
+        assert_eq!(git["blocks"][0]["type"], "diff");
+        assert_eq!(file["path"], "src/handler.rs");
+        assert_eq!(file["hunks"][0]["old_start"], 4);
+        assert_eq!(
+            file["hunks"][0]["lines"],
+            serde_json::json!([
+                {"t": "del", "s": "let x = compute();"},
+                {"t": "add", "s": "let x = compute()?;"}
+            ])
+        );
+    }
+
+    #[test]
+    fn with_no_git_repo_the_edit_says_why_there_is_no_diff() {
+        let files = FakeFiles::workspace(&[], crate::coding::files::GitDiff::NoRepo);
+        let frames = run_with(edit_without_a_diff(), Some(files));
+        let last = tool_events(&frames).pop().unwrap();
+        assert_eq!(
+            last["blocks"][0],
+            serde_json::json!({"type": "raw", "note": "No git repo, so no diff could be built."})
         );
     }
 }

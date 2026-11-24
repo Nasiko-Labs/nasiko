@@ -10,6 +10,7 @@
 
 pub mod admission;
 pub mod catalog;
+mod files;
 pub(crate) mod handshake;
 pub mod identity;
 pub mod keys;

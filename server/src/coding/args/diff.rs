@@ -67,6 +67,8 @@ pub(super) fn from_acp(d: &AcpDiff) -> FileDiff {
         &d.new_text,
         true,
     ));
+    // The agent sent the text it changes, so its hash needs no read.
+    file.base_hash = old.map(super::base_hash);
     if old.map_or(0, str::len) <= TEXT_CAP && d.new_text.len() <= TEXT_CAP {
         file.old_text = old.map(str::to_owned);
         file.new_text = Some(d.new_text.clone());

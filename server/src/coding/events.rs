@@ -20,7 +20,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::args::{self, AcpDiff, ArgsView, CallInput, FileDiff, Risk};
+use super::args::{self, AcpDiff, ArgsView, CallInput, FileDiff, FileRead, Risk};
+use super::files::GitDiff;
 
 /// The contract's version. A client that sees a newer major version knows it may miss fields.
 pub const SCHEMA_VERSION: &str = "1.0";
@@ -221,9 +222,13 @@ pub enum Block {
     Terminal {
         terminal_id: String,
     },
-    /// The call's raw output, sent only when nothing else shows what it returned.
+    /// The call's raw output, sent only when nothing else shows what it returned; or, with no
+    /// output, why no diff could be shown.
     Raw {
-        output: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
 }
 
@@ -258,6 +263,43 @@ pub struct ApprovalEvent {
     /// The human's note on a reject.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// What changed between the preview and this approval, so the card can say so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<ApprovalWarning>>,
+}
+
+/// A fact about an approval the human should see before answering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalWarning {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl ApprovalWarning {
+    /// `path` no longer holds what the call's diff was made from.
+    pub fn changed_since_preview(path: &str) -> Self {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Self {
+            code: "file_changed_since_preview",
+            message: format!(
+                "{name} changed after this diff was made. Check the file before approving."
+            ),
+            path: Some(path.to_owned()),
+        }
+    }
+}
+
+/// Something the stream wants read from the session's workspace before it can say more about a
+/// tool call. [`sse`](super::sse) does the reading and hands the answer back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileWork {
+    /// Read these files to make the call's diff exact ([`EventStream::upgraded`]).
+    Read { tool_id: String, paths: Vec<String> },
+    /// Take git's diff of these paths: the call finished without a diff of its own
+    /// ([`EventStream::git_diffed`]).
+    GitDiff { tool_id: String, paths: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -321,6 +363,8 @@ struct ToolRecord {
     sent_args: Option<ArgsView>,
     sent_blocks: Vec<Block>,
     raw_output: Option<serde_json::Value>,
+    /// Whether git's diff of the call has been asked for: once per call.
+    git_asked: bool,
 }
 
 /// Builds a turn's events in order, numbering them and keeping one record per tool call.
@@ -332,6 +376,8 @@ pub struct EventStream {
     tools: HashMap<String, ToolRecord>,
     /// Reply text since the last tool call: the closing answer, if the turn ends now.
     tail: String,
+    /// Reads waiting for [`Self::take_work`].
+    work: Vec<FileWork>,
 }
 
 impl EventStream {
@@ -343,6 +389,7 @@ impl EventStream {
             seq: 0,
             tools: HashMap::new(),
             tail: String::new(),
+            work: Vec::new(),
         }
     }
 
@@ -437,12 +484,9 @@ impl EventStream {
         hitl_id: Uuid,
         question: &serde_json::Value,
         expires_at: Option<DateTime<Utc>>,
+        warnings: Vec<ApprovalWarning>,
     ) -> Vec<Event> {
-        let tool_id = question
-            .pointer("/tool_call/toolCallId")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned();
+        let tool_id = approval_tool_id(question).to_owned();
         let mut events = Vec::with_capacity(2);
         if let Some(e) = self.set_status(&tool_id, ToolStatus::AwaitingApproval) {
             events.push(e);
@@ -458,6 +502,7 @@ impl EventStream {
             options,
             scopes: Some(APPROVAL_SCOPES.to_vec()),
             expires_at,
+            warnings: (!warnings.is_empty()).then_some(warnings),
             ..ApprovalEvent::default()
         })));
         events
@@ -490,6 +535,82 @@ impl EventStream {
         events
     }
 
+    /// Reads the stream wants done, oldest first. Each is asked for once.
+    pub fn take_work(&mut self) -> Vec<FileWork> {
+        std::mem::take(&mut self.work)
+    }
+
+    /// The files a call's diff was made from, and their content's hash at the preview: what an
+    /// approval checks the workspace against.
+    pub fn preview_hashes(&self, tool_id: &str) -> Vec<(String, String)> {
+        let Some(ArgsView::Diff(view)) = self.tools.get(tool_id).and_then(|r| r.sent_args.as_ref())
+        else {
+            return Vec::new();
+        };
+        view.files
+            .iter()
+            .filter_map(|f| Some((f.base_path().to_owned(), f.base_hash.clone()?)))
+            .collect()
+    }
+
+    /// The files of a [`FileWork::Read`] were read: the call's diff, exact where a read allowed,
+    /// if that changed it.
+    pub fn upgraded(&mut self, tool_id: &str, reads: &HashMap<String, FileRead>) -> Option<Event> {
+        let record = self.tools.get_mut(tool_id)?;
+        let Some(ArgsView::Diff(view)) = record.sent_args.as_ref() else {
+            return None;
+        };
+        let mut view = view.clone();
+        for file in &mut view.files {
+            if let Some(read) = reads.get(file.base_path()).filter(|_| file.wants_read()) {
+                *file = args::upgrade(file, read);
+            }
+        }
+        let view = ArgsView::Diff(view);
+        if record.sent_args.as_ref() == Some(&view) {
+            return None;
+        }
+        let mut tool = ToolEvent::default_for(tool_id);
+        tool.risk = Some(args::risk(&view, None));
+        tool.args = Some(view.clone());
+        record.sent_args = Some(view);
+        Some(self.tool_event(tool))
+    }
+
+    /// Git's diff of a [`FileWork::GitDiff`]: the change as applied, as a block when it shows
+    /// something the call's `args` don't; with no repository, a note saying so.
+    pub fn git_diffed(&mut self, tool_id: &str, diff: GitDiff) -> Option<Event> {
+        let record = self.tools.get_mut(tool_id)?;
+        let block = match diff {
+            GitDiff::Patch { patch, truncated } => {
+                let mut files = args::parse_patch(&patch);
+                if truncated && let Some(last) = files.last_mut() {
+                    last.truncated = Some(true);
+                }
+                let shown = match record.sent_args.as_ref() {
+                    Some(ArgsView::Diff(view)) => same_change(&view.files, &files),
+                    _ => false,
+                };
+                if files.is_empty() || shown {
+                    return None;
+                }
+                Block::Diff { files }
+            }
+            GitDiff::NoRepo if record.sent_blocks.is_empty() => Block::Raw {
+                output: None,
+                note: Some("No git repo, so no diff could be built.".to_owned()),
+            },
+            GitDiff::NoRepo | GitDiff::Unavailable => return None,
+        };
+        if record.sent_blocks.contains(&block) {
+            return None;
+        }
+        record.sent_blocks.push(block.clone());
+        let mut tool = ToolEvent::default_for(tool_id);
+        tool.blocks = Some(vec![block]);
+        Some(self.tool_event(tool))
+    }
+
     fn set_status(&mut self, tool_id: &str, status: ToolStatus) -> Option<Event> {
         if tool_id.is_empty() {
             return None;
@@ -517,6 +638,7 @@ impl EventStream {
     fn apply(&mut self, tool_id: String, fields: ToolFields<'_>) -> ToolEvent {
         let now = Utc::now();
         let agent = self.agent.clone();
+        let mut queued = Vec::new();
         let record = self.tools.entry(tool_id.clone()).or_default();
         let mut tool = ToolEvent::default_for(&tool_id);
         tool.tool_name = changed(&mut record.name, fields.name);
@@ -583,6 +705,20 @@ impl EventStream {
             if let Some(view) = rendered.map(|r| r.view)
                 && record.sent_args.as_ref() != Some(&view)
             {
+                if let ArgsView::Diff(diff) = &view {
+                    let paths: Vec<String> = diff
+                        .files
+                        .iter()
+                        .filter(|f| f.wants_read())
+                        .map(|f| f.base_path().to_owned())
+                        .collect();
+                    if !paths.is_empty() {
+                        queued.push(FileWork::Read {
+                            tool_id: tool_id.clone(),
+                            paths,
+                        });
+                    }
+                }
                 tool.risk = Some(args::risk(&view, None));
                 tool.args = Some(view.clone());
                 record.sent_args = Some(view);
@@ -604,6 +740,22 @@ impl EventStream {
             }
             record.status = Some(status);
             tool.status = Some(status);
+            // An edit that finished without the agent's own diff: git shows what it changed.
+            let edits = matches!(record.acp_kind.as_deref(), Some("edit" | "delete" | "move"));
+            if status == ToolStatus::Completed
+                && edits
+                && record.proposed.is_empty()
+                && !record.git_asked
+            {
+                let paths = touched(record);
+                if !paths.is_empty() {
+                    record.git_asked = true;
+                    queued.push(FileWork::GitDiff {
+                        tool_id: tool_id.clone(),
+                        paths,
+                    });
+                }
+            }
         }
         if fields.raw_output.is_some() {
             record.raw_output = fields.raw_output;
@@ -625,12 +777,16 @@ impl EventStream {
             && record.sent_blocks.is_empty()
             && let Some(output) = record.raw_output.take()
         {
-            new_blocks.push(Block::Raw { output });
+            new_blocks.push(Block::Raw {
+                output: Some(output),
+                note: None,
+            });
         }
         if !new_blocks.is_empty() {
             record.sent_blocks.extend(new_blocks.iter().cloned());
             tool.blocks = Some(new_blocks);
         }
+        self.work.extend(queued);
         tool
     }
 }
@@ -655,6 +811,54 @@ impl ToolEvent {
             ..Self::default()
         }
     }
+}
+
+/// The paths a call touched: its locations, then those its view names, each once.
+fn touched(record: &ToolRecord) -> Vec<String> {
+    let mut paths: Vec<String> = record.locations.iter().map(|l| l.path.clone()).collect();
+    match record.sent_args.as_ref() {
+        Some(ArgsView::Diff(view)) => {
+            for f in &view.files {
+                paths.extend(f.old_path.iter().cloned());
+                paths.push(f.path.clone());
+            }
+        }
+        Some(ArgsView::Paths(view)) => paths.extend(view.paths.iter().map(|l| l.path.clone())),
+        _ => {}
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| !p.is_empty() && seen.insert(p.clone()));
+    paths
+}
+
+/// Whether git's `applied` files show the same change as the `shown` ones: the same lines
+/// added and removed in each file. Git names paths from the workspace root, a view may name
+/// them absolutely, so a path matches one it ends.
+fn same_change(shown: &[FileDiff], applied: &[FileDiff]) -> bool {
+    let changes = |f: &FileDiff| -> Vec<(args::LineKind, String)> {
+        f.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.t != args::LineKind::Ctx)
+            .map(|l| (l.t, l.s.clone()))
+            .collect()
+    };
+    let same_path =
+        |a: &str, b: &str| a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"));
+    shown.len() == applied.len()
+        && applied.iter().all(|g| {
+            shown
+                .iter()
+                .any(|s| same_path(&s.path, &g.path) && changes(s) == changes(g))
+        })
+}
+
+/// The tool call an approval question is about.
+pub(crate) fn approval_tool_id(question: &serde_json::Value) -> &str {
+    question
+        .pointer("/tool_call/toolCallId")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
 }
 
 /// `new` when it differs from what was last sent (and remember it), else `None`.
@@ -1030,7 +1234,7 @@ mod tests {
         let mut s = stream();
         s.tool_call(&ToolCall::new("t1", "Edit auth.rs"));
         let hitl = Uuid::from_u128(7);
-        let events = s.approval_pending(hitl, &question(), None);
+        let events = s.approval_pending(hitl, &question(), None, Vec::new());
         assert_eq!(events.len(), 2);
         let tool = json(&events[0]);
         assert_eq!(tool["event"], "tool");
@@ -1054,7 +1258,7 @@ mod tests {
     fn a_settled_approval_reports_the_choice_then_the_tool_status() {
         let mut s = stream();
         s.tool_call(&ToolCall::new("t1", "Edit auth.rs"));
-        s.approval_pending(Uuid::from_u128(7), &question(), None);
+        s.approval_pending(Uuid::from_u128(7), &question(), None, Vec::new());
         let events = s.approval_settled(ApprovalSettled {
             hitl_id: Uuid::from_u128(7),
             tool_id: "t1".into(),
@@ -1079,7 +1283,7 @@ mod tests {
     fn an_approved_call_keeps_its_scope_and_runs_later() {
         let mut s = stream();
         s.tool_call(&ToolCall::new("t1", "x").status(ToolCallStatus::Pending));
-        s.approval_pending(Uuid::from_u128(7), &question(), None);
+        s.approval_pending(Uuid::from_u128(7), &question(), None, Vec::new());
         let events = s.approval_settled(ApprovalSettled {
             hitl_id: Uuid::from_u128(7),
             tool_id: "t1".into(),

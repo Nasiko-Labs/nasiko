@@ -52,6 +52,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::catalog::{Harness, HarnessCatalog, spec_for_session};
+use super::files::ShimFiles;
 use super::handshake::{
     Configure, ControlClient, HandshakeError, acp_tls, configure_body, control_http, prepare,
     sanitize_routing, upgrade_headers,
@@ -120,13 +121,14 @@ pub async fn run_harness_turn_sse(
     // dropped while the sandbox is still being provisioned, or the start fails, the entry goes
     // with it. On success the driver keeps it until the turn has finished.
     let (live, first) = LiveTurn::register(&task_id);
-    let events = run_harness_turn(state, req, live.clone()).await?;
+    let StartedTurn { events, files } = run_harness_turn(state, req, live.clone()).await?;
     let frames = crate::coding::sse::frames(
         events,
         crate::coding::sse::StreamIds {
             task_id: task_id.clone(),
             context_id,
             agent,
+            files: Some(files),
         },
     );
     let publisher = (**live).clone();
@@ -140,6 +142,12 @@ pub async fn run_harness_turn_sse(
         }
     });
     Ok(super::live::sse(first))
+}
+
+/// A turn that has started: its events, and its sandbox's workspace to read diffs from.
+struct StartedTurn {
+    events: mpsc::UnboundedReceiver<CodingTurnEvent>,
+    files: Arc<dyn crate::coding::files::SessionFiles>,
 }
 
 /// A turn that failed while starting, and the state the session should be left in.
@@ -186,7 +194,7 @@ async fn run_harness_turn(
     state: &AppState,
     req: HarnessTurnRequest<'_>,
     live: Arc<LiveRegistration>,
-) -> Result<mpsc::UnboundedReceiver<CodingTurnEvent>, CodingTurnError> {
+) -> Result<StartedTurn, CodingTurnError> {
     let (flow_id, agent_id) = (req.flow_id.to_owned(), req.target.agent_id);
     let started = start_harness_turn(state, req, live).await;
     if started.is_err() {
@@ -199,7 +207,7 @@ async fn start_harness_turn(
     state: &AppState,
     req: HarnessTurnRequest<'_>,
     live: Arc<LiveRegistration>,
-) -> Result<mpsc::UnboundedReceiver<CodingTurnEvent>, CodingTurnError> {
+) -> Result<StartedTurn, CodingTurnError> {
     // The turn id is the A2A task id, so `tasks/*` find the turn by the id the client was given.
     let turn_id = req.task_id.to_owned();
     let session_id = req.session.session_id.clone();
@@ -249,7 +257,7 @@ async fn start_harness_turn(
     let started = start_turn(&ctx, minted.token, &token_id).await;
     drop(setup_beat);
     match started {
-        Ok(rx) => Ok(rx),
+        Ok(turn) => Ok(turn),
         Err(failure) => {
             // State first, then the lease: releasing it first would let another turn start in
             // between and have this write land on its row.
@@ -408,7 +416,7 @@ async fn start_turn(
     ctx: &TurnCtx<'_, '_>,
     turn_token: String,
     token_id: &RevokedTokenId,
-) -> Result<mpsc::UnboundedReceiver<CodingTurnEvent>, StartFailure> {
+) -> Result<StartedTurn, StartFailure> {
     // The first fenced write is the gate: a suspend claim that took the lease since it was
     // acquired makes it miss, and the turn stops here, before it touches the sandbox.
     let started = SessionStore::new(ctx.state.db.clone())
@@ -491,7 +499,7 @@ async fn begin_prompt(
     token_id: &RevokedTokenId,
     handle: &SandboxHandle,
     env: HashMap<String, String>,
-) -> Result<mpsc::UnboundedReceiver<CodingTurnEvent>, StartFailure> {
+) -> Result<StartedTurn, StartFailure> {
     let (state, req, lease) = (ctx.state, ctx.req, ctx.lease);
     // The delegate runs off the ACP loop and announces approvals on the same channel the turn's
     // updates flow through.
@@ -509,6 +517,13 @@ async fn begin_prompt(
     ) = connect_shim(ctx, handle, env, policy)
         .await
         .map_err(StartFailure::running)?;
+    // The workspace reads go through the same shim, on the same client and routing.
+    let files: Arc<dyn crate::coding::files::SessionFiles> = Arc::new(ShimFiles::new(
+        http.clone(),
+        url.clone(),
+        routing.clone(),
+        bearer.clone(),
+    ));
     let shim_restart = ShimRestart {
         client: http,
         ws_url: url,
@@ -565,7 +580,10 @@ async fn begin_prompt(
         questions: ctx.questions.clone(),
     };
     tokio::spawn(driver.run());
-    Ok(out_rx)
+    Ok(StartedTurn {
+        events: out_rx,
+        files,
+    })
 }
 
 /// The permission policy of this turn's agent session.

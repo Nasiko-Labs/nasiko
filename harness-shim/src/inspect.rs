@@ -1,0 +1,365 @@
+//! Read-only looks into the session's workspace for the control plane: one file's text
+//! (`POST /control/file`) and git's diff of some paths (`POST /control/git-diff`).
+//!
+//! The server uses them to show a tool call's change exactly: it reads the file an edit names to
+//! give the edit real line numbers and a base hash, and takes git's diff of what an edit touched
+//! when the agent sent no diff of its own (TECH-2026-019 §7, §8). Neither writes anything: git
+//! runs without optional locks, so it never takes the index lock from the harness.
+//!
+//! Every path is confined to the workspace: an absolute path must lie under it, `..` is refused,
+//! and a symlink that leads out of it is refused.
+
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+use crate::reaper::OwnChild;
+use crate::server::{Relay, authorized};
+
+/// Largest file `/control/file` returns, in bytes.
+const FILE_CAP: u64 = 1024 * 1024;
+/// Largest patch `/control/git-diff` returns, in bytes.
+const PATCH_CAP: usize = 1024 * 1024;
+/// Most paths one `/control/git-diff` takes.
+const MAX_PATHS: usize = 20;
+/// How long one git command may run.
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn routes() -> Router<Arc<Relay>> {
+    Router::new()
+        .route("/control/file", post(read_file))
+        .route("/control/git-diff", post(git_diff))
+}
+
+#[derive(Deserialize)]
+struct FileRequest {
+    path: String,
+}
+
+/// What `/control/file` found.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum FileState {
+    Text { text: String },
+    Missing,
+    Binary { size: u64 },
+    TooLarge { size: u64 },
+}
+
+/// `POST /control/file {path}`: the file's text, or why there is none.
+async fn read_file(
+    State(relay): State<Arc<Relay>>,
+    headers: HeaderMap,
+    Json(req): Json<FileRequest>,
+) -> Response {
+    if !authorized(&relay, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(path) = confine(relay.handshake().mount(), &req.path) else {
+        return (StatusCode::BAD_REQUEST, "path is outside the workspace").into_response();
+    };
+    match read_text(&path).await {
+        Ok(state) => Json(state).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn read_text(path: &Path) -> std::io::Result<FileState> {
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(FileState::Missing),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Ok(FileState::Missing);
+    }
+    if meta.len() > FILE_CAP {
+        return Ok(FileState::TooLarge { size: meta.len() });
+    }
+    let bytes = tokio::fs::read(path).await?;
+    let size = bytes.len() as u64;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => FileState::Text { text },
+        Err(_) => FileState::Binary { size },
+    })
+}
+
+#[derive(Deserialize)]
+struct DiffRequest {
+    paths: Vec<String>,
+}
+
+/// What `/control/git-diff` found.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum DiffState {
+    /// The workspace isn't a git repository, or git isn't installed.
+    NoRepo,
+    /// The paths' changes against `HEAD` (the index, before the first commit), untracked files
+    /// as additions. Empty when nothing changed.
+    Patch { patch: String, truncated: bool },
+}
+
+/// `POST /control/git-diff {paths}`: git's diff of the paths, at most [`MAX_PATHS`].
+async fn git_diff(
+    State(relay): State<Arc<Relay>>,
+    headers: HeaderMap,
+    Json(req): Json<DiffRequest>,
+) -> Response {
+    if !authorized(&relay, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mount = relay.handshake().mount().to_path_buf();
+    let paths: Vec<String> = req
+        .paths
+        .iter()
+        .take(MAX_PATHS)
+        .filter_map(|p| relative(&mount, p))
+        .collect();
+    if paths.is_empty() {
+        return (StatusCode::BAD_REQUEST, "no path inside the workspace").into_response();
+    }
+    Json(diff(&mount, &paths).await).into_response()
+}
+
+async fn diff(mount: &Path, paths: &[String]) -> DiffState {
+    let in_repo = git(mount, &["rev-parse", "--is-inside-work-tree"]).await;
+    if !in_repo.is_some_and(|out| out.code == Some(0)) {
+        return DiffState::NoRepo;
+    }
+    let has_head = git(mount, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await
+        .is_some_and(|out| out.code == Some(0));
+
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    if has_head {
+        args.push("HEAD");
+    }
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    let mut patch = git(mount, &args)
+        .await
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+
+    // Files git doesn't track yet show as added.
+    let mut list = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+    list.extend(paths.iter().map(String::as_str));
+    let untracked = git(mount, &list)
+        .await
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    for file in untracked.split(|b| *b == 0).filter(|f| !f.is_empty()) {
+        if patch.len() > PATCH_CAP {
+            break;
+        }
+        let file = String::from_utf8_lossy(file);
+        let args = ["diff", "--no-color", "--no-index", "--", "/dev/null", &file];
+        if let Some(out) = git(mount, &args).await {
+            patch.extend_from_slice(&out.stdout);
+        }
+    }
+
+    let truncated = patch.len() > PATCH_CAP;
+    patch.truncate(PATCH_CAP);
+    if truncated {
+        // End on a whole line, so the last hunk line isn't cut mid-way.
+        let end = patch.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        patch.truncate(end);
+    }
+    DiffState::Patch {
+        patch: String::from_utf8_lossy(&patch).into_owned(),
+        truncated,
+    }
+}
+
+struct GitOutput {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+}
+
+/// Run git in `dir`, keeping at most a little over [`PATCH_CAP`] of its output. `None` when it
+/// can't be run or runs past [`GIT_TIMEOUT`] (it is then killed).
+async fn git(dir: &Path, args: &[&str]) -> Option<GitOutput> {
+    let mut command = Command::new("git");
+    command
+        .arg("-c")
+        .arg(format!("safe.directory={}", dir.display()))
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = OwnChild::spawn(&mut command).ok()?;
+    let stdout = child.take_stdout()?;
+    let run = async move {
+        let mut buf = Vec::new();
+        stdout
+            .take(PATCH_CAP as u64 + 1)
+            .read_to_end(&mut buf)
+            .await
+            .ok()?;
+        let status = child.wait().await.ok()?;
+        Some(GitOutput {
+            code: status.code(),
+            stdout: buf,
+        })
+    };
+    // A child dropped unwaited (on timeout) is killed.
+    tokio::time::timeout(GIT_TIMEOUT, run).await.ok().flatten()
+}
+
+/// `path` inside the workspace `mount`, or `None` when it would leave it.
+fn confine(mount: &Path, path: &str) -> Option<PathBuf> {
+    let given = Path::new(path);
+    let rel = if given.is_absolute() {
+        given.strip_prefix(mount).ok()?
+    } else {
+        given
+    };
+    if rel
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let joined = mount.join(rel);
+    match joined.canonicalize() {
+        // An existing path: wherever its symlinks lead must still be in the workspace.
+        Ok(real) => real.starts_with(mount.canonicalize().ok()?).then_some(real),
+        // Nothing there to follow.
+        Err(_) => Some(joined),
+    }
+}
+
+/// `path` as a path relative to `mount`, for git; `None` when it would leave the workspace.
+fn relative(mount: &Path, path: &str) -> Option<String> {
+    let full = confine(mount, path)?;
+    let root = mount.canonicalize().unwrap_or_else(|_| mount.to_path_buf());
+    let rel = full
+        .strip_prefix(&root)
+        .or_else(|_| full.strip_prefix(mount))
+        .ok()?;
+    let rel = rel.to_str()?;
+    Some(if rel.is_empty() {
+        ".".to_owned()
+    } else {
+        rel.to_owned()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn paths_stay_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().canonicalize().unwrap();
+        std::fs::write(mount.join("a.rs"), "x").unwrap();
+        assert_eq!(confine(&mount, "a.rs"), Some(mount.join("a.rs")));
+        let abs = mount.join("a.rs");
+        assert_eq!(confine(&mount, abs.to_str().unwrap()), Some(abs));
+        assert_eq!(
+            confine(&mount, "new/file.rs"),
+            Some(mount.join("new/file.rs"))
+        );
+        assert_eq!(confine(&mount, "../etc/passwd"), None);
+        assert_eq!(confine(&mount, "/etc/passwd"), None);
+        assert_eq!(
+            relative(&mount, mount.join("a.rs").to_str().unwrap()).as_deref(),
+            Some("a.rs")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_workspace_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "s").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), mount.join("link")).unwrap();
+        assert_eq!(confine(&mount, "link"), None);
+    }
+
+    #[tokio::test]
+    async fn a_file_reads_as_text_missing_or_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path();
+        std::fs::write(mount.join("a.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(mount.join("b.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(
+            read_text(&mount.join("a.rs")).await.unwrap(),
+            FileState::Text {
+                text: "fn main() {}\n".into()
+            }
+        );
+        assert_eq!(
+            read_text(&mount.join("none")).await.unwrap(),
+            FileState::Missing
+        );
+        assert_eq!(
+            read_text(&mount.join("b.bin")).await.unwrap(),
+            FileState::Binary { size: 3 }
+        );
+    }
+
+    #[tokio::test]
+    async fn git_diff_shows_tracked_changes_and_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().canonicalize().unwrap();
+        assert_eq!(diff(&mount, &["a.rs".into()]).await, DiffState::NoRepo);
+
+        git_in(&mount, &["init", "-q"]);
+        std::fs::write(mount.join("a.rs"), "one\n").unwrap();
+        git_in(&mount, &["add", "a.rs"]);
+        git_in(&mount, &["commit", "-q", "-m", "init"]);
+        std::fs::write(mount.join("a.rs"), "two\n").unwrap();
+        std::fs::write(mount.join("new.rs"), "fresh\n").unwrap();
+
+        let DiffState::Patch { patch, truncated } =
+            diff(&mount, &["a.rs".into(), "new.rs".into()]).await
+        else {
+            panic!("a repository");
+        };
+        assert!(!truncated);
+        assert!(patch.contains("-one\n+two"), "{patch}");
+        assert!(
+            patch.contains("+++ b/new.rs") && patch.contains("+fresh"),
+            "{patch}"
+        );
+
+        let DiffState::Patch { patch, .. } = diff(&mount, &["other.rs".into()]).await else {
+            panic!("a repository");
+        };
+        assert!(patch.is_empty(), "an untouched path has no diff");
+    }
+}

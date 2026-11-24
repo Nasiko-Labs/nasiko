@@ -13,6 +13,7 @@
 //! Secrets are masked before a view is built, and every view names the fields it masked.
 
 mod diff;
+mod exact;
 mod mask;
 mod parsers;
 mod risk;
@@ -24,6 +25,7 @@ use serde_json::Value;
 
 use super::events::Location;
 
+pub use exact::{FileRead, base_hash, upgrade};
 pub use risk::{McpFacts, Risk, risk};
 
 /// What replaces a masked value.
@@ -114,10 +116,11 @@ pub struct FileDiff {
     /// Why not, whenever `exact` is false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_reason: Option<ExactReason>,
-    /// What the hunks were rebuilt from when the file was read to make them exact (R3).
+    /// What the hunks were rebuilt from when the file was read to make them exact: `snippet`,
+    /// `write` or `delete`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_upgraded_from: Option<String>,
-    /// The hash of the file the hunks apply to, when it was read (R3).
+    /// The hash of the content the hunks apply to (`sha256:<hex>`), when it is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_hash: Option<String>,
     pub hunks: Vec<Hunk>,
@@ -143,8 +146,9 @@ pub enum FileOp {
     Move,
 }
 
-/// Why a diff isn't exact. Reading the file (R3) can fix `snippet_only` and `base_unread`;
-/// `inferred_from_keys` stays a guess.
+/// Why a diff isn't exact. Reading the file can fix `snippet_only` and `base_unread`;
+/// `inferred_from_keys` and `fuzzy_match` stay as they are, and `file_unreadable` may clear on a
+/// later read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExactReason {
@@ -154,6 +158,11 @@ pub enum ExactReason {
     InferredFromKeys,
     /// The file's current content wasn't read, so whether it exists, or what it held, is unknown.
     BaseUnread,
+    /// The snippet isn't in the file as written; the agent matches loosely, so where it lands is
+    /// the agent's guess.
+    FuzzyMatch,
+    /// The file couldn't be read: missing, binary, too large, or the sandbox didn't answer.
+    FileUnreadable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -336,6 +345,11 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
 /// An ACP diff as one file of a diff view or block.
 pub fn acp_file(diff: &AcpDiff) -> FileDiff {
     diff::from_acp(diff)
+}
+
+/// The files of a unified or git patch, as git's own diff gives them.
+pub fn parse_patch(patch: &str) -> Vec<FileDiff> {
+    diff::parse_unified(patch, None)
 }
 
 /// A git patch the agent attached: Codex v2's `patch`, or `_meta.diff_git_patch`.

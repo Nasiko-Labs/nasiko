@@ -106,6 +106,9 @@ pub async fn run_coding_turn_sse(
             task_id: task_id.to_string(),
             context_id: context_id.to_string(),
             agent: target.name.clone(),
+            // A deployed coding agent has no shim to read its workspace through: its diffs stay
+            // as the agent sends them.
+            files: None,
         },
     ))
 }
