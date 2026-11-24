@@ -20,6 +20,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::args::{self, AcpDiff, ArgsView, CallInput, FileDiff, Risk};
+
 /// The contract's version. A client that sees a newer major version knows it may miss fields.
 pub const SCHEMA_VERSION: &str = "1.0";
 
@@ -57,7 +59,7 @@ pub enum EventBody {
     Plan {
         entries: Vec<PlanEntry>,
     },
-    Tool(ToolEvent),
+    Tool(Box<ToolEvent>),
     Approval(ApprovalEvent),
     Mode(ModeEvent),
     /// A fact about the turn or the session (a call's own risks go in its `tool` event).
@@ -115,9 +117,12 @@ pub struct ToolEvent {
     pub source: Option<ToolSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<ToolStatus>,
-    /// What the call will do. Until the per-kind views exist this is the agent's raw input.
+    /// What the call will do, as one view ([`args`]); sent again only when it changes.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub args: Option<ToolArgs>,
+    pub args: Option<ArgsView>,
+    /// How risky the call is, judged from `args`; sent with every new `args`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Risk>,
     /// What the call produced, from the agent's ACP content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<Block>>,
@@ -190,13 +195,6 @@ impl ToolStatus {
     }
 }
 
-/// What a call will do, as one view. Only `raw` exists until the per-kind views are built.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "view", rename_all = "snake_case")]
-pub enum ToolArgs {
-    Raw { input: serde_json::Value },
-}
-
 /// One piece of what a call produced.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -214,8 +212,9 @@ pub enum Block {
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+    /// The change as applied, sent only when it differs from the proposal in `args`.
     Diff {
-        files: Vec<DiffFile>,
+        files: Vec<FileDiff>,
     },
     /// A terminal the agent embedded. Its output and exit status need Nasiko to run the
     /// terminal; until then only the id is known.
@@ -226,22 +225,6 @@ pub enum Block {
     Raw {
         output: serde_json::Value,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DiffFile {
-    pub op: DiffOp,
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub old_text: Option<String>,
-    pub new_text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffOp {
-    Create,
-    Modify,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -323,10 +306,19 @@ pub struct ApprovalSettled {
 /// What is known of a tool call so far, to tell what a later update changed.
 #[derive(Debug, Default)]
 struct ToolRecord {
+    /// The kind last sent: Nasiko's, which is the agent's unless a parser reclassified the call.
     kind: Option<String>,
+    /// What the agent said the kind is.
+    acp_kind: Option<String>,
     name: Option<String>,
     title: Option<String>,
     status: Option<ToolStatus>,
+    raw_input: Option<serde_json::Value>,
+    meta: Option<serde_json::Value>,
+    locations: Vec<Location>,
+    /// The diffs the agent proposed before the call ran; they feed `args`.
+    proposed: Vec<AcpDiff>,
+    sent_args: Option<ArgsView>,
     sent_blocks: Vec<Block>,
     raw_output: Option<serde_json::Value>,
 }
@@ -406,19 +398,18 @@ impl EventStream {
     /// A tool call the agent announced. Sent whole; a repeat of a known id is treated as an
     /// update, so nothing already sent is sent again.
     pub fn tool_call(&mut self, call: &ToolCall) -> Event {
-        let kind = kind_name(&call.kind);
         let fields = ToolFields {
-            kind: Some(kind.clone()),
+            kind: Some(kind_name(&call.kind)),
             name: call.name.clone(),
             title: Some(call.title.clone()),
             locations: Some(&call.locations),
             status: Some(ToolStatus::from_acp(call.status)),
             raw_input: call.raw_input.clone(),
+            meta: call.meta.clone().map(serde_json::Value::Object),
             content: Some(&call.content),
             raw_output: call.raw_output.clone(),
         };
-        let mut tool = self.apply(call.tool_call_id.0.to_string(), fields);
-        tool.source = Some(ToolSource::new(&self.agent, &kind, &kind));
+        let tool = self.apply(call.tool_call_id.0.to_string(), fields);
         self.tool_event(tool)
     }
 
@@ -432,13 +423,11 @@ impl EventStream {
             locations: f.locations.as_ref(),
             status: f.status.map(ToolStatus::from_acp),
             raw_input: f.raw_input.clone(),
+            meta: update.meta.clone().map(serde_json::Value::Object),
             content: f.content.as_ref(),
             raw_output: f.raw_output.clone(),
         };
-        let mut tool = self.apply(update.tool_call_id.0.to_string(), fields);
-        if let Some(kind) = tool.tool_kind.clone() {
-            tool.source = Some(ToolSource::new(&self.agent, &kind, &kind));
-        }
+        let tool = self.apply(update.tool_call_id.0.to_string(), fields);
         (tool != ToolEvent::default_for(&tool.tool_id)).then(|| self.tool_event(tool))
     }
 
@@ -521,19 +510,88 @@ impl EventStream {
     fn tool_event(&mut self, tool: ToolEvent) -> Event {
         // A tool call ends the run of text before it, so that text isn't the closing answer.
         self.tail.clear();
-        self.event(EventBody::Tool(tool))
+        self.event(EventBody::Tool(Box::new(tool)))
     }
 
     /// Fold `fields` into the record for `tool_id` and return what changed.
     fn apply(&mut self, tool_id: String, fields: ToolFields<'_>) -> ToolEvent {
         let now = Utc::now();
+        let agent = self.agent.clone();
         let record = self.tools.entry(tool_id.clone()).or_default();
         let mut tool = ToolEvent::default_for(&tool_id);
-        tool.tool_kind = changed(&mut record.kind, fields.kind);
         tool.tool_name = changed(&mut record.name, fields.name);
         tool.title = changed(&mut record.title, fields.title);
-        tool.locations = fields.locations.map(|l| l.iter().map(location).collect());
-        tool.args = fields.raw_input.map(|input| ToolArgs::Raw { input });
+        if let Some(locations) = fields.locations {
+            record.locations = locations.iter().map(location).collect();
+            tool.locations = Some(record.locations.clone());
+        }
+
+        // What the call will do: rendered again whenever an input to the view changes.
+        let mut inputs_changed = false;
+        if fields.kind.is_some() && record.acp_kind != fields.kind {
+            record.acp_kind = fields.kind;
+            inputs_changed = true;
+        }
+        if fields.raw_input.is_some() && record.raw_input != fields.raw_input {
+            record.raw_input = fields.raw_input;
+            inputs_changed = true;
+        }
+        if fields.meta.is_some() && record.meta != fields.meta {
+            record.meta = fields.meta;
+            inputs_changed = true;
+        }
+        // The agent's first diffs, before the call runs, are its proposal and go in `args`. A
+        // diff reported later is the change as applied: a block, when it differs.
+        let diffs: Vec<AcpDiff> = fields
+            .content
+            .into_iter()
+            .flatten()
+            .filter_map(acp_diff)
+            .collect();
+        let mut applied = Vec::new();
+        if !diffs.is_empty() {
+            if record.proposed.is_empty() && !record.status.is_some_and(started) {
+                record.proposed = diffs;
+                inputs_changed = true;
+            } else {
+                applied = diffs
+                    .into_iter()
+                    .filter(|d| !record.proposed.contains(d))
+                    .collect();
+            }
+        }
+        if inputs_changed {
+            let acp_kind = record
+                .acp_kind
+                .clone()
+                .unwrap_or_else(|| "other".to_owned());
+            let call = CallInput {
+                kind: &acp_kind,
+                name: record.name.as_deref(),
+                title: record.title.as_deref(),
+                raw_input: record.raw_input.as_ref(),
+                diffs: &record.proposed,
+                meta: record.meta.as_ref(),
+                locations: &record.locations,
+                schema: None,
+            };
+            let rendered = args::render_args(&call);
+            let kind = rendered
+                .as_ref()
+                .and_then(|r| r.kind)
+                .map_or_else(|| acp_kind.clone(), str::to_owned);
+            if let Some(view) = rendered.map(|r| r.view)
+                && record.sent_args.as_ref() != Some(&view)
+            {
+                tool.risk = Some(args::risk(&view, None));
+                tool.args = Some(view.clone());
+                record.sent_args = Some(view);
+            }
+            tool.tool_kind = changed(&mut record.kind, Some(kind));
+            if let Some(kind) = &tool.tool_kind {
+                tool.source = Some(ToolSource::new(&agent, &acp_kind, kind));
+            }
+        }
 
         if let Some(status) = fields.status
             && record.status != Some(status)
@@ -556,6 +614,9 @@ impl EventStream {
             .into_iter()
             .flatten()
             .filter_map(block_of)
+            .chain((!applied.is_empty()).then(|| Block::Diff {
+                files: applied.iter().map(args::acp_file).collect(),
+            }))
             .filter(|b| !record.sent_blocks.contains(b))
             .collect();
         let finished = tool.status.is_some_and(ToolStatus::is_terminal);
@@ -582,6 +643,7 @@ struct ToolFields<'a> {
     locations: Option<&'a Vec<ToolCallLocation>>,
     status: Option<ToolStatus>,
     raw_input: Option<serde_json::Value>,
+    meta: Option<serde_json::Value>,
     content: Option<&'a Vec<ToolCallContent>>,
     raw_output: Option<serde_json::Value>,
 }
@@ -628,22 +690,24 @@ fn location(l: &ToolCallLocation) -> Location {
     }
 }
 
+/// An ACP diff content item, as the view's input.
+fn acp_diff(content: &ToolCallContent) -> Option<AcpDiff> {
+    match content {
+        ToolCallContent::Diff(d) => Some(AcpDiff {
+            path: d.path.display().to_string(),
+            old_text: d.old_text.clone(),
+            new_text: d.new_text.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// One ACP content item as a [`Block`]. Image and audio data are not copied: only their type
 /// and address, if any, go on the stream.
 pub(crate) fn block_of(content: &ToolCallContent) -> Option<Block> {
     match content {
-        ToolCallContent::Diff(diff) => Some(Block::Diff {
-            files: vec![DiffFile {
-                op: if diff.old_text.is_some() {
-                    DiffOp::Modify
-                } else {
-                    DiffOp::Create
-                },
-                path: diff.path.display().to_string(),
-                old_text: diff.old_text.clone(),
-                new_text: diff.new_text.clone(),
-            }],
-        }),
+        // A diff is the call's proposal (`args`) or its applied change; see `EventStream::apply`.
+        ToolCallContent::Diff(_) => None,
         ToolCallContent::Terminal(t) => Some(Block::Terminal {
             terminal_id: t.terminal_id.0.to_string(),
         }),
@@ -872,19 +936,12 @@ mod tests {
     #[test]
     fn acp_content_becomes_blocks() {
         let diff = ToolCallContent::Diff(Diff::new("/w/a.rs", "new").old_text("old".to_owned()));
-        let created = ToolCallContent::Diff(Diff::new("/w/b.rs", "fresh"));
         let term = ToolCallContent::Terminal(Terminal::new("term_1"));
         let text = ToolCallContent::from("done");
 
-        assert_eq!(
-            serde_json::to_value(block_of(&diff).unwrap()).unwrap(),
-            serde_json::json!({"type": "diff", "files": [
-                {"op": "modify", "path": "/w/a.rs", "old_text": "old", "new_text": "new"}
-            ]})
-        );
-        assert_eq!(
-            serde_json::to_value(block_of(&created).unwrap()).unwrap()["files"][0]["op"],
-            "create"
+        assert!(
+            block_of(&diff).is_none(),
+            "a diff is the proposal or the applied change, never a plain block"
         );
         assert_eq!(
             serde_json::to_value(block_of(&term).unwrap()).unwrap(),
@@ -897,11 +954,15 @@ mod tests {
     }
 
     #[test]
-    fn a_diff_already_sent_is_not_sent_again_but_a_changed_one_is() {
+    fn the_proposed_diff_is_the_args_and_only_a_different_applied_one_is_a_block() {
         let mut s = stream();
         let proposed =
             ToolCallContent::Diff(Diff::new("/w/a.rs", "new").old_text("old".to_owned()));
-        s.tool_call(&ToolCall::new("t1", "edit").content(vec![proposed.clone()]));
+        let first =
+            json(&s.tool_call(&ToolCall::new("t1", "edit").content(vec![proposed.clone()])));
+        assert_eq!(first["args"]["diff_source"], "acp_diff");
+        assert_eq!(first["args"]["files"][0]["path"], "/w/a.rs");
+        assert!(first.get("blocks").is_none(), "{first}");
 
         let same = s.tool_update(&update("t1", |f| {
             f.status = Some(ToolCallStatus::Completed);

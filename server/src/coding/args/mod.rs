@@ -1,0 +1,446 @@
+//! What a tool call will do, as one view a client can draw without knowing the agent: a diff, a
+//! command, a list of paths, a fetch, a form or the raw input. Carried as the tool event's
+//! `args`; [`risk`] judges the same view.
+//!
+//! A view comes from the first source that recognizes the call:
+//! 1. the agent's ACP diff (`acp_diff`),
+//! 2. a git patch (Codex v2 `patch`, or `_meta.diff_git_patch`) (`git_patch`),
+//! 3. a parser for a known agent's tool input (`agent_parser`),
+//! 4. a guess from the input's shape (`shape_guess`),
+//! 5. the command, path, fetch and form views, by the call's kind and keys,
+//! 6. the raw input, secrets masked.
+//!
+//! Secrets are masked before a view is built, and every view names the fields it masked.
+
+mod diff;
+mod mask;
+mod parsers;
+mod risk;
+#[cfg(test)]
+mod tests;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::events::Location;
+
+pub use risk::{McpFacts, Risk, risk};
+
+/// What replaces a masked value.
+pub const MASK: &str = "••••";
+/// Longest string a view carries in a command, form value or preview, in bytes.
+const ARG_CAP: usize = 4 * 1024;
+/// Most items a list in a view carries; the view's `count` keeps the total.
+const LIST_CAP: usize = 20;
+/// Largest raw input sent, serialized, in bytes.
+const RAW_CAP: usize = 8 * 1024;
+/// A diff file carries the whole old and new text only when each fits under this, in bytes.
+const TEXT_CAP: usize = 64 * 1024;
+/// Longest fetch body preview, in characters.
+const PREVIEW_CHARS: usize = 500;
+
+/// One tool call's input, as the event stream knows it.
+pub struct CallInput<'a> {
+    /// The agent's ACP kind (`edit`, `execute`, `other`, …).
+    pub kind: &'a str,
+    pub name: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub raw_input: Option<&'a Value>,
+    /// The diffs the agent sent as ACP content.
+    pub diffs: &'a [AcpDiff],
+    /// The call's ACP `_meta`.
+    pub meta: Option<&'a Value>,
+    pub locations: &'a [Location],
+    /// The MCP tool's `inputSchema`, when the call is to a known MCP tool.
+    pub schema: Option<&'a Value>,
+}
+
+/// An ACP `diff` content item: the whole file before (absent for a new file) and after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpDiff {
+    pub path: String,
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+/// A rendered call: its view, and Nasiko's kind for it when that differs from what the agent said.
+#[derive(Debug)]
+pub struct Rendered {
+    pub view: ArgsView,
+    /// Set only when the agent tagged the call `other` and a parser knows better.
+    pub kind: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "view", rename_all = "snake_case")]
+pub enum ArgsView {
+    Diff(DiffView),
+    Command(CommandView),
+    Paths(PathsView),
+    Fetch(FetchView),
+    Form(FormView),
+    Raw(RawView),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DiffView {
+    pub diff_source: DiffSource,
+    pub files: Vec<FileDiff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+
+/// Which source a diff was built from, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSource {
+    AcpDiff,
+    GitPatch,
+    AgentParser,
+    ShapeGuess,
+}
+
+/// One file's change. One patch can change several files.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FileDiff {
+    pub op: FileOp,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub added: usize,
+    pub removed: usize,
+    /// Whether the hunks are the real change at real line numbers.
+    pub exact: bool,
+    /// Why not, whenever `exact` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_reason: Option<ExactReason>,
+    /// What the hunks were rebuilt from when the file was read to make them exact (R3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_upgraded_from: Option<String>,
+    /// The hash of the file the hunks apply to, when it was read (R3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_hash: Option<String>,
+    pub hunks: Vec<Hunk>,
+    /// The whole old text, only when the source carried it and both texts fit the cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_text: Option<String>,
+    /// Set when the hunks were cut to keep the event small (R4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// Where the whole diff can be fetched when it was cut (R4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOp {
+    Add,
+    Modify,
+    Delete,
+    Move,
+}
+
+/// Why a diff isn't exact. Reading the file (R3) can fix `snippet_only` and `base_unread`;
+/// `inferred_from_keys` stays a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExactReason {
+    /// The agent sent only the changed snippet, so line numbers are unknown.
+    SnippetOnly,
+    /// The diff was guessed from the input's key names.
+    InferredFromKeys,
+    /// The file's current content wasn't read, so whether it exists, or what it held, is unknown.
+    BaseUnread,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hunk {
+    /// 1-based; `null` when the line numbers are unknown.
+    pub old_start: Option<usize>,
+    pub new_start: Option<usize>,
+    pub lines: Vec<HunkLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HunkLine {
+    pub t: LineKind,
+    pub s: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineKind {
+    Ctx,
+    Add,
+    Del,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CommandView {
+    /// The command as a shell would read it.
+    pub cmd: String,
+    /// The argument list exactly as the agent sent it, when it sent a list: joining one into
+    /// `cmd` can't keep every quote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env_changes: Vec<EnvChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnvChange {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PathsView {
+    pub op: PathsOp,
+    /// At most [`LIST_CAP`] paths; `count` is the total.
+    pub paths: Vec<Location>,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathsOp {
+    Read,
+    Search,
+    Delete,
+    Move,
+}
+
+impl PathsOp {
+    /// The ACP kind a call with this view has.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Search => "search",
+            Self::Delete => "delete",
+            Self::Move => "move",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FetchView {
+    pub method: String,
+    pub url: String,
+    pub domain: Option<String>,
+    pub body_preview: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FormView {
+    pub fields: Vec<FormField>,
+    /// The exact input, masked, only when the fields can't hold all of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_fallback: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FormField {
+    pub name: String,
+    pub label: String,
+    /// The schema type, or `enum` when the schema lists the allowed values.
+    #[serde(rename = "type")]
+    pub field_type: String,
+    pub value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RawView {
+    pub input: Value,
+    /// Why there's no better view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Set when the input was cut to [`RAW_CAP`]; `input` is then the cut JSON text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// What a binary value was, in place of its bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<Binary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Binary {
+    pub size_bytes: u64,
+    pub mime: String,
+}
+
+/// The view for a call, or `None` when it carries nothing to show (no input and no diff).
+pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
+    if !call.diffs.is_empty() {
+        let files = call.diffs.iter().map(acp_file).collect();
+        return Some(diff_view(call, DiffSource::AcpDiff, files));
+    }
+    let input = call.raw_input?;
+    if let Some(files) = git_patch(call).map(|p| diff::parse_unified(p, None))
+        && !files.is_empty()
+    {
+        return Some(diff_view(call, DiffSource::GitPatch, files));
+    }
+    match parsers::agent(call.kind, input) {
+        Some(parsers::Parsed::Diff(files)) => {
+            return Some(diff_view(call, DiffSource::AgentParser, files));
+        }
+        Some(parsers::Parsed::Raw(note)) => return Some(plain(raw(input, Some(note)))),
+        None => {}
+    }
+    if let Some(files) = parsers::shape_guess(call.kind, input) {
+        return Some(diff_view(call, DiffSource::ShapeGuess, files));
+    }
+    if let Some(view) = parsers::command(call.kind, input, call.schema.is_some()) {
+        return Some(reclassified(call, ArgsView::Command(view), "execute"));
+    }
+    if let Some(view) = parsers::fetch(call.kind, input, call.schema.is_some()) {
+        return Some(reclassified(call, ArgsView::Fetch(view), "fetch"));
+    }
+    if let Some(view) = parsers::paths(call.kind, input, call.locations) {
+        let kind = view.op.kind();
+        return Some(reclassified(call, ArgsView::Paths(view), kind));
+    }
+    if let Some(view) = call.schema.and_then(|s| parsers::form(s, input)) {
+        return Some(plain(ArgsView::Form(view)));
+    }
+    Some(plain(raw(input, raw_note(call.kind))))
+}
+
+/// An ACP diff as one file of a diff view or block.
+pub fn acp_file(diff: &AcpDiff) -> FileDiff {
+    diff::from_acp(diff)
+}
+
+/// A git patch the agent attached: Codex v2's `patch`, or `_meta.diff_git_patch`.
+fn git_patch<'a>(call: &CallInput<'a>) -> Option<&'a str> {
+    let in_input = call
+        .raw_input
+        .and_then(|i| i.get("patch"))
+        .and_then(Value::as_str)
+        .filter(|p| diff::looks_unified(p));
+    in_input.or_else(|| {
+        call.meta
+            .and_then(|m| m.get("diff_git_patch"))
+            .and_then(Value::as_str)
+    })
+}
+
+fn diff_view(call: &CallInput<'_>, source: DiffSource, files: Vec<FileDiff>) -> Rendered {
+    let view = ArgsView::Diff(DiffView {
+        diff_source: source,
+        files,
+        redacted: Vec::new(),
+    });
+    reclassified(call, view, "edit")
+}
+
+/// `view`, with Nasiko's `kind` for it when the agent tagged the call only `other`.
+fn reclassified(call: &CallInput<'_>, view: ArgsView, kind: &'static str) -> Rendered {
+    Rendered {
+        view,
+        kind: (call.kind == "other" && call.schema.is_none()).then_some(kind),
+    }
+}
+
+fn plain(view: ArgsView) -> Rendered {
+    Rendered { view, kind: None }
+}
+
+/// Why a call shows as raw input: said only where a better view was expected.
+fn raw_note(kind: &str) -> Option<&'static str> {
+    match kind {
+        "edit" => Some("No diff could be built."),
+        "other" => Some("No parser matched."),
+        _ => None,
+    }
+}
+
+/// The raw view of `input`: secrets masked, a binary value replaced by its size and type, and
+/// cut to [`RAW_CAP`].
+fn raw(input: &Value, note: Option<&str>) -> ArgsView {
+    let mut input = input.clone();
+    let mut redacted = Vec::new();
+    mask::mask_value(&mut input, &mut redacted);
+    let binary = take_binary(&mut input);
+    let text = input.to_string();
+    let truncated = text.len() > RAW_CAP;
+    if truncated {
+        input = Value::String(cut(&text, RAW_CAP));
+    }
+    ArgsView::Raw(RawView {
+        input,
+        note: note.map(str::to_owned),
+        truncated: truncated.then_some(true),
+        binary,
+        redacted,
+    })
+}
+
+/// Field names that hold a binary payload, and those that name its type.
+const DATA_KEYS: &[&str] = &["data", "blob", "bytes", "base64"];
+const MIME_KEYS: &[&str] = &[
+    "mimeType",
+    "mime_type",
+    "mime",
+    "contentType",
+    "content_type",
+];
+
+/// Replace a top-level base64 payload with its size and type. Text payloads stay.
+fn take_binary(input: &mut Value) -> Option<Binary> {
+    let obj = input.as_object_mut()?;
+    let mime = MIME_KEYS
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .filter(|m| !m.starts_with("text/") && !m.ends_with("json"))?
+        .to_owned();
+    let key = DATA_KEYS
+        .iter()
+        .find(|k| obj.get(**k).is_some_and(Value::is_string))?;
+    let data = obj.remove(*key)?;
+    let len = data.as_str().map_or(0, str::len) as u64;
+    Some(Binary {
+        // Base64 holds three bytes in every four characters.
+        size_bytes: len / 4 * 3,
+        mime,
+    })
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, with an ellipsis when cut.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}

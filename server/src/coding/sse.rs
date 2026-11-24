@@ -390,7 +390,13 @@ mod tests {
         let tool = tool.unwrap();
         assert_eq!(tool["tool_id"], "call_1");
         assert_eq!(tool["source"]["agent"], "opencode");
-        assert_eq!(tool["blocks"][0]["type"], "diff");
+        assert_eq!(tool["args"]["view"], "diff");
+        assert_eq!(tool["args"]["diff_source"], "acp_diff");
+        assert_eq!(tool["risk"]["reasons"][0]["code"], "outside_workspace");
+        assert!(
+            tool.get("blocks").is_none(),
+            "the proposed diff is the args"
+        );
     }
 
     #[test]
