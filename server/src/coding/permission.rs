@@ -26,6 +26,7 @@ use nasiko_hitl::{HitlError, HitlStatus, HitlStore, NewHitlRequest};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::events::{ApprovalSettled, ApprovalStatus};
 use super::turn::CodingTurnEvent;
 
 /// How often a pending permission row is re-checked.
@@ -101,6 +102,8 @@ pub struct HitlPermissionDelegate {
     /// Where each question this turn asks is noted, so the turn's driver can close the ones still
     /// open when the turn ends.
     questions: Option<super::questions::TurnQuestions>,
+    /// When the turn's own deadline ends a wait: shown on the approval card as its expiry.
+    turn_deadline: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl HitlPermissionDelegate {
@@ -120,7 +123,14 @@ impl HitlPermissionDelegate {
             pending_sink: None,
             cancel: None,
             questions: None,
+            turn_deadline: None,
         }
+    }
+
+    /// Show `deadline`, the turn's end, as each approval's expiry.
+    pub fn with_turn_deadline(mut self, deadline: chrono::DateTime<chrono::Utc>) -> Self {
+        self.turn_deadline = Some(deadline);
+        self
     }
 
     /// End a wait in progress when `cancel` fires (the turn's task was cancelled).
@@ -172,6 +182,7 @@ impl HitlPermissionDelegate {
             let _ = tx.send(CodingTurnEvent::AwaitingApproval {
                 hitl_id: id,
                 question: question.clone(),
+                expires_at: self.turn_deadline,
             });
         }
 
@@ -190,7 +201,17 @@ impl HitlPermissionDelegate {
         if let Some(guard) = guard {
             guard.finish().await;
         }
-        decision
+        let (response, settled) = decision?;
+        if let Some(tx) = &self.notice_tx {
+            let _ = tx.send(CodingTurnEvent::ApprovalSettled(ApprovalSettled {
+                hitl_id: id,
+                tool_id: request.tool_call.tool_call_id.0.to_string(),
+                status: settled.status,
+                scope: settled.scope,
+                note: settled.note,
+            }));
+        }
+        Ok(response)
     }
 
     /// Poll until the row leaves `pending`, or the cap elapses. The turn's lease heartbeat
@@ -199,20 +220,36 @@ impl HitlPermissionDelegate {
         &self,
         id: Uuid,
         request: &RequestPermissionRequest,
-    ) -> Result<RequestPermissionResponse, HitlError> {
+    ) -> Result<(RequestPermissionResponse, Settlement), HitlError> {
         let deadline = tokio::time::Instant::now() + MAX_WAIT;
         loop {
-            match self.store.get(id).await?.map(|r| r.status) {
-                Some(HitlStatus::Resolved) => return Ok(approve(request)),
+            let row = self.store.get(id).await?;
+            let answer = row.as_ref().and_then(|r| r.human_response.as_ref());
+            match row.as_ref().map(|r| r.status) {
+                Some(HitlStatus::Resolved) => {
+                    return Ok((
+                        approve(request),
+                        Settlement::answered(ApprovalStatus::Approved, answer),
+                    ));
+                }
                 // Any other terminal status (rejected/expired/canceled) is a denial.
-                Some(HitlStatus::Rejected | HitlStatus::Expired | HitlStatus::Canceled) => {
-                    return Ok(deny(request));
+                Some(HitlStatus::Rejected) => {
+                    return Ok((
+                        deny(request),
+                        Settlement::answered(ApprovalStatus::Rejected, answer),
+                    ));
+                }
+                Some(HitlStatus::Expired) => {
+                    return Ok((deny(request), Settlement::ended(ApprovalStatus::Expired)));
+                }
+                Some(HitlStatus::Canceled) => {
+                    return Ok((deny(request), Settlement::ended(ApprovalStatus::Canceled)));
                 }
                 // Still pending, or not yet readable: keep waiting until the cap.
                 Some(HitlStatus::Pending) | None => {}
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(deny(request));
+                return Ok((deny(request), Settlement::ended(ApprovalStatus::Expired)));
             }
             let cancelled = async {
                 match &self.cancel {
@@ -229,7 +266,10 @@ impl HitlPermissionDelegate {
                     if let Err(e) = self.store.cancel(id, self.owner_user_id).await {
                         tracing::warn!(error = %e, hitl_id = %id, "coding HITL: could not cancel the request");
                     }
-                    return Ok(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                    return Ok((
+                        RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
+                        Settlement::ended(ApprovalStatus::Canceled),
+                    ));
                 }
             }
         }
@@ -244,6 +284,39 @@ impl PermissionDelegate for HitlPermissionDelegate {
             tracing::warn!(error = %e, agent_id = %self.agent_id, "coding HITL: denying (delegate error)");
             deny(request)
         })
+    }
+}
+
+/// How a wait ended, for the approval event: the outcome, and the human's scope and note.
+struct Settlement {
+    status: ApprovalStatus,
+    scope: Option<String>,
+    note: Option<String>,
+}
+
+impl Settlement {
+    /// A human's answer; `scope` and `note` come from the stored response (`router/hitl.rs`).
+    fn answered(status: ApprovalStatus, answer: Option<&serde_json::Value>) -> Self {
+        let field = |name: &str| {
+            answer
+                .and_then(|a| a.get(name))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        };
+        Self {
+            status,
+            scope: field("scope"),
+            note: field("note"),
+        }
+    }
+
+    /// The wait ended without an answer.
+    fn ended(status: ApprovalStatus) -> Self {
+        Self {
+            status,
+            scope: None,
+            note: None,
+        }
     }
 }
 

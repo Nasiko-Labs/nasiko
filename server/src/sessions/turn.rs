@@ -115,12 +115,20 @@ pub async fn run_harness_turn_sse(
 ) -> Result<Response, CodingTurnError> {
     let task_id = req.task_id.to_owned();
     let context_id = req.session.session_id.clone();
+    let agent = req.target.harness_id.clone();
     // Registered before anything is awaited, and held by an RAII guard: if this request is
     // dropped while the sandbox is still being provisioned, or the start fails, the entry goes
     // with it. On success the driver keeps it until the turn has finished.
     let (live, first) = LiveTurn::register(&task_id);
     let events = run_harness_turn(state, req, live.clone()).await?;
-    let frames = crate::coding::sse::frames(events, task_id.clone(), context_id);
+    let frames = crate::coding::sse::frames(
+        events,
+        crate::coding::sse::StreamIds {
+            task_id: task_id.clone(),
+            context_id,
+            agent,
+        },
+    );
     let publisher = (**live).clone();
     // Other replicas follow this turn through Redis; the local subscribers never do.
     let remote = super::live::FramePublisher::spawn(state.redis.client(), &task_id);

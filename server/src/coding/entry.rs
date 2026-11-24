@@ -102,7 +102,10 @@ pub async fn run_coding_turn_sse(
     let events = super::turn::run_turn(state, request).await?;
     Ok(super::sse::turn_to_sse(
         events,
-        task_id.to_string(),
-        context_id.to_string(),
+        super::sse::StreamIds {
+            task_id: task_id.to_string(),
+            context_id: context_id.to_string(),
+            agent: target.name.clone(),
+        },
     ))
 }

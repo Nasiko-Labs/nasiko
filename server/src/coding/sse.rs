@@ -5,6 +5,10 @@
 //! The events are built with the same `nasiko_types::a2a` constructors the
 //! orchestrator's own streaming path uses, so the bytes on the wire match what
 //! the client already consumes from an ordinary agent.
+//!
+//! Each frame also carries the turn's normalized event ([`super::events`]) as a data part,
+//! tagged `metadata.kind`. Reply and thought text keep their text part, so a client that reads
+//! only text sees the same stream as before.
 
 use std::convert::Infallible;
 
@@ -19,15 +23,20 @@ use nasiko_types::a2a::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::events::{self, EventStream, PlanEntry};
 use super::turn::CodingTurnEvent;
 
+/// Which turn a stream belongs to, and which agent runs it.
+pub struct StreamIds {
+    pub task_id: String,
+    pub context_id: String,
+    /// The agent's name, reported as each tool call's `source.agent`.
+    pub agent: String,
+}
+
 /// Stream a running turn's events back as A2A `message/stream` SSE.
-pub fn turn_to_sse(
-    events: mpsc::UnboundedReceiver<CodingTurnEvent>,
-    task_id: String,
-    context_id: String,
-) -> Response {
-    let frames = frames(events, task_id, context_id);
+pub fn turn_to_sse(events: mpsc::UnboundedReceiver<CodingTurnEvent>, ids: StreamIds) -> Response {
+    let frames = frames(events, ids);
     let stream = async_stream::stream! {
         for await frame in frames {
             yield Ok::<Event, Infallible>(Event::default().data(frame));
@@ -47,10 +56,15 @@ pub fn turn_to_sse(
 /// to every subscriber (`message/stream` and `tasks/resubscribe`).
 pub fn frames(
     mut events: mpsc::UnboundedReceiver<CodingTurnEvent>,
-    task_id: String,
-    context_id: String,
+    ids: StreamIds,
 ) -> impl futures::Stream<Item = String> + Send {
+    let StreamIds {
+        task_id,
+        context_id,
+        agent,
+    } = ids;
     async_stream::stream! {
+        let mut stream = EventStream::new(context_id.clone(), task_id.clone(), agent);
         let mut saw_terminal = false;
         // Accumulate the reply so the terminal COMPLETED can carry the full text.
         // The streamed chunks ride `working` status-updates, which a consuming UI
@@ -64,19 +78,26 @@ pub fn frames(
                 CodingTurnEvent::Turn(TurnEvent::Update(update)) => {
                     if let Some(text) = agent_text(&update) {
                         reply.push_str(&text);
-                        yield working_sse(&task_id, &context_id, &text);
-                    } else if let Some(activity) = activity_of(&update) {
-                        yield activity_sse(&task_id, &context_id, activity);
+                    }
+                    for frame in update_frames(&mut stream, &task_id, &context_id, &update) {
+                        yield frame;
                     }
                 }
                 CodingTurnEvent::Turn(TurnEvent::Finished(_)) => {
                     saw_terminal = true;
+                    if let Some(last) = stream.final_message() {
+                        yield event_sse(&task_id, &context_id, &last, None);
+                    }
                     yield completed_sse(&task_id, &context_id, &reply);
                     break;
                 }
                 CodingTurnEvent::Turn(TurnEvent::Failed(err)) => {
                     saw_terminal = true;
-                    yield failed_sse(&task_id, &context_id, &err.to_string());
+                    let (code, retryable) = events::error_code(&err);
+                    let message = err.to_string();
+                    let error = stream.error(code, &message, retryable);
+                    yield event_sse(&task_id, &context_id, &error, None);
+                    yield failed_sse(&task_id, &context_id, &message);
                     break;
                 }
                 // The caller cancelled the task (`tasks/cancel`).
@@ -89,8 +110,16 @@ pub fn frames(
                 // `hitl` data frame so the chat UI renders the inline approve/reject
                 // card live, then keep streaming — the turn resumes on its own once
                 // the delegate is answered.
-                CodingTurnEvent::AwaitingApproval { hitl_id, question } => {
+                CodingTurnEvent::AwaitingApproval { hitl_id, question, expires_at } => {
+                    for e in stream.approval_pending(hitl_id, &question, expires_at) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
                     yield hitl_frame_sse(&task_id, &context_id, hitl_id, &question);
+                }
+                CodingTurnEvent::ApprovalSettled(settled) => {
+                    for e in stream.approval_settled(settled) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
                 }
             }
         }
@@ -98,13 +127,60 @@ pub fn frames(
         // connection was lost mid-flight). Close with a `failed` so the client
         // isn't left waiting on a stream that will never complete.
         if !saw_terminal {
-            yield failed_sse(
-                &task_id,
-                &context_id,
-                "coding-agent turn ended without completing",
-            );
+            let message = "coding-agent turn ended without completing";
+            let error = stream.error("turn_incomplete", message, true);
+            yield event_sse(&task_id, &context_id, &error, None);
+            yield failed_sse(&task_id, &context_id, message);
         }
     }
+}
+
+/// The frames one agent update produces: its normalized event, and for a tool call the
+/// `tool_call` frame earlier clients read (kept for one release).
+fn update_frames(
+    stream: &mut EventStream,
+    task_id: &str,
+    context_id: &str,
+    update: &SessionUpdate,
+) -> Vec<String> {
+    let mut frames = Vec::with_capacity(2);
+    let event = match update {
+        SessionUpdate::AgentMessageChunk(_) => agent_text(update).map(|text| {
+            let event = stream.message(&text);
+            (event, Some(text_part(text)))
+        }),
+        SessionUpdate::AgentThoughtChunk(chunk) => match &chunk.content {
+            ContentBlock::Text(t) if !t.text.is_empty() => {
+                Some((stream.thought(&t.text), Some(text_part(t.text.clone()))))
+            }
+            _ => None,
+        },
+        SessionUpdate::Plan(plan) => {
+            let entries = plan
+                .entries
+                .iter()
+                .map(|e| PlanEntry {
+                    content: e.content.clone(),
+                    priority: e.priority.clone(),
+                    status: e.status.clone(),
+                })
+                .collect();
+            Some((stream.plan(entries), None))
+        }
+        SessionUpdate::ToolCall(call) => {
+            frames.push(legacy_tool_call_sse(task_id, context_id, update));
+            Some((stream.tool_call(call), None))
+        }
+        SessionUpdate::ToolCallUpdate(change) => {
+            frames.push(legacy_tool_call_sse(task_id, context_id, update));
+            stream.tool_update(change).map(|e| (e, None))
+        }
+        _ => None,
+    };
+    if let Some((event, text)) = event {
+        frames.push(event_sse(task_id, context_id, &event, text));
+    }
+    frames
 }
 
 /// A terminal `canceled` status-update.
@@ -129,94 +205,45 @@ pub(crate) fn agent_text(update: &SessionUpdate) -> Option<String> {
     }
 }
 
-/// What the agent is doing besides answering: a tool call, a thought, a plan.
-///
-/// Streamed as `working` updates tagged `metadata.kind` so a client can show progress without
-/// mistaking it for the reply (the reply is only the terminal `completed` text).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Activity {
-    pub kind: ActivityKind,
-    pub part: Part,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActivityKind {
-    ToolCall,
-    Thought,
-    Plan,
-}
-
-impl ActivityKind {
-    /// The `metadata.kind` value on the wire.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::ToolCall => "tool_call",
-            Self::Thought => "thought",
-            Self::Plan => "plan",
-        }
-    }
-}
-
-/// The activity an update reports, if it is one. Thoughts carry their text; tool calls and
-/// plans carry a small data object (identity and status, never the tool's raw input or
-/// output, which can be large and sensitive).
-pub(crate) fn activity_of(update: &SessionUpdate) -> Option<Activity> {
-    let (kind, part) = match update {
-        SessionUpdate::AgentThoughtChunk(chunk) => match &chunk.content {
-            ContentBlock::Text(t) if !t.text.is_empty() => {
-                (ActivityKind::Thought, text_part(t.text.clone()))
-            }
-            _ => return None,
-        },
-        SessionUpdate::ToolCall(call) => (
-            ActivityKind::ToolCall,
-            data_part(serde_json::json!({
-                "id": call.tool_call_id.0,
-                "title": call.title,
-                "tool_kind": call.kind,
-                "status": call.status,
-            })),
-        ),
-        SessionUpdate::ToolCallUpdate(update) => (
-            ActivityKind::ToolCall,
-            data_part(serde_json::json!({
-                "id": update.tool_call_id.0,
-                "title": update.fields.title,
-                "tool_kind": update.fields.kind,
-                "status": update.fields.status,
-            })),
-        ),
-        SessionUpdate::Plan(plan) => (
-            ActivityKind::Plan,
-            data_part(serde_json::json!({
-                "entries": plan.entries.iter().map(|e| serde_json::json!({
-                    "content": e.content,
-                    "priority": e.priority,
-                    "status": e.status,
-                })).collect::<Vec<_>>(),
-            })),
-        ),
-        _ => return None,
+/// The `tool_call` frame clients read before the `tool` event existed: identity and status
+/// only. Kept for one release so they keep working while they move to `tool`.
+fn legacy_tool_call_sse(task_id: &str, context_id: &str, update: &SessionUpdate) -> String {
+    let part = match update {
+        SessionUpdate::ToolCall(call) => data_part(serde_json::json!({
+            "id": call.tool_call_id.0,
+            "title": call.title,
+            "tool_kind": call.kind,
+            "status": call.status,
+        })),
+        SessionUpdate::ToolCallUpdate(update) => data_part(serde_json::json!({
+            "id": update.tool_call_id.0,
+            "title": update.fields.title,
+            "tool_kind": update.fields.kind,
+            "status": update.fields.status,
+        })),
+        _ => data_part(serde_json::Value::Null),
     };
-    Some(Activity { kind, part })
+    working_sse_tagged(task_id, context_id, vec![part], "tool_call")
 }
 
-/// A `working` status-update announcing one [`Activity`].
-fn activity_sse(task_id: &str, context_id: &str, activity: Activity) -> String {
-    let message = agent_message(context_id, task_id, activity.part);
+/// A `working` status-update carrying one normalized event, tagged `metadata.kind` with its
+/// name. `text` goes first, so a client that reads only text parts sees the reply or thought.
+fn event_sse(task_id: &str, context_id: &str, event: &events::Event, text: Option<Part>) -> String {
+    let data = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
+    let parts = text.into_iter().chain([data_part(data)]).collect();
+    working_sse_tagged(task_id, context_id, parts, event.body.kind())
+}
+
+/// A `working` status-update with `parts`, tagged `metadata.kind = kind`.
+fn working_sse_tagged(task_id: &str, context_id: &str, parts: Vec<Part>, kind: &str) -> String {
+    let mut message = agent_message(context_id, task_id, data_part(serde_json::Value::Null));
+    message.parts = parts;
     let mut event = working_with_message(task_id, context_id, message);
     event.metadata = Some(std::collections::HashMap::from_iter([(
         "kind".to_owned(),
-        serde_json::Value::from(activity.kind.as_str()),
+        serde_json::Value::from(kind),
     )]));
     to_sse_data(&status_event(event))
-}
-
-/// A `working` status-update carrying a chunk of the agent's reply.
-fn working_sse(task_id: &str, context_id: &str, text: &str) -> String {
-    let message = agent_message(context_id, task_id, text_part(text));
-    let event = status_event(working_with_message(task_id, context_id, message));
-    to_sse_data(&event)
 }
 
 /// The terminal `completed` status-update that ends the stream, carrying the full
@@ -272,61 +299,165 @@ mod tests {
     use agent_client_protocol::schema::v1::ContentChunk;
     use nasiko_types::a2a::{completed, failed, status_event, to_sse_data};
 
-    #[test]
-    fn thought_tool_call_and_plan_are_activities_tagged_by_kind() {
-        use agent_client_protocol::schema::v1::{
-            Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, ToolCall, ToolCallStatus,
+    /// Run `events` through [`frames`] and parse every frame.
+    fn run(events: Vec<CodingTurnEvent>) -> Vec<serde_json::Value> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        for e in events {
+            tx.send(e).unwrap();
+        }
+        drop(tx);
+        let ids = StreamIds {
+            task_id: "t1".into(),
+            context_id: "c1".into(),
+            agent: "opencode".into(),
         };
-        let thought = SessionUpdate::AgentThoughtChunk(ContentChunk::new("hmm".into()));
-        let a = activity_of(&thought).expect("thought");
-        assert_eq!(a.kind.as_str(), "thought");
-        assert_eq!(a.part, text_part("hmm"));
+        let frames: Vec<String> =
+            futures::executor::block_on(futures::StreamExt::collect(frames(rx, ids)));
+        frames
+            .iter()
+            .map(|f| serde_json::from_str(f).unwrap())
+            .collect()
+    }
 
-        let call = SessionUpdate::ToolCall(
-            ToolCall::new("t1", "read file").status(ToolCallStatus::InProgress),
-        );
-        let a = activity_of(&call).expect("tool call");
-        assert_eq!(a.kind.as_str(), "tool_call");
-        let json = serde_json::to_string(&a.part).unwrap();
-        assert!(json.contains("t1") && json.contains("read file"), "{json}");
+    fn update(u: SessionUpdate) -> CodingTurnEvent {
+        CodingTurnEvent::Turn(TurnEvent::Update(Box::new(u)))
+    }
 
-        let plan = SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
-            "write tests",
-            PlanEntryPriority::High,
-            PlanEntryStatus::Pending,
-        )]));
-        let a = activity_of(&plan).expect("plan");
-        assert_eq!(a.kind.as_str(), "plan");
+    /// The frame's `metadata.kind` and its normalized event (the data part), if any.
+    fn tagged(frame: &serde_json::Value) -> (Option<&str>, Option<&serde_json::Value>) {
+        let update = frame
+            .get("statusUpdate")
+            .or_else(|| frame.pointer("/result/statusUpdate"))
+            .or_else(|| frame.get("result"))
+            .unwrap_or(frame);
+        let kind = update.pointer("/metadata/kind").and_then(|k| k.as_str());
+        let data = update
+            .pointer("/status/message/parts")
+            .and_then(|p| p.as_array())
+            .and_then(|parts| parts.iter().find_map(|p| p.get("data")));
+        (kind, data)
+    }
+
+    #[test]
+    fn reply_and_thought_keep_their_text_and_carry_the_event() {
+        let frames = run(vec![
+            update(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                "hmm".into(),
+            ))),
+            update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                "hi".into(),
+            ))),
+            CodingTurnEvent::Turn(TurnEvent::Finished(nasiko_acp_client::StopReason::EndTurn)),
+        ]);
+        let thought = frames[0].to_string();
+        assert!(thought.contains("TASK_STATE_WORKING"), "{thought}");
         assert!(
-            serde_json::to_string(&a.part)
-                .unwrap()
-                .contains("write tests")
+            thought.contains("\"text\":\"hmm\""),
+            "the text part stays: {thought}"
         );
+        let (kind, data) = tagged(&frames[0]);
+        assert_eq!(kind, Some("thought"));
+        assert_eq!(data.unwrap()["event"], "thought");
+
+        let (kind, data) = tagged(&frames[1]);
+        assert_eq!(kind, Some("message"));
+        assert_eq!(data.unwrap()["text"], "hi");
+        assert_eq!(data.unwrap()["seq"], 2);
+
+        // The closing answer, then the terminal frame with the whole reply.
+        let (kind, data) = tagged(&frames[2]);
+        assert_eq!(kind, Some("message"));
+        assert_eq!(data.unwrap()["final"], true);
+        assert!(frames[3].to_string().contains("TASK_STATE_COMPLETED"));
+        assert_eq!(frames.len(), 4);
     }
 
     #[test]
-    fn reply_text_is_not_an_activity_and_activity_is_not_reply() {
-        let reply = SessionUpdate::AgentMessageChunk(ContentChunk::new("hi".into()));
-        assert_eq!(activity_of(&reply), None);
-        let thought = SessionUpdate::AgentThoughtChunk(ContentChunk::new("hmm".into()));
-        assert_eq!(agent_text(&thought), None);
+    fn a_tool_call_sends_the_legacy_frame_and_the_tool_event() {
+        use agent_client_protocol::schema::v1::{
+            Diff, ToolCall, ToolCallContent, ToolCallStatus, ToolKind,
+        };
+        let call = ToolCall::new("call_1", "Edit a.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Pending)
+            .content(vec![ToolCallContent::Diff(Diff::new("/w/a.rs", "new"))]);
+        let frames = run(vec![update(SessionUpdate::ToolCall(call))]);
+        let (kind, legacy) = tagged(&frames[0]);
+        assert_eq!(kind, Some("tool_call"));
+        assert_eq!(legacy.unwrap()["id"], "call_1");
+        let (kind, tool) = tagged(&frames[1]);
+        assert_eq!(kind, Some("tool"));
+        let tool = tool.unwrap();
+        assert_eq!(tool["tool_id"], "call_1");
+        assert_eq!(tool["source"]["agent"], "opencode");
+        assert_eq!(tool["blocks"][0]["type"], "diff");
     }
 
     #[test]
-    fn activity_frame_is_a_working_update_with_metadata_kind() {
-        let a = activity_of(&SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-            "hmm".into(),
-        )))
-        .unwrap();
-        let message = agent_message("c1", "t1", a.part);
-        let mut event = working_with_message("t1", "c1", message);
-        event.metadata = Some(std::collections::HashMap::from_iter([(
-            "kind".to_owned(),
-            serde_json::Value::from("thought"),
-        )]));
-        let data = to_sse_data(&status_event(event));
-        assert!(data.contains("TASK_STATE_WORKING"), "{data}");
-        assert!(data.contains("\"kind\":\"thought\""), "{data}");
+    fn an_approval_links_its_tool_then_the_hitl_frame_follows() {
+        use agent_client_protocol::schema::v1::ToolCall;
+        let hitl_id = Uuid::from_u128(9);
+        let question = serde_json::json!({
+            "tool_call": {"toolCallId": "call_1"},
+            "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"}],
+        });
+        let frames = run(vec![
+            update(SessionUpdate::ToolCall(ToolCall::new(
+                "call_1",
+                "Edit a.rs",
+            ))),
+            CodingTurnEvent::AwaitingApproval {
+                hitl_id,
+                question,
+                expires_at: None,
+            },
+            CodingTurnEvent::ApprovalSettled(events::ApprovalSettled {
+                hitl_id,
+                tool_id: "call_1".into(),
+                status: events::ApprovalStatus::Approved,
+                scope: Some("once".into()),
+                note: None,
+            }),
+        ]);
+        let kinds: Vec<_> = frames.iter().map(|f| tagged(f).0).collect();
+        assert_eq!(
+            kinds,
+            [
+                Some("tool_call"),
+                Some("tool"),
+                Some("tool"),
+                Some("approval"),
+                None, // the hitl frame the chat UI renders its card from
+                Some("approval"),
+                Some("tool"),
+                Some("error"), // the stream ended without a terminal event
+                None,          // and closes with `failed`
+            ]
+        );
+        assert_eq!(tagged(&frames[2]).1.unwrap()["status"], "awaiting_approval");
+        assert_eq!(tagged(&frames[3]).1.unwrap()["tool_id"], "call_1");
+        assert!(frames[4].to_string().contains("\"type\":\"hitl\""));
+        assert_eq!(tagged(&frames[5]).1.unwrap()["chosen"], "allow");
+        assert_eq!(tagged(&frames[6]).1.unwrap()["status"], "approved");
+    }
+
+    #[test]
+    fn a_failed_turn_sends_an_error_event_before_the_failed_frame() {
+        let frames = run(vec![CodingTurnEvent::Turn(TurnEvent::Failed(
+            nasiko_acp_client::AcpError::ConnectionClosed,
+        ))]);
+        let (kind, error) = tagged(&frames[0]);
+        assert_eq!(kind, Some("error"));
+        assert_eq!(error.unwrap()["code"], "connection_lost");
+        assert_eq!(error.unwrap()["retryable"], true);
+        assert!(frames[1].to_string().contains("TASK_STATE_FAILED"));
+    }
+
+    #[test]
+    fn a_stream_that_just_stops_reports_an_incomplete_turn() {
+        let frames = run(vec![]);
+        assert_eq!(tagged(&frames[0]).1.unwrap()["code"], "turn_incomplete");
+        assert!(frames[1].to_string().contains("TASK_STATE_FAILED"));
     }
 
     #[test]

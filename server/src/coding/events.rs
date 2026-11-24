@@ -1,0 +1,1059 @@
+//! The normalized event stream of a coding-agent turn (TECH-2026-019 §7, §10).
+//!
+//! Every event the turn reports — reply text, a thought, a plan, a tool call, an approval, a
+//! mode change, a warning, an error — is one [`Event`]: a fixed envelope (`schema_version`,
+//! `event`, `seq`, `ts`, `session_id`, `turn_id`) around one [`EventBody`]. [`sse`](super::sse)
+//! sends each as an A2A `working` frame tagged `metadata.kind = event`, so a client reads one
+//! shape whichever agent ran the turn.
+//!
+//! A tool call is reported many times as it runs. [`EventStream`] keeps one record per
+//! `tool_id`: the first event for an id carries everything known, each later one only what
+//! changed, and a client merges them by `tool_id`.
+
+use std::collections::HashMap;
+
+use agent_client_protocol::schema::v1::{
+    ContentBlock, EmbeddedResourceResource, PlanEntryPriority, PlanEntryStatus, ToolCall,
+    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
+};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use uuid::Uuid;
+
+/// The contract's version. A client that sees a newer major version knows it may miss fields.
+pub const SCHEMA_VERSION: &str = "1.0";
+
+/// The approval scopes Nasiko offers: this call, or every matching call until the turn ends.
+const APPROVAL_SCOPES: [&str; 2] = ["once", "turn"];
+
+/// One event of a turn's stream.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Event {
+    pub schema_version: &'static str,
+    /// Orders a turn's events; a client drops one it has already seen after a reconnect.
+    pub seq: u64,
+    pub ts: DateTime<Utc>,
+    /// The frame's `contextId`, kept so a stored or exported event still says where it belongs.
+    pub session_id: String,
+    /// The frame's `taskId`.
+    pub turn_id: String,
+    #[serde(flatten)]
+    pub body: EventBody,
+}
+
+/// What an [`Event`] reports. Serialized with its name as the `event` field.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum EventBody {
+    /// Reply text. `final` marks the closing answer: the text after the turn's last tool call.
+    Message {
+        text: String,
+        #[serde(rename = "final", skip_serializing_if = "std::ops::Not::not")]
+        is_final: bool,
+    },
+    Thought {
+        text: String,
+    },
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
+    Tool(ToolEvent),
+    Approval(ApprovalEvent),
+    Mode(ModeEvent),
+    /// A fact about the turn or the session (a call's own risks go in its `tool` event).
+    Warning {
+        code: String,
+        message: String,
+    },
+    /// Why the turn failed; sent just before the A2A `failed` frame, which carries only text.
+    Error {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+}
+
+impl EventBody {
+    /// The event's name: its `event` field and the frame's `metadata.kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Message { .. } => "message",
+            Self::Thought { .. } => "thought",
+            Self::Plan { .. } => "plan",
+            Self::Tool(_) => "tool",
+            Self::Approval(_) => "approval",
+            Self::Mode(_) => "mode",
+            Self::Warning { .. } => "warning",
+            Self::Error { .. } => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlanEntry {
+    pub content: String,
+    pub priority: PlanEntryPriority,
+    pub status: PlanEntryStatus,
+}
+
+/// A tool call, or a change to one. Only `tool_id` is always present: a later event for the same
+/// id carries only the fields that changed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ToolEvent {
+    pub tool_id: String,
+    /// Nasiko's kind for the call; normally the agent's ACP kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_kind: Option<String>,
+    /// The tool's own name (ACP `ToolCall.name`), when the agent sends one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locations: Option<Vec<Location>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ToolSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<ToolStatus>,
+    /// What the call will do. Until the per-kind views exist this is the agent's raw input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<ToolArgs>,
+    /// What the call produced, from the agent's ACP content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<Block>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ToolError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Location {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+/// Where a tool call came from: the agent, and its own ACP kind when that differs from
+/// `tool_kind` (an MCP call Nasiko classified, say).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolSource {
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_kind: Option<String>,
+}
+
+impl ToolSource {
+    /// `acp_kind` is kept only when it says something `tool_kind` doesn't.
+    pub fn new(agent: &str, acp_kind: &str, tool_kind: &str) -> Self {
+        Self {
+            agent: agent.to_owned(),
+            acp_kind: (acp_kind != tool_kind).then(|| acp_kind.to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Pending,
+    AwaitingApproval,
+    /// Answered yes; the agent hasn't started it yet.
+    Approved,
+    InProgress,
+    Completed,
+    Failed,
+    Rejected,
+    Expired,
+    Canceled,
+}
+
+impl ToolStatus {
+    fn from_acp(status: ToolCallStatus) -> Self {
+        match status {
+            ToolCallStatus::Pending => Self::Pending,
+            ToolCallStatus::InProgress => Self::InProgress,
+            ToolCallStatus::Completed => Self::Completed,
+            ToolCallStatus::Failed => Self::Failed,
+            // A status added to ACP after this was written: treat it as still running.
+            _ => Self::InProgress,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Rejected | Self::Expired | Self::Canceled
+        )
+    }
+}
+
+/// What a call will do, as one view. Only `raw` exists until the per-kind views are built.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "view", rename_all = "snake_case")]
+pub enum ToolArgs {
+    Raw { input: serde_json::Value },
+}
+
+/// One piece of what a call produced.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    Text {
+        text: String,
+    },
+    Resource {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    Diff {
+        files: Vec<DiffFile>,
+    },
+    /// A terminal the agent embedded. Its output and exit status need Nasiko to run the
+    /// terminal; until then only the id is known.
+    Terminal {
+        terminal_id: String,
+    },
+    /// The call's raw output, sent only when nothing else shows what it returned.
+    Raw {
+        output: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DiffFile {
+    pub op: DiffOp,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffOp {
+    Create,
+    Modify,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub message: String,
+}
+
+/// A request for a human's answer about a tool call. It points at the `tool` event by
+/// `tool_id` rather than copying it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ApprovalEvent {
+    pub hitl_id: Uuid,
+    pub tool_id: String,
+    pub status: ApprovalStatus,
+    /// The agent's options, without `allow_always` / `reject_always`: Nasiko answers the agent
+    /// once per call, so every call keeps passing through it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<ApprovalOption>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<&'static str>>,
+    /// When the wait ends without an answer: the turn's deadline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// On a settled approval: `allow` or `reject`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The human's note on a reject.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Canceled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApprovalOption {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// A change of the session's mode. Defined here; sent by the mode gate.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModeEvent {
+    /// The Nasiko mode, or `None` when the agent is in one of its own modes.
+    pub canonical: Option<String>,
+    pub agent_mode_id: Option<String>,
+    /// `user` or `agent`.
+    pub by: String,
+    pub previous: Option<String>,
+    /// Why a different mode than the one asked for is in force.
+    pub reason: Option<String>,
+    /// `false` when the agent didn't apply the change.
+    pub accepted: bool,
+}
+
+/// How a pending approval ended, as the permission delegate saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalSettled {
+    pub hitl_id: Uuid,
+    pub tool_id: String,
+    pub status: ApprovalStatus,
+    pub scope: Option<String>,
+    pub note: Option<String>,
+}
+
+/// What is known of a tool call so far, to tell what a later update changed.
+#[derive(Debug, Default)]
+struct ToolRecord {
+    kind: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+    status: Option<ToolStatus>,
+    sent_blocks: Vec<Block>,
+    raw_output: Option<serde_json::Value>,
+}
+
+/// Builds a turn's events in order, numbering them and keeping one record per tool call.
+pub struct EventStream {
+    session_id: String,
+    turn_id: String,
+    agent: String,
+    seq: u64,
+    tools: HashMap<String, ToolRecord>,
+    /// Reply text since the last tool call: the closing answer, if the turn ends now.
+    tail: String,
+}
+
+impl EventStream {
+    pub fn new(session_id: String, turn_id: String, agent: String) -> Self {
+        Self {
+            session_id,
+            turn_id,
+            agent,
+            seq: 0,
+            tools: HashMap::new(),
+            tail: String::new(),
+        }
+    }
+
+    fn event(&mut self, body: EventBody) -> Event {
+        self.seq += 1;
+        Event {
+            schema_version: SCHEMA_VERSION,
+            seq: self.seq,
+            ts: Utc::now(),
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            body,
+        }
+    }
+
+    pub fn message(&mut self, text: &str) -> Event {
+        self.tail.push_str(text);
+        self.event(EventBody::Message {
+            text: text.to_owned(),
+            is_final: false,
+        })
+    }
+
+    /// The closing answer, when the turn ended with text after its last tool call.
+    pub fn final_message(&mut self) -> Option<Event> {
+        let text = std::mem::take(&mut self.tail);
+        (!text.trim().is_empty()).then(|| {
+            self.event(EventBody::Message {
+                text,
+                is_final: true,
+            })
+        })
+    }
+
+    pub fn thought(&mut self, text: &str) -> Event {
+        self.event(EventBody::Thought {
+            text: text.to_owned(),
+        })
+    }
+
+    pub fn plan(&mut self, entries: Vec<PlanEntry>) -> Event {
+        self.event(EventBody::Plan { entries })
+    }
+
+    pub fn error(&mut self, code: &str, message: &str, retryable: bool) -> Event {
+        self.event(EventBody::Error {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            retryable,
+        })
+    }
+
+    /// A tool call the agent announced. Sent whole; a repeat of a known id is treated as an
+    /// update, so nothing already sent is sent again.
+    pub fn tool_call(&mut self, call: &ToolCall) -> Event {
+        let kind = kind_name(&call.kind);
+        let fields = ToolFields {
+            kind: Some(kind.clone()),
+            name: call.name.clone(),
+            title: Some(call.title.clone()),
+            locations: Some(&call.locations),
+            status: Some(ToolStatus::from_acp(call.status)),
+            raw_input: call.raw_input.clone(),
+            content: Some(&call.content),
+            raw_output: call.raw_output.clone(),
+        };
+        let mut tool = self.apply(call.tool_call_id.0.to_string(), fields);
+        tool.source = Some(ToolSource::new(&self.agent, &kind, &kind));
+        self.tool_event(tool)
+    }
+
+    /// A change to a tool call. `None` when it changes nothing a client shows.
+    pub fn tool_update(&mut self, update: &ToolCallUpdate) -> Option<Event> {
+        let f = &update.fields;
+        let fields = ToolFields {
+            kind: f.kind.as_ref().map(kind_name),
+            name: f.name.clone(),
+            title: f.title.clone(),
+            locations: f.locations.as_ref(),
+            status: f.status.map(ToolStatus::from_acp),
+            raw_input: f.raw_input.clone(),
+            content: f.content.as_ref(),
+            raw_output: f.raw_output.clone(),
+        };
+        let mut tool = self.apply(update.tool_call_id.0.to_string(), fields);
+        if let Some(kind) = tool.tool_kind.clone() {
+            tool.source = Some(ToolSource::new(&self.agent, &kind, &kind));
+        }
+        (tool != ToolEvent::default_for(&tool.tool_id)).then(|| self.tool_event(tool))
+    }
+
+    /// A tool call now waits on a human: its new status, then the approval that points at it.
+    pub fn approval_pending(
+        &mut self,
+        hitl_id: Uuid,
+        question: &serde_json::Value,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Vec<Event> {
+        let tool_id = question
+            .pointer("/tool_call/toolCallId")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let mut events = Vec::with_capacity(2);
+        if let Some(e) = self.set_status(&tool_id, ToolStatus::AwaitingApproval) {
+            events.push(e);
+        }
+        let options = question
+            .get("options")
+            .and_then(|o| o.as_array())
+            .map(|options| options.iter().filter_map(approval_option).collect());
+        events.push(self.event(EventBody::Approval(ApprovalEvent {
+            hitl_id,
+            tool_id,
+            status: ApprovalStatus::Pending,
+            options,
+            scopes: Some(APPROVAL_SCOPES.to_vec()),
+            expires_at,
+            ..ApprovalEvent::default()
+        })));
+        events
+    }
+
+    /// A pending approval ended: the approval's outcome, then the call's new status. An
+    /// approved call stays `approved` until the agent reports it running.
+    pub fn approval_settled(&mut self, settled: ApprovalSettled) -> Vec<Event> {
+        let (chosen, tool_status) = match settled.status {
+            ApprovalStatus::Approved => (Some("allow"), ToolStatus::Approved),
+            ApprovalStatus::Rejected => (Some("reject"), ToolStatus::Rejected),
+            ApprovalStatus::Expired => (None, ToolStatus::Expired),
+            ApprovalStatus::Canceled => (None, ToolStatus::Canceled),
+            ApprovalStatus::Pending => return Vec::new(),
+        };
+        let approved = settled.status == ApprovalStatus::Approved;
+        let approval = self.event(EventBody::Approval(ApprovalEvent {
+            hitl_id: settled.hitl_id,
+            tool_id: settled.tool_id.clone(),
+            status: settled.status,
+            chosen,
+            scope: settled.scope.filter(|_| approved),
+            note: settled.note.filter(|n| !approved && !n.trim().is_empty()),
+            ..ApprovalEvent::default()
+        }));
+        let mut events = vec![approval];
+        if let Some(e) = self.set_status(&settled.tool_id, tool_status) {
+            events.push(e);
+        }
+        events
+    }
+
+    fn set_status(&mut self, tool_id: &str, status: ToolStatus) -> Option<Event> {
+        if tool_id.is_empty() {
+            return None;
+        }
+        let record = self.tools.entry(tool_id.to_owned()).or_default();
+        if record.status == Some(status) {
+            return None;
+        }
+        record.status = Some(status);
+        let mut tool = ToolEvent::default_for(tool_id);
+        tool.status = Some(status);
+        if status.is_terminal() {
+            tool.ended_at = Some(Utc::now());
+        }
+        Some(self.tool_event(tool))
+    }
+
+    fn tool_event(&mut self, tool: ToolEvent) -> Event {
+        // A tool call ends the run of text before it, so that text isn't the closing answer.
+        self.tail.clear();
+        self.event(EventBody::Tool(tool))
+    }
+
+    /// Fold `fields` into the record for `tool_id` and return what changed.
+    fn apply(&mut self, tool_id: String, fields: ToolFields<'_>) -> ToolEvent {
+        let now = Utc::now();
+        let record = self.tools.entry(tool_id.clone()).or_default();
+        let mut tool = ToolEvent::default_for(&tool_id);
+        tool.tool_kind = changed(&mut record.kind, fields.kind);
+        tool.tool_name = changed(&mut record.name, fields.name);
+        tool.title = changed(&mut record.title, fields.title);
+        tool.locations = fields.locations.map(|l| l.iter().map(location).collect());
+        tool.args = fields.raw_input.map(|input| ToolArgs::Raw { input });
+
+        if let Some(status) = fields.status
+            && record.status != Some(status)
+        {
+            if status == ToolStatus::InProgress && !record.status.is_some_and(started) {
+                tool.started_at = Some(now);
+            }
+            if status.is_terminal() {
+                tool.ended_at = Some(now);
+            }
+            record.status = Some(status);
+            tool.status = Some(status);
+        }
+        if fields.raw_output.is_some() {
+            record.raw_output = fields.raw_output;
+        }
+
+        let mut new_blocks: Vec<Block> = fields
+            .content
+            .into_iter()
+            .flatten()
+            .filter_map(block_of)
+            .filter(|b| !record.sent_blocks.contains(b))
+            .collect();
+        let finished = tool.status.is_some_and(ToolStatus::is_terminal);
+        if finished
+            && new_blocks.is_empty()
+            && record.sent_blocks.is_empty()
+            && let Some(output) = record.raw_output.take()
+        {
+            new_blocks.push(Block::Raw { output });
+        }
+        if !new_blocks.is_empty() {
+            record.sent_blocks.extend(new_blocks.iter().cloned());
+            tool.blocks = Some(new_blocks);
+        }
+        tool
+    }
+}
+
+/// The parts of a tool call or an update, normalized.
+struct ToolFields<'a> {
+    kind: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+    locations: Option<&'a Vec<ToolCallLocation>>,
+    status: Option<ToolStatus>,
+    raw_input: Option<serde_json::Value>,
+    content: Option<&'a Vec<ToolCallContent>>,
+    raw_output: Option<serde_json::Value>,
+}
+
+impl ToolEvent {
+    fn default_for(tool_id: &str) -> Self {
+        Self {
+            tool_id: tool_id.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+/// `new` when it differs from what was last sent (and remember it), else `None`.
+fn changed(last: &mut Option<String>, new: Option<String>) -> Option<String> {
+    let new = new?;
+    if last.as_ref() == Some(&new) {
+        return None;
+    }
+    *last = Some(new.clone());
+    Some(new)
+}
+
+/// Whether a call in `status` has already been reported running.
+fn started(status: ToolStatus) -> bool {
+    !matches!(
+        status,
+        ToolStatus::Pending | ToolStatus::AwaitingApproval | ToolStatus::Approved
+    )
+}
+
+/// The ACP kind's wire name (`edit`, `execute`, `switch_mode`, …).
+fn kind_name(kind: &ToolKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "other".to_owned())
+}
+
+fn location(l: &ToolCallLocation) -> Location {
+    Location {
+        path: l.path.display().to_string(),
+        line: l.line,
+    }
+}
+
+/// One ACP content item as a [`Block`]. Image and audio data are not copied: only their type
+/// and address, if any, go on the stream.
+pub(crate) fn block_of(content: &ToolCallContent) -> Option<Block> {
+    match content {
+        ToolCallContent::Diff(diff) => Some(Block::Diff {
+            files: vec![DiffFile {
+                op: if diff.old_text.is_some() {
+                    DiffOp::Modify
+                } else {
+                    DiffOp::Create
+                },
+                path: diff.path.display().to_string(),
+                old_text: diff.old_text.clone(),
+                new_text: diff.new_text.clone(),
+            }],
+        }),
+        ToolCallContent::Terminal(t) => Some(Block::Terminal {
+            terminal_id: t.terminal_id.0.to_string(),
+        }),
+        ToolCallContent::Content(c) => content_block(&c.content),
+        _ => None,
+    }
+}
+
+fn content_block(content: &ContentBlock) -> Option<Block> {
+    match content {
+        ContentBlock::Text(t) if !t.text.is_empty() => Some(Block::Text {
+            text: t.text.clone(),
+        }),
+        ContentBlock::Text(_) => None,
+        ContentBlock::Image(i) => Some(Block::Resource {
+            uri: i.uri.clone(),
+            name: None,
+            mime: Some(i.mime_type.clone()),
+            text: None,
+        }),
+        ContentBlock::Audio(a) => Some(Block::Resource {
+            uri: None,
+            name: None,
+            mime: Some(a.mime_type.clone()),
+            text: None,
+        }),
+        ContentBlock::ResourceLink(link) => Some(Block::Resource {
+            uri: Some(link.uri.clone()),
+            name: Some(link.name.clone()),
+            mime: link.mime_type.clone(),
+            text: None,
+        }),
+        ContentBlock::Resource(embedded) => Some(match &embedded.resource {
+            EmbeddedResourceResource::TextResourceContents(r) => Block::Resource {
+                uri: Some(r.uri.clone()),
+                name: None,
+                mime: r.mime_type.clone(),
+                text: Some(r.text.clone()),
+            },
+            EmbeddedResourceResource::BlobResourceContents(r) => Block::Resource {
+                uri: Some(r.uri.clone()),
+                name: None,
+                mime: r.mime_type.clone(),
+                text: None,
+            },
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// An ACP permission option as offered on the card; `None` for the agent's *_always options.
+fn approval_option(option: &serde_json::Value) -> Option<ApprovalOption> {
+    let kind = option.get("kind")?.as_str()?;
+    if matches!(kind, "allow_always" | "reject_always") {
+        return None;
+    }
+    Some(ApprovalOption {
+        id: option.get("optionId")?.as_str()?.to_owned(),
+        name: option
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or(kind)
+            .to_owned(),
+        kind: kind.to_owned(),
+    })
+}
+
+/// The `error` event's code and whether the turn is worth retrying, for a failed turn.
+pub(crate) fn error_code(err: &nasiko_acp_client::AcpError) -> (&'static str, bool) {
+    use nasiko_acp_client::AcpError;
+    match err {
+        AcpError::Incompatible(_) => ("agent_incompatible", false),
+        AcpError::Protocol { .. } if err.is_auth_required() => ("agent_auth_required", false),
+        AcpError::Protocol { .. } => ("agent_error", false),
+        AcpError::InvalidParams(_) => ("invalid_params", false),
+        AcpError::ConnectFailed { .. } => ("agent_unreachable", true),
+        AcpError::Transport(_) | AcpError::ConnectionClosed => ("connection_lost", true),
+        AcpError::TurnInProgress => ("busy", true),
+        AcpError::Cancelled(_) => ("turn_stopped", true),
+        AcpError::Timeout(_) => ("agent_timeout", true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::schema::v1::{
+        Diff, Terminal, ToolCallLocation, ToolCallUpdateFields,
+    };
+
+    fn stream() -> EventStream {
+        EventStream::new("sess_abc".into(), "turn_9".into(), "claude-code".into())
+    }
+
+    fn json(event: &Event) -> serde_json::Value {
+        serde_json::to_value(event).unwrap()
+    }
+
+    fn update(id: &str, f: impl FnOnce(&mut ToolCallUpdateFields)) -> ToolCallUpdate {
+        let mut fields = ToolCallUpdateFields::default();
+        f(&mut fields);
+        ToolCallUpdate::new(id.to_owned(), fields)
+    }
+
+    #[test]
+    fn every_event_carries_the_envelope_and_counts_up() {
+        let mut s = stream();
+        let first = json(&s.thought("hmm"));
+        let second = json(&s.message("hi"));
+        assert_eq!(first["schema_version"], "1.0");
+        assert_eq!(first["event"], "thought");
+        assert_eq!(first["session_id"], "sess_abc");
+        assert_eq!(first["turn_id"], "turn_9");
+        assert_eq!(first["seq"], 1);
+        assert_eq!(second["seq"], 2);
+        assert!(first["ts"].is_string());
+        assert_eq!(second["event"], "message");
+        assert!(
+            second.get("final").is_none(),
+            "only the closing answer is final"
+        );
+    }
+
+    #[test]
+    fn event_field_equals_the_kind() {
+        let mut s = stream();
+        for e in [
+            s.message("a"),
+            s.thought("b"),
+            s.plan(vec![]),
+            s.error("busy", "x", true),
+        ] {
+            assert_eq!(json(&e)["event"], e.body.kind());
+        }
+    }
+
+    #[test]
+    fn the_final_message_is_the_text_after_the_last_tool_call() {
+        let mut s = stream();
+        s.message("Let me look. ");
+        s.tool_call(&ToolCall::new("t1", "read file"));
+        s.message("Fixed ");
+        s.message("it.");
+        let last = json(&s.final_message().expect("closing answer"));
+        assert_eq!(last["text"], "Fixed it.");
+        assert_eq!(last["final"], true);
+    }
+
+    #[test]
+    fn no_final_message_when_the_turn_ends_on_a_tool_call() {
+        let mut s = stream();
+        s.message("Working on it.");
+        s.tool_call(&ToolCall::new("t1", "run tests"));
+        assert!(s.final_message().is_none());
+    }
+
+    #[test]
+    fn a_tool_call_is_sent_whole_with_identity_and_raw_args() {
+        let mut s = stream();
+        let call = ToolCall::new("t1", "Edit auth.rs")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Pending)
+            .locations(vec![ToolCallLocation::new("/w/auth.rs").line(12)])
+            .raw_input(serde_json::json!({"path": "/w/auth.rs"}));
+        let e = json(&s.tool_call(&call));
+        assert_eq!(e["event"], "tool");
+        assert_eq!(e["tool_id"], "t1");
+        assert_eq!(e["tool_kind"], "edit");
+        assert_eq!(e["title"], "Edit auth.rs");
+        assert_eq!(e["status"], "pending");
+        assert_eq!(e["locations"][0]["path"], "/w/auth.rs");
+        assert_eq!(e["locations"][0]["line"], 12);
+        assert_eq!(e["source"]["agent"], "claude-code");
+        assert!(e["source"].get("acp_kind").is_none());
+        assert_eq!(e["args"]["view"], "raw");
+        assert_eq!(e["args"]["input"]["path"], "/w/auth.rs");
+    }
+
+    #[test]
+    fn acp_kind_is_kept_only_when_it_differs() {
+        assert_eq!(ToolSource::new("a", "edit", "edit").acp_kind, None);
+        assert_eq!(
+            ToolSource::new("a", "other", "edit").acp_kind.as_deref(),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn an_update_carries_only_what_changed_and_times_the_run() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "run tests").status(ToolCallStatus::Pending));
+        let running = json(
+            &s.tool_update(&update("t1", |f| {
+                f.status = Some(ToolCallStatus::InProgress)
+            }))
+            .unwrap(),
+        );
+        assert_eq!(running["tool_id"], "t1");
+        assert_eq!(running["status"], "in_progress");
+        assert!(running["started_at"].is_string());
+        assert!(
+            running.get("title").is_none(),
+            "unchanged fields are not resent"
+        );
+
+        let done = json(
+            &s.tool_update(&update("t1", |f| {
+                f.status = Some(ToolCallStatus::Completed)
+            }))
+            .unwrap(),
+        );
+        assert_eq!(done["status"], "completed");
+        assert!(done["ended_at"].is_string());
+        assert!(done.get("started_at").is_none());
+    }
+
+    #[test]
+    fn an_update_that_changes_nothing_is_not_sent() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "x").status(ToolCallStatus::InProgress));
+        let same = update("t1", |f| f.status = Some(ToolCallStatus::InProgress));
+        assert!(s.tool_update(&same).is_none());
+    }
+
+    #[test]
+    fn acp_content_becomes_blocks() {
+        let diff = ToolCallContent::Diff(Diff::new("/w/a.rs", "new").old_text("old".to_owned()));
+        let created = ToolCallContent::Diff(Diff::new("/w/b.rs", "fresh"));
+        let term = ToolCallContent::Terminal(Terminal::new("term_1"));
+        let text = ToolCallContent::from("done");
+
+        assert_eq!(
+            serde_json::to_value(block_of(&diff).unwrap()).unwrap(),
+            serde_json::json!({"type": "diff", "files": [
+                {"op": "modify", "path": "/w/a.rs", "old_text": "old", "new_text": "new"}
+            ]})
+        );
+        assert_eq!(
+            serde_json::to_value(block_of(&created).unwrap()).unwrap()["files"][0]["op"],
+            "create"
+        );
+        assert_eq!(
+            serde_json::to_value(block_of(&term).unwrap()).unwrap(),
+            serde_json::json!({"type": "terminal", "terminal_id": "term_1"})
+        );
+        assert_eq!(
+            serde_json::to_value(block_of(&text).unwrap()).unwrap(),
+            serde_json::json!({"type": "text", "text": "done"})
+        );
+    }
+
+    #[test]
+    fn a_diff_already_sent_is_not_sent_again_but_a_changed_one_is() {
+        let mut s = stream();
+        let proposed =
+            ToolCallContent::Diff(Diff::new("/w/a.rs", "new").old_text("old".to_owned()));
+        s.tool_call(&ToolCall::new("t1", "edit").content(vec![proposed.clone()]));
+
+        let same = s.tool_update(&update("t1", |f| {
+            f.status = Some(ToolCallStatus::Completed);
+            f.content = Some(vec![proposed]);
+        }));
+        let same = json(&same.unwrap());
+        assert!(same.get("blocks").is_none(), "{same}");
+
+        let mut s = stream();
+        let proposed =
+            ToolCallContent::Diff(Diff::new("/w/a.rs", "new").old_text("old".to_owned()));
+        s.tool_call(&ToolCall::new("t1", "edit").content(vec![proposed]));
+        let applied =
+            ToolCallContent::Diff(Diff::new("/w/a.rs", "newer").old_text("old".to_owned()));
+        let changed = json(
+            &s.tool_update(&update("t1", |f| f.content = Some(vec![applied])))
+                .unwrap(),
+        );
+        assert_eq!(changed["blocks"][0]["files"][0]["new_text"], "newer");
+    }
+
+    #[test]
+    fn raw_output_is_a_block_only_when_nothing_else_shows_the_result() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "lookup"));
+        let done = json(
+            &s.tool_update(&update("t1", |f| {
+                f.status = Some(ToolCallStatus::Completed);
+                f.raw_output = Some(serde_json::json!({"rows": 3}));
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            done["blocks"][0],
+            serde_json::json!({"type": "raw", "output": {"rows": 3}})
+        );
+
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "lookup").content(vec!["3 rows".into()]));
+        let done = json(
+            &s.tool_update(&update("t1", |f| {
+                f.status = Some(ToolCallStatus::Completed);
+                f.raw_output = Some(serde_json::json!({"rows": 3}));
+            }))
+            .unwrap(),
+        );
+        assert!(done.get("blocks").is_none(), "{done}");
+    }
+
+    fn question() -> serde_json::Value {
+        serde_json::json!({
+            "kind": "acp_tool_permission",
+            "tool_call": {"toolCallId": "t1", "title": "Edit auth.rs"},
+            "options": [
+                {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "always", "name": "Always", "kind": "allow_always"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+                {"optionId": "never", "name": "Never", "kind": "reject_always"},
+            ],
+        })
+    }
+
+    #[test]
+    fn a_pending_approval_links_to_its_tool_and_drops_the_always_options() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "Edit auth.rs"));
+        let hitl = Uuid::from_u128(7);
+        let events = s.approval_pending(hitl, &question(), None);
+        assert_eq!(events.len(), 2);
+        let tool = json(&events[0]);
+        assert_eq!(tool["event"], "tool");
+        assert_eq!(tool["status"], "awaiting_approval");
+        let approval = json(&events[1]);
+        assert_eq!(approval["event"], "approval");
+        assert_eq!(approval["hitl_id"], hitl.to_string());
+        assert_eq!(approval["tool_id"], "t1");
+        assert_eq!(approval["status"], "pending");
+        assert_eq!(approval["scopes"], serde_json::json!(["once", "turn"]));
+        let kinds: Vec<_> = approval["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["allow_once", "reject_once"]);
+    }
+
+    #[test]
+    fn a_settled_approval_reports_the_choice_then_the_tool_status() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "Edit auth.rs"));
+        s.approval_pending(Uuid::from_u128(7), &question(), None);
+        let events = s.approval_settled(ApprovalSettled {
+            hitl_id: Uuid::from_u128(7),
+            tool_id: "t1".into(),
+            status: ApprovalStatus::Rejected,
+            scope: None,
+            note: Some("Use a typed error.".into()),
+        });
+        let approval = json(&events[0]);
+        assert_eq!(approval["status"], "rejected");
+        assert_eq!(approval["chosen"], "reject");
+        assert_eq!(approval["note"], "Use a typed error.");
+        assert!(
+            approval.get("options").is_none(),
+            "a settled approval doesn't repeat the options"
+        );
+        let tool = json(&events[1]);
+        assert_eq!(tool["status"], "rejected");
+        assert!(tool["ended_at"].is_string());
+    }
+
+    #[test]
+    fn an_approved_call_keeps_its_scope_and_runs_later() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "x").status(ToolCallStatus::Pending));
+        s.approval_pending(Uuid::from_u128(7), &question(), None);
+        let events = s.approval_settled(ApprovalSettled {
+            hitl_id: Uuid::from_u128(7),
+            tool_id: "t1".into(),
+            status: ApprovalStatus::Approved,
+            scope: Some("once".into()),
+            note: Some("ignored on approve".into()),
+        });
+        let approval = json(&events[0]);
+        assert_eq!(approval["chosen"], "allow");
+        assert_eq!(approval["scope"], "once");
+        assert!(approval.get("note").is_none());
+        assert_eq!(json(&events[1])["status"], "approved");
+        let running = json(
+            &s.tool_update(&update("t1", |f| {
+                f.status = Some(ToolCallStatus::InProgress)
+            }))
+            .unwrap(),
+        );
+        assert!(
+            running["started_at"].is_string(),
+            "the run starts after approval"
+        );
+    }
+
+    #[test]
+    fn error_codes_say_which_failures_are_worth_retrying() {
+        use nasiko_acp_client::AcpError;
+        assert_eq!(
+            error_code(&AcpError::ConnectionClosed),
+            ("connection_lost", true)
+        );
+        assert_eq!(
+            error_code(&AcpError::Incompatible("v".into())),
+            ("agent_incompatible", false)
+        );
+        assert!(error_code(&AcpError::Cancelled("budget".into())).1);
+    }
+}

@@ -86,7 +86,11 @@ pub enum CodingTurnEvent {
     AwaitingApproval {
         hitl_id: uuid::Uuid,
         question: serde_json::Value,
+        /// The turn's deadline, which ends the wait if no one answers first.
+        expires_at: Option<chrono::DateTime<Utc>>,
     },
+    /// A pending approval ended: answered, expired or cancelled. Non-terminal; the turn goes on.
+    ApprovalSettled(super::events::ApprovalSettled),
     /// The turn ended because the caller cancelled the task (`tasks/cancel`). Terminal.
     Canceled,
 }
@@ -944,6 +948,12 @@ pub(crate) fn hitl_permission_policy(
                 user_id,
                 input.session_id.to_owned(),
                 Some(notice_tx),
+            )
+            .with_turn_deadline(
+                Utc::now()
+                    + chrono::Duration::seconds(
+                        i64::try_from(state.config.agent_call_timeout_secs).unwrap_or(i64::MAX),
+                    ),
             );
             if let Some(sink) = input.pending_sink {
                 delegate = delegate.with_pending_sink(sink);
