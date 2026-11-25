@@ -1,12 +1,10 @@
 //! One place that turns an agent id into somewhere to send a request, by the agent's kind.
 //!
 //! Every inbound A2A call used to resolve its own endpoint and each assumed a live container.
-//! Now an agent is one of three things, and the answer differs for each:
+//! Now an agent is one of two things, and the answer differs for each:
 //!
 //! - a **harness** agent has no endpoint: its turns run in a per-session sandbox
 //!   (`sessions/turn.rs`), so the caller branches to that path;
-//! - an **external** agent runs somewhere else (registered by URL, `catalog/external.rs`): its
-//!   stored URL, with no runtime lookup;
 //! - any other agent has a workload of its own: the live runtime address, else the stored URL.
 //!
 //! Every forward asks the wake seam (`agent_wake`) before resolving, so an agent parked by scaling
@@ -67,11 +65,12 @@ pub struct Caller {
     pub flow_id: Option<String>,
 }
 
-/// `agents.workload_kind` of an agent registered by URL and run somewhere else.
-pub const EXTERNAL_KIND: &str = "external";
-
 /// The `Retry-After` a request that met a park mid-way is told to wait.
 const PARKED_MID_REQUEST_RETRY_AFTER_SECS: u64 = 2;
+
+/// What a request that met a park mid-way is told when the wake gave no reason of its own.
+const PARKED_MID_REQUEST_MESSAGE: &str =
+    "the agent was parked as this request reached it; try again shortly";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
@@ -83,9 +82,10 @@ pub enum ResolveError {
     #[error("agent workload is not running (runtime reports: {0})")]
     WorkloadDown(String),
     /// The agent is parked, and waking it in this request did not bring it back: the idle reaper
-    /// parked it as the request reached it, or the wake that ran first did not finish.
-    #[error("agent was parked as this request reached it")]
-    ParkedMidRequest,
+    /// parked it as the request reached it, or the wake that ran first did not finish or was
+    /// refused. Carries what the client is told.
+    #[error("agent was parked as this request reached it: {0}")]
+    ParkedMidRequest(String),
     #[error("no endpoint found for agent '{0}'")]
     NoEndpoint(String),
     #[error("database error: {0}")]
@@ -97,7 +97,7 @@ impl ResolveError {
     pub fn http_status(&self) -> StatusCode {
         match self {
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::NotRunning(_) | Self::WorkloadDown(_) | Self::ParkedMidRequest => {
+            Self::NotRunning(_) | Self::WorkloadDown(_) | Self::ParkedMidRequest(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::NoEndpoint(_) => StatusCode::BAD_GATEWAY,
@@ -108,7 +108,7 @@ impl ResolveError {
     /// How many seconds a client should wait before it tries again, for a refusal that a retry
     /// can get past: a park that raced the request is settled, or the agent woken, by then.
     pub fn retry_after_secs(&self) -> Option<u64> {
-        matches!(self, Self::ParkedMidRequest).then_some(PARKED_MID_REQUEST_RETRY_AFTER_SECS)
+        matches!(self, Self::ParkedMidRequest(_)).then_some(PARKED_MID_REQUEST_RETRY_AFTER_SECS)
     }
 
     /// What a client is told. Backend and database text stays in the logs.
@@ -119,9 +119,7 @@ impl ResolveError {
             Self::WorkloadDown(state) => {
                 format!("agent workload is not running (runtime reports: {state})")
             }
-            Self::ParkedMidRequest => {
-                "the agent was parked as this request reached it; try again shortly".into()
-            }
+            Self::ParkedMidRequest(message) => message.clone(),
             Self::NoEndpoint(_) => "agent has no reachable endpoint".into(),
             Self::Db(_) => "internal error".into(),
         }
@@ -215,9 +213,7 @@ async fn resolve(
     if let Some(early) = route_without_endpoint(row)? {
         return Ok(early);
     }
-    let endpoint = if row.workload_kind == EXTERNAL_KIND {
-        external_target(state, row).await?
-    } else if row.status == "parked" {
+    let endpoint = if row.status == "parked" {
         // The wake this request asked for first did not leave the agent running.
         resolve_after_park(state, row, caller).await?
     } else {
@@ -270,11 +266,13 @@ async fn resolve_after_park(
         .await
     {
         tracing::warn!(agent_id = %row.id, %msg, "agent resolver: waking a just-parked agent failed");
-        return Err(ResolveError::ParkedMidRequest);
+        return Err(ResolveError::ParkedMidRequest(msg));
     }
     let current = load_agent(state, row.id).await?;
     if current.status != "running" {
-        return Err(ResolveError::ParkedMidRequest);
+        return Err(ResolveError::ParkedMidRequest(
+            PARKED_MID_REQUEST_MESSAGE.to_owned(),
+        ));
     }
     workload_endpoint(state, &current).await
 }
@@ -303,64 +301,24 @@ async fn workload_endpoint(state: &AppState, row: &AgentRow) -> Result<Endpoint,
         }
     }
 
-    // Fall back to the stored URL (K8s with stable DNS, or an agent registered by URL before the
-    // `external` kind existed). Bypasses whatever `forwarding_endpoint()` would otherwise route
-    // through (the injection proxy, when memory is enabled), so this forward gets no L1A — worth a
-    // line in the logs, since a silent skip here looks identical to "L1A had nothing to say."
-    let endpoint = stored_endpoint(row)?;
-    tracing::warn!(
-        agent_id = %row.id, name = %row.name,
-        "agent resolver: live runtime lookup failed, falling back to stored agents.url \
-         (bypasses the injection proxy — this forward gets no L1A)"
-    );
-    Ok(endpoint)
-}
-
-/// The agent's stored `url` with its card's mount path: where an agent with no workload of
-/// its own is reached.
-fn stored_endpoint(row: &AgentRow) -> Result<Endpoint, ResolveError> {
-    let url = row
-        .url
-        .as_deref()
-        .filter(|url| !url.is_empty())
-        .ok_or_else(|| ResolveError::NoEndpoint(row.name.clone()))?;
-    Ok(Endpoint {
-        base: ForwardTarget::from(url.trim_end_matches('/').to_owned()),
-        mount: mount_path(row.transport_path.as_deref()).to_owned(),
-    })
-}
-
-/// An external agent runs somewhere else (`catalog/external.rs`): it has no workload to look up,
-/// wake or park, so it is always reached at its stored URL. Its idle clock is still stamped, so
-/// `last_request_at` reads the same for every agent.
-async fn external_target(state: &AppState, row: &AgentRow) -> Result<Endpoint, ResolveError> {
-    let mut endpoint = stored_endpoint(row)?;
-    if let Some(header) = external_credential_header(state, row.id).await? {
-        endpoint.base.headers.push(header);
+    // Fall back to the stored URL (e.g. external agents, K8s with stable DNS). Bypasses whatever
+    // `forwarding_endpoint()` would otherwise route through (the injection proxy, when memory is
+    // enabled), so this forward gets no L1A — worth a line in the logs, since a silent skip here
+    // looks identical to "L1A had nothing to say."
+    match row.url.as_deref().filter(|url| !url.is_empty()) {
+        Some(url) => {
+            tracing::warn!(
+                agent_id = %row.id, name = %row.name,
+                "agent resolver: live runtime lookup failed, falling back to stored agents.url \
+                 (bypasses the injection proxy — this forward gets no L1A)"
+            );
+            Ok(Endpoint {
+                base: ForwardTarget::from(url.trim_end_matches('/').to_owned()),
+                mount,
+            })
+        }
+        None => Err(ResolveError::NoEndpoint(row.name.clone())),
     }
-    stamp_last_request(state, row.id).await;
-    Ok(endpoint)
-}
-
-/// The credential an external agent's card asks callers for, as the header to send
-/// (`catalog/external_auth.rs`). Every forward path sends `ForwardTarget::headers`.
-async fn external_credential_header(
-    state: &AppState,
-    agent_id: Uuid,
-) -> Result<Option<(String, String)>, ResolveError> {
-    let stored: Option<(Option<serde_json::Value>, Option<String>)> =
-        sqlx::query_as("SELECT metadata->'auth', external_credential FROM agents WHERE id = $1")
-            .bind(agent_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((auth, credential)) = stored else {
-        return Ok(None);
-    };
-    Ok(crate::catalog::external_auth::outbound_header(
-        agent_id,
-        auth.as_ref(),
-        credential.as_deref(),
-    ))
 }
 
 /// How often at most a served request writes `last_request_at`; the reaper's park window allows
@@ -548,7 +506,7 @@ mod tests {
             (ResolveError::NotFound, 404),
             (ResolveError::NotRunning("stopped".into()), 503),
             (ResolveError::WorkloadDown("Stopped".into()), 503),
-            (ResolveError::ParkedMidRequest, 503),
+            (ResolveError::ParkedMidRequest(String::new()), 503),
             (ResolveError::NoEndpoint("a".into()), 502),
             (ResolveError::Db(sqlx::Error::PoolClosed), 500),
         ];
@@ -559,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_request_that_lost_the_park_race_is_told_to_retry_and_when() {
-        let refused = ResolveError::ParkedMidRequest;
+        let refused = ResolveError::ParkedMidRequest(PARKED_MID_REQUEST_MESSAGE.to_owned());
         assert!(refused.client_message().contains("try again"));
         assert_eq!(
             refused.retry_after_secs(),

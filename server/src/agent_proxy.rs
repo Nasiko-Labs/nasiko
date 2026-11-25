@@ -250,7 +250,11 @@ pub async fn agent_proxy(
             .await
         {
             tracing::warn!(%agent_id, %msg, "agent proxy: before_forward refused");
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+            // Still a 503: a wrapping runtime may translate one it recorded a refusal for.
+            return Ok(axum::response::IntoResponse::into_response((
+                StatusCode::SERVICE_UNAVAILABLE,
+                msg,
+            )));
         }
         let caller = Caller {
             flow_id: Some(flow_ctx.flow_id.clone()),
@@ -504,11 +508,8 @@ pub async fn agent_proxy(
         };
         return match turn {
             Ok(response) => Ok(response),
-            Err(
-                crate::coding::turn::CodingTurnError::NotConfigured(message)
-                | crate::coding::turn::CodingTurnError::ModeNotEnforceable(message),
-            ) => {
-                tracing::warn!(%agent_id, %message, "coding-agent turn refused");
+            Err(crate::coding::turn::CodingTurnError::NotConfigured(message)) => {
+                tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
                 Ok(not_configured_answer(&message))
             }
             Err(e) => {
@@ -813,7 +814,7 @@ pub async fn agent_proxy(
 /// The answer to a request whose agent could not be resolved: its status, and a `Retry-After`
 /// when a retry can get past it (the agent was parked as the request reached it).
 fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
-    let mut response = Response::new(Body::empty());
+    let mut response = Response::new(Body::from(e.client_message()));
     *response.status_mut() = e.http_status();
     if let Some(secs) = e.retry_after_secs() {
         response.headers_mut().insert(
@@ -960,9 +961,8 @@ async fn refuse_agent_driving_coding_target(
     ))
 }
 
-/// A coding turn this server cannot run as asked (it is not set up for it, or the session's mode
-/// cannot be enforced on the agent), answered as a `503` JSON-RPC error carrying the message, in
-/// the same shape the orchestrator dispatch uses, instead of an empty `502`.
+/// A coding turn this server is not set up to run, answered as a `503` JSON-RPC error carrying the
+/// setup message, in the same shape the orchestrator dispatch uses, instead of an empty `502`.
 fn not_configured_answer(message: &str) -> Response {
     let error = serde_json::json!({
         "jsonrpc": "2.0",
@@ -1898,13 +1898,26 @@ mod tests {
 
     #[test]
     fn a_request_that_met_a_park_is_told_when_to_try_again() {
-        let parked = resolve_refusal(&ResolveError::ParkedMidRequest);
+        let parked = resolve_refusal(&ResolveError::ParkedMidRequest("parked".to_owned()));
         assert_eq!(parked.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(parked.headers()[RETRY_AFTER], "2");
 
         let gone = resolve_refusal(&ResolveError::NotFound);
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
         assert!(gone.headers().get(RETRY_AFTER).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_after_a_declined_wake_is_told_why_and_when_to_try_again() {
+        let reason = "This workspace cannot start more agents.";
+        let refused = resolve_refusal(&ResolveError::ParkedMidRequest(reason.to_owned()));
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[RETRY_AFTER], "2");
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body, reason);
     }
 
     #[test]
