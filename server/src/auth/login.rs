@@ -47,21 +47,20 @@ pub fn non_login_public_router(login_limiter: crate::rate_limit::RateLimiter) ->
         .route("/api/auth/assertion/login", get(super::assertion::sign_in))
 }
 
-pub fn public_router(sign_in_limiter: crate::rate_limit::SignInLimiter) -> Router<AppState> {
+pub fn public_router(login_limiter: crate::rate_limit::RateLimiter) -> Router<AppState> {
     Router::new()
         .route("/api/auth/login", post(login))
         // Central-dashboard delegation: a BFF-signed assertion is exchanged
         // for a delegated token (ui/docs/adr/0001a §2.2). Unauthenticated
         // by nature (the assertion IS the credential) and therefore under the
-        // same limiter as login; it names no account, so its sign-ins share
-        // one bucket.
+        // same global limiter as login.
         .route(
             "/api/auth/delegate/assertion",
             post(super::assertion::exchange_assertion),
         )
         .layer(axum::middleware::from_fn_with_state(
-            sign_in_limiter,
-            crate::rate_limit::limit_sign_ins,
+            login_limiter,
+            crate::rate_limit::limit_globally,
         ))
 }
 
