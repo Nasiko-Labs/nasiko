@@ -33,7 +33,7 @@ import {
   type GrantsBody,
 } from './grants'
 import { normalizeDetail, type AgentView, type ParkingPolicy } from './normalize'
-import { displayStatus, isHarness, type DisplayStatus } from './status'
+import { displayStatus, isExternal, isHarness, type DisplayStatus } from './status'
 import {
   AGENTS_MAX_PAGES,
   AGENTS_PAGE,
@@ -286,7 +286,7 @@ export function useAgentStatus(
   const row = q.data?.find((a) => a.id === agent.id)
   const raw = row?.status ?? agent.status
   return {
-    display: displayStatus(raw, agent.isHarness),
+    display: displayStatus(raw, agent.isHarness, isExternal(row ?? agent)),
     raw,
     row,
     failed: q.isError,

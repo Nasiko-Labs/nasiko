@@ -4,7 +4,7 @@ import { Badge } from '@nasiko/ui/primitives/badge'
 import { Card } from '@nasiko/ui/primitives/card'
 import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { copy } from '../copy'
-import { displayStatus, isHarness } from '../status'
+import { displayStatus, isExternal, isHarness } from '../status'
 import { CARD_SKILLS } from '../tuning'
 import type { Agent } from '../types'
 import { AgentMark, StatusBadge } from './bits'
@@ -46,7 +46,10 @@ export const AgentCard = memo(function AgentCard({
           <div className="truncate font-mono text-xs text-muted-foreground">{agent.name}</div>
         </div>
         {harness ? null : (
-          <StatusBadge display={displayStatus(agent.status, false)} raw={agent.status} />
+          <StatusBadge
+            display={displayStatus(agent.status, false, isExternal(agent))}
+            raw={agent.status}
+          />
         )}
       </div>
       <p

@@ -334,9 +334,33 @@ fn stored_endpoint(row: &AgentRow) -> Result<Endpoint, ResolveError> {
 /// wake or park, so it is always reached at its stored URL. Its idle clock is still stamped, so
 /// `last_request_at` reads the same for every agent.
 async fn external_target(state: &AppState, row: &AgentRow) -> Result<Endpoint, ResolveError> {
-    let endpoint = stored_endpoint(row)?;
+    let mut endpoint = stored_endpoint(row)?;
+    if let Some(header) = external_credential_header(state, row.id).await? {
+        endpoint.base.headers.push(header);
+    }
     stamp_last_request(state, row.id).await;
     Ok(endpoint)
+}
+
+/// The credential an external agent's card asks callers for, as the header to send
+/// (`catalog/external_auth.rs`). Every forward path sends `ForwardTarget::headers`.
+async fn external_credential_header(
+    state: &AppState,
+    agent_id: Uuid,
+) -> Result<Option<(String, String)>, ResolveError> {
+    let stored: Option<(Option<serde_json::Value>, Option<String>)> =
+        sqlx::query_as("SELECT metadata->'auth', external_credential FROM agents WHERE id = $1")
+            .bind(agent_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((auth, credential)) = stored else {
+        return Ok(None);
+    };
+    Ok(crate::catalog::external_auth::outbound_header(
+        agent_id,
+        auth.as_ref(),
+        credential.as_deref(),
+    ))
 }
 
 /// How often at most a served request writes `last_request_at`; the reaper's park window allows

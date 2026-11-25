@@ -5,7 +5,7 @@ export const copy = {
   deploy: {
     title: 'Deploy an agent',
     description:
-      'Bring your agent as a zip, a GitHub repo or a published image, and Open Runtime gets it running.',
+      'Bring your agent as a zip, a GitHub repo or a published image and Open Runtime gets it running, or connect one that already runs elsewhere.',
     drop: "Drop your agent's .zip here, or",
     choose: 'Choose file',
     limit: 'up to 100 MB',
@@ -70,11 +70,13 @@ export const copy = {
     upload: 'Upload a zip',
     github: 'From GitHub',
     registry: 'From a registry',
+    external: 'External agent',
   },
   methodHints: {
     upload: "Your agent's folder as a .zip",
     github: 'Pick a repo; Open Runtime clones and builds it',
     registry: 'Import a published agent image',
+    external: 'Connect an A2A agent running elsewhere',
   },
   github: {
     notConfigured: 'GitHub isn’t set up on this Open Runtime server.',
@@ -113,6 +115,72 @@ export const copy = {
     needs: 'What your repo needs',
     needsNote: 'Open Runtime checks these after cloning.',
     shown: (n: number) => `Showing your ${n} most recently updated repositories.`,
+  },
+  external: {
+    url: 'Agent card or agent URL',
+    placeholder: 'https://agent.example.com',
+    hint: 'The URL of its agent card, or the agent’s own address: the card is then read from /.well-known/agent-card.json.',
+    check: 'Check agent',
+    checking: 'Reading its card…',
+    add: 'Add agent',
+    update: 'Update agent',
+    adding: 'Adding…',
+    another: 'Use another URL',
+    preview: 'The agent this card describes',
+    endpoint: 'Calls go to',
+    skills: (n: number) => (n === 1 ? '1 skill' : `${n} skills`),
+    already: (name: string) =>
+      `You already added this agent as ${name}. Adding it again refreshes its card and keeps its history.`,
+    notAnswering:
+      'Its endpoint did not answer just now. You can still add it; it stays out of routing until a Sync finds it answering.',
+    authNeeded: (header: string) =>
+      `It asks callers for a credential in the ${header} header. You can set it once the agent is added.`,
+    authUnsupported: (schemes: string) =>
+      `Its card asks for ${schemes}, which Open Runtime can’t send. Calls that need it will be refused by the agent.`,
+    added: (name: string) => `Added ${name}`,
+    updated: (name: string) => `Updated ${name}`,
+    openAgent: 'Open agent',
+    needs: 'What the agent needs',
+    items: [
+      'It speaks A2A (0.3 or 1.x) and serves an agent card.',
+      'Open Runtime can reach its address. A private address works only if your admin allowed them.',
+      'Open Runtime never deploys or restarts it: it keeps running where it runs.',
+      'Set the connection settings below on the agent, so its model calls, tools and traces show up here.',
+    ],
+    credential: {
+      title: 'Credential',
+      label: (header: string, kind: 'api_key' | 'bearer') =>
+        kind === 'bearer' ? 'Bearer token' : `API key (sent in ${header})`,
+      hint: 'Sent on every call Open Runtime makes to the agent. It is stored encrypted and never shown again.',
+      isSet: 'A credential is set. Saving a new one replaces it.',
+      notSet: 'No credential yet: calls go without one.',
+      save: 'Save credential',
+      remove: 'Remove credential',
+      saved: 'Credential saved',
+      removed: 'Credential removed',
+    },
+    connect: {
+      title: 'Connection settings',
+      intro:
+        'Set these on the agent so it uses Open Runtime’s model router, MCP tools and tracing. They carry new keys: copy them now, they are not shown again.',
+      show: 'Show connection settings',
+      again: 'Issue new settings',
+      loading: 'Issuing keys…',
+      copy: 'Copy as .env',
+      mcpNote:
+        'For MCP tools, the agent must forward the traceparent header it receives on its MCP requests (OpenTelemetry’s HTTP instrumentation does).',
+    },
+    sync: {
+      title: 'External agent',
+      cardUrl: 'Card',
+      moved: 'Moved? Its new URL',
+      movedHint: 'Leave empty to read the card again from where it was read last.',
+      button: 'Sync',
+      syncing: 'Syncing…',
+      done: 'Synced: the card is applied.',
+      doneChanged: 'Synced: the card changed and is applied.',
+      unreachable: 'Synced, but its endpoint did not answer: it stays out of routing.',
+    },
   },
   registry: {
     reference: 'Image reference',

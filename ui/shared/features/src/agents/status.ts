@@ -12,6 +12,8 @@ export type DisplayStatus =
   | 'stopped'
   | 'not-deployed'
   | 'harness'
+  | 'external'
+  | 'unreachable'
   | 'unknown'
 export type LifecycleAction = 'restart' | 'stop' | 'start'
 type BadgeTone = 'success' | 'info' | 'warning' | 'muted' | 'outline'
@@ -67,6 +69,18 @@ export const STATUS: Record<DisplayStatus, StatusInfo> = {
     actions: [],
     hint: 'Reported by the nasiko CLI; it never runs as a container.',
   },
+  external: {
+    label: 'Connected',
+    tone: 'success',
+    actions: [],
+    hint: 'Runs outside Open Runtime and answered when it was last added or synced. Open Runtime calls it at its own address.',
+  },
+  unreachable: {
+    label: 'Unreachable',
+    tone: 'warning',
+    actions: [],
+    hint: 'Runs outside Open Runtime and did not answer at its address, or its card was renamed. Sync it once it is back.',
+  },
   unknown: {
     label: 'Unknown',
     tone: 'muted',
@@ -113,8 +127,24 @@ export function isDiscovered(a: { metadata?: unknown }): boolean {
   return meta?.source === 'nasiko-cli-discovery'
 }
 
-export function displayStatus(raw: string | null | undefined, harness: boolean): DisplayStatus {
+/**
+ * An A2A agent that runs outside Open Runtime, added by its card's URL (`POST /api/agents/external`;
+ * catalog/external.rs). Open Runtime never deploys it, so it has no lifecycle actions.
+ */
+export function isExternal(a: { metadata?: unknown }): boolean {
+  const meta = a.metadata as { source?: unknown } | null | undefined
+  return meta?.source === 'external'
+}
+
+/** `external`: the row is an external agent ([`isExternal`]), whose `running` means it answered when last synced. */
+export function displayStatus(
+  raw: string | null | undefined,
+  harness: boolean,
+  external = false,
+): DisplayStatus {
   if (harness) return 'harness'
+  if (raw === 'unreachable') return 'unreachable'
+  if (external && raw === 'running') return 'external'
   switch (raw) {
     case 'running':
       return 'running'

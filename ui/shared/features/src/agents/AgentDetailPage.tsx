@@ -59,7 +59,7 @@ import { AgentMcpTab } from '@nasiko/features/mcp/components/AgentMcpTab'
 import { SharedMcpTab } from '@nasiko/features/mcp/components/SharedMcpTab'
 import { isUuid, type AgentView } from './normalize'
 import { DETAIL_TABS, type DetailTab } from './search'
-import { actionsFor, displayStatus, isDiscovered, isHarness } from './status'
+import { actionsFor, displayStatus, isDiscovered, isExternal, isHarness } from './status'
 import { shownStatus } from './watch'
 
 export function AgentDetailPage({ agentRef, tab }: { agentRef: string; tab?: string }) {
@@ -158,7 +158,7 @@ function ResolveByName({ name, tab }: { name: string; tab?: string }) {
             </Link>
             <span className="ml-2 font-mono text-xs text-muted-foreground">{a.id.slice(0, 8)}</span>
             <StatusBadge
-              display={displayStatus(a.status, isHarness(a))}
+              display={displayStatus(a.status, isHarness(a), isExternal(a))}
               raw={a.status}
               className="ml-2"
             />

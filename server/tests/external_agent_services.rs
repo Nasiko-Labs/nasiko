@@ -161,6 +161,17 @@ async fn turn(State(agent): State<ExternalAgent>, headers: HeaderMap) -> axum::r
     .await
     .unwrap();
 
+    // The agent's span joins the trace the request arrived in, as an instrumented server's does:
+    // the same trace id, parented to the caller's span (W3C `00-<trace>-<parent>-<flags>`).
+    let span_ids = traceparent.as_deref().and_then(|tp| {
+        let mut parts = tp.split('-').skip(1);
+        Some(otlp::Ids {
+            trace_id: hex::decode(parts.next()?).ok()?,
+            parent_span_id: hex::decode(parts.next()?).ok()?,
+            span_id: Uuid::new_v4().as_bytes()[..8].to_vec(),
+        })
+    });
+
     // The OTel SDK's OTLP/HTTP exporter: `{OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces`, protobuf,
     // with `OTEL_EXPORTER_OTLP_HEADERS`. The resource names the agent from `OTEL_SERVICE_NAME`,
     // and claims another agent's UUID, which the ingest must not let through.
@@ -180,6 +191,7 @@ async fn turn(State(agent): State<ExternalAgent>, headers: HeaderMap) -> axum::r
                 ("nasiko.agent.uuid", "00000000-0000-0000-0000-000000000000"),
             ],
             SPAN_NAME,
+            span_ids.as_ref(),
         ))
         .send()
         .await
@@ -247,13 +259,26 @@ mod otlp {
         kv
     }
 
-    /// `ExportTraceServiceRequest { ResourceSpans { Resource, ScopeSpans { Span { name } } } }`.
-    pub fn trace_request(resource: &[(&str, &str)], span_name: &str) -> Vec<u8> {
+    /// A span's place in a trace: its trace id, its own id and its parent's.
+    pub struct Ids {
+        pub trace_id: Vec<u8>,
+        pub span_id: Vec<u8>,
+        pub parent_span_id: Vec<u8>,
+    }
+
+    /// `ExportTraceServiceRequest { ResourceSpans { Resource, ScopeSpans { Span } } }`, the span
+    /// named `span_name` and, when given, placed in a trace.
+    pub fn trace_request(resource: &[(&str, &str)], span_name: &str, ids: Option<&Ids>) -> Vec<u8> {
         let mut res = Vec::new();
         for (k, v) in resource {
             field(&mut res, 1, &key_value(k, v));
         }
         let mut span = Vec::new();
+        if let Some(ids) = ids {
+            field(&mut span, 1, &ids.trace_id);
+            field(&mut span, 2, &ids.span_id);
+            field(&mut span, 4, &ids.parent_span_id);
+        }
         field(&mut span, 5, span_name.as_bytes());
         let mut scope = Vec::new();
         field(&mut scope, 2, &span);
@@ -563,6 +588,22 @@ async fn an_external_agent_uses_the_router_the_gateway_and_otel_with_the_connect
     let (billed_user, _) = billed.expect("the agent's LLM call is in trace_usage");
     assert_eq!(billed_user.to_string(), admin);
 
+    // One trace: the call Nasiko made to the agent, the agent's LLM call through the router and
+    // the agent's own span all carry the turn's trace id.
+    let traceparent = outcomes.traceparent.clone().unwrap();
+    let mut ids = traceparent.split('-').skip(1);
+    let (trace_id, caller_span) = (ids.next().unwrap(), ids.next().unwrap());
+    let billed_traces: Vec<String> =
+        sqlx::query_scalar("SELECT trace_id FROM trace_usage WHERE agent_id = $1::uuid")
+            .bind(&agent_id)
+            .fetch_all(&server.db)
+            .await
+            .unwrap();
+    assert!(
+        billed_traces.iter().any(|t| t == trace_id),
+        "the LLM call is billed under the turn's trace {trace_id}: {billed_traces:?}"
+    );
+
     // MCP gateway: the Nasiko tool is listed and its call reaches the connector.
     let tool = format!("{}__{MCP_TOOL}", connector_prefix(connector_id));
     assert!(outcomes.mcp_tools.contains(&tool), "{outcomes:?}");
@@ -596,9 +637,15 @@ async fn an_external_agent_uses_the_router_the_gateway_and_otel_with_the_connect
         !attrs.iter().any(|(_, v)| v.starts_with("00000000-")),
         "a claimed identity must not reach the collector: {attrs:?}"
     );
+    let contains = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+    assert!(contains(SPAN_NAME.as_bytes()));
     assert!(
-        body.windows(SPAN_NAME.len())
-            .any(|w| w == SPAN_NAME.as_bytes())
+        contains(&hex::decode(trace_id).unwrap()),
+        "the span reaches the collector in the turn's trace"
+    );
+    assert!(
+        contains(&hex::decode(caller_span).unwrap()),
+        "parented to the span that called the agent"
     );
 
     // SAFETY: as in `stub_provider`.
@@ -648,7 +695,7 @@ async fn otlp_and_connect_refusals_use_the_standard_error_body() {
             .client
             .post(server.url("/api/otlp/v1/traces"))
             .header("content-type", "application/x-protobuf")
-            .body(otlp::trace_request(&[], SPAN_NAME));
+            .body(otlp::trace_request(&[], SPAN_NAME, None));
         match token {
             Some(token) => rb.bearer_auth(token),
             None => rb,
@@ -727,5 +774,146 @@ async fn otlp_and_connect_refusals_use_the_standard_error_body() {
         (not_theirs.0, not_theirs.1.as_str()),
         (404, "agent_not_found")
     );
+    server.cleanup().await;
+}
+
+fn gzip(body: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn otlp_ingest_takes_json_and_gzip_and_refuses_an_oversized_body() {
+    const MAX: usize = 4096;
+    let (collector_url, collected) = stub_collector().await;
+    let server = common::TestServer::start_with(|config| {
+        config.coding_agent_otlp_endpoint = Some(collector_url.clone());
+        config.otlp_ingest_max_body_bytes = MAX;
+    })
+    .await;
+    let admin = init_admin(&server).await;
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (name, owner_id, url, status, workload_kind) \
+         VALUES ('json-exporter', $1::uuid, 'https://a.example.com', 'running', 'external') \
+         RETURNING id",
+    )
+    .bind(&admin)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let token = common::mint_gateway_token(&server.db, agent).await;
+    let export = |content_type: &str, gzipped: bool, body: Vec<u8>| {
+        let rb = server
+            .client
+            .post(server.url("/api/otlp/v1/traces"))
+            .bearer_auth(&token)
+            .header("content-type", content_type);
+        if gzipped {
+            rb.header("content-encoding", "gzip").body(gzip(&body))
+        } else {
+            rb.body(body)
+        }
+        .send()
+    };
+
+    // OTLP/JSON, gzip-compressed, claiming another service: stamped and forwarded as JSON.
+    let json_export = json!({"resourceSpans": [{
+        "resource": {"attributes": [
+            {"key": "service.name", "value": {"stringValue": "someone-else"}},
+            {"key": "deployment.environment", "value": {"stringValue": "prod"}},
+        ]},
+        "scopeSpans": [{"spans": [{
+            "traceId": "5b8efff798038103d269b633813fc60c",
+            "spanId": "eee19b7ec3c1b174",
+            "name": SPAN_NAME,
+        }]}],
+    }]});
+    let accepted = export(
+        "application/json",
+        true,
+        serde_json::to_vec(&json_export).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), 200);
+    let (content_type, body) = collected.lock().unwrap()[0].clone();
+    assert_eq!(content_type, "application/json");
+    let forwarded: Value = serde_json::from_slice(&body).expect("forwarded inflated");
+    let attrs: HashMap<String, String> = forwarded["resourceSpans"][0]["resource"]["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["key"].as_str().unwrap().to_owned(),
+                a["value"]["stringValue"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(attrs["service.name"], "json-exporter");
+    assert_eq!(attrs["nasiko.agent.uuid"], agent.to_string());
+    assert_eq!(
+        attrs["deployment.environment"], "prod",
+        "other attributes pass"
+    );
+    assert_eq!(
+        forwarded["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"],
+        "5b8efff798038103d269b633813fc60c"
+    );
+
+    // Over the limit as sent, and over the limit once inflated: both refused, nothing forwarded.
+    let big = otlp::trace_request(&[], &"x".repeat(MAX), None);
+    let too_big = refusal(
+        export("application/x-protobuf", false, big.clone())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((too_big.0, too_big.1.as_str()), (413, "payload_too_large"));
+    assert!(gzip(&big).len() < MAX, "small on the wire");
+    let inflates = refusal(export("application/x-protobuf", true, big).await.unwrap()).await;
+    assert_eq!(
+        (inflates.0, inflates.1.as_str()),
+        (413, "payload_too_large")
+    );
+
+    // Neither protobuf nor JSON, and an encoding the exporters do not use.
+    let text = refusal(
+        export("text/plain", false, b"spans".to_vec())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((text.0, text.1.as_str()), (415, "unsupported_media_type"));
+    let brotli = refusal(
+        server
+            .client
+            .post(server.url("/api/otlp/v1/traces"))
+            .bearer_auth(&token)
+            .header("content-type", "application/x-protobuf")
+            .header("content-encoding", "br")
+            .body(vec![1, 2, 3])
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((brotli.0, brotli.1.as_str()), (415, "unsupported_encoding"));
+    let metrics = refusal(
+        server
+            .client
+            .post(server.url("/api/otlp/v1/metrics"))
+            .bearer_auth(&token)
+            .header("content-type", "application/x-protobuf")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((metrics.0, metrics.1.as_str()), (404, "unknown_signal"));
+    assert_eq!(collected.lock().unwrap().len(), 1);
     server.cleanup().await;
 }

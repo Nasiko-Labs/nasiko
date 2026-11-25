@@ -2,7 +2,7 @@
 //! card or of the agent itself.
 //!
 //! `POST /api/agents/external` fetches the card, finds the agent's endpoint in it, and upserts the
-//! agent as `workload_kind = 'external'`, `status = 'running'`. Nasiko never deploys these agents;
+//! agent as `workload_kind = 'external'`. Nasiko never deploys these agents;
 //! the resolver (`agent_resolver.rs`) sends their requests to the stored endpoint, so routing,
 //! direct dispatch, MAF and the agent proxy reach them like any running agent.
 //!
@@ -10,7 +10,11 @@
 //! names, canonicalised and hashed into `metadata->>'endpoint_key'`, so a card URL and a base URL
 //! for the same agent land on the same row, and registering it again keeps its id, tokens and
 //! history. A new card name at the same endpoint is a new agent; any other card change updates
-//! the row (`metadata->>'card_hash'` records which card was applied).
+//! the row (`metadata->>'card_hash'` records which card was applied). Registering under a new
+//! name marks the owner's old agent at that endpoint `unreachable`, with the reason.
+//!
+//! **Reachability.** The endpoint is probed when the agent is registered or synced
+//! (`external_sync.rs`): `running` when it answers, `unreachable` (not routable) when it does not.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -30,6 +34,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::discovered::candidate_names;
+use super::external_auth::{AuthScheme, CardAuth, card_auth};
 use crate::agent_resolver::EXTERNAL_KIND;
 use crate::agents::utils::apply_agent_card;
 use crate::auth::Claims;
@@ -47,6 +52,8 @@ const WELL_KNOWN_CARD_PATHS: [&str; 2] =
 const INVALID_CARD: &str = "invalid_card";
 /// Hex characters of the endpoint hash kept as the identity key.
 const ENDPOINT_KEY_CHARS: usize = 16;
+/// The status of an external agent Nasiko cannot reach (OSS migration `0118`).
+pub(crate) const UNREACHABLE: &str = "unreachable";
 
 /// Fetches cards. Redirects are not followed: the address check covers only the host it was
 /// given, so a redirect could otherwise lead the server to a private address.
@@ -71,26 +78,40 @@ pub(crate) struct RegisterExternalRequest {
     dry_run: bool,
 }
 
-/// `{ "data": RegisterExternalResponse }`, the standard envelope.
+/// `{ "data": ExternalAgentResponse }`, the standard envelope.
 #[derive(Debug, Serialize, ToSchema)]
-pub(crate) struct RegisterExternalEnvelope {
-    data: RegisterExternalResponse,
+pub(crate) struct ExternalAgentEnvelope {
+    data: ExternalAgentResponse,
 }
 
+/// An external agent as registration and sync leave it.
 #[derive(Debug, Serialize, ToSchema)]
-pub(crate) struct RegisterExternalResponse {
+pub(crate) struct ExternalAgentResponse {
     /// The agent's id; on a dry run, the existing agent's id, or `null` for a new one.
-    agent_id: Option<Uuid>,
+    pub(super) agent_id: Option<Uuid>,
     /// The catalog name; `null` on a dry run for a new agent.
-    name: Option<String>,
+    pub(super) name: Option<String>,
     /// Whether this call added the agent.
-    created: bool,
+    pub(super) created: bool,
+    /// `running` when the endpoint answered, `unreachable` when it did not (routing skips it
+    /// until a sync finds it answering).
+    pub(super) status: &'static str,
     /// The A2A endpoint Nasiko calls, as found in the card.
-    endpoint: String,
+    pub(super) endpoint: String,
     /// Where the card was read from.
-    card_url: String,
+    pub(super) card_url: String,
+    /// Whether the card differs from the one applied before (always `false` for a new agent).
+    pub(super) card_changed: bool,
+    /// The scheme the card asks callers to authenticate with, when Nasiko can send it; set its
+    /// value with `PUT /api/agents/{id}/credential`.
+    pub(super) auth: Option<AuthScheme>,
+    /// Schemes the card declares that Nasiko cannot send (OAuth 2, OpenID Connect, mutual TLS, a
+    /// key outside a header). Empty when there are none.
+    pub(super) auth_unsupported: Vec<String>,
+    /// Whether a credential is stored for the agent.
+    pub(super) credential_set: bool,
     /// The card as the agent serves it.
-    card: serde_json::Value,
+    pub(super) card: serde_json::Value,
 }
 
 #[utoipa::path(
@@ -99,9 +120,9 @@ pub(crate) struct RegisterExternalResponse {
     tag = "catalog",
     request_body = RegisterExternalRequest,
     responses(
-        (status = 201, description = "External agent added", body = RegisterExternalEnvelope),
-        (status = 200, description = "Already registered (card refreshed), or a dry run", body = RegisterExternalEnvelope),
-        (status = 400, description = "`invalid_url`, `private_address` or `invalid_card` (no usable name or endpoint)"),
+        (status = 201, description = "External agent added", body = ExternalAgentEnvelope),
+        (status = 200, description = "Already registered (card refreshed), or a dry run", body = ExternalAgentEnvelope),
+        (status = 400, description = "`invalid_url`, `private_address`, `invalid_card` (no usable name or endpoint) or `unsupported_protocol`"),
         (status = 409, description = "`name_unavailable`: no free catalog name for the agent"),
         (status = 422, description = "`invalid_body`: the request is not the expected JSON"),
         (status = 502, description = "`card_unreachable`: no card could be read from the URL"),
@@ -133,72 +154,265 @@ pub(crate) async fn register_external_agent(
     }
 }
 
+/// A card read from an agent, checked, with what Nasiko derives from it.
+pub(super) struct ReadCard {
+    pub(super) card_url: Url,
+    pub(super) card: serde_json::Value,
+    pub(super) card_name: String,
+    pub(super) endpoint: Url,
+    pub(super) auth: CardAuth,
+}
+
+impl ReadCard {
+    /// What `agents.metadata` records about the card (merged into the row's metadata).
+    pub(super) fn metadata(&self, status_reason: Option<&str>) -> serde_json::Value {
+        let auth = match &self.auth {
+            CardAuth::Supported(scheme) => serde_json::to_value(scheme).unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
+        serde_json::json!({
+            "source": "external",
+            "card_name": self.card_name,
+            "endpoint_key": endpoint_key(&self.endpoint),
+            "card_url": self.card_url.as_str(),
+            "card_hash": card_hash(&self.card),
+            "auth": auth,
+            "status_reason": status_reason,
+        })
+    }
+
+    pub(super) fn response(
+        self,
+        agent: Option<(Uuid, String)>,
+        created: bool,
+        reachable: bool,
+        card_changed: bool,
+        credential_set: bool,
+    ) -> ExternalAgentResponse {
+        let (auth, auth_unsupported) = match self.auth {
+            CardAuth::Supported(scheme) => (Some(scheme), Vec::new()),
+            CardAuth::Unsupported(names) => (None, names),
+            CardAuth::None => (None, Vec::new()),
+        };
+        let (agent_id, name) = agent.unzip();
+        ExternalAgentResponse {
+            agent_id,
+            name,
+            created,
+            status: status_for(reachable),
+            endpoint: canonical(&self.endpoint),
+            card_url: self.card_url.to_string(),
+            card_changed,
+            auth,
+            auth_unsupported,
+            credential_set,
+            card: self.card,
+        }
+    }
+}
+
+/// Reads and checks the card at `given` (a card URL or the agent's base URL): its address and the
+/// endpoint's are public (unless the server allows private ones), it has a name and an endpoint,
+/// and it speaks an A2A version Nasiko does.
+pub(super) async fn read_card(state: &AppState, given: &Url) -> Result<ReadCard, Refusal> {
+    check_address(state, given).await?;
+    let (card_url, card) = fetch_card(given).await?;
+    let card_name = card_name(&card)?;
+    check_protocol(&card)?;
+    let endpoint = card_endpoint(&card, &card_url)?;
+    check_address(state, &endpoint).await?;
+    let auth = card_auth(&card);
+    Ok(ReadCard {
+        card_url,
+        card,
+        card_name,
+        endpoint,
+        auth,
+    })
+}
+
+pub(super) fn status_for(reachable: bool) -> &'static str {
+    if reachable { "running" } else { UNREACHABLE }
+}
+
 async fn register(
     state: &AppState,
     owner_id: Uuid,
     body: &RegisterExternalRequest,
-) -> Result<(StatusCode, RegisterExternalResponse), Refusal> {
+) -> Result<(StatusCode, ExternalAgentResponse), Refusal> {
     let given = parse_http_url(body.url.trim(), "invalid_url")?;
-    check_address(state, &given).await?;
-    let (card_url, card) = fetch_card(&given).await?;
-    let card_name = card_name(&card)?;
-    let endpoint = card_endpoint(&card, &card_url)?;
-    check_address(state, &endpoint).await?;
+    let read = read_card(state, &given).await?;
     let identity = Identity {
         owner_id,
-        endpoint_key: endpoint_key(&endpoint),
-        card_name,
+        endpoint_key: endpoint_key(&read.endpoint),
+        card_name: read.card_name.clone(),
     };
-
     let existing = find(&state.db, &identity).await.map_err(db_error)?;
-    let (agent_id, name, created) = if body.dry_run {
-        match existing {
-            Some((id, name)) => (Some(id), Some(name), false),
-            None => (None, None, false),
-        }
-    } else {
-        let (id, name, created) = upsert(state, &identity, &endpoint, &card_url, &card, existing)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| {
-                Refusal::new(
-                    StatusCode::CONFLICT,
-                    "name_unavailable",
-                    format!("no free catalog name for agent '{}'", identity.card_name),
-                )
-            })?;
-        // Card fields go through the same path as a deployed agent's card. A failure is logged
-        // there and leaves the previous card, which registering again retries.
-        apply_agent_card(&state.db, id, &card).await;
-        (Some(id), Some(name), created)
-    };
+    let hash = card_hash(&read.card);
+    let card_changed = existing
+        .as_ref()
+        .is_some_and(|found| found.card_hash.as_deref() != Some(hash.as_str()));
 
-    let status = if created {
+    if body.dry_run {
+        let credential_set = existing.as_ref().is_some_and(|f| f.credential_set);
+        let agent = existing.map(|found| (found.id, found.name));
+        let reachable = agent.is_none() || probe(&read.endpoint).await;
+        return Ok((
+            StatusCode::OK,
+            read.response(agent, false, reachable, card_changed, credential_set),
+        ));
+    }
+
+    let reachable = probe(&read.endpoint).await;
+    let metadata = read.metadata(None);
+    let status = status_for(reachable);
+    let saved = upsert(
+        state,
+        &identity,
+        &read.endpoint,
+        &metadata,
+        status,
+        existing,
+    )
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| {
+        Refusal::new(
+            StatusCode::CONFLICT,
+            "name_unavailable",
+            format!("no free catalog name for agent '{}'", identity.card_name),
+        )
+    })?;
+    if saved.created {
+        mark_renamed(&state.db, &identity, saved.id)
+            .await
+            .map_err(db_error)?;
+    }
+    // Card fields go through the same path as a deployed agent's card. A failure is logged
+    // there and leaves the previous card, which registering again retries.
+    apply_agent_card(&state.db, saved.id, &read.card).await;
+
+    let http_status = if saved.created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
     Ok((
-        status,
-        RegisterExternalResponse {
-            agent_id,
-            name,
-            created,
-            endpoint: canonical(&endpoint),
-            card_url: card_url.to_string(),
-            card,
-        },
+        http_status,
+        read.response(
+            Some((saved.id, saved.name)),
+            saved.created,
+            reachable,
+            card_changed,
+            saved.credential_set,
+        ),
     ))
 }
 
-fn db_error(error: sqlx::Error) -> Refusal {
+/// Whether the agent's endpoint answers at all. Any HTTP response counts (an A2A endpoint may
+/// well answer a `GET` with `405`, or `401` without a credential); only no answer does not.
+/// Redirects are not followed, for the reason [`CARD_CLIENT`] gives.
+pub(super) async fn probe(endpoint: &Url) -> bool {
+    match CARD_CLIENT.get(endpoint.clone()).send().await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::info!(error = %error.without_url(), %endpoint, "external agent: endpoint did not answer");
+            false
+        }
+    }
+}
+
+/// The A2A versions Nasiko speaks: 0.3.x and 1.x. A card that names versions, none of them one of
+/// these, is refused; a card that names none is taken as speaking one.
+fn check_protocol(card: &serde_json::Value) -> Result<(), Refusal> {
+    let interfaces = card
+        .get("supportedInterfaces")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten();
+    let versions: Vec<&str> = std::iter::once(card)
+        .chain(interfaces)
+        .filter_map(|v| v.get("protocolVersion").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    let spoken = |v: &&str| v.starts_with("0.3") || v.starts_with("1.") || *v == "1";
+    if versions.is_empty() || versions.iter().any(spoken) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        StatusCode::BAD_REQUEST,
+        "unsupported_protocol",
+        format!(
+            "the card speaks A2A {}; Nasiko speaks 0.3.x and 1.x",
+            versions.join(", ")
+        ),
+    ))
+}
+
+// ─── Ownership ───────────────────────────────────────────────────────────────
+
+/// An external agent as the owner-only routes (`connect`, `sync`, `credential`) read it.
+#[derive(sqlx::FromRow)]
+pub(super) struct OwnedExternal {
+    pub(super) id: Uuid,
+    pub(super) owner_id: Uuid,
+    pub(super) name: String,
+    pub(super) workload_kind: String,
+    pub(super) version: Option<String>,
+    pub(super) metadata: serde_json::Value,
+}
+
+pub(super) fn agent_not_found() -> Refusal {
+    Refusal::new(StatusCode::NOT_FOUND, "agent_not_found", "agent not found")
+}
+
+/// The agent `raw_id` names, for its owner or a superuser. A bad id, a deleted agent and someone
+/// else's agent are the same `404`, so these routes do not reveal which agents exist; an agent
+/// that is not external is `409 not_external`.
+pub(super) async fn owned_external_agent(
+    state: &AppState,
+    claims: &Claims,
+    raw_id: &str,
+) -> Result<OwnedExternal, Refusal> {
+    let caller = claims.user_uuid().map_err(|_| {
+        Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "a user session is required",
+        )
+    })?;
+    let id: Uuid = raw_id.parse().map_err(|_| agent_not_found())?;
+    let agent: OwnedExternal = sqlx::query_as(
+        "SELECT id, owner_id, name, workload_kind, version, metadata \
+         FROM agents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(agent_not_found)?;
+    if agent.owner_id != caller && !claims.is_superuser {
+        return Err(agent_not_found());
+    }
+    if agent.workload_kind != EXTERNAL_KIND {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "not_external",
+            "this route is for external agents; a deployed agent is managed through its deploy",
+        ));
+    }
+    Ok(agent)
+}
+
+pub(super) fn db_error(error: sqlx::Error) -> Refusal {
     Refusal::internal("external agent registration: database error", error)
 }
 
 // ─── URLs ────────────────────────────────────────────────────────────────────
 
 /// `raw` as an http(s) URL with a host; refused with `code` otherwise.
-fn parse_http_url(raw: &str, code: &'static str) -> Result<Url, Refusal> {
+pub(super) fn parse_http_url(raw: &str, code: &'static str) -> Result<Url, Refusal> {
     let url = Url::parse(raw)
         .map_err(|e| Refusal::new(StatusCode::BAD_REQUEST, code, format!("invalid url: {e}")))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -248,12 +462,12 @@ fn origin(url: &Url) -> String {
     format!("{}://{host}{port}", url.scheme())
 }
 
-fn endpoint_key(endpoint: &Url) -> String {
+pub(super) fn endpoint_key(endpoint: &Url) -> String {
     let digest = hex::encode(Sha256::digest(canonical(endpoint).as_bytes()));
     digest[..ENDPOINT_KEY_CHARS].to_owned()
 }
 
-fn card_hash(card: &serde_json::Value) -> String {
+pub(super) fn card_hash(card: &serde_json::Value) -> String {
     hex::encode(Sha256::digest(sorted_keys(card).to_string().as_bytes()))
 }
 
@@ -397,15 +611,26 @@ fn card_endpoint(card: &serde_json::Value, card_url: &Url) -> Result<Url, Refusa
 
 // ─── Catalog ─────────────────────────────────────────────────────────────────
 
-struct Identity {
-    owner_id: Uuid,
-    endpoint_key: String,
-    card_name: String,
+pub(super) struct Identity {
+    pub(super) owner_id: Uuid,
+    pub(super) endpoint_key: String,
+    pub(super) card_name: String,
 }
 
-async fn find(db: &sqlx::PgPool, identity: &Identity) -> sqlx::Result<Option<(Uuid, String)>> {
+#[derive(sqlx::FromRow)]
+pub(super) struct Found {
+    pub(super) id: Uuid,
+    pub(super) name: String,
+    card_hash: Option<String>,
+    credential_set: bool,
+}
+
+/// The owner's live external agent with this identity.
+pub(super) async fn find(db: &sqlx::PgPool, identity: &Identity) -> sqlx::Result<Option<Found>> {
     sqlx::query_as(
-        "SELECT id, name FROM agents \
+        "SELECT id, name, metadata->>'card_hash' AS card_hash, \
+                external_credential IS NOT NULL AS credential_set \
+         FROM agents \
          WHERE owner_id = $1 AND workload_kind = $2 AND deleted_at IS NULL \
            AND metadata->>'endpoint_key' = $3 AND metadata->>'card_name' = $4",
     )
@@ -417,33 +642,38 @@ async fn find(db: &sqlx::PgPool, identity: &Identity) -> sqlx::Result<Option<(Uu
     .await
 }
 
-/// The agent's id, catalog name and whether it was added. `None` when every candidate name is
-/// taken. A known agent is pointed at the endpoint again and marked running.
+struct Saved {
+    id: Uuid,
+    name: String,
+    created: bool,
+    credential_set: bool,
+}
+
+/// The saved agent. `None` when every candidate name is taken. A known agent is pointed at the
+/// endpoint again with the card's metadata and the probe's status.
 async fn upsert(
     state: &AppState,
     identity: &Identity,
     endpoint: &Url,
-    card_url: &Url,
-    card: &serde_json::Value,
-    existing: Option<(Uuid, String)>,
-) -> sqlx::Result<Option<(Uuid, String, bool)>> {
-    let metadata = serde_json::json!({
-        "source": "external",
-        "card_name": identity.card_name,
-        "endpoint_key": identity.endpoint_key,
-        "card_url": card_url.as_str(),
-        "card_hash": card_hash(card),
-    });
-    if let Some((id, name)) = existing {
-        refresh(&state.db, id, endpoint, &metadata).await?;
-        return Ok(Some((id, name, false)));
+    metadata: &serde_json::Value,
+    status: &str,
+    existing: Option<Found>,
+) -> sqlx::Result<Option<Saved>> {
+    if let Some(found) = existing {
+        let credential_set = refresh(&state.db, found.id, endpoint, metadata, status).await?;
+        return Ok(Some(Saved {
+            id: found.id,
+            name: found.name,
+            created: false,
+            credential_set,
+        }));
     }
     let host = endpoint.host_str().unwrap_or_default();
     for name in candidate_names(&identity.card_name, host, None, false) {
         let inserted: Option<(Uuid, String)> = sqlx::query_as(
             "INSERT INTO agents (name, display_name, owner_id, url, status, workload_kind, \
                                  tags, metadata) \
-             VALUES ($1, $2, $3, $4, 'running', $5, $6, $7) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT DO NOTHING \
              RETURNING id, name",
         )
@@ -451,39 +681,81 @@ async fn upsert(
         .bind(&identity.card_name)
         .bind(identity.owner_id)
         .bind(origin(endpoint))
+        .bind(status)
         .bind(EXTERNAL_KIND)
         .bind(vec!["external", "a2a"])
-        .bind(&metadata)
+        .bind(metadata)
         .fetch_optional(&state.db)
         .await?;
         if let Some((id, name)) = inserted {
-            return Ok(Some((id, name, true)));
+            return Ok(Some(Saved {
+                id,
+                name,
+                created: true,
+                credential_set: false,
+            }));
         }
     }
     // A concurrent registration of the same agent took the identity first: that row is this one.
     match find(&state.db, identity).await? {
-        Some((id, name)) => {
-            refresh(&state.db, id, endpoint, &metadata).await?;
-            Ok(Some((id, name, false)))
+        Some(found) => {
+            let credential_set = refresh(&state.db, found.id, endpoint, metadata, status).await?;
+            Ok(Some(Saved {
+                id: found.id,
+                name: found.name,
+                created: false,
+                credential_set,
+            }))
         }
         None => Ok(None),
     }
 }
 
-async fn refresh(
+/// Points the agent at `endpoint` with the card's metadata and `status`. Returns whether a
+/// credential is stored for it.
+pub(super) async fn refresh(
     db: &sqlx::PgPool,
     id: Uuid,
     endpoint: &Url,
     metadata: &serde_json::Value,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE agents SET url = $2, status = 'running', metadata = metadata || $3, \
+    status: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "UPDATE agents SET url = $2, status = $3, metadata = metadata || $4, \
                 updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 \
+         RETURNING external_credential IS NOT NULL",
     )
     .bind(id)
     .bind(origin(endpoint))
+    .bind(status)
     .bind(metadata)
+    .fetch_one(db)
+    .await
+}
+
+/// The status reason left on an agent whose endpoint now serves a card with another name.
+pub(super) const RENAMED_REASON: &str =
+    "the card at this endpoint now has another name; that is a new agent: register it";
+
+/// A card renamed at the same endpoint is a new agent (`new_id`); the owner's agents still holding
+/// the old name there are marked `unreachable`, saying why, and routing stops offering them.
+async fn mark_renamed(db: &sqlx::PgPool, identity: &Identity, new_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE agents SET status = $5, \
+                metadata = metadata || jsonb_build_object('status_reason', $6::text), \
+                updated_at = now() \
+         WHERE owner_id = $1 AND workload_kind = $2 AND deleted_at IS NULL \
+           AND metadata->>'endpoint_key' = $3 AND id <> $4 \
+           AND metadata->>'card_name' IS DISTINCT FROM $7",
+    )
+    .bind(identity.owner_id)
+    .bind(EXTERNAL_KIND)
+    .bind(&identity.endpoint_key)
+    .bind(new_id)
+    .bind(UNREACHABLE)
+    .bind(RENAMED_REASON)
+    .bind(&identity.card_name)
     .execute(db)
     .await
     .map(|_| ())
@@ -566,6 +838,24 @@ mod tests {
         assert!(card_name(&json!({"url": "https://a.example.com"})).is_err());
         assert!(card_name(&json!({"name": "  "})).is_err());
         assert!(card_endpoint(&json!({"name": "a"}), &url("https://a.example.com")).is_err());
+    }
+
+    #[test]
+    fn only_a2a_0_3_and_1_x_cards_are_accepted() {
+        assert!(check_protocol(&json!({"protocolVersion": "0.3.0"})).is_ok());
+        assert!(
+            check_protocol(&json!({"supportedInterfaces": [{"protocolVersion": "1.0"}]})).is_ok()
+        );
+        assert!(check_protocol(&json!({"name": "no version named"})).is_ok());
+        assert!(
+            check_protocol(&json!({
+                "protocolVersion": "0.2.5",
+                "supportedInterfaces": [{"protocolVersion": "1.0"}],
+            }))
+            .is_ok()
+        );
+        let refused = check_protocol(&json!({"protocolVersion": "0.2.5"})).unwrap_err();
+        assert_eq!(refused.code, "unsupported_protocol");
     }
 
     #[test]

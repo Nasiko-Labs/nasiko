@@ -25,7 +25,7 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::agent_resolver::EXTERNAL_KIND;
+use super::external::owned_external_agent;
 use crate::agents::deploy_env::server_public_base;
 use crate::auth::Claims;
 use crate::refusal::{Refusal, data};
@@ -76,59 +76,19 @@ pub(crate) async fn connect_external_agent(
     claims: Claims,
     Path(agent_id): Path<String>,
 ) -> Response {
-    let Ok(agent_id) = agent_id.parse::<Uuid>() else {
-        return not_found().into_response();
-    };
-    match connect(&state, &claims, agent_id).await {
+    match connect(&state, &claims, &agent_id).await {
         Ok(response) => data(StatusCode::OK, response),
         Err(refusal) => refusal.into_response(),
     }
 }
 
-fn not_found() -> Refusal {
-    Refusal::new(StatusCode::NOT_FOUND, "agent_not_found", "agent not found")
-}
-
-#[derive(sqlx::FromRow)]
-struct AgentRow {
-    owner_id: Uuid,
-    name: String,
-    workload_kind: String,
-    version: Option<String>,
-}
-
 async fn connect(
     state: &AppState,
     claims: &Claims,
-    agent_id: Uuid,
+    raw_id: &str,
 ) -> Result<ConnectResponse, Refusal> {
-    let caller = claims.user_uuid().map_err(|_| {
-        Refusal::new(
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-            "a user session is required",
-        )
-    })?;
-    let agent: AgentRow = sqlx::query_as(
-        "SELECT owner_id, name, workload_kind, version FROM agents \
-         WHERE id = $1 AND deleted_at IS NULL",
-    )
-    .bind(agent_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(not_found)?;
-    if agent.owner_id != caller && !claims.is_superuser {
-        return Err(not_found());
-    }
-    if agent.workload_kind != EXTERNAL_KIND {
-        return Err(Refusal::new(
-            StatusCode::CONFLICT,
-            "not_external",
-            "only an external agent is connected this way; a deployed agent gets its \
-             environment at deploy",
-        ));
-    }
+    let agent = owned_external_agent(state, claims, raw_id).await?;
+    let agent_id = agent.id;
     let gateway_url = state
         .config
         .mcp_gateway_public_url
