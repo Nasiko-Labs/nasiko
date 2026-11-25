@@ -4,6 +4,7 @@
 //! which deliberately does not distinguish a malformed payload from an incompressible one. The
 //! caller is always [`crate::compress`], which owns the invariants.
 
+mod ci;
 mod code;
 mod diff;
 mod json;

@@ -1,8 +1,12 @@
 //! Keeps the head, the tail, and everything that went wrong. Drops the INFO/DEBUG middle.
 //!
 //! A log reaches a model because something in it failed, so severity is the retention signal —
-//! never position alone.
+//! never position alone. In a CI log that includes the failures build and test tools print
+//! without a level, and the end of each failing step ([`super::ci`]).
 
+use std::borrow::Cow;
+
+use super::ci;
 use crate::marker;
 use crate::policy::Policy;
 
@@ -12,23 +16,33 @@ pub(super) fn compress(input: &str, policy: &Policy<'_>) -> Option<String> {
     if lines.len() <= head + tail + 1 {
         return None;
     }
+    let visible: Vec<Cow<'_, str>> = lines.iter().map(|l| ci::visible(l)).collect();
+    let severe: Vec<bool> = lines
+        .iter()
+        .zip(&visible)
+        .map(|(l, v)| is_severe(l, v))
+        .collect();
 
     let mut keep = vec![false; lines.len()];
-    for (i, line) in lines.iter().enumerate() {
-        keep[i] = i < head || i >= lines.len() - tail || is_severe(line) || is_stack_frame(line);
+    for (i, v) in visible.iter().enumerate() {
+        keep[i] = i < head || i >= lines.len() - tail || severe[i] || is_stack_frame(v);
     }
 
     // A stack trace is only useful attached to the line that raised it.
     for i in 0..lines.len() {
-        if keep[i] && is_severe(lines[i]) {
-            for follower in lines.iter().enumerate().skip(i + 1) {
-                let (j, line) = follower;
-                if !is_stack_frame(line) {
+        if keep[i] && severe[i] {
+            for (j, v) in visible.iter().enumerate().skip(i + 1) {
+                if !is_stack_frame(v) {
                     break;
                 }
                 keep[j] = true;
             }
         }
+    }
+
+    // What explains a failed CI step is mostly the step's own output, with no error word.
+    for step in ci::failing_steps(&visible, policy.level.log_failing_step_lines()) {
+        keep[step].iter_mut().for_each(|k| *k = true);
     }
 
     Some(render(input, &lines, &keep, policy))
@@ -63,10 +77,13 @@ pub(super) fn render(input: &str, lines: &[&str], keep: &[bool], policy: &Policy
     out
 }
 
-fn is_severe(line: &str) -> bool {
-    // A traceback header is the failure it is about to narrate; the frames that follow it must
-    // stay attached to it, and it carries no level word of its own.
-    crate::levels::is_severe(line) || starts_with_traceback(line)
+/// `line` and its [`ci::visible`] text. A traceback header is the failure it is about to
+/// narrate; the frames that follow it must stay attached to it, and it carries no level word of
+/// its own. Nor does a build or test tool's failure line.
+fn is_severe(line: &str, visible: &str) -> bool {
+    crate::levels::is_severe(line)
+        || starts_with_traceback(visible)
+        || ci::is_failure(visible.trim())
 }
 
 fn starts_with_traceback(line: &str) -> bool {
@@ -225,5 +242,80 @@ mod tests {
             .map(|i| format!("2026-01-01T00:00:00Z INFO naïve · café · {i}\n"))
             .collect();
         assert!(compress(&input, &policy()).is_some());
+    }
+
+    fn conservative() -> Policy<'static> {
+        Policy {
+            level: Level::Conservative,
+            ..policy()
+        }
+    }
+
+    /// A GitHub Actions job: setup noise, then a failing step whose cause has no log level.
+    fn gha_failure() -> String {
+        let ts = "2026-04-22T16:11:57.0015965Z";
+        let mut s = String::new();
+        for i in 0..600 {
+            s.push_str(&format!("{ts} Downloading package {i}\n"));
+        }
+        s.push_str(&format!(
+            "{ts} ##[group]Run cargo test\n{ts} cargo test\n{ts} ##[endgroup]\n"
+        ));
+        for i in 0..200 {
+            s.push_str(&format!("{ts}    Compiling crate{i} v0.1.0\n"));
+        }
+        s.push_str(&format!(
+            "{ts} error[E0308]: mismatched types\n{ts}   --> src/lib.rs:5:5\n\
+             {ts} expected `u32`, found `&str`\n{ts} at run (/work/x.js:9:1)\n"
+        ));
+        for i in 0..100 {
+            s.push_str(&format!("{ts} note {i}\n"));
+        }
+        s.push_str(&format!(
+            "{ts} ##[error]Process completed with exit code 101.\n"
+        ));
+        for i in 0..50 {
+            s.push_str(&format!("{ts} Post job cleanup {i}\n"));
+        }
+        s
+    }
+
+    #[test]
+    fn a_ci_failure_without_a_log_level_survives() {
+        let out = compress(&gha_failure(), &conservative()).unwrap();
+        // The compiler error, its location and the plain-text detail in the failing step.
+        for kept in [
+            "error[E0308]: mismatched types",
+            "--> src/lib.rs:5:5",
+            "expected `u32`, found `&str`",
+            "##[error]Process completed with exit code 101.",
+            "Run cargo test",
+        ] {
+            assert!(out.contains(kept), "{kept}");
+        }
+        // Setup noise before the step and cleanup after it still go.
+        assert!(!out.contains("Downloading package 300"));
+        assert!(!out.contains("Post job cleanup 20"));
+    }
+
+    #[test]
+    fn a_step_longer_than_the_window_keeps_its_end() {
+        // At the aggressive level a failing step keeps 100 lines above its exit marker.
+        let p = Policy {
+            level: Level::Aggressive,
+            ..policy()
+        };
+        let out = compress(&gha_failure(), &p).unwrap();
+        assert!(out.contains("note 99") && out.contains("error[E0308]"));
+        assert!(!out.contains("Compiling crate150 "));
+    }
+
+    #[test]
+    fn a_service_log_without_ci_markers_is_compressed_as_before() {
+        // No exit markers and no build-tool failures: only the level rule and head/tail apply.
+        let input = noisy(&[100, 250], 400);
+        let out = compress(&input, &conservative()).unwrap();
+        let kept: Vec<&str> = out.lines().filter(|l| !l.contains("elided")).collect();
+        assert_eq!(kept.len(), 10 + 10 + 2);
     }
 }

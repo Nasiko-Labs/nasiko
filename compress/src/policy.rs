@@ -47,6 +47,17 @@ impl Level {
         }
     }
 
+    /// Lines kept at the end of each failing CI step, above the runner's exit marker (or the
+    /// whole step when it is shorter). The output that explains a CI failure ends a median 85
+    /// (Travis) to 289 (GitHub Actions) lines above the marker.
+    pub(crate) const fn log_failing_step_lines(self) -> usize {
+        match self {
+            Level::Conservative => 400,
+            Level::Balanced => 200,
+            Level::Aggressive => 100,
+        }
+    }
+
     /// Elements kept at the head and tail of a homogeneous JSON array.
     pub(crate) const fn json_array_head_tail(self) -> (usize, usize) {
         match self {
