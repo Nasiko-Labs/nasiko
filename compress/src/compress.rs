@@ -14,6 +14,9 @@ use crate::text;
 const CEILING_HEAD_CHARS: usize = 2000;
 const CEILING_TAIL_CHARS: usize = 1000;
 
+/// Bytes of an input over `max_input_bytes` that detection reads to tell whether it is a log.
+const LOG_PREFIX_BYTES: usize = 64 * 1024;
+
 /// Detect `input`'s shape and compress it.
 ///
 /// Infallible: anything that cannot be compressed — malformed input, a type with no compressor,
@@ -29,8 +32,12 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
     }
 
     // Bounded time, checked before detection: the Json rule needs a full parse, and a huge
-    // malformed blob must not pay for one before any ceiling applies.
-    if input.len() > policy.max_input_bytes {
+    // malformed blob must not pay for one before any ceiling applies. A log is the exception: a
+    // CI job or a service's output passes 1 MiB easily, and head and tail alone drop the failure
+    // in its middle. Detection on a bounded prefix tells a log, and the log compressor is one
+    // linear pass, so a log up to `max_log_bytes` is compressed whole.
+    let over_ceiling = input.len() > policy.max_input_bytes;
+    if over_ceiling && !(input.len() <= policy.max_log_bytes && log_prefix(input)) {
         return match text::head_tail(
             input,
             CEILING_HEAD_CHARS,
@@ -48,7 +55,11 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
         };
     }
 
-    let kind = detect(input);
+    let kind = if over_ceiling {
+        ContentType::Log
+    } else {
+        detect(input)
+    };
 
     // The size floor exists because a marker costs about what eliding a small payload saves.
     // JSON is the exception: below the floor it is still rewritten, but only losslessly (no
@@ -82,6 +93,13 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
         }
         _ => Compressed::unchanged(input, kind),
     }
+}
+
+/// Whether `input`'s first [`LOG_PREFIX_BYTES`], cut at a line end, are detected as a log.
+fn log_prefix(input: &str) -> bool {
+    let head = text::take_bytes(input, LOG_PREFIX_BYTES);
+    let head = head.rfind('\n').and_then(|i| head.get(..i)).unwrap_or(head);
+    detect(head) == ContentType::Log
 }
 
 #[cfg(test)]
@@ -259,6 +277,72 @@ mod tests {
         let prose = "word ".repeat(2000);
         let out = compress(&prose, &enabled());
         assert_eq!(out.content_type(), ContentType::Prose);
+        assert!(!out.is_changed());
+    }
+
+    fn service_log(lines: usize) -> String {
+        (0..lines)
+            .map(|i| {
+                if i == lines / 2 {
+                    format!("2026-01-01T00:00:00Z ERROR disk full on node {i}\n")
+                } else {
+                    format!("2026-01-01T00:00:00Z INFO handled request {i} for a client\n")
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_log_over_the_ceiling_is_compressed_whole() {
+        let log = service_log(40_000);
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            ..enabled()
+        };
+        assert!(log.len() > policy.max_input_bytes);
+        let out = compress(&log, &policy);
+        assert_eq!(out.content_type(), ContentType::Log);
+        // The failure in the middle survives, which head and tail alone would drop.
+        assert!(out.text().contains("ERROR disk full on node 20000"));
+        assert!(out.compressed_bytes() < log.len() / 10);
+    }
+
+    #[test]
+    fn a_log_over_the_second_ceiling_gets_head_and_tail() {
+        let log = service_log(40_000);
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            max_log_bytes: 2 << 20,
+            ..enabled()
+        };
+        assert!(log.len() > policy.max_log_bytes);
+        let out = compress(&log, &policy);
+        assert_eq!(out.content_type(), ContentType::Prose);
+        assert!(!out.text().contains("disk full"));
+    }
+
+    #[test]
+    fn anything_else_over_the_ceiling_still_gets_head_and_tail() {
+        // A huge JSON payload: its prefix is not a log, and it is never parsed whole.
+        let json = format!(r#"{{"items":[{}]}}"#, "1,".repeat(1_000_000));
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            ..enabled()
+        };
+        let out = compress(&json, &policy);
+        assert_eq!(out.content_type(), ContentType::Prose);
+        assert!(out.compressed_bytes() < 16_384);
+    }
+
+    #[test]
+    fn a_log_over_the_ceiling_is_left_alone_when_logs_are_masked_off() {
+        let log = service_log(40_000);
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            types: TypeMask::from_labels("json").unwrap(),
+            ..enabled()
+        };
+        let out = compress(&log, &policy);
         assert!(!out.is_changed());
     }
 }

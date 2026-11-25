@@ -118,7 +118,13 @@ pub struct Policy<'r> {
 
     /// Above this, head/tail truncate without detection or parsing. Checked *before* detection,
     /// because the Json rule requires a full parse and a huge malformed blob must not pay for one.
+    /// A log is the exception, up to `max_log_bytes`: see that field.
     pub max_input_bytes: usize,
+
+    /// Logs up to this size are compressed whole even above `max_input_bytes`. Whether an input
+    /// that large is a log is decided on its first 64 KiB, with no full parse, and the log
+    /// compressor is one linear pass; head and tail alone would drop the failure in the middle.
+    pub max_log_bytes: usize,
 
     pub types: TypeMask,
     pub level: Level,
@@ -138,6 +144,7 @@ impl Default for Policy<'_> {
             enabled: false,
             min_bytes: 2048,
             max_input_bytes: 1 << 20,
+            max_log_bytes: 16 << 20,
             types: TypeMask::DEFAULT,
             level: Level::Conservative,
             dry_run: false,

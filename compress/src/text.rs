@@ -13,6 +13,15 @@ pub(crate) fn take_chars(s: &str, n: usize) -> &str {
     }
 }
 
+/// At most the first `n` bytes, cut back to a char boundary.
+pub(crate) fn take_bytes(s: &str, n: usize) -> &str {
+    let mut end = n.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
+}
+
 /// Split a line-number prefix off a line of an agent's file view: `00012| ` (OpenCode),
 /// `    12\t` (`cat -n`), `    12→` (Claude Code). Returns `(prefix, rest)`, or `None` when the
 /// line carries no such prefix. Bare `12: x` is deliberately not a prefix — prose and grep output

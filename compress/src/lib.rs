@@ -14,7 +14,9 @@
 //! * **Idempotent** — input already carrying an elision marker is returned unchanged.
 //! * **UTF-8 safe** — all truncation goes through [`text`], the only module permitted to slice.
 //! * **Deterministic** — pure string processing. No clock, no RNG, no I/O, no model call.
-//! * **Bounded** — input above [`Policy::max_input_bytes`] is head/tail truncated unparsed.
+//! * **Bounded** — input above [`Policy::max_input_bytes`] is head/tail truncated unparsed,
+//!   unless its first 64 KiB read as a log and it is within [`Policy::max_log_bytes`]: a log is
+//!   compressed whole, in one linear pass.
 //!
 //! # Config
 //!
