@@ -41,8 +41,28 @@ pub(super) fn compress(input: &str, policy: &Policy<'_>) -> Option<String> {
     }
 
     // What explains a failed CI step is mostly the step's own output, with no error word.
-    for step in ci::failing_steps(&visible, policy.level.log_failing_step_lines()) {
+    let markers: Vec<bool> = lines.iter().map(|l| ci::is_marker_line(l)).collect();
+    let travis = lines
+        .iter()
+        .zip(&markers)
+        .any(|(l, m)| *m && l.contains("travis_"));
+    for step in ci::failing_steps(&visible, travis, policy.level.log_failing_step_lines()) {
         keep[step].iter_mut().for_each(|k| *k = true);
+    }
+
+    // In a CI log, a failure line opens its detail (a stack trace behind sbt's `[info]`, a
+    // test's last lines of output), so a few lines around each are kept too.
+    if markers.iter().filter(|m| **m).nth(2).is_some() {
+        let (before, after) = policy.level.ci_failure_context();
+        let n = lines.len();
+        for (i, v) in visible.iter().enumerate() {
+            let t = v.trim();
+            if ci::is_failure(t) || ci::is_failure_in_ci_log(t) {
+                let lo = i.saturating_sub(before);
+                let hi = (i + after).min(n - 1);
+                keep[lo..=hi].iter_mut().for_each(|k| *k = true);
+            }
+        }
     }
 
     Some(render(input, &lines, &keep, policy))
@@ -317,5 +337,28 @@ mod tests {
         let out = compress(&input, &conservative()).unwrap();
         let kept: Vec<&str> = out.lines().filter(|l| !l.contains("elided")).collect();
         assert_eq!(kept.len(), 10 + 10 + 2);
+    }
+
+    #[test]
+    fn a_failure_in_a_ci_log_keeps_its_detail() {
+        let body = |prefix: &str| {
+            let mut s = String::from(prefix);
+            for i in 0..300 {
+                s.push_str(&format!("[info] - test {i} passed\n"));
+            }
+            s.push_str("[info] - streams *** FAILED ***\n[info]   TimeoutException: 30.seconds\n");
+            s.push_str("[info]   detail line one\n");
+            for i in 300..600 {
+                s.push_str(&format!("[info] - test {i} passed\n"));
+            }
+            s
+        };
+        let travis = "travis_fold:start:a\r\x1b[0K\ntravis_time:start:b\r\x1b[0K\n\
+                      travis_fold:end:a\r\x1b[0K\nDone. Your build exited with 1.\n";
+        let out = compress(&body(travis), &conservative()).unwrap();
+        assert!(out.contains("*** FAILED ***") && out.contains("detail line one"));
+        // The same lines outside a CI log: none of them is a failure line there.
+        let out = compress(&body(""), &conservative()).unwrap();
+        assert!(!out.contains("detail line one"));
     }
 }

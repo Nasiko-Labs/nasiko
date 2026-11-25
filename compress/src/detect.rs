@@ -13,6 +13,11 @@ pub fn detect(text: &str) -> ContentType {
     if is_json(trimmed) {
         return ContentType::Json;
     }
+    // A CI job's log: its lines carry no level or timestamp, so the log rule below misses it,
+    // and its output passes for prose, search results, a diff or test output.
+    if crate::compressors::ci::is_ci_log(trimmed) {
+        return ContentType::Log;
+    }
     if is_diff(trimmed) {
         return ContentType::Diff;
     }

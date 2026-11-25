@@ -58,6 +58,15 @@ impl Level {
         }
     }
 
+    /// Lines kept before and after each failure line in a CI log: the detail a failure opens.
+    pub(crate) const fn ci_failure_context(self) -> (usize, usize) {
+        match self {
+            Level::Conservative => (3, 20),
+            Level::Balanced => (2, 10),
+            Level::Aggressive => (1, 5),
+        }
+    }
+
     /// Elements kept at the head and tail of a homogeneous JSON array.
     pub(crate) const fn json_array_head_tail(self) -> (usize, usize) {
         match self {

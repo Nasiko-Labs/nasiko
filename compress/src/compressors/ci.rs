@@ -16,8 +16,43 @@ use std::ops::RangeInclusive;
 /// rule matches on this, since a runner's prefix or a colour code hides the start of the line.
 pub(super) fn visible(line: &str) -> Cow<'_, str> {
     let line = line.trim_end_matches('\r');
-    let line = line.rsplit('\r').next().unwrap_or(line);
-    let line = strip_gha_timestamp(line);
+    clean(line.rsplit('\r').next().unwrap_or(line))
+}
+
+/// Markers CI runners write into a log: Travis's folds and timers, GitHub Actions' groups and
+/// annotations, GitLab's sections.
+const MARKERS: [&str; 7] = [
+    "travis_fold:",
+    "travis_time:",
+    "##[group]",
+    "##[endgroup]",
+    "##[error]",
+    "section_start:",
+    "section_end:",
+];
+
+/// Whether `line` carries a runner marker at the start of one of its `\r` segments. Not on
+/// [`visible`]: Travis writes `travis_time:end:…\r\x1b[0K`, so its last segment is empty.
+pub(crate) fn is_marker_line(line: &str) -> bool {
+    if !line.contains("travis_") && !line.contains("##[") && !line.contains("section_") {
+        return false;
+    }
+    line.split('\r').any(|seg| {
+        let seg = clean(seg);
+        let t = seg.trim_start();
+        MARKERS.iter().any(|m| t.starts_with(m))
+    })
+}
+
+/// Whether `text` is a CI job's log: three lines with runner markers. A document that mentions
+/// `travis_fold:` or quotes one marker line doesn't count.
+pub(crate) fn is_ci_log(text: &str) -> bool {
+    text.lines().filter(|l| is_marker_line(l)).nth(2).is_some()
+}
+
+/// `seg` without the GitHub Actions timestamp and ANSI escapes.
+fn clean(seg: &str) -> Cow<'_, str> {
+    let line = strip_gha_timestamp(seg);
     if !line.contains('\x1b') {
         return Cow::Borrowed(line);
     }
@@ -185,6 +220,41 @@ pub(super) fn is_failure(t: &str) -> bool {
     compiler_error(t)
 }
 
+/// Failure lines too common in other logs to keep everywhere, kept in a CI log ([`is_ci_log`]):
+/// ScalaTest's `*** FAILED ***`, an exception's first line (`RuntimeException: …`,
+/// `com.x.TimeoutException: 30.seconds`), Travis's `The command "git clone …" failed. Retrying`,
+/// and a line that ends by saying something failed (`Running the tests in 'x.R' failed.`).
+/// `t` is a [`visible`] line with its indentation trimmed. Lines like these open a failure's
+/// detail, so the compressor also keeps a few lines around each.
+pub(super) fn is_failure_in_ci_log(t: &str) -> bool {
+    // sbt and Maven prefix every line with its level: `[info] - test *** FAILED ***`.
+    let t = ["[info] ", "[error] ", "[warn] ", "[INFO] ", "[ERROR] "]
+        .iter()
+        .find_map(|p| t.strip_prefix(p))
+        .unwrap_or(t)
+        .trim_start();
+    if t.contains("*** FAILED ***") || t.contains("FAILURES!") {
+        return true;
+    }
+    if t.starts_with("The command \"") && t.contains("\" failed") {
+        return true;
+    }
+    let lower_end = t.trim_end_matches(['.', '!', ':', ' ']);
+    if lower_end.ends_with(" failed") || lower_end.ends_with(" FAILED") {
+        return true;
+    }
+    // `Name: message` or a bare `Name`, where the name is a (dotted) identifier ending in
+    // Exception or Error.
+    let name = t.split([':', ' ']).next().unwrap_or("");
+    !name.is_empty()
+        && (name.ends_with("Exception") || name.ends_with("Error"))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$' | '\\'))
+        && t.get(name.len()..)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
 /// `1) suite name`: mocha's and PHPUnit's numbered failures.
 fn numbered_failure(t: &str) -> bool {
     let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -253,7 +323,11 @@ fn exit_marker(t: &str) -> Option<&str> {
 /// Travis wraps a multi-line command in its exit line (`The command "case $X in` … `" exited
 /// with 1.`), so the marker ends where the quote closes. And a Travis log that never reaches its
 /// closing `Done. Your build exited with N.` was cut off mid-step: its end is a failing step's.
-pub(super) fn failing_steps(visible: &[Cow<'_, str>], tail: usize) -> Vec<RangeInclusive<usize>> {
+pub(super) fn failing_steps(
+    visible: &[Cow<'_, str>],
+    travis: bool,
+    tail: usize,
+) -> Vec<RangeInclusive<usize>> {
     let mut ends: Vec<(usize, Option<&str>)> = Vec::new();
     let mut i = 0;
     while i < visible.len() {
@@ -273,9 +347,6 @@ pub(super) fn failing_steps(visible: &[Cow<'_, str>], tail: usize) -> Vec<RangeI
         }
         i += 1;
     }
-    let travis = visible
-        .iter()
-        .any(|l| l.contains("travis_time:") || l.contains("travis_fold:"));
     if travis
         && !visible
             .iter()
@@ -373,32 +444,40 @@ mod tests {
         s.lines().map(visible).collect()
     }
 
+    /// `failing_steps` as the log compressor calls it.
+    fn steps(log: &str, tail: usize) -> Vec<RangeInclusive<usize>> {
+        let travis = log
+            .lines()
+            .any(|l| is_marker_line(l) && l.contains("travis_"));
+        failing_steps(&vis(log), travis, tail)
+    }
+
     #[test]
     fn a_travis_step_runs_from_its_command_to_its_exit_line() {
         let log = "$ setup\nok\n$ make test\nout 1\nout 2\nThe command \"make test\" exited with 2.\ndone";
-        assert_eq!(failing_steps(&vis(log), 100), vec![2..=5]);
+        assert_eq!(steps(log, 100), vec![2..=5]);
         // A step longer than the tail keeps only its last lines.
-        assert_eq!(failing_steps(&vis(log), 2), vec![3..=5]);
+        assert_eq!(steps(log, 2), vec![3..=5]);
         // A passing step keeps nothing.
         let ok = "$ make test\nout\nThe command \"make test\" exited with 0.";
-        assert!(failing_steps(&vis(ok), 100).is_empty());
+        assert!(steps(ok, 100).is_empty());
     }
 
     #[test]
     fn a_wrapped_travis_command_ends_where_its_quote_closes() {
         let log = "$ case \"$B\" in\nboom\nThe command \"case \"$B\" in\n  x) make;;\nesac\n\" exited with 1.\nDone. Your build exited with 1.";
-        assert_eq!(failing_steps(&vis(log), 100), vec![0..=5]);
+        assert_eq!(steps(log, 100), vec![0..=5]);
     }
 
     #[test]
     fn a_cut_off_travis_log_ends_in_a_failing_step() {
         let log = "travis_fold:start:install\n$ make lint\nlint 1\nlint 2";
-        assert_eq!(failing_steps(&vis(log), 100), vec![1..=3]);
+        assert_eq!(steps(log, 100), vec![1..=3]);
         // One that reached its closing line is complete.
         let done = format!("{log}\nDone. Your build exited with 0.");
-        assert!(failing_steps(&vis(&done), 100).is_empty());
+        assert!(steps(&done, 100).is_empty());
         // Without Travis markers, an ending is just an ending.
-        assert!(failing_steps(&vis("$ make lint\nlint 1\nlint 2"), 100).is_empty());
+        assert!(steps("$ make lint\nlint 1\nlint 2", 100).is_empty());
     }
 
     #[test]
@@ -406,6 +485,43 @@ mod tests {
         let log = "2026-01-01T00:00:00.1Z ##[group]Run make\n2026-01-01T00:00:00.1Z make\n\
                    2026-01-01T00:00:00.1Z ##[endgroup]\n2026-01-01T00:00:00.1Z boom\n\
                    2026-01-01T00:00:00.1Z ##[error]Process completed with exit code 2.";
-        assert_eq!(failing_steps(&vis(log), 100), vec![0..=4]);
+        assert_eq!(steps(log, 100), vec![0..=4]);
+    }
+
+    #[test]
+    fn ci_logs_are_told_by_runner_markers() {
+        let travis = "travis_fold:start:git\r\x1b[0K$ git clone x\ntravis_time:end:1:start=1\r\x1b[0K\n\
+                      travis_fold:end:git\r\x1b[0K\nrest";
+        assert!(is_ci_log(travis));
+        let gha = "2026-01-01T00:00:00.1Z ##[group]Run make\n2026-01-01T00:00:00.1Z ##[endgroup]\n\
+                   2026-01-01T00:00:00.1Z ##[error]Process completed with exit code 2.";
+        assert!(is_ci_log(gha));
+        // A doc that mentions markers, even on a line of their own once or twice, is not a log.
+        let doc =
+            "Travis writes `travis_fold:start:x` lines.\ntravis_fold:start:x\n##[group]Run\nprose";
+        assert!(!is_ci_log(doc));
+    }
+
+    #[test]
+    fn failure_lines_kept_only_in_ci_logs() {
+        for t in [
+            "[info] - http/2 client *** FAILED ***",
+            "RuntimeException: Undefined property: CI_DB_mysql_driver::$_is_unbuffered",
+            "[info]   com.twitter.util.TimeoutException: 30.seconds",
+            "The command \"eval git clone x\" failed. Retrying, 2 of 3.",
+            "Running the tests in 'tests/test-all.R' failed.",
+            "FAILURES!",
+            "AssertionError",
+        ] {
+            assert!(is_failure_in_ci_log(t), "{t}");
+        }
+        for t in [
+            "Compiling serde v1.0.0",
+            "ErrorHandling is configured",
+            "The command \"make\" exited with 0.",
+            "see MyError in the docs",
+        ] {
+            assert!(!is_failure_in_ci_log(t), "{t}");
+        }
     }
 }
