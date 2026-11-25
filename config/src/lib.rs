@@ -888,7 +888,9 @@ impl Config {
             tiering_enabled,
             tiering_interval_secs,
             cold_path: env_or("NASIKO_COLD_PATH", "./data/cold"),
-            openai_api_key: std::env::var("OPENAI_API_KEY").ok(),
+            // Blank is no key: an install with no platform key writes "" so the
+            // Secret's earlier value is overwritten, not kept.
+            openai_api_key: nonempty_env("OPENAI_API_KEY"),
             openai_base_url: std::env::var("OPENAI_BASE_URL").ok(),
             openai_model: task_model("OPENAI_MODEL"),
             agent_platform_key_fallback: env_bool("AGENT_PLATFORM_KEY_FALLBACK", true),
