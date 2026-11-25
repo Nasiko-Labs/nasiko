@@ -199,6 +199,7 @@ failure.
 | `GET /api/sessions/{id}` | Read your session | `200` | `404` `session_not_found` |
 | `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session (owner or superuser) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
 | `POST /api/sessions/{id}/suspend` | Suspend its sandbox | `204`, or `202` while another suspend is finishing | `404`, `409` `session_busy`, `502` `sandbox_error`, `500` |
+| `GET /api/sessions/{id}/tools/{tool_id}/diff` | Git's diff against `HEAD` in the running sandbox: of `?path=` (and `&old_path=` for a move), or of every changed file without it. `{tool_id, files}` | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
 
 Creating a session, and starting each turn on one, first asks the server's session admission
 (`SessionAdmission`, `server/src/sessions/admission.rs`), before anything is written for either.
@@ -218,6 +219,12 @@ sandbox starts.
 
 Suspend answers `204` when there is nothing to do (no sandbox, or already parked). It answers
 `409` while a turn is using the session; a turn that starts during the suspend wins.
+
+During a turn, every edit, delete or move that finishes is followed by `git diff HEAD` of its files
+in the sandbox, and the turn's stream sends a `changes` event: the files that now differ from `HEAD`
+(`op`, `added` / `removed`, hunks) and the paths that no longer do. A client merges them by `path` into
+its "Changes" panel, one entry per file however often it was edited. Nothing is stored; after a
+reload the route above gives the same view while the sandbox runs.
 
 Delete answers `409` while a turn (or a suspend) holds the session; a running turn is never
 killed, so suspend first. The sandbox is released on a best-effort basis (a failure is logged

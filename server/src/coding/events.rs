@@ -63,6 +63,9 @@ pub enum EventBody {
     Tool(Box<ToolEvent>),
     Approval(ApprovalEvent),
     Mode(ModeEvent),
+    /// The turn's changed files, as git sees them against `HEAD` after each edit; a client
+    /// merges them by `path` into its "Changes" panel.
+    Changes(ChangesEvent),
     /// A fact about the turn or the session (a call's own risks go in its `tool` event).
     Warning {
         code: String,
@@ -86,6 +89,7 @@ impl EventBody {
             Self::Tool(_) => "tool",
             Self::Approval(_) => "approval",
             Self::Mode(_) => "mode",
+            Self::Changes(_) => "changes",
             Self::Warning { .. } => "warning",
             Self::Error { .. } => "error",
         }
@@ -291,13 +295,22 @@ impl ApprovalWarning {
     }
 }
 
+/// What changed in the "Changes" panel: `files` replace the entries with the same `path` (or are
+/// new), and the files in `removed` no longer differ from `HEAD`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChangesEvent {
+    pub files: Vec<FileDiff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
 /// Something the stream wants read from the session's workspace before it can say more about a
 /// tool call. [`sse`](super::sse) does the reading and hands the answer back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileWork {
     /// Read these files to make the call's diff exact ([`EventStream::upgraded`]).
     Read { tool_id: String, paths: Vec<String> },
-    /// Take git's diff of these paths: the call finished without a diff of its own
+    /// Take git's diff of these paths against `HEAD`: an edit finished
     /// ([`EventStream::git_diffed`]).
     GitDiff { tool_id: String, paths: Vec<String> },
 }
@@ -378,6 +391,8 @@ pub struct EventStream {
     tail: String,
     /// Reads waiting for [`Self::take_work`].
     work: Vec<FileWork>,
+    /// The "Changes" panel: each file the turn's edits left differing from `HEAD`, by git's path.
+    changes: std::collections::BTreeMap<String, FileDiff>,
 }
 
 impl EventStream {
@@ -390,6 +405,7 @@ impl EventStream {
             tools: HashMap::new(),
             tail: String::new(),
             work: Vec::new(),
+            changes: std::collections::BTreeMap::new(),
         }
     }
 
@@ -577,16 +593,88 @@ impl EventStream {
         Some(self.tool_event(tool))
     }
 
-    /// Git's diff of a [`FileWork::GitDiff`]: the change as applied, as a block when it shows
-    /// something the call's `args` don't; with no repository, a note saying so.
-    pub fn git_diffed(&mut self, tool_id: &str, diff: GitDiff) -> Option<Event> {
-        let record = self.tools.get_mut(tool_id)?;
-        let block = match diff {
+    /// Git's diff of a [`FileWork::GitDiff`] of `paths`: the "Changes" panel's entries for those
+    /// files, and, for a call that came without a diff of its own, the change as a block on the
+    /// call (or, with no repository, a note saying why there is none).
+    pub fn git_diffed(&mut self, tool_id: &str, paths: &[String], diff: GitDiff) -> Vec<Event> {
+        let files = match &diff {
             GitDiff::Patch { patch, truncated } => {
-                let mut files = args::parse_patch(&patch);
-                if truncated && let Some(last) = files.last_mut() {
+                let mut files = args::parse_patch(patch);
+                if *truncated && let Some(last) = files.last_mut() {
                     last.truncated = Some(true);
                 }
+                Some(files)
+            }
+            GitDiff::NoRepo | GitDiff::Unavailable => None,
+        };
+        let mut out = Vec::new();
+        if let Some(files) = &files
+            && let Some(changes) = self.update_changes(paths, files)
+        {
+            out.push(self.event(EventBody::Changes(changes)));
+        }
+        out.extend(self.git_block(tool_id, files, &diff));
+        out
+    }
+
+    /// Fold git's `files` for `paths` into the panel: each replaces its entry, a moved file's old
+    /// entry goes, and a path git no longer shows (reverted, or created then deleted) leaves.
+    /// `None` when the panel didn't change.
+    fn update_changes(&mut self, paths: &[String], files: &[FileDiff]) -> Option<ChangesEvent> {
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        let mut forget = |changes: &mut std::collections::BTreeMap<String, FileDiff>,
+                          gone: &str| {
+            let keys: Vec<String> = changes
+                .keys()
+                .filter(|k| same_path(k, gone))
+                .cloned()
+                .collect();
+            for key in keys {
+                changes.remove(&key);
+                removed.push(key);
+            }
+        };
+        for file in files {
+            if let Some(old) = &file.old_path {
+                forget(&mut self.changes, old);
+            }
+            if self.changes.get(&file.path) != Some(file) {
+                self.changes.insert(file.path.clone(), file.clone());
+                changed.push(file.clone());
+            }
+        }
+        for path in paths {
+            let shown = files.iter().any(|f| {
+                same_path(&f.path, path)
+                    || f.old_path.as_deref().is_some_and(|o| same_path(o, path))
+            });
+            if !shown {
+                forget(&mut self.changes, path);
+            }
+        }
+        removed.retain(|r| !changed.iter().any(|f| &f.path == r));
+        (!changed.is_empty() || !removed.is_empty()).then_some(ChangesEvent {
+            files: changed,
+            removed,
+        })
+    }
+
+    /// The block a call without a diff of its own gets from git: the change, when it shows
+    /// something the call's `args` don't; with no repository, a note saying so. A call that sent
+    /// its own diff already shows it, and git's view is in the panel.
+    fn git_block(
+        &mut self,
+        tool_id: &str,
+        files: Option<Vec<FileDiff>>,
+        diff: &GitDiff,
+    ) -> Option<Event> {
+        let record = self.tools.get_mut(tool_id)?;
+        if !record.proposed.is_empty() {
+            return None;
+        }
+        let block = match (files, diff) {
+            (Some(files), _) => {
                 let shown = match record.sent_args.as_ref() {
                     Some(ArgsView::Diff(view)) => same_change(&view.files, &files),
                     _ => false,
@@ -596,11 +684,11 @@ impl EventStream {
                 }
                 Block::Diff { files }
             }
-            GitDiff::NoRepo if record.sent_blocks.is_empty() => Block::Raw {
+            (None, GitDiff::NoRepo) if record.sent_blocks.is_empty() => Block::Raw {
                 output: None,
                 note: Some("No git repo, so no diff could be built.".to_owned()),
             },
-            GitDiff::NoRepo | GitDiff::Unavailable => return None,
+            (None, _) => return None,
         };
         if record.sent_blocks.contains(&block) {
             return None;
@@ -740,13 +828,10 @@ impl EventStream {
             }
             record.status = Some(status);
             tool.status = Some(status);
-            // An edit that finished without the agent's own diff: git shows what it changed.
+            // An edit finished: git shows what it changed, for the "Changes" panel (and as the
+            // call's diff when it sent none).
             let edits = matches!(record.acp_kind.as_deref(), Some("edit" | "delete" | "move"));
-            if status == ToolStatus::Completed
-                && edits
-                && record.proposed.is_empty()
-                && !record.git_asked
-            {
+            if status == ToolStatus::Completed && edits && !record.git_asked {
                 let paths = touched(record);
                 if !paths.is_empty() {
                     record.git_asked = true;
@@ -843,14 +928,18 @@ fn same_change(shown: &[FileDiff], applied: &[FileDiff]) -> bool {
             .map(|l| (l.t, l.s.clone()))
             .collect()
     };
-    let same_path =
-        |a: &str, b: &str| a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"));
     shown.len() == applied.len()
         && applied.iter().all(|g| {
             shown
                 .iter()
                 .any(|s| same_path(&s.path, &g.path) && changes(s) == changes(g))
         })
+}
+
+/// Whether two names of a file are the same file. Git names paths from the workspace root, a
+/// view may name them absolutely, so a path matches one it ends.
+fn same_path(a: &str, b: &str) -> bool {
+    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
 }
 
 /// The tool call an approval question is about.
@@ -1320,5 +1409,203 @@ mod tests {
             ("agent_incompatible", false)
         );
         assert!(error_code(&AcpError::Cancelled("budget".into())).1);
+    }
+
+    /// git's diff of `path` against `HEAD`: `old` lines replaced by `new` ones (a new file when
+    /// `old` is empty, a deleted one when `new` is).
+    fn patch(path: &str, old: &[&str], new: &[&str]) -> String {
+        let (from, header) = match (old.is_empty(), new.is_empty()) {
+            (true, _) => ("/dev/null".to_owned(), "new file mode 100644\n"),
+            (_, true) => (format!("a/{path}"), "deleted file mode 100644\n"),
+            _ => (format!("a/{path}"), ""),
+        };
+        let to = if new.is_empty() {
+            "/dev/null".to_owned()
+        } else {
+            format!("b/{path}")
+        };
+        let mut p = format!(
+            "diff --git a/{path} b/{path}\n{header}--- {from}\n+++ {to}\n@@ -{},{} +{},{} @@\n",
+            usize::from(!old.is_empty()),
+            old.len(),
+            usize::from(!new.is_empty()),
+            new.len()
+        );
+        for l in old {
+            p.push_str(&format!("-{l}\n"));
+        }
+        for l in new {
+            p.push_str(&format!("+{l}\n"));
+        }
+        p
+    }
+
+    /// An edit of `path` that ran, and git's diff of it afterwards: the events that diff produced.
+    fn edited(s: &mut EventStream, id: &str, path: &str, diff: &str) -> Vec<serde_json::Value> {
+        s.tool_call(
+            &ToolCall::new(id.to_owned(), format!("Edit {path}"))
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::Pending)
+                .locations(vec![ToolCallLocation::new(format!("/workspace/{path}"))]),
+        );
+        s.tool_update(&update(id, |f| f.status = Some(ToolCallStatus::Completed)));
+        let work = s.take_work();
+        let Some(FileWork::GitDiff { paths, .. }) = work.last() else {
+            panic!("a finished edit asks git: {work:?}");
+        };
+        let paths = paths.clone();
+        s.git_diffed(
+            id,
+            &paths,
+            GitDiff::Patch {
+                patch: diff.to_owned(),
+                truncated: false,
+            },
+        )
+        .iter()
+        .map(json)
+        .collect()
+    }
+
+    fn changes(events: &[serde_json::Value]) -> serde_json::Value {
+        events
+            .iter()
+            .find(|e| e["event"] == "changes")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    fn panel(s: &EventStream) -> Vec<(String, FileOp, usize, usize)> {
+        s.changes
+            .values()
+            .map(|f| (f.path.clone(), f.op, f.added, f.removed))
+            .collect()
+    }
+
+    use super::args::FileOp;
+
+    #[test]
+    fn each_edited_file_joins_the_changes_panel_once() {
+        let mut s = stream();
+        for (i, file) in ["a.rs", "b.rs", "c.rs"].into_iter().enumerate() {
+            let events = edited(
+                &mut s,
+                &format!("t{i}"),
+                file,
+                &patch(file, &["old"], &["new"]),
+            );
+            let c = changes(&events);
+            assert_eq!(
+                c["files"].as_array().unwrap().len(),
+                1,
+                "only what changed is sent"
+            );
+            assert_eq!(c["files"][0]["path"], file);
+            assert_eq!(c["files"][0]["op"], "modify");
+            assert_eq!(c["files"][0]["hunks"][0]["lines"][1]["s"], "new");
+            assert_eq!(s.changes.len(), i + 1);
+        }
+    }
+
+    #[test]
+    fn a_file_edited_again_replaces_its_entry() {
+        let mut s = stream();
+        edited(&mut s, "t1", "a.rs", &patch("a.rs", &["one"], &["two"]));
+        let events = edited(
+            &mut s,
+            "t2",
+            "a.rs",
+            &patch("a.rs", &["one", "x"], &["two", "y"]),
+        );
+        assert_eq!(changes(&events)["files"][0]["added"], 2);
+        assert_eq!(panel(&s), [("a.rs".to_owned(), FileOp::Modify, 2, 2)]);
+    }
+
+    #[test]
+    fn new_and_deleted_files_show_as_such() {
+        let mut s = stream();
+        edited(&mut s, "t1", "new.rs", &patch("new.rs", &[], &["fresh"]));
+        edited(&mut s, "t2", "gone.rs", &patch("gone.rs", &["a", "b"], &[]));
+        assert_eq!(
+            panel(&s),
+            [
+                ("gone.rs".to_owned(), FileOp::Delete, 0, 2),
+                ("new.rs".to_owned(), FileOp::Add, 1, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_created_then_removed_leaves_the_panel() {
+        let mut s = stream();
+        edited(&mut s, "t1", "tmp.rs", &patch("tmp.rs", &[], &["x"]));
+        let events = edited(&mut s, "t2", "tmp.rs", "");
+        assert_eq!(changes(&events)["removed"], serde_json::json!(["tmp.rs"]));
+        assert!(s.changes.is_empty());
+    }
+
+    #[test]
+    fn an_unchanged_diff_sends_no_changes_event() {
+        let mut s = stream();
+        let p = patch("a.rs", &["one"], &["two"]);
+        edited(&mut s, "t1", "a.rs", &p);
+        assert!(changes(&edited(&mut s, "t2", "a.rs", &p)).is_null());
+    }
+
+    #[test]
+    fn a_moved_file_replaces_its_old_entry() {
+        let mut s = stream();
+        edited(&mut s, "t1", "old.rs", &patch("old.rs", &["a"], &["b"]));
+        let rename = "diff --git a/old.rs b/new.rs\nsimilarity index 90%\nrename from old.rs\nrename to new.rs\n";
+        let events = s.git_diffed(
+            "t1",
+            &["old.rs".to_owned(), "new.rs".to_owned()],
+            GitDiff::Patch {
+                patch: rename.to_owned(),
+                truncated: false,
+            },
+        );
+        let c = changes(&events.iter().map(json).collect::<Vec<_>>());
+        assert_eq!(c["files"][0]["path"], "new.rs");
+        assert_eq!(c["removed"], serde_json::json!(["old.rs"]));
+        assert_eq!(s.changes.keys().collect::<Vec<_>>(), ["new.rs"]);
+    }
+
+    #[test]
+    fn an_edit_with_its_own_diff_still_asks_git_but_gets_no_second_block() {
+        let mut s = stream();
+        let proposed =
+            ToolCallContent::Diff(Diff::new("/workspace/a.rs", "new").old_text("old".to_owned()));
+        s.tool_call(
+            &ToolCall::new("t1", "Edit a.rs")
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::Pending)
+                .content(vec![proposed]),
+        );
+        s.tool_update(&update("t1", |f| {
+            f.status = Some(ToolCallStatus::Completed)
+        }));
+        let work = s.take_work();
+        let paths = work
+            .iter()
+            .find_map(|w| match w {
+                FileWork::GitDiff { paths, .. } => Some(paths.clone()),
+                FileWork::Read { .. } => None,
+            })
+            .expect("git is asked after every edit");
+        let events: Vec<_> = s
+            .git_diffed(
+                "t1",
+                &paths,
+                GitDiff::Patch {
+                    patch: patch("a.rs", &["old"], &["new"]),
+                    truncated: false,
+                },
+            )
+            .iter()
+            .map(json)
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "changes");
     }
 }

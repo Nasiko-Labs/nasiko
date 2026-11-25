@@ -98,6 +98,8 @@ async fn read_text(path: &Path) -> std::io::Result<FileState> {
 
 #[derive(Deserialize)]
 struct DiffRequest {
+    /// Absent or empty: the whole workspace.
+    #[serde(default)]
     paths: Vec<String>,
 }
 
@@ -112,7 +114,8 @@ enum DiffState {
     Patch { patch: String, truncated: bool },
 }
 
-/// `POST /control/git-diff {paths}`: git's diff of the paths, at most [`MAX_PATHS`].
+/// `POST /control/git-diff {paths}`: git's diff of the paths, at most [`MAX_PATHS`]; with no
+/// paths, of every changed file in the workspace.
 async fn git_diff(
     State(relay): State<Arc<Relay>>,
     headers: HeaderMap,
@@ -122,6 +125,9 @@ async fn git_diff(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let mount = relay.handshake().mount().to_path_buf();
+    if req.paths.is_empty() {
+        return Json(diff(&mount, &[]).await).into_response();
+    }
     let paths: Vec<String> = req
         .paths
         .iter()
@@ -143,7 +149,8 @@ async fn diff(mount: &Path, paths: &[String]) -> DiffState {
         .await
         .is_some_and(|out| out.code == Some(0));
 
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    // `-M`: a moved file is one rename, not a delete and an add.
+    let mut args = vec!["diff", "-M", "--no-color", "--no-ext-diff", "--no-textconv"];
     if has_head {
         args.push("HEAD");
     }
@@ -361,5 +368,13 @@ mod tests {
             panic!("a repository");
         };
         assert!(patch.is_empty(), "an untouched path has no diff");
+
+        let DiffState::Patch { patch, .. } = diff(&mount, &[]).await else {
+            panic!("a repository");
+        };
+        assert!(
+            patch.contains("-one\n+two") && patch.contains("+++ b/new.rs"),
+            "no paths is every changed file: {patch}"
+        );
     }
 }

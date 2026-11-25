@@ -35,6 +35,7 @@ pub fn router() -> Router<AppState> {
         .route("/sessions", post(create_session).get(list_sessions))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/suspend", post(suspend_session))
+        .route("/sessions/{id}/tools/{tool_id}/diff", get(get_tool_diff))
 }
 
 /// A failed request: status, stable machine slug, human message.
@@ -388,6 +389,70 @@ async fn delete_session(
         super::teardown::revoke_deleted(&state, &id, &jti).await;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+struct DiffParams {
+    /// The file to diff; absent, every changed file in the workspace.
+    path: Option<String>,
+    /// The path a moved file had, so git sees both sides of the move.
+    old_path: Option<String>,
+}
+
+/// The whole diff behind a tool call's diff that the turn's stream cut to 64 KB (TECH-2026-019
+/// §7): git's diff of the file in the session's workspace, against `HEAD`. Nothing is stored; the
+/// workspace holds the files as they are now, so the diff is the file's net change, later edits
+/// included. Without `path`, every changed file ("Changed files"). Owner-only, like the session.
+/// `{"data": {"tool_id", "files"}}`.
+async fn get_tool_diff(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path((id, tool_id)): Path<(String, String)>,
+    Query(params): Query<DiffParams>,
+) -> ApiResult<Response> {
+    use super::files::Unreachable;
+    use crate::coding::files::{GitDiff, SessionFiles};
+    let (row, _) = owned_session(&state, &claims, &id).await?;
+    let workspace = super::files::attach_running(&state, &row)
+        .await
+        .map_err(|e| match e {
+            Unreachable::NotRunning => ApiError(
+                StatusCode::CONFLICT,
+                "sandbox_not_running",
+                "the session's sandbox is not running; resume the session to see its changes",
+            ),
+            Unreachable::Failed(cause) => {
+                tracing::warn!(session_id = %id, %cause, "could not reach the session's workspace");
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    "sandbox_error",
+                    "could not reach the session's sandbox",
+                )
+            }
+        })?;
+    let paths: Vec<String> = params.path.into_iter().chain(params.old_path).collect();
+    let (patch, truncated) = match workspace.git_diff(&paths).await {
+        GitDiff::Patch { patch, truncated } => (patch, truncated),
+        GitDiff::NoRepo => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "no_git_repo",
+                "the workspace is not a git repository, so there is no diff",
+            ));
+        }
+        GitDiff::Unavailable => {
+            return Err(ApiError(
+                StatusCode::BAD_GATEWAY,
+                "sandbox_error",
+                "the session's sandbox could not diff its workspace",
+            ));
+        }
+    };
+    let mut files = crate::coding::args::parse_patch(&patch);
+    if truncated && let Some(last) = files.last_mut() {
+        last.truncated = Some(true);
+    }
+    Ok(Json(json!({ "data": { "tool_id": tool_id, "files": files } })).into_response())
 }
 
 /// Suspend the session's sandbox. A session with no sandbox, or one parked whose sandbox the

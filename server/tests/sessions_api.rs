@@ -1891,3 +1891,33 @@ async fn switching_sessions_back_on_restores_the_hidden_harness_agents() {
     assert_eq!(rows, 3, "no new row beside a restored one");
     server.cleanup().await;
 }
+
+#[tokio::test]
+#[serial]
+async fn the_changes_diff_is_owner_only_and_needs_a_running_sandbox() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let bob = create_member(&server, &admin).await;
+    nasiko_server::seed::seed_harness_agents(&server.state).await;
+    let created = create_session(&server, &admin, "opencode").await;
+    let sid = created["session_id"].as_str().unwrap();
+    let url = server.url(&format!("/api/sessions/{sid}/tools/t1/diff?path=a.rs"));
+
+    let other = common::as_member(server.client.get(&url), &bob, "bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 404);
+
+    // A parked session has no running sandbox: its files are not read, and it is not woken.
+    let own = common::as_superuser(server.client.get(&url), &admin, "admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own.status(), 409);
+    assert_eq!(
+        own.json::<Value>().await.unwrap()["code"],
+        "sandbox_not_running"
+    );
+    server.cleanup().await;
+}

@@ -4,6 +4,9 @@
 //!
 //! A shim from before these endpoints answers 404; after the first one this stops asking, and
 //! the turn's diffs stay as the agent sent them.
+//!
+//! A turn builds one from the connection it already has; [`attach_running`] builds one outside a
+//! turn, for the full-diff route, and only for a sandbox that is running: it never wakes one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,8 +14,13 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
-use super::handshake::{control_url, upgrade_headers};
+use nasiko_runtime::{SandboxState, SandboxTransport};
+
+use super::handshake::{control_http, control_url, sanitize_routing, upgrade_headers};
+use super::identity::shim_token;
+use super::model::SessionRow;
 use crate::coding::files::{FileRead, GitDiff, SessionFiles};
+use crate::state::AppState;
 
 /// How long a file read may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,6 +97,49 @@ impl SessionFiles for ShimFiles {
                 .map_or(GitDiff::Unavailable, |answer| git_diff(&answer))
         })
     }
+}
+
+/// Why a session's workspace can't be read now.
+#[derive(Debug)]
+pub(crate) enum Unreachable {
+    /// No sandbox, or one that isn't running: a suspended session's files are not read.
+    NotRunning,
+    /// The provider or the attach failed.
+    Failed(String),
+}
+
+/// The workspace of `row`'s sandbox, when it is running, through its shim.
+pub(crate) async fn attach_running(
+    state: &AppState,
+    row: &SessionRow,
+) -> Result<ShimFiles, Unreachable> {
+    if row.sandbox_ref.is_none() {
+        return Err(Unreachable::NotRunning);
+    }
+    let failed = |e: &dyn std::fmt::Display| Unreachable::Failed(e.to_string());
+    let handle = row.handle(state.sandbox.kind()).map_err(|e| failed(&e))?;
+    match state
+        .sandbox
+        .status(&handle)
+        .await
+        .map_err(|e| failed(&e))?
+    {
+        SandboxState::Running => {}
+        _ => return Err(Unreachable::NotRunning),
+    }
+    let (url, headers, tls) = match state.sandbox.attach(&handle).await {
+        Ok(SandboxTransport::WebSocket { url, headers, tls }) => (url, headers, tls),
+        Ok(other) => return Err(Unreachable::Failed(format!("sandbox offered {other:?}"))),
+        Err(e) => return Err(failed(&e)),
+    };
+    let http = control_http(&state.http_client, tls.as_ref()).map_err(|e| failed(&e))?;
+    let bearer = shim_token(&state.config.agent_jwt_secret, &handle.key).map_err(|e| failed(&e))?;
+    Ok(ShimFiles::new(
+        http,
+        url,
+        sanitize_routing(headers, &row.session_id),
+        bearer,
+    ))
 }
 
 /// `/control/file`'s answer.

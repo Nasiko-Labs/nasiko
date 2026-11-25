@@ -168,7 +168,7 @@ async fn file_events(
             }
             FileWork::GitDiff { tool_id, paths } => {
                 let diff = files.git_diff(&paths).await;
-                out.extend(stream.git_diffed(&tool_id, diff));
+                out.extend(stream.git_diffed(&tool_id, &paths, diff));
             }
         }
     }
