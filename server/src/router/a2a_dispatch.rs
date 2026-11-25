@@ -455,7 +455,9 @@ async fn reconnect_stream(
     // dedicated `mcp_tool` resume dispatcher (`oss/hitl::dispatcher`) never touches
     // `continuation_events` at all. A standalone, never-mirrored `mcp_tool` row's id would
     // otherwise `watch()` the same kind of buffer nothing will ever terminate.
-    if row.origin == nasiko_hitl::HitlOrigin::McpTool && !state.continuation_events.exists(row.id) {
+    if row.origin == nasiko_hitl::HitlOrigin::McpTool
+        && !state.continuation_events.exists(row.id).await
+    {
         return Err(A2aDispatchError::InvalidRequest(
             "this HITL request has no agent-visible continuation to reconnect to — poll GET /api/hitl/pending instead"
                 .into(),
@@ -2252,32 +2254,18 @@ pub(crate) struct RouterStatsResponse {
 
 /// Aggregated agent-selection stats from the `agent_selection_stats`
 /// materialized view (newest date, most-selected agent first; max 200 rows).
-///
-/// The counts cover every user's chats, so only a user manager (superuser or
-/// admin, `AuthService::can_manage_users`) reads them: the same rule that lets
-/// them see every user's FinOps usage.
 #[utoipa::path(
     get,
     path = "/api/orchestrator/stats",
     tag = "orchestrator",
     responses(
         (status = 200, description = "Routing/selection stats", body = RouterStatsResponse),
-        (status = 403, description = "Caller is not a superuser or admin"),
     ),
 )]
 pub async fn router_stats_handler(
     State(state): State<AppState>,
-    claims: Claims,
-) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
-    if !state.auth.can_manage_users(&claims.clone().into()).await {
-        return Err((
-            StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({
-                "error": "only a superuser or admin may read routing stats",
-                "code": "forbidden",
-            })),
-        ));
-    }
+    _claims: Claims,
+) -> Result<axum::Json<serde_json::Value>, (StatusCode, String)> {
     let rows = sqlx::query_as::<_, StatsRow>(
         r#"SELECT
             selected_agent_name AS agent_name,
@@ -2299,7 +2287,7 @@ pub async fn router_stats_handler(
         tracing::error!(%e, "router_stats_handler: db error");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": "internal error", "code": "internal_error" })),
+            "internal error".to_string(),
         )
     })?;
 

@@ -16,7 +16,7 @@ use crate::provider::first_str;
 use crate::provider::generic::MCP_PROTOCOL_VERSION;
 use crate::repo::{self, McpConnector, NewConnector};
 use crate::state::McpState;
-use crate::types::{AccessReason, GrantType, PUBLIC_GRANTEE};
+use crate::types::{GrantType, PUBLIC_GRANTEE};
 
 pub const AUTH_TYPES: [&str; 5] = ["none", "bearer", "basic", "oauth2", "url_param"];
 
@@ -368,6 +368,13 @@ pub async fn register_connector(
         ));
     }
     crate::net::validate_public_url(&input.url).await?;
+    crate::net::validate_connector_headers(
+        input
+            .headers
+            .iter()
+            .flat_map(|h| h.keys().map(String::as_str))
+            .chain(input.credential_header_name.as_deref()),
+    )?;
     // Same normalisation the SQL applies, so the returned row matches storage.
     let oauth_scopes = input
         .oauth_scopes
@@ -595,6 +602,13 @@ pub async fn update_connector(
     if let Some(url) = &input.url {
         crate::net::validate_public_url(url).await?;
     }
+    crate::net::validate_connector_headers(
+        input
+            .headers
+            .iter()
+            .flat_map(|h| h.keys().map(String::as_str))
+            .chain(input.credential_header_name.as_deref()),
+    )?;
     // Name-collision check within the owner's scope.
     let owner = connector.owner_id.unwrap_or(caller);
     if let Some(name) = &input.name
@@ -1193,29 +1207,22 @@ pub async fn revoke_share(
     Ok(())
 }
 
-/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants, plus who
+/// `GET /api/mcp/connectors/{id}/share` — list a connector's grants, plus who
 /// has access and why (`access_reasons`, EE-aware via the authorizer seam)
-/// and whether it's public (a flag, not a per-person reason). Email addresses
-/// only when `shows_emails` (the caller can manage users).
+/// and whether it's public (a flag, not a per-person reason).
 pub async fn list_shares_view(
     state: &McpState,
     caller: Uuid,
     is_admin: bool,
-    shows_emails: bool,
     connector_id: Uuid,
 ) -> Result<Value> {
     let connector = owned_shareable(state, caller, is_admin, connector_id).await?;
     let grants = repo::list_grants_for_connector(&state.db, connector.id).await?;
     let is_public = grants.iter().any(|g| g.grant_type == "public");
-    let mut access_reasons = state
+    let access_reasons = state
         .authorizer
         .list_access_reasons(&state.db, &connector)
         .await?;
-    if !shows_emails {
-        access_reasons
-            .iter_mut()
-            .for_each(AccessReason::hide_address);
-    }
     let data: Vec<Value> = grants
         .into_iter()
         .map(|g| {

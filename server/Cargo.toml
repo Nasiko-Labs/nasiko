@@ -61,6 +61,7 @@ tokio-util = { workspace = true }
 
 tokio = { workspace = true }
 axum = { workspace = true }
+http-body = { workspace = true }
 tower-http = { workspace = true }
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
@@ -69,6 +70,7 @@ serde_json = { workspace = true }
 sqlx = { workspace = true }
 redis = { workspace = true }
 nasiko-redis = { workspace = true }
+nasiko-leader = { workspace = true }
 rustls = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
@@ -127,8 +129,6 @@ criterion = { workspace = true }
 nasiko-bench-support = { workspace = true }
 # The harness turn e2e runs the real shim in-process.
 nasiko-harness-shim = { workspace = true }
-# A phone's signing key, for the device pairing / signed-resolve tests.
-p256 = { workspace = true }
 
 [[bench]]
 name = "control_plane"

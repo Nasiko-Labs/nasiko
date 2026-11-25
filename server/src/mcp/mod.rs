@@ -8,6 +8,7 @@ pub mod build;
 mod handlers;
 pub mod identity;
 pub mod openapi;
+pub(crate) mod search_sync;
 mod service;
 pub mod wiring;
 
@@ -139,12 +140,12 @@ fn is_sensitive_query_key(raw_name: &str) -> bool {
 }
 
 /// MCP-server-upload MUTATION routes (build a container from user-supplied
-/// source, or stop the workload one runs) — deployer+ only, gated the same way
-/// agent-build/upload and container lifecycle mutations are in
-/// `lib.rs::build_app_with_user_router` (running a container is the same class
-/// of privileged, resource-consuming operation). Kept as its own router,
-/// separate from [`router`], so that gate can be layered on specifically these
-/// routes without affecting the rest of the MCP management surface.
+/// source) — deployer+ only, gated the same way agent-build/upload mutations
+/// are in `lib.rs::build_app_with_user_router` (building a container is the
+/// same class of privileged, resource-consuming operation). Kept as its own
+/// router, separate from [`router`], so that gate can be layered on
+/// specifically these two routes without affecting the rest of the MCP
+/// management surface.
 ///
 /// `mcp_upload_max_bytes` sizes the body-limit layer scoped to the zip-upload
 /// route only (mirrors `agents::upload::router()`'s own `DefaultBodyLimit`,
@@ -157,13 +158,10 @@ pub fn upload_mutation_router(mcp_upload_max_bytes: u64) -> Router<AppState> {
             mcp_upload_max_bytes as usize,
         ));
 
-    Router::new()
-        .merge(upload_zip_route)
-        .route(
-            "/mcp/connectors/upload-github",
-            post(handlers::upload::upload_github),
-        )
-        .route("/mcp/connectors/{id}/stop", post(handlers::upload::stop))
+    Router::new().merge(upload_zip_route).route(
+        "/mcp/connectors/upload-github",
+        post(handlers::upload::upload_github),
+    )
 }
 
 /// Authed MCP management routes (inherit `require_auth`).

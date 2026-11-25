@@ -818,7 +818,7 @@ pub(crate) async fn upload_and_deploy(
     }
 
     // Notify the build worker immediately so it doesn't wait for the 5s poll interval.
-    let _ = state.build_tx.send(()).await;
+    state.wake_build_worker().await;
 
     // Seed the upload_status row now (with the real agent_id) so that
     // GET /api/agents/my-uploads returns the correct agent_id immediately.
@@ -1936,8 +1936,7 @@ async fn fail_github_clone_terminal(
 
 /// Server-Sent Events stream of `{"status": ..., "build_id": ...}` on each
 /// status change, polling every 3s until the build reaches `success`/`failed`
-/// (or `{"status": "not_found"}` once, if the build id doesn't exist or the
-/// caller neither owns its agent nor is a superuser).
+/// (or `{"status": "not_found"}` once, if the build id doesn't exist).
 /// Callers below deployer role get `200 {"available": false}` instead.
 #[utoipa::path(
     get,
@@ -1958,11 +1957,6 @@ pub(crate) async fn deploy_status_sse(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
-    }
-    match build::routes::may_read_build(&state.db, &claims, build_id).await {
-        Ok(true) => {}
-        Ok(false) => return build::routes::build_not_found_stream(),
-        Err(e) => return build::routes::build_check_failed(&e, build_id),
     }
     let db = state.db.clone();
 
