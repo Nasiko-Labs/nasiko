@@ -128,9 +128,10 @@ The `contextId` of a `message/send` or `message/stream` is the session id:
 - A message while the session already has a turn running is `409`. Wait for the turn to end.
 
 The response is an SSE stream. While the harness works, it carries `working` status updates
-tagged with `metadata.kind` set to `tool_call`, `thought` or `plan`: a tool call or plan carries a
-small data part (identity and status, never the tool's raw input or output), and a thought carries
-its text. Reply text arrives in further `working` updates, and the stream ends with a terminal
+tagged with `metadata.kind` set to `tool_call`, `thought`, `plan` or `mode`: a tool call or plan
+carries a small data part (identity and status, never the tool's raw input or output), a thought
+carries its text, and a `mode` update carries one of the [mode events](#session-modes). A client
+that does not know a kind ignores it. Reply text arrives in further `working` updates, and the stream ends with a terminal
 `completed` update that carries the full reply. Permission prompts for tool use surface as
 human-in-the-loop approvals in the same way they do for other coding agents on the platform.
 An approval lives only as long as the turn that asked it. While the turn waits on it the turn is
@@ -200,6 +201,8 @@ failure.
 | `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session (owner or superuser) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
 | `POST /api/sessions/{id}/suspend` | Suspend its sandbox | `204`, or `202` while another suspend is finishing | `404`, `409` `session_busy`, `502` `sandbox_error`, `500` |
 | `GET /api/sessions/{id}/tools/{tool_id}/diff` | Git's diff against `HEAD` in the running sandbox: of `?path=` (and `&old_path=` for a move), or of every changed file without it. `{tool_id, files}` | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
+| `GET /api/sessions/{id}/modes` | The session's [mode](#session-modes), the cap on it, which modes can be picked, and the agent's own modes | `200` | `404` `session_not_found`, `500` |
+| `PUT /api/sessions/{id}/mode` | Pick the session's mode `{mode}`: `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`; takes effect at the next turn | `200` | `400` `unknown_mode` `unknown_agent_mode` `agent_mode_not_selectable` `mode_unsupported_harness`, `403` `mode_above_ceiling`, `404` `session_not_found`, `500` |
 
 Creating a session, and starting each turn on one, first asks the server's session admission
 (`SessionAdmission`, `server/src/sessions/admission.rs`), before anything is written for either.
@@ -272,12 +275,14 @@ Content-Type: application/json
     "sandbox_ref": null,
     "last_turn_at": null,
     "suspended_at": null,
-    "workspace_repo": "https://github.com/acme/app.git"
+    "workspace_repo": "https://github.com/acme/app.git",
+    "desired_mode": null
   }
 }
 ```
 
-`GET /api/sessions/{id}` returns the same object. Someone else's session is
+`desired_mode` is the [mode](#session-modes) the user picked (`plan`, `ask`, `auto_edit`, `auto` or
+`agent:<id>`), `null` until they pick one. `GET /api/sessions/{id}` returns the same object. Someone else's session is
 `404 {"error": "session not found", "code": "session_not_found"}`.
 
 Suspend a session, then the answer while another suspend is finishing:
@@ -307,18 +312,184 @@ The optional `repo` is stored as the session's `workspace_repo`. It must be a UR
 The scp form `git@github.com:org/repo.git` is rejected with the hint
 `use ssh://git@host/org/repo.git`.
 
+### Session modes
+
+A session runs in one of four modes, whichever harness drives it. They form a ladder from the least
+an agent may do on its own to the most: `plan` < `ask` < `auto_edit` < `auto`.
+
+| Mode | read, search, think | fetch | edit, delete, move | command |
+|------|---------------------|-------|--------------------|---------|
+| `plan` | allowed | allowed | refused | refused |
+| `ask` | allowed | asks a person | asks a person | asks a person |
+| `auto_edit` | allowed | asks a person | allowed inside the workspace, otherwise asks a person | asks a person |
+| `auto` | allowed | allowed | allowed | allowed |
+
+A tool call the agent does not classify, and a request to switch its own mode, ask a person in
+every mode below `auto`: a person decides what no rule covers. An edit that names no path counts as
+outside the workspace. "Asks a person" is the ordinary approval: a `hitl_requests` row, the `hitl`
+frame on the stream, and a decision before the turn's deadline; an unanswered request is denied.
+"Refused" answers the agent's request with its reject option and puts a `denied` event on the
+stream; no person is asked. The policy is one function (`nasiko_types::session_mode::decide`), so
+everything that enforces a mode agrees.
+
+The *workspace* is the session's working directory and its scratch area. Paths are compared as
+text (`.` and `..` are resolved, symlinks are not), so this decides when a person is asked; the
+sandbox is what contains an agent.
+
+**Picking a mode.**
+
+```http
+PUT /api/sessions/4f0c6c1e-…/mode
+Content-Type: application/json
+
+{ "mode": "auto_edit" }
+```
+
+```json
+{ "data": { "desired": "auto_edit", "effective": "auto_edit", "applies": "next_turn", "warnings": [] } }
+```
+
+The pick is stored and takes effect at the session's next turn; a turn already running keeps the
+mode it started in. Picking never touches the session's lease, so it is allowed at any time.
+`mode` is one of the four names, or `agent:<id>` (below).
+
+```http
+GET /api/sessions/4f0c6c1e-…/modes
+```
+
+```json
+{
+  "data": {
+    "desired": "auto_edit",
+    "effective": "auto_edit",
+    "managed": true,
+    "ceiling": "auto",
+    "canonical": [
+      { "mode": "plan", "enabled": true },
+      { "mode": "ask", "enabled": true },
+      { "mode": "auto_edit", "enabled": true },
+      { "mode": "auto", "enabled": true }
+    ],
+    "agent_modes": [
+      { "id": "plan", "name": "Plan", "description": null, "selectable": true, "counts_as": "plan" }
+    ],
+    "current_agent_mode_id": "default",
+    "warnings": []
+  }
+}
+```
+
+`effective` is what Nasiko enforces: the pick (or the legacy level, below), held under the cap.
+`managed` says whether Nasiko's gate runs for the session at all. A mode above the cap has
+`"enabled": false, "reason": "above_ceiling"`. `agent_modes` are the agent's own modes as it last
+advertised them, so it is empty until a turn has opened the session; `counts_as` is the Nasiko mode
+each one is held to. `warnings` explains a result that is not exactly what was asked for.
+
+**A session that never picked** (`desired_mode` is `null`) behaves exactly as it did before modes
+existed: the agent's `hitl_enabled` flag decides, so with HITL off every request is approved (the
+equivalent of `auto`) and with it on every request goes to a person (stricter than `ask`). No gate
+runs for it, and its sandbox is not touched. The one exception is an administrator's cap that is
+below what that behaviour amounts to: then the session is held to the cap.
+
+**The cap.** An administrator can limit the highest mode a session on an agent may use:
+`PUT /api/agents/{id}` with `"max_session_mode": "plan" | "ask" | "auto_edit" | "auto"` (superusers
+only: a cap the agent's owner could lift would not be one). Unset means no cap, which is today's
+behaviour. A pick above the cap is `403 mode_above_ceiling`; a cap lowered afterwards holds the
+session down at its next turn, with a warning. Who may use `auto` is deliberately not decided here:
+the cap is the only limit.
+
+**How a mode is enforced.** Nasiko can only gate what an agent asks about, so three things work
+together:
+
+1. *The agent is forced to ask.* A session held to a mode below `auto` (or by HITL) has its
+   sandbox created with the agent in its ask-everything posture (the profile's OpenCode
+   `permission` rules, Codex's approval flags, Claude Code's default). The posture does not depend on
+   the mode, so switching modes never restarts the harness. A sandbox made before that is stopped and
+   created again on the first turn that needs it; its files stay (`chat_sessions.ask_posture` records
+   which sandboxes have it).
+2. *Nasiko's gate decides.* Each permission request the agent sends is answered by the table above.
+3. *The agent is put in its own matching mode*, so it behaves accordingly (Claude's plan mode, say).
+   This is done at the start of every turn and is checked: below `auto`, a switch that fails (or an
+   agent known to sit in a looser mode with nowhere stricter to go) stops the turn before it is
+   prompted, with `503` and `{"error": …}` naming the mode, instead of running it ungated.
+
+**The agent's own modes.** Which of the agent's modes stands for each Nasiko mode is data, the
+harness's `mode_map` in `harness_catalog`, so a correction or an adapter upgrade needs no release.
+A string switches the agent to that mode, an explicit `null` means "no switch" (the posture and the
+gate already implement the mode), and an absent key falls back to the nearest stricter mode and
+warns. The seeds:
+
+| Nasiko | Claude Code | Codex | OpenCode |
+|--------|-------------|-------|----------|
+| `plan` | `plan` | no switch | `plan` |
+| `ask` | `default` | no switch | `build` |
+| `auto_edit` | `default` | no switch | `build` |
+| `auto` | `bypassPermissions` | no switch | `build` |
+
+Claude's `acceptEdits` is not used for `auto_edit`: it suppresses the ask, so Nasiko could no
+longer enforce the workspace boundary itself. Codex's presets each bundle an approval policy that
+would loosen the posture, so Nasiko does not switch them.
+
+**These seeds have been checked against the shipped adapters only in part.** The ids come from the
+adapters' public documentation and source (`@zed-industries/claude-code-acp` 0.16.2, `codex-acp`
+0.16.0, `opencode-ai` 1.19.5). OpenCode 1.19.5 was run live, without a model: it advertises `build` and
+`plan`, and a session moved to `plan` ended up in OpenCode's `plan` agent. The rest needs a real model
+key, one image at a time, before you rely on it:
+
+- Claude Code: the `session/new` mode list names `default`, `plan` and `bypassPermissions` (the last
+  only when the image runs as a non-root user); `set_mode` to `plan` really refuses an edit; what
+  `ExitPlanMode` offers; whether `acceptEdits` still asks for a path outside the workspace.
+- Codex: the modes and config options it reports under Nasiko's `approval_policy="untrusted"` and
+  `sandbox_mode="workspace-write"` flags, and that `apply_patch` and shell commands still ask.
+- OpenCode: which call carries the switch (the switch itself works) and that
+  `session/set_config_option` for its mode answers with the resulting options; that its `plan` agent
+  refuses an edit.
+- All three: how a call to an MCP gateway tool is named in a permission request, and that the web
+  approval flow copes with several approvals in one stream (`ask` makes that normal). The CLI's does:
+  after an approval it keeps reading the stream the request arrived on, and handled two approvals in
+  one turn in a live check.
+
+A seed that proves wrong is a data fix in `harness_catalog.mode_map`, with no release.
+
+`agent:<id>` picks one of the agent's own modes. It is accepted only if the agent advertised that id
+and the harness maps every Nasiko mode to a real agent mode (so the agent can always be put back:
+Claude Code and OpenCode, not Codex), and it counts as the most permissive Nasiko mode mapped to
+that id, or `auto` if none is, for the cap and for the gate. Codex's modes are listed but not
+selectable.
+
+**Mode events.** The stream carries `working` updates with `metadata.kind = "mode"` and one of:
+
+```json
+{ "event": "applied", "canonical": "plan", "agent_mode_id": "plan", "by": "user" }
+{ "event": "switched", "agent_mode_id": "acceptEdits", "by": "agent" }
+{ "event": "denied", "tool_call_id": "call-1", "tool_kind": "edit", "reason": "plan mode does not allow edit" }
+```
+
+`applied` opens a turn (`by` is `user` for a pick, `nasiko` for the legacy level or a cap; a
+`warning` appears when the result is not what was asked for). `switched` is the agent changing its own
+mode, which can mean it now asks for less than the session's mode expects: the session's mode is
+applied again at the next turn. `denied` is the gate refusing a call. An approval card gains a
+`decision` object (`verdict`, `mode`, `action`) saying why a person is being asked.
+
 ## 5. CLI
 
 ```sh
 nasiko harnesses                                  # list harnesses you can start a session on
 nasiko session new --harness opencode             # create a session (add --json for the raw object)
 nasiko session new --harness opencode --repo https://github.com/acme/app.git
-nasiko session show <id>                          # state, sandbox, last turn, suspension, repo
+nasiko session new --harness opencode --mode plan # create it and pick its mode (plan, ask, auto_edit, auto)
+nasiko session show <id>                          # state, mode, sandbox, last turn, suspension, repo
+nasiko session mode <id>                          # the mode, the cap on it, what can be picked, the agent's own modes
+nasiko session mode <id> auto_edit                # pick the mode for the next turn (or agent:<id>)
 nasiko session ls [--harness ID] [--state S] [--all] [--json]   # your sessions (--all follows every page)
 nasiko session suspend <id>                       # stop the sandbox; chatting again resumes it
 nasiko session rm <id> [--yes]                    # delete it (asks first); refused while a turn runs
 nasiko chat --session <id>                        # chat in that session; the session picks the agent
+nasiko chat --session <id> --mode ask "…"         # pick the mode first; it applies to this turn
 ```
+
+An approval prompt shows what the agent wants to do (the command, or the start of the diff) and, when
+a session mode is why you are being asked, which mode and what kind of action.
 
 `session rm` answers "a turn is running; `nasiko session suspend <id>` first" when the server
 refuses with `409`.
@@ -393,8 +564,8 @@ point it there — and sends it with the rest of the sandbox's configuration:
 
 | Harness | What the profile sets |
 |---------|-----------------------|
-| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI-compatible provider (`openai-chat`) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on, `edit`/`bash`/`webfetch` permissions set to `ask` |
-| Codex | `~/.codex/config.toml` (Codex's default `$HOME/.codex`; `CODEX_HOME` is not set, so it follows the session's own HOME) naming the router as a Responses-API provider (`nasiko`) read from `OPENAI_API_KEY`, plus `model`. The HITL approval flags stay on the command line and win over the file |
+| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI-compatible provider (`openai-chat`) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on or the session is held to a [mode](#session-modes) below `auto`, `edit`/`bash`/`webfetch` permissions set to `ask` |
+| Codex | `~/.codex/config.toml` (Codex's default `$HOME/.codex`; `CODEX_HOME` is not set, so it follows the session's own HOME) naming the router as a Responses-API provider (`nasiko`) read from `OPENAI_API_KEY`, plus `model`. The approval flags (HITL, or a session mode below `auto`) stay on the command line and win over the file |
 | Claude Code | `ANTHROPIC_MODEL` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; the router is reached through `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` from the base env |
 
 The model is the user's default LLM config (`/api/llm-configs`, the row with `is_default`; its
@@ -544,4 +715,19 @@ unless a turn holds it. In `env` mode `SIGTERM` ends the shim as before.
   is reachable (otherwise state changes and the final reply, polled from the row), never replays
   frames sent before subscribing, and `tasks/get` polling on the dispatch route counts against
   its rate limit.
+- A [session mode](#session-modes) is a policy over what the agent says it is doing: the gate
+  trusts a tool's kind and the paths it names, and compares paths as text. An agent that lies, or
+  runs a tool it never asks about, is held by the sandbox, not by the mode. Forcing the agent to ask
+  is what makes the gate see its actions at all.
+- MCP tool calls are not classified yet. `nasiko_types::mcp_class::classify` is the rule as a
+  function (a tool's `ToolAnnotations` hints, its server's trust flag and an administrator's override
+  in; `read`, `write` or `destructive` out, each standing in for an ACP kind in `decide`), and a hint a
+  server left out is never assumed. Nothing feeds it: the gateway keeps no tool annotations and has no
+  trust flag or override, and an ACP permission request does not name the gateway tool it is for. So
+  below `auto` every call through the MCP gateway counts as an unclassified tool and asks a person,
+  which keeps a destructive tool from running unasked; but nothing refuses one in `plan` (the gateway
+  does not know a session's mode), and nothing lets a read-only tool through unasked.
+- Claude Code's adapter implements only the legacy `session/set_mode`, whose reply is empty, so a
+  switch there is confirmed only by the request succeeding.
+- A rejection's note is not carried to the agent: ACP has no text channel on a permission response.
 - Only OpenCode, Claude Code and Codex ship.

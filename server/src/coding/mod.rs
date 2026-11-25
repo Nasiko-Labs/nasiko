@@ -16,6 +16,7 @@ pub mod entry;
 pub mod events;
 pub mod files;
 pub mod lifecycle;
+pub mod modes;
 pub mod permission;
 pub mod proxy;
 pub mod questions;

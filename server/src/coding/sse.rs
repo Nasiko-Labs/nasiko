@@ -26,6 +26,7 @@ use uuid::Uuid;
 use super::args::{self, FileRead};
 use super::events::{self, ApprovalWarning, EventStream, FileWork, PlanEntry};
 use super::files::SessionFiles;
+use super::modes::event::{ModeActor, ModeEvent};
 use super::turn::CodingTurnEvent;
 
 /// Which turn a stream belongs to, and which agent runs it.
@@ -130,6 +131,10 @@ pub fn frames(
                     for e in stream.approval_settled(settled) {
                         yield event_sse(&task_id, &context_id, &e, None);
                     }
+                }
+                // Non-terminal: the session's mode was applied, or the gate refused a tool call.
+                CodingTurnEvent::Mode(event) => {
+                    yield mode_sse(&task_id, &context_id, &event);
                 }
             }
         }
@@ -239,6 +244,21 @@ fn update_frames(
             frames.push(legacy_tool_call_sse(task_id, context_id, update));
             stream.tool_update(change).map(|e| (e, None))
         }
+        // The agent changed its own mode (Claude leaving plan mode, say): worth showing, since it
+        // can mean the agent now asks for less than the session's mode expects.
+        SessionUpdate::CurrentModeUpdate(_) | SessionUpdate::ConfigOptionUpdate(_) => {
+            if let Some(agent_mode_id) = nasiko_acp_client::current_mode_in(update) {
+                frames.push(mode_sse(
+                    task_id,
+                    context_id,
+                    &ModeEvent::Switched {
+                        agent_mode_id,
+                        by: ModeActor::Agent,
+                    },
+                ));
+            }
+            None
+        }
         _ => None,
     };
     if let Some((event, text)) = event {
@@ -296,6 +316,17 @@ fn event_sse(task_id: &str, context_id: &str, event: &events::Event, text: Optio
     let data = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
     let parts = text.into_iter().chain([data_part(data)]).collect();
     working_sse_tagged(task_id, context_id, parts, event.body.kind())
+}
+
+/// A `working` status-update announcing a fact about the session's mode (see [`ModeEvent`]),
+/// tagged `metadata.kind = "mode"`.
+fn mode_sse(task_id: &str, context_id: &str, event: &ModeEvent) -> String {
+    working_sse_tagged(
+        task_id,
+        context_id,
+        vec![data_part(event.to_json())],
+        "mode",
+    )
 }
 
 /// A `working` status-update with `parts`, tagged `metadata.kind = kind`.
@@ -518,6 +549,52 @@ mod tests {
         assert!(frames[4].to_string().contains("\"type\":\"hitl\""));
         assert_eq!(tagged(&frames[5]).1.unwrap()["chosen"], "allow");
         assert_eq!(tagged(&frames[6]).1.unwrap()["status"], "approved");
+    }
+
+    #[test]
+    fn an_agent_changing_its_own_mode_is_a_mode_event_by_the_agent() {
+        let legacy: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "current_mode_update", "currentModeId": "acceptEdits"
+        }))
+        .unwrap();
+        let frames = run(vec![update(legacy)]);
+        let (kind, data) = tagged(&frames[0]);
+        assert_eq!(kind, Some("mode"));
+        let data = data.unwrap();
+        assert_eq!(data["event"], "switched");
+        assert_eq!(data["agent_mode_id"], "acceptEdits");
+        assert_eq!(data["by"], "agent");
+    }
+
+    #[test]
+    fn a_config_update_that_does_not_name_a_mode_is_not_a_mode_event() {
+        let model_only: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [{
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "m1", "options": [{ "value": "m1", "name": "M1" }]
+            }]
+        }))
+        .unwrap();
+        let frames = run(vec![update(model_only)]);
+        assert!(frames.iter().all(|f| tagged(f).0 != Some("mode")));
+    }
+
+    #[test]
+    fn a_mode_event_is_streamed_as_a_working_update_tagged_mode() {
+        let frames = run(vec![CodingTurnEvent::Mode(ModeEvent::Applied {
+            canonical: nasiko_types::session_mode::SessionMode::Plan,
+            agent_mode_id: Some("plan".to_owned()),
+            by: ModeActor::User,
+            warning: None,
+        })]);
+        // The mode frame comes first; the stream then closes with a failure for want of a terminal.
+        assert!(frames[0].to_string().contains("TASK_STATE_WORKING"));
+        let (kind, data) = tagged(&frames[0]);
+        assert_eq!(kind, Some("mode"));
+        let data = data.unwrap();
+        assert_eq!(data["event"], "applied");
+        assert_eq!(data["canonical"], "plan");
     }
 
     #[test]

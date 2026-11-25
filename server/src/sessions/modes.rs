@@ -1,0 +1,629 @@
+//! What a harness session's mode comes to: the one a user picked, held under an administrator's
+//! ceiling, and what the modes API reports and accepts.
+//!
+//! Everything here is a pure function over values the caller loaded, so the rules can be tested
+//! without a database. Where a stored value cannot be read, the reading is the stricter one: a
+//! mode that cannot be trusted must not widen what an agent may do.
+//!
+//! A session that never picked a mode keeps today's behaviour exactly (the agent's `hitl_enabled`
+//! flag decides), unless an administrator's ceiling is below what that behaviour amounts to.
+
+use nasiko_types::session_mode::{ModeSelection, SessionMode, ceiling_for};
+use serde::{Deserialize, Serialize};
+
+use crate::coding::modes::mapping::{ModeMap, ModeMapError};
+use crate::coding::proxy::{CodingAgentKind, HarnessTarget};
+
+use super::catalog::Harness;
+
+/// The mode a session that never picked one amounts to: with HITL on every request goes to a
+/// person (`ask`); with it off every request is approved (`auto`).
+pub fn legacy_level(hitl_enabled: bool) -> SessionMode {
+    if hitl_enabled {
+        SessionMode::Ask
+    } else {
+        SessionMode::Auto
+    }
+}
+
+/// What a harness's agent says about modes, as the catalog and the agent row store it.
+#[derive(Debug, Clone)]
+pub struct ModeContext {
+    pub hitl_enabled: bool,
+    pub max_session_mode: Option<SessionMode>,
+    pub map: ModeMap,
+    /// Whether Nasiko knows how to force this harness to ask before it acts, which any mode below
+    /// `auto` needs.
+    pub gateable: bool,
+}
+
+impl ModeContext {
+    /// The context for `target`'s harness. A catalog `mode_map` that cannot be read leaves an empty
+    /// map, which only ever guesses stricter modes and forbids agent-mode selection.
+    pub fn new(target: &HarnessTarget, harness: &Harness) -> Self {
+        let map = ModeMap::from_json(&harness.mode_map).unwrap_or_else(|error: ModeMapError| {
+            tracing::error!(harness = %harness.id, %error, "unreadable mode_map; using none");
+            ModeMap::default()
+        });
+        Self {
+            hitl_enabled: target.hitl_enabled,
+            max_session_mode: target.max_session_mode,
+            map,
+            gateable: CodingAgentKind::from_harness_id(&harness.id).is_ok(),
+        }
+    }
+}
+
+/// What a session's mode comes to for one turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMode {
+    /// What the user picked, when they did.
+    pub requested: Option<ModeSelection>,
+    /// The mode Nasiko enforces: the pick (or the legacy level) held under the ceiling.
+    pub effective: SessionMode,
+    /// The highest mode the agent allows.
+    pub ceiling: SessionMode,
+    /// Whether Nasiko's gate runs for this session. False only for a session that never picked a
+    /// mode and whose ceiling does not reach below its legacy level: that session behaves exactly
+    /// as it did before modes existed.
+    pub managed: bool,
+    /// Things worth telling the user: a pick held down by the ceiling, an unreadable stored mode.
+    pub warnings: Vec<String>,
+}
+
+/// Resolve the stored pick (`chat_sessions.desired_mode`) against the agent's settings.
+pub fn resolve(stored_pick: Option<&str>, context: &ModeContext) -> ResolvedMode {
+    let mut warnings = Vec::new();
+    let requested = read_pick(stored_pick, &mut warnings);
+    let legacy = legacy_level(context.hitl_enabled);
+    let ceiling = ceiling_for(context.max_session_mode);
+    let base = match &requested {
+        Some(ModeSelection::Canonical(mode)) => *mode,
+        Some(ModeSelection::Agent(id)) => context.map.canonical_for_native(id),
+        None => legacy,
+    };
+    let effective = base.min(ceiling);
+    if effective < base {
+        warnings.push(format!(
+            "this agent allows at most {ceiling}, so {base} runs as {effective}"
+        ));
+    }
+    ResolvedMode {
+        managed: requested.is_some() || ceiling < legacy,
+        requested,
+        effective,
+        ceiling,
+        warnings,
+    }
+}
+
+/// The stored pick, or the strictest mode when it cannot be read: an unreadable value must not
+/// fall back to the permissive legacy level.
+fn read_pick(stored: Option<&str>, warnings: &mut Vec<String>) -> Option<ModeSelection> {
+    let stored = stored?;
+    match stored.parse() {
+        Ok(selection) => Some(selection),
+        Err(error) => {
+            tracing::error!(stored, %error, "unreadable desired_mode; treating it as plan");
+            warnings.push("the stored session mode could not be read; running as plan".to_owned());
+            Some(ModeSelection::Canonical(SessionMode::Plan))
+        }
+    }
+}
+
+/// Whether the session's sandbox must start with the agent forced to ask before it acts: HITL does
+/// it already, and any managed mode below `auto` needs it, since Nasiko can only gate what an agent
+/// asks about.
+pub fn needs_ask_posture(hitl_enabled: bool, mode: &ResolvedMode) -> bool {
+    hitl_enabled || (mode.managed && mode.effective < SessionMode::Auto)
+}
+
+/// Whether an existing sandbox must be recreated before this turn: the session needs the ask
+/// posture, the sandbox is not known to carry it, and there is a sandbox to recreate.
+pub fn posture_is_stale(
+    needs_posture: bool,
+    sandbox_has_posture: bool,
+    sandbox_exists: bool,
+) -> bool {
+    needs_posture && !sandbox_has_posture && sandbox_exists
+}
+
+/// Why a mode cannot be selected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ModeError {
+    #[error("unknown session mode")]
+    Unknown,
+    #[error("the agent has no mode with that id")]
+    UnknownAgentMode,
+    #[error("this harness's own modes cannot be selected")]
+    AgentModeNotSelectable,
+    #[error("this harness has no known way to gate a mode")]
+    UnsupportedHarness,
+    #[error("above what this agent allows")]
+    AboveCeiling {
+        mode: SessionMode,
+        ceiling: SessionMode,
+    },
+}
+
+/// Check a pick against the agent's settings and the modes it advertised (`advertised`, empty
+/// until a turn has opened a session), and return it parsed. Nothing is stored here.
+pub fn validate_pick(
+    raw: &str,
+    context: &ModeContext,
+    advertised: &[String],
+) -> Result<ModeSelection, ModeError> {
+    let selection: ModeSelection = raw.parse().map_err(|_| ModeError::Unknown)?;
+    let counts_as = match &selection {
+        ModeSelection::Canonical(mode) => *mode,
+        ModeSelection::Agent(id) => {
+            check_agent_mode(id, context, advertised)?;
+            context.map.canonical_for_native(id)
+        }
+    };
+    let ceiling = ceiling_for(context.max_session_mode);
+    if counts_as > ceiling {
+        return Err(ModeError::AboveCeiling {
+            mode: counts_as,
+            ceiling,
+        });
+    }
+    // Only `auto` asks nothing of the agent; any other mode needs it forced to ask.
+    if counts_as < SessionMode::Auto && !context.gateable {
+        return Err(ModeError::UnsupportedHarness);
+    }
+    Ok(selection)
+}
+
+/// An agent's own mode may be picked only if it exists and the agent can always be put back where
+/// a Nasiko mode wants it, which needs every Nasiko mode mapped to a real agent mode.
+fn check_agent_mode(
+    id: &str,
+    context: &ModeContext,
+    advertised: &[String],
+) -> Result<(), ModeError> {
+    if !context.map.resets_natively() {
+        return Err(ModeError::AgentModeNotSelectable);
+    }
+    if !advertised.is_empty() && !advertised.iter().any(|offered| offered == id) {
+        return Err(ModeError::UnknownAgentMode);
+    }
+    Ok(())
+}
+
+/// One mode as stored in `chat_sessions.available_modes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAgentMode {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// The advertised modes as stored in `chat_sessions.available_modes`.
+pub fn stored_modes_json(modes: &nasiko_acp_client::SessionModes) -> serde_json::Value {
+    let stored: Vec<StoredAgentMode> = modes
+        .available
+        .iter()
+        .map(|mode| StoredAgentMode {
+            id: mode.id.clone(),
+            name: mode.name.clone(),
+            description: mode.description.clone(),
+        })
+        .collect();
+    serde_json::to_value(stored).unwrap_or_else(|_| serde_json::json!([]))
+}
+
+/// The modes a session's agent advertised, read from the stored JSON; none when absent or
+/// unreadable.
+pub fn stored_agent_modes(stored: Option<&serde_json::Value>) -> Vec<StoredAgentMode> {
+    stored
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Everything `GET /api/sessions/{id}/modes` reports.
+#[derive(Debug, Serialize)]
+pub struct ModesView {
+    pub desired: Option<String>,
+    pub effective: SessionMode,
+    pub managed: bool,
+    pub ceiling: SessionMode,
+    pub canonical: Vec<CanonicalChoice>,
+    pub agent_modes: Vec<AgentModeChoice>,
+    pub current_agent_mode_id: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// One of the four Nasiko modes and whether it can be picked.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct CanonicalChoice {
+    pub mode: SessionMode,
+    pub enabled: bool,
+    /// Why it cannot be picked (`above_ceiling`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+/// One of the agent's own modes and whether it can be picked.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct AgentModeChoice {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub selectable: bool,
+    /// The Nasiko mode it counts as for the ceiling and the gate.
+    pub counts_as: SessionMode,
+    /// Why it cannot be picked (`agent_mode_not_selectable`, `above_ceiling`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+/// What the view needs beyond the resolution.
+pub struct ViewInputs<'a> {
+    pub stored_pick: Option<&'a str>,
+    pub current_agent_mode_id: Option<&'a str>,
+    pub advertised: &'a [StoredAgentMode],
+}
+
+/// Build the modes view.
+pub fn view(inputs: &ViewInputs<'_>, context: &ModeContext) -> ModesView {
+    let resolved = resolve(inputs.stored_pick, context);
+    ModesView {
+        desired: inputs.stored_pick.map(str::to_owned),
+        effective: resolved.effective,
+        managed: resolved.managed,
+        ceiling: resolved.ceiling,
+        canonical: SessionMode::ALL
+            .map(|mode| canonical_choice(mode, resolved.ceiling))
+            .into(),
+        agent_modes: inputs
+            .advertised
+            .iter()
+            .map(|mode| agent_mode_choice(mode, context, resolved.ceiling))
+            .collect(),
+        current_agent_mode_id: inputs.current_agent_mode_id.map(str::to_owned),
+        warnings: resolved.warnings,
+    }
+}
+
+fn canonical_choice(mode: SessionMode, ceiling: SessionMode) -> CanonicalChoice {
+    let enabled = mode <= ceiling;
+    CanonicalChoice {
+        mode,
+        enabled,
+        reason: (!enabled).then_some("above_ceiling"),
+    }
+}
+
+fn agent_mode_choice(
+    mode: &StoredAgentMode,
+    context: &ModeContext,
+    ceiling: SessionMode,
+) -> AgentModeChoice {
+    let counts_as = context.map.canonical_for_native(&mode.id);
+    let reason = if !context.map.resets_natively() {
+        Some("agent_mode_not_selectable")
+    } else if counts_as > ceiling {
+        Some("above_ceiling")
+    } else {
+        None
+    };
+    AgentModeChoice {
+        id: mode.id.clone(),
+        name: mode.name.clone(),
+        description: mode.description.clone(),
+        selectable: reason.is_none(),
+        counts_as,
+        reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(value: serde_json::Value) -> ModeMap {
+        ModeMap::from_json(&value).expect("valid map")
+    }
+
+    fn claude() -> ModeMap {
+        map(json!({
+            "plan": "plan", "ask": "default", "auto_edit": "default", "auto": "bypassPermissions"
+        }))
+    }
+
+    fn codex() -> ModeMap {
+        map(json!({ "plan": null, "ask": null, "auto_edit": null, "auto": null }))
+    }
+
+    fn context(hitl: bool, cap: Option<SessionMode>, map: ModeMap) -> ModeContext {
+        ModeContext {
+            hitl_enabled: hitl,
+            max_session_mode: cap,
+            map,
+            gateable: true,
+        }
+    }
+
+    #[test]
+    fn a_session_that_never_picked_keeps_the_legacy_behaviour_untouched() {
+        let hitl_off = resolve(None, &context(false, None, claude()));
+        assert!(!hitl_off.managed, "no gate: the old ApproveAll path");
+        assert_eq!(hitl_off.effective, SessionMode::Auto);
+        let hitl_on = resolve(None, &context(true, None, claude()));
+        assert!(!hitl_on.managed, "no gate: the old HITL-everything path");
+        assert_eq!(hitl_on.effective, SessionMode::Ask);
+        assert!(hitl_off.warnings.is_empty() && hitl_on.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_ceiling_below_the_legacy_level_makes_the_session_managed_at_the_ceiling() {
+        let resolved = resolve(None, &context(false, Some(SessionMode::AutoEdit), claude()));
+        assert!(resolved.managed);
+        assert_eq!(resolved.effective, SessionMode::AutoEdit);
+        // A ceiling at or above the legacy level changes nothing.
+        let untouched = resolve(None, &context(true, Some(SessionMode::Ask), claude()));
+        assert!(!untouched.managed);
+        assert_eq!(untouched.effective, SessionMode::Ask);
+    }
+
+    #[test]
+    fn a_pick_is_enforced_as_picked_when_the_ceiling_allows_it() {
+        for mode in SessionMode::ALL {
+            let resolved = resolve(Some(mode.as_str()), &context(false, None, claude()));
+            assert!(resolved.managed);
+            assert_eq!(resolved.effective, mode);
+            assert!(resolved.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_pick_above_the_ceiling_is_held_down_and_says_so() {
+        let resolved = resolve(
+            Some("auto"),
+            &context(false, Some(SessionMode::Ask), claude()),
+        );
+        assert_eq!(resolved.effective, SessionMode::Ask);
+        assert_eq!(
+            resolved.requested,
+            Some(ModeSelection::Canonical(SessionMode::Auto))
+        );
+        assert!(
+            resolved.warnings[0].contains("at most ask"),
+            "{:?}",
+            resolved.warnings
+        );
+    }
+
+    #[test]
+    fn an_agent_mode_counts_as_the_canonical_mode_it_maps_to() {
+        let at = |pick: &str| resolve(Some(pick), &context(false, None, claude())).effective;
+        assert_eq!(at("agent:plan"), SessionMode::Plan);
+        assert_eq!(at("agent:default"), SessionMode::AutoEdit);
+        assert_eq!(at("agent:bypassPermissions"), SessionMode::Auto);
+        // An id Nasiko cannot place must be assumed to allow anything.
+        assert_eq!(at("agent:dontAsk"), SessionMode::Auto);
+    }
+
+    #[test]
+    fn an_unreadable_stored_pick_is_the_strictest_mode_never_the_legacy_one() {
+        let resolved = resolve(Some("garbage"), &context(false, None, claude()));
+        assert_eq!(resolved.effective, SessionMode::Plan);
+        assert!(resolved.managed);
+        assert!(!resolved.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_ask_posture_is_needed_for_hitl_or_any_managed_mode_below_auto() {
+        let posture = |pick: Option<&str>, hitl: bool| {
+            let ctx = context(hitl, None, claude());
+            needs_ask_posture(hitl, &resolve(pick, &ctx))
+        };
+        assert!(posture(None, true), "HITL already forced it");
+        assert!(!posture(None, false), "legacy auto needs nothing");
+        assert!(posture(Some("plan"), false));
+        assert!(posture(Some("auto_edit"), false));
+        assert!(!posture(Some("auto"), false), "auto asks for nothing");
+    }
+
+    #[test]
+    fn a_sandbox_is_recreated_only_when_it_exists_needs_the_posture_and_lacks_it() {
+        assert!(posture_is_stale(true, false, true));
+        assert!(!posture_is_stale(true, true, true), "it already has it");
+        assert!(!posture_is_stale(false, false, true), "nothing asks for it");
+        assert!(
+            !posture_is_stale(true, false, false),
+            "a new sandbox gets it at creation"
+        );
+    }
+
+    #[test]
+    fn a_canonical_pick_is_accepted_up_to_the_ceiling() {
+        let ctx = context(false, Some(SessionMode::AutoEdit), claude());
+        assert_eq!(
+            validate_pick("ask", &ctx, &[]),
+            Ok(ModeSelection::Canonical(SessionMode::Ask))
+        );
+        assert_eq!(
+            validate_pick("auto_edit", &ctx, &[]),
+            Ok(ModeSelection::Canonical(SessionMode::AutoEdit))
+        );
+        assert_eq!(
+            validate_pick("auto", &ctx, &[]),
+            Err(ModeError::AboveCeiling {
+                mode: SessionMode::Auto,
+                ceiling: SessionMode::AutoEdit
+            })
+        );
+    }
+
+    #[test]
+    fn a_harness_nasiko_cannot_gate_accepts_only_auto() {
+        let ungateable = ModeContext {
+            gateable: false,
+            ..context(false, None, claude())
+        };
+        for gated in ["plan", "ask", "auto_edit"] {
+            assert_eq!(
+                validate_pick(gated, &ungateable, &[]),
+                Err(ModeError::UnsupportedHarness),
+                "{gated}"
+            );
+        }
+        assert!(validate_pick("auto", &ungateable, &[]).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_name_is_rejected() {
+        let ctx = context(false, None, claude());
+        assert_eq!(validate_pick("turbo", &ctx, &[]), Err(ModeError::Unknown));
+        assert_eq!(validate_pick("agent:", &ctx, &[]), Err(ModeError::Unknown));
+    }
+
+    #[test]
+    fn an_agent_mode_needs_a_map_that_resets_the_agent() {
+        let advertised = vec!["read-only".to_owned()];
+        assert_eq!(
+            validate_pick(
+                "agent:read-only",
+                &context(false, None, codex()),
+                &advertised
+            ),
+            Err(ModeError::AgentModeNotSelectable)
+        );
+        assert_eq!(
+            validate_pick("agent:plan", &context(false, None, ModeMap::default()), &[]),
+            Err(ModeError::AgentModeNotSelectable)
+        );
+    }
+
+    #[test]
+    fn an_agent_mode_must_be_one_the_agent_advertised() {
+        let ctx = context(false, None, claude());
+        let advertised = vec!["default".to_owned(), "plan".to_owned()];
+        assert!(validate_pick("agent:plan", &ctx, &advertised).is_ok());
+        assert_eq!(
+            validate_pick("agent:nope", &ctx, &advertised),
+            Err(ModeError::UnknownAgentMode)
+        );
+        // Before any turn has recorded the advertised modes there is nothing to check against.
+        assert!(validate_pick("agent:nope", &ctx, &[]).is_ok());
+    }
+
+    #[test]
+    fn an_agent_mode_is_held_to_the_ceiling_by_what_it_counts_as() {
+        let ctx = context(false, Some(SessionMode::Ask), claude());
+        assert!(validate_pick("agent:plan", &ctx, &[]).is_ok());
+        assert_eq!(
+            validate_pick("agent:bypassPermissions", &ctx, &[]),
+            Err(ModeError::AboveCeiling {
+                mode: SessionMode::Auto,
+                ceiling: SessionMode::Ask
+            })
+        );
+    }
+
+    #[test]
+    fn the_view_disables_canonical_modes_above_the_ceiling_with_the_reason() {
+        let ctx = context(false, Some(SessionMode::Ask), claude());
+        let shown = view(
+            &ViewInputs {
+                stored_pick: Some("ask"),
+                current_agent_mode_id: Some("default"),
+                advertised: &[],
+            },
+            &ctx,
+        );
+        let enabled: Vec<_> = shown
+            .canonical
+            .iter()
+            .map(|c| (c.mode, c.enabled))
+            .collect();
+        assert_eq!(
+            enabled,
+            [
+                (SessionMode::Plan, true),
+                (SessionMode::Ask, true),
+                (SessionMode::AutoEdit, false),
+                (SessionMode::Auto, false)
+            ]
+        );
+        assert_eq!(shown.canonical[3].reason, Some("above_ceiling"));
+        assert_eq!(shown.canonical[0].reason, None);
+        assert_eq!(shown.ceiling, SessionMode::Ask);
+        assert_eq!(shown.desired.as_deref(), Some("ask"));
+        assert_eq!(shown.current_agent_mode_id.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn the_view_lists_agent_modes_with_what_each_counts_as_and_why_one_is_blocked() {
+        let advertised = vec![
+            StoredAgentMode {
+                id: "plan".into(),
+                name: "Plan".into(),
+                description: None,
+            },
+            StoredAgentMode {
+                id: "bypassPermissions".into(),
+                name: "Bypass".into(),
+                description: None,
+            },
+        ];
+        let inputs = ViewInputs {
+            stored_pick: None,
+            current_agent_mode_id: None,
+            advertised: &advertised,
+        };
+        let capped = view(&inputs, &context(false, Some(SessionMode::Ask), claude()));
+        assert_eq!(capped.agent_modes[0].counts_as, SessionMode::Plan);
+        assert!(capped.agent_modes[0].selectable);
+        assert!(!capped.agent_modes[1].selectable);
+        assert_eq!(capped.agent_modes[1].reason, Some("above_ceiling"));
+
+        let display_only = view(&inputs, &context(false, None, codex()));
+        assert!(display_only.agent_modes.iter().all(|m| !m.selectable));
+        assert!(
+            display_only
+                .agent_modes
+                .iter()
+                .all(|m| m.reason == Some("agent_mode_not_selectable"))
+        );
+    }
+
+    #[test]
+    fn modes_written_to_the_row_read_back_unchanged() {
+        use nasiko_acp_client::{AgentMode, ModeSurface, SessionModes};
+        let modes = SessionModes {
+            current: Some("plan".to_owned()),
+            available: vec![
+                AgentMode {
+                    id: "plan".into(),
+                    name: "Plan".into(),
+                    description: Some("Read only".into()),
+                },
+                AgentMode {
+                    id: "build".into(),
+                    name: "Build".into(),
+                    description: None,
+                },
+            ],
+            surface: ModeSurface::Legacy,
+        };
+        let back = stored_agent_modes(Some(&stored_modes_json(&modes)));
+        let ids: Vec<_> = back.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["plan", "build"]);
+        assert_eq!(back[0].description.as_deref(), Some("Read only"));
+        assert_eq!(back[1].description, None);
+    }
+
+    #[test]
+    fn stored_modes_round_trip_and_tolerate_garbage() {
+        let stored = json!([{ "id": "plan", "name": "Plan", "description": "Read only" }]);
+        let modes = stored_agent_modes(Some(&stored));
+        assert_eq!(modes[0].id, "plan");
+        assert_eq!(modes[0].description.as_deref(), Some("Read only"));
+        assert!(stored_agent_modes(None).is_empty());
+        assert!(stored_agent_modes(Some(&json!("nope"))).is_empty());
+    }
+}

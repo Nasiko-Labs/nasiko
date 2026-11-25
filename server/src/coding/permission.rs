@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::events::{ApprovalSettled, ApprovalStatus};
+use super::modes::gate::{AskPerson, AskReason};
 use super::turn::CodingTurnEvent;
 
 /// How often a pending permission row is re-checked.
@@ -152,12 +153,14 @@ impl HitlPermissionDelegate {
     }
 
     /// The decision, or a `HitlError` if the request can't be recorded or read —
-    /// which [`decide`](Self::decide) turns into a fail-closed denial.
+    /// which [`decide`](Self::decide) turns into a fail-closed denial. `why` is set when the mode
+    /// gate is the one asking, and is shown on the card.
     async fn decide_inner(
         &self,
         request: &RequestPermissionRequest,
+        why: Option<&AskReason>,
     ) -> Result<RequestPermissionResponse, HitlError> {
-        let question = permission_question(request);
+        let question = permission_question(request, why);
         let row = self
             .store
             .create(NewHitlRequest::coding_agent(
@@ -279,8 +282,30 @@ impl HitlPermissionDelegate {
 #[async_trait]
 impl PermissionDelegate for HitlPermissionDelegate {
     async fn decide(&self, request: &RequestPermissionRequest) -> RequestPermissionResponse {
-        // Fail closed: any error recording or reading the request denies the tool.
-        self.decide_inner(request).await.unwrap_or_else(|e| {
+        self.decide_or_deny(request, None).await
+    }
+}
+
+/// The mode gate puts an `Ask` to a person through the same delegate, telling it why.
+#[async_trait]
+impl AskPerson for HitlPermissionDelegate {
+    async fn ask(
+        &self,
+        request: &RequestPermissionRequest,
+        why: &AskReason,
+    ) -> RequestPermissionResponse {
+        self.decide_or_deny(request, Some(why)).await
+    }
+}
+
+impl HitlPermissionDelegate {
+    /// The person's decision, or a denial: any error recording or reading the request fails closed.
+    async fn decide_or_deny(
+        &self,
+        request: &RequestPermissionRequest,
+        why: Option<&AskReason>,
+    ) -> RequestPermissionResponse {
+        self.decide_inner(request, why).await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, agent_id = %self.agent_id, "coding HITL: denying (delegate error)");
             deny(request)
         })
@@ -338,15 +363,28 @@ fn tool_label(request: &RequestPermissionRequest) -> String {
 /// the shell command, or the raw input), and the full `tool_call` + `options` for
 /// anything that wants the untouched ACP detail. Normalizing server-side keeps the
 /// UI from having to know each agent's tool shapes.
-fn permission_question(request: &RequestPermissionRequest) -> serde_json::Value {
+///
+/// When the mode gate is the one asking, `decision` says why a person is being asked (the mode and
+/// what the call does); a legacy HITL ask has none, and the field is absent.
+fn permission_question(
+    request: &RequestPermissionRequest,
+    why: Option<&AskReason>,
+) -> serde_json::Value {
     let tool_call = serde_json::to_value(&request.tool_call).unwrap_or(serde_json::Value::Null);
-    serde_json::json!({
+    let mut question = serde_json::json!({
         "kind": "acp_tool_permission",
         "tool_name": tool_display_name(&tool_call),
         "action": permission_action(&tool_call),
         "tool_call": request.tool_call,
         "options": request.options,
-    })
+    });
+    if let (Some(why), Some(fields)) = (why, question.as_object_mut()) {
+        fields.insert(
+            "decision".to_owned(),
+            serde_json::json!({ "verdict": "ask", "mode": why.mode, "action": why.action }),
+        );
+    }
+    question
 }
 
 /// The tool's display name for the card heading: its ACP `title` (e.g. the file
@@ -570,6 +608,27 @@ mod tests {
         let action = permission_action(&tc);
         assert_eq!(action["type"], "command");
         assert_eq!(action["command"], "echo 'hi' > f.txt");
+    }
+
+    #[test]
+    fn a_gate_ask_says_why_and_a_legacy_ask_does_not() {
+        let req = request(Some("Edit /x"), vec![]);
+        let legacy = permission_question(&req, None);
+        assert!(legacy.get("decision").is_none());
+
+        let why = AskReason {
+            mode: nasiko_types::session_mode::SessionMode::Ask,
+            action: "edit",
+        };
+        let gated = permission_question(&req, Some(&why));
+        assert_eq!(
+            gated["decision"],
+            serde_json::json!({ "verdict": "ask", "mode": "ask", "action": "edit" })
+        );
+        // The reason is the only difference: the card an approver sees is otherwise the same.
+        assert_eq!(gated["tool_name"], legacy["tool_name"]);
+        assert_eq!(gated["action"], legacy["action"]);
+        assert_eq!(gated["options"], legacy["options"]);
     }
 
     #[test]

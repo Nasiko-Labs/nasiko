@@ -83,7 +83,7 @@ Test:
   history           Show message history for a session
   delete-session    Delete a session
   harnesses         List the coding-agent harnesses a session can run on
-  session           Harness sessions: new / show / ls / suspend / rm (see HARNESS_SESSIONS.md)
+  session           Harness sessions: new / show / ls / mode / suspend / rm (see HARNESS_SESSIONS.md)
   context-strategy  get / set how your chat history is selected (pacms / topk / lastk)
   budget            get / set how much chat history a request carries (low / medium / high)
 
@@ -223,6 +223,8 @@ nasiko chat http://localhost:8000 "hello"                  # direct to a local a
 nasiko chat http://my-cp.com/api/orchestrator/a2a "route"  # explicit orchestrator URL
 nasiko chat my-agent --new "start over"                    # fresh conversation
 nasiko chat --session <id> "next step"                     # a harness session's turn
+nasiko chat --session <id> --mode plan "outline it"        # pick the session's mode first
+nasiko session mode <id> [plan|ask|auto_edit|auto|agent:<id>]  # show the mode, or pick one
 nasiko chat --tui                                          # full-screen TUI (ratatui)
 ```
 

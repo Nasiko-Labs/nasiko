@@ -3169,7 +3169,8 @@ async fn harness_agent_stream(
     .map_err(|e| match e {
         crate::coding::turn::CodingTurnError::Busy
         | crate::coding::turn::CodingTurnError::Superseded => A2aDispatchError::SessionBusy,
-        crate::coding::turn::CodingTurnError::NotConfigured(message) => {
+        crate::coding::turn::CodingTurnError::NotConfigured(message)
+        | crate::coding::turn::CodingTurnError::ModeNotEnforceable(message) => {
             A2aDispatchError::Unavailable(message)
         }
         e => {

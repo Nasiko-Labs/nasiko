@@ -1,0 +1,517 @@
+//! Integration tests for session modes over HTTP: `GET /api/sessions/{id}/modes`,
+//! `PUT /api/sessions/{id}/mode`, an agent's `max_session_mode` cap (`PUT /api/agents/{id}`), the
+//! constraint on `chat_sessions.desired_mode`, and the harness catalog's seeded `mode_map`.
+//!
+//! Requires infra (Postgres :5432, Redis, S3); skips when Postgres is unreachable:
+//!   cargo test -p nasiko-server --test session_modes_api -- --test-threads=1
+
+mod common;
+
+use chrono::{DateTime, Utc};
+use nasiko_server::coding::modes::mapping::ModeMap;
+use serde_json::{Value, json};
+use serial_test::serial;
+use uuid::Uuid;
+
+async fn init_admin(server: &common::TestServer) -> String {
+    let body: Value = server
+        .client
+        .post(server.url("/api/auth/initialize-admin"))
+        .json(&json!({"username": "admin", "email": "admin@test.local"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["user_id"].as_str().unwrap().to_owned()
+}
+
+async fn create_member(server: &common::TestServer, admin_id: &str) -> String {
+    let body: Value = common::as_superuser(
+        server.client.post(server.url("/api/users")),
+        admin_id,
+        "admin",
+    )
+    .json(&json!({"username": "bob", "email": "bob@test.local"}))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    body["id"].as_str().unwrap().to_owned()
+}
+
+/// A started server with an admin, and the platform harness agents seeded.
+async fn server_with_admin() -> (common::TestServer, String) {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    nasiko_server::seed::seed_harness_agents(&server.state).await;
+    (server, admin)
+}
+
+async fn create_session(server: &common::TestServer, admin: &str, harness: &str) -> String {
+    let resp = common::as_superuser(
+        server.client.post(server.url("/api/sessions")),
+        admin,
+        "admin",
+    )
+    .json(&json!({ "harness": harness }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 201);
+    let body: Value = resp.json().await.unwrap();
+    body["data"]["session_id"].as_str().unwrap().to_owned()
+}
+
+async fn get_modes(server: &common::TestServer, admin: &str, sid: &str) -> Value {
+    let resp = common::as_superuser(
+        server
+            .client
+            .get(server.url(&format!("/api/sessions/{sid}/modes"))),
+        admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.json::<Value>().await.unwrap()["data"].clone()
+}
+
+async fn put_mode(
+    server: &common::TestServer,
+    admin: &str,
+    sid: &str,
+    mode: &str,
+) -> reqwest::Response {
+    common::as_superuser(
+        server
+            .client
+            .put(server.url(&format!("/api/sessions/{sid}/mode"))),
+        admin,
+        "admin",
+    )
+    .json(&json!({ "mode": mode }))
+    .send()
+    .await
+    .unwrap()
+}
+
+async fn harness_agent_id(server: &common::TestServer, harness: &str) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT id FROM agents WHERE workload_kind = 'harness' AND name = harness_id \
+         AND harness_id = $1",
+    )
+    .bind(harness)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+async fn set_cap(server: &common::TestServer, admin: &str, harness: &str, cap: &str) {
+    let agent = harness_agent_id(server, harness).await;
+    let resp = common::as_superuser(
+        server
+            .client
+            .put(server.url(&format!("/api/agents/{agent}"))),
+        admin,
+        "admin",
+    )
+    .json(&json!({ "max_session_mode": cap }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+fn mode_names(canonical: &Value) -> Vec<String> {
+    canonical
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["mode"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn enabled(canonical: &Value) -> Vec<bool> {
+    canonical
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["enabled"].as_bool().unwrap())
+        .collect()
+}
+
+async fn code_of(resp: reqwest::Response) -> String {
+    resp.json::<Value>().await.unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+#[serial]
+async fn a_session_that_never_picked_reports_the_legacy_mode_with_every_mode_enabled() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert!(modes["desired"].is_null());
+    assert_eq!(
+        modes["managed"], false,
+        "no pick and no cap: the legacy path, untouched"
+    );
+    assert_eq!(
+        modes["effective"], "auto",
+        "a harness with HITL off already runs unasked"
+    );
+    assert_eq!(modes["ceiling"], "auto");
+    assert_eq!(
+        mode_names(&modes["canonical"]),
+        ["plan", "ask", "auto_edit", "auto"]
+    );
+    assert_eq!(enabled(&modes["canonical"]), [true, true, true, true]);
+    assert_eq!(
+        modes["agent_modes"],
+        json!([]),
+        "nothing advertised before a turn"
+    );
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn picking_a_mode_applies_at_the_next_turn_and_leaves_the_lease_alone() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "opencode").await;
+    let lease = |server: &common::TestServer, sid: String| {
+        let db = server.db.clone();
+        async move {
+            sqlx::query_as::<_, (Option<String>, i64, Option<DateTime<Utc>>, String)>(
+                "SELECT turn_owner, turn_fence, lease_expires_at, runtime_state \
+                 FROM chat_sessions WHERE session_id = $1",
+            )
+            .bind(sid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let before = lease(&server, sid.clone()).await;
+
+    let resp = put_mode(&server, &admin, &sid, "ask").await;
+    assert_eq!(resp.status(), 200);
+    let data = resp.json::<Value>().await.unwrap()["data"].clone();
+    assert_eq!(data["desired"], "ask");
+    assert_eq!(data["effective"], "ask");
+    assert_eq!(data["applies"], "next_turn");
+
+    // A running turn's heartbeat is fenced on these columns: picking a mode must not move them.
+    assert_eq!(lease(&server, sid.clone()).await, before);
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert_eq!(modes["desired"], "ask");
+    assert_eq!(modes["managed"], true);
+    assert_eq!(modes["effective"], "ask");
+
+    let session: Value = common::as_superuser(
+        server
+            .client
+            .get(server.url(&format!("/api/sessions/{sid}"))),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(session["data"]["desired_mode"], "ask");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_name_that_is_no_mode_is_a_400_with_a_stable_code() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    let resp = put_mode(&server, &admin, &sid, "turbo").await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(code_of(resp).await, "unknown_mode");
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert!(modes["desired"].is_null(), "a refused pick stores nothing");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_mode_above_the_agents_cap_is_refused_and_shown_as_disabled() {
+    let (server, admin) = server_with_admin().await;
+    set_cap(&server, &admin, "claude-code", "ask").await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    let refused = put_mode(&server, &admin, &sid, "auto_edit").await;
+    assert_eq!(refused.status(), 403);
+    assert_eq!(code_of(refused).await, "mode_above_ceiling");
+    assert_eq!(put_mode(&server, &admin, &sid, "ask").await.status(), 200);
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert_eq!(modes["ceiling"], "ask");
+    assert_eq!(enabled(&modes["canonical"]), [true, true, false, false]);
+    assert_eq!(modes["canonical"][3]["reason"], "above_ceiling");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_cap_below_the_legacy_level_holds_a_session_that_never_picked() {
+    let (server, admin) = server_with_admin().await;
+    set_cap(&server, &admin, "claude-code", "plan").await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert!(modes["desired"].is_null());
+    assert_eq!(modes["managed"], true, "the cap makes the session managed");
+    assert_eq!(modes["effective"], "plan");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn the_cap_is_validated_and_only_a_superuser_may_set_it() {
+    let (server, admin) = server_with_admin().await;
+    let bob = create_member(&server, &admin).await;
+    let agent = harness_agent_id(&server, "opencode").await;
+    let url = server.url(&format!("/api/agents/{agent}"));
+
+    let invalid = common::as_superuser(server.client.put(&url), &admin, "admin")
+        .json(&json!({ "max_session_mode": "turbo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(code_of(invalid).await, "unknown_mode");
+
+    let member = common::as_member(server.client.put(&url), &bob, "bob")
+        .json(&json!({ "max_session_mode": "plan" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member.status(), 403);
+
+    set_cap(&server, &admin, "opencode", "auto_edit").await;
+    let detail: Value = common::as_superuser(server.client.get(&url), &admin, "admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["data"]["max_session_mode"], "auto_edit");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn someone_elses_session_is_a_404_for_both_routes() {
+    let (server, admin) = server_with_admin().await;
+    let bob = create_member(&server, &admin).await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    let read = common::as_member(
+        server
+            .client
+            .get(server.url(&format!("/api/sessions/{sid}/modes"))),
+        &bob,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(read.status(), 404);
+    assert_eq!(code_of(read).await, "session_not_found");
+
+    let write = common::as_member(
+        server
+            .client
+            .put(server.url(&format!("/api/sessions/{sid}/mode"))),
+        &bob,
+        "bob",
+    )
+    .json(&json!({ "mode": "plan" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(write.status(), 404);
+    let own = get_modes(&server, &admin, &sid).await;
+    assert!(
+        own["desired"].is_null(),
+        "the owner's session was not touched"
+    );
+    server.cleanup().await;
+}
+
+/// What a turn would have stored: the modes Claude Code's adapter advertises.
+async fn advertise(server: &common::TestServer, sid: &str, modes: Value) {
+    sqlx::query("UPDATE chat_sessions SET available_modes = $2 WHERE session_id = $1")
+        .bind(sid)
+        .bind(modes)
+        .execute(&server.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn an_agents_own_mode_can_be_picked_once_advertised_and_counts_as_what_it_maps_to() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+    advertise(
+        &server,
+        &sid,
+        json!([
+            { "id": "default", "name": "Default", "description": null },
+            { "id": "plan", "name": "Plan", "description": null },
+            { "id": "bypassPermissions", "name": "Bypass", "description": null }
+        ]),
+    )
+    .await;
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    let by_id = |id: &str| {
+        modes["agent_modes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_id("plan")["counts_as"], "plan");
+    assert_eq!(by_id("bypassPermissions")["counts_as"], "auto");
+    assert_eq!(by_id("plan")["selectable"], true);
+
+    let picked = put_mode(&server, &admin, &sid, "agent:plan").await;
+    assert_eq!(picked.status(), 200);
+    assert_eq!(
+        picked.json::<Value>().await.unwrap()["data"]["effective"],
+        "plan"
+    );
+
+    let unknown = put_mode(&server, &admin, &sid, "agent:nope").await;
+    assert_eq!(unknown.status(), 400);
+    assert_eq!(code_of(unknown).await, "unknown_agent_mode");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn an_agent_mode_above_the_cap_cannot_be_picked() {
+    let (server, admin) = server_with_admin().await;
+    set_cap(&server, &admin, "claude-code", "ask").await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+    advertise(
+        &server,
+        &sid,
+        json!([{ "id": "bypassPermissions", "name": "Bypass", "description": null }]),
+    )
+    .await;
+
+    let resp = put_mode(&server, &admin, &sid, "agent:bypassPermissions").await;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(code_of(resp).await, "mode_above_ceiling");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_modes_are_listed_but_cannot_be_picked() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "codex").await;
+    advertise(
+        &server,
+        &sid,
+        json!([
+            { "id": "read-only", "name": "Read Only", "description": null },
+            { "id": "full-access", "name": "Full Access", "description": null }
+        ]),
+    )
+    .await;
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    let listed = modes["agent_modes"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|m| m["selectable"] == false));
+    assert!(
+        listed
+            .iter()
+            .all(|m| m["reason"] == "agent_mode_not_selectable")
+    );
+
+    let resp = put_mode(&server, &admin, &sid, "agent:read-only").await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(code_of(resp).await, "agent_mode_not_selectable");
+    // The four Nasiko modes work on Codex: the gate and the posture implement them.
+    assert_eq!(put_mode(&server, &admin, &sid, "plan").await.status(), 200);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn the_database_refuses_a_stored_mode_that_is_not_a_mode() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+    let set = |value: &'static str| {
+        let db = server.db.clone();
+        let sid = sid.clone();
+        async move {
+            sqlx::query("UPDATE chat_sessions SET desired_mode = $2 WHERE session_id = $1")
+                .bind(sid)
+                .bind(value)
+                .execute(&db)
+                .await
+        }
+    };
+    assert!(set("turbo").await.is_err());
+    assert!(set("agent:").await.is_err());
+    assert!(set("plan").await.is_ok());
+    assert!(set("agent:acceptEdits").await.is_ok());
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn the_seeded_mode_maps_parse_and_say_what_each_harness_can_do() {
+    let (server, _admin) = server_with_admin().await;
+    let rows: Vec<(String, Value)> =
+        sqlx::query_as("SELECT id, mode_map FROM harness_catalog ORDER BY id")
+            .fetch_all(&server.db)
+            .await
+            .unwrap();
+    let map_of = |id: &str| {
+        let (_, json) = rows.iter().find(|(row_id, _)| row_id == id).unwrap();
+        ModeMap::from_json(json).unwrap_or_else(|e| panic!("{id}: {e}"))
+    };
+
+    // Claude Code and OpenCode map every Nasiko mode to a real agent mode: they can always be
+    // put back, so their own modes may be picked.
+    assert!(map_of("claude-code").resets_natively());
+    assert!(map_of("opencode").resets_natively());
+    // Codex's presets would loosen its ask posture, so it maps to none and lists only.
+    assert!(!map_of("codex").resets_natively());
+    assert!(
+        !map_of("codex").is_empty(),
+        "explicit nulls, not an unmapped agent"
+    );
+
+    assert_eq!(
+        map_of("claude-code").canonical_for_native("bypassPermissions"),
+        nasiko_types::session_mode::SessionMode::Auto
+    );
+    server.cleanup().await;
+}

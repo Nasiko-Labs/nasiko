@@ -40,13 +40,14 @@
 //! reaper suspends it if nobody does.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::response::Response;
-use nasiko_acp_client::{AcpConnectConfig, AcpConnection, AcpError, connect_ws};
+use nasiko_acp_client::{AcpConnectConfig, AcpConnection, AcpError, SessionId, connect_ws};
 use nasiko_runtime::{SandboxHandle, SandboxKey, SandboxTransport, WORKSPACE_MOUNT};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -61,11 +62,17 @@ use super::identity::{mint_session_token, session_env, shim_token};
 use super::keys::{session_key, set_sandbox_key};
 use super::live::{LiveRegistration, LiveTurn};
 use super::model::{SessionRow, SessionRuntimeState, SessionStore};
+use super::modes as session_modes;
 use super::pending::{clear_pending, set_pending};
 use super::profile::{HarnessProfile, ModelChoice, ProfileInputs, model_choice_for_user};
-use super::scratch::add_scratch_env;
-use super::token::{TokenNeeds, ensure_sandbox_token};
+use super::scratch::{add_scratch_env, session_scratch_dir};
+use super::token::{TokenNeeds, confirm_lease, ensure_sandbox_token, stop_for_new_env};
 use crate::coding::lifecycle::{self, TurnLease};
+use crate::coding::modes::apply::{Applied, Wanted, apply_session_mode};
+use crate::coding::modes::event::{ModeActor, ModeEvent};
+use crate::coding::modes::gate::GateSpec;
+use crate::coding::modes::mapping::ModeMap;
+use crate::coding::modes::scope::WorkspaceRoots;
 use crate::coding::permission::PendingPermissionSink;
 use crate::coding::proxy::{CodingAgentKind, HarnessTarget, codex_hitl_args};
 use crate::coding::questions::TurnQuestions;
@@ -429,20 +436,52 @@ async fn start_turn(
     let keyed = set_sandbox_key(&ctx.state.db, ctx.lease, &session_key(&ctx.req.session)).await;
     require_fence(keyed).map_err(|e| StartFailure::before_acquire(&ctx.req.session, e))?;
 
-    let (handle, env) = provision_sandbox(ctx).await?;
+    let provisioned = provision_sandbox(ctx).await?;
     ctx.gate().map_err(StartFailure::running)?;
-    begin_prompt(ctx, turn_token, token_id, &handle, env).await
+    begin_prompt(ctx, turn_token, token_id, provisioned).await
+}
+
+/// What a turn knows about its session's mode.
+struct TurnMode {
+    /// What the session's mode comes to this turn.
+    resolved: session_modes::ResolvedMode,
+    /// The harness's mapping of Nasiko modes onto the agent's own.
+    map: ModeMap,
+    /// Where the gate judges paths; filled once the shim reports the workspace.
+    roots: WorkspaceRoots,
+}
+
+/// The mode this turn runs in, from the row the turn read after taking its lease: so a mode set
+/// while a turn runs reaches the next turn and never one already running.
+fn turn_mode(req: &HarnessTurnRequest<'_>, harness: &Harness) -> TurnMode {
+    let context = session_modes::ModeContext::new(req.target, harness);
+    TurnMode {
+        resolved: session_modes::resolve(req.session.desired_mode.as_deref(), &context),
+        map: context.map,
+        roots: WorkspaceRoots::default(),
+    }
+}
+
+/// What provisioning produced: the sandbox, the env its shim is configured with, and the mode the
+/// turn runs in.
+struct Provisioned {
+    handle: SandboxHandle,
+    env: HashMap<String, String>,
+    mode: TurnMode,
 }
 
 /// Get the session a sandbox with its full env: harness, token, spec, acquire, record the ref.
 /// Nothing here revokes a credential when `acquire` fails.
-async fn provision_sandbox(
-    ctx: &TurnCtx<'_, '_>,
-) -> Result<(SandboxHandle, HashMap<String, String>), StartFailure> {
+async fn provision_sandbox(ctx: &TurnCtx<'_, '_>) -> Result<Provisioned, StartFailure> {
     let (state, req) = (ctx.state, ctx.req);
     let early = |e: CodingTurnError| StartFailure::before_acquire(&req.session, e);
-    let hitl = hitl_kind(&req.target.harness_id, req.target.hitl_enabled).map_err(early)?;
-    let harness = turn_harness(state, req.target, hitl).await.map_err(early)?;
+    let catalog_row = load_harness(state, req.target).await.map_err(early)?;
+    let mode = turn_mode(req, &catalog_row);
+    // Nasiko can only gate what the agent asks about, so a session held to a mode below `auto`
+    // (or to HITL) needs its agent forced into the ask-everything posture.
+    let asks = session_modes::needs_ask_posture(req.target.hitl_enabled, &mode.resolved);
+    let hitl = hitl_kind(&req.target.harness_id, asks).map_err(early)?;
+    let harness = with_hitl_argv(catalog_row, hitl);
     let token = ensure_sandbox_token(&TokenNeeds {
         state,
         lease: ctx.lease,
@@ -454,6 +493,11 @@ async fn provision_sandbox(
     .await
     .map_err(early)?;
     ctx.gate().map_err(early)?;
+    let sandbox_exists = req.session.sandbox_ref.is_some();
+    let recreated = session_modes::posture_is_stale(asks, req.session.ask_posture, sandbox_exists);
+    if recreated {
+        recreate_for_posture(ctx).await.map_err(early)?;
+    }
     let workspace = workspace_env(state, req).await;
     let gateway = nasiko_llm_router::GatewayConfig::from_env();
     let profile = turn_profile(state, req, &gateway, hitl.is_some()).await;
@@ -482,6 +526,9 @@ async fn provision_sandbox(
         .set_sandbox_ref_fenced(ctx.lease, &handle.sandbox_ref())
         .await;
     require_fence(recorded).map_err(StartFailure::running)?;
+    record_posture(ctx, &handle, Posture { asks, recreated })
+        .await
+        .map_err(StartFailure::running)?;
     // The decorator adds the platform's OTEL env inside `acquire`; a shim configured over HTTP
     // gets the same additions here.
     let mut env = spec.env;
@@ -489,7 +536,49 @@ async fn provision_sandbox(
         &state.config,
         &spec.key,
     ));
-    Ok((handle, env))
+    Ok(Provisioned { handle, env, mode })
+}
+
+/// The session's sandbox was created before the agent was forced to ask, and a sandbox's env is
+/// fixed when it is created on some providers, so it is stopped and the next acquire brings it up
+/// with the posture. Its files stay (`stop_for_new_env`). Stopping destroys on this turn's say-so,
+/// so the lease is confirmed first.
+async fn recreate_for_posture(ctx: &TurnCtx<'_, '_>) -> Result<(), CodingTurnError> {
+    tracing::info!(
+        session_id = ctx.session_id(),
+        "recreating the sandbox: the session's mode needs the agent to ask before acting"
+    );
+    confirm_lease(ctx.state, ctx.lease).await?;
+    stop_for_new_env(ctx.state.sandbox.as_ref(), &ctx.req.session).await
+}
+
+/// What this turn did about the sandbox's ask posture.
+struct Posture {
+    /// Whether the session needs the agent forced to ask before it acts.
+    asks: bool,
+    /// Whether this turn stopped the sandbox so that the next acquire brings it up on that env.
+    recreated: bool,
+}
+
+/// Remember whether the sandbox just acquired carries the ask posture, when this acquire decided
+/// that: a sandbox this turn recreated or created, or one on a provider that applies the new env
+/// on resume. A resumed Docker container keeps the env it was created with, so what it carries is
+/// unchanged and the flag is left alone.
+async fn record_posture(
+    ctx: &TurnCtx<'_, '_>,
+    handle: &SandboxHandle,
+    posture: Posture,
+) -> Result<(), CodingTurnError> {
+    let created_now = ctx.req.session.sandbox_ref.as_deref() != Some(handle.sandbox_ref().as_str());
+    let carried =
+        posture.recreated || created_now || ctx.state.sandbox.resume_takes_new_env(handle).await?;
+    if !carried || ctx.req.session.ask_posture == posture.asks {
+        return Ok(());
+    }
+    let written = SessionStore::new(ctx.state.db.clone())
+        .set_ask_posture_fenced(ctx.lease, posture.asks)
+        .await;
+    require_fence(written)
 }
 
 /// Attach to the sandbox, open the agent session, send the prompt and hand the turn to its driver.
@@ -497,14 +586,14 @@ async fn begin_prompt(
     ctx: &TurnCtx<'_, '_>,
     turn_token: String,
     token_id: &RevokedTokenId,
-    handle: &SandboxHandle,
-    env: HashMap<String, String>,
+    provisioned: Provisioned,
 ) -> Result<StartedTurn, StartFailure> {
+    let Provisioned { handle, env, mode } = provisioned;
     let (state, req, lease) = (ctx.state, ctx.req, ctx.lease);
     // The delegate runs off the ACP loop and announces approvals on the same channel the turn's
     // updates flow through.
     let (out_tx, out_rx) = mpsc::unbounded_channel::<CodingTurnEvent>();
-    let policy = turn_policy(ctx, out_tx.clone());
+    let policy = turn_policy(ctx, &mode, out_tx.clone());
     let (
         Attached {
             conn,
@@ -514,7 +603,7 @@ async fn begin_prompt(
             workspace,
         },
         bearer,
-    ) = connect_shim(ctx, handle, env, policy)
+    ) = connect_shim(ctx, &handle, env, policy)
         .await
         .map_err(StartFailure::running)?;
     // The workspace reads go through the same shim, on the same client and routing.
@@ -537,9 +626,15 @@ async fn begin_prompt(
     require_fence(running).map_err(StartFailure::running)?;
 
     let cwd = session_cwd(workspace.as_deref());
+    // The gate was built before the shim reported where the workspace is; it learns it here, before
+    // the agent can send its first request.
+    mode.roots.set(session_roots(&cwd, &req.session));
     let params = session_params(state, &Some(turn_token), cwd, conn.capabilities().mcp_http)
         .map_err(StartFailure::running)?;
     let acp_session = open_acp_session(&state.db, &conn, lease, params)
+        .await
+        .map_err(StartFailure::running)?;
+    prepare_session_mode(ctx, &conn, &acp_session, &mode, &out_tx)
         .await
         .map_err(StartFailure::running)?;
     // The session may have been loaded, which writes nothing fenced: check the lease directly.
@@ -589,6 +684,7 @@ async fn begin_prompt(
 /// The permission policy of this turn's agent session.
 fn turn_policy(
     ctx: &TurnCtx<'_, '_>,
+    mode: &TurnMode,
     out_tx: mpsc::UnboundedSender<CodingTurnEvent>,
 ) -> nasiko_acp_client::PermissionPolicy {
     let (state, req) = (ctx.state, ctx.req);
@@ -605,9 +701,103 @@ fn turn_policy(
             })),
             cancel: Some(ctx.live.cancel.clone()),
             questions: ctx.questions.clone(),
+            mode: mode_gate(mode),
         },
         out_tx,
     )
+}
+
+/// The gate to hold the agent to, when the session is held to a mode; `None` keeps the legacy rule.
+fn mode_gate(mode: &TurnMode) -> Option<GateSpec> {
+    mode.resolved.managed.then(|| GateSpec {
+        mode: mode.resolved.effective,
+        roots: mode.roots.clone(),
+    })
+}
+
+/// The directories the agent may change without asking: the session's workspace, and its scratch
+/// area (package caches and build output the harness writes through its own tools).
+fn session_roots(cwd: &std::path::Path, session: &SessionRow) -> Vec<PathBuf> {
+    vec![
+        cwd.to_path_buf(),
+        PathBuf::from(session_scratch_dir(&session_key(session))),
+    ]
+}
+
+/// Record what the agent says about its modes and, when the session is held to a mode, put the
+/// agent in the native mode that stands for it. A session that cannot be held to its mode does not
+/// run: the turn stops here, before the prompt.
+async fn prepare_session_mode(
+    ctx: &TurnCtx<'_, '_>,
+    conn: &AcpConnection,
+    session: &SessionId,
+    mode: &TurnMode,
+    events: &mpsc::UnboundedSender<CodingTurnEvent>,
+) -> Result<(), CodingTurnError> {
+    if !mode.resolved.managed {
+        // Nothing to apply, but the modes are still worth keeping for the modes API.
+        return remember_modes(ctx, conn.modes(session).as_ref(), None).await;
+    }
+    let wanted = Wanted {
+        effective: mode.resolved.effective,
+        requested: mode.resolved.requested.as_ref(),
+        map: &mode.map,
+    };
+    let applied = apply_session_mode(conn, session, &wanted)
+        .await
+        .map_err(|refused| CodingTurnError::ModeNotEnforceable(refused.to_string()))?;
+    remember_modes(
+        ctx,
+        applied.modes.as_ref(),
+        applied.agent_mode_id.as_deref(),
+    )
+    .await?;
+    // Best effort: a closed receiver means no one is watching the stream.
+    let _ = events.send(CodingTurnEvent::Mode(applied_event(
+        &mode.resolved,
+        &applied,
+    )));
+    Ok(())
+}
+
+/// Write the modes the agent advertised, and the one it is in, to the session row so the modes API
+/// can show them between turns. An agent that advertised none leaves the row as it was.
+async fn remember_modes(
+    ctx: &TurnCtx<'_, '_>,
+    modes: Option<&nasiko_acp_client::SessionModes>,
+    current: Option<&str>,
+) -> Result<(), CodingTurnError> {
+    let Some(modes) = modes else {
+        return Ok(());
+    };
+    let written = SessionStore::new(ctx.state.db.clone())
+        .record_agent_modes_fenced(
+            ctx.lease,
+            current.or(modes.current.as_deref()),
+            &session_modes::stored_modes_json(modes),
+        )
+        .await;
+    require_fence(written)
+}
+
+/// The `mode` event announcing what a turn started in.
+fn applied_event(resolved: &session_modes::ResolvedMode, applied: &Applied) -> ModeEvent {
+    let warnings: Vec<&str> = resolved
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .chain(applied.warning.as_deref())
+        .collect();
+    ModeEvent::Applied {
+        canonical: resolved.effective,
+        agent_mode_id: applied.agent_mode_id.clone(),
+        by: if resolved.requested.is_some() {
+            ModeActor::User
+        } else {
+            ModeActor::Nasiko
+        },
+        warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
+    }
 }
 
 /// Mint the shim bearer, build the configuration once, and connect to the shim.
@@ -633,32 +823,31 @@ async fn connect_shim(
     Ok((attached, bearer))
 }
 
-/// The approval mode a HITL-gated harness needs, from its catalog id. `None` when HITL is off. A
-/// harness whose kind is unknown cannot be gated, so HITL on it is an error rather than a turn
-/// that runs unguarded.
-fn hitl_kind(
-    harness_id: &str,
-    hitl_enabled: bool,
-) -> Result<Option<CodingAgentKind>, CodingTurnError> {
-    if !hitl_enabled {
+/// The approval mode a gated harness needs, from its catalog id. `None` when the session needs no
+/// gating (`asks` is false). A harness whose kind is unknown cannot be gated, so a session that
+/// needs gating on it (HITL, or a session mode below `auto`) is an error rather than a turn that
+/// runs unguarded.
+fn hitl_kind(harness_id: &str, asks: bool) -> Result<Option<CodingAgentKind>, CodingTurnError> {
+    if !asks {
         return Ok(None);
     }
     CodingAgentKind::from_harness_id(harness_id)
         .map(Some)
         .map_err(|_| {
             CodingTurnError::Setup(format!(
-                "HITL requested but harness {harness_id} has no approval mode"
+                "the session needs its agent to ask before acting (HITL or a session mode) but \
+                 harness {harness_id} has no approval mode"
             ))
         })
 }
 
-/// The catalog entry a turn runs, with the HITL-forcing argv applied where the harness needs it.
-async fn turn_harness(
+/// The catalog entry a turn runs. A harness an operator withdrew (`enabled = false`) or that is
+/// not in the catalog is not configured on this server.
+async fn load_harness(
     state: &AppState,
     target: &HarnessTarget,
-    hitl: Option<CodingAgentKind>,
 ) -> Result<Harness, CodingTurnError> {
-    let harness = HarnessCatalog::new(state.db.clone())
+    HarnessCatalog::new(state.db.clone())
         .get(&target.harness_id)
         .await?
         .filter(|h| h.enabled)
@@ -667,8 +856,7 @@ async fn turn_harness(
                 "Harness '{}' is not enabled on this server",
                 target.harness_id
             ))
-        })?;
-    Ok(with_hitl_argv(harness, hitl))
+        })
 }
 
 /// Codex only asks before acting when told to on its command line (OpenCode is nudged through
@@ -1030,6 +1218,10 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
+            desired_mode: None,
+            current_agent_mode_id: None,
+            available_modes: None,
+            ask_posture: false,
             created_at: chrono::Utc::now(),
         }
     }
@@ -1052,6 +1244,7 @@ mod tests {
             min_cpu_milli: 500,
             min_memory: "1Gi".into(),
             enabled: true,
+            mode_map: serde_json::json!({}),
         }
     }
 

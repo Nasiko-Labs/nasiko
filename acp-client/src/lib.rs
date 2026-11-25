@@ -34,6 +34,7 @@
 mod capability;
 mod connection;
 mod error;
+mod modes;
 mod permission;
 mod telemetry;
 mod transport;
@@ -42,6 +43,7 @@ mod turn;
 pub use capability::{NegotiatedCapabilities, RequiredCapabilities};
 pub use connection::{AcpConnectConfig, AcpConnection, TlsConfig, connect_local};
 pub use error::{AcpError, ConnectFailure};
+pub use modes::{AgentMode, ModeSurface, SessionModes, SetModeOutcome, current_mode_in};
 pub use permission::{
     PermissionDelegate, PermissionPolicy, select_allow_option, select_reject_option,
 };

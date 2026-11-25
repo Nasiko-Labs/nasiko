@@ -16,6 +16,7 @@ pub mod identity;
 pub mod keys;
 pub mod live;
 pub mod model;
+pub mod modes;
 pub mod pending;
 pub mod profile;
 pub mod reaper;

@@ -9,7 +9,6 @@
  * text, like the real server.
  */
 import { http, HttpResponse, type HttpHandler } from 'msw'
-import { externalAgentHandlers, resetExternalAgents } from './externalAgents'
 import type { components } from '@nasiko/data-access/schema.gen'
 import { mockEntries as parseMockList } from '@nasiko/features/chat/search'
 import { SPEND_LIMIT } from '@nasiko/features/router/tuning'
@@ -124,6 +123,7 @@ import {
 import { composioHandlers, resetComposioMock } from './composio'
 import { buildMcpState, mcpHandlers, type McpState } from './mcp'
 import { optimizationHandlers, resetOptimizationMock } from './optimization'
+import { resetSessionModesMock, sessionModesHandlers } from './sessionModes'
 import { buildWorkflowsState, workflowHandlers, type WorkflowsState } from './workflows'
 import { buildFlowsState, flowHandlers, type FlowsState } from './flows'
 import { eventHandlers } from './events'
@@ -172,7 +172,7 @@ const setLoggedIn = (value: boolean) => {
  * - `transcribe-unconfigured`: dictation's `POST /api/transcribe` answers 503, as a server without an OpenAI key does.
  */
 /** `/api/agents/<segment>` routes that aren't an agent id (`agents/mod.rs` router). */
-const AGENTS_STATIC = new Set(['uploads', 'deployments', 'external'])
+const AGENTS_STATIC = new Set(['uploads', 'deployments'])
 
 export const CHAT_PAGE_VARIANTS = [
   'no-agents',
@@ -693,7 +693,6 @@ export const onMockReset = (fn: () => void) => void editionResets.add(fn)
 /** Drop agent, router and chat mutations (tests call this between cases). */
 export function resetAgentsMock() {
   for (const fn of editionResets) fn()
-  resetExternalAgents()
   agentsState = null
   deployState = null
   routerState = null
@@ -709,6 +708,7 @@ export function resetAgentsMock() {
   assessmentBookings = []
   codingAgentsState = null
   resetOptimizationMock()
+  resetSessionModesMock()
   resetChatMock()
   resetOverviewMock()
   tryRunAt = {}
@@ -991,6 +991,11 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       }),
     ),
   ]),
+  // A harness session's mode (oss/server/src/sessions/modes.rs; mocks/sessionModes.ts): the picker's GET and PUT.
+  'session-modes': sessionModesHandlers({
+    loggedIn: () => loggedIn,
+    unauthorized: () => unauthorized(),
+  }),
   // Coding-agent sync progress (`coding_agent_onboarding.rs`: bare JSON, plain-text errors) and the desktop app's
   // own `/__nasiko/coding-agents/*` (a 404 unless a desktop variant is on).
   'coding-agents': codingAgentsHandlers({
@@ -2936,12 +2941,6 @@ function deployHandlers(): HttpHandler[] {
         },
       })
       return new HttpResponse(stream, { headers: { 'Content-Type': 'text/event-stream' } })
-    }),
-    ...externalAgentHandlers({
-      getAgents,
-      ownerId: () => ADMIN_ID,
-      now: () => nowFn(),
-      loggedIn: () => loggedIn,
     }),
   ]
 }

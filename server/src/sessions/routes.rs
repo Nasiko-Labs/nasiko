@@ -10,7 +10,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -21,8 +21,10 @@ use uuid::Uuid;
 use super::admission::refuse_session;
 use super::catalog::{Harness, HarnessCatalog, PLATFORM_HARNESS_AGENT};
 use super::model::{ListedSession, SessionFilter, SessionRow, SessionRuntimeState, SessionStore};
+use super::modes::{self, ModeContext, ModeError, ViewInputs};
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
 use crate::auth::Claims;
+use crate::coding::proxy::{AgentTarget, load_agent_target};
 use crate::state::AppState;
 
 const MAX_REPO_LEN: usize = 2048;
@@ -36,6 +38,8 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/suspend", post(suspend_session))
         .route("/sessions/{id}/tools/{tool_id}/diff", get(get_tool_diff))
+        .route("/sessions/{id}/modes", get(get_session_modes))
+        .route("/sessions/{id}/mode", put(put_session_mode))
 }
 
 /// A failed request: status, stable machine slug, human message.
@@ -123,6 +127,9 @@ struct SessionView {
     last_turn_at: Option<DateTime<Utc>>,
     suspended_at: Option<DateTime<Utc>>,
     workspace_repo: Option<String>,
+    /// The mode the user picked (`plan`, `ask`, `auto_edit`, `auto`, `agent:<id>`); null until they
+    /// pick one. `GET /sessions/{id}/modes` has the rest.
+    desired_mode: Option<String>,
 }
 
 impl SessionView {
@@ -136,6 +143,7 @@ impl SessionView {
             last_turn_at: row.last_turn_at,
             suspended_at: row.suspended_at,
             workspace_repo: row.workspace_repo,
+            desired_mode: row.desired_mode,
         }
     }
 }
@@ -253,6 +261,117 @@ async fn get_session(
 ) -> ApiResult<Response> {
     let (row, harness) = owned_session(&state, &claims, &id).await?;
     Ok(Json(json!({ "data": SessionView::new(row, harness) })).into_response())
+}
+
+impl From<ModeError> for ApiError {
+    fn from(error: ModeError) -> Self {
+        match error {
+            ModeError::Unknown => Self(
+                StatusCode::BAD_REQUEST,
+                "unknown_mode",
+                "unknown session mode; use plan, ask, auto_edit, auto or agent:<id>",
+            ),
+            ModeError::UnknownAgentMode => Self(
+                StatusCode::BAD_REQUEST,
+                "unknown_agent_mode",
+                "the agent has no mode with that id",
+            ),
+            ModeError::AgentModeNotSelectable => Self(
+                StatusCode::BAD_REQUEST,
+                "agent_mode_not_selectable",
+                "this harness's own modes cannot be selected",
+            ),
+            ModeError::UnsupportedHarness => Self(
+                StatusCode::BAD_REQUEST,
+                "mode_unsupported_harness",
+                "this harness cannot be held to that session mode",
+            ),
+            ModeError::AboveCeiling { .. } => Self(
+                StatusCode::FORBIDDEN,
+                "mode_above_ceiling",
+                "that mode is above what this agent allows",
+            ),
+        }
+    }
+}
+
+/// What a session's mode is decided from: its agent's cap and HITL flag, and its harness's mode
+/// map. A session whose agent or harness is gone is not found, like one that is someone else's.
+async fn mode_context(state: &AppState, row: &SessionRow) -> ApiResult<ModeContext> {
+    let agent_id = row.agent_id.ok_or(ApiError::NOT_FOUND)?;
+    let target = match load_agent_target(&state.db, agent_id)
+        .await
+        .map_err(|e| ApiError::internal("load the session's agent", e))?
+    {
+        Some(AgentTarget::Harness(target)) => target,
+        _ => return Err(ApiError::NOT_FOUND),
+    };
+    let harness = HarnessCatalog::new(state.db.clone())
+        .get(&target.harness_id)
+        .await
+        .map_err(|e| ApiError::internal("get harness", e))?
+        .ok_or(ApiError::NOT_FOUND)?;
+    Ok(ModeContext::new(&target, &harness))
+}
+
+/// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko
+/// modes can be picked, and the agent's own modes (as the agent last advertised them: empty until
+/// a turn has opened the session).
+async fn get_session_modes(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let (row, _) = owned_session(&state, &claims, &id).await?;
+    let context = mode_context(&state, &row).await?;
+    let advertised = modes::stored_agent_modes(row.available_modes.as_ref());
+    let view = modes::view(
+        &ViewInputs {
+            stored_pick: row.desired_mode.as_deref(),
+            current_agent_mode_id: row.current_agent_mode_id.as_deref(),
+            advertised: &advertised,
+        },
+        &context,
+    );
+    Ok(Json(json!({ "data": view })).into_response())
+}
+
+#[derive(Deserialize)]
+struct SetMode {
+    /// `plan`, `ask`, `auto_edit`, `auto`, or `agent:<id>`.
+    mode: String,
+}
+
+/// `PUT /api/sessions/{id}/mode`: pick the session's mode. It takes effect at the session's next
+/// turn; a turn already running keeps the mode it started in.
+async fn put_session_mode(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<String>,
+    Json(body): Json<SetMode>,
+) -> ApiResult<Response> {
+    let (row, _) = owned_session(&state, &claims, &id).await?;
+    let context = mode_context(&state, &row).await?;
+    let advertised: Vec<String> = modes::stored_agent_modes(row.available_modes.as_ref())
+        .into_iter()
+        .map(|mode| mode.id)
+        .collect();
+    let pick = modes::validate_pick(&body.mode, &context, &advertised)?.to_string();
+    let stored = SessionStore::new(state.db.clone())
+        .set_desired_mode(&id, &pick)
+        .await
+        .map_err(|e| ApiError::internal("set the session's mode", e))?;
+    if !stored {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let resolved = modes::resolve(Some(&pick), &context);
+    Ok(Json(json!({ "data": {
+        "desired": pick,
+        "effective": resolved.effective,
+        "applies": "next_turn",
+        "warnings": resolved.warnings,
+    }}))
+    .into_response())
 }
 
 #[derive(Deserialize)]

@@ -8,6 +8,7 @@
 //! [`DeploymentSpec`] to bring its container up.
 
 use nasiko_runtime::{ContainerId, DeploymentSpec, WorkloadKind};
+use nasiko_types::session_mode::SessionMode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -39,6 +40,8 @@ pub struct HarnessTarget {
     pub harness_id: String,
     /// Whether tool use is gated behind human approval.
     pub hitl_enabled: bool,
+    /// The highest session mode an administrator allows on this agent; `None` is no cap.
+    pub max_session_mode: Option<SessionMode>,
 }
 
 /// What an A2A request to a code-driving agent resolves to.
@@ -212,7 +215,7 @@ pub enum LoadTargetError {
 }
 
 /// The `agents` columns [`load_agent_target`] reads: `(name, image, owner_id, writable_path,
-/// hitl_enabled, workload_kind, harness_id)`.
+/// hitl_enabled, workload_kind, harness_id, max_session_mode)`.
 type AnyTargetRow = (
     String,
     Option<String>,
@@ -220,6 +223,7 @@ type AnyTargetRow = (
     Option<String>,
     bool,
     String,
+    Option<String>,
     Option<String>,
 );
 
@@ -237,7 +241,8 @@ pub async fn load_agent_target(
     agent_id: Uuid,
 ) -> Result<Option<AgentTarget>, LoadTargetError> {
     let row: Option<AnyTargetRow> = sqlx::query_as(
-        "SELECT name, image, owner_id, writable_path, hitl_enabled, workload_kind, harness_id \
+        "SELECT name, image, owner_id, writable_path, hitl_enabled, workload_kind, harness_id, \
+                max_session_mode \
          FROM agents \
          WHERE id = $1 AND workload_kind IN ('acp_coding_agent', 'harness') \
            AND deleted_at IS NULL",
@@ -245,7 +250,9 @@ pub async fn load_agent_target(
     .bind(agent_id)
     .fetch_optional(db)
     .await?;
-    let Some((name, image, owner_id, writable_path, hitl_enabled, kind, harness_id)) = row else {
+    let Some((name, image, owner_id, writable_path, hitl_enabled, kind, harness_id, max_mode)) =
+        row
+    else {
         return Ok(None);
     };
     if kind == "harness" {
@@ -256,6 +263,7 @@ pub async fn load_agent_target(
             owner_id,
             harness_id,
             hitl_enabled,
+            max_session_mode: stored_ceiling(max_mode.as_deref(), agent_id),
         })));
     }
     let Some(image) = image else {
@@ -263,6 +271,16 @@ pub async fn load_agent_target(
     };
     coding_target(name, image, owner_id, writable_path, hitl_enabled)
         .map(|t| Some(AgentTarget::Coding(t)))
+}
+
+/// The cap stored on an agent. The column's CHECK constraint makes an unparseable value
+/// impossible, but if one ever appears the safe reading is the strictest mode, never "no cap".
+fn stored_ceiling(stored: Option<&str>, agent_id: Uuid) -> Option<SessionMode> {
+    let stored = stored?;
+    Some(stored.parse().unwrap_or_else(|_| {
+        tracing::error!(%agent_id, stored, "unreadable max_session_mode; treating it as plan");
+        SessionMode::Plan
+    }))
 }
 
 /// Build the exec-path target, rejecting an image no adapter can drive.

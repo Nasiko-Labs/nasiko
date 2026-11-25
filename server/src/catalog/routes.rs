@@ -776,6 +776,10 @@ pub(crate) struct AgentDetailResponse {
     /// compress_enabled gives above.
     #[serde(rename = "parking_policy")]
     parking_policy: String,
+    /// The highest session mode an administrator allows on this agent (`plan`, `ask`,
+    /// `auto_edit` or `auto`); `null` is no cap.
+    #[serde(rename = "max_session_mode")]
+    max_session_mode: Option<String>,
     /// Whether this server keeps a `resident` agent always on. `false` where every framework
     /// agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
     /// so the UI shows the choice unavailable instead of offering one that has no effect.
@@ -891,9 +895,10 @@ pub(crate) async fn get_one(
 
     let can_manage = crate::acl::can_manage_agent(&state, &claims, agent.id).await;
     // Columns the shared `Agent` row does not carry, so every query mapping into it keeps working.
-    let (coding_agent_integration_id, parking_policy) =
-        match sqlx::query_as::<_, (Option<String>, String)>(
-            "SELECT coding_agent_integration_id, parking_policy FROM agents WHERE id = $1",
+    let (coding_agent_integration_id, parking_policy, max_session_mode) =
+        match sqlx::query_as::<_, (Option<String>, String, Option<String>)>(
+            "SELECT coding_agent_integration_id, parking_policy, max_session_mode \
+             FROM agents WHERE id = $1",
         )
         .bind(agent.id)
         .fetch_one(&state.db)
@@ -925,6 +930,7 @@ pub(crate) async fn get_one(
         minimal_code_enabled: agent.minimal_code_enabled,
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
+        max_session_mode,
         resident_available: state.agent_scaling.honours_resident_policy(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),
         metadata: agent.metadata.0.clone(),
@@ -1113,6 +1119,45 @@ async fn has_image(state: &AppState, id: Uuid) -> sqlx::Result<bool> {
         .map(|has| has.unwrap_or(false))
 }
 
+/// A `{"error", "code"}` body (`oss/docs/API_CONVENTIONS.md` §2) for a refusal in this module.
+fn coded_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": message, "code": code })),
+    )
+        .into_response()
+}
+
+/// The `max_session_mode` an update asks for, validated, or the response that refuses it. `None`
+/// (field absent) leaves the stored value alone.
+///
+/// Only a superuser may change the cap, even to the value already stored: it limits what the
+/// agent's own owner can do, so a cap the owner could lift would not be one.
+fn requested_session_cap(
+    claims: &Claims,
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, Response> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if !claims.is_superuser {
+        return Err(coded_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only a superuser can set an agent's session mode cap",
+        ));
+    }
+    raw.parse::<nasiko_types::session_mode::SessionMode>()
+        .map(|mode| Some(mode.as_str()))
+        .map_err(|_| {
+            coded_error(
+                StatusCode::BAD_REQUEST,
+                "unknown_mode",
+                "max_session_mode must be one of: plan, ask, auto_edit, auto",
+            )
+        })
+}
+
 /// Update an agent's catalog metadata. Owner-or-superuser only.
 #[utoipa::path(
     put,
@@ -1192,6 +1237,11 @@ pub(crate) async fn update(
                     .into_response();
             }
         },
+    };
+
+    let max_session_mode = match requested_session_cap(&claims, body.max_session_mode.as_deref()) {
+        Ok(cap) => cap,
+        Err(refusal) => return refusal,
     };
 
     let mut tx = match state.db.begin().await {
@@ -1301,6 +1351,7 @@ pub(crate) async fn update(
              workload_kind = COALESCE($16, workload_kind),
              hitl_enabled = COALESCE($17, hitl_enabled),
              parking_policy = COALESCE($18, parking_policy),
+             max_session_mode = COALESCE($19, max_session_mode),
              updated_at = now()
            WHERE id = $1
            RETURNING *"#,
@@ -1327,6 +1378,7 @@ pub(crate) async fn update(
     .bind(workload_kind)
     .bind(body.hitl_enabled)
     .bind(parking_policy)
+    .bind(max_session_mode)
     .fetch_optional(&mut *tx)
     .await;
 
@@ -1916,9 +1968,12 @@ pub(crate) struct UserSearchResponse {
 /// — OSS returns `None` (unrestricted, no org hierarchy to scope by); EE
 /// restricts non-admin callers to their own department/team, same as the MCP
 /// share-target picker (`oss/mcp-gateway`'s `search_share_targets_view`).
-/// An exact username or display name gets no way around that scope: where
-/// usernames are emails, an exact-match hit would confirm that an address has
-/// an account and hand back its id, to a caller who may see nobody else.
+/// An exact username/display-name match bypasses that scope, mirroring
+/// `resolve_share_target`/`departments.rs::resolve`/`teams.rs::resolve` —
+/// a caller who already knows exactly who they're looking for (e.g. a
+/// connector owner sharing outside their own team) can still find them by
+/// typing the full name, they just can't browse/enumerate people outside
+/// their scope via a partial query.
 #[utoipa::path(
     get,
     path = "/api/search/users",
@@ -1948,7 +2003,8 @@ pub(crate) async fn search_users(
 
     // Escaped term + a hard LIMIT so the endpoint can't be turned into a full-table
     // dump via a wildcard. The extra AND clause: unrestricted (superuser/admin),
-    // OR in the caller's visible set.
+    // OR in the caller's visible set, OR an exact username/display_name match —
+    // see the doc comment above for why the exact-match escape hatch exists.
     let sql = format!(
         r#"SELECT id, username,
                   COALESCE(display_name, username) AS display_name,
@@ -1962,7 +2018,8 @@ pub(crate) async fn search_users(
                WHERE deleted_at IS NULL
            ) _s
            WHERE score > 0
-             AND ($2::uuid[] IS NULL OR id = ANY($2))
+             AND ($2::uuid[] IS NULL OR id = ANY($2)
+                  OR lower(username) = lower($3) OR lower(display_name) = lower($3))
            ORDER BY score DESC, username ASC
            LIMIT 50"#
     );
@@ -1970,6 +2027,7 @@ pub(crate) async fn search_users(
     let result = sqlx::query_as::<_, UserSearchRow>(&sql)
         .bind(escape_like(&q))
         .bind(&visible_ids)
+        .bind(&q)
         .fetch_all(&state.db)
         .await;
 

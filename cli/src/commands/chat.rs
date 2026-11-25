@@ -583,6 +583,10 @@ fn handle_sse_stream(
                 flush_reply(spin, &mut unprinted);
                 crate::hitl::prompt_and_resolve_hitl(&pause)?;
                 spin.set("resuming");
+                if pause.is_coding_agent_permission() {
+                    // The turn went on in this stream, which may bring the next request.
+                    continue;
+                }
                 let resumed = reconnect_after_hitl(endpoint, &pause.id)?;
                 let (resumed_text, resumed_session) = handle_sse_stream(resumed, spin, endpoint)?;
                 collected.push_str(&resumed_text);

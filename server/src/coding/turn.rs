@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::lifecycle::{self, SessionRuntimeState, TurnLease};
+use super::modes::event::ModeEvent;
+use super::modes::gate::{GateSpec, ModeGate};
 use super::questions::TurnQuestions;
 use crate::state::AppState;
 
@@ -91,6 +93,9 @@ pub enum CodingTurnEvent {
     },
     /// A pending approval ended: answered, expired or cancelled. Non-terminal; the turn goes on.
     ApprovalSettled(super::events::ApprovalSettled),
+    /// Something the client should know about the session's mode: it was applied, the agent
+    /// changed its own, or the gate refused a tool call. Non-terminal.
+    Mode(ModeEvent),
     /// The turn ended because the caller cancelled the task (`tasks/cancel`). Terminal.
     Canceled,
 }
@@ -123,6 +128,12 @@ pub enum CodingTurnError {
     /// answered as `503` with the message, never as an internal error.
     #[error("{0}")]
     NotConfigured(String),
+    /// The session's mode cannot be enforced on its agent right now (the agent could not be put in
+    /// its mapped mode, or is known to sit in a looser one), so the turn does not run ungated.
+    /// The message names the mode and the reason and is safe to show the caller, so it is answered
+    /// as `503` with the message, like [`NotConfigured`](Self::NotConfigured).
+    #[error("{0}")]
+    ModeNotEnforceable(String),
     #[error(transparent)]
     Runtime(#[from] nasiko_runtime::RuntimeError),
     #[error(transparent)]
@@ -913,6 +924,8 @@ fn policy_input(req: &CodingTurnRequest, questions: TurnQuestions) -> HitlPolicy
         pending_sink: None,
         cancel: None,
         questions,
+        // The exec path has no session modes: it keeps its HITL-or-approve-all rule.
+        mode: None,
     }
 }
 
@@ -928,11 +941,30 @@ pub(crate) struct HitlPolicyInput<'a> {
     pub cancel: Option<tokio_util::sync::CancellationToken>,
     /// The turn's record of the questions it asks, which its driver closes when the turn ends.
     pub questions: super::questions::TurnQuestions,
+    /// The session mode to hold the agent to. `None` keeps the legacy rule (HITL, else approve all)
+    /// exactly as it was, so a session that never picked a mode changes nothing.
+    pub mode: Option<GateSpec>,
 }
 
-/// The HITL permission rule over plain values, so the exec path ([`policy_input`]) and the harness
-/// path share it.
+/// How a turn answers the agent's permission requests, over plain values so the exec path
+/// ([`policy_input`]) and the harness path share it.
+///
+/// With a session mode, a [`ModeGate`] answers every request by the mode and puts only an `Ask` to
+/// a person. Without one, the legacy rule: HITL on routes each request to a person, HITL off
+/// approves everything.
 pub(crate) fn hitl_permission_policy(
+    state: &AppState,
+    input: HitlPolicyInput<'_>,
+    notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
+) -> PermissionPolicy {
+    match input.mode.clone() {
+        Some(spec) => gated_policy(state, input, spec, notice_tx),
+        None => legacy_policy(state, input, notice_tx),
+    }
+}
+
+/// The rule before session modes: HITL on asks a person about everything, off approves everything.
+fn legacy_policy(
     state: &AppState,
     input: HitlPolicyInput<'_>,
     notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
@@ -942,26 +974,7 @@ pub(crate) fn hitl_permission_policy(
     }
     match (input.agent_id, input.user_id) {
         (Some(agent_id), Some(user_id)) => {
-            let mut delegate = super::permission::HitlPermissionDelegate::new(
-                state.hitl_store.clone(),
-                agent_id,
-                user_id,
-                input.session_id.to_owned(),
-                Some(notice_tx),
-            )
-            .with_turn_deadline(
-                Utc::now()
-                    + chrono::Duration::seconds(
-                        i64::try_from(state.config.agent_call_timeout_secs).unwrap_or(i64::MAX),
-                    ),
-            );
-            if let Some(sink) = input.pending_sink {
-                delegate = delegate.with_pending_sink(sink);
-            }
-            if let Some(cancel) = input.cancel {
-                delegate = delegate.with_cancel(cancel);
-            }
-            delegate = delegate.with_questions(input.questions);
+            let delegate = hitl_delegate(state, input, agent_id, user_id, notice_tx);
             PermissionPolicy::Delegate(Arc::new(delegate))
         }
         _ => {
@@ -972,6 +985,58 @@ pub(crate) fn hitl_permission_policy(
             PermissionPolicy::RejectAll
         }
     }
+}
+
+/// A session mode is in force: the gate answers, and a person is asked only where the mode says so.
+/// With no known user or agent there is no one to ask, so an `Ask` is refused (see [`ModeGate`]).
+fn gated_policy(
+    state: &AppState,
+    input: HitlPolicyInput<'_>,
+    spec: GateSpec,
+    notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
+) -> PermissionPolicy {
+    let mut gate = ModeGate::new(spec.mode, spec.roots).with_notices(notice_tx.clone());
+    match (input.agent_id, input.user_id) {
+        (Some(agent_id), Some(user_id)) => {
+            let person = hitl_delegate(state, input, agent_id, user_id, notice_tx);
+            gate = gate.with_person(Arc::new(person));
+        }
+        _ => tracing::warn!(
+            session_id = %input.session_id,
+            "session mode in force but the turn's user or agent id is unknown; every ask is refused"
+        ),
+    }
+    PermissionPolicy::Delegate(Arc::new(gate))
+}
+
+/// The delegate that records each question as a `hitl_requests` row and waits for a person.
+fn hitl_delegate(
+    state: &AppState,
+    input: HitlPolicyInput<'_>,
+    agent_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+    notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
+) -> super::permission::HitlPermissionDelegate {
+    let mut delegate = super::permission::HitlPermissionDelegate::new(
+        state.hitl_store.clone(),
+        agent_id,
+        user_id,
+        input.session_id.to_owned(),
+        Some(notice_tx),
+    )
+    .with_turn_deadline(
+        Utc::now()
+            + chrono::Duration::seconds(
+                i64::try_from(state.config.agent_call_timeout_secs).unwrap_or(i64::MAX),
+            ),
+    );
+    if let Some(sink) = input.pending_sink {
+        delegate = delegate.with_pending_sink(sink);
+    }
+    if let Some(cancel) = input.cancel {
+        delegate = delegate.with_cancel(cancel);
+    }
+    delegate.with_questions(input.questions)
 }
 
 /// This control-plane replica's stable identity, used as the lease owner so a

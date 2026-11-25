@@ -2089,3 +2089,282 @@ async fn a_refused_turn_writes_nothing_and_answers_a_json_rpc_error_over_both_fr
     );
     server.cleanup().await;
 }
+
+// ─── session modes ───────────────────────────────────────────────────────────
+
+/// A fake agent that advertises modes (Claude-style, legacy `modes` block, with the ids the seeded
+/// OpenCode map names), records every `session/set_mode` in `__DIR__/set_mode`, and asks for
+/// permission to edit `/workspace/a.txt` when prompted, recording the answer in
+/// `__DIR__/perm_reply`. A file `__DIR__/reject_set_mode` makes it refuse every switch. It records
+/// the prompt id in `__DIR__/prompt_id`, so a test can tell whether it was ever prompted.
+const MODES_ACP: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/^\{"jsonrpc":"2\.0","id":("[^"]*"|[0-9]+),.*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}" ;;
+    *'"method":"session/new"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"sh-session\",\"modes\":{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"default\",\"name\":\"Default\"},{\"id\":\"plan\",\"name\":\"Plan\"},{\"id\":\"build\",\"name\":\"Build\"},{\"id\":\"bypassPermissions\",\"name\":\"Bypass\"}]}}}" ;;
+    *'"method":"session/set_mode"'*)
+      printf '%s\n' "$line" >> __DIR__/set_mode
+      if [ -e __DIR__/reject_set_mode ]; then
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+      else
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      fi ;;
+    *'"method":"session/prompt"'*)
+      echo "$id" > __DIR__/prompt_id
+      echo '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sh-session","toolCall":{"toolCallId":"call-1","title":"Edit /workspace/a.txt","kind":"edit","locations":[{"path":"/workspace/a.txt"}]},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}' ;;
+    *'"id":"perm-1"'*)
+      printf '%s\n' "$line" > __DIR__/perm_reply
+      pid=$(cat __DIR__/prompt_id)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+    *'"method":"session/cancel"'*)
+      pid=$(cat __DIR__/prompt_id)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$pid,\"result\":{\"stopReason\":\"cancelled\"}}" ;;
+  esac
+done
+"#;
+
+/// The directory a [`MODES_ACP`] agent records into, and the script that records there.
+fn modes_agent() -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("harness-modes-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = MODES_ACP.replace("__DIR__", &dir.display().to_string());
+    (dir, script)
+}
+
+/// A session of `user` on the world's agent, its sandbox the fake agent running `script`, set to
+/// `mode` before its first turn.
+async fn session_in_mode(
+    world: &World,
+    user: Uuid,
+    script: &str,
+    mode: Option<&str>,
+) -> (SandboxKey, String) {
+    let (key, sid) = session_with_script(&world.server, script).await;
+    nasiko_server::sessions::SessionStore::new(world.server.db.clone())
+        .find_or_create_for_harness(world.agent_id, user, &sid)
+        .await
+        .unwrap()
+        .expect("a fresh contextId is the caller's own");
+    if let Some(mode) = mode {
+        pick_mode(&world.server, &sid, mode).await;
+    }
+    (key, sid)
+}
+
+async fn pick_mode(server: &common::TestServer, sid: &str, mode: &str) {
+    sqlx::query("UPDATE chat_sessions SET desired_mode = $2 WHERE session_id = $1")
+        .bind(sid)
+        .bind(mode)
+        .execute(&server.db)
+        .await
+        .unwrap();
+}
+
+async fn hitl_rows(server: &common::TestServer, agent_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM hitl_requests WHERE agent_id = $1")
+        .bind(agent_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+async fn ask_posture(server: &common::TestServer, sid: &str) -> bool {
+    settled_session(&server.db, sid).await;
+    sqlx::query_scalar("SELECT ask_posture FROM chat_sessions WHERE session_id = $1")
+        .bind(sid)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+/// What the fake agent was last answered to its permission request.
+fn permission_reply(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("perm_reply")).expect("the agent asked and was answered")
+}
+
+#[tokio::test]
+#[serial]
+async fn plan_mode_refuses_a_write_the_agent_attempts_and_never_asks_a_person() {
+    let w = world().await;
+    let (dir, script) = modes_agent();
+    let (key, sid) = session_in_mode(&w, w.alice, &script, Some("plan")).await;
+
+    let resp = turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await;
+    let text = completed_text(resp).await;
+
+    // The agent was put in its own plan mode, and the client was told the mode and the refusal.
+    let switches = std::fs::read_to_string(dir.join("set_mode")).unwrap();
+    assert!(switches.contains(r#""modeId":"plan""#), "{switches}");
+    assert!(text.contains(r#""kind":"mode""#), "{text}");
+    assert!(text.contains(r#""event":"applied""#), "{text}");
+    assert!(text.contains(r#""canonical":"plan""#), "{text}");
+    assert!(text.contains(r#""event":"denied""#), "{text}");
+    assert!(text.contains("plan mode does not allow edit"), "{text}");
+    // The agent's request got its reject option, and no human was involved.
+    assert!(permission_reply(&dir).contains(r#""optionId":"no""#));
+    assert_eq!(hitl_rows(&w.server, w.agent_id).await, 0);
+    // The agent is forced to ask for the whole session: its sandbox carries the posture.
+    let spec = w.server.sandbox.last_acquire_spec(&key).unwrap();
+    assert!(spec.env["OPENCODE_CONFIG_CONTENT"].contains(r#""permission""#));
+    assert!(ask_posture(&w.server, &sid).await);
+    w.server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_mode_the_agent_cannot_be_put_in_stops_the_turn_before_it_is_prompted() {
+    let w = world().await;
+    let (dir, script) = modes_agent();
+    std::fs::write(dir.join("reject_set_mode"), "").unwrap();
+    let (_key, sid) = session_in_mode(&w, w.alice, &script, Some("plan")).await;
+
+    let resp = turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await;
+    assert_eq!(resp.status(), 503);
+    let body: Value = resp.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("cannot be enforced"), "{body}");
+    assert!(
+        !dir.join("prompt_id").exists(),
+        "an agent that cannot be held to the mode is never prompted"
+    );
+    // The lease is released, so the session is usable again once the agent can switch.
+    settled_session(&w.server.db, &sid).await;
+    w.server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_session_that_never_picked_a_mode_runs_exactly_as_before() {
+    let w = world().await;
+    let (dir, script) = modes_agent();
+    let (key, sid) = session_in_mode(&w, w.alice, &script, None).await;
+
+    let resp = turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await;
+    let text = completed_text(resp).await;
+
+    assert!(!text.contains(r#""kind":"mode""#), "no mode frames: {text}");
+    assert!(
+        !dir.join("set_mode").exists(),
+        "the agent was left as it was"
+    );
+    assert!(
+        permission_reply(&dir).contains(r#""optionId":"once""#),
+        "HITL off still approves everything"
+    );
+    assert_eq!(hitl_rows(&w.server, w.agent_id).await, 0);
+    let spec = w.server.sandbox.last_acquire_spec(&key).unwrap();
+    assert!(
+        !spec.env["OPENCODE_CONFIG_CONTENT"].contains(r#""permission""#),
+        "the agent is not forced to ask"
+    );
+    assert!(!ask_posture(&w.server, &sid).await);
+    w.server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn auto_edit_lets_an_edit_inside_the_workspace_through_without_asking() {
+    let w = world().await;
+    let (dir, script) = modes_agent();
+    let (_key, sid) = session_in_mode(&w, w.alice, &script, Some("auto_edit")).await;
+
+    let resp = turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await;
+    let text = completed_text(resp).await;
+
+    assert!(permission_reply(&dir).contains(r#""optionId":"once""#));
+    assert_eq!(hitl_rows(&w.server, w.agent_id).await, 0);
+    assert!(text.contains(r#""canonical":"auto_edit""#), "{text}");
+    assert!(!text.contains(r#""event":"denied""#), "{text}");
+    // The OpenCode map names `build` for auto_edit, and the fake agent offers it.
+    let switches = std::fs::read_to_string(dir.join("set_mode")).unwrap();
+    assert!(switches.contains(r#""modeId":"build""#), "{switches}");
+    w.server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn ask_mode_puts_a_write_to_a_person_and_the_card_says_why() {
+    let w = world().await;
+    let (dir, script) = modes_agent();
+    let (_key, sid) = session_in_mode(&w, w.alice, &script, Some("ask")).await;
+
+    let mut stream = turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await;
+    let (task_id, seen) = read_until(&mut stream, "TASK_STATE_INPUT_REQUIRED").await;
+
+    // The approval card carries why a person is being asked.
+    assert!(seen.contains("acp_tool_permission"), "{seen}");
+    assert!(seen.contains(r#""decision""#), "{seen}");
+    let why: Option<String> = sqlx::query_scalar(
+        "SELECT question->'decision'->>'mode' FROM hitl_requests \
+         WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(w.agent_id)
+    .fetch_one(&w.server.db)
+    .await
+    .unwrap();
+    assert_eq!(why.as_deref(), Some("ask"));
+
+    // Nobody answered, and cancelling closes the request.
+    let cancelled = dispatch_rpc(
+        &w.server,
+        w.agent_id,
+        (w.alice, "alice"),
+        "tasks/cancel",
+        &task_id,
+    )
+    .await;
+    assert_eq!(
+        cancelled["result"]["status"]["state"], "TASK_STATE_CANCELED",
+        "{cancelled}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(15), stream.text()).await;
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM hitl_requests WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(w.agent_id)
+    .fetch_one(&w.server.db)
+    .await
+    .unwrap();
+    assert_eq!(status, "canceled");
+    // The agent was never told yes or no: at most it saw the cancellation.
+    if let Ok(reply) = std::fs::read_to_string(dir.join("perm_reply")) {
+        assert!(!reply.contains(r#""optionId""#), "{reply}");
+    }
+    w.server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_sandbox_made_before_the_mode_is_recreated_so_the_agent_is_forced_to_ask() {
+    let w = world().await;
+    let (_dir, script) = modes_agent();
+    let (key, sid) = session_in_mode(&w, w.alice, &script, None).await;
+
+    // The first turn runs the legacy way: a sandbox whose agent is not forced to ask.
+    completed_text(turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await).await;
+    assert_eq!(w.server.sandbox.creations(&key), 1);
+    assert!(!ask_posture(&w.server, &sid).await);
+    let first = w.server.sandbox.last_acquire_spec(&key).unwrap();
+    assert!(!first.env["OPENCODE_CONFIG_CONTENT"].contains(r#""permission""#));
+
+    // The user picks plan. Nasiko can only gate what the agent asks about, so the next turn must
+    // bring the sandbox up again with the agent forced to ask.
+    pick_mode(&w.server, &sid, "plan").await;
+    completed_text(turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await).await;
+    assert_eq!(
+        w.server.sandbox.creations(&key),
+        2,
+        "the sandbox was recreated"
+    );
+    assert!(ask_posture(&w.server, &sid).await);
+    let second = w.server.sandbox.last_acquire_spec(&key).unwrap();
+    assert!(second.env["OPENCODE_CONFIG_CONTENT"].contains(r#""permission""#));
+
+    // A further turn in a managed mode finds the posture in place and recreates nothing.
+    completed_text(turn_over_proxy(&w.server, w.agent_id, (w.alice, "alice"), &sid).await).await;
+    assert_eq!(w.server.sandbox.creations(&key), 2);
+    w.server.cleanup().await;
+}

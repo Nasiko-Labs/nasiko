@@ -184,6 +184,10 @@ pub struct UpdateAgent {
     /// then stays up. A running `resident` agent flipped to `auto` is parked once idle; its workload
     /// becomes one that can be parked at its next deploy.
     pub parking_policy: Option<String>,
+    /// The highest session mode a session on this agent may use: `plan`, `ask`, `auto_edit` or
+    /// `auto` (which is no cap). Omitted = leave as-is. Superusers only: a cap the agent's owner
+    /// could lift would not be one.
+    pub max_session_mode: Option<String>,
 }
 
 fn default_activate_version() -> bool {
