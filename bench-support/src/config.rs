@@ -53,6 +53,8 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
 
     Config {
         bind: "127.0.0.1:0".into(),
+        shutdown_drain_delay_secs: 0,
+        shutdown_grace_secs: 0,
         domain: None,
         delegation_audience: "nasiko-cp-test".to_string(),
         delegation_enabled: true,
@@ -167,9 +169,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         flow_max_tokens: 1_000_000,
         flow_timeout_secs: 120,
         hitl_request_ttl_days: 7,
-        device_token_ttl_days: 30,
-        device_pairing_ttl_secs: 300,
-        device_signature_skew_secs: 300,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,
@@ -192,6 +191,8 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         agent_state_max_body_bytes: 1_048_576,
         agent_state_rate_limit_per_minute: 600,
         agent_peer_call_rate_limit_per_minute: 300,
+        otlp_ingest_rate_limit_per_minute: 6000,
+        otlp_ingest_max_body_bytes: 8 * 1024 * 1024,
         agent_state_list_bytes_budget: 8 * 1024 * 1024,
         github_client_id: None,
         github_client_secret: None,

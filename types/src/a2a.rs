@@ -1429,22 +1429,7 @@ fn build_request(
 ///
 /// Returns a normalized path with no trailing slash ("/" for root).
 pub fn extract_transport_path(card: &serde_json::Value) -> Option<String> {
-    let iface_url = card
-        .get("supportedInterfaces")
-        .and_then(|v| v.as_array())
-        .and_then(|ifaces| {
-            ifaces
-                .iter()
-                .find(|i| {
-                    i.get("protocolBinding")
-                        .and_then(|p| p.as_str())
-                        .is_some_and(|p| p.eq_ignore_ascii_case("JSONRPC"))
-                })
-                .or_else(|| ifaces.first())
-        })
-        .and_then(|i| i.get("url"))
-        .and_then(|u| u.as_str())
-        .or_else(|| card.get("url").and_then(|u| u.as_str()))?;
+    let iface_url = card_endpoint_url(card)?;
 
     let path = if let Some(rest) = iface_url
         .strip_prefix("http://")
@@ -1463,6 +1448,27 @@ pub fn extract_transport_path(card: &serde_json::Value) -> Option<String> {
     } else {
         trimmed.to_string()
     })
+}
+
+/// The URL a card says its A2A endpoint is at: the JSON-RPC entry of `supportedInterfaces` (1.0),
+/// else its first entry, else the top-level `url` (0.3.x). As written in the card, so it may be
+/// a bare path.
+pub fn card_endpoint_url(card: &serde_json::Value) -> Option<&str> {
+    card.get("supportedInterfaces")
+        .and_then(|v| v.as_array())
+        .and_then(|ifaces| {
+            ifaces
+                .iter()
+                .find(|i| {
+                    i.get("protocolBinding")
+                        .and_then(|p| p.as_str())
+                        .is_some_and(|p| p.eq_ignore_ascii_case("JSONRPC"))
+                })
+                .or_else(|| ifaces.first())
+        })
+        .and_then(|i| i.get("url"))
+        .and_then(|u| u.as_str())
+        .or_else(|| card.get("url").and_then(|u| u.as_str()))
 }
 
 #[cfg(test)]
