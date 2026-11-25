@@ -1,6 +1,7 @@
 #[cfg(feature = "testing")]
 pub mod conformance;
 mod error;
+pub mod harness_agent;
 mod sandbox;
 mod sandbox_routed;
 mod sandbox_unavailable;

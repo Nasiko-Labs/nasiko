@@ -222,13 +222,6 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 # `unstable_*` features are deliberately left off (see oss/acp-client).
 agent-client-protocol = "2.2.0"
 
-# ─── Process confinement (Linux) ────────────────────────────────────────────
-# `harness-supervisor` confines each session's process tree in a shared pod: the filesystem view
-# with Landlock, the syscall surface with a seccomp-bpf filter (the harness-shim crate's
-# `src/supervisor/confine.rs`). Linux-only dependencies of that crate.
-landlock = "0.4.7"
-seccompiler = "0.5.0"
-
 # ─── Common utilities ───────────────────────────────────────────────────────
 chrono = { version = "0.4", features = ["serde"] }
 # Metrics API only (no SDK): the process that links a meter provider decides where they go.

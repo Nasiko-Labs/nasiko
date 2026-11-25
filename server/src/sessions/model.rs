@@ -46,8 +46,7 @@ const FROM: &str =
 const COLUMNS: &str = "s.session_id, s.user_id, s.agent_id, s.acp_session_id, \
     s.runtime_handle, s.runtime_state, s.volume_ref, s.turn_owner, s.lease_expires_at, \
     s.turn_fence, s.last_turn_at, s.active_turn_id, s.sandbox_ref, s.suspended_at, \
-    s.workspace_repo, s.pending_permission, s.desired_mode, s.current_agent_mode_id, \
-    s.available_modes, s.ask_posture, s.created_at";
+    s.workspace_repo, s.pending_permission, s.created_at";
 
 /// One `chat_sessions` row, with the harness-session columns.
 #[derive(Debug, Clone, FromRow)]
@@ -69,15 +68,6 @@ pub struct SessionRow {
     pub suspended_at: Option<DateTime<Utc>>,
     pub workspace_repo: Option<String>,
     pub pending_permission: Option<serde_json::Value>,
-    /// What the user picked: `plan`, `ask`, `auto_edit`, `auto`, or `agent:<id>`. `None` until
-    /// they pick, which keeps the legacy behaviour (the agent's `hitl_enabled` flag).
-    pub desired_mode: Option<String>,
-    /// The mode the agent last reported being in.
-    pub current_agent_mode_id: Option<String>,
-    /// The modes the agent advertised, as JSON (`[{id, name, description}]`).
-    pub available_modes: Option<serde_json::Value>,
-    /// Whether the session's sandbox was created with the agent forced to ask before it acts.
-    pub ask_posture: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -219,8 +209,10 @@ impl SessionStore {
     /// The caller's session for `(agent, context)`, creating it parked if absent (the A2A
     /// path, where the client supplies the contextId).
     ///
-    /// `None` means the contextId already belongs to someone else (or another agent); the
-    /// caller must not learn whose, so it is reported as a conflict, not a row.
+    /// Only the agent's owner has sessions on a harness agent: it is never shared, and a
+    /// superuser, who sees every session, does not talk to someone else's. So `None` means the
+    /// contextId already belongs to someone else (or another agent), or the agent is not the
+    /// caller's; the caller must not learn which, so it is reported as a conflict, not a row.
     pub async fn find_or_create_for_harness(
         &self,
         agent_id: Uuid,
@@ -229,7 +221,10 @@ impl SessionStore {
     ) -> sqlx::Result<Option<SessionRow>> {
         sqlx::query(
             "INSERT INTO chat_sessions (session_id, user_id, agent_id, title, runtime_state) \
-             VALUES ($1, $2, $3, 'Coding session', 'parked') ON CONFLICT (session_id) DO NOTHING",
+             SELECT $1, $2, $3, 'Coding session', 'parked' \
+             WHERE EXISTS (SELECT 1 FROM agents \
+                           WHERE id = $3 AND owner_id = $2 AND deleted_at IS NULL) \
+             ON CONFLICT (session_id) DO NOTHING",
         )
         .bind(context_id)
         .bind(user_id)
@@ -239,7 +234,7 @@ impl SessionStore {
         sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM {FROM} \
              WHERE s.session_id = $1 AND s.user_id = $2 AND s.agent_id = $3 \
-               AND s.deleted_at IS NULL"
+               AND a.owner_id = $2 AND s.deleted_at IS NULL"
         ))
         .bind(context_id)
         .bind(user_id)
@@ -498,69 +493,6 @@ impl SessionStore {
         .map(|done| done.rows_affected() == 1)
     }
 
-    /// Record the mode a user picked, for the session's next turn.
-    ///
-    /// A plain update of this one column, on purpose: it must never touch `turn_fence`,
-    /// `turn_owner`, `lease_expires_at` or `runtime_state`. A running turn's heartbeat is fenced on
-    /// them, so changing one would end that turn ("session was reset"). A turn reads its row after
-    /// taking the lease, so the new value reaches the next turn and never one already running.
-    /// `false` when the session is gone.
-    pub async fn set_desired_mode(&self, session_id: &str, mode: &str) -> sqlx::Result<bool> {
-        sqlx::query(
-            "UPDATE chat_sessions SET desired_mode = $2 \
-             WHERE session_id = $1 AND deleted_at IS NULL",
-        )
-        .bind(session_id)
-        .bind(mode)
-        .execute(&self.db)
-        .await
-        .map(|done| done.rows_affected() == 1)
-    }
-
-    /// Record what the agent reported about its modes, on behalf of the turn holding `lease`;
-    /// same guard as [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
-    pub async fn record_agent_modes_fenced(
-        &self,
-        lease: &TurnLease,
-        current: Option<&str>,
-        available: &serde_json::Value,
-    ) -> sqlx::Result<bool> {
-        sqlx::query(
-            "UPDATE chat_sessions SET current_agent_mode_id = $2, available_modes = $3 \
-             WHERE session_id = $1 AND turn_fence = $4 AND turn_owner = $5 \
-               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
-        )
-        .bind(&lease.session_id)
-        .bind(current)
-        .bind(available)
-        .bind(lease.fence)
-        .bind(&lease.owner)
-        .execute(&self.db)
-        .await
-        .map(|done| done.rows_affected() == 1)
-    }
-
-    /// Record whether the sandbox this turn just acquired carries the ask-everything posture; same
-    /// guard as [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
-    pub async fn set_ask_posture_fenced(
-        &self,
-        lease: &TurnLease,
-        asks: bool,
-    ) -> sqlx::Result<bool> {
-        sqlx::query(
-            "UPDATE chat_sessions SET ask_posture = $2 \
-             WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4 \
-               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
-        )
-        .bind(&lease.session_id)
-        .bind(asks)
-        .bind(lease.fence)
-        .bind(&lease.owner)
-        .execute(&self.db)
-        .await
-        .map(|done| done.rows_affected() == 1)
-    }
-
     /// Move a session's runtime state on behalf of the turn holding `lease`; same guard as
     /// [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
     pub async fn set_runtime_state_fenced(
@@ -580,6 +512,22 @@ impl SessionStore {
         .execute(&self.db)
         .await
         .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Give up the lease of a start (`sessions::start`). Unlike `lifecycle::release_turn` it
+    /// leaves `last_turn_at` alone: no turn ran, so the session's idle time still counts from its
+    /// creation. Acts only for the lease's own fence, and never on a row being suspended.
+    pub async fn release_start(&self, lease: &TurnLease) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE chat_sessions \
+             SET turn_owner = NULL, lease_expires_at = NULL, active_turn_id = NULL \
+             WHERE session_id = $1 AND turn_fence = $2 AND runtime_state <> 'stopping'",
+        )
+        .bind(&lease.session_id)
+        .bind(lease.fence)
+        .execute(&self.db)
+        .await?;
+        Ok(())
     }
 
     /// The harness sessions that claim any of `lookups`' sandboxes, in one query. A row is
@@ -737,10 +685,6 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
-            desired_mode: None,
-            current_agent_mode_id: None,
-            available_modes: None,
-            ask_posture: false,
             created_at: Utc::now(),
         }
     }

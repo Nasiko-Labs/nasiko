@@ -18,12 +18,6 @@ use super::model::SessionRow;
 /// The port the in-image ACP shim listens on (WebSocket).
 pub const SHIM_PORT: u16 = 7000;
 
-/// The `agents` rows that are the platform's own harness agents (unqualified columns): the one
-/// boot seeding names after its harness. Other rows of kind `harness` may exist (a provider can
-/// give each user an agent of their own for a harness), so a lookup of "the" agent of a harness
-/// must match this, never the kind and `harness_id` alone.
-pub const PLATFORM_HARNESS_AGENT: &str = "workload_kind = 'harness' AND name = harness_id";
-
 /// One `harness_catalog` row.
 #[derive(Debug, Clone, FromRow)]
 pub struct Harness {
@@ -35,13 +29,10 @@ pub struct Harness {
     pub min_cpu_milli: i32,
     pub min_memory: String,
     pub enabled: bool,
-    /// Which of the agent's own modes stands for each Nasiko session mode, as the catalog stores
-    /// it; [`ModeMap::from_json`](crate::coding::modes::mapping::ModeMap::from_json) reads it.
-    pub mode_map: serde_json::Value,
 }
 
-const COLUMNS: &str = "id, name, image, acp_command, protocol_version, min_cpu_milli, min_memory, \
-     enabled, mode_map";
+const COLUMNS: &str =
+    "id, name, image, acp_command, protocol_version, min_cpu_milli, min_memory, enabled";
 
 /// Reads the harness catalog.
 #[derive(Clone)]
@@ -127,7 +118,7 @@ fn build_spec(
     }
 }
 
-fn qualified_image(image: &str, prefix: &str) -> String {
+pub(crate) fn qualified_image(image: &str, prefix: &str) -> String {
     if image.contains('/') {
         image.to_owned()
     } else {
@@ -149,7 +140,6 @@ mod tests {
             min_cpu_milli: 500,
             min_memory: "1Gi".into(),
             enabled: true,
-            mode_map: serde_json::json!({}),
         }
     }
 
@@ -171,10 +161,6 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
-            desired_mode: None,
-            current_agent_mode_id: None,
-            available_modes: None,
-            ask_posture: false,
             created_at: chrono::Utc::now(),
         }
     }

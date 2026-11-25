@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::agent_resolver::{Caller, ResolvedTarget, ensure_routable, load_agent, resolve_loaded};
 use crate::agent_wake::AgentWake;
 use crate::auth::Claims;
-use crate::sessions::admission::refuse_session;
+use crate::sessions::admission::refuse_turn;
 use crate::state::AppState;
 use crate::telemetry::agent_request::{AgentRequestGuard, RequestOutcome};
 
@@ -195,11 +195,11 @@ pub async fn agent_proxy(
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    // A message to a harness starts a turn, which the session admission may refuse (it can need
-    // an agent of the caller's own). Asked before anything is written for the turn: a refused
-    // one leaves no session row, transcript or flow.
-    if let Some(crate::coding::proxy::AgentTarget::Harness(target)) = &coding_target
-        && let Some(refusal) = refuse_harness_turn(&state, &claims, target, &body_bytes).await?
+    // A message to a harness starts a turn, refused while coding sessions are switched off.
+    // Asked before anything is written for the turn: a refused one leaves no session row,
+    // transcript or flow.
+    if let Some(crate::coding::proxy::AgentTarget::Harness(_)) = &coding_target
+        && let Some(refusal) = refuse_harness_turn(&state, &body_bytes)
     {
         return Ok(refusal);
     }
@@ -208,8 +208,8 @@ pub async fn agent_proxy(
     // `ensure_chat_session` persists the transcript and the flow row below, and a foreign
     // contextId must not collect either.
     let resolved_session =
-        if let Some(crate::coding::proxy::AgentTarget::Harness(_)) = &coding_target {
-            reject_foreign_harness_session(&state, &claims, agent_id, &body_bytes).await?
+        if let Some(crate::coding::proxy::AgentTarget::Harness(target)) = &coding_target {
+            reject_foreign_harness_session(&state, &claims, target, &body_bytes).await?
         } else {
             None
         };
@@ -874,21 +874,29 @@ fn complete_flow(db: &sqlx::PgPool, flow_id: &str) {
     });
 }
 
-/// 404 when a message send names a harness session that is someone else's. Resolving the
-/// session is `find_or_create_for_harness`, so an unknown contextId is created for the caller
-/// and a foreign one is indistinguishable from a missing one. A body without a contextId needs
-/// no check: `ensure_chat_session` mints a fresh one. Returns the resolved session so the turn
-/// does not look it up again.
+/// 404 when a message send is to someone else's harness agent, or names a harness session that
+/// is someone else's. The agent's owner is checked first, so a message without a contextId,
+/// which `ensure_chat_session` would give a fresh session, writes nothing on another user's
+/// agent either. Resolving the session is `find_or_create_for_harness`, so an unknown contextId
+/// is created for the caller and a foreign one is indistinguishable from a missing one. Returns
+/// the resolved session so the turn does not look it up again.
 async fn reject_foreign_harness_session(
     state: &AppState,
     claims: &Claims,
-    agent_id: Uuid,
+    target: &crate::coding::proxy::HarnessTarget,
     body: &[u8],
 ) -> Result<Option<crate::sessions::SessionRow>, StatusCode> {
+    if message_send_id(body).is_none() {
+        return Ok(None);
+    }
+    let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if target.owner_id != user_id {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let Some(context_id) = message_send_context_id(body) else {
         return Ok(None);
     };
-    let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let agent_id = target.agent_id;
     let session = crate::sessions::SessionStore::new(state.db.clone())
         .find_or_create_for_harness(agent_id, user_id, &context_id)
         .await
@@ -899,23 +907,14 @@ async fn reject_foreign_harness_session(
     session.map(Some).ok_or(StatusCode::NOT_FOUND)
 }
 
-/// The session admission's refusal of a message to a harness, as a JSON-RPC error on a 200 like
-/// the other harness errors here, the refusal's body as its `data`. `None` for a request that
-/// sends no message (it starts no turn) and for an admitted one.
-async fn refuse_harness_turn(
-    state: &AppState,
-    claims: &Claims,
-    target: &crate::coding::proxy::HarnessTarget,
-    body: &[u8],
-) -> Result<Option<Response>, StatusCode> {
-    let Some(id) = message_send_id(body) else {
-        return Ok(None);
-    };
-    let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let refusal = refuse_session(state, user_id, &target.harness_id).await;
-    Ok(refusal.map(|refusal| {
+/// The refusal of a message to a harness (`sessions::admission::refuse_turn`), as a JSON-RPC
+/// error on a 200 like the other harness errors here, the refusal's body as its `data`. `None`
+/// for a request that sends no message (it starts no turn) and for an admitted one.
+fn refuse_harness_turn(state: &AppState, body: &[u8]) -> Option<Response> {
+    let id = message_send_id(body)?;
+    refuse_turn(state).map(|refusal| {
         axum::response::IntoResponse::into_response(axum::Json(refusal.json_rpc_error(&id)))
-    }))
+    })
 }
 
 /// The request id of a message send, `None` for any other request.

@@ -658,25 +658,6 @@ fn openai_api_key_is_read_from_env() {
     unset_required_vars();
 }
 
-/// An install with no platform key writes `OPENAI_API_KEY: ""` over the Secret's
-/// earlier value; blank must read as no key, not as a key to send.
-#[test]
-#[serial]
-fn a_blank_openai_api_key_is_no_key() {
-    set_required_vars();
-    for blank in ["", "  "] {
-        unsafe { std::env::set_var("OPENAI_API_KEY", blank) };
-        assert_eq!(
-            Config::from_env().unwrap().openai_api_key,
-            None,
-            "{blank:?}"
-        );
-    }
-
-    unsafe { std::env::remove_var("OPENAI_API_KEY") };
-    unset_required_vars();
-}
-
 #[test]
 #[serial]
 fn cp_domain_is_read_from_env() {
@@ -903,17 +884,19 @@ fn sandbox_provider_is_read_from_env_and_unknown_fails_startup() {
     set_required_vars();
     unset_vars(&SESSION_KEYS);
 
-    unsafe { std::env::set_var("SANDBOX_PROVIDER", " Shared-Pod ") };
+    unsafe { std::env::set_var("SANDBOX_PROVIDER", " Harness-Agent ") };
     assert_eq!(
         Config::from_env().unwrap().sandbox_provider,
-        SandboxProviderSetting::SharedPod
+        SandboxProviderSetting::HarnessAgent
     );
 
     unsafe { std::env::set_var("SANDBOX_PROVIDER", "firecracker") };
     let err = Config::from_env().unwrap_err().to_string();
-    assert!(
-        err.contains("SANDBOX_PROVIDER") && err.contains("docker, pod, shared-pod, harness-agent")
-    );
+    assert!(err.contains("SANDBOX_PROVIDER") && err.contains("docker, pod, harness-agent"));
+
+    unsafe { std::env::set_var("SANDBOX_PROVIDER", "shared-pod") };
+    let err = Config::from_env().unwrap_err().to_string();
+    assert!(err.contains("SANDBOX_PROVIDER") && err.contains("was retired"));
 
     unset_vars(&SESSION_KEYS);
     unset_required_vars();

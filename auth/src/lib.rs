@@ -1,6 +1,7 @@
 pub mod assertion;
 pub mod csrf;
 pub mod jwt;
+pub mod limit;
 pub mod service;
 pub mod sharing;
 
