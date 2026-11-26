@@ -247,10 +247,7 @@ fn internal_error(context: &'static str, error: impl std::fmt::Display) -> Respo
 
 fn identity(claims: &Claims) -> Result<HitlIdentity, (StatusCode, &'static str)> {
     let user_id = claims.user_uuid()?;
-    Ok(HitlIdentity {
-        user_id,
-        is_superuser: claims.is_superuser,
-    })
+    Ok(HitlIdentity { user_id })
 }
 
 fn allowed_actions(kind: HitlKind) -> &'static [&'static str] {
@@ -694,11 +691,10 @@ async fn grant_session_scope(state: &AppState, row: &HitlRequest) {
             context_id: session_context_id,
             // `has_active_session_grant` (the MCP gateway's own retry-matching lookup) filters
             // `granted_by = <the flow's real user>`, resolved off the traceparent — never the
-            // HTTP caller who happened to click resolve. `authorize_hitl_action` lets a
-            // superuser resolve another user's row, so binding the resolver's own id here (the
-            // function's previous `granted_by` parameter) wrote a grant that lookup could never
-            // match: the real user was re-prompted for the same tool on every subsequent
-            // message, forever. `row.owner_user_id` is the same value
+            // HTTP caller who happened to click resolve. While a superuser could still resolve
+            // another user's row, binding the resolver's own id here (the function's previous
+            // `granted_by` parameter) wrote a grant that lookup could never match: the real user
+            // was re-prompted for the same tool on every subsequent message, forever. `row.owner_user_id` is the same value
             // `resolve_stable_session_context` just above is already keyed on, and the same
             // value `NewSessionGrant::granted_by`'s own doc comment names as the invariant.
             granted_by: row.owner_user_id,
@@ -856,7 +852,8 @@ async fn cancel(State(state): State<AppState>, claims: Claims, Path(id): Path<Uu
 /// actually received the answer is unknown) is otherwise stuck forever — `claim_for_resume` never
 /// re-selects it, by design, since a resume push isn't naturally idempotent. Superuser-only: this
 /// is an explicit "I've confirmed it's safe to retry" judgment call about a specific delivery, not
-/// a row-ownership action, so the row's own owner is not authorized to make it themselves.
+/// a row-ownership action, so the row's own owner is not authorized to make it themselves. The
+/// answer leaves out the question and the human's answer ([`requeue_response`]).
 async fn requeue_resume(
     State(state): State<AppState>,
     claims: Claims,
@@ -871,7 +868,7 @@ async fn requeue_resume(
     }
 
     match nasiko_hitl::repo::requeue_resume(&state.db, id).await {
-        Ok(Some(row)) => Json(to_response(&row)).into_response(),
+        Ok(Some(row)) => Json(requeue_response(&row)).into_response(),
         Ok(None) => (
             StatusCode::CONFLICT,
             "row not found, or not in delivery_outcome_unknown",
@@ -879,6 +876,18 @@ async fn requeue_resume(
             .into_response(),
         Err(e) => internal_error("requeue_resume: store error", e),
     }
+}
+
+/// A requeued row's state without its `question` and `human_response`: the superuser who requeues
+/// it is usually not its owner, and both quote the owner's conversation. A superuser sees other
+/// users' spend, never their conversations.
+fn requeue_response(row: &HitlRequest) -> Value {
+    let mut body = to_response(row);
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("question");
+        fields.remove("human_response");
+    }
+    body
 }
 
 /// True once nothing further will ever happen to this row without a brand-new request from

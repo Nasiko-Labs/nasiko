@@ -516,6 +516,48 @@ async fn cannot_access_other_users_file() {
     server.cleanup().await;
 }
 
+/// An attachment is part of its owner's conversation: a superuser can neither download nor delete
+/// another user's, and the owner still has it afterwards.
+#[tokio::test]
+#[serial]
+async fn a_superuser_cannot_download_or_delete_another_users_file() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let admin_id = admin["user_id"].as_str().unwrap();
+    let alice = create_user(&server, admin_id, "alice-owner").await;
+    let alice_id = alice["id"].as_str().unwrap();
+
+    let session = create_session(&server, alice_id, false).await;
+    let sid = session["session_id"].as_str().unwrap();
+    let (_, files) = upload_file(&server, alice_id, false, sid, "private", "notes.txt").await;
+    let file_id = files[0]["id"].as_str().unwrap();
+
+    assert_eq!(download(&server, admin_id, file_id).await.status(), 404);
+    let del = common::as_superuser(
+        server
+            .client
+            .delete(server.url(&format!("/api/chat/files/{file_id}"))),
+        admin_id,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(del.status(), 404);
+
+    let own = common::as_member(
+        no_redirect_client().get(server.url(&format!("/api/chat/files/{file_id}/download"))),
+        alice_id,
+        "alice-owner",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(own.status(), 200, "the owner still has the file");
+
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn delete_removes_file() {

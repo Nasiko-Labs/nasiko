@@ -516,6 +516,48 @@ async fn list_messages_returns_404_for_other_users_session() {
     server.cleanup().await;
 }
 
+/// A superuser sees other users' spend, never their conversations: another user's chat is a 404
+/// to read and to delete, and the delete leaves it in place.
+#[tokio::test]
+#[serial]
+async fn a_superuser_can_neither_read_nor_delete_another_users_chat() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let admin_id = admin["user_id"].as_str().unwrap();
+    let alice = create_user(&server, admin_id, "alice-chat").await;
+    let alice_id = alice["id"].as_str().unwrap();
+    let session = create_session(&server, alice_id, "alice's chat").await;
+    let sid = session["session_id"].as_str().unwrap();
+    send_message(&server, alice_id, sid, "private").await;
+
+    for (method, path) in [
+        (
+            reqwest::Method::GET,
+            format!("/api/chat/sessions/{sid}/messages"),
+        ),
+        (reqwest::Method::DELETE, format!("/api/chat/sessions/{sid}")),
+    ] {
+        let res = common::as_superuser(
+            server.client.request(method.clone(), server.url(&path)),
+            admin_id,
+            "admin",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(res.status(), 404, "{method} {path}");
+    }
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = $1)")
+            .bind(sid)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert!(kept, "a superuser's delete removed another user's chat");
+
+    server.cleanup().await;
+}
+
 // ─── Role validation (security review) ────────────────────────────────────────
 //
 // `role = 'system'` is a real, legitimate value in `chat_messages` (written internally by a HITL

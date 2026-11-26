@@ -8,20 +8,37 @@ are parked when idle are described in [Parked agents](AGENT_LIFECYCLE.md#parked-
 
 A coding harness is a platform-built image that runs a coding agent and speaks ACP (the Agent
 Client Protocol) through a small shim, `harness-shim`, which exposes the harness's stdio as a
-WebSocket. Each enabled harness is represented by one platform agent, seeded at server startup
-while coding sessions are switched on (see [Turning sessions on](#turning-sessions-on)).
+WebSocket. Users pick a harness from the catalog (`harness_catalog`, listed by
+`GET /api/harnesses`); three ship in it: `opencode`, `claude-code` and `codex`.
 A session is one conversation between one user and one harness: it is unique by A2A `contextId`,
-which is the session id, and belongs to the user who created it. The session's sandbox exists only
-while a turn is running, and is suspended when the session goes idle. The workspace under
-`/workspace` persists across suspends, so files the harness wrote are still there on the next turn.
-Three harnesses ship in the catalog (`harness_catalog`): `opencode`, `claude-code` and `codex`.
+which is the session id, and belongs to the user who opened it. Opening a session starts its
+sandbox, and the sandbox is suspended when the session goes idle; the next turn resumes it. The
+workspace under `/workspace` persists across suspends, so files the harness wrote are still there
+on the next turn.
+
+Each user's sessions of one harness run as that user's own **harness agent**: an agent of kind
+`harness` named `harness-<harness id>`, owned by the user, never public and never shared, which the
+platform creates when the user opens their first session of that harness (`POST /api/sessions`),
+whatever the sandbox provider. Only opening a session creates it; a turn never does. Because that
+agent is the user's, a session's model calls use the user's own LLM settings and keys (a config
+attached to their harness agent, else their default config), its tool calls use the connectors the
+user connected and the tool rules set on their harness agent, its approvals follow the agent's
+`hitl_enabled` (section 3), and its sandbox time is counted as theirs. An edition that limits how
+many agents a user may have counts the harness agent as one of them, and may refuse opening the
+first session of a harness for that reason.
 
 A harness agent belongs to one user and is never shared. Making one public, granting it to a user
 or a group, or giving it to another owner is refused with `409` and the code
 `agent_not_shareable`, and a grant that exists anyway gives nobody access: someone else's harness
-agent is not shown in agent listings, routing or the A2A registry. The platform's catalog agents,
-the ones sessions are started from, are public and stay so: making one private is refused the same
-way. A user's own harness agent is private, and making it private (again) is always allowed.
+agent is not shown in agent listings, routing or the A2A registry. A harness agent is private, and
+making it private (again) is always allowed.
+
+Only its owner talks to a harness agent, superusers included. A superuser sees other users' spend,
+never their conversations: they can list another user's sessions with their state
+(`GET /api/sessions?user_id=`, without the repository) and see their token usage and sandbox minutes,
+but cannot read a session's transcript, trace or approval prompts, open a session on someone else's
+harness agent, resume, suspend or delete one of theirs, or answer its approval prompts. A message or a
+session route is answered `404`, as for a session that does not exist, and an approval prompt `403`.
 `POST /api/agents/{id}/grants/agents` is not a share and is not refused: it lists the agents the
 harness agent may itself call.
 
@@ -30,14 +47,25 @@ harness agent may itself call.
 Coding sessions are off by default. `HARNESS_SESSIONS_ENABLED=true` turns them on; any other value,
 or none, leaves them off. The server reads it once at startup, so changing it takes a restart.
 
-- **Off.** Startup creates no harness agents and hides (soft-deletes) the ones an earlier start
-  created, so no agent list, chat picker or registry offers them. `GET /api/harnesses` returns an
-  empty list, and `POST /api/sessions` is refused with `403` and code `harness_sessions_disabled`.
-  A turn sent to a harness is refused the same way, as a JSON-RPC error (`-32610`) carrying that
-  body. Sessions opened earlier stay readable, and can be suspended or deleted, but run no turns.
-- **On.** Startup restores the hidden harness agents with their old ids, so sessions opened on them
-  before still resolve, and creates any that are missing. Seeding also needs `AGENT_JWT_SECRET`
-  (section 7).
+- **Off.** `GET /api/harnesses` returns an empty list, and `POST /api/sessions` is refused with
+  `403` and code `harness_sessions_disabled`. A turn sent to a harness agent is refused the same
+  way, as a JSON-RPC error (`-32610`) carrying that body. Sessions opened earlier stay readable, and
+  can be suspended or deleted, but run no turns.
+- **On.** Sessions also need `AGENT_JWT_SECRET` (section 7) and a sandbox provider that can run
+  session sandboxes (`server/src/sessions/readiness.rs`). Until both hold, `GET /api/harnesses`
+  returns an empty list, `POST /api/sessions` answers `503` `harness_not_ready`, and the server logs
+  why at startup: an error for a missing secret, a warning for an unavailable provider.
+
+### Servers that had platform harness agents
+
+Earlier servers had one platform-owned agent per harness, named after it (`opencode`,
+`claude-code`, `codex`), that sessions were bound to. Migration
+`migrations/0114_retire_platform_harness_agents.sql` gives each user with a live session on one
+their own harness agent, moves those sessions to it with their conversation, and deletes the
+platform agents. The moved sessions' sandbox tokens are revoked; the next turn mints one naming the
+user's agent. Where the provider kept a session's files under the platform agent's folder (the pod
+provider), they are not carried over. A session whose user already has an unrelated agent named
+`harness-<harness id>` stays on the deleted platform agent, and its turns find no agent.
 
 ## 2. Lifecycle
 
@@ -45,8 +73,8 @@ A session's `runtime_state` moves through these states:
 
 | State | Meaning |
 |-------|---------|
-| `parked` | No turn is running and the platform believes no sandbox is live. A new session starts here. |
-| `starting` | A turn holds the session and is acquiring or resuming its sandbox. |
+| `parked` | No turn is running and the platform believes no sandbox is live. A new session's row is created here, and opening it moves it to `starting` at once. |
+| `starting` | A turn, or the start of a newly opened session, holds the session and is acquiring or resuming its sandbox. |
 | `running` | A turn is driving the sandbox, or the last turn ended and the sandbox is still up awaiting the idle rule. |
 | `stopping` | A suspend has claimed the session and is stopping the sandbox. |
 
@@ -57,11 +85,29 @@ not `pause`, so a suspended sandbox holds no RAM: chatting again starts the same
 what survives is the files in `/workspace` and the ACP session id, which the next turn uses to
 restore the harness's conversation. Running processes and anything held in memory are lost. Every
 provider keeps files only: a backgrounded job or subagent does not survive a suspend. Background
-processes count toward the session's CPU (so a dev server left running keeps the session from
-looking idle) and stop with the session, even one that detached from its shell or daemonized itself:
-the shim adopts them, and stops every process left in its tree when it exits. A provider
+processes count toward the session's CPU and stop with the session, even one that detached from its
+shell or daemonized itself: the shim adopts them, and stops every process left in its tree when it
+exits. So a background process doing work keeps the session up, while an idle one (a dev server
+nobody calls) does not, and the suspend stops it. A provider
 that runs several sessions in one pod delivers each session's settings after the sandbox is
 attached (see section 8).
+
+### Opening a session starts its sandbox
+
+`POST /api/sessions` creates the user's harness agent if they have none, creates the session's row,
+and then starts the session's sandbox (`server/src/sessions/start.rs`). The start takes the
+session's turn lease (its `active_turn_id` reads `start:<id>`), marks the row `starting`, and in the
+background takes the steps a turn takes before it attaches: the sandbox token, the env, and
+`acquire`. It then marks the row `running` and gives up the lease without recording a turn. Under
+the Docker provider that is the session's container; a provider that runs sandboxes in pods starts
+the session's pod, or the user's harness agent and the session's process in it (section 8). The
+`201` answers the row as the start left it, `starting` or `running`.
+
+A first message that arrives while the start runs waits for it, up to `AGENT_CALL_TIMEOUT_SECS`,
+instead of being refused as busy. A start that fails before the sandbox is up is logged and leaves
+the session `parked`; the first message then starts the sandbox, as any turn on a parked session
+does. A started sandbox nobody uses is suspended by the idle reaper like any other, its idle time
+counted from when the session was opened (section 6).
 
 ### Where a session's files live
 
@@ -96,15 +142,15 @@ A variable the session's profile sets keeps the profile's value. An `env`-mode s
 the scratch area existed keeps the env it was created with, and so its caches in `HOME`, until it is
 created again.
 
-How long the scratch area lasts depends on the provider (Docker is the only one this edition ships; the
-pod, shared-runtime and harness-agent providers below come with other distributions). On Docker it
-is a volume of the sandbox's own: a suspend keeps it, a release removes it, and Docker does not cap its size. A provider that
-deletes the sandbox's pod on suspend loses it on every suspend. On a shared runtime pod it lasts while
-the pod runs: a suspend keeps it, and a release removes the session's directory. On a user's own
-harness agent it lasts while the agent's pod runs, which is until the agent is parked. Providers that run
-sandboxes in pods give each session a configured size of scratch (a pod that holds several sessions
-gets it once per session they may hold, and they share the total), cap the pod's whole local disk use
-at that size, and evict a pod that goes over it.
+How long the scratch area lasts depends on the provider (Docker is the only one this edition ships;
+the pod and harness-agent providers below come with other distributions). On Docker it is a volume
+of the sandbox's own: a suspend keeps it, a release removes it, and Docker does not cap its size. A
+provider that deletes the sandbox's pod on suspend loses it on every suspend. On a user's own harness
+agent it lasts while the agent's pod runs, which is until the agent is parked: a suspend keeps it,
+and a release removes the session's directory. Providers that run sandboxes in pods give each
+session a configured size of scratch (a pod that holds several sessions gets it once per session
+they may hold, and they share the total), cap the pod's whole local disk use at that size, and evict
+a pod that goes over it.
 
 A turn that arrives while a suspend is in progress waits for it to settle, up to 15 seconds
 (`SUSPEND_WAIT`), and then resumes the sandbox. If the suspend is still running after that, the
@@ -116,25 +162,38 @@ There are two entry points, both A2A JSON-RPC (see [A2A_PROTOCOL.md](A2A_PROTOCO
 
 | Entry point | Notes |
 |-------------|-------|
-| `POST /api/agents/{id}` | The agent proxy. `{id}` is the harness agent's UUID. |
-| `POST /api/orchestrator/a2a` | Dispatch. Set the `agent_id` metadata to the harness agent's name or UUID. |
+| `POST /api/agents/{id}` | The agent proxy. `{id}` is the UUID of the caller's own harness agent (a session's `agent_id`). |
+| `POST /api/orchestrator/a2a` | Dispatch. Set the `agent_id` metadata to the same UUID, or to the name `harness-<harness id>`: every user's harness agent of one harness has that name, and by name the caller reaches only their own. |
+
+Messages go to the caller's own harness agent; someone else's is not reachable, by a superuser either. The harness agent
+exists once the user has opened a session of that harness (section 1).
 
 The `contextId` of a `message/send` or `message/stream` is the session id:
 
-- A message with a `contextId` that does not exist yet creates a session for the caller on that
-  harness. A message with no `contextId` also starts a new session.
+- A message with a `contextId` that does not exist yet opens a session for the caller on that
+  harness agent. A message with no `contextId` also opens a new session. The message's turn starts
+  the sandbox.
 - A `contextId` that belongs to another user is answered `404`, the same as one that does not
   exist, so session ids cannot be probed.
-- A message while the session already has a turn running is `409`. Wait for the turn to end.
+- A message while the session already has a turn running is `409`. Wait for the turn to end. A
+  message that arrives while the sandbox of a just-opened session is starting waits for the start
+  instead.
 
 The response is an SSE stream. While the harness works, it carries `working` status updates
-tagged with `metadata.kind` set to `tool_call`, `thought`, `plan` or `mode`: a tool call or plan
-carries a small data part (identity and status, never the tool's raw input or output), a thought
-carries its text, and a `mode` update carries one of the [mode events](#session-modes). A client
-that does not know a kind ignores it. Reply text arrives in further `working` updates, and the stream ends with a terminal
-`completed` update that carries the full reply. Permission prompts for tool use surface as
-human-in-the-loop approvals in the same way they do for other coding agents on the platform.
-An approval lives only as long as the turn that asked it. While the turn waits on it the turn is
+tagged with `metadata.kind` set to `tool_call`, `thought` or `plan`: a tool call or plan carries a
+small data part (identity and status, never the tool's raw input or output), and a thought carries
+its text. Reply text arrives in further `working` updates, and the stream ends with a terminal
+`completed` update that carries the full reply.
+
+Approvals are the user's choice, set on their harness agent: its `hitl_enabled`, read on every
+turn. It is off when the agent is created, and then every tool call the harness asks permission for
+is approved. The owner turns it on with `PUT /api/agents/{id}` and `{"hitl_enabled": true}`; it
+then applies to every session of that harness. With it on, Codex runs with
+`approval_policy="untrusted"`, OpenCode with its `edit`, `bash` and `webfetch` permissions set to
+`ask`, and Claude Code asks by default; each permission prompt surfaces as a human-in-the-loop
+approval in the same way it does for other coding agents on the platform. (On an `env`-mode
+sandbox the harness's own ask-before-acting settings change only when the sandbox is created again;
+section 9.) An approval lives only as long as the turn that asked it. While the turn waits on it the turn is
 live, which keeps the session from being suspended, for at most `AGENT_CALL_TIMEOUT_SECS`. When the
 turn ends (it completes, reaches `AGENT_CALL_TIMEOUT_SECS`, is cancelled, or loses the session), the
 approvals it asked that nobody answered are closed. An answer given after that does not resume the
@@ -195,24 +254,26 @@ failure.
 | Route | Purpose | Success | Errors |
 |-------|---------|---------|--------|
 | `GET /api/harnesses` | Enabled harnesses | `200` | |
-| `POST /api/sessions` | Create a session `{harness, repo?}` | `201` | `401` `unauthorized`, `400` `invalid_repo`, `400` `unknown_harness`, `403` `harness_sessions_disabled`, `503` `harness_not_ready`, `500` |
-| `GET /api/sessions` | List your sessions, newest activity first. Query: `harness`, `state`, `limit` (1-200, default 50), `cursor`; a superuser may add `user_id` | `200`, a cursor-paged list of the object below | `400` `invalid_parameter`, `403` `forbidden` (`user_id` of someone else), `500` |
+| `POST /api/sessions` | Open a session `{harness, repo?}`: creates your harness agent for the harness if you have none, and starts the session's sandbox | `201`, the session `starting` or `running` | `401` `unauthorized`, `400` `invalid_repo`, `400` `unknown_harness`, `403` `harness_sessions_disabled`, an edition's refusal (for instance `402`), `503` `harness_not_ready`, `409` `harness_agent_name_taken` (you have another agent named `harness-<harness id>`), `500` |
+| `GET /api/sessions` | List your sessions, newest activity first. Query: `harness`, `state`, `limit` (1-200, default 50), `cursor`; a superuser may add `user_id`, and gets another user's rows without `workspace_repo` | `200`, a cursor-paged list of the object below | `400` `invalid_parameter`, `403` `forbidden` (`user_id` of someone else), `500` |
 | `GET /api/sessions/{id}` | Read your session | `200` | `404` `session_not_found` |
-| `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session (owner or superuser) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
+| `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session (owner only) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
 | `POST /api/sessions/{id}/suspend` | Suspend its sandbox | `204`, or `202` while another suspend is finishing | `404`, `409` `session_busy`, `502` `sandbox_error`, `500` |
-| `GET /api/sessions/{id}/tools/{tool_id}/diff` | Git's diff against `HEAD` in the running sandbox: of `?path=` (and `&old_path=` for a move), or of every changed file without it. `{tool_id, files}` | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
-| `GET /api/sessions/{id}/modes` | The session's [mode](#session-modes), the cap on it, which modes can be picked, and the agent's own modes | `200` | `404` `session_not_found`, `500` |
-| `PUT /api/sessions/{id}/mode` | Pick the session's mode `{mode}`: `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`; takes effect at the next turn | `200` | `400` `unknown_mode` `unknown_agent_mode` `agent_mode_not_selectable` `mode_unsupported_harness`, `403` `mode_above_ceiling`, `404` `session_not_found`, `409` `agent_modes_unknown`, `500` |
 
-Creating a session, and starting each turn on one, first asks the server's session admission
-(`SessionAdmission`, `server/src/sessions/admission.rs`), before anything is written for either.
-`POST /api/sessions` checks the `repo` first, then the harness, and only then refuses with `403`
-`harness_sessions_disabled` while `HARNESS_SESSIONS_ENABLED` is off, whatever the admission says.
-The open-source build admits every session; a distribution whose sessions can add an agent (one per
-user and harness) installs its own. Its refusal (for instance a `402` at an agent limit) answers
-`POST /api/sessions` as it stands, and a turn as a JSON-RPC error under the request's `id`: code
-`-32610`, the refusal's `error` as the message and its body as `data`, on a `200` over
-`/api/agents/{id}` and with the refusal's status over `/api/orchestrator/a2a`.
+Opening a session first asks the server's session admission (`SessionAdmission`,
+`server/src/sessions/admission.rs`), before anything is written for it. `POST /api/sessions` checks
+the `repo` first, then the harness, then refuses with `403` `harness_sessions_disabled` while
+`HARNESS_SESSIONS_ENABLED` is off, whatever the admission says, then asks the admission, and then
+answers `503` `harness_not_ready` while sessions cannot run (section 1). The open-source build admits
+every session; a distribution whose agent limits count the user's harness agent installs its own,
+which may refuse the session that would create it. Its refusal (for instance a `402` at an agent
+limit) answers `POST /api/sessions` as it stands.
+
+A turn does not ask the admission: it adds no agent, so an open session is never refused by an
+agent limit. A turn is refused only while `HARNESS_SESSIONS_ENABLED` is off, as a JSON-RPC error
+under the request's `id`: code `-32610`, the refusal's `error` as the message and its body as
+`data`, on a `200` over `/api/agents/{id}` and with the refusal's status over
+`/api/orchestrator/a2a`.
 
 The `repo` is cloned (`--depth 1`) into `/workspace` by the shim inside the sandbox on its first
 start, so source never passes through the control plane. A user who has connected GitHub clones
@@ -222,40 +283,6 @@ sandbox starts.
 
 Suspend answers `204` when there is nothing to do (no sandbox, or already parked). It answers
 `409` while a turn is using the session; a turn that starts during the suspend wins.
-
-During a turn, every edit, delete or move that finishes is followed by `git diff HEAD` of its files
-in the sandbox, and the turn's stream sends a `changes` event: the files that now differ from `HEAD`
-(`op`, `added` / `removed`, hunks) and the paths that no longer do. A client merges them by `path` into
-its "Changes" panel, one entry per file however often it was edited. Nothing is stored; after a
-reload the route above gives the same view while the sandbox runs.
-
-**Files and commands the agent asks Nasiko to handle** (TECH-2026-019 §4, §7;
-`server/src/coding/client_methods.rs`). ACP lets the client offer to write files and run commands for
-the agent (`fs/*`, `terminal/*`). Nasiko offers them to Claude Code only: its adapter then routes its
-`Read`, `Write`, `Edit` and `Bash` tools through them, while Codex and OpenCode do their own work (Codex
-is offered `_meta.terminal_output` instead, and streams each command's output in its tool updates;
-offering OpenCode file writes would make it write an approved edit twice). Nasiko does the work in the
-sandbox through the shim (`/control/write-file`, `/control/terminal/*`), first holding it to the
-session's mode: a write or a command `decide()` refuses (both, in `plan`) is never made, and the agent
-gets error `-32000` "<mode> mode does not allow <action>". Where the mode says `ask` (every write and
-command in `ask`; commands and writes outside the workspace in `auto_edit`), the write or the command
-runs only if a person approved exactly that operation through `session/request_permission` earlier in
-the same turn. The approval is bound to the request's `rawInput` (the adapters send no tool kind or
-locations on a permission request): an approved `{file_path, content}` write covers one write of that
-content to that file, an approved `{file_path, old_string, new_string, replace_all?}` edit covers one
-write whose content is the file as it is now with that replacement applied, and an approved
-`{command}` covers one command with exactly that command line. A rejection, a cancellation (how a
-timed-out or abandoned approval ends), an option the agent never offered, or no one to ask records
-nothing; each approval is spent by the call it lets through, and nothing carries over to the next
-turn (`server/src/coding/modes/approvals.rs`). Without one the agent gets error `-32000` "<mode> mode needs
-a person's approval for <action>; ask for permission first", so an agent that skips the question, or
-sits in a native mode that never asks, cannot write or run anything a person did not approve. A
-session that picked no mode is not held to one. The tool call that embeds the terminal gets its `terminal` block filled (`command`,
-`cwd`, `output` as one stream with `stderr_lines`, `exit_code` or `signal`, `truncated`; a later `tool`
-event replaces the block with the same `terminal_id`), and the call a decision applied to gets
-`authorization {decision, mode, decided_by, enforced: true}`, where `decided_by` is `"person"` when an
-approval let it through and `"mode_gate"` otherwise. Claude Code's `Glob`,
-`Grep`, `NotebookEdit`, web tools and the user's own MCP servers still run inside the agent.
 
 Delete answers `409` while a turn (or a suspend) holds the session; a running turn is never
 killed, so suspend first. The sandbox is released on a best-effort basis (a failure is logged
@@ -284,7 +311,7 @@ GET /api/harnesses
 }
 ```
 
-Create a session:
+Open a session:
 
 ```http
 POST /api/sessions
@@ -299,18 +326,16 @@ Content-Type: application/json
     "session_id": "4f0c6c1e-…",
     "harness": "opencode",
     "agent_id": "b2d1…",
-    "runtime_state": "parked",
+    "runtime_state": "starting",
     "sandbox_ref": null,
     "last_turn_at": null,
     "suspended_at": null,
-    "workspace_repo": "https://github.com/acme/app.git",
-    "desired_mode": null
+    "workspace_repo": "https://github.com/acme/app.git"
   }
 }
 ```
 
-`desired_mode` is the [mode](#session-modes) the user picked (`plan`, `ask`, `auto_edit`, `auto` or
-`agent:<id>`), `null` until they pick one. `GET /api/sessions/{id}` returns the same object. Someone else's session is
+`GET /api/sessions/{id}` returns the same object. Someone else's session is
 `404 {"error": "session not found", "code": "session_not_found"}`.
 
 Suspend a session, then the answer while another suspend is finishing:
@@ -340,222 +365,18 @@ The optional `repo` is stored as the session's `workspace_repo`. It must be a UR
 The scp form `git@github.com:org/repo.git` is rejected with the hint
 `use ssh://git@host/org/repo.git`.
 
-### Session modes
-
-A session runs in one of four modes, whichever harness drives it. They form a ladder from the least
-an agent may do on its own to the most: `plan` < `ask` < `auto_edit` < `auto`.
-
-| Mode | read, search, think | fetch | edit, delete, move | command |
-|------|---------------------|-------|--------------------|---------|
-| `plan` | allowed | allowed | refused | refused |
-| `ask` | allowed | asks a person | asks a person | asks a person |
-| `auto_edit` | allowed | asks a person | allowed inside the workspace, otherwise asks a person | asks a person |
-| `auto` | allowed | allowed | allowed | allowed |
-
-A tool call the agent does not classify, and a request to switch its own mode, ask a person in
-every mode below `auto`: a person decides what no rule covers. An edit that names no path counts as
-outside the workspace. "Asks a person" is the ordinary approval: a `hitl_requests` row, the `hitl`
-frame on the stream, and a decision before the turn's deadline; an unanswered request is denied.
-"Refused" answers the agent's request with its reject option and puts a `denied` event on the
-stream; no person is asked. The policy is one function (`nasiko_types::session_mode::decide`), so
-everything that enforces a mode agrees.
-
-The *workspace* is the session's working directory and its scratch area. Paths are compared as
-text (`.` and `..` are resolved, symlinks are not), so this decides when a person is asked; the
-sandbox is what contains an agent.
-
-**Picking a mode.**
-
-```http
-PUT /api/sessions/4f0c6c1e-…/mode
-Content-Type: application/json
-
-{ "mode": "auto_edit" }
-```
-
-```json
-{ "data": { "desired": "auto_edit", "effective": "auto_edit", "applies": "next_turn", "warnings": [] } }
-```
-
-The pick is stored and takes effect at the session's next turn; a turn already running keeps the
-mode it started in. Picking never touches the session's lease, so it is allowed at any time.
-`mode` is one of the four names, or `agent:<id>` (below).
-
-```http
-GET /api/sessions/4f0c6c1e-…/modes
-```
-
-```json
-{
-  "data": {
-    "desired": "auto_edit",
-    "effective": "auto_edit",
-    "managed": true,
-    "ceiling": "auto",
-    "canonical": [
-      { "mode": "plan", "enabled": true },
-      { "mode": "ask", "enabled": true },
-      { "mode": "auto_edit", "enabled": true },
-      { "mode": "auto", "enabled": true }
-    ],
-    "agent_modes": [
-      { "id": "plan", "name": "Plan", "description": null, "selectable": true, "counts_as": "plan" }
-    ],
-    "current_agent_mode_id": "default",
-    "warnings": []
-  }
-}
-```
-
-`effective` is what Nasiko enforces: the pick (or the legacy level, below), held under the cap.
-`managed` says whether Nasiko's gate runs for the session at all. A mode above the cap has
-`"enabled": false, "reason": "above_ceiling"`. `agent_modes` are the agent's own modes as it last
-advertised them, so it is empty until a turn has opened the session; `counts_as` is the Nasiko mode
-each one counts as against the cap. `warnings` explains a result that is not exactly what was asked for.
-
-**A session that never picked** (`desired_mode` is `null`) behaves exactly as it did before modes
-existed: the agent's `hitl_enabled` flag decides, so with HITL off every request is approved (the
-equivalent of `auto`) and with it on every request goes to a person (stricter than `ask`). No gate
-runs for it, and its sandbox is not touched. The one exception is an administrator's cap that is
-below what that behaviour amounts to: then the session is held to the cap.
-
-**The cap.** An administrator can limit the highest mode a session on an agent may use:
-`PUT /api/agents/{id}` with `"max_session_mode": "plan" | "ask" | "auto_edit" | "auto"`, or `null` to
-clear it (superusers only, both to set and to clear: a cap the agent's owner could lift would not be
-one; an update that leaves the field out keeps it). With no cap, `auto` is off by default
-(TECH-2026-019 §3): the ceiling is what the agent's own configuration already allows, `ask` when its
-HITL flag is on and `auto` when it is off. So picking a mode can make a session stricter but never
-looser than the agent already runs, and a HITL agent stays at `ask` until an administrator raises its
-cap (to `auto_edit` or `auto`). A pick above the ceiling is `403 mode_above_ceiling`; a cap lowered
-afterwards holds the session down at its next turn, with a warning, and an `agent:<id>` pick the cap
-no longer allows runs as the cap through the harness's map instead of switching the agent into its own
-looser mode.
-
-**How a mode is enforced.** Nasiko can only gate what an agent asks about, so three things work
-together:
-
-1. *The agent is forced to ask.* A session held to a mode below `auto` (or by HITL) has its
-   sandbox created with the agent in its ask-everything posture (the profile's OpenCode
-   `permission` rules, Codex's approval flags, Claude Code's default). The posture does not depend on
-   the mode, so switching modes never restarts the harness. A sandbox made before that is stopped and
-   created again on the first turn that needs it; its files stay (`chat_sessions.ask_posture` records
-   which sandboxes have it).
-2. *Nasiko's gate decides.* Each permission request the agent sends is answered by the table above.
-3. *The agent is put in its own matching mode*, so it behaves accordingly (Claude's plan mode, say).
-   This is done at the start of every turn and is checked: below `auto`, a switch that fails (or an
-   agent known to sit in a looser mode with nowhere stricter to go) stops the turn before it is
-   prompted, with `503` and `{"error": …}` naming the mode, instead of running it ungated.
-
-**Approval enforcement per harness** (`server/src/coding/modes/{gate,operation,approvals}.rs`). The
-three adapters ask differently, and the gate reads each in its own shape (checked against their
-source at the pinned versions: `claude-code-acp` 0.16.2, `codex-acp` 0.16.0, OpenCode 1.19.5):
-
-| | Claude Code | Codex | OpenCode |
-|---|---|---|---|
-| How it asks | `canUseTool`: no `kind`, `rawInput` = the tool input (`Bash {command}`, `Write {file_path, content}`, `Edit {…old_string, new_string}`) | exec and patch approvals: `kind` from Codex's own command parser (`cat …` is `read`), `rawInput` = the Codex event (`command: [argv]`, `changes: {path: {type, move_path}}`) | `permission.asked`: `kind` from the permission name, `rawInput` = its metadata (`{command, cwd}`, `{filepath, diff}`, `{files: […]}`, `{url}`, `{query}`) |
-| Who runs it | Nasiko, through the client methods (`fs/write_text_file`, `terminal/create`) | Codex itself | OpenCode itself |
-| What makes it ask | its default mode, switched to every turn | `approval_policy="untrusted"` (every patch, every command outside Codex's read-only safe list), `sandbox_mode="workspace-write"`, `web_search="disabled"` (Codex's web search never asks) | `permission: {edit, bash, webfetch, websearch: "ask"}` (`edit` covers edit, write and apply_patch) |
-
-- *One reading of every request.* `rawInput` is normalized into one operation (a command, a file
-  write or replacement, a set of file changes, a fetch), and the gate takes the stricter of what the
-  ACP `kind` and what the operation say. `rawInput` can only tighten a decision: a shell command Codex
-  labels `read` is still held as a command, and an unusual `rawInput` never loosens what the kind
-  says. A Claude Code write therefore asks in `auto_edit` (its request carries no kind), while a
-  Codex or OpenCode edit inside the workspace goes through unasked.
-- *One time only.* Every adapter offers a standing permission it would remember and act on without
-  asking again (Claude Code's and OpenCode's "always", Codex's `approved-for-session` and
-  `approved-execpolicy-amendment`). The gate never answers with one: a person's "always" reaches the
-  agent as its `allow_once` option, and below `auto` a request that offers no one-time option is
-  refused.
-- *Where Nasiko carries it out.* Claude Code's writes and commands come back to Nasiko, which runs
-  them only if they are exactly what a person approved this turn (above). Codex and OpenCode apply
-  their own patches and run their own commands in the sandbox, so for them the answer to the
-  permission request is the enforcement point: they act only on an approval (a rejection, a
-  cancellation or an option they never offered reads as "no" in each adapter), and the sandbox
-  bounds what they can reach.
-
-**The agent's own modes.** Which of the agent's modes stands for each Nasiko mode is data, the
-harness's `mode_map` in `harness_catalog`, so a correction or an adapter upgrade needs no release.
-A string switches the agent to that mode, an explicit `null` means "no switch" (the posture and the
-gate already implement the mode), and an absent key falls back to the nearest stricter mode and
-warns. The seeds:
-
-| Nasiko | Claude Code | Codex | OpenCode |
-|--------|-------------|-------|----------|
-| `plan` | `plan` | no switch | `plan` |
-| `ask` | `default` | no switch | `build` |
-| `auto_edit` | `default` | no switch | `build` |
-| `auto` | `bypassPermissions` | no switch | `build` |
-
-Claude's `acceptEdits` is not used for `auto_edit`: it suppresses the ask, so Nasiko could no
-longer enforce the workspace boundary itself. Codex's presets each bundle an approval policy that
-would loosen the posture, so Nasiko does not switch them.
-
-**These seeds have been checked against the shipped adapters only in part.** The ids come from the
-adapters' public documentation and source (`@zed-industries/claude-code-acp` 0.16.2, `codex-acp`
-0.16.0, `opencode-ai` 1.19.5). OpenCode 1.19.5 was run live, without a model: it advertises `build` and
-`plan`, and a session moved to `plan` ended up in OpenCode's `plan` agent. The rest needs a real model
-key, one image at a time, before you rely on it:
-
-- Claude Code: the `session/new` mode list names `default`, `plan` and `bypassPermissions` (the last
-  only when the image runs as a non-root user); `set_mode` to `plan` really refuses an edit; what
-  `ExitPlanMode` offers; whether `acceptEdits` still asks for a path outside the workspace.
-- Codex: the modes and config options it reports under Nasiko's `approval_policy="untrusted"` and
-  `sandbox_mode="workspace-write"` flags, and that `apply_patch` and shell commands still ask.
-- OpenCode: which call carries the switch (the switch itself works) and that
-  `session/set_config_option` for its mode answers with the resulting options; that its `plan` agent
-  refuses an edit.
-- All three: how a call to an MCP gateway tool is named in a permission request, and that the web
-  approval flow copes with several approvals in one stream (`ask` makes that normal). The CLI's does:
-  after an approval it keeps reading the stream the request arrived on, and handled two approvals in
-  one turn in a live check.
-
-A seed that proves wrong is a data fix in `harness_catalog.mode_map`, with no release.
-
-`agent:<id>` picks one of the agent's own modes. It is accepted only if the agent advertised that id
-and the harness maps every Nasiko mode to a real agent mode (so the agent can always be put back:
-Claude Code and OpenCode, not Codex). Until a turn has recorded what the agent advertises there is
-nothing to check an id against, so a pick before the first turn is `409 agent_modes_unknown` rather
-than stored unchecked. The id is read two ways, each in the direction that cannot loosen anything:
-against the cap it counts as the most permissive Nasiko mode mapped to it, or `auto` if none is; the
-gate holds it to the strictest mode mapped to it (Claude's `default` stands for `ask` and `auto_edit`,
-and gates as `ask`), else to what its name says (`plan`/`read` as `plan`, `accept` as `auto_edit`,
-`bypass` as `auto`, `default` as `ask`), else to `ask` (`dontAsk`, say). Codex's modes are listed but
-not selectable.
-
-**Mode events.** The stream carries `working` updates with `metadata.kind = "mode"` and one of:
-
-```json
-{ "event": "applied", "canonical": "plan", "agent_mode_id": "plan", "by": "user" }
-{ "event": "switched", "agent_mode_id": "acceptEdits", "by": "agent" }
-{ "event": "denied", "tool_call_id": "call-1", "tool_kind": "edit", "reason": "plan mode does not allow edit" }
-```
-
-`applied` opens a turn (`by` is `user` for a pick, `nasiko` for the legacy level or a cap; a
-`warning` appears when the result is not what was asked for). `switched` is the agent changing its own
-mode, which can mean it now asks for less than the session's mode expects: the session's mode is
-applied again at the next turn. `denied` is the gate refusing a call. An approval card gains a
-`decision` object (`verdict`, `mode`, `action`) saying why a person is being asked.
-
 ## 5. CLI
 
 ```sh
 nasiko harnesses                                  # list harnesses you can start a session on
-nasiko session new --harness opencode             # create a session (add --json for the raw object)
+nasiko session new --harness opencode             # open a session and start its sandbox (add --json for the raw object)
 nasiko session new --harness opencode --repo https://github.com/acme/app.git
-nasiko session new --harness opencode --mode plan # create it and pick its mode (plan, ask, auto_edit, auto)
-nasiko session show <id>                          # state, mode, sandbox, last turn, suspension, repo
-nasiko session mode <id>                          # the mode, the cap on it, what can be picked, the agent's own modes
-nasiko session mode <id> auto_edit                # pick the mode for the next turn (or agent:<id>)
+nasiko session show <id>                          # state, sandbox, last turn, suspension, repo
 nasiko session ls [--harness ID] [--state S] [--all] [--json]   # your sessions (--all follows every page)
 nasiko session suspend <id>                       # stop the sandbox; chatting again resumes it
 nasiko session rm <id> [--yes]                    # delete it (asks first); refused while a turn runs
 nasiko chat --session <id>                        # chat in that session; the session picks the agent
-nasiko chat --session <id> --mode ask "…"         # pick the mode first; it applies to this turn
 ```
-
-An approval prompt shows what the agent wants to do (the command, or the start of the diff) and, when
-a session mode is why you are being asked, which mode and what kind of action.
 
 `session rm` answers "a turn is running; `nasiko session suspend <id>` first" when the server
 refuses with `409`.
@@ -564,11 +385,16 @@ refuses with `409`.
 
 A background reaper suspends a session only when all of these hold:
 
-1. Its last turn ended more than `CODING_AGENT_IDLE_TTL_SECS` ago, with no live turn (a turn whose
-   lease has lapsed counts as dead).
+1. Its last turn ended more than `CODING_AGENT_IDLE_TTL_SECS` ago (or, if no turn has run, it was
+   opened that long ago), with no live turn (a turn whose lease has lapsed counts as dead).
 2. The sandbox's CPU stayed at or below `SESSION_CPU_QUIESCENT_MILLICORES` for a full
    `SESSION_IDLE_GRACE_SECS` window, measured inside the idle TTL. A busy sample restarts the window.
 3. The sandbox made no model or MCP call for the session since the last turn.
+
+The CPU read is the shim's whole process tree, so processes the harness started are counted (the
+shim adopts them; section 2). A background process doing work keeps the session up; an idle one,
+such as a dev server nobody calls, does not, and the suspend stops it. A sandbox started when the
+session was opened and never used is suspended by the same rules.
 
 A permission approval never holds an idle session up: it lives only as long as its turn (section
 3), and a live turn already keeps the session out of the reaper's reach. The one approval that can
@@ -586,7 +412,7 @@ open, since the process that asked them is gone.
 | `CODING_AGENT_TURN_LEASE_SECS` | `60` | How long a turn's lock on a session lasts without renewal. Bounds how long a crashed turn blocks the next one. |
 | `CODING_AGENT_LEASE_HEARTBEAT_SECS` | `20` | How often a running turn renews its lease. |
 | `AGENT_CALL_TIMEOUT_SECS` | `600` | Per-turn deadline. Also caps how long a turn waits for a human approval. |
-| `SANDBOX_PROVIDER` | `docker` | Where sandboxes run. Docker is the only provider in this edition: `pod`, `shared-pod` and `harness-agent` are accepted but leave this edition with an unavailable provider that refuses every sandbox operation, so no turn can run; those providers come with other distributions. An unknown value fails startup. |
+| `SANDBOX_PROVIDER` | `docker` | Where sandboxes run. Docker is the only provider in this edition: `pod` and `harness-agent` are accepted but leave this edition with an unavailable provider that refuses every sandbox operation, so no turn can run; those providers come with other distributions. An unknown value fails startup, and so does the retired `shared-pod`, with a message naming `harness-agent` or `pod`. |
 | `HARNESS_SHIM_MODE` | `env` | Read by the shim inside the sandbox, not by the server: `env` or `handshake` (section 8). Set by the provider on the sandbox, not by an operator. |
 | `HARNESS_SHIM_LISTEN` | `0.0.0.0:7000` | Read by the shim: the address it serves on. The `--listen` flag wins. |
 | `HARNESS_WORKSPACE` | `/workspace` | Read by the shim: the session's working directory and clone target. Must be absolute. The `--workspace` flag wins. |
@@ -597,12 +423,15 @@ The server validates these at startup and refuses to boot when they conflict:
 - `CODING_AGENT_IDLE_TTL_SECS` must be `0` or at least `SESSION_IDLE_GRACE_SECS`.
 - `CODING_AGENT_TURN_LEASE_SECS` must be positive, and `CODING_AGENT_LEASE_HEARTBEAT_SECS` must be
   positive and at most half of it, so a live turn renews at least twice per lease.
-- `AGENT_CALL_TIMEOUT_SECS` must not exceed 3600, the lifetime of the per-turn token.
+- `AGENT_CALL_TIMEOUT_SECS` must not exceed 3600 (`SESSION_TOKEN_TTL_SECS`), the longest a turn
+  may wait for a human approval.
 
 ## 7. Identity and credentials
 
 A harness calls back into the platform: its model requests go to the platform's LLM router and its
-tool calls go to the MCP gateway, both as the session's user. Two tokens make that work.
+tool calls go to the MCP gateway, both as the session's user. One token, the session's sandbox
+token, makes that work. It names the session's agent, the user's own harness agent, so the router
+and the gateway resolve the user's settings.
 
 The per-sandbox token is placed in the sandbox environment (as `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY` and `NASIKO_SESSION_TOKEN`, with `MCP_GATEWAY_URL` and
@@ -614,11 +443,14 @@ new environment suspends it, and one that fixes the environment when it creates 
 sandbox is cleared, and when it is renewed. Treat it as readable by any process inside the sandbox,
 including the code the harness runs.
 
-The per-turn token lives one hour and is handed to the harness only as the ACP MCP header. It is
-revoked when the turn ends.
+The same token is the ACP MCP header the harness reaches the MCP gateway with. The harness keeps
+its MCP connection from one turn to the next, so a credential of a single turn would leave every
+later turn without tools; when the token is replaced, the sandbox is stopped first, so the harness
+connects again with the new one. The gateway attributes each call to the turn it falls in.
 
-Both are signed with `AGENT_JWT_SECRET`. If it is unset, harness agents are not seeded and the
-server logs an error at startup. Rotating the secret invalidates every sandbox's token: the next
+It is signed with `AGENT_JWT_SECRET`. If it is unset, sessions cannot run: `GET /api/harnesses`
+returns an empty list, `POST /api/sessions` answers `503` `harness_not_ready`, and the server logs
+an error at startup while sessions are switched on. Rotating the secret invalidates every sandbox's token: the next
 turn on each sandbox notices and replaces it, as above. The shim's WebSocket endpoint
 (`/acp`) is authenticated with a per-sandbox bearer derived from the same secret.
 
@@ -630,8 +462,8 @@ point it there — and sends it with the rest of the sandbox's configuration:
 
 | Harness | What the profile sets |
 |---------|-----------------------|
-| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI-compatible provider (`openai-chat`) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on or the session is held to a [mode](#session-modes) below `auto`, `edit`/`bash`/`webfetch` permissions set to `ask` |
-| Codex | `~/.codex/config.toml` (Codex's default `$HOME/.codex`; `CODEX_HOME` is not set, so it follows the session's own HOME) naming the router as a Responses-API provider (`nasiko`) read from `OPENAI_API_KEY`, plus `model`. The approval flags (HITL, or a session mode below `auto`) stay on the command line and win over the file |
+| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI-compatible provider (`openai-chat`) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on, `edit`/`bash`/`webfetch` permissions set to `ask` |
+| Codex | `~/.codex/config.toml` (Codex's default `$HOME/.codex`; `CODEX_HOME` is not set, so it follows the session's own HOME) naming the router as a Responses-API provider (`nasiko`) read from `OPENAI_API_KEY`, plus `model`. The HITL approval flags stay on the command line and win over the file |
 | Claude Code | `ANTHROPIC_MODEL` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; the router is reached through `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` from the base env |
 
 The model is the user's default LLM config (`/api/llm-configs`, the row with `is_default`; its
@@ -671,30 +503,31 @@ wants.
 | Mode | Settings arrive | Used by |
 |------|-----------------|---------|
 | `env` (default) | In the shim's process environment, set when the sandbox is created. The harness starts at once and the shim exits when it does. | Providers whose sandbox environment is chosen per sandbox, such as Docker |
-| `handshake` | By `POST /control/configure`, after the sandbox is attached. The shim binds its port and answers `/healthz` first, and starts nothing until it is configured. | Shared-runtime providers, whose pod is created before any of its sessions is known |
+| `handshake` | By `POST /control/configure`, after the sandbox is attached. The shim binds its port and answers `/healthz` first, and starts nothing until it is configured. | Providers that run several sessions in one pod under a supervisor (the per-user harness agent), whose pod is created before any of its sessions is known |
 
 In handshake mode the configuration is held in memory only, so a resumed shim, a new process, is
 configured again. If the harness process exits, a handshake shim keeps serving
 (`child` reads `exited`) and starts it again on the next configure or restart.
 
-The shared-runtime and per-user harness-agent providers described here are not part of this
-edition; they come with other distributions. On a shared-runtime provider many shims share one pod under a pod-level supervisor
-(`harness-supervisor`). Each session gets its own directory, which its shim serves as its workspace
+The per-user harness-agent provider described here is not part of this edition; it comes with other
+distributions. It gives each user one harness agent per harness: an agent of kind `harness` owned by
+that user (named `harness-<harness id>`, never public and never shared; see section 1). The server
+creates that agent when the user opens their first session of the harness; the provider never
+creates it, and refuses a session whose user has none. The provider deploys it from the harness
+image on the first acquire of one of its sessions. Its pod runs a pod-level supervisor
+(`harness-supervisor`), and every session of that user and harness is a shim under it. Each session
+gets its own directory in the agent's writable folder, which its shim serves as its workspace
 (`--workspace` / `HARNESS_WORKSPACE`), and the server runs the ACP session there. When the pod has a
 scratch area (`HARNESS_SCRATCH_ROOT`), each session also gets its own scratch directory in it,
 `<root>/<sandbox key>`, the directory the server's env points at, and its `TMPDIR` is that
 directory's `tmp/`, which the supervisor creates (node-local, and writable where the pod's root
-filesystem is not). The supervisor confines a session to those two directories when confinement is on,
-and a release removes both.
+filesystem is not). A release removes both. The supervisor does not confine a session to its
+directories: the pod holds one user's sessions, so the pod is the isolation boundary.
 
-A provider may instead give each user one harness agent per harness: an agent of kind `harness`
-owned by that user (named `harness-<harness id>`, never public and never shared), created by the
-platform from the harness image on the user's first session for it. Its pod runs the supervisor, and
-every session of that user and harness is a shim in it, with its directory in the agent's writable
-folder and its scratch directory on the pod's local disk. The agent is parked while none of its
-sessions runs and woken by the next turn; what was in the scratch area goes with the parked pod.
-Calling that agent directly starts a session on it, as for the platform's own harness agent. The
-platform deploys it: restarting or redeploying it through the agent lifecycle API, or uploading an
+The agent is parked as soon as none of its sessions runs (after each suspend or release, and a sweep
+retries a park that failed), and woken by the next session start or turn; what was in the scratch
+area goes with the parked pod. A message with a new `contextId` sent to that agent opens a session
+on it (section 3). The platform deploys it: restarting or redeploying it through the agent lifecycle API, or uploading an
 agent under its name, is refused with `409`.
 
 ### The control API
@@ -710,14 +543,6 @@ for every control call.
 | `GET /control/status` | `200` with `mode` (`env` or `handshake`), `configured`, `env_hash` (the stored configuration), `running_env_hash` (what the live child was started with, `null` unless running), `child_generation` (spawn counter), `child` (`waiting`, `running` or `exited`), `evicting`, and `workspace` (the directory the shim serves; the server runs the ACP session there). |
 | `GET /control/stats` | `200` with `processes` (`null` when `/proc` cannot be read, never `0`), `cpu_millicores`, `memory_bytes`, `sampled_at` and `evicting`, taken from the sandbox's own `/proc` for the shim's process tree. Works in both modes. On Linux the shim is a child subreaper, so a process whose parent exited (a backgrounded job whose shell exited, a server that daemonized itself) is re-parented to the shim and still counted. |
 | `POST /control/restart` | Replaces the harness child, for a turn that ended while the child was blocked and may not answer the next prompt. `200` `{"child_generation": n}` once the new child is up; `409` while no child has been started yet; `500` `{"error": ...}` when the spawn failed (a handshake shim keeps serving); `503` while shutting down. |
-| `POST /control/file` | `{"path"}`: one file's text, for exact diffs. `200` `{"state": "text", "text"}`, or `missing`, `binary {size}`, `too_large {size}` (over 1 MB). `400` for a path outside the workspace. |
-| `POST /control/git-diff` | `{"paths"?}`: git's diff against `HEAD` (`-M`, untracked files as additions) of up to 20 paths, or of every changed file when `paths` is empty or absent. `200` `{"state": "patch", "patch", "truncated"}` (1 MB cap) or `{"state": "no_repo"}`. |
-| `POST /control/write-file` | `{"path", "content"}`: writes a file the agent asked Nasiko to write, creating its directories. `204`; `400` outside the workspace; `413` over 8 MB. |
-| `POST /control/terminal/create` | `{"command", "args"?, "env"?: [{"name", "value"}], "cwd"?, "output_byte_limit"?}`: runs a command the agent asked Nasiko to run, with the harness's environment, in its own process group. A `command` with `args` runs as that program; one without is a shell line and runs under `sh -c` (Claude Code's adapter sends its `Bash` tool's whole command line that way). `200` `{"terminal_id"}`; `400` for a `cwd` outside the workspace; `429` past 32 terminals. |
-| `POST /control/terminal/output` | `{"terminal_id"}`: `200` `{"output", "truncated", "stderr_lines", "exit_status": {"exit_code", "signal"} \| null}`. `output` is one stream in the order written, cut from the front past the limit (1 MB by default); `stderr_lines` are its 1-based lines that came from stderr. `404` for an unknown id. |
-| `POST /control/terminal/wait` | `{"terminal_id"}`: waits up to 20 s for the command to end. `200` `{"exited": true, "exit_code", "signal"}`, or `{"exited": false}` while it runs; the server asks again. |
-| `POST /control/terminal/kill` | `{"terminal_id"}`: SIGKILLs the command's process group; the terminal stays readable. `204`. |
-| `POST /control/terminal/release` | `{"terminal_id"}`: kills it if it still runs and forgets it. `204`. |
 
 Once a bearer is set, every route except `/healthz` needs `Authorization: Bearer <token>`; a missing
 or wrong one is `401`. While none is set (an `env` shim without `HARNESS_SHIM_TOKEN`, or a handshake
@@ -770,38 +595,22 @@ files, then starts the harness.
 
 If the provider drains the node under a sandbox, it may signal the shim's process with `SIGTERM`. In
 handshake mode the shim does not exit: it sets `evicting` (shown on `status` and `stats`) and keeps
-relaying. A provider can also report `evicting` itself, as a shared-runtime provider does for a pod
-that is being deleted. The server's idle reaper suspends an `evicting` session at once, busy or not,
-unless a turn holds it. In `env` mode `SIGTERM` ends the shim as before.
+relaying. A provider can also report `evicting` itself, for a pod that is being deleted. The
+server's idle reaper suspends an `evicting` session at once, busy or not, unless a turn holds it. In
+`env` mode `SIGTERM` ends the shim as before.
 
 ## 9. Limitations
 
 - On a provider whose shim runs in `env` mode (Docker, pods), the profile and the HITL setting are
   frozen into a sandbox when it is created, so a change reaches an existing sandbox only after it
   is released and created again. Handshake-mode sandboxes pick them up on the next turn.
-- The router routes a harness agent's calls by the dialect the harness speaks and the harness
-  agent row's own config, not the session user's: a user's default config on another provider
-  is not used, and a config attached to the harness agent (or its owner's default) overrides the
-  model the profile asks for.
+- The router routes a session's calls by the dialect the harness speaks and the config of the
+  session's harness agent (one attached to it, else the user's default): a config on a provider of
+  another dialect is not used, and the config overrides the model the harness asks for.
 - Of the A2A methods, harness agents answer `message/send`, `message/stream` and the three task
   methods above. Task history (`tasks/list`) and push notifications are not supported.
 - `tasks/resubscribe` on a replica that does not run the turn streams every chunk only while Redis
   is reachable (otherwise state changes and the final reply, polled from the row), never replays
   frames sent before subscribing, and `tasks/get` polling on the dispatch route counts against
   its rate limit.
-- A [session mode](#session-modes) is a policy over what the agent says it is doing: the gate
-  trusts a tool's kind and the paths it names, and compares paths as text. An agent that lies, or
-  runs a tool it never asks about, is held by the sandbox, not by the mode. Forcing the agent to ask
-  is what makes the gate see its actions at all.
-- MCP tool calls are not classified yet. `nasiko_types::mcp_class::classify` is the rule as a
-  function (a tool's `ToolAnnotations` hints, its server's trust flag and an administrator's override
-  in; `read`, `write` or `destructive` out, each standing in for an ACP kind in `decide`), and a hint a
-  server left out is never assumed. Nothing feeds it: the gateway keeps no tool annotations and has no
-  trust flag or override, and an ACP permission request does not name the gateway tool it is for. So
-  below `auto` every call through the MCP gateway counts as an unclassified tool and asks a person,
-  which keeps a destructive tool from running unasked; but nothing refuses one in `plan` (the gateway
-  does not know a session's mode), and nothing lets a read-only tool through unasked.
-- Claude Code's adapter implements only the legacy `session/set_mode`, whose reply is empty, so a
-  switch there is confirmed only by the request succeeding.
-- A rejection's note is not carried to the agent: ACP has no text channel on a permission response.
 - Only OpenCode, Claude Code and Codex ship.

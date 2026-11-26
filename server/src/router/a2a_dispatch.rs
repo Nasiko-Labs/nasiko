@@ -182,7 +182,7 @@ pub async fn a2a_dispatch_handler(
             Ok(id) => id,
             Err(e) => return Ok(e.into_response()),
         };
-        return reconnect_stream(&state, hitl_id, user_id, claims.is_superuser).await;
+        return reconnect_stream(&state, hitl_id, user_id).await;
     }
 
     let text = params
@@ -259,9 +259,9 @@ pub async fn a2a_dispatch_handler(
     // The caller picks `contextId` and `metadata.session_id`, and both are used to read history
     // and to append messages. A session that already belongs to someone else is a `404
     // session_not_found`, as the proxy and the harness path answer it, never a `403` that would
-    // confirm it exists; superusers keep their access.
+    // confirm it exists. Superusers included: a message reads the session's history.
     for sid in std::iter::once(context_id.as_str()).chain(session_id.as_deref()) {
-        if session_owned_by_other(&state, sid, user_id, claims.is_superuser).await? {
+        if session_owned_by_other(&state, sid, user_id).await? {
             return Err(A2aDispatchError::SessionNotFound);
         }
     }
@@ -404,7 +404,6 @@ async fn reconnect_stream(
     state: &AppState,
     hitl_id: Uuid,
     user_id: Uuid,
-    is_superuser: bool,
 ) -> Result<Response, A2aDispatchError> {
     let row = state
         .hitl_store
@@ -421,10 +420,7 @@ async fn reconnect_stream(
     // user's HITL row's origin and lifecycle state purely from which error came back, without
     // ever passing authorization (found in review). Ownership can't change any of these rows'
     // state, so checking it first changes no legitimate caller's outcome.
-    let identity = nasiko_hitl::HitlIdentity {
-        user_id,
-        is_superuser,
-    };
+    let identity = nasiko_hitl::HitlIdentity { user_id };
     nasiko_hitl::authorize_hitl_action(&identity, &row, nasiko_hitl::HitlAction::View).map_err(
         |_| A2aDispatchError::Forbidden("not authorized to reconnect to this execution".into()),
     )?;
@@ -2943,16 +2939,13 @@ fn to_sse(event: StreamResponse) -> Event {
 }
 
 /// Whether `session_id` names an existing chat session that belongs to a user other than
-/// `user_id`. Superusers own every session for this purpose.
+/// `user_id`. A superuser is such a user too: they see other users' spend, never their
+/// conversations.
 async fn session_owned_by_other(
     state: &AppState,
     session_id: &str,
     user_id: Uuid,
-    is_superuser: bool,
 ) -> Result<bool, A2aDispatchError> {
-    if is_superuser {
-        return Ok(false);
-    }
     let owner: Option<Uuid> =
         sqlx::query_scalar("SELECT user_id FROM chat_sessions WHERE session_id = $1")
             .bind(session_id)
