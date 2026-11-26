@@ -1,6 +1,6 @@
 /**
  * Every onboarding string. The flow and wording follow the user's prototype ("Nasiko Console", screen "02 Onboarding"),
- * with the lab's naming: the platform is OpenRuntime, never a "control plane". The Welcome opens with OpenRuntime's
+ * with the lab's naming: the platform is Open Runtime, never a "control plane". The Welcome opens with Open Runtime's
  * narrative, then what it gets you (user review 2026-11-05).
  */
 import type { StepId } from './logic'
@@ -30,9 +30,11 @@ export const copy = {
   } satisfies Record<StepId, { title: string; sub: string }>,
   welcome: {
     title: 'Welcome to Nasiko',
-    // OpenRuntime's narrative comes back ahead of the capabilities (user review 2026-11-05).
+    // Open Runtime's narrative comes back ahead of the capabilities (user review 2026-11-05). It meters spend, never
+    // "pays for" agents: that read as Nasiko covering the user's model costs (NAS-1592). No lead-in to the stages
+    // below: "work flows through it in four stages" was unclear, and the row stands on its own.
     intro:
-      'OpenRuntime runs, observes, secures and pays for AI agents on any framework. Work flows through it in four stages.',
+      'Open Runtime runs, observes and secures AI agents on any framework, and meters what they spend.',
     // The four stages as they were before 2026-11-04 (user review 2026-11-05).
     stages: [
       { title: 'Connect', line: 'Models, MCP tools and channels' },
@@ -40,7 +42,7 @@ export const copy = {
       { title: 'Run', line: 'Orchestrate tasks end to end' },
       { title: 'Govern', line: 'Budgets, guardrails and traces' },
     ],
-    stagesLabel: 'How work flows through OpenRuntime',
+    stagesLabel: 'How work flows through Open Runtime',
     does: 'What Nasiko does',
     get: 'What you get',
     // One row per category (user review 2026-11-05: six rows repeated each other): run, measure, cut, harnesses.
@@ -158,13 +160,13 @@ export const copy = {
     // How to bring an agent from the public registry (user request 2026-11-09), above the Deploy page's own form.
     registryHow: {
       title: 'Copy an agent from the Nasiko registry',
-      site: 'registry.nasiko.dev',
-      siteUrl: 'https://registry.nasiko.dev',
+      site: 'registry.nasiko.com',
+      siteUrl: 'https://registry.nasiko.com',
       open: 'Open',
       openRest: 'and pick an agent.',
       copyStep: 'In its Install section, copy the reference after',
       pull: 'docker pull',
-      example: 'registry.nasiko.dev/acme/support-bot:1.2.0',
+      example: 'registry.nasiko.com/acme/support-bot:1.2.0',
       paste: 'Paste it below and press Import and deploy.',
       label: 'How to copy from the registry',
     },
@@ -181,11 +183,11 @@ export const copy = {
     steps: {
       install: 'Install the CLI',
       connect: 'Connect it to this server',
-      signIn: 'Sign in',
-      signInSso: 'Sign in with your company account',
     },
     copy: (what: string) => `Copy: ${what}`,
-    after: 'Your next session in any of them shows up in Coding harnesses, next to your agents.',
+    // `nasiko connect` signs in and asks about the coding agents itself (user request 2026-11-15): no sign-in step.
+    after:
+      'Connecting signs you in, then asks which coding agents to connect; one connected to another server is offered to move here. Your next session in any of them shows up in Coding harnesses, next to your agents.',
     // Ways on from the guide's end (user request 2026-11-05): more than the harnesses.
     next: 'Or jump straight in',
     choices: {

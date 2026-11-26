@@ -58,6 +58,8 @@ pub struct AppState {
     pub genai_metrics: GenAiMetrics,
     /// Rate limit, concurrency cap and counters of the coding-agent ingest route.
     pub coding_agent_ingest: crate::coding_agent_ingest_guard::IngestGuard,
+    /// How many dashboard reads this server serves at once (`dashboard_limit`).
+    pub dashboard_limit: crate::dashboard_limit::DashboardLimit,
     pub config: Arc<Config>,
     pub routing_engine: Arc<dyn RoutingEngine>,
     /// In-process LLM router for the server's own platform-key calls (titles, planner,
@@ -116,9 +118,6 @@ pub struct AppState {
     /// cell (`SwappableAgentDeletionHook::install`, not a plain reassignment) for the same reason
     /// `prompt_context` does — see that field's doc comment and `agent_lifecycle` module docs.
     pub agent_deletion_hook: Arc<SwappableAgentDeletionHook>,
-    /// Where platform signals (a failed build, say) are recorded. Keeps nothing until a
-    /// distribution installs a sink in the cell.
-    pub signals: Arc<nasiko_types::signal::SwappableSignalSink>,
     /// Decides the replica bounds of every agent deploy and whether an autoscaler owns the
     /// count. A constructor argument (`from_config_with_scaling`), not a swappable cell: the
     /// build worker and HITL dispatcher copy `AppState` while it is built. OSS wires
@@ -590,6 +589,9 @@ impl AppState {
             flow_events,
             genai_metrics,
             coding_agent_ingest,
+            dashboard_limit: crate::dashboard_limit::DashboardLimit::new(
+                config.dashboard_max_concurrent,
+            ),
             config: Arc::new(config),
             routing_engine,
             llm_backend: routing_backend,
@@ -604,7 +606,6 @@ impl AppState {
             maf_policy,
             prompt_context,
             agent_deletion_hook,
-            signals: Arc::default(),
             agent_scaling,
             turn_artifacts,
             attachment_store,
@@ -809,6 +810,7 @@ impl AppState {
             tokio::spawn(crate::agents::rehost::retry_until_drained(self.clone()));
         }
 
+        crate::sessions::readiness::log_at_boot(self);
         // One replica seeds at a time: a replica that starts while another is seeding (a rolling
         // update starts the new pod beside the old) skips it rather than register and deploy the
         // same agents alongside it.
@@ -820,7 +822,6 @@ impl AppState {
                 // the line above registers (its deploy may still be in progress;
                 // a step finds its agent's endpoint when it runs).
                 crate::seed_workflows::seed_workflows_if_configured(&state).await;
-                crate::seed::seed_harness_agents_if_enabled(&state).await;
                 crate::seed::seed_toolkits_if_configured(&state).await;
                 // After both: it pairs the seed agents' rows with the registered toolkits.
                 crate::seed::grant_toolkits_to_seed_agents(&state).await;

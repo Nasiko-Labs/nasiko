@@ -226,6 +226,7 @@ impl ProviderClient for AnthropicProvider {
                                         name: block["name"].as_str().map(str::to_string),
                                         arguments: Some(String::new()),
                                     }),
+                                    ..ToolCallDelta::default()
                                 }]),
                                 ..Delta::default()
                             }));
@@ -257,6 +258,7 @@ impl ProviderClient for AnthropicProvider {
                                                 name: None,
                                                 arguments: Some(partial.to_string()),
                                             }),
+                                            ..ToolCallDelta::default()
                                         }]),
                                         ..Delta::default()
                                     }));
@@ -279,6 +281,7 @@ impl ProviderClient for AnthropicProvider {
                                         name: None,
                                         arguments: Some("{}".into()),
                                     }),
+                                    ..ToolCallDelta::default()
                                 }]),
                                 ..Delta::default()
                             }));
@@ -997,6 +1000,7 @@ mod tests {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
         }
     }
 
@@ -2398,13 +2402,13 @@ mod tests {
 
     #[test]
     fn a_document_anthropic_cannot_read_is_refused_by_name() {
-        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-        let message = rejection(&one_part(file_part(docx, b"PK\x03\x04", "report.docx")));
+        let doc = "application/msword";
+        let message = rejection(&one_part(file_part(doc, b"\xd0\xcf\x11\xe0", "report.doc")));
         assert!(
             message.starts_with("Anthropic does not accept this input"),
             "{message}"
         );
-        assert!(message.contains(docx), "{message}");
+        assert!(message.contains(doc), "{message}");
     }
 
     #[test]

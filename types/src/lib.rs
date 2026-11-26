@@ -4,7 +4,6 @@ pub mod agent_clock;
 pub mod coding_agent;
 pub mod maf;
 pub mod registry;
-pub mod signal;
 
 pub use coding_agent::{
     CODING_AGENT_BATCH_MAX_EVENTS, CODING_AGENT_CONTENT_MAX_BYTES, CODING_AGENT_EVENT_VERSION,

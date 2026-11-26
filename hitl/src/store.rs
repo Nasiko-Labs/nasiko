@@ -7,7 +7,6 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::authz::HitlIdentity;
-use crate::chain::{self, ChainDecision, DecisionProvenance};
 use crate::types::{HitlKind, HitlOrigin, HitlRequest, HitlStatus, NewHitlRequest, ResumeStatus};
 
 #[derive(Debug, thiserror::Error)]
@@ -138,20 +137,6 @@ pub trait HitlStore: Send + Sync {
         resolved_by: Uuid,
         status: HitlStatus,
     ) -> Result<ResolveOutcome, HitlError>;
-    /// [`resolve`](Self::resolve) with the decision's provenance (surface, device, signature)
-    /// for its approval-chain row (`chain.rs`). The default forwards to `resolve` and records
-    /// nothing about provenance: a store that keeps a chain overrides both. A plain `resolve`
-    /// on such a store records the decision as the platform's own (`DecisionSurface::System`).
-    async fn resolve_with_provenance(
-        &self,
-        id: Uuid,
-        human_response: Value,
-        resolved_by: Uuid,
-        status: HitlStatus,
-        _provenance: DecisionProvenance,
-    ) -> Result<ResolveOutcome, HitlError> {
-        self.resolve(id, human_response, resolved_by, status).await
-    }
     /// The exact claim from §3.2: atomically leases one `resolved`/`not_started` row whose lease
     /// (if any) is older than `lease_secs`. Returns `None` when nothing is claimable.
     async fn claim_for_resume(&self, lease_secs: i64) -> Result<Option<HitlRequest>, HitlError>;
@@ -178,16 +163,6 @@ pub trait HitlStore: Send + Sync {
     /// `AlreadyDecided`, not an error), but sets `status = 'canceled'` and leaves
     /// `human_response` null: the owner is withdrawing the request, not answering it.
     async fn cancel(&self, id: Uuid, canceled_by: Uuid) -> Result<ResolveOutcome, HitlError>;
-    /// [`cancel`](Self::cancel) with the canceller's provenance for the chain row; same default
-    /// rule as [`resolve_with_provenance`](Self::resolve_with_provenance).
-    async fn cancel_with_provenance(
-        &self,
-        id: Uuid,
-        canceled_by: Uuid,
-        _provenance: DecisionProvenance,
-    ) -> Result<ResolveOutcome, HitlError> {
-        self.cancel(id, canceled_by).await
-    }
     /// A row that survived past `claim_for_resume`'s reach without a clean `completed`/`failed`
     /// outcome — i.e. every attempt up to the cap crashed the dispatcher process mid-delivery
     /// rather than failing cleanly (a clean HTTP/parse failure already self-terminates via
@@ -595,14 +570,20 @@ impl HitlStore for PgHitlStore {
                        AND linked.agent_id = h.agent_id
                 )
             )";
-        // The caller's own rows only, superusers included: a pending question quotes what its
-        // agent wants to do, which is its owner's conversation (`authz::authorize_hitl_action`).
-        let rows: Vec<HitlRequestRow> = sqlx::query_as(&format!(
-            "SELECT h.* FROM hitl_requests h WHERE h.status = 'pending' AND h.owner_user_id = $1 {MIRROR_FILTER} ORDER BY h.created_at"
-        ))
-        .bind(identity.user_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<HitlRequestRow> = if identity.is_superuser {
+            sqlx::query_as(&format!(
+                "SELECT h.* FROM hitl_requests h WHERE h.status = 'pending' {MIRROR_FILTER} ORDER BY h.created_at"
+            ))
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as(&format!(
+                "SELECT h.* FROM hitl_requests h WHERE h.status = 'pending' AND h.owner_user_id = $1 {MIRROR_FILTER} ORDER BY h.created_at"
+            ))
+            .bind(identity.user_id)
+            .fetch_all(&self.pool)
+            .await?
+        };
         rows.into_iter().map(HitlRequest::try_from).collect()
     }
 
@@ -703,26 +684,6 @@ impl HitlStore for PgHitlStore {
         resolved_by: Uuid,
         status: HitlStatus,
     ) -> Result<ResolveOutcome, HitlError> {
-        self.resolve_with_provenance(
-            id,
-            human_response,
-            resolved_by,
-            status,
-            DecisionProvenance::system(),
-        )
-        .await
-    }
-
-    async fn resolve_with_provenance(
-        &self,
-        id: Uuid,
-        human_response: Value,
-        resolved_by: Uuid,
-        status: HitlStatus,
-        provenance: DecisionProvenance,
-    ) -> Result<ResolveOutcome, HitlError> {
-        // The status change and its chain row commit together, or not at all.
-        let mut tx = self.pool.begin().await?;
         let row: Option<HitlRequestRow> = sqlx::query_as(
             "UPDATE hitl_requests
                 SET status = $1, human_response = $2, resolved_by = $3, resolved_at = now()
@@ -733,19 +694,12 @@ impl HitlStore for PgHitlStore {
         .bind(&human_response)
         .bind(resolved_by)
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
-            Some(row) => {
-                let row: HitlRequest = row.try_into()?;
-                let decision = ChainDecision::for_resolve(row.kind, status);
-                chain::append(&mut tx, &row, decision, resolved_by, &provenance).await?;
-                tx.commit().await?;
-                Ok(ResolveOutcome::Applied(row))
-            }
+            Some(row) => Ok(ResolveOutcome::Applied(row.try_into()?)),
             None => {
-                tx.rollback().await?;
                 let current = self.get(id).await?.ok_or(HitlError::NotFound(id))?;
                 Ok(ResolveOutcome::AlreadyDecided(current))
             }
@@ -849,56 +803,15 @@ impl HitlStore for PgHitlStore {
     }
 
     async fn expire_stale(&self) -> Result<u64, HitlError> {
-        // Row by row rather than one bulk UPDATE: each expiry gets its own chain row, written in
-        // the same transaction. `SKIP LOCKED` keeps two sweepers (or a sweeper and a resolve in
-        // flight) from waiting on each other; whoever loses the race sees the row is no longer
-        // pending and moves on.
-        let mut tx = self.pool.begin().await?;
-        let rows: Vec<HitlRequestRow> = sqlx::query_as(
-            "SELECT * FROM hitl_requests
-              WHERE status = 'pending' AND expires_at < now()
-              FOR UPDATE SKIP LOCKED",
+        let result = sqlx::query(
+            "UPDATE hitl_requests SET status = 'expired' WHERE status = 'pending' AND expires_at < now()",
         )
-        .fetch_all(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        let mut expired = 0u64;
-        for row in rows {
-            let updated: Option<HitlRequestRow> = sqlx::query_as(
-                "UPDATE hitl_requests SET status = 'expired'
-                  WHERE id = $1 AND status = 'pending'
-              RETURNING *",
-            )
-            .bind(row.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let Some(updated) = updated else { continue };
-            let updated: HitlRequest = updated.try_into()?;
-            chain::append(
-                &mut tx,
-                &updated,
-                ChainDecision::Expire,
-                updated.owner_user_id,
-                &DecisionProvenance::system(),
-            )
-            .await?;
-            expired += 1;
-        }
-        tx.commit().await?;
-        Ok(expired)
+        Ok(result.rows_affected())
     }
 
     async fn cancel(&self, id: Uuid, canceled_by: Uuid) -> Result<ResolveOutcome, HitlError> {
-        self.cancel_with_provenance(id, canceled_by, DecisionProvenance::system())
-            .await
-    }
-
-    async fn cancel_with_provenance(
-        &self,
-        id: Uuid,
-        canceled_by: Uuid,
-        provenance: DecisionProvenance,
-    ) -> Result<ResolveOutcome, HitlError> {
-        let mut tx = self.pool.begin().await?;
         let row: Option<HitlRequestRow> = sqlx::query_as(
             "UPDATE hitl_requests
                 SET status = 'canceled', resolved_by = $1, resolved_at = now()
@@ -907,25 +820,12 @@ impl HitlStore for PgHitlStore {
         )
         .bind(canceled_by)
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
-            Some(row) => {
-                let row: HitlRequest = row.try_into()?;
-                chain::append(
-                    &mut tx,
-                    &row,
-                    ChainDecision::Cancel,
-                    canceled_by,
-                    &provenance,
-                )
-                .await?;
-                tx.commit().await?;
-                Ok(ResolveOutcome::Applied(row))
-            }
+            Some(row) => Ok(ResolveOutcome::Applied(row.try_into()?)),
             None => {
-                tx.rollback().await?;
                 let current = self.get(id).await?.ok_or(HitlError::NotFound(id))?;
                 Ok(ResolveOutcome::AlreadyDecided(current))
             }

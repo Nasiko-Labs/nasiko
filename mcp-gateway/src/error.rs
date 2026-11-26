@@ -121,7 +121,7 @@ impl McpError {
                 "internal error".to_string()
             }
             McpError::Http(e) => {
-                tracing::error!(error = %e, cause = %causes(e), "mcp http error");
+                tracing::error!(error = %e, "mcp http error");
                 "backend request failed".to_string()
             }
             McpError::Serde(e) => {
@@ -197,7 +197,7 @@ impl McpError {
             // A raw reqwest::Error's Display can carry the target URL/host — redact
             // it here too, matching the JSON-RPC surface (fix for finding #11).
             McpError::Http(e) => {
-                tracing::error!(error = %e, cause = %causes(e), "mcp http error");
+                tracing::error!(error = %e, "mcp http error");
                 "backend request failed".to_string()
             }
             // Backend/Composio detail is kept for management responses (e.g.
@@ -219,44 +219,9 @@ impl McpError {
     }
 }
 
-/// The causes under `e`, outermost first, joined with ": ". A `reqwest::Error`'s
-/// Display names only its kind ("builder error", "error sending request") and leaves the
-/// reason (a URL that doesn't parse, a refused connection) to its source chain, so a log
-/// line without this cannot say what went wrong (NAS-1934). For the server's log only:
-/// clients still get the generic message.
-fn causes(e: &dyn std::error::Error) -> String {
-    let mut out = Vec::new();
-    let mut next = e.source();
-    while let Some(cause) = next {
-        out.push(cause.to_string());
-        next = cause.source();
-    }
-    if out.is_empty() {
-        "none".to_string()
-    } else {
-        out.join(": ")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// NAS-1934: a builder error's reason is in its source chain, not its Display.
-    #[test]
-    fn an_http_error_logs_its_cause() {
-        let err = reqwest::Client::new()
-            .get("/relative/path")
-            .build()
-            .unwrap_err();
-        assert_eq!(err.to_string(), "builder error");
-        assert!(
-            causes(&err).contains("relative URL without a base"),
-            "cause: {}",
-            causes(&err)
-        );
-        assert_eq!(causes(&std::io::Error::other("no source")), "none");
-    }
 
     #[test]
     fn http_status_mapping() {

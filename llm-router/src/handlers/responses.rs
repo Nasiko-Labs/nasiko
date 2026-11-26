@@ -9,8 +9,8 @@ use std::time::Instant;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use futures::StreamExt;
@@ -98,9 +98,7 @@ pub(crate) fn gateway_error_response(error: GatewayError) -> Response {
     };
     let mut response = responses_error(status, message, code);
     if let Some(secs) = retry_after {
-        response
-            .headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from(secs));
+        crate::error::mark_allowance_spent(&mut response, secs);
     }
     response
 }
@@ -1138,15 +1136,16 @@ fn content_text(content: &Value) -> Option<String> {
 fn error_code(error: &GatewayError) -> &'static str {
     match error {
         GatewayError::MissingAuthHeader
-        | GatewayError::JwtSecretNotConfigured
         | GatewayError::TokenExpired
         | GatewayError::InvalidToken(_)
-        | GatewayError::MissingAgentId => "invalid_api_key",
+        | GatewayError::MissingAgentId
+        | GatewayError::TokenRevoked => "invalid_api_key",
         GatewayError::Forbidden(_) => "permission_denied",
         GatewayError::BadRequest(_) => "invalid_request_error",
         GatewayError::NoRegistryEntry(_)
-        | GatewayError::SecretNotFound(_, _)
-        | GatewayError::NoApiKey
+        | GatewayError::SecretNotFound(_)
+        | GatewayError::SecretUnreadable(_)
+        | GatewayError::NoApiKey { .. }
         | GatewayError::NoSharedUserConfig => "routing_configuration_error",
         GatewayError::OwnerAllowanceSpent { .. } => "allowance_exhausted",
         GatewayError::Upstream(_) | GatewayError::UpstreamTimeout(_) => "upstream_error",
@@ -1155,7 +1154,9 @@ fn error_code(error: &GatewayError) -> &'static str {
         }
         GatewayError::Provider { .. } => "invalid_request_error",
         GatewayError::PayloadTooLarge { .. } => "request_too_large",
-        GatewayError::StorageUnavailable | GatewayError::Busy => "service_unavailable",
+        GatewayError::StorageUnavailable
+        | GatewayError::Busy
+        | GatewayError::JwtSecretNotConfigured => "service_unavailable",
         GatewayError::Internal(_) => "internal_error",
     }
 }
@@ -1256,6 +1257,7 @@ mod tests {
                 }),
                 agent_pinned_model: None,
                 is_coding_agent: true,
+                is_discovered_agent: false,
             }))
         }
 
@@ -1279,6 +1281,7 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             _: &str,
+            _: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
             Ok(None)
         }
@@ -1324,6 +1327,7 @@ mod tests {
             marker_signer: None,
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
+            turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
         }
     }
 
@@ -1375,12 +1379,20 @@ mod tests {
         });
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()["retry-after"], "120");
+        assert_eq!(
+            response.extensions().get::<crate::error::AllowanceSpent>(),
+            Some(&crate::error::AllowanceSpent {
+                retry_after_secs: 120
+            })
+        );
         let value: Value = serde_json::from_slice(&body(response).await).unwrap();
         assert_eq!(value["error"]["code"], "allowance_exhausted");
         assert_eq!(value["error"]["type"], "invalid_request_error");
-        assert!(value["error"]["message"].as_str().is_some_and(|m| {
-            m.starts_with("Today's calls on this agent's own model are used up.")
-        }));
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .is_some_and(|m| { m.starts_with("Today's free model calls are used up.") })
+        );
     }
 
     #[tokio::test]
@@ -1770,6 +1782,7 @@ mod tests {
             platform_paid: false,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
             compress_enabled: false,
         };
         let routed = RoutedRequest {
@@ -2277,6 +2290,7 @@ mod tests {
                 platform_paid: true,
                 custom_endpoint: None,
                 is_coding_agent: false,
+                is_discovered_agent: false,
                 compress_enabled: false,
             },
             flow_id: None,
@@ -2328,6 +2342,7 @@ mod tests {
                 platform_paid: true,
                 custom_endpoint: None,
                 is_coding_agent: false,
+                is_discovered_agent: false,
                 compress_enabled: false,
             },
             flow_id: None,

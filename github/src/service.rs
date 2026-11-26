@@ -38,7 +38,7 @@ pub struct GitHubService {
     /// Client targeting `https://github.com`.
     github_client: HttpClient,
     /// Client targeting `https://api.github.com`.
-    pub(crate) api_client: HttpClient,
+    api_client: HttpClient,
 }
 
 impl GitHubService {
@@ -56,15 +56,6 @@ impl GitHubService {
         })
     }
 
-    /// The origin GitHub sends this server's browser back to (scheme, host and
-    /// port of its own `callback_url`): where a link that starts a flow in a
-    /// browser must point, so the binding cookie it sets rides the callback.
-    pub fn callback_origin(&self) -> Result<String> {
-        let url = reqwest::Url::parse(&self.cfg.callback_url)
-            .map_err(|e| Error::GitHubOAuth(format!("invalid callback_url: {e}")))?;
-        Ok(url.origin().ascii_serialization())
-    }
-
     // ── OAuth state ─────────────────────────────────────────────────────────
 
     /// Mint a tamper-proof OAuth `state` parameter.
@@ -77,23 +68,17 @@ impl GitHubService {
     /// string during verification.
     ///
     /// # Security
-    /// - `browser_nonce` is the caller's random value, also set in a cookie on
-    ///   the browser that started the flow; the callback must see both match
-    ///   (see [`OAuthStateClaims::nonce`]), so a state minted for one browser
-    ///   cannot be completed in another.
+    /// - Uses a 16-byte CSPRNG nonce (via UUID v4 bytes).
     /// - The signing key is `cfg.oauth_state_secret`; it is never logged.
-    #[instrument(skip(self, browser_nonce))]
-    pub fn build_state(&self, user_id: &str, browser_nonce: &str) -> Result<String> {
-        self.signed_state("connect", user_id, browser_nonce)
-    }
-
-    fn signed_state(&self, flow: &str, user_id: &str, browser_nonce: &str) -> Result<String> {
+    #[instrument(skip(self))]
+    pub fn build_state(&self, user_id: &str) -> Result<String> {
         let iat = unix_now();
+        let nonce = Uuid::new_v4().to_string();
 
         let mut payload: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
-        payload.insert("flow", serde_json::Value::String(flow.into()));
+        payload.insert("flow", serde_json::Value::String("connect".into()));
         payload.insert("iat", serde_json::Value::Number(iat.into()));
-        payload.insert("nonce", serde_json::Value::String(browser_nonce.into()));
+        payload.insert("nonce", serde_json::Value::String(nonce));
         payload.insert("user_id", serde_json::Value::String(user_id.into()));
 
         if let Some(ref cb) = self.cfg.central_callback_url {
@@ -170,17 +155,10 @@ impl GitHubService {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let nonce = payload
-            .get("nonce")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| invalid("missing 'nonce' in state payload"))?
-            .to_string();
-
         Ok(OAuthStateClaims {
             user_id,
             issued_at: iat,
             flow,
-            nonce,
         })
     }
 
@@ -190,9 +168,9 @@ impl GitHubService {
     ///
     /// `redirect_uri` is the central callback URL when one is configured,
     /// otherwise `cfg.callback_url`.
-    #[instrument(skip(self, browser_nonce))]
-    pub fn authorization_url(&self, user_id: &str, browser_nonce: &str) -> Result<String> {
-        let state = self.build_state(user_id, browser_nonce)?;
+    #[instrument(skip(self))]
+    pub fn authorization_url(&self, user_id: &str) -> Result<String> {
+        let state = self.build_state(user_id)?;
         let redirect_uri = self
             .cfg
             .central_callback_url
@@ -218,14 +196,32 @@ impl GitHubService {
     /// Build the GitHub consent-page URL for the **login** flow (unauthenticated).
     ///
     /// Unlike [`authorization_url`](Self::authorization_url), there is no
-    /// existing user — a random UUID is used in `user_id` purely to
+    /// existing user — a random UUID nonce is used in `user_id` purely to
     /// satisfy the state format.  The callback detects `flow = "login"` and
     /// uses the GitHub identity to find or create the user instead.
-    /// `browser_nonce` binds the state to the starting browser, as there.
-    #[instrument(skip(self, browser_nonce))]
-    pub fn login_authorization_url(&self, browser_nonce: &str) -> Result<String> {
-        let session_id = Uuid::new_v4().to_string();
-        let state = self.signed_state("login", &session_id, browser_nonce)?;
+    #[instrument(skip(self))]
+    pub fn login_authorization_url(&self) -> Result<String> {
+        let nonce = Uuid::new_v4().to_string();
+        let iat = unix_now();
+        let session_nonce = Uuid::new_v4().to_string();
+
+        let mut payload: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+        payload.insert("flow", serde_json::Value::String("login".into()));
+        payload.insert("iat", serde_json::Value::Number(iat.into()));
+        payload.insert("nonce", serde_json::Value::String(nonce));
+        payload.insert("user_id", serde_json::Value::String(session_nonce));
+
+        if let Some(ref cb) = self.cfg.central_callback_url {
+            payload.insert(
+                "gateway_callback_url",
+                serde_json::Value::String(cb.clone()),
+            );
+        }
+
+        let serialized = serde_json::to_string(&payload)?;
+        let encoded = URL_SAFE_NO_PAD.encode(serialized.as_bytes());
+        let signature = self.sign_payload(&encoded);
+        let state = format!("{OAUTH_STATE_VERSION}.{encoded}.{signature}");
 
         let redirect_uri = self
             .cfg
@@ -448,20 +444,6 @@ impl GitHubService {
         repo_full_name: &str,
         branch: &str,
     ) -> Result<CloneArchive> {
-        self.clone_to_archive_within(token, repo_full_name, branch, AGENT_CLONE_MAX_FILES)
-            .await
-    }
-
-    /// [`clone_to_archive`](Self::clone_to_archive) for a repository of up to `max_files`
-    /// entries, for callers that take whole projects rather than one agent's source.
-    #[instrument(skip(self, token), fields(repo = %repo_full_name, branch = %branch))]
-    pub async fn clone_to_archive_within(
-        &self,
-        token: &str,
-        repo_full_name: &str,
-        branch: &str,
-        max_files: usize,
-    ) -> Result<CloneArchive> {
         validate_repo_full_name(repo_full_name)?;
         validate_branch_name(branch)?;
 
@@ -488,11 +470,10 @@ impl GitHubService {
         let cap = self.cfg.clone_max_size_bytes;
 
         // Repacking involves synchronous CPU + I/O work; offload to the blocking pool.
-        let archive_bytes = tokio::task::spawn_blocking(move || {
-            strip_prefix_and_repack(&raw_bytes, cap, max_files)
-        })
-        .await
-        .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        let archive_bytes =
+            tokio::task::spawn_blocking(move || strip_prefix_and_repack(&raw_bytes, cap))
+                .await
+                .map_err(|e| Error::Io(std::io::Error::other(e)))??;
 
         let s3_key = format!("github/{repo_full_name}/{branch}.tar.gz");
 
@@ -536,9 +517,6 @@ impl GitHubService {
 
 // ── Module-level helpers ─────────────────────────────────────────────────────
 
-/// Most entries an agent's repository may have: [`GitHubService::clone_to_archive`]'s limit.
-pub const AGENT_CLONE_MAX_FILES: usize = 1_000;
-
 /// Current Unix timestamp in seconds.
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -555,10 +533,12 @@ fn unix_now() -> u64 {
 /// expects.
 ///
 /// Also applies path-traversal guards and the size cap check.
-fn strip_prefix_and_repack(raw: &[u8], size_cap: u64, max_files: usize) -> Result<Vec<u8>> {
+fn strip_prefix_and_repack(raw: &[u8], size_cap: u64) -> Result<Vec<u8>> {
     use flate2::{Compression, read::GzDecoder, write::GzEncoder};
     use std::io::Read;
     use tar::Archive;
+
+    const MAX_FILES: usize = 1_000;
 
     let mut archive = Archive::new(GzDecoder::new(std::io::Cursor::new(raw)));
     let out = Vec::new();
@@ -600,24 +580,18 @@ fn strip_prefix_and_repack(raw: &[u8], size_cap: u64, max_files: usize) -> Resul
         }
 
         count += 1;
-        if count > max_files {
+        if count > MAX_FILES {
             return Err(Error::GitClone(format!(
-                "archive exceeds {max_files} entry limit"
+                "archive exceeds {MAX_FILES} entry limit"
             )));
         }
 
-        // A fresh header, not a copy: GitHub splits a long path between the ustar `prefix` and
-        // `name` fields, and a copy keeps the old prefix, so the entry would land at
-        // `<old prefix>/<new path>`. `append_data` writes the path whole (a GNU long name if needed).
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(etype);
-        header.set_mode(entry.header().mode().unwrap_or(0o644));
-        header.set_mtime(entry.header().mtime().unwrap_or(0));
-
         if etype.is_dir() {
-            header.set_size(0);
+            let mut header = entry.header().clone();
+            header.set_path(&stripped).map_err(Error::Io)?;
+            header.set_cksum();
             builder
-                .append_data(&mut header, &stripped, std::io::empty())
+                .append(&header, std::io::empty())
                 .map_err(Error::Io)?;
             continue;
         }
@@ -634,9 +608,12 @@ fn strip_prefix_and_repack(raw: &[u8], size_cap: u64, max_files: usize) -> Resul
         let mut data = Vec::with_capacity(size as usize);
         entry.read_to_end(&mut data).map_err(Error::Io)?;
 
+        let mut header = entry.header().clone();
+        header.set_path(&stripped).map_err(Error::Io)?;
         header.set_size(data.len() as u64);
+        header.set_cksum();
         builder
-            .append_data(&mut header, &stripped, std::io::Cursor::new(data))
+            .append(&header, std::io::Cursor::new(data))
             .map_err(Error::Io)?;
     }
 
@@ -649,7 +626,7 @@ fn strip_prefix_and_repack(raw: &[u8], size_cap: u64, max_files: usize) -> Resul
 /// Allowed characters: `[A-Za-z0-9._-]` in each segment, separated by a
 /// single `/`.  This is defense-in-depth even though `Command` does not use a
 /// shell — it prevents path traversal and arg-injection surprises.
-pub(crate) fn validate_repo_full_name(name: &str) -> Result<()> {
+fn validate_repo_full_name(name: &str) -> Result<()> {
     let parts: Vec<&str> = name.splitn(2, '/').collect();
     if parts.len() != 2 {
         return Err(Error::GitClone(format!(
@@ -670,7 +647,7 @@ pub(crate) fn validate_repo_full_name(name: &str) -> Result<()> {
 }
 
 /// Reject branch names that contain shell-unsafe or git-unsafe characters.
-pub(crate) fn validate_branch_name(branch: &str) -> Result<()> {
+fn validate_branch_name(branch: &str) -> Result<()> {
     if branch.is_empty() {
         return Err(Error::GitClone("branch name must not be empty".into()));
     }
@@ -766,8 +743,7 @@ mod tests {
     #[test]
     fn strip_prefix_produces_valid_tar_with_dirs() {
         let raw = make_github_tarball("owner-repo-abc123");
-        let repacked =
-            strip_prefix_and_repack(&raw, 500 * 1024 * 1024, AGENT_CLONE_MAX_FILES).unwrap();
+        let repacked = strip_prefix_and_repack(&raw, 500 * 1024 * 1024).unwrap();
 
         // The repacked archive must be readable without a checksum error.
         use flate2::read::GzDecoder;
@@ -799,78 +775,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_path_split_across_the_ustar_prefix_keeps_its_place() {
-        use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-        // Over 100 bytes with the top-level directory, so ustar splits it into `prefix` + `name`.
-        let top = format!("owner-repo-{}", "a".repeat(40));
-        let path =
-            format!("{top}/oss/server/benches/a-rather-long-directory-name/control_plane.rs");
-        let mut raw = Vec::new();
-        {
-            let mut ar = tar::Builder::new(GzEncoder::new(&mut raw, Compression::default()));
-            let mut h = tar::Header::new_ustar();
-            h.set_entry_type(tar::EntryType::Regular);
-            h.set_path(&path).unwrap();
-            assert!(!h.as_ustar().unwrap().prefix.iter().all(|b| *b == 0));
-            h.set_size(2);
-            h.set_mode(0o644);
-            h.set_cksum();
-            ar.append(&h, b"fn".as_slice()).unwrap();
-            ar.into_inner().unwrap().finish().unwrap();
-        }
-
-        let repacked = strip_prefix_and_repack(&raw, 1024, AGENT_CLONE_MAX_FILES).unwrap();
-        let mut ar = tar::Archive::new(GzDecoder::new(std::io::Cursor::new(repacked)));
-        let names: Vec<_> = ar
-            .entries()
-            .unwrap()
-            .map(|e| e.unwrap().path().unwrap().display().to_string())
-            .collect();
-        assert_eq!(
-            names,
-            ["oss/server/benches/a-rather-long-directory-name/control_plane.rs"]
-        );
-    }
-
-    #[test]
-    fn an_archive_over_the_entry_limit_is_refused() {
-        let raw = make_github_tarball("owner-repo-abc123");
-        let err = strip_prefix_and_repack(&raw, 500 * 1024 * 1024, 1).unwrap_err();
-        assert!(err.to_string().contains("1 entry limit"), "{err}");
-        assert!(strip_prefix_and_repack(&raw, 500 * 1024 * 1024, 2).is_ok());
-    }
-
     // ── OAuth state crypto ─────────────────────────────────────────────────
 
     #[test]
     fn state_round_trip() {
         let svc = standalone_svc();
-        let state = svc.build_state("user-abc", "test-nonce").unwrap();
+        let state = svc.build_state("user-abc").unwrap();
         let claims = svc.verify_state(&state).unwrap();
         assert_eq!(claims.user_id, "user-abc");
-        assert_eq!(claims.nonce, "test-nonce");
-    }
-
-    #[test]
-    fn login_state_carries_the_browser_nonce_and_login_flow() {
-        let svc = standalone_svc();
-        let url = svc.login_authorization_url("browser-nonce").unwrap();
-        let parsed = reqwest::Url::parse(&url).unwrap();
-        let state = parsed
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .map(|(_, v)| v.to_string())
-            .unwrap();
-        let claims = svc.verify_state(&state).unwrap();
-        assert_eq!(claims.nonce, "browser-nonce");
-        assert_eq!(claims.flow.as_deref(), Some("login"));
     }
 
     #[test]
     fn state_tampered_signature_rejected() {
         let svc = standalone_svc();
-        let state = svc.build_state("user-abc", "test-nonce").unwrap();
+        let state = svc.build_state("user-abc").unwrap();
         // Flip the last character of the hex signature.
         let tampered = {
             let mut s = state.clone();
@@ -884,7 +802,7 @@ mod tests {
     #[test]
     fn state_wrong_version_rejected() {
         let svc = standalone_svc();
-        let state = svc.build_state("user-abc", "test-nonce").unwrap();
+        let state = svc.build_state("user-abc").unwrap();
         // Replace leading "v1." with "v2.".
         let tampered = state.replacen("v1.", "v2.", 1);
         assert!(svc.verify_state(&tampered).is_err());
@@ -914,7 +832,7 @@ mod tests {
     #[test]
     fn authorization_url_contains_client_id() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-abc", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-abc").unwrap();
         assert!(
             url.contains("client_id=test-client-id"),
             "URL should contain client_id"
@@ -1165,7 +1083,7 @@ mod tests {
         // signing and verification routines agree on the serialized form.
         // A HashMap-based serializer could produce different orderings.
         for _ in 0..10 {
-            let state = svc.build_state("user-sorted", "test-nonce").unwrap();
+            let state = svc.build_state("user-sorted").unwrap();
             let claims = svc.verify_state(&state).unwrap();
             assert_eq!(claims.user_id, "user-sorted");
         }
@@ -1176,7 +1094,7 @@ mod tests {
     #[test]
     fn authorization_url_contains_all_required_query_params() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
 
         // Parse the URL so we can inspect params reliably.
         let parsed = reqwest::Url::parse(&url).unwrap();
@@ -1191,7 +1109,7 @@ mod tests {
     #[test]
     fn authorization_url_scope_includes_repo_and_user_email() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
         let parsed = reqwest::Url::parse(&url).unwrap();
         let scope = parsed
             .query_pairs()
@@ -1212,7 +1130,7 @@ mod tests {
     #[test]
     fn authorization_url_redirect_uri_uses_callback_url() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
         let parsed = reqwest::Url::parse(&url).unwrap();
         let redirect_uri = parsed
             .query_pairs()
@@ -1236,7 +1154,7 @@ mod tests {
             GitHubService::with_base_urls(cfg, "https://github.com", "https://api.github.com")
                 .unwrap();
 
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
         let parsed = reqwest::Url::parse(&url).unwrap();
         let redirect_uri = parsed
             .query_pairs()

@@ -36,10 +36,20 @@ pub struct GatewayConfig {
     /// Whether platform keys fall back to the generic provider env var (e.g.
     /// `OPENAI_API_KEY`) when the `PLATFORM_*` name is unset. Default `true`
     /// (today's behaviour: a single provider key works for both orchestrator
-    /// and agents). When `false`, platform keys come only from the `PLATFORM_*`
-    /// names, so a deployment can give the orchestrator `OPENAI_API_KEY` while
-    /// agents get no platform key.
+    /// and agents). When `false`, the keys an agent's call may fall back to
+    /// come only from the `PLATFORM_*` names, so a deployment can give the
+    /// platform `OPENAI_API_KEY` while agents get no platform key. The
+    /// platform's own calls are not affected: see [`GatewayConfig::service_key_for`].
     pub generic_key_fallback: bool,
+    /// The platform's own OpenAI key: `PLATFORM_OPENAI_API_KEY`, else `OPENAI_API_KEY`,
+    /// whatever `generic_key_fallback` says. Select via [`GatewayConfig::service_key_for`].
+    pub service_openai_api_key: String,
+    /// The platform's own Anthropic key, read as `service_openai_api_key` is.
+    pub service_anthropic_api_key: String,
+    /// The platform's own Gemini key, read as `service_openai_api_key` is.
+    pub service_gemini_api_key: String,
+    /// The platform's own OpenRouter key, read as `service_openai_api_key` is.
+    pub service_openrouter_api_key: String,
 
     /// TTL (seconds) for the in-process per-agent `llm_config` cache. Default 30.
     pub llm_config_cache_ttl_secs: u64,
@@ -105,6 +115,11 @@ pub struct GatewayConfig {
     pub openai_max_tools: usize,
     pub anthropic_api_base: String,
     pub gemini_api_base: String,
+    /// Vertex AI (ADC auth): GCP project id. Empty disables the `vertex` provider.
+    /// Env `GOOGLE_CLOUD_PROJECT`.
+    pub vertex_project: String,
+    /// Vertex location, env `GOOGLE_CLOUD_LOCATION` (default `global`).
+    pub vertex_location: String,
     pub openrouter_api_base: String,
 
     /// Optional OpenRouter attribution headers (`HTTP-Referer` / `X-Title`) — affect
@@ -254,6 +269,10 @@ impl Default for GatewayConfig {
             platform_gemini_api_key: String::new(),
             platform_openrouter_api_key: String::new(),
             generic_key_fallback: true,
+            service_openai_api_key: String::new(),
+            service_anthropic_api_key: String::new(),
+            service_gemini_api_key: String::new(),
+            service_openrouter_api_key: String::new(),
             llm_config_cache_ttl_secs: 30,
             redis_url: String::new(),
             router_decision_ttl_secs: 3600,
@@ -270,6 +289,8 @@ impl Default for GatewayConfig {
             openai_max_tools: 128,
             anthropic_api_base: "https://api.anthropic.com/v1".into(),
             gemini_api_base: "https://generativelanguage.googleapis.com/v1beta".into(),
+            vertex_project: String::new(),
+            vertex_location: "global".into(),
             openrouter_api_base: "https://openrouter.ai/api/v1".into(),
             openrouter_http_referer: String::new(),
             openrouter_x_title: String::new(),
@@ -332,7 +353,7 @@ impl GatewayConfig {
             Err(_) => d.generic_key_fallback,
         };
 
-        Self {
+        let mut c = Self {
             agent_jwt_secret: env_or("AGENT_JWT_SECRET", &d.agent_jwt_secret),
             agent_jwt_algorithm: env_or("AGENT_JWT_ALGORITHM", &d.agent_jwt_algorithm),
             default_provider: env_or("DEFAULT_PROVIDER", &d.default_provider),
@@ -341,8 +362,9 @@ impl GatewayConfig {
             // prefer the explicit `PLATFORM_*` name, then fall back to the generic provider
             // key env var (which agents/orchestrator already set), so a single provider key
             // "just works" without duplication. When false, platform keys come only from the
-            // `PLATFORM_*` names, so a deployment can give the orchestrator OPENAI_API_KEY
-            // while agents get no platform key.
+            // `PLATFORM_*` names, so a deployment can give the platform OPENAI_API_KEY
+            // while agents get no platform key. These are the keys an agent's call may
+            // fall back to; the platform's own calls use the `service_*` keys below.
             platform_openai_api_key: env_platform_key(
                 "PLATFORM_OPENAI_API_KEY",
                 "OPENAI_API_KEY",
@@ -368,6 +390,32 @@ impl GatewayConfig {
                 &d.platform_openrouter_api_key,
             ),
             generic_key_fallback,
+            // The platform's own keys always take the generic name too: turning agents' platform
+            // key off must not take the platform's own model calls down with it.
+            service_openai_api_key: env_platform_key(
+                "PLATFORM_OPENAI_API_KEY",
+                "OPENAI_API_KEY",
+                true,
+                &d.service_openai_api_key,
+            ),
+            service_anthropic_api_key: env_platform_key(
+                "PLATFORM_ANTHROPIC_API_KEY",
+                "ANTHROPIC_API_KEY",
+                true,
+                &d.service_anthropic_api_key,
+            ),
+            service_gemini_api_key: env_platform_key(
+                "PLATFORM_GEMINI_API_KEY",
+                "GEMINI_API_KEY",
+                true,
+                &d.service_gemini_api_key,
+            ),
+            service_openrouter_api_key: env_platform_key(
+                "PLATFORM_OPENROUTER_API_KEY",
+                "OPENROUTER_API_KEY",
+                true,
+                &d.service_openrouter_api_key,
+            ),
             llm_config_cache_ttl_secs: Self::llm_config_cache_ttl_secs_from_env(),
             redis_url: env_or("REDIS_URL", &d.redis_url),
             router_decision_ttl_secs: std::env::var("ROUTER_DECISION_TTL_SECS")
@@ -414,11 +462,25 @@ impl GatewayConfig {
                 d.pricing_sync_interval_secs,
             ),
             price_gate_mode: env_parse_first(&["PRICE_GATE_MODE"], d.price_gate_mode),
-            openai_api_base: env_or("OPENAI_API_BASE", &d.openai_api_base),
+            openai_api_base: normalize_openai_base(&env_or_first(
+                &["OPENAI_BASE_URL", "OPENAI_API_BASE"],
+                &d.openai_api_base,
+            )),
             openai_max_tools: env_parse_first(&["OPENAI_MAX_TOOLS"], d.openai_max_tools),
-            anthropic_api_base: env_or("ANTHROPIC_API_BASE", &d.anthropic_api_base),
-            gemini_api_base: env_or("GEMINI_API_BASE", &d.gemini_api_base),
-            openrouter_api_base: env_or("OPENROUTER_API_BASE", &d.openrouter_api_base),
+            anthropic_api_base: env_or_first(
+                &["ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"],
+                &d.anthropic_api_base,
+            ),
+            gemini_api_base: env_or_first(
+                &["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE"],
+                &d.gemini_api_base,
+            ),
+            vertex_project: env_or("GOOGLE_CLOUD_PROJECT", &d.vertex_project),
+            vertex_location: env_or("GOOGLE_CLOUD_LOCATION", &d.vertex_location),
+            openrouter_api_base: env_or_first(
+                &["OPENROUTER_BASE_URL", "OPENROUTER_API_BASE"],
+                &d.openrouter_api_base,
+            ),
             openrouter_http_referer: env_or("OPENROUTER_HTTP_REFERER", &d.openrouter_http_referer),
             openrouter_x_title: env_or("OPENROUTER_X_TITLE", &d.openrouter_x_title),
             llm_gateway_base_url: env_or("LLM_GATEWAY_BASE_URL", &d.llm_gateway_base_url),
@@ -487,7 +549,56 @@ impl GatewayConfig {
                 "TOKEN_COMPRESS_RECOVERY_TTL_SECS",
                 d.compress_recovery_ttl_secs as usize,
             ) as u64,
+        };
+        // No explicit DEFAULT_PROVIDER: pick the first provider that has credentials, so a
+        // Vertex-only (ADC) deployment never silently routes to an unkeyed `openai`.
+        if std::env::var("DEFAULT_PROVIDER").map_or(true, |v| v.trim().is_empty())
+            && let Some((provider, _)) = c.detect_default_provider()
+        {
+            c.default_provider = provider.to_string();
         }
+        // DEFAULT_MODEL unset: use the chosen provider's built-in model, whether the
+        // provider was explicit or detected, so `vertex` never receives an OpenAI model.
+        let explicit_model: bool =
+            std::env::var("DEFAULT_MODEL").is_ok_and(|v| !v.trim().is_empty());
+        if !explicit_model && let Some(model) = builtin_default_model(&c.default_provider) {
+            c.default_model = model.to_string();
+        }
+        c
+    }
+
+    /// First built-in provider with platform credentials, plus a sensible default model
+    /// for it. Order: openai, anthropic, gemini, vertex, openrouter. `None` when nothing
+    /// is configured (keeps the static default; requests then fail with `NoApiKey`).
+    /// Reads the platform's own keys: the default is the platform's choice, also where
+    /// agents' platform key is off.
+    pub fn detect_default_provider(&self) -> Option<(&'static str, &'static str)> {
+        BUILTIN_DEFAULT_MODELS
+            .into_iter()
+            .find(|(p, _)| !self.service_key_for(p).is_empty())
+    }
+
+    /// Vertex AI base URL up to `/publishers/google`; the Gemini spoke appends
+    /// `/models/{model}:{method}`. `global` uses the region-less host.
+    pub fn vertex_api_base(&self) -> String {
+        format!("{}/publishers/google", self.vertex_location_base())
+    }
+
+    /// Vertex AI OpenAI-compatible base (MaaS models: DeepSeek, gpt-oss, Llama, Qwen,
+    /// and `google/` Gemini). The OpenAI spoke appends `/chat/completions`.
+    pub fn vertex_openapi_base(&self) -> String {
+        format!("{}/endpoints/openapi", self.vertex_location_base())
+    }
+
+    /// `https://{host}/v1/projects/{p}/locations/{l}`; `global` uses the region-less host.
+    fn vertex_location_base(&self) -> String {
+        let (p, l) = (&self.vertex_project, &self.vertex_location);
+        let host: String = if l == "global" {
+            "aiplatform.googleapis.com".to_string()
+        } else {
+            format!("{l}-aiplatform.googleapis.com")
+        };
+        format!("https://{host}/v1/projects/{p}/locations/{l}")
     }
 
     /// The platform-owned fallback key for a **built-in** `provider`, used when an
@@ -501,7 +612,28 @@ impl GatewayConfig {
             "openai" => &self.platform_openai_api_key,
             "anthropic" => &self.platform_anthropic_api_key,
             "gemini" => &self.platform_gemini_api_key,
+            // Vertex authenticates with ADC, not a key; a non-empty marker means "configured".
+            "vertex" if !self.vertex_project.is_empty() => "adc",
             "openrouter" => &self.platform_openrouter_api_key,
+            _ => "",
+        }
+    }
+
+    /// The platform's own key for a built-in `provider`: what the platform's own model calls
+    /// ([`crate::platform::PlatformLlm`]) and the agent calls it sponsors run on. The key an
+    /// agent's call may fall back to ([`Self::platform_key_for`]) when one is configured, else
+    /// the generic provider key `generic_key_fallback=false` keeps from agents. Unknown
+    /// providers return `""`, as there.
+    pub fn service_key_for(&self, provider: &str) -> &str {
+        let agent_key: &str = self.platform_key_for(provider);
+        if !agent_key.is_empty() {
+            return agent_key;
+        }
+        match provider {
+            "openai" => &self.service_openai_api_key,
+            "anthropic" => &self.service_anthropic_api_key,
+            "gemini" => &self.service_gemini_api_key,
+            "openrouter" => &self.service_openrouter_api_key,
             _ => "",
         }
     }
@@ -596,6 +728,46 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Built-in providers in detection order, each with its default model.
+const BUILTIN_DEFAULT_MODELS: [(&str, &str); 5] = [
+    ("openai", "gpt-6.1-sol"),
+    ("anthropic", "claude-haiku-5-5"),
+    ("gemini", "gemini-4-hydrogen"),
+    ("vertex", "gemini-4-hydrogen"),
+    ("openrouter", "openai/gpt-6.1-sol"),
+];
+
+/// Default model for a built-in provider; `None` for custom providers.
+pub fn builtin_default_model(provider: &str) -> Option<&'static str> {
+    BUILTIN_DEFAULT_MODELS
+        .into_iter()
+        .find(|(p, _)| *p == provider)
+        .map(|(_, m)| m)
+}
+
+/// First non-empty env var among `keys` (new name first, legacy aliases after).
+fn env_or_first(keys: &[&str], default: &str) -> String {
+    keys.iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// OpenAI-compatible base as the router's spoke expects it (ends at the version
+/// segment). A bare origin like `https://api.openai.com` gets `/v1`, matching the
+/// direct `LLMProvider`, which appends `/v1/chat/completions` to a root.
+pub fn normalize_openai_base(raw: &str) -> String {
+    // Query/fragment never belong on a base the spoke appends paths to.
+    let no_query: &str = raw.trim().split(['?', '#']).next().unwrap_or("");
+    let trimmed: &str = no_query.trim_end_matches('/');
+    let after_scheme: &str = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    if after_scheme.contains('/') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
 /// Select a platform key from explicit platform and generic keys. Empty strings
 /// count as unset. When `fallback` is true, prefer platform then fall back to
 /// generic; when false, use only the platform key.
@@ -633,6 +805,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_openai_base_adds_v1_to_bare_origin() {
+        assert_eq!(
+            normalize_openai_base("https://api.openai.com"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base("https://api.openai.com/"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base("http://127.0.0.1:1234/x/v1"),
+            "http://127.0.0.1:1234/x/v1"
+        );
+        assert_eq!(normalize_openai_base("https://host?x=1"), "https://host/v1");
+        assert_eq!(
+            normalize_openai_base("https://host/v1/#frag"),
+            "https://host/v1"
+        );
+    }
+
+    #[test]
+    fn builtin_default_model_per_provider() {
+        assert_eq!(builtin_default_model("vertex"), Some("gemini-4-hydrogen"));
+        assert_eq!(builtin_default_model("anthropic"), Some("claude-haiku-5-5"));
+        assert_eq!(builtin_default_model("custom-x"), None);
+    }
+
+    #[test]
+    fn vertex_api_base_global_uses_regionless_host() {
+        let cfg = GatewayConfig {
+            vertex_project: "p1".into(),
+            vertex_location: "global".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.vertex_api_base(),
+            "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/google"
+        );
+    }
+
+    #[test]
+    fn vertex_api_base_regional_uses_prefixed_host() {
+        let cfg = GatewayConfig {
+            vertex_project: "p1".into(),
+            vertex_location: "us-central1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.vertex_api_base(),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google"
+        );
+    }
+
+    #[test]
+    fn detect_default_provider_picks_vertex_when_only_adc_configured() {
+        let mut cfg = GatewayConfig::default();
+        assert_eq!(cfg.detect_default_provider(), None);
+        cfg.vertex_project = "p1".into();
+        assert_eq!(
+            cfg.detect_default_provider(),
+            Some(("vertex", "gemini-4-hydrogen"))
+        );
+        cfg.platform_openai_api_key = "sk".into();
+        assert_eq!(
+            cfg.detect_default_provider(),
+            Some(("openai", "gpt-6.1-sol"))
+        );
+    }
+
+    #[test]
+    fn platform_key_for_vertex_needs_project() {
+        let mut cfg = GatewayConfig::default();
+        assert_eq!(cfg.platform_key_for("vertex"), "");
+        cfg.vertex_project = "p1".into();
+        assert_eq!(cfg.platform_key_for("vertex"), "adc");
+    }
+
+    #[test]
     fn platform_key_for_built_ins() {
         let cfg = GatewayConfig {
             platform_openai_api_key: "sk-openai".into(),
@@ -643,6 +897,53 @@ mod tests {
         assert_eq!(cfg.platform_key_for("openai"), "sk-openai");
         assert_eq!(cfg.platform_key_for("anthropic"), "sk-ant");
         assert_eq!(cfg.platform_key_for("gemini"), "sk-gem");
+    }
+
+    #[test]
+    fn service_key_for_takes_the_generic_key_agents_are_refused() {
+        // generic_key_fallback=false: agents get no key, the platform still has its own.
+        let cfg = GatewayConfig {
+            generic_key_fallback: false,
+            service_gemini_api_key: "sk-gem-generic".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.platform_key_for("gemini"), "");
+        assert_eq!(cfg.service_key_for("gemini"), "sk-gem-generic");
+    }
+
+    #[test]
+    fn service_key_for_prefers_the_agent_key() {
+        let cfg = GatewayConfig {
+            platform_openai_api_key: "sk-platform".into(),
+            service_openai_api_key: "sk-generic".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.service_key_for("openai"), "sk-platform");
+    }
+
+    #[test]
+    fn service_key_for_unknown_and_vertex() {
+        let mut cfg = GatewayConfig {
+            service_openai_api_key: "sk-generic".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.service_key_for("my-gateway"), "");
+        assert_eq!(cfg.service_key_for("vertex"), "");
+        cfg.vertex_project = "p1".into();
+        assert_eq!(cfg.service_key_for("vertex"), "adc");
+    }
+
+    #[test]
+    fn detect_default_provider_reads_the_platforms_own_keys() {
+        let cfg = GatewayConfig {
+            generic_key_fallback: false,
+            service_gemini_api_key: "sk-gem".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.detect_default_provider(),
+            Some(("gemini", "gemini-4-hydrogen"))
+        );
     }
 
     #[test]

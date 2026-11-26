@@ -15,7 +15,7 @@ use crate::error::GatewayError;
 use crate::inbound::{InboundFormat, inbound_for};
 use crate::payer;
 use crate::providers::execute_embeddings_once;
-use crate::resolver::{PgRegistry, RegistryStore, resolve_embeddings_for};
+use crate::resolver::{ConfigSubject, PgRegistry, RegistryStore, resolve_embeddings_for};
 use crate::routing::boundary::{TRACEPARENT_HEADER, parse_flow_id};
 use crate::usage::{self, UsageRecord};
 
@@ -76,16 +76,30 @@ async fn embeddings_core(
         attribution.user_id,
     )
     .await?;
-    let resolved = resolve_embeddings_for(
-        store,
-        &ctx.cache,
-        &ctx.cfg,
-        &agent_id,
-        subject,
-        req.model.as_deref(),
-    )
-    .await
-    .map_err(|e| payer::allowance_error(e, retry_after))?;
+    let resolve = |subject| {
+        resolve_embeddings_for(
+            store,
+            &ctx.cache,
+            &ctx.cfg,
+            &agent_id,
+            subject,
+            req.model.as_deref(),
+        )
+    };
+    let resolved = match resolve(subject).await {
+        // An owner's own call that found no key: the deployment may cover it.
+        Err(no_key @ GatewayError::NoApiKey { .. })
+            if matches!(subject, ConfigSubject::Owner(_)) =>
+        {
+            match payer::cover_owner_call(ctx.payer.as_ref(), &owner_id, attribution.user_id)
+                .await?
+            {
+                Some(covered) => resolve(covered).await?,
+                None => return Err(no_key),
+            }
+        }
+        resolved => resolved.map_err(|e| payer::allowance_error(e, retry_after))?,
+    };
     // The gate judges a model by prices drawn from the provider's own model list. An embedding
     // model that list never names (Novita's `/models` holds chat models only) cannot be judged,
     // so it is served, as the gate serves a provider it cannot judge; a failed read still judges.
@@ -237,6 +251,7 @@ mod tests {
                 config: self.config.clone(),
                 agent_pinned_model: None,
                 is_coding_agent: false,
+                is_discovered_agent: false,
                 compress_enabled: false,
             }))
         }
@@ -263,6 +278,7 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             label: &str,
+            _: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
             Ok(self
                 .custom
@@ -273,6 +289,7 @@ mod tests {
                     dialect: crate::providers::dialect::ProviderDialect::OpenAi,
                     api_key: "provider-key".into(),
                     default_model: None,
+                    public_only: false,
                 }))
         }
         async fn lists_model(&self, _: &str, model: &str) -> Result<bool, sqlx::Error> {
@@ -318,6 +335,7 @@ mod tests {
             marker_signer: None,
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
+            turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
         }
     }
 
@@ -701,6 +719,55 @@ mod tests {
         .unwrap();
 
         assert_eq!(body_json(resp).await["model"], "text-embedding-3-large");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_owner_without_a_key_embeds_on_the_platform_key() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/embeddings")
+            .match_header("authorization", "Bearer sk-service")
+            .match_body(mockito::Matcher::PartialJson(
+                json!({ "model": "text-embedding-3-small" }),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "object": "list",
+                    "data": [{ "object": "embedding", "embedding": [0.1, 0.2], "index": 0 }],
+                    "model": "text-embedding-3-small",
+                    "usage": { "prompt_tokens": 4, "total_tokens": 4 }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let base = ctx_with(server.url());
+        // Agents get no platform key; the platform keeps its own.
+        let cfg = GatewayConfig {
+            generic_key_fallback: false,
+            platform_openai_api_key: String::new(),
+            service_openai_api_key: "sk-service".into(),
+            ..(*base.cfg).clone()
+        };
+        let ctx = LlmRouterCtx {
+            cfg: Arc::new(cfg),
+            payer: crate::payer::RecordingPayer::answering(Some(crate::payer::Payer::Platform)),
+            ..base
+        };
+        let store = Store {
+            flow_user: Uuid::parse_str(OWNER).ok(),
+            ..Store::default()
+        };
+        let token =
+            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
+        let body = json!({ "model": "text-embedding-3-small", "input": "hello" });
+        embeddings_core(&ctx, &store, &auth_headers(&token), body)
+            .await
+            .unwrap();
         mock.assert_async().await;
     }
 }

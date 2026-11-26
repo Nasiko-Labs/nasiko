@@ -132,6 +132,19 @@ export const copy = {
   nothingConnectedDesc:
     'Connect a server or toolkit and its tools become available to your agents.',
   browseAvailable: 'Browse available',
+  // No toolkit yet (NAS-1599): only an admin can set the Composio key, so everyone else is told to ask.
+  toolkitSetup: {
+    title: 'Get app toolkits with Composio',
+    intro: 'Toolkits for apps like Gmail, Slack and Notion come from Composio. To list them here:',
+    steps: [
+      'Go to Settings → MCP toolkits.',
+      'Enter your Composio API key.',
+      'Tick the toolkits you want people to connect to, then save.',
+      'They appear here, ready to connect.',
+    ],
+    open: 'Open MCP toolkits',
+    askAdmin: 'Only an admin can change these settings. Ask yours to add a key and pick toolkits.',
+  },
   allConnected: 'Everything is connected',
   allConnectedDesc: 'Every server and toolkit in this view is already connected.',
 
@@ -306,6 +319,8 @@ export const copy = {
     'MCP servers this agent may use. Set each tool to allow, ask or block. Ask pauses the agent mid-task and asks you to approve that call before it runs.',
   agentMcpSubHarness:
     'MCP servers this coding harness may use. Set each tool to allow or block. Approval before a call isn’t available for coding harnesses yet.',
+  agentMcpSubLocal:
+    'MCP servers this agent may use from the machine it runs on. Set each tool to allow or block. Approval before a call isn’t available for agents running outside Nasiko yet.',
   noAgentServers: 'No MCP servers available',
   noAgentServersFix: 'Connect servers on the MCP servers page to make their tools available here.',
   openCatalog: 'Open MCP servers',
@@ -347,7 +362,7 @@ export const copy = {
 
   // Access tab
   publicTitle: 'Visibility',
-  publicToggle: 'Public: everyone on this OpenRuntime can use this server',
+  publicToggle: 'Public: everyone on this Open Runtime can use this server',
   grantsTitle: 'Who has access',
   grantsSub: 'Who this server is shared with.',
   searchGrants: 'Search people',
@@ -391,11 +406,11 @@ export const copy = {
 
 /** The server's own words when it sent any (the gateway's `client_message` is safe to show), else a fallback. */
 export function reason(err: unknown): string {
-  if (isTimeoutError(err)) return 'OpenRuntime took too long to answer.'
+  if (isTimeoutError(err)) return 'Open Runtime took too long to answer.'
   if (err instanceof ApiError) {
     if (err.status === 403 && !err.serverMessage) return "you don't have permission"
     if (err.serverMessage) return err.serverMessage
-    if (err.isServerUnreachable) return "OpenRuntime isn't answering."
+    if (err.isServerUnreachable) return "Open Runtime isn't answering."
     return `error ${err.status}`
   }
   return err instanceof Error ? err.message : 'unknown error'

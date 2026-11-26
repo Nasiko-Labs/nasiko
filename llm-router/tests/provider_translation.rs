@@ -463,6 +463,7 @@ async fn translated_call(
         platform_paid: true,
         custom_endpoint: backend.endpoint.clone(),
         is_coding_agent: false,
+        is_discovered_agent: false,
     };
 
     let provider = provider_for(
@@ -972,6 +973,7 @@ async fn media_reaches_bedrock() {
         endpoint: Some(CustomEndpoint {
             base_url,
             dialect: ProviderDialect::BedrockConverse,
+            public_only: false,
         }),
         model: &model,
         key: &key,

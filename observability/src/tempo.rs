@@ -380,14 +380,10 @@ fn parse_otlp_trace(
                     .iter()
                     .map(|a| (a.key.clone(), otlp_attr_to_json(&a.value)))
                     .collect();
-                // The resource's value wins over one the span sets itself: the resource is
-                // what the platform stamps (the injector, or the OTLP ingest from the sender's
-                // credential), and a span must not book its usage to another agent.
                 if let Some(uuid) = &agent_uuid {
-                    attributes.insert(
-                        crate::injector::AGENT_UUID_RESOURCE_ATTR.to_string(),
-                        Value::String(uuid.clone()),
-                    );
+                    attributes
+                        .entry(crate::injector::AGENT_UUID_RESOURCE_ATTR.to_string())
+                        .or_insert_with(|| Value::String(uuid.clone()));
                 }
 
                 let events: Vec<SpanEvent> = span
@@ -535,34 +531,6 @@ mod tests {
         let trace = parse_otlp_trace("trace-1", otlp).unwrap();
 
         assert_eq!(trace.spans[0].service_name, "meeting-notes");
-        assert_eq!(
-            trace.spans[0].attributes["nasiko.agent.uuid"],
-            json!("f546d9c0-78d6-4a0c-ac83-002b82ea3615")
-        );
-    }
-
-    #[test]
-    fn a_span_cannot_claim_another_agent_over_its_resource() {
-        let otlp: OtlpTraceResponse = serde_json::from_value(json!({
-            "batches": [{
-                "resource": {"attributes": [
-                    {"key": "nasiko.agent.uuid", "value": {"stringValue": "f546d9c0-78d6-4a0c-ac83-002b82ea3615"}}
-                ]},
-                "scopeSpans": [{"spans": [{
-                    "spanId": "span-1",
-                    "name": "chat",
-                    "startTimeUnixNano": "1724068800000000000",
-                    "attributes": [
-                        {"key": "nasiko.agent.uuid", "value": {"stringValue": "00000000-0000-0000-0000-00000000dead"}}
-                    ],
-                    "events": []
-                }]}]
-            }]
-        }))
-        .unwrap();
-
-        let trace = parse_otlp_trace("trace-1", otlp).unwrap();
-
         assert_eq!(
             trace.spans[0].attributes["nasiko.agent.uuid"],
             json!("f546d9c0-78d6-4a0c-ac83-002b82ea3615")

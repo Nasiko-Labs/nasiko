@@ -216,9 +216,10 @@ fn optional_fields_use_defaults_when_not_set() {
     assert_eq!(cfg.seed_agents, None);
     assert_eq!(cfg.openai_api_key, None);
     assert_eq!(cfg.openai_base_url, None);
-    assert_eq!(cfg.openai_model, "gpt-4o-mini");
-    assert_eq!(cfg.router_model, "gpt-4o-mini");
-    assert_eq!(cfg.capability_generator_model, "gpt-4o-mini");
+    // Blank task models let the LLM router pick its provider's default.
+    assert_eq!(cfg.openai_model, "");
+    assert_eq!(cfg.router_model, "");
+    assert_eq!(cfg.capability_generator_model, "");
     assert_eq!(cfg.a2a_discovery_url, None);
     assert_eq!(cfg.otel_endpoint, None);
     assert_eq!(cfg.otel_protocol, "grpc");
@@ -661,10 +662,10 @@ fn openai_api_key_is_read_from_env() {
 #[serial]
 fn cp_domain_is_read_from_env() {
     set_required_vars();
-    unsafe { std::env::set_var("CP_DOMAIN", "example.nasiko.dev") };
+    unsafe { std::env::set_var("CP_DOMAIN", "example.app.nasiko.com") };
 
     let cfg = Config::from_env().unwrap();
-    assert_eq!(cfg.domain, Some("example.nasiko.dev".to_string()));
+    assert_eq!(cfg.domain, Some("example.app.nasiko.com".to_string()));
 
     unsafe { std::env::remove_var("CP_DOMAIN") };
     unset_required_vars();
@@ -704,7 +705,7 @@ fn registry_import_allowed_hosts_parses_comma_separated_list() {
     unsafe {
         std::env::set_var(
             "REGISTRY_IMPORT_ALLOWED_HOSTS",
-            "ghcr.io,quay.io,registry.nasiko.dev",
+            "ghcr.io,quay.io,registry.nasiko.com",
         )
     };
 
@@ -714,7 +715,7 @@ fn registry_import_allowed_hosts_parses_comma_separated_list() {
         vec![
             "ghcr.io".to_string(),
             "quay.io".to_string(),
-            "registry.nasiko.dev".to_string(),
+            "registry.nasiko.com".to_string(),
         ]
     );
 
@@ -883,17 +884,19 @@ fn sandbox_provider_is_read_from_env_and_unknown_fails_startup() {
     set_required_vars();
     unset_vars(&SESSION_KEYS);
 
-    unsafe { std::env::set_var("SANDBOX_PROVIDER", " Shared-Pod ") };
+    unsafe { std::env::set_var("SANDBOX_PROVIDER", " Harness-Agent ") };
     assert_eq!(
         Config::from_env().unwrap().sandbox_provider,
-        SandboxProviderSetting::SharedPod
+        SandboxProviderSetting::HarnessAgent
     );
 
     unsafe { std::env::set_var("SANDBOX_PROVIDER", "firecracker") };
     let err = Config::from_env().unwrap_err().to_string();
-    assert!(
-        err.contains("SANDBOX_PROVIDER") && err.contains("docker, pod, shared-pod, harness-agent")
-    );
+    assert!(err.contains("SANDBOX_PROVIDER") && err.contains("docker, pod, harness-agent"));
+
+    unsafe { std::env::set_var("SANDBOX_PROVIDER", "shared-pod") };
+    let err = Config::from_env().unwrap_err().to_string();
+    assert!(err.contains("SANDBOX_PROVIDER") && err.contains("was retired"));
 
     unset_vars(&SESSION_KEYS);
     unset_required_vars();

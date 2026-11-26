@@ -49,7 +49,7 @@ fn token(agent: Uuid, owner: Uuid) -> String {
 async fn stub_upstream() -> mockito::ServerGuard {
     let mut upstream = mockito::Server::new_async().await;
     upstream
-        .mock("POST", "/chat/completions")
+        .mock("POST", "/v1/chat/completions")
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(
@@ -61,7 +61,7 @@ async fn stub_upstream() -> mockito::ServerGuard {
         .create_async()
         .await;
     upstream
-        .mock("POST", "/embeddings")
+        .mock("POST", "/v1/embeddings")
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(
@@ -74,7 +74,7 @@ async fn stub_upstream() -> mockito::ServerGuard {
         .await;
     // SAFETY: serialized by #[serial] within this test binary.
     unsafe {
-        std::env::set_var("OPENAI_API_BASE", upstream.url());
+        std::env::set_var("OPENAI_BASE_URL", upstream.url());
         std::env::set_var("AGENT_JWT_SECRET", JWT_SECRET);
         std::env::set_var("PLATFORM_OPENAI_API_KEY", "sk-platform-test");
     }

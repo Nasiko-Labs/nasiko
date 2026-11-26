@@ -40,13 +40,17 @@ rand_distr = { workspace = true }
 
 # Storage & outbound HTTP (the crate owns these via LlmRouterCtx — no nasiko-server dep)
 sqlx = { workspace = true }
-reqwest = { workspace = true, features = ["json", "stream"] }
+reqwest = { workspace = true, features = ["json", "stream", "multipart"] }
 futures = { workspace = true }
 async-stream = { workspace = true }
 bytes = { workspace = true }
 base64 = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+
+# Word and Excel attachments read as text (src/providers/media/office.rs)
+zip = { workspace = true }
+quick-xml = { workspace = true }
 
 # Auth (agent-identity JWT verify)
 jsonwebtoken = { workspace = true }

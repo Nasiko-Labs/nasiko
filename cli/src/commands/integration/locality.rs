@@ -19,7 +19,10 @@ pub fn chat_history_warning(cluster: &str) -> String {
 
 /// The question itself; the default answer is no.
 pub fn chat_history_question(cluster: &str) -> String {
-    format!("Sync chat history to {cluster} too? (No syncs usage only: {USAGE})")
+    format!(
+        "Also send chat history (the text of prompts, responses and tool output) to {cluster}? \
+         (No sends usage only: {USAGE})"
+    )
 }
 
 /// Said instead, for a control plane that doesn't keep chat history.
@@ -131,7 +134,7 @@ mod tests {
     fn anything_else_is_not_local() {
         for url in [
             "https://nasiko.example.com",
-            "https://nasiko.dev:443",
+            "https://app.nasiko.com:443",
             "http://10.0.0.5:8080",
             "http://192.168.1.10",
             "http://[2001:db8::1]:8080",

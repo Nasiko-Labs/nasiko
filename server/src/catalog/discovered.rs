@@ -249,7 +249,7 @@ struct ReportedAgent {
 /// machine, so the same agent on a second machine still gets a name. A second copy on one
 /// machine (`sibling`) skips the plain slug and carries the start of its copy id, so the two
 /// can be told apart by name.
-pub(super) fn candidate_names(
+fn candidate_names(
     card_name: &str,
     machine: &str,
     instance: Option<&str>,

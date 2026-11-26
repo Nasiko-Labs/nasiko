@@ -35,7 +35,7 @@ use crate::agent_wake::AgentWake;
 use crate::auth::Claims;
 use crate::chat::turn_artifacts::Attachable;
 use crate::orchestrator_policy::TurnKind;
-use crate::sessions::admission::refuse_session;
+use crate::sessions::admission::refuse_turn;
 use crate::state::AppState;
 use crate::telemetry::agent_request::RequestOutcome;
 
@@ -244,7 +244,7 @@ pub async fn a2a_dispatch_handler(
         // authorize on the resolved id unconditionally. Gating the authz check
         // behind "does target happen to parse as a UUID" let any name-addressed
         // request (the common case from the UI/CLI) skip the check entirely.
-        let agent = resolve_agent(&state, target).await?;
+        let agent = resolve_agent(&state, target, user_id).await?;
         // Edition-aware view access (superuser short-circuit lives inside the check).
         //
         // Deliberately returns the SAME AgentNotFound response as "no such agent"
@@ -257,11 +257,12 @@ pub async fn a2a_dispatch_handler(
         Some(agent)
     };
     // The caller picks `contextId` and `metadata.session_id`, and both are used to read history
-    // and to append messages. A session that already belongs to someone else is answered exactly
-    // like a missing agent would be, so ids cannot be probed; superusers keep their access.
+    // and to append messages. A session that already belongs to someone else is a `404
+    // session_not_found`, as the proxy and the harness path answer it, never a `403` that would
+    // confirm it exists; superusers keep their access.
     for sid in std::iter::once(context_id.as_str()).chain(session_id.as_deref()) {
         if session_owned_by_other(&state, sid, user_id, claims.is_superuser).await? {
-            return Err(A2aDispatchError::Forbidden("session not found".into()));
+            return Err(A2aDispatchError::SessionNotFound);
         }
     }
     // Whoever reads this history decides whether it is compressed: the addressed agent on a direct
@@ -1456,14 +1457,22 @@ fn foreign_flow_rejection(flow_id: &str, user_id: Uuid) -> A2aDispatchError {
     A2aDispatchError::Forbidden("traceparent does not belong to this user".into())
 }
 
-async fn resolve_agent(state: &AppState, target: &str) -> Result<AgentRow, A2aDispatchError> {
-    // Excludes `is_internal` agents, including for the owning superuser — this is
-    // the platform's only generic A2A entry point, and an internal agent (e.g.
-    // Weave's dashboard-generator) must be reachable exclusively through its own
-    // dedicated route, never here, or the superuser-ACL-bypass would leak it into
-    // ordinary chat history/usage tracking. The one exception is an internal agent
-    // that is `listed` (migration 0114): shown in the agent lists, so chatting with
-    // it by name is expected. Routing (`routable_agents` below) never picks one.
+/// The agent `target` names for `caller`: its UUID, or a name. Names are unique per owner, not
+/// platform-wide, so a name resolves to the caller's own agent of that name when there is one,
+/// else to the oldest other; and every user's harness agent for a harness has the same name
+/// (`harness-<harness id>`), so by name only the caller's own is ever found. Another user's
+/// harness agent is reached by its UUID only, and only by whoever the access check lets through.
+async fn resolve_agent(
+    state: &AppState,
+    target: &str,
+    caller: Uuid,
+) -> Result<AgentRow, A2aDispatchError> {
+    // Excludes `is_internal` agents unconditionally, including for the owning
+    // superuser — this is the platform's only generic A2A entry point, and an
+    // internal agent (e.g. Weave's dashboard-generator) must be reachable
+    // exclusively through its own dedicated route, never here, or the
+    // superuser-ACL-bypass would leak it into ordinary chat
+    // history/usage tracking.
     //
     // Also reads the columns `agent_resolver` routes on, so the forward resolves from this row
     // instead of reading it again. `keeps_session_memory` is only ever true for an internal
@@ -1473,11 +1482,14 @@ async fn resolve_agent(state: &AppState, target: &str) -> Result<AgentRow, A2aDi
                 owner_id, workload_kind, image, url, transport_path, writable, deleted_at, \
                 is_internal, false AS keeps_session_memory \
          FROM agents \
-         WHERE (id::text = $1 OR name = $1) AND status IN ('running', 'parked') \
-           AND (NOT is_internal OR listed) \
-           AND deleted_at IS NULL",
+         WHERE (id::text = $1 OR (name = $1 AND (workload_kind <> $3 OR owner_id = $2))) \
+           AND status IN ('running', 'parked') AND NOT is_internal AND deleted_at IS NULL \
+         ORDER BY id::text = $1 DESC, owner_id = $2 DESC, created_at, id \
+         LIMIT 1",
     )
     .bind(target)
+    .bind(caller)
+    .bind(nasiko_auth::sharing::HARNESS_WORKLOAD_KIND)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| A2aDispatchError::Internal(e.to_string()))?
@@ -2107,7 +2119,7 @@ async fn agent_stream(
         // much as it does to the streaming branch; without this check the pause was silently
         // flattened into `extract_text`'s ordinary-reply fallback and lost entirely.
         // A transport or parse failure above returned early with the guard still `Error`.
-        request_guard.set_outcome(RequestOutcome::from_reply(reply_status_ok, &resp_body));
+        request_guard.set_outcome(non_streaming_reply_outcome(reply_status_ok, &resp_body));
 
         crate::agents::open_tasks::note_response(&db, agent_id_for_hitl, &resp_body).await;
 
@@ -3040,7 +3052,11 @@ async fn harness_task_reply(
     if target == "orchestrator" {
         return Ok(None);
     }
-    let agent = resolve_agent(state, target).await?;
+    let caller = match claims.user_uuid() {
+        Ok(id) => id,
+        Err(e) => return Ok(Some(e.into_response())),
+    };
+    let agent = resolve_agent(state, target, caller).await?;
     // The same answer as an unknown agent when the caller may not see this one.
     if !crate::acl::can_access_agent(state, claims, agent.id).await {
         return Err(A2aDispatchError::AgentNotFound(target.to_string()));
@@ -3134,7 +3150,7 @@ async fn harness_agent_stream(
     request_id: &a2a::JsonRpcId,
 ) -> Result<Response, A2aDispatchError> {
     // Before the session, the transcript and the flow are written: a refused turn leaves none.
-    if let Some(refusal) = refuse_session(state, turn.user_id, &target.harness_id).await {
+    if let Some(refusal) = refuse_turn(state) {
         return Err(A2aDispatchError::SessionRefused {
             refusal,
             id: serde_json::to_value(request_id).unwrap_or(serde_json::Value::Null),
@@ -3277,6 +3293,18 @@ async fn ensure_coding_chat_session(
 /// resolved by id in `CpCallGuard::before_call`.
 const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
 
+/// Normalize a Python a2a-sdk JSONRPC event to CP native StreamResponse format.
+/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
+/// The per-agent metrics outcome of a non-streaming agent reply: a success status, no JSON-RPC
+/// `error`, and a task that did not end failed. The task state is read with the same wire-shape
+/// classifier the streaming relay ends its exchange on, which (unlike `extract_failure_message`)
+/// also reads the task-wrapped reply a non-streaming agent sends.
+fn non_streaming_reply_outcome(status_ok: bool, body: &serde_json::Value) -> RequestOutcome {
+    let task_failed =
+        a2a::classify_stream_disposition(&body.to_string()) == a2a::StreamDisposition::Failed;
+    RequestOutcome::from_success(status_ok && body.get("error").is_none() && !task_failed)
+}
+
 /// Why the agent's reply stream ended before its final event, in words for the user.
 fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     if err.is_timeout() {
@@ -3288,7 +3316,6 @@ fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     }
 }
 
-/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
 fn extract_failure_message(data: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(data).ok()?;
     let status_update = parsed
@@ -3972,6 +3999,44 @@ mod build_preamble_tests {
             preamble.matches("##").count(),
             1,
             "agent_facts must not be re-headed: {preamble:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reply_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn a_non_streaming_reply_is_ok_only_without_an_error_or_a_failed_task() {
+        let completed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
+            "id": "t", "status": {"state": "TASK_STATE_COMPLETED"}}}});
+        let flat_message = json!({"jsonrpc": "2.0", "id": "1",
+            "result": {"kind": "message", "parts": [{"kind": "text", "text": "ok"}]}});
+        let failed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
+            "id": "t", "status": {"state": "TASK_STATE_FAILED"}}}});
+        let rpc_error = json!({"jsonrpc": "2.0", "id": "1",
+            "error": {"code": -32601, "message": "method not found"}});
+
+        assert_eq!(
+            non_streaming_reply_outcome(true, &completed),
+            RequestOutcome::Ok
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(true, &flat_message),
+            RequestOutcome::Ok
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(false, &completed),
+            RequestOutcome::Error
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(true, &failed),
+            RequestOutcome::Error
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(true, &rpc_error),
+            RequestOutcome::Error
         );
     }
 }

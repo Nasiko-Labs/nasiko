@@ -22,7 +22,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::attempts::AttemptLog;
-use super::{ProviderClient, ProviderError, provider_for};
+use super::{KeyOwner, ProviderClient, ProviderError, provider_for};
 use crate::config::GatewayConfig;
 use crate::error::GatewayError;
 use crate::ir::{ChatChunk, ChatRequest, ChatResponse};
@@ -270,7 +270,9 @@ impl Failures {
     fn note(&mut self, attempt: &ResolvedConfig, err: ProviderError) -> Option<GatewayError> {
         let ends_chain = ends_the_chain(&err);
         let rejected = matches!(err, ProviderError::Rejected(_));
-        let err = GatewayError::from(err);
+        let key_owner = KeyOwner::of(attempt.platform_paid, attempt.custom_endpoint.is_some());
+        let err = super::rejected_key_error(&err, &attempt.provider, key_owner)
+            .unwrap_or_else(|| GatewayError::from(err));
         self.last_timeout = match &err {
             GatewayError::UpstreamTimeout(message) => Some(message.clone()),
             _ => None,
@@ -661,6 +663,7 @@ pub(crate) fn build_attempts(primary: &ResolvedConfig, cfg: &GatewayConfig) -> V
             platform_paid,
             custom_endpoint,
             is_coding_agent: primary.is_coding_agent,
+            is_discovered_agent: primary.is_discovered_agent,
             compress_enabled: primary.compress_enabled,
             agent_id: primary.agent_id.clone(),
         });
@@ -709,6 +712,7 @@ mod tests {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
             compress_enabled: false,
         }
     }
@@ -968,6 +972,7 @@ mod tests {
         p.custom_endpoint = Some(crate::resolver::CustomEndpoint {
             base_url: "https://acme.openai.azure.com".into(),
             dialect: dialect.clone(),
+            public_only: false,
         });
         let attempts = build_attempts(&p, &cfg("sk-platform"));
         assert_eq!(attempts.len(), 2);
@@ -1030,6 +1035,7 @@ mod tests {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
             compress_enabled: false,
         };
         let req: ChatRequest =
@@ -1110,6 +1116,7 @@ mod tests {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
             compress_enabled: false,
         };
         let req: ChatRequest =
@@ -1350,6 +1357,7 @@ mod tests {
         p.custom_endpoint = Some(crate::resolver::CustomEndpoint {
             base_url: base,
             dialect: crate::providers::dialect::ProviderDialect::BedrockConverse,
+            public_only: false,
         });
         p
     }
@@ -1500,6 +1508,7 @@ mod tests {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
             compress_enabled: false,
         };
         let req: ChatRequest = serde_json::from_value(json!({
@@ -1551,6 +1560,7 @@ mod tests {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
             compress_enabled: false,
         };
         let req: ChatRequest =
@@ -1857,6 +1867,7 @@ mod tests {
         p.custom_endpoint = Some(crate::resolver::CustomEndpoint {
             base_url: base_url.into(),
             dialect: crate::providers::ProviderDialect::OpenAi,
+            public_only: false,
         });
         p
     }
@@ -2236,6 +2247,37 @@ mod tests {
         assert_eq!(model, "gpt-4o-mini");
     }
 
+    #[tokio::test]
+    async fn a_rejected_key_says_whose_key_it_was_and_stays_a_502() {
+        let mut openai = mockito::Server::new_async().await;
+        let refused =
+            json!({"error": {"message": "Incorrect API key provided: sk-..."}}).to_string();
+        model_mock(&mut openai, "gpt-4o", 401, refused.clone(), 2).await;
+
+        let (cfg, platform) = openai_chain(openai.url(), vec![]);
+        let err = execute_chat(&reqwest::Client::new(), &cfg, &platform, &hi())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            err.to_string(),
+            "Upstream LLM error: provider 'openai' rejected this server's API key (HTTP 401). \
+             Ask your admin to check PLATFORM_OPENAI_API_KEY."
+        );
+
+        let (cfg, mut own_key) = openai_chain(openai.url(), vec![]);
+        own_key.platform_paid = false;
+        let err = execute_chat(&reqwest::Client::new(), &cfg, &own_key, &hi())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Upstream LLM error: provider 'openai' rejected the API key from your LLM config \
+             (HTTP 401). Update the key in LLM router."
+        );
+        assert!(!err.to_string().contains("Incorrect API key"));
+    }
+
     #[test]
     fn a_gemini_bad_key_400_does_not_end_the_chain() {
         let bad_key = ProviderError::Status {
@@ -2420,6 +2462,7 @@ mod tests {
         primary.custom_endpoint = Some(crate::resolver::CustomEndpoint {
             base_url: stalled,
             dialect: crate::providers::ProviderDialect::OpenAi,
+            public_only: false,
         });
         let req: ChatRequest =
             serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))

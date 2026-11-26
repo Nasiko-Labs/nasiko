@@ -499,6 +499,7 @@ fn converse_event_stream(
                                             .map(|n| unsanitize_tool_name(n, &name_map)),
                                         arguments: Some(String::new()),
                                     }),
+                                    ..ToolCallDelta::default()
                                 }]),
                                 ..Delta::default()
                             }));
@@ -529,6 +530,7 @@ fn converse_event_stream(
                                             name: None,
                                             arguments: Some(input.to_string()),
                                         }),
+                                        ..ToolCallDelta::default()
                                     }]),
                                     ..Delta::default()
                                 }));
@@ -551,6 +553,7 @@ fn converse_event_stream(
                                         name: None,
                                         arguments: Some("{}".into()),
                                     }),
+                                    ..ToolCallDelta::default()
                                 }]),
                                 ..Delta::default()
                             }));
@@ -1626,6 +1629,7 @@ mod tests {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
+            is_discovered_agent: false,
             compress_enabled: false,
         }
     }
@@ -2934,6 +2938,7 @@ mod tests {
         let endpoint = crate::resolver::CustomEndpoint {
             base_url: server.url(),
             dialect: crate::providers::dialect::ProviderDialect::BedrockConverse,
+            public_only: false,
         };
         let provider = crate::providers::provider_for(
             "aws-bedrock",
