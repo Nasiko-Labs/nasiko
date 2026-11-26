@@ -1,6 +1,6 @@
 //! `nasiko session new|show|ls|mode|suspend|rm`: harness sessions on the active cluster.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use nasiko_utils::display::opt_dash;
 use serde::{Deserialize, Serialize};
 use tabled::settings::{Alignment, Style};
@@ -58,6 +58,9 @@ struct NewSession<'a> {
     harness: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<&'a str>,
+    /// The mode the session starts in; the server sets its sandbox up for it when it opens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -113,32 +116,24 @@ fn fetch_raw(client: &Client, id: &str) -> Result<serde_json::Value> {
 
 pub fn new(harness: &str, repo: Option<&str>, mode: Option<&str>, json: bool) -> Result<()> {
     let client = Client::from_active_cluster()?;
-    let mut raw: RawEnvelope = client.post_json("/sessions", &NewSession { harness, repo })?;
-    let created: Session = serde_json::from_value(raw.data.clone())?;
-    let picked = mode
-        .map(|mode| {
-            put_mode(&client, &created.session_id, mode).with_context(|| {
-                format!(
-                    "session {} was created, but its mode could not be set; \
-                     try `nasiko session mode {} <mode>`",
-                    created.session_id, created.session_id
-                )
-            })
-        })
-        .transpose()?;
-    if let Some(picked) = &picked {
-        raw.data["desired_mode"] = picked.data["desired"].clone();
-    }
+    // A mode the server refuses (above the cap, unknown) fails the open with its own message,
+    // before any session is created.
+    let raw: RawEnvelope = client.post_json(
+        "/sessions",
+        &NewSession {
+            harness,
+            repo,
+            mode,
+        },
+    )?;
     if json {
         return print_json(&raw.data);
     }
+    let created: Session = serde_json::from_value(raw.data)?;
     println!("Session:  {}", created.session_id);
     println!("State:    {}", created.runtime_state);
-    if let Some(picked) = &picked {
-        println!(
-            "Mode:     {}",
-            picked.data["desired"].as_str().unwrap_or("-")
-        );
+    if let Some(mode) = &created.desired_mode {
+        println!("Mode:     {mode}");
     }
     println!("Chat with: nasiko chat --session {}", created.session_id);
     Ok(())
@@ -556,13 +551,25 @@ mod tests {
     }
 
     #[test]
-    fn omits_repo_when_absent() {
+    fn omits_repo_and_mode_when_absent() {
         let body = serde_json::to_string(&NewSession {
             harness: "opencode",
             repo: None,
+            mode: None,
         })
         .unwrap();
         assert_eq!(body, r#"{"harness":"opencode"}"#);
+    }
+
+    #[test]
+    fn sends_the_mode_to_open_the_session_in() {
+        let body = serde_json::to_string(&NewSession {
+            harness: "opencode",
+            repo: None,
+            mode: Some("plan"),
+        })
+        .unwrap();
+        assert_eq!(body, r#"{"harness":"opencode","mode":"plan"}"#);
     }
 
     #[test]

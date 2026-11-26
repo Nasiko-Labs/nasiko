@@ -43,11 +43,12 @@ async fn create_member(server: &common::TestServer, admin_id: &str) -> String {
     body["id"].as_str().unwrap().to_owned()
 }
 
-/// A started server with an admin, and the platform harness agents seeded.
+/// A started server that can run sessions (they need `AGENT_JWT_SECRET`), with an admin.
 async fn server_with_admin() -> (common::TestServer, String) {
-    let server = common::TestServer::start().await;
+    let server =
+        common::TestServer::start_with(|c| c.agent_jwt_secret = "session-modes-secret".into())
+            .await;
     let admin = init_admin(&server).await;
-    nasiko_server::seed::seed_harness_agents(&server.state).await;
     (server, admin)
 }
 
@@ -100,13 +101,24 @@ async fn put_mode(
     .unwrap()
 }
 
+/// The admin's own harness agent for `harness`, the agent the admin's sessions of it belong to;
+/// created as opening their first session of it would.
 async fn harness_agent_id(server: &common::TestServer, harness: &str) -> Uuid {
-    sqlx::query_scalar(
-        "SELECT id FROM agents WHERE workload_kind = 'harness' AND name = harness_id \
-         AND harness_id = $1",
+    let admin: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    let harness = nasiko_server::sessions::HarnessCatalog::new(server.db.clone())
+        .get(harness)
+        .await
+        .unwrap()
+        .expect("the catalog lists the harness");
+    nasiko_server::sessions::own_agent::ensure(
+        &server.db,
+        admin,
+        &harness,
+        &server.state.config.harness_image_prefix,
     )
-    .bind(harness)
-    .fetch_one(&server.db)
     .await
     .unwrap()
 }
@@ -155,7 +167,7 @@ async fn code_of(resp: reqwest::Response) -> String {
 
 #[tokio::test]
 #[serial]
-async fn a_session_that_never_picked_reports_the_legacy_mode_with_every_mode_enabled() {
+async fn a_session_that_never_picked_reports_the_legacy_mode_with_auto_off_for_picks() {
     let (server, admin) = server_with_admin().await;
     let sid = create_session(&server, &admin, "claude-code").await;
 
@@ -169,12 +181,15 @@ async fn a_session_that_never_picked_reports_the_legacy_mode_with_every_mode_ena
         modes["effective"], "auto",
         "a harness with HITL off already runs unasked"
     );
-    assert_eq!(modes["ceiling"], "auto");
+    assert_eq!(
+        modes["ceiling"], "auto_edit",
+        "auto is off until an administrator allows it"
+    );
     assert_eq!(
         mode_names(&modes["canonical"]),
         ["plan", "ask", "auto_edit", "auto"]
     );
-    assert_eq!(enabled(&modes["canonical"]), [true, true, true, true]);
+    assert_eq!(enabled(&modes["canonical"]), [true, true, true, false]);
     assert_eq!(
         modes["agent_modes"],
         json!([]),
@@ -188,6 +203,8 @@ async fn a_session_that_never_picked_reports_the_legacy_mode_with_every_mode_ena
 async fn picking_a_mode_applies_at_the_next_turn_and_leaves_the_lease_alone() {
     let (server, admin) = server_with_admin().await;
     let sid = create_session(&server, &admin, "opencode").await;
+    // Opening the session starts its sandbox under the lease; let it finish first.
+    after_the_start(&server, &sid).await;
     let lease = |server: &common::TestServer, sid: String| {
         let db = server.db.clone();
         async move {
@@ -418,7 +435,7 @@ async fn an_agents_own_mode_can_be_picked_once_advertised_and_counts_as_what_it_
     server.cleanup().await;
 }
 
-/// Turn the platform harness agent's HITL flag on, as an administrator would.
+/// Turn HITL on for the admin's own harness agent, as its owner would.
 async fn set_hitl(server: &common::TestServer, harness: &str, on: bool) {
     let agent = harness_agent_id(server, harness).await;
     sqlx::query("UPDATE agents SET hitl_enabled = $2 WHERE id = $1")
@@ -626,5 +643,113 @@ async fn the_seeded_mode_maps_parse_and_say_what_each_harness_can_do() {
         map_of("claude-code").canonical_for_native("bypassPermissions"),
         nasiko_types::session_mode::SessionMode::Auto
     );
+    server.cleanup().await;
+}
+
+/// Open an opencode session as the admin with `body` merged into the request.
+async fn open_with(server: &common::TestServer, admin: &str, body: Value) -> reqwest::Response {
+    let mut request = json!({ "harness": "opencode" });
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(body.as_object().unwrap().clone());
+    common::as_superuser(
+        server.client.post(server.url("/api/sessions")),
+        admin,
+        "admin",
+    )
+    .json(&request)
+    .send()
+    .await
+    .unwrap()
+}
+
+/// The session's `(desired_mode, ask_posture)` once the start of its sandbox has let go of it.
+async fn after_the_start(server: &common::TestServer, sid: &str) -> (Option<String>, bool) {
+    for _ in 0..100 {
+        let (owner, desired, posture): (Option<String>, Option<String>, bool) = sqlx::query_as(
+            "SELECT turn_owner, desired_mode, ask_posture FROM chat_sessions WHERE session_id = $1",
+        )
+        .bind(sid)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+        if owner.is_none() {
+            return (desired, posture);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the start never let go of the session");
+}
+
+/// A session opened in a mode is in it from the outset: the sandbox the open starts is set up for
+/// it (the agent forced to ask), so its first message does not make the sandbox again.
+#[tokio::test]
+#[serial]
+async fn a_session_opened_in_a_mode_starts_its_sandbox_set_up_for_it() {
+    let (server, admin) = server_with_admin().await;
+    let resp = open_with(&server, &admin, json!({ "mode": "plan" })).await;
+    assert_eq!(resp.status(), 201);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["data"]["desired_mode"], "plan");
+    let sid = body["data"]["session_id"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        after_the_start(&server, &sid).await,
+        (Some("plan".to_owned()), true),
+        "the started sandbox carries the ask posture"
+    );
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert_eq!(modes["effective"], "plan");
+    assert_eq!(modes["managed"], true);
+
+    // Opened without a mode, a session on an agent that does not ask stays as it always was.
+    let plain = create_session(&server, &admin, "opencode").await;
+    assert_eq!(after_the_start(&server, &plain).await, (None, false));
+    server.cleanup().await;
+}
+
+/// A mode the session could not be picked into refuses the open, and no session is created.
+#[tokio::test]
+#[serial]
+async fn opening_a_session_in_a_mode_it_cannot_have_creates_nothing() {
+    let (server, admin) = server_with_admin().await;
+    set_cap(&server, &admin, "opencode", "ask").await;
+    for (mode, status, code) in [
+        ("turbo", 400, "unknown_mode"),
+        ("auto", 403, "mode_above_ceiling"),
+        ("agent:plan", 409, "agent_modes_unknown"),
+    ] {
+        let resp = open_with(&server, &admin, json!({ "mode": mode })).await;
+        assert_eq!(resp.status(), status, "{mode}");
+        assert_eq!(code_of(resp).await, code, "{mode}");
+    }
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_sessions")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+    server.cleanup().await;
+}
+
+/// A user's own harness agent never asks a person by default, and the user controls that flag, so
+/// it cannot be what keeps `auto` off: with no cap `auto` cannot be picked, on any agent, until a
+/// superuser allows it.
+#[tokio::test]
+#[serial]
+async fn auto_is_off_by_default_until_a_superuser_allows_it() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+    let refused = put_mode(&server, &admin, &sid, "auto").await;
+    assert_eq!(refused.status(), 403);
+    assert_eq!(code_of(refused).await, "mode_above_ceiling");
+    assert_eq!(
+        put_mode(&server, &admin, &sid, "auto_edit").await.status(),
+        200
+    );
+
+    set_cap(&server, &admin, "claude-code", "auto").await;
+    assert_eq!(put_mode(&server, &admin, &sid, "auto").await.status(), 200);
+    assert_eq!(get_modes(&server, &admin, &sid).await["effective"], "auto");
     server.cleanup().await;
 }

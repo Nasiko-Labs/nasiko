@@ -79,7 +79,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         mcp_perm_cache_ttl_seconds: 30,
         mcp_manifest_ttl_seconds: 300,
         mcp_toolcount_ttl_seconds: 3600,
-        mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
         mcp_tool_search_mode: "none".into(),
@@ -101,6 +100,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         // The bench never builds images; keep the worker serial so it can't
         // compete with the benchmarked request path for runtime threads.
         database_max_connections: 10,
+        dashboard_max_concurrent: 10,
         build_concurrency: 1,
         build_push_rate_limit_per_minute: 600,
         // Same reasoning: no MAF runs compete with the benchmarked request path.

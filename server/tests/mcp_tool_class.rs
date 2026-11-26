@@ -184,19 +184,26 @@ async fn only_a_superuser_sets_trust_or_a_class() {
     server.cleanup().await;
 }
 
-/// A harness agent's session token names its session; a call made with it after the session was
-/// deleted must not run with no mode at all.
+/// A harness session's sandbox token names its session, so the gateway can hold its calls to the
+/// session's mode; a call made with it after the session was deleted must not run with no mode at
+/// all.
 #[tokio::test]
 #[serial]
 async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
     const SECRET: &str = "mcp-tool-class-session-secret";
     let server = common::TestServer::start_with(|c| c.agent_jwt_secret = SECRET.into()).await;
     let admin: Uuid = init_admin(&server).await.parse().unwrap();
-    nasiko_server::seed::seed_harness_agents(&server.state).await;
-    let agent: Uuid = sqlx::query_scalar(
-        "SELECT id FROM agents WHERE workload_kind = 'harness' AND harness_id = 'opencode'",
+    let opencode = nasiko_server::sessions::HarnessCatalog::new(server.db.clone())
+        .get("opencode")
+        .await
+        .unwrap()
+        .expect("the catalog lists opencode");
+    let agent = nasiko_server::sessions::own_agent::ensure(
+        &server.db,
+        admin,
+        &opencode,
+        &server.state.config.harness_image_prefix,
     )
-    .fetch_one(&server.db)
     .await
     .unwrap();
 
@@ -210,16 +217,13 @@ async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
                 .execute(&server.db)
                 .await
                 .unwrap();
-            let token = nasiko_session_token::mint_session_token(
-                &nasiko_session_token::SessionTokenInput {
-                    agent_id: agent.to_string(),
-                    user_id: admin.to_string(),
-                    session_id: session_id.into(),
-                    flow_id: flow,
-                },
-                SECRET,
-                3600,
-                nasiko_session_token::parse_algorithm(&server.state.config.agent_jwt_algorithm),
+            // The sandbox token, the credential a harness's MCP client carries on every turn.
+            let token = nasiko_server::sessions::identity::mint_sandbox_token(
+                &server.state.config,
+                agent,
+                admin,
+                session_id,
+                &flow,
             )
             .unwrap()
             .token;

@@ -242,8 +242,8 @@ fn by_mode(mode: SessionMode, [plan, ask, auto_edit, auto]: [Verdict; 4]) -> Ver
 /// one, else `unset`, the default the caller derives from the agent's own settings.
 ///
 /// The default is the caller's, not `auto`: "auto off by default" means no session may be picked
-/// into more freedom than the agent's own configuration already gives it, so an agent that makes a
-/// person approve every tool call cannot be switched to `auto` by whoever owns the session.
+/// into `auto` until an administrator allows it, nor into more freedom than the agent's own
+/// configuration already gives it.
 pub fn ceiling_for(max: Option<SessionMode>, unset: SessionMode) -> SessionMode {
     max.unwrap_or(unset)
 }

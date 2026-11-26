@@ -46,7 +46,8 @@ const FROM: &str =
 const COLUMNS: &str = "s.session_id, s.user_id, s.agent_id, s.acp_session_id, \
     s.runtime_handle, s.runtime_state, s.volume_ref, s.turn_owner, s.lease_expires_at, \
     s.turn_fence, s.last_turn_at, s.active_turn_id, s.sandbox_ref, s.suspended_at, \
-    s.workspace_repo, s.pending_permission, s.created_at";
+    s.workspace_repo, s.pending_permission, s.desired_mode, s.current_agent_mode_id, \
+    s.available_modes, s.ask_posture, s.created_at";
 
 /// One `chat_sessions` row, with the harness-session columns.
 #[derive(Debug, Clone, FromRow)]
@@ -68,6 +69,15 @@ pub struct SessionRow {
     pub suspended_at: Option<DateTime<Utc>>,
     pub workspace_repo: Option<String>,
     pub pending_permission: Option<serde_json::Value>,
+    /// What the user picked: `plan`, `ask`, `auto_edit`, `auto`, or `agent:<id>`. `None` until
+    /// they pick, which keeps the legacy behaviour (the agent's `hitl_enabled` flag).
+    pub desired_mode: Option<String>,
+    /// The mode the agent last reported being in.
+    pub current_agent_mode_id: Option<String>,
+    /// The modes the agent advertised, as JSON (`[{id, name, description}]`).
+    pub available_modes: Option<serde_json::Value>,
+    /// Whether the session's sandbox was created with the agent forced to ask before it acts.
+    pub ask_posture: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -306,63 +316,25 @@ impl SessionStore {
         .await
     }
 
-    /// The sessions of `agent_id` other than `except` whose sandbox runs and that no turn or
-    /// suspend holds, least recently used first (`COALESCE(last_turn_at, created_at)`): the ones
-    /// that may be suspended to make room in a full harness agent.
-    pub async fn list_suspendable_in_agent(
-        &self,
-        agent_id: Uuid,
-        except: &str,
-    ) -> sqlx::Result<Vec<SessionRow>> {
-        sqlx::query_as(&format!(
-            "SELECT {COLUMNS} FROM {FROM} \
-             WHERE s.agent_id = $1 AND s.session_id <> $2 AND s.deleted_at IS NULL \
-               AND s.runtime_state = 'running' AND s.sandbox_ref IS NOT NULL \
-               AND NOT (s.turn_owner IS NOT NULL \
-                        AND (s.lease_expires_at IS NULL OR s.lease_expires_at > now())) \
-             ORDER BY COALESCE(s.last_turn_at, s.created_at), s.session_id"
-        ))
-        .bind(agent_id)
-        .bind(except)
-        .fetch_all(&self.db)
-        .await
-    }
-
-    /// Every harness session of `agent_id`, oldest first.
-    pub async fn list_for_agent(&self, agent_id: Uuid) -> sqlx::Result<Vec<SessionRow>> {
-        sqlx::query_as(&format!(
-            "SELECT {COLUMNS} FROM {FROM} \
-             WHERE s.agent_id = $1 AND s.deleted_at IS NULL ORDER BY s.created_at"
-        ))
-        .bind(agent_id)
-        .fetch_all(&self.db)
-        .await
-    }
-
-    /// Delete a session row, in `conn`'s transaction, unless a turn or a suspend claim holds it.
-    /// Gives back the sandbox-token `jti` it carried (`None` when it had none) and whether its
-    /// messages may have archived copies to erase: it was tiered (`cold_since`), or a chat batch is
-    /// mid-write and may hold some of them. The delete is fenced on `fence`, the value the caller
-    /// read, so a turn that started since makes it miss. `None` means nothing was deleted: the row
-    /// is gone, or busy, or its fence moved.
+    /// Delete a session row unless a turn or a suspend claim holds it, and give back the
+    /// sandbox-token `jti` it carried (`Some(None)`: deleted, no token). The delete is fenced on
+    /// `fence`, the value the caller read, so a turn that started since makes it miss.
+    /// `None` means nothing was deleted: the row is gone, or busy, or its fence moved.
     pub async fn delete_idle(
-        conn: &mut sqlx::PgConnection,
+        &self,
         session_id: &str,
         fence: i64,
-    ) -> sqlx::Result<Option<(Option<String>, bool)>> {
-        sqlx::query_as(
+    ) -> sqlx::Result<Option<Option<String>>> {
+        sqlx::query_scalar(
             "DELETE FROM chat_sessions \
              WHERE session_id = $1 AND turn_fence = $2 \
                AND NOT ((turn_owner IS NOT NULL OR runtime_state = 'stopping') \
                         AND (lease_expires_at IS NULL OR lease_expires_at > now())) \
-             RETURNING sandbox_token_jti, \
-                 cold_since IS NOT NULL \
-                 OR EXISTS (SELECT 1 FROM tier_batches \
-                             WHERE table_name = 'chat_messages' AND state = 'writing')",
+             RETURNING sandbox_token_jti",
         )
         .bind(session_id)
         .bind(fence)
-        .fetch_optional(conn)
+        .fetch_optional(&self.db)
         .await
     }
 
@@ -524,6 +496,69 @@ impl SessionStore {
         )
         .bind(&lease.session_id)
         .bind(sandbox_ref)
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Record the mode a user picked, for the session's next turn.
+    ///
+    /// A plain update of this one column, on purpose: it must never touch `turn_fence`,
+    /// `turn_owner`, `lease_expires_at` or `runtime_state`. A running turn's heartbeat is fenced on
+    /// them, so changing one would end that turn ("session was reset"). A turn reads its row after
+    /// taking the lease, so the new value reaches the next turn and never one already running.
+    /// `false` when the session is gone.
+    pub async fn set_desired_mode(&self, session_id: &str, mode: &str) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET desired_mode = $2 \
+             WHERE session_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(mode)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Record what the agent reported about its modes, on behalf of the turn holding `lease`;
+    /// same guard as [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
+    pub async fn record_agent_modes_fenced(
+        &self,
+        lease: &TurnLease,
+        current: Option<&str>,
+        available: &serde_json::Value,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET current_agent_mode_id = $2, available_modes = $3 \
+             WHERE session_id = $1 AND turn_fence = $4 AND turn_owner = $5 \
+               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
+        )
+        .bind(&lease.session_id)
+        .bind(current)
+        .bind(available)
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Record whether the sandbox this turn just acquired carries the ask-everything posture; same
+    /// guard as [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
+    pub async fn set_ask_posture_fenced(
+        &self,
+        lease: &TurnLease,
+        asks: bool,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET ask_posture = $2 \
+             WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4 \
+               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
+        )
+        .bind(&lease.session_id)
+        .bind(asks)
         .bind(lease.fence)
         .bind(&lease.owner)
         .execute(&self.db)
@@ -723,6 +758,10 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
+            desired_mode: None,
+            current_agent_mode_id: None,
+            available_modes: None,
+            ask_posture: false,
             created_at: Utc::now(),
         }
     }

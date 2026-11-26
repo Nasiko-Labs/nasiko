@@ -508,13 +508,12 @@ pub async fn agent_proxy(
         };
         return match turn {
             Ok(response) => Ok(response),
-            Err(crate::coding::turn::CodingTurnError::NotConfigured(message)) => {
-                tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
+            Err(
+                crate::coding::turn::CodingTurnError::NotConfigured(message)
+                | crate::coding::turn::CodingTurnError::ModeNotEnforceable(message),
+            ) => {
+                tracing::warn!(%agent_id, %message, "coding-agent turn refused");
                 Ok(not_configured_answer(&message))
-            }
-            Err(e @ crate::coding::turn::CodingTurnError::SessionLimit) => {
-                tracing::info!(%agent_id, "harness turn refused: every running session is in use");
-                Ok(session_limit_answer(&e.to_string()))
             }
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
@@ -964,8 +963,9 @@ async fn refuse_agent_driving_coding_target(
     ))
 }
 
-/// A coding turn this server is not set up to run, answered as a `503` JSON-RPC error carrying the
-/// setup message, in the same shape the orchestrator dispatch uses, instead of an empty `502`.
+/// A coding turn this server cannot run as asked (it is not set up for it, or the session's mode
+/// cannot be enforced on the agent), answered as a `503` JSON-RPC error carrying the message, in
+/// the same shape the orchestrator dispatch uses, instead of an empty `502`.
 fn not_configured_answer(message: &str) -> Response {
     let error = serde_json::json!({
         "jsonrpc": "2.0",
@@ -976,17 +976,6 @@ fn not_configured_answer(message: &str) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         axum::Json(error),
     ))
-}
-
-/// A harness turn refused because every running session of the caller's harness agent is in use
-/// (`sessions::room`): a `409` JSON-RPC error with `SESSION_LIMIT_RPC_CODE`, as dispatch answers it.
-fn session_limit_answer(message: &str) -> Response {
-    let error = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": null,
-        "error": { "code": crate::sessions::room::SESSION_LIMIT_RPC_CODE, "message": message },
-    });
-    axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
 }
 
 /// What [`answer_harness_task`] decided.
@@ -1288,6 +1277,7 @@ async fn ensure_chat_session(
             .filter(|s| !s.is_empty());
         if let Some(context_id) = context_id
             && let Some((owner, _)) = session_binding(state, context_id).await?
+            && !claims.is_superuser
             && owner != user_id
         {
             return Err(StatusCode::FORBIDDEN);
@@ -1362,19 +1352,18 @@ async fn ensure_chat_session(
     })?;
 
     // Session already existed — look up who owns it and which agent it was
-    // opened against. It must belong to the caller, superusers included (a message reads the
-    // session's history, and a superuser sees other users' spend, never their conversations),
-    // otherwise any authenticated user could graft messages onto
+    // opened against. It must belong to the caller (checked for everyone but
+    // superusers), otherwise any authenticated user could graft messages onto
     // someone else's session by guessing/replaying its contextId. The bound
     // agent_id also gates history injection below: `contextId` is
     // caller-supplied and not scoped to an agent, so resuming the same
     // session against a *different* agent must not leak the first agent's
-    // conversation into the second agent's prompt — this is about context
-    // isolation, not access.
+    // conversation into the second agent's prompt — checked regardless of
+    // superuser status, since this is about context isolation, not access.
     let same_agent_session = if inserted.rows_affected() == 0 {
         match session_binding(state, &session_id).await? {
             Some((owner, bound_agent)) => {
-                if owner != user_id {
+                if !claims.is_superuser && owner != user_id {
                     return Err(StatusCode::FORBIDDEN);
                 }
                 bound_agent == agent_id

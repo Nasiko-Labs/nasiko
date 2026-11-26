@@ -6,12 +6,13 @@
 //! mode that cannot be trusted must not widen what an agent may do.
 //!
 //! A session that never picked a mode keeps today's behaviour exactly (the agent's `hitl_enabled`
-//! flag decides), unless an administrator's ceiling is below what that behaviour amounts to.
+//! flag decides), unless an administrator's cap is below what that behaviour amounts to.
 //!
-//! `auto` is off by default (TECH-2026-019 §3): with no administrator cap, the ceiling is what the
-//! agent's own configuration already allows ([`legacy_level`]), so picking a mode can make a session
-//! stricter but never looser. An agent that makes a person approve every tool call stays at `ask`
-//! until an administrator raises its cap.
+//! `auto` is off by default (TECH-2026-019 §3): with no administrator cap, a pick is held to
+//! [`DEFAULT_PICK_CEILING`] and to what the agent's own configuration already allows
+//! ([`legacy_level`]), whichever is lower. A harness agent is its user's own, and so is its HITL
+//! flag, so the flag alone cannot keep `auto` off; only a superuser's cap can let it in. An agent
+//! that makes a person approve every tool call stays at `ask` until an administrator raises its cap.
 
 use nasiko_types::session_mode::{ModeSelection, SessionMode, ceiling_for};
 use serde::{Deserialize, Serialize};
@@ -58,12 +59,26 @@ impl ModeContext {
         }
     }
 
-    /// The highest mode a session on this agent may use: the administrator's cap, or with none the
-    /// level the agent's own configuration already allows, so `auto` is off by default.
+    /// The highest mode a session on this agent may be picked into: the administrator's cap, or
+    /// with none [`DEFAULT_PICK_CEILING`] held to the level the agent's own configuration already
+    /// allows, so `auto` is off by default.
     pub fn ceiling(&self) -> SessionMode {
+        ceiling_for(
+            self.max_session_mode,
+            DEFAULT_PICK_CEILING.min(legacy_level(self.hitl_enabled)),
+        )
+    }
+
+    /// What a session that never picked a mode is held to: only an administrator's cap. The default
+    /// pick ceiling is about what may be picked, and must not change a session that picked nothing.
+    fn unpicked_ceiling(&self) -> SessionMode {
         ceiling_for(self.max_session_mode, legacy_level(self.hitl_enabled))
     }
 }
+
+/// The highest mode a session may be picked into on an agent with no administrator cap: everything
+/// but `auto`, which an administrator has to allow (TECH-2026-019 §3).
+pub const DEFAULT_PICK_CEILING: SessionMode = SessionMode::AutoEdit;
 
 /// What a session's mode comes to for one turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,20 +104,20 @@ pub fn resolve(stored_pick: Option<&str>, context: &ModeContext) -> ResolvedMode
     let requested = read_pick(stored_pick, &mut warnings)
         .map(|pick| hold_agent_pick(pick, context, ceiling, &mut warnings));
     let legacy = legacy_level(context.hitl_enabled);
-    let base = match &requested {
-        Some(ModeSelection::Canonical(mode)) => *mode,
+    let (base, held_to) = match &requested {
+        Some(ModeSelection::Canonical(mode)) => (*mode, ceiling),
         // The gate holds an agent mode to the strictest reading of it, never the loosest.
-        Some(ModeSelection::Agent(id)) => context.map.gate_mode_of(id),
-        None => legacy,
+        Some(ModeSelection::Agent(id)) => (context.map.gate_mode_of(id), ceiling),
+        None => (legacy, context.unpicked_ceiling()),
     };
-    let effective = base.min(ceiling);
+    let effective = base.min(held_to);
     if effective < base {
         warnings.push(format!(
-            "this agent allows at most {ceiling}, so {base} runs as {effective}"
+            "this agent allows at most {held_to}, so {base} runs as {effective}"
         ));
     }
     ResolvedMode {
-        managed: requested.is_some() || ceiling < legacy,
+        managed: requested.is_some() || effective < legacy,
         requested,
         effective,
         ceiling,
@@ -413,7 +428,8 @@ mod tests {
     #[test]
     fn a_pick_is_enforced_as_picked_when_the_ceiling_allows_it() {
         for mode in SessionMode::ALL {
-            let resolved = resolve(Some(mode.as_str()), &context(false, None, claude()));
+            let allowed = context(false, Some(SessionMode::Auto), claude());
+            let resolved = resolve(Some(mode.as_str()), &allowed);
             assert!(resolved.managed);
             assert_eq!(resolved.effective, mode);
             assert!(resolved.warnings.is_empty());
@@ -440,7 +456,8 @@ mod tests {
 
     #[test]
     fn an_agent_mode_is_gated_as_the_strictest_mode_it_could_stand_for() {
-        let at = |pick: &str| resolve(Some(pick), &context(false, None, claude())).effective;
+        let allowed = context(false, Some(SessionMode::Auto), claude());
+        let at = |pick: &str| resolve(Some(pick), &allowed).effective;
         assert_eq!(at("agent:plan"), SessionMode::Plan);
         // `default` stands for both ask and auto_edit: the gate holds it to ask.
         assert_eq!(at("agent:default"), SessionMode::Ask);
@@ -474,8 +491,37 @@ mod tests {
         let held = resolve(Some("auto"), &hitl);
         assert_eq!(held.effective, SessionMode::Ask);
         assert!(!held.warnings.is_empty());
-        // An agent that never asked allows nothing more by a pick than it already does.
-        assert_eq!(context(false, None, claude()).ceiling(), SessionMode::Auto);
+    }
+
+    #[test]
+    fn with_no_cap_auto_is_off_even_on_an_agent_that_never_asks() {
+        // A harness agent's HITL flag is its owner's own toggle, so it cannot be what keeps auto off.
+        let own = context(false, None, claude());
+        assert_eq!(own.ceiling(), SessionMode::AutoEdit);
+        assert!(matches!(
+            validate_pick("auto", &own, &[]),
+            Err(ModeError::AboveCeiling {
+                ceiling: SessionMode::AutoEdit,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_pick(
+                "agent:bypassPermissions",
+                &own,
+                &["bypassPermissions".into()]
+            ),
+            Err(ModeError::AboveCeiling { .. })
+        ));
+        assert!(validate_pick("auto_edit", &own, &[]).is_ok());
+        // A stored `auto` is held down to auto_edit, and says so.
+        let held = resolve(Some("auto"), &own);
+        assert_eq!(held.effective, SessionMode::AutoEdit);
+        assert!(held.warnings[0].contains("at most auto_edit"));
+        // A session that never picked is untouched: the default is about picks only.
+        let unpicked = resolve(None, &own);
+        assert!(!unpicked.managed);
+        assert_eq!(unpicked.effective, SessionMode::Auto);
     }
 
     #[test]
@@ -519,7 +565,7 @@ mod tests {
     #[test]
     fn the_ask_posture_is_needed_for_hitl_or_any_managed_mode_below_auto() {
         let posture = |pick: Option<&str>, hitl: bool| {
-            let ctx = context(hitl, None, claude());
+            let ctx = context(hitl, Some(SessionMode::Auto), claude());
             needs_ask_posture(hitl, &resolve(pick, &ctx))
         };
         assert!(posture(None, true), "HITL already forced it");
@@ -564,7 +610,7 @@ mod tests {
     fn a_harness_nasiko_cannot_gate_accepts_only_auto() {
         let ungateable = ModeContext {
             gateable: false,
-            ..context(false, None, claude())
+            ..context(false, Some(SessionMode::Auto), claude())
         };
         for gated in ["plan", "ask", "auto_edit"] {
             assert_eq!(
@@ -574,6 +620,15 @@ mod tests {
             );
         }
         assert!(validate_pick("auto", &ungateable, &[]).is_ok());
+        // Without an administrator's cap even auto is above the default, so nothing can be picked.
+        let uncapped = ModeContext {
+            gateable: false,
+            ..context(false, None, claude())
+        };
+        assert!(matches!(
+            validate_pick("auto", &uncapped, &[]),
+            Err(ModeError::AboveCeiling { .. })
+        ));
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub struct AppState {
     pub genai_metrics: GenAiMetrics,
     /// Rate limit, concurrency cap and counters of the coding-agent ingest route.
     pub coding_agent_ingest: crate::coding_agent_ingest_guard::IngestGuard,
+    /// How many dashboard reads this server serves at once (`dashboard_limit`).
+    pub dashboard_limit: crate::dashboard_limit::DashboardLimit,
     pub config: Arc<Config>,
     pub routing_engine: Arc<dyn RoutingEngine>,
     /// In-process LLM router for the server's own platform-key calls (titles, planner,
@@ -563,9 +565,6 @@ impl AppState {
         // From here on, a rebuild on this replica also has every other replica rebuild.
         let invalidations = crate::invalidation::Invalidations::start(redis.clone());
         crate::mcp::search_sync::install(&mut mcp, db.clone(), &invalidations);
-        // And a connector whose server says its tools changed is re-synced, which rebuilds the
-        // index just wrapped above.
-        crate::mcp::list_changed::install(&mcp, config.mcp_list_changed_max_streams);
 
         let coding_agent_ingest = crate::coding_agent_ingest_guard::IngestGuard::new(
             &config.coding_agent_ingest,
@@ -590,6 +589,9 @@ impl AppState {
             flow_events,
             genai_metrics,
             coding_agent_ingest,
+            dashboard_limit: crate::dashboard_limit::DashboardLimit::new(
+                config.dashboard_max_concurrent,
+            ),
             config: Arc::new(config),
             routing_engine,
             llm_backend: routing_backend,
@@ -808,6 +810,7 @@ impl AppState {
             tokio::spawn(crate::agents::rehost::retry_until_drained(self.clone()));
         }
 
+        crate::sessions::readiness::log_at_boot(self);
         // One replica seeds at a time: a replica that starts while another is seeding (a rolling
         // update starts the new pod beside the old) skips it rather than register and deploy the
         // same agents alongside it.
@@ -819,7 +822,6 @@ impl AppState {
                 // the line above registers (its deploy may still be in progress;
                 // a step finds its agent's endpoint when it runs).
                 crate::seed_workflows::seed_workflows_if_configured(&state).await;
-                crate::seed::seed_harness_agents_if_enabled(&state).await;
                 crate::seed::seed_toolkits_if_configured(&state).await;
                 // After both: it pairs the seed agents' rows with the registered toolkits.
                 crate::seed::grant_toolkits_to_seed_agents(&state).await;
