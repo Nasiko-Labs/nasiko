@@ -691,6 +691,20 @@ flowchart LR
     E --> INV[Invalidate cached session/connection state for that user]
 ```
 
+### 9.8 Tool list changed upstream
+
+A server that changes its tools tells its clients with `notifications/tools/list_changed`. The gateway's calls are stateless POSTs, so it hears of that two ways: inline, on the event-stream body of a call's reply (acted on at once, for the calling user), and on the server-to-client `GET` stream, which the gateway keeps open for a user and connector after that user's own call to it succeeded (acted on for every user of the connector).
+
+```mermaid
+flowchart LR
+    N[tools/list_changed on a stream] --> D[Debounce per connector, 2 s]
+    D --> S[Re-sync the connector's catalog]
+    S --> E[Bump the connector's manifest epoch]
+    S --> I[Rebuild the search index, announced to other replicas]
+```
+
+The epoch is part of the manifest cache key (§11), so the next `tools/list` misses the cache and shows the new tool set at once instead of after `MCP_MANIFEST_TTL_SECONDS`, for every user and replica. Listeners re-resolve the user's credentials on every reconnect, back off exponentially, close after 30 minutes without a call to the connector, and are capped per replica by `MCP_LIST_CHANGED_MAX_STREAMS`. A backend with no stream (`405`) is not asked again for an hour. The catalog sync adds and updates tools; it does not delete a tool the server stopped listing.
+
 ---
 
 ## 10. Auth Types & Credential Injection
@@ -720,7 +734,7 @@ All caching lives in Redis, shared across every server replica (this is a horizo
 |---|---|---|
 | Permission context | keyed by (user, agent) | Any write to `mcp_agent_connector_access` for that pair |
 | Connector/session resolution | keyed by user | Any connect / disconnect / grant / revoke / webhook event for that user |
-| Merged tool manifest | keyed by (connector set fingerprint, permission hash) | Automatically — either component changing changes the key itself |
+| Merged tool manifest | keyed by (connector set fingerprint, permission hash, each connector's manifest epoch) | Automatically — any component changing changes the key itself; a `tools/list_changed` heard on a stream bumps the epoch (§9.8) |
 
 The permission hash is the mechanism that ties cache correctness to actual state: it's a deterministic digest of every active rule and disabled-connector flag for a (user, agent) pair. Any meaningful change recomputes to a different hash, which is itself the manifest cache's key component — there is no separate "please also remember to invalidate the manifest cache" step to forget.
 
@@ -834,8 +848,8 @@ so a list filtered for one mode, class override or trust setting is never served
 When a server's response stream carries `notifications/tools/list_changed` (ahead of the response,
 which is the first frame that is not a notification), the gateway re-reads that connector's catalog in
 the background, which keeps each tool's annotations and so its class, and drops the user's cached tool
-lists. The gateway holds no long-lived stream to upstream servers, so a change announced outside a
-call is picked up at the next catalog sync.
+lists. A change announced outside a call is heard on the server's own event stream, which the gateway
+keeps open for a user and connector after that user's own call to it succeeded (§9.8).
 
 Not built yet: "Allow for this turn" for MCP approvals, and handing a call's class to the tool event's
 `risk` (both wait on matching an ACP `other` call to its `(server, tool)`, open question 6 of
@@ -897,6 +911,7 @@ All settings are environment variables read by the single `Config` struct (`conf
 | `MCP_MANIFEST_TTL_SECONDS` | How long a merged tool list is cached | `300` |
 | `MCP_UPLOAD_MAX_BYTES` | Largest zip accepted by `POST /api/mcp/connectors/upload` | `52428800` (50 MiB) |
 | `MCP_GATEWAY_MAX_BODY_BYTES` | Body limit on `POST /api/mcp` and `POST /api/mcp/s/{token}` | `8388608` (8 MiB) |
+| `MCP_LIST_CHANGED_MAX_STREAMS` | Event streams one replica holds open to hear servers' `tools/list_changed`; `0` turns it off (a notice that rides a call's own response is still acted on) | `64` |
 | `MCP_TOOL_SEARCH_MODE` | Query-aware `tools/list`: `semantic`, `keyword` (BM25), or `none` (no search) | `semantic` |
 | `MCP_TOOL_SEARCH_TOOL_LIMIT` | Max tools a query-aware `tools/list` returns | `15` |
 | `MCP_TOOL_SEARCH_META_LIMIT` | Max tools the `nasiko_search_tools` meta-tool returns | `10` |
