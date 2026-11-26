@@ -215,6 +215,76 @@ async fn public_share_visible_to_everyone() {
 
 #[tokio::test]
 #[serial]
+async fn owner_cannot_change_what_an_admin_made_public() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let (owner_id, owner_uuid) = create_user(&server, &admin, "pub-edit-owner").await;
+    let cid = seed_connector(&server, owner_uuid, "pub-edit-tool").await;
+    let update = |who: &str, name: &str, body: Value| {
+        let req = server
+            .client
+            .patch(server.url(&format!("/api/mcp/connectors/{cid}")))
+            .json(&body);
+        if who == "admin" {
+            common::as_superuser(req, &admin, name)
+        } else {
+            common::as_member(req, &owner_id, name)
+        }
+    };
+
+    // Before it is public, the owner edits freely.
+    let res = update("owner", "pub-edit-owner", json!({"description": "first"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    common::as_superuser(
+        server
+            .client
+            .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+
+    // Once public, the owner may not swap the server or the card text.
+    for body in [
+        json!({"url": "https://other.example.com"}),
+        json!({"description": "changed after approval"}),
+        json!({"display_name": "Changed"}),
+        json!({"logo_url": "https://other.example.com/logo.png"}),
+    ] {
+        let res = update("owner", "pub-edit-owner", body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "owner edit {body} of a public connector");
+    }
+    // Resending the approved value, or changing anything else, is fine.
+    let res = update(
+        "owner",
+        "pub-edit-owner",
+        json!({"description": "first", "is_active": false}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    // An admin can still change it.
+    let res = update("admin", "admin", json!({"description": "admin edit"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
 async fn revoke_deletes_grantee_connection() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;

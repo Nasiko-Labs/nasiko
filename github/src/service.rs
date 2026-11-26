@@ -56,6 +56,15 @@ impl GitHubService {
         })
     }
 
+    /// The origin GitHub sends this server's browser back to (scheme, host and
+    /// port of its own `callback_url`): where a link that starts a flow in a
+    /// browser must point, so the binding cookie it sets rides the callback.
+    pub fn callback_origin(&self) -> Result<String> {
+        let url = reqwest::Url::parse(&self.cfg.callback_url)
+            .map_err(|e| Error::GitHubOAuth(format!("invalid callback_url: {e}")))?;
+        Ok(url.origin().ascii_serialization())
+    }
+
     // ── OAuth state ─────────────────────────────────────────────────────────
 
     /// Mint a tamper-proof OAuth `state` parameter.

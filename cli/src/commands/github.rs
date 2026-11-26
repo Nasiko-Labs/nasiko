@@ -100,12 +100,21 @@ pub fn repos() -> Result<()> {
 
 pub fn connect() -> Result<()> {
     let client = Client::from_active_cluster()?;
-    let resp: serde_json::Value = client.get_json("/github/login")?;
+    // A one-time link: it works in a browser signed in to Nasiko as you, for a
+    // few minutes.
+    let resp: serde_json::Value = client.get_json("/github/login-link")?;
     let url = resp
         .get("auth_url")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("no auth_url in response"))?;
-    println!("Open this URL in your browser to connect GitHub:\n\n  {url}\n");
+    let minutes = resp
+        .get("expires_in")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(5, |secs| secs.div_ceil(60));
+    println!(
+        "Open this link in a browser where you are signed in to Nasiko \
+         (it works once, for {minutes} minutes):\n\n  {url}\n"
+    );
     Ok(())
 }
 

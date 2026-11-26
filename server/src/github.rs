@@ -33,12 +33,14 @@ pub fn public_router() -> Router<AppState> {
         // can open GitHub consent in a new tab without holding a session token.
         .route("/api/auth/github/login-user", get(github_login_user))
         .route("/api/auth/github/status", get(github_login_configured))
+        .route(GITHUB_START_PATH, get(github_start))
 }
 
 /// Protected routes — served under /api/v1 with require_auth middleware.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/github/login", get(github_login))
+        .route("/github/login-link", get(github_login_link))
         .route("/auth/github/token", get(github_token))
         .route("/github/user", get(github_status))
         .route("/github/repositories", get(github_repos))
@@ -195,6 +197,49 @@ fn auth_url_response(url: String, nonce: &str, headers: &HeaderMap) -> axum::res
         .into_response()
 }
 
+/// Where a start link opens: it sets the binding cookie in whichever browser
+/// opens it, then continues to GitHub.
+const GITHUB_START_PATH: &str = "/api/auth/github/start";
+
+/// How long a start link stays usable. It is single-use too.
+const START_LINK_TTL_SECS: u64 = 300;
+
+fn start_link_key(code: &str) -> String {
+    format!(
+        "oauth:github:start:{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(code.as_bytes()))
+    )
+}
+
+/// Records a one-time start code for `user_id`.
+async fn issue_start_code(
+    redis: &nasiko_redis::SharedRedis,
+    user_id: &str,
+) -> redis::RedisResult<String> {
+    let code = new_browser_nonce();
+    let mut conn = redis.connection().await?;
+    let () = redis::cmd("SET")
+        .arg(start_link_key(&code))
+        .arg(user_id)
+        .arg("EX")
+        .arg(START_LINK_TTL_SECS)
+        .query_async(&mut conn)
+        .await?;
+    Ok(code)
+}
+
+/// The user a start code was issued for, consuming it.
+async fn take_start_code(
+    redis: &nasiko_redis::SharedRedis,
+    code: &str,
+) -> redis::RedisResult<Option<String>> {
+    let mut conn = redis.connection().await?;
+    redis::cmd("GETDEL")
+        .arg(start_link_key(code))
+        .query_async(&mut conn)
+        .await
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 /// `GET /api/github/login`
@@ -230,6 +275,116 @@ async fn github_login(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "failed to generate authorization URL"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `GET /api/github/login-link`
+///
+/// For a client that opens the consent page in a browser other than its own,
+/// such as the CLI: a one-time link to this server that, opened in a browser
+/// signed in as the caller, sets the binding cookie there and continues to
+/// GitHub. `/github/login`'s cookie would land on the client, not the browser.
+async fn github_login_link(State(state): State<AppState>, claims: Claims) -> impl IntoResponse {
+    let Some(svc) = state.github_svc.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": GITHUB_NOT_CONFIGURED})),
+        )
+            .into_response();
+    };
+    let origin = match svc.callback_origin() {
+        Ok(origin) => origin,
+        Err(e) => {
+            warn!(%e, "GitHub callback URL unusable for a start link");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to generate authorization URL"})),
+            )
+                .into_response();
+        }
+    };
+    match issue_start_code(&state.redis, &claims.sub).await {
+        Ok(code) => Json(serde_json::json!({
+            "auth_url": format!("{origin}{GITHUB_START_PATH}?code={code}"),
+            "expires_in": START_LINK_TTL_SECS,
+        }))
+        .into_response(),
+        Err(e) => {
+            warn!(user = %claims.sub, %e, "could not record a GitHub start link");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "could not start GitHub sign-in, please retry"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StartQuery {
+    code: String,
+}
+
+/// `GET /api/auth/github/start?code=…` (public)
+///
+/// Opens a start link from `/github/login-link`. The browser must be signed in
+/// to Nasiko as the user the link was issued to: otherwise someone could hand
+/// their link to another person, whose GitHub account would then be connected
+/// to theirs. The session cookie is `SameSite=Strict`, so it rides a link
+/// opened from a terminal or typed in, but not one followed from another site.
+async fn github_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<StartQuery>,
+) -> axum::response::Response {
+    let Some(svc) = state.github_svc.as_ref() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, GITHUB_NOT_CONFIGURED).into_response();
+    };
+    let user = match take_start_code(&state.redis, &query.code).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "this link has expired or was already used; run `nasiko github connect` again",
+            )
+                .into_response();
+        }
+        Err(e) => {
+            warn!(%e, "could not read a GitHub start link");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GitHub sign-in is temporarily unavailable, please retry",
+            )
+                .into_response();
+        }
+    };
+    let signed_in = crate::auth::middleware::validate_bearer(&state, &headers)
+        .await
+        .is_ok_and(|claims| claims.sub == user);
+    if !signed_in {
+        warn!(user = %user, "GitHub start link opened without that user's session — refusing");
+        return (
+            StatusCode::FORBIDDEN,
+            "sign in to Nasiko in this browser as the user who ran `nasiko github connect`, \
+             then run it again",
+        )
+            .into_response();
+    }
+    let (nonce, cookie) = new_oauth_binding(&headers);
+    match svc.authorization_url(&user, &nonce) {
+        Ok(url) => (
+            AppendHeaders([(header::SET_COOKIE, cookie)]),
+            Redirect::to(&url),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!(user = %user, %e, "failed to build GitHub authorization URL");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to generate authorization URL",
             )
                 .into_response()
         }

@@ -42,6 +42,40 @@ fn check_text_limits(display_name: Option<&str>, description: Option<&str>) -> R
     Ok(())
 }
 
+/// Whether an update changes what an admin reviewed when making a connector
+/// public: the server it points at, and the text users read on its card.
+fn changes_reviewed_fields(connector: &McpConnector, input: &UpdateConnectorInput) -> bool {
+    fn differs(new: Option<&String>, old: Option<&String>) -> bool {
+        new.is_some_and(|n| Some(n) != old)
+    }
+    differs(input.url.as_ref(), connector.url.as_ref())
+        || differs(input.description.as_ref(), connector.description.as_ref())
+        || differs(input.display_name.as_ref(), connector.display_name.as_ref())
+        || differs(input.logo_url.as_ref(), connector.logo_url.as_ref())
+}
+
+/// Longest tool description passed on from a third-party server. Tool
+/// descriptions are the text that reaches the model, written by whoever runs
+/// the server, so they are bounded like its `instructions`.
+pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 4 * 1024;
+
+/// `text` cut to at most `max` bytes, at a char boundary.
+fn truncate_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// A tool description bounded to [`MAX_TOOL_DESCRIPTION_BYTES`].
+pub fn cap_tool_description(description: &str) -> &str {
+    truncate_bytes(description, MAX_TOOL_DESCRIPTION_BYTES)
+}
+
 /// Cut a description the server or a model wrote to the same limit, so a
 /// fallback cannot carry more than a caller could have typed.
 fn bounded_description(description: Option<String>) -> Option<String> {
@@ -157,10 +191,7 @@ fn cap_instructions(instructions: String) -> String {
     if instructions.len() <= MAX_INSTRUCTIONS_BYTES {
         return instructions;
     }
-    let mut end = MAX_INSTRUCTIONS_BYTES;
-    while !instructions.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = truncate_bytes(&instructions, MAX_INSTRUCTIONS_BYTES).len();
     tracing::warn!(
         original_bytes = instructions.len(),
         capped_bytes = end,
@@ -607,6 +638,19 @@ pub async fn update_connector(
     if !is_admin && connector.owner_id != Some(caller) {
         return Err(McpError::Forbidden(
             "this connector does not belong to you".into(),
+        ));
+    }
+    // An admin approved a public connector's server and card text for every
+    // user. The owner may not swap them afterwards: an admin can, or the owner
+    // can stop sharing it publicly first.
+    if !is_admin
+        && changes_reviewed_fields(&connector, &input)
+        && repo::is_public_connector(&state.db, id).await?
+    {
+        return Err(McpError::Forbidden(
+            "this connector is shared with everyone: ask an admin to change its URL, name, \
+             description or logo, or stop sharing it publicly first"
+                .into(),
         ));
     }
 

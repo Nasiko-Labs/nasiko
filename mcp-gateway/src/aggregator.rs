@@ -118,6 +118,7 @@ pub async fn aggregate_tools(
             // trusts implicitly.
             if !server.system {
                 obj.insert("name".to_string(), json!(format!("{prefix}__{original}")));
+                bound_description(obj);
             }
             merged.push(tool);
         }
@@ -132,6 +133,18 @@ pub async fn aggregate_tools(
     .await;
     tracing::info!(%user_id, tool_count = merged.len(), backends = active.len(), perms_hash = %access.hash(), "manifest built");
     Ok(merged)
+}
+
+/// A third-party tool's description, cut to
+/// [`crate::connectors::MAX_TOOL_DESCRIPTION_BYTES`]: the server's owner writes
+/// it, and it reaches the model as part of the tool list.
+fn bound_description(tool: &mut serde_json::Map<String, Value>) {
+    if let Some(Value::String(d)) = tool.get_mut("description") {
+        let capped = crate::connectors::cap_tool_description(d);
+        if capped.len() < d.len() {
+            *d = capped.to_string();
+        }
+    }
 }
 
 /// Whether a Composio-listed tool may be shown to a restricted user. Meta-tools
@@ -188,12 +201,7 @@ fn manifest_key(
 
     let raw = serde_json::to_string(&(backends, toolkits)).unwrap_or_default();
     let fp = sha256_hex16(raw.as_bytes());
-    format!("{}{fp}:{perms_hash}", manifest_prefix(user_id))
-}
-
-/// The start of every cached tool list of `user_id`, to drop them all at once.
-pub(crate) fn manifest_prefix(user_id: Uuid) -> String {
-    format!("mcp:manifest:{user_id}:")
+    format!("mcp:manifest:{user_id}:{fp}:{perms_hash}")
 }
 
 /// Stable hash of a backend's injected headers (the credential lives here). Keys

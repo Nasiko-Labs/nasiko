@@ -29,6 +29,28 @@ pub fn is_private_ip(addr: IpAddr) -> bool {
     }
 }
 
+/// Whether a request made on a customer's behalf must never reach `ip`: the
+/// [`is_private_ip`] ranges, plus `0.0.0.0/8`, benchmarking (`198.18.0.0/15`),
+/// broadcast, multicast, the unspecified address, IPv6 link-local, and an
+/// IPv4-mapped IPv6 address judged as the IPv4 it carries.
+pub fn is_never_public_ip(ip: IpAddr) -> bool {
+    if is_private_ip(ip) || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_broadcast() || a == 0 || (a == 198 && (b & 0xfe) == 18)
+        }
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_never_public_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
 /// Whether a host (optionally `host:port`) is a loopback name or a literal
 /// private address.
 ///
@@ -98,6 +120,37 @@ fn strip_port(host: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::is_never_public_ip;
+
+    #[test]
+    fn never_public_covers_every_internal_and_reserved_range() {
+        for blocked in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "198.18.0.1",
+            "198.19.255.254",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(is_never_public_ip(blocked.parse().unwrap()), "{blocked}");
+        }
+        for public in ["8.8.8.8", "1.1.1.1", "198.20.0.1", "2606:4700:4700::1111"] {
+            assert!(!is_never_public_ip(public.parse().unwrap()), "{public}");
+        }
+    }
+
     use super::*;
 
     #[test]
