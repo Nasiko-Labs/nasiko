@@ -188,6 +188,123 @@ async fn pair(
     (device_id, token)
 }
 
+/// The confirming session sees what a code would pair before it pairs it, and looking binds nothing.
+#[tokio::test]
+#[serial]
+async fn a_code_can_be_previewed_before_it_is_confirmed() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-user-preview").await;
+    let start = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({
+            "platform": "android",
+            "name": "Pixel 9",
+            "pubkey_spki": spki_b64(&phone_key(8)),
+            "biometrics_enrolled": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 201);
+    let start = start.json::<Value>().await.unwrap();
+    let code = start["code"].as_str().unwrap().to_owned();
+    let pairing_id = start["pairing_id"].as_str().unwrap().to_owned();
+    let preview = |code: String| {
+        common::as_member(
+            server.client.post(server.url("/api/devices/pair/preview")),
+            &user.to_string(),
+            "mobile-user-preview",
+        )
+        .json(&json!({ "code": code }))
+        .send()
+    };
+
+    // Unauthenticated: the preview is the session's half, like confirm.
+    let anonymous = server
+        .client
+        .post(server.url("/api/devices/pair/preview"))
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    let seen = preview(format!("{}-{}", code[..4].to_lowercase(), &code[4..]))
+        .await
+        .unwrap();
+    assert_eq!(seen.status(), 200, "{}", seen.text().await.unwrap());
+    let seen = seen.json::<Value>().await.unwrap();
+    assert_eq!(seen["name"], "Pixel 9");
+    assert_eq!(seen["platform"], "android");
+    assert_eq!(seen["biometrics_enrolled"], true);
+    assert!(seen["expires_in"].as_i64().unwrap() > 0);
+
+    // Looking changed nothing: the phone is still waiting, and the user has no device.
+    let poll = server
+        .client
+        .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.json::<Value>().await.unwrap()["status"], "pending");
+    let devices: i64 = sqlx::query_scalar("SELECT count(*) FROM user_devices WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(devices, 0);
+
+    assert_eq!(preview("ZZZZZZZZ".to_owned()).await.unwrap().status(), 404);
+
+    let confirm = common::as_member(
+        server.client.post(server.url("/api/devices/pair/confirm")),
+        &user.to_string(),
+        "mobile-user-preview",
+    )
+    .json(&json!({ "code": code }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(confirm.status(), 200);
+    assert_eq!(preview(code).await.unwrap().status(), 409);
+}
+
+/// A phone waits for a person to confirm on another device, polling as it waits. A minute of polls
+/// at more than the app's rate (one every 3 s) must not be refused: polls once shared the 30-a-minute
+/// window that guards `pair/start`, so a waiting phone locked itself, and every other phone, out.
+#[tokio::test]
+#[serial]
+async fn a_waiting_phone_can_keep_polling() {
+    let server = common::TestServer::start().await;
+    let start = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({
+            "platform": "ios",
+            "name": "Waiting iPhone",
+            "pubkey_spki": spki_b64(&phone_key(7)),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 201);
+    let pairing_id = start.json::<Value>().await.unwrap()["pairing_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for poll in 1..=40 {
+        let res = server
+            .client
+            .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "poll {poll} was refused");
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn pairing_issues_a_device_bound_session_that_is_bearer_only() {

@@ -30,23 +30,34 @@ use crate::auth::Claims;
 use crate::rate_limit::RateLimiter;
 use crate::state::AppState;
 
-/// Unauthenticated: the phone's half of pairing. Mounted under the login
-/// limiter, since a start mints a code and a poll is a lookup anyone can make
-/// with a guessed id.
-pub fn public_router(limiter: RateLimiter) -> Router<AppState> {
-    Router::new()
+/// Unauthenticated: the phone's half of pairing, under two global windows.
+///
+/// A start mints a code, so it keeps a tight budget. A poll is a lookup by an
+/// unguessable id that every waiting phone repeats until a person confirms on
+/// another device (up to the pairing TTL), so it has a budget of its own: on a
+/// shared one, a single waiting phone used the whole window and was then
+/// refused, and took every other phone's pairing down with it.
+pub fn public_router(start_limiter: RateLimiter, poll_limiter: RateLimiter) -> Router<AppState> {
+    let start = Router::new()
         .route("/api/devices/pair/start", post(pair_start))
+        .layer(axum::middleware::from_fn_with_state(
+            start_limiter,
+            crate::rate_limit::limit_globally,
+        ));
+    let poll = Router::new()
         .route("/api/devices/pair/{pairing_id}", get(pair_poll))
         .layer(axum::middleware::from_fn_with_state(
-            limiter,
+            poll_limiter,
             crate::rate_limit::limit_globally,
-        ))
+        ));
+    start.merge(poll)
 }
 
 /// Behind `require_auth`: the session's half of pairing, and the device's own
 /// management calls.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/devices/pair/preview", post(pair_preview))
         .route("/devices/pair/confirm", post(pair_confirm))
         .route("/devices", get(list_devices))
         .route("/devices/{device_id}", delete(revoke_device))
@@ -261,6 +272,62 @@ async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) 
         "user": { "sub": identity.user_id, "username": identity.username },
         "token": token,
         "expires_in": ttl_secs,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PairPreviewRequest {
+    code: String,
+}
+
+/// What a code would pair, without pairing it: the phone's own description of
+/// itself and how long the code still lives. The confirming session shows this
+/// before it binds anything, so a person approving a code someone sent them
+/// sees a phone that is not theirs (the device-code phishing a one-step
+/// confirm invites). Same refusals as `pair_confirm`, and nothing is written.
+async fn pair_preview(
+    State(state): State<AppState>,
+    claims: Claims,
+    Json(req): Json<PairPreviewRequest>,
+) -> Response {
+    if claims.device_id.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            "confirm a pairing from a signed-in browser or desktop session",
+        )
+            .into_response();
+    }
+    let row: Option<PairingRow> = match sqlx::query_as(
+        "SELECT id, device_draft, confirmed_user, device_id, expires_at
+           FROM device_pairings WHERE code_hash = $1",
+    )
+    .bind(code_hash(&req.code))
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("pair_preview: lookup", e),
+    };
+    let Some(row) = row else {
+        return (StatusCode::NOT_FOUND, "no pairing with that code").into_response();
+    };
+    let remaining = row.expires_at - Utc::now();
+    if remaining <= chrono::Duration::zero() {
+        return (StatusCode::GONE, "pairing expired").into_response();
+    }
+    if row.confirmed_user.is_some() {
+        return (StatusCode::CONFLICT, "this code was already confirmed").into_response();
+    }
+    let draft: DeviceDraft = match serde_json::from_value(row.device_draft) {
+        Ok(d) => d,
+        Err(e) => return internal_error("pair_preview: draft", e),
+    };
+    Json(json!({
+        "name": draft.name,
+        "platform": draft.platform,
+        "biometrics_enrolled": draft.biometrics_enrolled,
+        "expires_in": remaining.num_seconds(),
     }))
     .into_response()
 }

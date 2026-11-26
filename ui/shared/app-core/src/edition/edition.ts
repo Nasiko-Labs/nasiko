@@ -131,9 +131,11 @@ export interface PersonalSettingsLink {
   to: string
   /**
    * Its nav group: Security (after Secrets) when absent. Workspace puts it after the admin's sections, and shows the
-   * group to a member for it (MT: the Free plan's admin-only Registry and MCP toolkits, which say so).
+   * group to a member for it (MT: the Free plan's admin-only Registry and MCP toolkits, which say so). Account puts
+   * it in Account settings instead (the account menu's), after Password: the layer's route is then under `/account/`
+   * and renders `SettingsLayout account` (EE: Devices).
    */
-  group?: 'workspace' | 'security'
+  group?: 'workspace' | 'security' | 'account'
   /** The layer's own check that the page exists on this server; the link is listed once it answers true. */
   available?: (userId: string) => SlotQuery<boolean>
 }
