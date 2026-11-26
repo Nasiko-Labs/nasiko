@@ -19,13 +19,19 @@ use nasiko_runtime::{SandboxState, SandboxTransport};
 use super::handshake::{control_http, control_url, sanitize_routing, upgrade_headers};
 use super::identity::shim_token;
 use super::model::SessionRow;
-use crate::coding::files::{FileRead, GitDiff, SessionFiles};
+use crate::coding::files::{
+    FileRead, GitDiff, SessionCommands, SessionFiles, TerminalExit, TerminalOutput, TerminalSpec,
+};
 use crate::state::AppState;
 
 /// How long a file read may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a git diff may take; the shim gives each git command 10 s.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long a write or a terminal call may take.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one terminal wait may take; the shim holds each for 20 s.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct ShimFiles {
     http: reqwest::Client,
@@ -78,6 +84,180 @@ impl ShimFiles {
                 None
             }
         }
+    }
+}
+
+impl ShimFiles {
+    /// `POST /control/<path>` for a write or a terminal call: the JSON answered (`None` for an
+    /// empty success), or why it failed, in words the agent can read.
+    async fn command(
+        &self,
+        path: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        let url = control_url(&self.ws_url, path).ok_or("the sandbox has no control address")?;
+        let mut request = self.http.post(url).timeout(timeout).json(&body);
+        for (name, value) in upgrade_headers(&self.routing, &self.bearer) {
+            request = request.header(name, value);
+        }
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| format!("the sandbox could not be reached: {e}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        if status.is_success() {
+            return resp
+                .json()
+                .await
+                .map(Some)
+                .map_err(|e| format!("the sandbox answered badly: {e}"));
+        }
+        let detail = resp.text().await.unwrap_or_default();
+        Err(match status {
+            reqwest::StatusCode::NOT_FOUND if detail.is_empty() => "no such terminal".to_owned(),
+            _ if detail.is_empty() => format!("the sandbox refused it ({status})"),
+            _ => detail,
+        })
+    }
+}
+
+impl SessionCommands for ShimFiles {
+    fn write<'a>(&'a self, path: &'a str, content: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let body = json!({ "path": path, "content": content });
+            self.command("write-file", body, COMMAND_TIMEOUT)
+                .await
+                .map(drop)
+        })
+    }
+
+    fn create_terminal<'a>(
+        &'a self,
+        spec: &'a TerminalSpec,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let env: Vec<Value> = spec
+                .env
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            let body = json!({
+                "command": spec.command,
+                "args": spec.args,
+                "env": env,
+                "cwd": spec.cwd,
+                "output_byte_limit": spec.output_byte_limit,
+            });
+            let answer = self
+                .command("terminal/create", body, COMMAND_TIMEOUT)
+                .await?
+                .unwrap_or_default();
+            answer
+                .get("terminal_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| "the sandbox gave no terminal id".to_owned())
+        })
+    }
+
+    fn terminal_output<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<TerminalOutput, String>> {
+        Box::pin(async move {
+            let answer = self
+                .command(
+                    "terminal/output",
+                    json!({ "terminal_id": id }),
+                    COMMAND_TIMEOUT,
+                )
+                .await?
+                .unwrap_or_default();
+            Ok(terminal_output(&answer))
+        })
+    }
+
+    fn wait_terminal<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<TerminalExit>, String>> {
+        Box::pin(async move {
+            let answer = self
+                .command("terminal/wait", json!({ "terminal_id": id }), WAIT_TIMEOUT)
+                .await?
+                .unwrap_or_default();
+            let exited = answer.get("exited").and_then(Value::as_bool) == Some(true);
+            Ok(exited.then(|| terminal_exit(&answer)))
+        })
+    }
+
+    fn kill_terminal<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.command(
+                "terminal/kill",
+                json!({ "terminal_id": id }),
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .map(drop)
+        })
+    }
+
+    fn release_terminal<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.command(
+                "terminal/release",
+                json!({ "terminal_id": id }),
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .map(drop)
+        })
+    }
+}
+
+/// `/control/terminal/output`'s answer.
+fn terminal_output(answer: &Value) -> TerminalOutput {
+    TerminalOutput {
+        output: answer
+            .get("output")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        truncated: answer
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        stderr_lines: answer
+            .get("stderr_lines")
+            .and_then(Value::as_array)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .filter_map(|n| usize::try_from(n).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        exit: answer
+            .get("exit_status")
+            .filter(|e| e.is_object())
+            .map(terminal_exit),
+    }
+}
+
+/// An exit status as the shim writes it: `{exit_code, signal}`.
+fn terminal_exit(answer: &Value) -> TerminalExit {
+    TerminalExit {
+        exit_code: answer
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|c| i32::try_from(c).ok()),
+        signal: answer
+            .get("signal")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 
@@ -197,6 +377,30 @@ mod tests {
         );
         assert_eq!(git_diff(&json!({"state": "no_repo"})), GitDiff::NoRepo);
         assert_eq!(git_diff(&json!({})), GitDiff::Unavailable);
+    }
+
+    #[test]
+    fn the_shims_terminal_answers_are_read() {
+        let out = terminal_output(&json!({
+            "output": "a\nerr", "truncated": false, "stderr_lines": [2],
+            "exit_status": {"exit_code": 1, "signal": null}
+        }));
+        assert_eq!(out.output, "a\nerr");
+        assert_eq!(out.stderr_lines, [2]);
+        assert_eq!(
+            out.exit,
+            Some(TerminalExit {
+                exit_code: Some(1),
+                signal: None
+            })
+        );
+        let running = terminal_output(
+            &json!({"output": "", "truncated": false, "stderr_lines": [], "exit_status": null}),
+        );
+        assert_eq!(running.exit, None);
+        let killed =
+            terminal_exit(&json!({"exited": true, "exit_code": null, "signal": "SIGKILL"}));
+        assert_eq!(killed.signal.as_deref(), Some("SIGKILL"));
     }
 
     #[tokio::test]

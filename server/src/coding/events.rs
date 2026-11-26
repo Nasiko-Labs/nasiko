@@ -128,6 +128,9 @@ pub struct ToolEvent {
     /// How risky the call is, judged from `args`; sent with every new `args`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk: Option<Risk>,
+    /// Who decided the call could run, and whether Nasiko could actually stop it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<Authorization>,
     /// What the call produced, from the agent's ACP content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<Block>>,
@@ -221,11 +224,10 @@ pub enum Block {
     Diff {
         files: Vec<FileDiff>,
     },
-    /// A terminal the agent embedded. Its output and exit status need Nasiko to run the
-    /// terminal; until then only the id is known.
-    Terminal {
-        terminal_id: String,
-    },
+    /// A terminal the agent embedded: its command, and its output and exit status once Nasiko
+    /// knows them (it ran the command, or the agent streamed it). A later `tool` event may carry
+    /// the same terminal again; it replaces the block with the same `terminal_id`.
+    Terminal(TerminalBlock),
     /// The call's raw output, sent only when nothing else shows what it returned; or, with no
     /// output, why no diff could be shown.
     Raw {
@@ -234,6 +236,102 @@ pub enum Block {
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+}
+
+/// A command's block (TECH-2026-019 §7 `terminal`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TerminalBlock {
+    pub terminal_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// One stream, in the order written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The signal that stopped it; a killed process has no exit code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// `output` lost its beginning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// The 1-based lines of `output` that came from stderr, when the source could tell.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stderr_lines: Vec<usize>,
+}
+
+/// Most output a terminal block carries, in bytes; the rest is cut from the front.
+const TERMINAL_CAP: usize = 64 * 1024;
+
+impl TerminalBlock {
+    pub fn new(terminal_id: impl Into<String>) -> Self {
+        Self {
+            terminal_id: terminal_id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Take what `newer` knows over what this block knew.
+    fn merge(&mut self, newer: &TerminalBlock) {
+        fn over<T: Clone>(old: &mut Option<T>, new: &Option<T>) {
+            if new.is_some() {
+                old.clone_from(new);
+            }
+        }
+        over(&mut self.command, &newer.command);
+        over(&mut self.cwd, &newer.cwd);
+        over(&mut self.exit_code, &newer.exit_code);
+        over(&mut self.signal, &newer.signal);
+        if newer.output.is_some() {
+            self.output.clone_from(&newer.output);
+            self.stderr_lines.clone_from(&newer.stderr_lines);
+            self.truncated = newer.truncated;
+        }
+        self.cap();
+    }
+
+    /// Output streamed in pieces (Codex's `_meta.terminal_output`).
+    fn append(&mut self, data: &str) {
+        self.output.get_or_insert_with(String::new).push_str(data);
+        self.cap();
+    }
+
+    fn cap(&mut self) {
+        let Some(output) = self.output.as_mut() else {
+            return;
+        };
+        if output.len() <= TERMINAL_CAP {
+            return;
+        }
+        let mut cut = output.len() - TERMINAL_CAP;
+        while !output.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let dropped_lines = output[..cut].matches('\n').count();
+        output.drain(..cut);
+        self.truncated = Some(true);
+        self.stderr_lines = self
+            .stderr_lines
+            .iter()
+            .filter_map(|line| line.checked_sub(dropped_lines).filter(|l| *l > 0))
+            .collect();
+    }
+}
+
+/// Who decided a tool call could run, and whether Nasiko could stop it had the answer been no
+/// (`enforced`): true only where Nasiko does the work itself, as for files and commands an agent
+/// asks it to handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Authorization {
+    /// `allow` or `deny`.
+    pub decision: &'static str,
+    /// The session's mode the decision followed.
+    pub mode: String,
+    /// `mode_gate`.
+    pub decided_by: &'static str,
+    pub enforced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -378,6 +476,7 @@ struct ToolRecord {
     raw_output: Option<serde_json::Value>,
     /// Whether git's diff of the call has been asked for: once per call.
     git_asked: bool,
+    authorization: Option<Authorization>,
 }
 
 /// Builds a turn's events in order, numbering them and keeping one record per tool call.
@@ -393,6 +492,17 @@ pub struct EventStream {
     work: Vec<FileWork>,
     /// The "Changes" panel: each file the turn's edits left differing from `HEAD`, by git's path.
     changes: std::collections::BTreeMap<String, FileDiff>,
+    /// What is known of each terminal, whether or not a tool call shows it yet.
+    terminals: HashMap<String, KnownTerminal>,
+    /// Tool ids in the order they first appeared, newest last.
+    order: Vec<String>,
+}
+
+/// A terminal as far as the stream knows it.
+#[derive(Debug, Clone, Default)]
+struct KnownTerminal {
+    block: TerminalBlock,
+    authorization: Option<Authorization>,
 }
 
 impl EventStream {
@@ -406,7 +516,68 @@ impl EventStream {
             tail: String::new(),
             work: Vec::new(),
             changes: std::collections::BTreeMap::new(),
+            terminals: HashMap::new(),
+            order: Vec::new(),
         }
+    }
+
+    /// What Nasiko learned of a terminal it runs for the agent: its command, output or exit, and
+    /// the decision that let it run. Shown on the tool call that embeds the terminal, now or once
+    /// one does.
+    pub fn terminal(
+        &mut self,
+        block: TerminalBlock,
+        authorization: Option<Authorization>,
+    ) -> Option<Event> {
+        let known = self
+            .terminals
+            .entry(block.terminal_id.clone())
+            .or_insert_with(|| KnownTerminal {
+                block: TerminalBlock::new(block.terminal_id.clone()),
+                authorization: None,
+            });
+        known.block.merge(&block);
+        if authorization.is_some() {
+            known.authorization = authorization;
+        }
+        let known = known.clone();
+        let tool_id = self
+            .order
+            .iter()
+            .rev()
+            .find(|id| {
+                self.tools
+                    .get(*id)
+                    .is_some_and(|r| shows_terminal(r, &known.block.terminal_id))
+            })?
+            .clone();
+        let record = self.tools.get_mut(&tool_id)?;
+        let mut tool = ToolEvent::default_for(&tool_id);
+        if let Some(block) = replace_terminal(record, &known.block) {
+            tool.blocks = Some(vec![block]);
+        }
+        tool.authorization = changed_authorization(record, known.authorization);
+        (tool != ToolEvent::default_for(&tool_id)).then(|| self.tool_event(tool))
+    }
+
+    /// Nasiko decided a write the agent asked it to make (ACP `fs/write_text_file`): the decision
+    /// goes on the unfinished tool call that names the file, if one does.
+    pub fn enforced(&mut self, path: &str, authorization: Authorization) -> Option<Event> {
+        let tool_id = self
+            .order
+            .iter()
+            .rev()
+            .find(|id| {
+                self.tools.get(*id).is_some_and(|r| {
+                    !r.status.is_some_and(ToolStatus::is_terminal)
+                        && touched(r).iter().any(|p| same_path(p, path))
+                })
+            })?
+            .clone();
+        let record = self.tools.get_mut(&tool_id)?;
+        let mut tool = ToolEvent::default_for(&tool_id);
+        tool.authorization = changed_authorization(record, Some(authorization));
+        tool.authorization.is_some().then(|| self.tool_event(tool))
     }
 
     fn event(&mut self, body: EventBody) -> Event {
@@ -727,6 +898,12 @@ impl EventStream {
         let now = Utc::now();
         let agent = self.agent.clone();
         let mut queued = Vec::new();
+        if !self.tools.contains_key(&tool_id) {
+            self.order.push(tool_id.clone());
+        }
+        // Codex streams a command's output in `_meta`; that is the terminal's, not the call's input.
+        let (meta, streamed) = split_terminal_meta(fields.meta);
+        let streamed_ids = absorb_terminal_meta(&mut self.terminals, streamed);
         let record = self.tools.entry(tool_id.clone()).or_default();
         let mut tool = ToolEvent::default_for(&tool_id);
         tool.tool_name = changed(&mut record.name, fields.name);
@@ -746,8 +923,8 @@ impl EventStream {
             record.raw_input = fields.raw_input;
             inputs_changed = true;
         }
-        if fields.meta.is_some() && record.meta != fields.meta {
-            record.meta = fields.meta;
+        if meta.is_some() && record.meta != meta {
+            record.meta = meta;
             inputs_changed = true;
         }
         // The agent's first diffs, before the call runs, are its proposal and go in `args`. A
@@ -846,16 +1023,51 @@ impl EventStream {
             record.raw_output = fields.raw_output;
         }
 
+        let command = match record.sent_args.as_ref() {
+            Some(ArgsView::Command(view)) => Some((view.cmd.clone(), view.cwd.clone())),
+            _ => None,
+        };
+        let mut authorization = None;
         let mut new_blocks: Vec<Block> = fields
             .content
             .into_iter()
             .flatten()
             .filter_map(block_of)
+            .map(|block| match block {
+                // A terminal is shown with whatever is already known of it.
+                Block::Terminal(mut terminal) => {
+                    if let Some(known) = self.terminals.get(&terminal.terminal_id) {
+                        terminal.merge(&known.block);
+                        if authorization.is_none() {
+                            authorization.clone_from(&known.authorization);
+                        }
+                    }
+                    if terminal.command.is_none()
+                        && let Some((cmd, cwd)) = &command
+                    {
+                        terminal.command = Some(cmd.clone());
+                        terminal.cwd = terminal.cwd.take().or_else(|| cwd.clone());
+                    }
+                    Block::Terminal(terminal)
+                }
+                other => other,
+            })
             .chain((!applied.is_empty()).then(|| Block::Diff {
                 files: applied.iter().map(args::acp_file).collect(),
             }))
             .filter(|b| !record.sent_blocks.contains(b))
             .collect();
+        // Terminals already on the call whose streamed output moved on.
+        let mut replaced = Vec::new();
+        for id in &streamed_ids {
+            if let Some(known) = self.terminals.get(id) {
+                if authorization.is_none() {
+                    authorization.clone_from(&known.authorization);
+                }
+                replaced.extend(replace_terminal(record, &known.block));
+            }
+        }
+        tool.authorization = changed_authorization(record, authorization);
         let finished = tool.status.is_some_and(ToolStatus::is_terminal);
         if finished
             && new_blocks.is_empty()
@@ -869,6 +1081,9 @@ impl EventStream {
         }
         if !new_blocks.is_empty() {
             record.sent_blocks.extend(new_blocks.iter().cloned());
+        }
+        new_blocks.extend(replaced);
+        if !new_blocks.is_empty() {
             tool.blocks = Some(new_blocks);
         }
         self.work.extend(queued);
@@ -938,6 +1153,106 @@ fn same_change(shown: &[FileDiff], applied: &[FileDiff]) -> bool {
 
 /// Whether two names of a file are the same file. Git names paths from the workspace root, a
 /// view may name them absolutely, so a path matches one it ends.
+/// Whether the call shows the terminal `id`.
+fn shows_terminal(record: &ToolRecord, id: &str) -> bool {
+    record
+        .sent_blocks
+        .iter()
+        .any(|b| matches!(b, Block::Terminal(t) if t.terminal_id == id))
+}
+
+/// Put `block` in place of the call's block for the same terminal; the block, when it changed.
+fn replace_terminal(record: &mut ToolRecord, block: &TerminalBlock) -> Option<Block> {
+    let slot = record
+        .sent_blocks
+        .iter_mut()
+        .find(|b| matches!(b, Block::Terminal(t) if t.terminal_id == block.terminal_id))?;
+    let new = Block::Terminal(block.clone());
+    if *slot == new {
+        return None;
+    }
+    *slot = new.clone();
+    Some(new)
+}
+
+/// `authorization`, when it is news for the call.
+fn changed_authorization(
+    record: &mut ToolRecord,
+    authorization: Option<Authorization>,
+) -> Option<Authorization> {
+    let authorization = authorization?;
+    if record.authorization.as_ref() == Some(&authorization) {
+        return None;
+    }
+    record.authorization = Some(authorization.clone());
+    Some(authorization)
+}
+
+/// The keys of Codex's `_meta` that carry a command's output rather than the call's input.
+const TERMINAL_META_KEYS: [&str; 3] = ["terminal_info", "terminal_output", "terminal_exit"];
+
+/// `meta` without Codex's terminal keys, and those keys apart.
+fn split_terminal_meta(
+    meta: Option<serde_json::Value>,
+) -> (Option<serde_json::Value>, Vec<(String, serde_json::Value)>) {
+    let Some(serde_json::Value::Object(mut map)) = meta else {
+        return (meta, Vec::new());
+    };
+    let streamed: Vec<(String, serde_json::Value)> = TERMINAL_META_KEYS
+        .iter()
+        .filter_map(|key| map.remove(*key).map(|v| ((*key).to_owned(), v)))
+        .collect();
+    let rest = (!map.is_empty()).then_some(serde_json::Value::Object(map));
+    (rest, streamed)
+}
+
+/// Fold Codex's streamed terminal keys into what is known of each terminal; the terminals that
+/// changed.
+fn absorb_terminal_meta(
+    terminals: &mut HashMap<String, KnownTerminal>,
+    streamed: Vec<(String, serde_json::Value)>,
+) -> Vec<String> {
+    let mut touched = Vec::new();
+    for (key, value) in streamed {
+        let Some(id) = value.get("terminal_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let block = &mut terminals
+            .entry(id.to_owned())
+            .or_insert_with(|| KnownTerminal {
+                block: TerminalBlock::new(id),
+                authorization: None,
+            })
+            .block;
+        match key.as_str() {
+            "terminal_info" => {
+                if let Some(cwd) = value.get("cwd").and_then(|v| v.as_str()) {
+                    block.cwd = Some(cwd.to_owned());
+                }
+            }
+            "terminal_output" => {
+                if let Some(data) = value.get("data").and_then(|v| v.as_str()) {
+                    block.append(data);
+                }
+            }
+            _ => {
+                block.exit_code = value
+                    .get("exit_code")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|c| i32::try_from(c).ok());
+                block.signal = value
+                    .get("signal")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+            }
+        }
+        if !touched.iter().any(|t| t == id) {
+            touched.push(id.to_owned());
+        }
+    }
+    touched
+}
+
 fn same_path(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
 }
@@ -1001,9 +1316,9 @@ pub(crate) fn block_of(content: &ToolCallContent) -> Option<Block> {
     match content {
         // A diff is the call's proposal (`args`) or its applied change; see `EventStream::apply`.
         ToolCallContent::Diff(_) => None,
-        ToolCallContent::Terminal(t) => Some(Block::Terminal {
-            terminal_id: t.terminal_id.0.to_string(),
-        }),
+        ToolCallContent::Terminal(t) => Some(Block::Terminal(TerminalBlock::new(
+            t.terminal_id.0.to_string(),
+        ))),
         ToolCallContent::Content(c) => content_block(&c.content),
         _ => None,
     }
@@ -1607,5 +1922,116 @@ mod tests {
             .collect();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["event"], "changes");
+    }
+
+    fn auth(decision: &'static str) -> Authorization {
+        Authorization {
+            decision,
+            mode: "ask".into(),
+            decided_by: "mode_gate",
+            enforced: true,
+        }
+    }
+
+    /// A Bash call that embeds terminal `id`.
+    fn bash_with_terminal(s: &mut EventStream, id: &str) -> serde_json::Value {
+        json(
+            &s.tool_call(
+                &ToolCall::new("t_bash", "cargo test")
+                    .kind(ToolKind::Execute)
+                    .status(ToolCallStatus::InProgress)
+                    .content(vec![ToolCallContent::Terminal(Terminal::new(
+                        id.to_owned(),
+                    ))]),
+            ),
+        )
+    }
+
+    #[test]
+    fn a_terminal_nasiko_runs_fills_the_block_of_the_call_that_embeds_it() {
+        let mut s = stream();
+        let mut created = TerminalBlock::new("term_1");
+        created.command = Some("cargo test".into());
+        created.cwd = Some("/workspace".into());
+        // The adapter creates the terminal before it shows it on the call.
+        assert!(s.terminal(created, Some(auth("allow"))).is_none());
+        let first = bash_with_terminal(&mut s, "term_1");
+        assert_eq!(first["blocks"][0]["command"], "cargo test");
+        assert_eq!(first["authorization"]["enforced"], true);
+
+        let mut done = TerminalBlock::new("term_1");
+        done.output = Some("ok\nerr".into());
+        done.stderr_lines = vec![2];
+        done.exit_code = Some(1);
+        let update = json(&s.terminal(done.clone(), None).unwrap());
+        let block = &update["blocks"][0];
+        assert_eq!(block["type"], "terminal");
+        assert_eq!(block["command"], "cargo test", "what was known is kept");
+        assert_eq!(block["output"], "ok\nerr");
+        assert_eq!(block["exit_code"], 1);
+        assert_eq!(block["stderr_lines"], serde_json::json!([2]));
+        assert!(update.get("authorization").is_none(), "sent once");
+        assert!(s.terminal(done, None).is_none(), "nothing new");
+    }
+
+    #[test]
+    fn codex_streamed_output_builds_the_terminal_block() {
+        let mut s = stream();
+        bash_with_terminal(&mut s, "call_9");
+        let chunk = |data: &str| {
+            let mut meta = serde_json::Map::new();
+            meta.insert(
+                "terminal_output".into(),
+                serde_json::json!({"terminal_id": "call_9", "data": data}),
+            );
+            let mut u = update("t_bash", |_| {});
+            u.meta = Some(meta);
+            u
+        };
+        s.tool_update(&chunk("Compiling\n"));
+        let second = json(&s.tool_update(&chunk("Finished\n")).unwrap());
+        assert_eq!(second["blocks"][0]["output"], "Compiling\nFinished\n");
+        assert!(
+            second.get("args").is_none(),
+            "output is not the call's input"
+        );
+
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "terminal_exit".into(),
+            serde_json::json!({"terminal_id": "call_9", "exit_code": 0, "signal": null}),
+        );
+        let mut exit = update("t_bash", |f| f.status = Some(ToolCallStatus::Completed));
+        exit.meta = Some(meta);
+        let last = json(&s.tool_update(&exit).unwrap());
+        assert_eq!(last["blocks"][0]["exit_code"], 0);
+        assert_eq!(last["status"], "completed");
+    }
+
+    #[test]
+    fn a_decided_write_goes_on_the_unfinished_call_that_names_the_file() {
+        let mut s = stream();
+        s.tool_call(
+            &ToolCall::new("t_w", "Write a.rs")
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::InProgress)
+                .locations(vec![ToolCallLocation::new("/workspace/src/a.rs")]),
+        );
+        let decided = json(&s.enforced("/workspace/src/a.rs", auth("deny")).unwrap());
+        assert_eq!(decided["tool_id"], "t_w");
+        assert_eq!(decided["authorization"]["decision"], "deny");
+        assert!(
+            s.enforced("/workspace/src/a.rs", auth("deny")).is_none(),
+            "sent once"
+        );
+        assert!(s.enforced("/workspace/other.rs", auth("allow")).is_none());
+    }
+
+    #[test]
+    fn a_terminal_block_keeps_only_the_end_of_long_output() {
+        let mut block = TerminalBlock::new("t");
+        block.append(&"x\n".repeat(TERMINAL_CAP));
+        assert!(block.output.as_ref().unwrap().len() <= TERMINAL_CAP);
+        assert_eq!(block.truncated, Some(true));
     }
 }

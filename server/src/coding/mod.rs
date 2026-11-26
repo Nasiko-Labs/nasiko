@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::state::AppState;
 
 pub mod args;
+pub mod client_methods;
 pub mod entry;
 pub mod events;
 pub mod files;

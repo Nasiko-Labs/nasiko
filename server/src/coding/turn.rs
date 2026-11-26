@@ -96,6 +96,17 @@ pub enum CodingTurnEvent {
     /// Something the client should know about the session's mode: it was applied, the agent
     /// changed its own, or the gate refused a tool call. Non-terminal.
     Mode(ModeEvent),
+    /// Nasiko learned more of a command it runs for the agent (ACP `terminal/*`): what it is,
+    /// what it wrote, how it ended, and the decision that let it run. Non-terminal.
+    Terminal {
+        block: super::events::TerminalBlock,
+        authorization: Option<super::events::Authorization>,
+    },
+    /// Nasiko decided a write the agent asked it to make (ACP `fs/write_text_file`). Non-terminal.
+    FileDecided {
+        path: String,
+        authorization: super::events::Authorization,
+    },
     /// The turn ended because the caller cancelled the task (`tasks/cancel`). Terminal.
     Canceled,
 }
@@ -351,7 +362,7 @@ pub(crate) async fn open_acp_session(
     {
         let session = SessionId::new(prior_id);
         match conn.load_session(session.clone(), params.clone()).await {
-            Ok(()) => return Ok(session),
+            Ok(_) => return Ok(session),
             Err(e) => tracing::warn!(
                 error = %e,
                 %session_id,
@@ -360,7 +371,7 @@ pub(crate) async fn open_acp_session(
             ),
         }
     }
-    let session = conn.new_session(params).await?;
+    let session = conn.new_session(params).await?.id;
     // Recorded under the turn's fence: a suspend claim that took the lease since must not have its
     // session row written, and the turn stops rather than prompt on a session it no longer owns.
     if !lifecycle::record_acp_session_fenced(db, lease, &session.0).await? {
@@ -995,7 +1006,7 @@ fn gated_policy(
     spec: GateSpec,
     notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
 ) -> PermissionPolicy {
-    let mut gate = ModeGate::new(spec.mode, spec.roots).with_notices(notice_tx.clone());
+    let mut gate = ModeGate::from_spec(spec).with_notices(notice_tx.clone());
     match (input.agent_id, input.user_id) {
         (Some(agent_id), Some(user_id)) => {
             let person = hitl_delegate(state, input, agent_id, user_id, notice_tx);

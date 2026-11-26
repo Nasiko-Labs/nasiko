@@ -233,7 +233,7 @@ async fn git(dir: &Path, args: &[&str]) -> Option<GitOutput> {
 }
 
 /// `path` inside the workspace `mount`, or `None` when it would leave it.
-fn confine(mount: &Path, path: &str) -> Option<PathBuf> {
+pub(crate) fn confine(mount: &Path, path: &str) -> Option<PathBuf> {
     let given = Path::new(path);
     let rel = if given.is_absolute() {
         given.strip_prefix(mount).ok()?

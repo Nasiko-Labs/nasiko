@@ -416,6 +416,7 @@ fn router(relay: Arc<Relay>) -> Router {
         .route("/control/restart", post(restart_child))
         .merge(control::routes())
         .merge(crate::inspect::routes())
+        .merge(crate::terminal::routes())
         .with_state(relay)
 }
 

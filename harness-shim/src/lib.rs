@@ -12,4 +12,5 @@ mod procstats;
 pub mod reaper;
 pub mod server;
 pub mod supervisor;
+mod terminal;
 pub mod workspace;

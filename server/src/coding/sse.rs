@@ -133,8 +133,28 @@ pub fn frames(
                     }
                 }
                 // Non-terminal: the session's mode was applied, or the gate refused a tool call.
+                // Nasiko ran a command or decided a write for the agent: shown on its tool call.
+                CodingTurnEvent::Terminal { block, authorization } => {
+                    if let Some(e) = stream.terminal(block, authorization) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                }
+                CodingTurnEvent::FileDecided { path, authorization } => {
+                    if let Some(e) = stream.enforced(&path, authorization) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                }
                 CodingTurnEvent::Mode(event) => {
                     yield mode_sse(&task_id, &context_id, &event);
+                }
+                // The agent changed its own mode (Claude leaving plan mode, say): worth showing,
+                // since it can mean the agent now asks for less than the session's mode expects.
+                CodingTurnEvent::Turn(TurnEvent::ModeChanged { mode_id }) => {
+                    let switched = ModeEvent::Switched {
+                        agent_mode_id: mode_id,
+                        by: ModeActor::Agent,
+                    };
+                    yield mode_sse(&task_id, &context_id, &switched);
                 }
             }
         }
@@ -244,21 +264,7 @@ fn update_frames(
             frames.push(legacy_tool_call_sse(task_id, context_id, update));
             stream.tool_update(change).map(|e| (e, None))
         }
-        // The agent changed its own mode (Claude leaving plan mode, say): worth showing, since it
-        // can mean the agent now asks for less than the session's mode expects.
-        SessionUpdate::CurrentModeUpdate(_) | SessionUpdate::ConfigOptionUpdate(_) => {
-            if let Some(agent_mode_id) = nasiko_acp_client::current_mode_in(update) {
-                frames.push(mode_sse(
-                    task_id,
-                    context_id,
-                    &ModeEvent::Switched {
-                        agent_mode_id,
-                        by: ModeActor::Agent,
-                    },
-                ));
-            }
-            None
-        }
+        // A mode change is shown from the `TurnEvent::ModeChanged` that follows this update.
         _ => None,
     };
     if let Some((event, text)) = event {
@@ -557,10 +563,20 @@ mod tests {
             "sessionUpdate": "current_mode_update", "currentModeId": "acceptEdits"
         }))
         .unwrap();
-        let frames = run(vec![update(legacy)]);
-        let (kind, data) = tagged(&frames[0]);
-        assert_eq!(kind, Some("mode"));
-        let data = data.unwrap();
+        // The client sends the update, then the ModeChanged it carried.
+        let frames = run(vec![
+            update(legacy),
+            CodingTurnEvent::Turn(TurnEvent::ModeChanged {
+                mode_id: "acceptEdits".to_owned(),
+            }),
+        ]);
+        let modes: Vec<_> = frames
+            .iter()
+            .map(tagged)
+            .filter(|(kind, _)| *kind == Some("mode"))
+            .collect();
+        assert_eq!(modes.len(), 1, "one notice per switch, not one per event");
+        let data = modes[0].1.unwrap();
         assert_eq!(data["event"], "switched");
         assert_eq!(data["agent_mode_id"], "acceptEdits");
         assert_eq!(data["by"], "agent");

@@ -76,20 +76,9 @@ pub fn spawn(argv: &[String], env: &HashMap<String, String>) -> Result<SpawnedCh
         bail!("empty harness command");
     };
     let mut command = Command::new(program);
+    command.args(args);
+    with_harness_env(&mut command, env);
     command
-        .args(args)
-        // The session's settings sit over the process env; the removals below still win.
-        .envs(env)
-        // The bearer that guards `/acp` is the shim's, not the harness's, so it is kept out of the
-        // child's environment. This is hygiene, not isolation: the harness runs as the same uid as
-        // the shim, so code it runs can still read the shim's own environment (`/proc/<shim pid>/
-        // environ`, including `/proc/1/environ` under tini). The sandbox is the trust boundary.
-        .env_remove(crate::server::SHIM_TOKEN_ENV)
-        // Same for the repository credential: it is for the clone, not for code the harness runs
-        // (and equally readable by it from the shim's environment, as above).
-        .env_remove(crate::workspace::REPO_TOKEN_ENV)
-        // The files carrier has been written to disk by now; the harness reads the files.
-        .env_remove(crate::files::FILES_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -102,6 +91,24 @@ pub fn spawn(argv: &[String], env: &HashMap<String, String>) -> Result<SpawnedCh
         stdin,
         stdout,
     })
+}
+
+/// Gives `command` the harness's environment: the session's settings over the process env, minus
+/// what is the shim's alone. The harness and every command run on its behalf (`terminal`) get it.
+pub(crate) fn with_harness_env(command: &mut Command, env: &HashMap<String, String>) {
+    command
+        // The session's settings sit over the process env; the removals below still win.
+        .envs(env)
+        // The bearer that guards `/acp` is the shim's, not the harness's, so it is kept out of the
+        // child's environment. This is hygiene, not isolation: the harness runs as the same uid as
+        // the shim, so code it runs can still read the shim's own environment (`/proc/<shim pid>/
+        // environ`, including `/proc/1/environ` under tini). The sandbox is the trust boundary.
+        .env_remove(crate::server::SHIM_TOKEN_ENV)
+        // Same for the repository credential: it is for the clone, not for code the harness runs
+        // (and equally readable by it from the shim's environment, as above).
+        .env_remove(crate::workspace::REPO_TOKEN_ENV)
+        // The files carrier has been written to disk by now; the harness reads the files.
+        .env_remove(crate::files::FILES_ENV);
 }
 
 /// Writes each received frame to the child's stdin followed by a newline.
