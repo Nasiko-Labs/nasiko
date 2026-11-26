@@ -270,6 +270,46 @@ async fn a_code_can_be_previewed_before_it_is_confirmed() {
     assert_eq!(preview(code).await.unwrap().status(), 409);
 }
 
+/// A signed-in account cannot walk the code space: ten tries a minute, then a 429, and only for that caller.
+#[tokio::test]
+#[serial]
+async fn guessing_codes_is_stopped_per_caller() {
+    let server = common::TestServer::start().await;
+    let guesser = seed_user(&server, "mobile-user-guesser").await;
+    let other = seed_user(&server, "mobile-user-bystander").await;
+    let guess = |user: Uuid, name: &'static str, path: &'static str| {
+        common::as_member(
+            server.client.post(server.url(path)),
+            &user.to_string(),
+            name,
+        )
+        .json(&json!({ "code": "ZZZZZZZZ" }))
+        .send()
+    };
+
+    // Preview and confirm draw on one budget: ten wrong codes, whichever route.
+    for n in 0..10 {
+        let path = if n % 2 == 0 {
+            "/api/devices/pair/preview"
+        } else {
+            "/api/devices/pair/confirm"
+        };
+        let res = guess(guesser, "mobile-user-guesser", path).await.unwrap();
+        assert_eq!(res.status(), 404, "guess {n}");
+    }
+    let refused = guess(guesser, "mobile-user-guesser", "/api/devices/pair/preview")
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 429);
+    assert!(refused.headers().contains_key("retry-after"));
+
+    // Somebody else pairing their own phone is not affected.
+    let bystander = guess(other, "mobile-user-bystander", "/api/devices/pair/preview")
+        .await
+        .unwrap();
+    assert_eq!(bystander.status(), 404);
+}
+
 /// A phone waits for a person to confirm on another device, polling as it waits. A minute of polls
 /// at more than the app's rate (one every 3 s) must not be refused: polls once shared the 30-a-minute
 /// window that guards `pair/start`, so a waiting phone locked itself, and every other phone, out.

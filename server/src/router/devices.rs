@@ -55,10 +55,21 @@ pub fn public_router(start_limiter: RateLimiter, poll_limiter: RateLimiter) -> R
 
 /// Behind `require_auth`: the session's half of pairing, and the device's own
 /// management calls.
-pub fn router() -> Router<AppState> {
-    Router::new()
+///
+/// Preview and confirm both answer "is this code live?", so they share one
+/// per-caller budget: without it a signed-in account could walk the code space
+/// looking for somebody else's waiting phone. A person pairing a phone makes
+/// two calls, plus one per typo.
+pub fn router(code_limiter: RateLimiter) -> Router<AppState> {
+    let code_routes = Router::new()
         .route("/devices/pair/preview", post(pair_preview))
         .route("/devices/pair/confirm", post(pair_confirm))
+        .layer(axum::middleware::from_fn_with_state(
+            code_limiter,
+            crate::rate_limit::limit_by_user,
+        ));
+    Router::new()
+        .merge(code_routes)
         .route("/devices", get(list_devices))
         .route("/devices/{device_id}", delete(revoke_device))
         .route("/devices/token/refresh", post(refresh_token))

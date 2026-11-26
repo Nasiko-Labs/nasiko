@@ -342,6 +342,9 @@ where
     // each at the app's 3 s interval).
     let pairing_limiter = RateLimiter::new(30, Duration::from_secs(60));
     let pairing_poll_limiter = RateLimiter::new(600, Duration::from_secs(60));
+    // Reading or confirming a pairing code, per caller: a person needs two calls
+    // and a few typos; a loop guessing codes gets nowhere at this rate.
+    let pairing_code_limiter = RateLimiter::new(10, Duration::from_secs(60));
     let registry_limiter = RateLimiter::new(60, Duration::from_secs(60));
     // Per-caller, not global: /auth/change-password is authenticated, and it
     // costs two bcrypt cost-12 hashes. 10/min is generous for a human changing
@@ -407,7 +410,7 @@ where
         .merge(usage::routes::router())
         .merge(flows::router())
         .merge(router::hitl::router())
-        .merge(router::devices::router())
+        .merge(router::devices::router(pairing_code_limiter))
         .nest(
             "/observability",
             observability::protected_router(state.clone()),
