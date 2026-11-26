@@ -253,6 +253,27 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "cp_search_registry",
+            "description": "Search the artifact registry set in Settings for publishable agents (name, owner, versions). Use before cp_deploy_from_registry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search text, e.g. 'weave'. Empty browses." }
+                }
+            }
+        }),
+        json!({
+            "name": "cp_deploy_from_registry",
+            "description": "Import and deploy an agent from the artifact registry as the user. `reference` is an OCI reference `registry.host/owner/name[:tag]`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reference": { "type": "string" }
+                },
+                "required": ["reference"]
+            }
+        }),
+        json!({
             "name": "cp_list_llm_configs",
             "description": "List LLM configurations available to the authenticated user.",
             "inputSchema": {
@@ -299,7 +320,114 @@ pub async fn call_tool(
         "cp_list_secrets" => list_secrets(state, user_id).await,
         "cp_delete_secret" => delete_secret(state, user_id, args).await,
         "cp_list_llm_configs" => list_llm_configs(state, user_id, args).await,
-        other => Err(format!("unknown tool: {other}")),
+        "cp_search_registry" => search_registry(state, args).await,
+        "cp_deploy_from_registry" => deploy_from_registry(state, claims, args).await,
+        other => match state.cp_extra_tools.get().call(user_id, other, args).await {
+            Some(r) => r,
+            None => Err(format!("unknown tool: {other}")),
+        },
+    }
+}
+
+/// Built-in definitions plus any edition-installed extras (EE: workspace).
+pub fn all_definitions(state: &AppState) -> Vec<Value> {
+    let mut defs = tool_definitions();
+    defs.extend(state.cp_extra_tools.get().definitions());
+    defs
+}
+
+/// Registry origin + path, like the Marketplace proxy: bare host means HTTPS.
+fn registry_endpoint(configured: &str, segments: &[&str], query: &[(&str, &str)]) -> Option<reqwest::Url> {
+    let c = configured.trim();
+    if c.is_empty() {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(c)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .or_else(|| reqwest::Url::parse(&format!("https://{c}")).ok())?;
+    url.path_segments_mut().ok()?.clear().extend(segments);
+    url.set_fragment(None);
+    url.set_query(None);
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    Some(url)
+}
+
+async fn search_registry(state: &AppState, args: Value) -> Result<Value, String> {
+    let configured: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("SELECT registry_url FROM settings LIMIT 1")
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| format!("db error: {e}"))?
+            .flatten();
+    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let (segments, query): (&[&str], Vec<(&str, &str)>) = if q.is_empty() {
+        (&["v1", "browse"], vec![])
+    } else {
+        (&["v1", "search"], vec![("q", q.as_str())])
+    };
+    let url = configured
+        .as_deref()
+        .and_then(|c| registry_endpoint(c, segments, &query))
+        .ok_or("no artifact registry is set in Settings")?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client
+        .get(url)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|_| "cannot reach the registry".to_string())?;
+    let status = res.status();
+    let body: Value = res.json().await.map_err(|_| "registry returned invalid JSON".to_string())?;
+    if !status.is_success() {
+        return Err(format!("registry returned {status}: {body}"));
+    }
+    Ok(json!({ "registry": configured, "results": body }))
+}
+
+async fn deploy_from_registry(state: &AppState, claims: &Claims, args: Value) -> Result<Value, String> {
+    let reference = args
+        .get("reference")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing reference")?
+        .to_string();
+    let resp = crate::catalog::import::import_registry_reference(state.clone(), claims.clone(), reference).await;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    if status.is_success() {
+        Ok(json!({ "deployed": body }))
+    } else {
+        Err(format!("import failed ({status}): {body}"))
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::registry_endpoint;
+
+    #[test]
+    fn bare_host_goes_https_and_query_is_encoded() {
+        let u = registry_endpoint("reg.example.com:5000/x", &["v1", "search"], &[("q", "weave agent")]);
+        assert_eq!(u.unwrap().as_str(), "https://reg.example.com:5000/v1/search?q=weave+agent");
+    }
+
+    #[test]
+    fn configured_path_is_dropped_and_empty_is_none() {
+        let u = registry_endpoint(" http://localhost:5050/nasiko ", &["v1", "browse"], &[]);
+        assert_eq!(u.unwrap().as_str(), "http://localhost:5050/v1/browse");
+        assert!(registry_endpoint("  ", &["v1"], &[]).is_none());
     }
 }
 
@@ -396,7 +524,7 @@ async fn list_workflows(state: &AppState, user_id: Uuid, args: Value) -> Result<
         .clamp(1, 100);
 
     let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, description FROM maf_workflows \
+        "SELECT id, name, description FROM mafs \
          WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2",
     )
     .bind(user_id)
@@ -443,7 +571,7 @@ async fn create_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result
     });
 
     sqlx::query(
-        "INSERT INTO maf_workflows (id, user_id, name, description, maf_json) \
+        "INSERT INTO mafs (id, user_id, name, description, maf_json) \
          VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(workflow_id)
@@ -473,7 +601,7 @@ async fn run_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result<Va
         .ok_or_else(|| "missing prompt".to_string())?;
 
     let exists: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM maf_workflows WHERE id = $1 AND user_id = $2",
+        "SELECT id FROM mafs WHERE id = $1 AND user_id = $2",
     )
     .bind(workflow_id)
     .bind(user_id)
@@ -764,7 +892,7 @@ async fn agent_logs(state: &AppState, claims: &Claims, args: Value) -> Result<Va
 async fn update_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
     let workflow_id = parse_uuid_arg(&args, "workflow_id")?;
     let row: Option<(String, Option<String>, Value)> = sqlx::query_as(
-        "SELECT name, description, maf_json FROM maf_workflows WHERE id = $1 AND user_id = $2",
+        "SELECT name, description, maf_json FROM mafs WHERE id = $1 AND user_id = $2",
     )
     .bind(workflow_id)
     .bind(user_id)
@@ -796,7 +924,7 @@ async fn update_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result
         obj.insert("description".to_string(), json!(description));
     }
     sqlx::query(
-        "UPDATE maf_workflows SET name = $3, description = $4, maf_json = $5, updated_at = now() \
+        "UPDATE mafs SET name = $3, description = $4, maf_json = $5, updated_at = now() \
          WHERE id = $1 AND user_id = $2",
     )
     .bind(workflow_id)
@@ -812,7 +940,7 @@ async fn update_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result
 
 async fn delete_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
     let workflow_id = parse_uuid_arg(&args, "workflow_id")?;
-    let res = sqlx::query("DELETE FROM maf_workflows WHERE id = $1 AND user_id = $2")
+    let res = sqlx::query("DELETE FROM mafs WHERE id = $1 AND user_id = $2")
         .bind(workflow_id)
         .bind(user_id)
         .execute(&state.db)
@@ -1036,17 +1164,7 @@ impl ToolDyn for CpMcpReactTool {
         let claims = self.claims.clone();
         let name = self.name.clone();
         let handle = tokio::spawn(async move {
-            let parsed: Value = if args.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(&args)
-                    .map_err(|e| ToolError::ToolCallError(e.to_string().into()))?
-            };
-            match call_tool(&state, &claims, &name, parsed).await {
-                Ok(v) => serde_json::to_string(&v)
-                    .map_err(|e| ToolError::ToolCallError(e.to_string().into())),
-                Err(e) => Ok(json!({ "error": e }).to_string()),
-            }
+            Ok::<String, ToolError>(CpMcpReactTool::run_meta(state, claims, name, args).await)
         });
         Box::pin(async move {
             match handle.await {
@@ -1057,21 +1175,199 @@ impl ToolDyn for CpMcpReactTool {
     }
 }
 
-/// Build `ToolDyn` instances for all control-plane MCP tools, bound to `claims`.
+/// Meta tool: find control-plane tools by keyword.
+pub const SEARCH_TOOLS: &str = "cp_search_tools";
+/// Meta tool: run one control-plane tool by name.
+pub const CALL_TOOL: &str = "cp_call_tool";
+
+/// Rank tool definitions against `query` — pure, no IO.
+///
+/// Each query word (lowercased, `_`/`-` split) scores 2 when it appears in the
+/// tool name and 1 when it appears in the description. Ties keep definition
+/// order. An empty query returns every tool (up to `limit`).
+pub fn search_tool_defs(defs: &[Value], query: &str, limit: usize) -> Vec<Value> {
+    let words: Vec<String> = query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && *w != "cp")
+        .map(str::to_string)
+        .collect();
+    let mut scored: Vec<(usize, usize, &Value)> = defs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let name = d.get("name")?.as_str()?.to_lowercase();
+            let desc = d.get("description").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let score: usize = words
+                .iter()
+                .map(|w| {
+                    let w = w.trim_end_matches('s');
+                    2 * usize::from(name.contains(w)) + usize::from(desc.contains(w))
+                })
+                .sum();
+            (words.is_empty() || score > 0).then_some((score, i, d))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, _, d)| d.clone()).collect()
+}
+
+/// Parse `cp_call_tool` arguments into `(name, args)` — pure, no IO.
+/// Rejects the meta tools themselves so the model cannot recurse.
+pub fn parse_call_args(raw: &str) -> Result<(String, Value), String> {
+    let v: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(raw).map_err(|e| format!("invalid JSON arguments: {e}"))?
+    };
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .ok_or("missing `name`")?
+        .to_string();
+    if name == SEARCH_TOOLS || name == CALL_TOOL {
+        return Err(format!("`{name}` is a meta tool; call it directly"));
+    }
+    let args = match v.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(s)) => {
+            serde_json::from_str(s).map_err(|e| format!("invalid `arguments`: {e}"))?
+        }
+        Some(a @ Value::Object(_)) => a.clone(),
+        Some(_) => return Err("`arguments` must be an object".into()),
+    };
+    Ok((name, args))
+}
+
+fn meta_definitions() -> [(&'static str, &'static str, Value); 2] {
+    [
+        (
+            SEARCH_TOOLS,
+            "Find Nasiko platform-management tools (agents, catalog, registry, deploy, \
+             workflows, executions, approvals, secrets, LLM configs, traces). Returns \
+             matching tool names, descriptions and input schemas. Call before cp_call_tool.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords, e.g. \"deploy registry\". Empty lists all." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 }
+                }
+            }),
+        ),
+        (
+            CALL_TOOL,
+            "Run one platform-management tool found with cp_search_tools, as the signed-in user.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact tool name from cp_search_tools." },
+                    "arguments": { "type": "object", "description": "Arguments matching that tool's input schema." }
+                },
+                "required": ["name"]
+            }),
+        ),
+    ]
+}
+
+impl CpMcpReactTool {
+    async fn run_meta(state: AppState, claims: Claims, name: String, args: String) -> String {
+        if name == SEARCH_TOOLS {
+            let v: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+            let query = v.get("query").and_then(Value::as_str).unwrap_or("");
+            let limit = v.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
+            let tools: Vec<Value> = search_tool_defs(&all_definitions(&state), query, limit)
+                .into_iter()
+                .map(|d| json!({ "name": d["name"], "description": d["description"], "input_schema": d["inputSchema"] }))
+                .collect();
+            return json!({ "tools": tools }).to_string();
+        }
+        let (tool, parsed) = match parse_call_args(&args) {
+            Ok(p) => p,
+            Err(e) => return json!({ "error": e }).to_string(),
+        };
+        match call_tool(&state, &claims, &tool, parsed).await {
+            Ok(v) => v.to_string(),
+            Err(e) => json!({ "error": e }).to_string(),
+        }
+    }
+}
+
+/// Build the orchestrator's control-plane tools, bound to `claims`.
+///
+/// Only the two meta tools (`cp_search_tools`, `cp_call_tool`) go to the
+/// model, so the 24 full schemas are not sent on every turn. `/api/cp-mcp`
+/// still lists every tool via `tool_definitions()`.
 pub fn build_react_tools(state: &AppState, claims: &Claims) -> Vec<Arc<dyn ToolDyn>> {
-    tool_definitions()
+    meta_definitions()
         .into_iter()
-        .filter_map(|def| {
-            let name = def.get("name")?.as_str()?.to_string();
-            let description = def.get("description")?.as_str()?.to_string();
-            let parameters = def.get("inputSchema")?.clone();
-            Some(Arc::new(CpMcpReactTool {
+        .map(|(name, description, parameters)| {
+            Arc::new(CpMcpReactTool {
                 state: state.clone(),
                 claims: claims.clone(),
-                name,
-                description,
+                name: name.to_string(),
+                description: description.to_string(),
                 parameters,
-            }) as Arc<dyn ToolDyn>)
+            }) as Arc<dyn ToolDyn>
         })
         .collect()
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+
+    fn defs() -> Vec<Value> {
+        vec![
+            json!({"name":"cp_list_agents","description":"List your agents"}),
+            json!({"name":"cp_deploy_agent","description":"Deploy a catalog agent"}),
+            json!({"name":"cp_deploy_from_registry","description":"Deploy an agent from the artifact registry"}),
+            json!({"name":"cp_list_secrets","description":"List secrets"}),
+        ]
+    }
+
+    #[test]
+    fn search_ranks_name_hits_first() {
+        let names: Vec<_> = search_tool_defs(&defs(), "deploy registry", 8)
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["cp_deploy_from_registry", "cp_deploy_agent"]);
+    }
+
+    #[test]
+    fn empty_query_lists_all_up_to_limit() {
+        assert_eq!(search_tool_defs(&defs(), "", 3).len(), 3);
+        assert!(search_tool_defs(&defs(), "zzz", 8).is_empty());
+    }
+
+    #[test]
+    fn plural_query_matches_singular_name() {
+        let r = search_tool_defs(&defs(), "secrets", 8);
+        assert_eq!(r[0]["name"], "cp_list_secrets");
+    }
+
+    #[test]
+    fn real_definitions_are_searchable() {
+        let r = search_tool_defs(&tool_definitions(), "deploy", 30);
+        assert!(r.iter().any(|d| d["name"] == "cp_deploy_agent"));
+    }
+
+    #[test]
+    fn parse_call_args_accepts_object_or_string_args() {
+        let (n, a) = parse_call_args(r#"{"name":"cp_get_agent","arguments":{"id":"x"}}"#).unwrap();
+        assert_eq!((n.as_str(), a["id"].as_str()), ("cp_get_agent", Some("x")));
+        let (_, a) = parse_call_args(r#"{"name":"cp_get_agent","arguments":"{\"id\":\"y\"}"}"#).unwrap();
+        assert_eq!(a["id"], "y");
+        let (_, a) = parse_call_args(r#"{"name":"cp_list_agents"}"#).unwrap();
+        assert_eq!(a, json!({}));
+    }
+
+    #[test]
+    fn parse_call_args_rejects_bad_input() {
+        assert!(parse_call_args("{}").is_err());
+        assert!(parse_call_args("not json").is_err());
+        assert!(parse_call_args(r#"{"name":"cp_call_tool"}"#).is_err());
+        assert!(parse_call_args(r#"{"name":"x","arguments":[1]}"#).is_err());
+    }
 }

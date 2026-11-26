@@ -1,7 +1,7 @@
 //! `delegate_parallel` on the chat path: an extra tool for the ReAct planner that fans a set of
 //! agent tasks out through the MAF DAG driver (`nasiko_orchestrator::maf::delegate`), server-side.
 //!
-//! Off unless `NASIKO_ROUTER_DELEGATE_PARALLEL` is truthy, and offered only when a turn has at
+//! Default on unless `NASIKO_ROUTER_DELEGATE_PARALLEL` is falsy, and offered only when a turn has at
 //! least two candidate agents. Each call is recorded as an ephemeral `maf_executions` row (no
 //! `maf_id`): step progress and token usage land there exactly as for a queued MAF run, and its
 //! LLM calls are billed under that execution id.
@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use nasiko_orchestrator::maf::delegate::{self, DelegateAgent};
 use nasiko_orchestrator::maf::llm::LlmClient;
+use nasiko_orchestrator::maf::progress::StepEvent;
 use nasiko_orchestrator::maf::types::{RunError, StepOutcome};
 use nasiko_orchestrator::maf::{MafExecutor, MafRunContext};
 use nasiko_react_agent::{ToolDefinition, ToolDyn, ToolError};
@@ -18,16 +19,16 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-/// Env switch for the tool (default off).
+/// Env switch for the tool (default on).
 pub const ENV_FLAG: &str = "NASIKO_ROUTER_DELEGATE_PARALLEL";
 
 /// Whether `delegate_parallel` is offered on a turn with `candidate_count` agents.
 pub fn offered(flag: Option<&str>, candidate_count: usize) -> bool {
-    let on = matches!(
+    let off = matches!(
         flag.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
+        Some("0" | "false" | "no" | "off")
     );
-    on && candidate_count >= 2
+    !off && candidate_count >= 2
 }
 
 /// Everything one delegation needs, as owned handles so a call can run on its own task.
@@ -86,11 +87,56 @@ impl DelegateDeps {
     }
 }
 
+/// What a call reports to the chat stream while it runs (side channel to `a2a_dispatch`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DelegateProgress {
+    /// The execution row exists; `a2a_dispatch` attaches this id to the call's `tool_result`.
+    Started { execution_id: Uuid },
+    /// One step started or ended.
+    Step {
+        execution_id: Uuid,
+        event: StepEvent,
+    },
+}
+
+pub type ProgressTx = tokio::sync::mpsc::UnboundedSender<DelegateProgress>;
+
+/// The `parent_id` of a `sub_task` part. The react-agent `ToolDyn::call` gets no tool call id, so
+/// the parent is named by tool name + the turn of its `tool_call` part: `delegate_parallel:<turn>`.
+pub fn parent_id(turn: usize) -> String {
+    format!("{}:{turn}", delegate::TOOL_NAME)
+}
+
+/// The chat stream data part for one step event.
+pub fn sub_task_part(turn: usize, execution_id: Uuid, e: &StepEvent) -> serde_json::Value {
+    let mut part = sub_task_base(turn, execution_id, e);
+    if let Some(tool) = &e.tool {
+        part["tool"] = serde_json::Value::String(tool.clone());
+    }
+    part
+}
+
+fn sub_task_base(turn: usize, execution_id: Uuid, e: &StepEvent) -> serde_json::Value {
+    serde_json::json!({
+        "type": "sub_task",
+        "parent_id": parent_id(turn),
+        "turn": turn,
+        "execution_id": execution_id.to_string(),
+        "step_index": e.step_index,
+        "agent": e.agent,
+        "status": e.status.as_str(),
+        "duration_ms": e.duration_ms,
+        "input_tokens": e.input_tokens,
+        "output_tokens": e.output_tokens,
+    })
+}
+
 /// The tool registered on the chat orchestrator via `with_extra_tools`.
 pub struct DelegateParallelTool {
     deps: DelegateDeps,
     agents: Vec<DelegateAgent>,
     user_id: Uuid,
+    progress: Option<ProgressTx>,
 }
 
 impl DelegateParallelTool {
@@ -99,7 +145,14 @@ impl DelegateParallelTool {
             deps,
             agents,
             user_id,
+            progress: None,
         }
+    }
+
+    /// Reports each call's execution id and step events on `tx`.
+    pub fn with_progress(mut self, tx: ProgressTx) -> Self {
+        self.progress = Some(tx);
+        self
     }
 }
 
@@ -136,7 +189,9 @@ impl ToolDyn for DelegateParallelTool {
         let deps = self.deps.clone();
         let agents = self.agents.clone();
         let user_id = self.user_id;
-        let handle = tokio::spawn(async move { run_one(deps, agents, user_id, &args).await });
+        let progress = self.progress.clone();
+        let handle =
+            tokio::spawn(async move { run_one(deps, agents, user_id, &args, progress).await });
         Box::pin(async move {
             match handle.await {
                 Ok(text) => Ok(text),
@@ -152,6 +207,7 @@ async fn run_one(
     agents: Vec<DelegateAgent>,
     user_id: Uuid,
     args: &str,
+    progress: Option<ProgressTx>,
 ) -> String {
     let raw: serde_json::Value = match serde_json::from_str(args) {
         Ok(v) => v,
@@ -190,6 +246,20 @@ async fn run_one(
                 session_id: Some(execution_id.to_string()),
             })
     };
+    // Step events are re-tagged with the execution id on their own task, ending with the run.
+    let step_tx = progress.map(|out| {
+        let _ = out.send(DelegateProgress::Started { execution_id });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StepEvent>();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let _ = out.send(DelegateProgress::Step {
+                    execution_id,
+                    event,
+                });
+            }
+        });
+        tx
+    });
     let ctx = MafRunContext {
         client: &deps.client,
         agent_calls: &deps.meter,
@@ -201,6 +271,7 @@ async fn run_one(
         llm: &llm,
         execution_id,
         user_id,
+        progress: step_tx.as_ref(),
     };
     let outcome =
         delegate::run_delegation(deps.executor.as_ref(), &ctx, &tasks, &agents, None).await;
@@ -263,13 +334,37 @@ async fn finish(db: &PgPool, execution_id: Uuid, outcome: Result<StepOutcome, Ru
 
 #[cfg(test)]
 mod tests {
-    use super::offered;
+    use super::{offered, parent_id, sub_task_part};
+    use nasiko_orchestrator::maf::progress::{StepStatus, finished, started};
+    use uuid::Uuid;
 
     #[test]
-    fn off_by_default_and_needs_two_candidates() {
-        assert!(!offered(None, 5));
+    fn sub_task_part_shape() {
+        let id = Uuid::nil();
+        let v = sub_task_part(3, id, &finished(1, "weather", StepStatus::Success, 120, 10, 5, 7));
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "type": "sub_task", "parent_id": "delegate_parallel:3", "turn": 3,
+                "execution_id": id.to_string(), "step_index": 1, "agent": "weather",
+                "status": "success", "duration_ms": 120, "input_tokens": 10, "output_tokens": 5,
+            })
+        );
+        let s = sub_task_part(0, id, &started(2, "a"));
+        assert_eq!(s["status"], "started");
+        assert!(s["duration_ms"].is_null());
+        assert_eq!(parent_id(0), "delegate_parallel:0");
+        let f = sub_task_part(0, id, &finished(0, "a", StepStatus::AwaitingHuman, 1, 0, 0, 0));
+        assert_eq!(f["status"], "awaiting_human");
+    }
+
+    #[test]
+    fn on_by_default_and_needs_two_candidates() {
+        assert!(offered(None, 5));
         assert!(!offered(Some("0"), 5));
-        assert!(!offered(Some("true"), 1));
+        assert!(!offered(Some("false"), 5));
+        assert!(!offered(Some(" OFF "), 5));
+        assert!(!offered(None, 1));
         assert!(offered(Some("true"), 2));
         assert!(offered(Some(" ON "), 3));
     }

@@ -239,6 +239,7 @@ impl MafRun {
             llm: &self.llm,
             execution_id: self.execution_id,
             user_id: self.user_id,
+            progress: None,
         };
         LinearMafExecutor
             .run(&ctx, &self.definition, Some("please"))

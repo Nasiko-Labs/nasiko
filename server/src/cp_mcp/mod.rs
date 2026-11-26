@@ -4,6 +4,7 @@
 //! `tools/list`, and `tools/call` request is authenticated as the calling user
 //! (`Claims`) and scoped to that user's resources.
 
+pub mod extra;
 pub mod tools;
 
 use axum::{
@@ -50,7 +51,7 @@ async fn handle_mcp(
             }
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools::tool_definitions() })),
+        "tools/list" => Ok(json!({ "tools": tools::all_definitions(&state) })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, -32602, "missing params.name");

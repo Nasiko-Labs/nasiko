@@ -4,7 +4,7 @@
  * calls and 1 MB fields maps quickly. Malformed entries are skipped with a warning naming the entry and
  * the field, never the payload (DX4).
  */
-import type { Step } from './a2aReducer'
+import type { Step, SubTask, SubTaskStatus } from './a2aReducer'
 import { copy } from './copy'
 import { chatKind } from './format'
 import { CODING_SESSION_TITLE } from './serverContract'
@@ -117,9 +117,47 @@ export function toolCallsToSteps(
       association:
         c.association === 'turn' || c.association === 'unknown' ? c.association : 'exact',
       sections,
+      ...(typeof c.execution_id === 'string' && c.execution_id
+        ? { executionId: c.execution_id }
+        : {}),
+      ...((sub) => (sub ? { subTasks: sub } : {}))(
+        subTasksOf(c.sub_tasks, typeof c.execution_id === 'string' ? c.execution_id : undefined),
+      ),
     })
   })
   return { steps, captured: agent?.capture_policy === 'content' }
+}
+
+const SUB_STATUSES: readonly SubTaskStatus[] = [
+  'started',
+  'working',
+  'success',
+  'failed',
+  'awaiting_human',
+]
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+
+/** Stored `sub_tasks` (same fields as the live `sub_task` part); malformed entries dropped. */
+export function subTasksOf(raw: unknown, fallbackExec?: string): SubTask[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: SubTask[] = []
+  for (const t of raw) {
+    if (!isObject(t)) continue
+    const stepIndex = num(t.step_index)
+    const status = t.status as SubTaskStatus
+    if (stepIndex === undefined || !SUB_STATUSES.includes(status)) continue
+    out.push({
+      stepIndex,
+      agent: typeof t.agent === 'string' ? t.agent : '',
+      status,
+      executionId: typeof t.execution_id === 'string' ? t.execution_id : (fallbackExec ?? ''),
+      durationMs: num(t.duration_ms),
+      inputTokens: num(t.input_tokens),
+      outputTokens: num(t.output_tokens),
+    })
+  }
+  out.sort((a, b) => a.stepIndex - b.stepIndex)
+  return out.length ? out : undefined
 }
 
 /** Empty: nothing to show but "No output". */

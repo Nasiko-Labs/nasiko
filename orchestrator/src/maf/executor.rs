@@ -489,6 +489,7 @@ pub async fn run_maf(
     content: Option<&str>,
     outbound: &dyn OutboundPrefix,
     clock: AgentClock,
+    progress: Option<&super::progress::StepProgress>,
 ) -> Result<StepOutcome, RunError> {
     // A MAF run is driven by a background worker, not a request, so there is
     // no inbound traceparent to continue — this span is legitimately a root.
@@ -523,6 +524,7 @@ pub async fn run_maf(
         content,
         outbound,
         clock,
+        progress,
     )
     .instrument(span)
     .await
@@ -542,6 +544,7 @@ async fn run_maf_inner(
     content: Option<&str>,
     outbound: &dyn OutboundPrefix,
     clock: AgentClock,
+    progress: Option<&super::progress::StepProgress>,
 ) -> Result<StepOutcome, RunError> {
     // Resolved ONCE for the whole execution, not per step: a run is one unit of work, and a
     // change landing between step 2 and step 3 would otherwise leave a single execution governed
@@ -642,6 +645,7 @@ async fn run_maf_inner(
         llm,
         outbound_prefix.as_deref(),
         clock,
+        progress,
     )
     .await?;
     total_tokens += added;
@@ -694,6 +698,7 @@ pub async fn drive_steps(
     llm: &LlmClient,
     prefix: Option<&str>,
     clock: AgentClock,
+    progress: Option<&super::progress::StepProgress>,
 ) -> Result<(Vec<StepResult>, i64, Option<StepOutcome>), RunError> {
     let dag = step_dag(maf_def)?;
     if step_results.len() != dag.len() || step_plans.len() != dag.len() {
@@ -719,9 +724,13 @@ pub async fn drive_steps(
         let step = &maf_def.steps[i];
         let plan = &plans_ref[i];
         async move {
+            use super::progress::{StepStatus, emit, finished, started};
+            let agent = step.agent_name.clone();
+            emit(progress, started(i, &agent));
+            let t0 = std::time::Instant::now();
             let mut step_tokens = 0i64;
             let mut step_cost = 0f64;
-            let out = execute_step(
+            let fut = execute_step(
                 client,
                 db,
                 flow_guard,
@@ -739,10 +748,37 @@ pub async fn drive_steps(
                 llm,
                 prefix,
                 clock,
-            )
-            .await;
+            );
+            let out = match progress {
+                Some(sink) => {
+                    let tap = super::progress::StepTap {
+                        sink: sink.clone(),
+                        step_index: i,
+                        agent: agent.clone(),
+                    };
+                    super::progress::STEP_TAP.scope(tap, fut).await
+                }
+                None => fut.await,
+            };
             added_ref.fetch_add(step_tokens, std::sync::atomic::Ordering::Relaxed);
             shared_ref.lock().expect("step results lock")[i] = local[i].clone();
+            let status = match &out {
+                StepLoopOutcome::Advance(_) => StepStatus::Success,
+                StepLoopOutcome::AwaitingHuman(_) => StepStatus::AwaitingHuman,
+                StepLoopOutcome::Failed(_) => StepStatus::Failed,
+            };
+            emit(
+                progress,
+                finished(
+                    i,
+                    &agent,
+                    status,
+                    t0.elapsed().as_millis() as u64,
+                    local[i].input_tokens,
+                    local[i].output_tokens,
+                    step_tokens,
+                ),
+            );
             let end = match out {
                 StepLoopOutcome::Advance(_) => StepEnd::Done,
                 StepLoopOutcome::AwaitingHuman(paused) => StepEnd::Stop(Ok(paused)),
@@ -839,6 +875,7 @@ pub async fn run_maf_from(
     injected_answer: String,
     outbound: &dyn OutboundPrefix,
     clock: AgentClock,
+    progress: Option<&super::progress::StepProgress>,
 ) -> Result<StepOutcome, RunError> {
     // Re-resolved on resume rather than carried across the pause. A paused execution can sit for
     // days, and the steps that run after a human answers should run under the policy in force
@@ -942,6 +979,7 @@ pub async fn run_maf_from(
         llm,
         outbound_prefix.as_deref(),
         clock,
+        progress,
     )
     .await?;
     total_tokens += added;
@@ -2884,7 +2922,8 @@ fn read_event(
     for item in classify_sse_event(event) {
         match item {
             SseEvent::ArtifactText(text) => collected.push_str(&text),
-            SseEvent::StatusText(_) | SseEvent::StatusData(_) => {}
+            SseEvent::StatusText(_) => {}
+            SseEvent::StatusData(data) => super::progress::tap_status_data(&data),
             SseEvent::Completed { snapshot_text } => {
                 if collected.is_empty() {
                     *collected = snapshot_text.unwrap_or_else(|| extract_text(event));
@@ -3312,6 +3351,7 @@ mod resume_tests {
             "the human's answer".into(),
             &crate::outbound::NoOutboundPrefix,
             AgentClock::OFF,
+            None,
         )
         .await;
 

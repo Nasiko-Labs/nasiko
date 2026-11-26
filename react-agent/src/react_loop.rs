@@ -106,10 +106,50 @@ fn tokens_per_tool_call(completion_tokens: Option<u64>, num_tool_calls: usize) -
 /// different shapes (`run_stream_inner` sends an event, `run` records a trace)
 /// and only the *decision* has to stay identical between them.
 fn policy_refusal(config: &OrchestratorConfig, tc: &ToolCall) -> Option<String> {
+    // Only A2A agent tools carry the `confidence` argument the policy scores;
+    // local extra tools (control-plane `cp_*`, `delegate_parallel`) are not
+    // delegation decisions and must not be rejected for lacking it.
+    if !is_agent_tool(&tc.function.name) {
+        return None;
+    }
     config
         .policy
         .as_ref()
         .and_then(|p| p.check_tool_call(&tc.function.arguments).err())
+}
+
+/// Is this an A2A agent tool (`call_agent_*`) rather than a local extra tool?
+fn is_agent_tool(name: &str) -> bool {
+    name.starts_with("call_agent_")
+}
+
+#[cfg(test)]
+mod agent_tool_gate_tests {
+    use super::is_agent_tool;
+
+    #[test]
+    fn cp_call_tool_shows_the_inner_tool_name() {
+        let args = serde_json::json!({"name": "cp_deploy_agent", "arguments": {}});
+        assert_eq!(super::call_display_name("cp_call_tool", &args), "cp_deploy_agent");
+        let none = serde_json::json!({});
+        assert_eq!(super::call_display_name("cp_call_tool", &none), "cp_call_tool");
+        assert_eq!(super::call_display_name("call_agent_paper", &none), "paper");
+    }
+
+    #[test]
+    fn display_name_folds_agents_but_keeps_tool_names() {
+        assert_eq!(super::display_name("call_agent_meeting_notes"), "meeting-notes");
+        assert_eq!(super::display_name("delegate_parallel"), "delegate_parallel");
+        assert_eq!(super::display_name("cp_deploy_agent"), "cp_deploy_agent");
+    }
+
+    #[test]
+    fn only_call_agent_tools_are_gated() {
+        assert!(is_agent_tool("call_agent_weave"));
+        assert!(!is_agent_tool("cp_deploy_agent"));
+        assert!(!is_agent_tool("delegate_parallel"));
+        assert!(!is_agent_tool("read_file"));
+    }
 }
 
 /// What the model is told when a call is blocked, in the tool-result context.
@@ -172,6 +212,26 @@ fn retry_limit_reason() -> String {
 /// The retry limit for one tool call, in `call_is_blocked`'s reporting style.
 /// Checked first: a call the loop has given up on spends nothing, flow budget
 /// included.
+/// Event/UI name for a tool call: `call_agent_x_y` → `x-y` (agent display form); any other
+/// tool (`cp_*`, `delegate_parallel`) keeps its exact name so servers can match on it.
+/// Event/UI name for one call: like [`display_name`], but the `cp_call_tool` meta tool shows the
+/// tool it runs (`arguments.name`, e.g. `cp_deploy_agent`) so rows name the real action.
+pub(crate) fn call_display_name(name: &str, args: &serde_json::Value) -> String {
+    if name == "cp_call_tool" {
+        if let Some(inner) = args.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return inner.to_string();
+        }
+    }
+    display_name(name)
+}
+
+pub(crate) fn display_name(name: &str) -> String {
+    match name.strip_prefix("call_agent_") {
+        Some(agent) => agent.replace('_', "-"),
+        None => name.to_string(),
+    }
+}
+
 async fn retry_limit_reached(
     tc: &ToolCall,
     agent_display: &str,
@@ -237,7 +297,8 @@ async fn admit_call(
         return CallAdmission::Blocked;
     }
 
-    let Some(g) = guard else {
+    // Local tools are not agent calls: they must not use fan-out/depth budget.
+    let Some(g) = guard.filter(|_| is_agent_tool(name)) else {
         return CallAdmission::Admitted(None);
     };
     match g.before_call(agent_display).await {
@@ -711,10 +772,7 @@ impl Orchestrator {
                     let name = &tc.function.name;
                     let args_str = tc.function.arguments.to_string();
 
-                    let agent_display = name
-                        .strip_prefix("call_agent_")
-                        .unwrap_or(name)
-                        .replace('_', "-");
+                    let agent_display = call_display_name(name, &tc.function.arguments);
 
                     if gave_up_on(&failures, name) {
                         let reason = retry_limit_reason();
@@ -750,7 +808,7 @@ impl Orchestrator {
 
                     // Enforce call guard
                     let mut call_handle = None;
-                    if let Some(g) = &self.guard {
+                    if let Some(g) = self.guard.as_ref().filter(|_| is_agent_tool(name)) {
                         match g.before_call(&agent_display).await {
                             Ok(handle) => call_handle = Some(handle),
                             Err(reason) => {
@@ -1211,10 +1269,7 @@ async fn run_stream_inner(
                         .unwrap_or("")
                         .to_string();
 
-                    let agent_display = name
-                        .strip_prefix("call_agent_")
-                        .unwrap_or(name)
-                        .replace('_', "-");
+                    let agent_display = call_display_name(name, &tc.function.arguments);
 
                     if retry_limit_reached(
                         tc,
@@ -1473,10 +1528,7 @@ async fn run_stream_inner(
                         .unwrap_or("")
                         .to_string();
 
-                    let agent_display = name
-                        .strip_prefix("call_agent_")
-                        .unwrap_or(name)
-                        .replace('_', "-");
+                    let agent_display = call_display_name(name, &tc.function.arguments);
 
                     if retry_limit_reached(
                         tc,

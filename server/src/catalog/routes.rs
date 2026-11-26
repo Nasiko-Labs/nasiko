@@ -366,7 +366,7 @@ pub(crate) async fn by_skill(
                   a.version, a.status, a.tags, a.created_at
            FROM agents a
            WHERE ({access})
-             AND (NOT a.is_internal OR a.listed)
+             AND NOT a.is_internal
              AND EXISTS (
                  SELECT 1 FROM agent_skills s
                  WHERE s.agent_id = a.id AND s.tags @> ARRAY[$1]::text[]
@@ -513,8 +513,8 @@ pub(crate) async fn create(
 
     let result = sqlx
         ::query_as::<_, Agent>(
-            r#"INSERT INTO agents (name, display_name, description, owner_id, url, icon_url, version, documentation_url, capabilities, skills, tags, metadata, image, minimal_code_enabled, workload_kind, hitl_enabled)
-           VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '1.0.0'), $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false))
+            r#"INSERT INTO agents (name, display_name, description, owner_id, url, icon_url, version, documentation_url, capabilities, skills, tags, metadata, image, minimal_code_enabled, workload_kind, hitl_enabled, status)
+           VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '1.0.0'), $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false), CASE WHEN COALESCE($5, '') <> '' AND COALESCE($13, '') = '' THEN 'running' ELSE 'registered' END)
            RETURNING *"#
         )
         .bind(&body.name)
@@ -720,7 +720,7 @@ impl ListScope {
         format!(
             r#"FROM agents
                WHERE deleted_at IS NULL
-                 AND (NOT is_internal OR listed)
+                 AND NOT is_internal
                  AND ($1::uuid IS NULL OR owner_id = $1)
                  AND ({access})
                  AND ($2::text IS NULL OR status = $2)"#,

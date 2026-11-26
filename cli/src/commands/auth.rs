@@ -72,12 +72,19 @@ fn authenticate(method: LoginMethod) -> Result<(String, String)> {
 
 /// Prompts for a username and password and saves the session token.
 fn authenticate_with_password(name: String, base: &str) -> Result<(String, String)> {
-    let username: String = dialoguer::Input::new()
-        .with_prompt("Username")
-        .interact_text()?;
-    let password: String = dialoguer::Password::new()
-        .with_prompt("Password")
-        .interact()?;
+    // Non-interactive sign-in (scripts, agents, CI): NASIKO_USERNAME + NASIKO_PASSWORD.
+    let username: String = match std::env::var("NASIKO_USERNAME") {
+        Ok(u) if !u.is_empty() => u,
+        _ => dialoguer::Input::new()
+            .with_prompt("Username")
+            .interact_text()?,
+    };
+    let password: String = match std::env::var("NASIKO_PASSWORD") {
+        Ok(p) if !p.is_empty() => p,
+        _ => dialoguer::Password::new()
+            .with_prompt("Password")
+            .interact()?,
+    };
 
     let http = ureq::Agent::new_with_config(
         ureq::config::Config::builder()

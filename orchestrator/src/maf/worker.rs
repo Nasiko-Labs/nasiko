@@ -607,6 +607,7 @@ async fn process_job(
         llm: &owner_llm,
         execution_id,
         user_id,
+        progress: None,
     };
     let run = std::panic::AssertUnwindSafe(async {
         match job.resume {

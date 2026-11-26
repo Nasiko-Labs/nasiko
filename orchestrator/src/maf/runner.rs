@@ -39,6 +39,8 @@ pub struct MafRunContext<'a> {
     pub execution_id: Uuid,
     /// The run's owner.
     pub user_id: Uuid,
+    /// Live step start/end events (`None` for queued runs).
+    pub progress: Option<&'a super::progress::StepProgress>,
 }
 
 /// A paused run's durable state plus the human's answer, as the HITL resume
@@ -100,6 +102,7 @@ impl MafExecutor for LinearMafExecutor {
             content,
             ctx.outbound,
             ctx.clock,
+            ctx.progress,
         )
         .await
     }
@@ -130,6 +133,7 @@ impl MafExecutor for LinearMafExecutor {
             resume.answer,
             ctx.outbound,
             ctx.clock,
+            ctx.progress,
         )
         .await
     }

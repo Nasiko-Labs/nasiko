@@ -218,6 +218,7 @@ async fn independent_steps_run_together_and_every_row_is_kept() {
         llm: &llm,
         execution_id,
         user_id: user,
+        progress: None,
     };
 
     let started = Instant::now();
@@ -319,6 +320,7 @@ async fn resume_after_a_pause_runs_the_rest_in_parallel() {
         llm: &llm,
         execution_id,
         user_id: user,
+        progress: None,
     };
     let resume = nasiko_orchestrator::maf::MafResume {
         step_results,

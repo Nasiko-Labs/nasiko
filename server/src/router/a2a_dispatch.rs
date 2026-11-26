@@ -950,6 +950,9 @@ pub(crate) async fn orchestrator_stream(
     // traceparent + the flow_participants record `CpCallGuard` writes per leg.
     // `delegate_parallel` (opt-in): fans independent tasks out through the MAF DAG driver.
     // Never on a continuation, which may not reach any agent.
+    // Its step progress reaches the stream below as `sub_task` parts over this side channel.
+    let (delegate_tx, mut delegate_rx) =
+        tokio::sync::mpsc::unbounded_channel::<super::delegate_tool::DelegateProgress>();
     let mut extra_tools: Vec<Arc<dyn nasiko_react_agent::ToolDyn>> = if kind == TurnKind::User
         && super::delegate_tool::offered(
             std::env::var(super::delegate_tool::ENV_FLAG)
@@ -968,9 +971,10 @@ pub(crate) async fn orchestrator_stream(
             })
             .collect();
         let deps = super::delegate_tool::DelegateDeps::from_state(state, user_id).await;
-        vec![Arc::new(super::delegate_tool::DelegateParallelTool::new(
-            deps, roster, user_id,
-        ))]
+        vec![Arc::new(
+            super::delegate_tool::DelegateParallelTool::new(deps, roster, user_id)
+                .with_progress(delegate_tx),
+        )]
     } else {
         Vec::new()
     };
@@ -1020,6 +1024,9 @@ pub(crate) async fn orchestrator_stream(
     // Accumulated orchestrator-turn usage for the terminal `usage_meta` event.
     let mut turn_usage = super::usage_meta::TurnUsage::default();
     let pricing = state.pricing.clone();
+    // Turn of the latest `delegate_parallel` tool_call and the execution id its run reported.
+    let mut delegate_turn: usize = 0;
+    let mut delegate_execution: Option<Uuid> = None;
 
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(to_sse(a2a::status_event(a2a::working(&task_id, &context_id))));
@@ -1078,6 +1085,10 @@ pub(crate) async fn orchestrator_stream(
                             // Record agent invocation in OTel
                             genai_metrics.record_invocation(&agent, "");
 
+                            if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
+                                delegate_turn = turn;
+                                delegate_execution = None;
+                            }
                             let mut payload = json!({
                                 "type": "tool_call",
                                 "agent": agent,
@@ -1111,14 +1122,26 @@ pub(crate) async fn orchestrator_stream(
                             .execute(&db)
                             .await;
 
-                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                            let mut payload = json!({
                                 "type": "tool_result",
                                 "agent": agent,
                                 "result": result,
                                 "success": success,
                                 "turn": turn,
                                 "duration_ms": duration_ms,
-                            })));
+                            });
+                            if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
+                                // Drain anything still queued so the id is present.
+                                while let Ok(p) = delegate_rx.try_recv() {
+                                    if let super::delegate_tool::DelegateProgress::Started { execution_id } = p {
+                                        delegate_execution = Some(execution_id);
+                                    }
+                                }
+                                if let Some(id) = delegate_execution.take() {
+                                    payload["execution_id"] = json!(id.to_string());
+                                }
+                            }
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(payload));
                             yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
                         }
                         OrchestratorEvent::SubStatus { agent, message } => {
@@ -1405,6 +1428,19 @@ pub(crate) async fn orchestrator_stream(
                             super::usage_meta::insert_turn_error(&db, &context_id, &message, &flow_id_cleanup).await;
                             yield Ok(to_sse(a2a::status_event(a2a::failed(&task_id, &context_id, &message))));
                             break;
+                        }
+                    }
+                }
+
+                Some(p) = delegate_rx.recv() => {
+                    match p {
+                        super::delegate_tool::DelegateProgress::Started { execution_id } => {
+                            delegate_execution = Some(execution_id);
+                        }
+                        super::delegate_tool::DelegateProgress::Step { execution_id, event } => {
+                            let part = super::delegate_tool::sub_task_part(delegate_turn, execution_id, &event);
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(part));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
                         }
                     }
                 }
