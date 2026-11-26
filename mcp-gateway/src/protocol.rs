@@ -1697,7 +1697,10 @@ async fn call_routed_tool(
             }
         }
         Ok(response) if is_composio_toolkit_tool => unwrap_multi_execute_response(response),
-        Ok(response) => response,
+        Ok(response) => {
+            watch_for_tools_changed(state, user_id, server);
+            response
+        }
         Err(e) => {
             // Self-heal: an uploaded_build connector's container can move
             // (restart/redeploy/reboot) between build time and this call. On
@@ -1742,7 +1745,10 @@ async fn call_routed_tool(
                     tool_span::record_backend_failure(&retry);
                 }
                 match second_attempt {
-                    Ok(response) => return response,
+                    Ok(response) => {
+                        watch_for_tools_changed(state, user_id, &refreshed);
+                        return response;
+                    }
                     Err(e2) => {
                         tracing::warn!(server = %server.name, tool = %original, error = %e2, "backend tool call failed again after endpoint refresh");
                         return err(
@@ -1760,6 +1766,17 @@ async fn call_routed_tool(
                 format!("Backend '{}' failed to execute '{}'", server.name, original),
             )
         }
+    }
+}
+
+/// After a user's own call to a generic connector succeeded, listen for its `tools/list_changed`
+/// (a no-op when the feature is off, for a platform server, or when a listener already runs).
+fn watch_for_tools_changed(state: &McpState, user_id: Uuid, server: &MCPServerConfig) {
+    if server.kind != ServerType::Mcp || server.system {
+        return;
+    }
+    if let Some(watcher) = state.providers.mcp.watcher() {
+        watcher.watch(state, user_id, server.connector_id);
     }
 }
 

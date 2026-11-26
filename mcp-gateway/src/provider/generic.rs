@@ -12,13 +12,14 @@
 //! `data:` frame — this client handles both, exactly like the PoC.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::{McpError, Result};
+use crate::list_changed::ListChangedWatcher;
 use crate::types::{MCPServerConfig, ServerType};
 
 /// Protocol version advertised in the MCP `initialize` handshake when this
@@ -78,6 +79,14 @@ enum Attempt {
     NeedsSession,
 }
 
+/// What opening a backend's server-to-client event stream found.
+pub enum ListenOpen {
+    /// The backend has no such stream (MCP makes it optional).
+    Unsupported,
+    /// An open `text/event-stream` response.
+    Stream(reqwest::Response),
+}
+
 #[derive(Clone)]
 pub struct GenericMcpProvider {
     /// SSRF/DNS-rebinding-guarded client — used for every backend whose URL a
@@ -98,6 +107,10 @@ pub struct GenericMcpProvider {
     /// Connectors whose server announced `notifications/tools/list_changed` in a response, until
     /// the caller takes the notice ([`take_tools_changed`](Self::take_tools_changed)).
     tools_changed: Arc<Mutex<HashSet<Uuid>>>,
+    /// Told when a backend's event stream says its tools changed, between calls. Shared by every
+    /// clone of the provider and set once, at startup (`install_watcher`); unset, no stream is
+    /// opened and only a notice that rides a call's own response is acted on.
+    watcher: Arc<OnceLock<ListChangedWatcher>>,
 }
 
 impl GenericMcpProvider {
@@ -110,7 +123,19 @@ impl GenericMcpProvider {
             plain,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             tools_changed: Arc::new(Mutex::new(HashSet::new())),
+            watcher: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Give the provider the watcher to tell about `tools/list_changed`. `false` when one is
+    /// already installed (the first stays).
+    pub fn install_watcher(&self, watcher: ListChangedWatcher) -> bool {
+        self.watcher.set(watcher).is_ok()
+    }
+
+    /// The installed watcher, when the feature is on.
+    pub fn watcher(&self) -> Option<&ListChangedWatcher> {
+        self.watcher.get().filter(|w| w.enabled())
     }
 
     /// Whether `connector_id`'s server announced since the last call that its tools changed
@@ -271,6 +296,55 @@ impl GenericMcpProvider {
             return Ok(Attempt::NeedsSession);
         }
         Ok(Attempt::Done(parsed))
+    }
+
+    /// Open the backend's server-to-client event stream (`GET` on its endpoint), the channel
+    /// MCP servers announce `tools/list_changed` on between calls. The caller reads it.
+    ///
+    /// Unlike a call, the response is returned unread and the request has no overall timeout
+    /// (it would end the stream); `timeout` bounds only the wait for the response head.
+    pub async fn open_list_changed_stream(
+        &self,
+        server: &MCPServerConfig,
+        timeout: Duration,
+    ) -> Result<ListenOpen> {
+        let cached = self.sessions.lock().unwrap().get(&server.url).cloned();
+        let session = match cached {
+            Some(sid) => Some(sid),
+            None => {
+                let sid = self.initialize_session(server, timeout, None).await?;
+                if let Some(sid) = &sid {
+                    self.sessions
+                        .lock()
+                        .unwrap()
+                        .insert(server.url.clone(), sid.clone());
+                }
+                sid
+            }
+        };
+        let mut req = self
+            .client_for(server)
+            .get(&server.url)
+            .header("Accept", "text/event-stream");
+        if let Some(sid) = &session {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        for (k, v) in server
+            .headers
+            .iter()
+            .filter(|(k, _)| crate::net::connector_header_allowed(k))
+        {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| {
+                McpError::Backend(format!(
+                    "backend '{}' did not open its event stream in time",
+                    server.name
+                ))
+            })??;
+        classify_stream_response(self, server, session.as_deref(), resp)
     }
 
     /// Perform the MCP `initialize` handshake, returning the negotiated
@@ -444,14 +518,55 @@ fn is_notification(frame: &Value) -> bool {
     frame.get("method").is_some() && frame.get("id").is_none()
 }
 
+/// Whether `frame` is the `notifications/tools/list_changed` notification.
+pub(crate) fn is_tools_list_changed(frame: &Value) -> bool {
+    is_notification(frame) && frame["method"] == "notifications/tools/list_changed"
+}
+
 /// Whether an SSE body carries `notifications/tools/list_changed`.
 fn announces_tools_changed(content_type: &str, text: &str) -> bool {
     content_type.contains("text/event-stream")
         && sse_frames(text).any(|frame| {
-            serde_json::from_str::<Value>(frame).is_ok_and(|frame| {
-                is_notification(&frame) && frame["method"] == "notifications/tools/list_changed"
-            })
+            serde_json::from_str::<Value>(frame).is_ok_and(|frame| is_tools_list_changed(&frame))
         })
+}
+
+/// What an event-stream `GET` answered: a stream, "no stream here", or a failure worth retrying.
+fn classify_stream_response(
+    provider: &GenericMcpProvider,
+    server: &MCPServerConfig,
+    session: Option<&str>,
+    resp: reqwest::Response,
+) -> Result<ListenOpen> {
+    let status = resp.status();
+    if status.is_success() {
+        let is_stream = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+        return Ok(if is_stream {
+            ListenOpen::Stream(resp)
+        } else {
+            ListenOpen::Unsupported
+        });
+    }
+    match status.as_u16() {
+        // 404 on a request that carried a session is the session having ended, not a missing
+        // stream: forget it so the next attempt negotiates a new one.
+        404 if session.is_some() => {
+            provider.sessions.lock().unwrap().remove(&server.url);
+            Err(McpError::Backend(format!(
+                "backend '{}' ended its MCP session",
+                server.name
+            )))
+        }
+        404 | 405 | 501 => Ok(ListenOpen::Unsupported),
+        code => Err(McpError::Backend(format!(
+            "backend '{}' refused its event stream: HTTP {code}",
+            server.name
+        ))),
+    }
 }
 
 /// Truncate on a char boundary for safe error messages.

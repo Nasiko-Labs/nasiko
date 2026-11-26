@@ -7,6 +7,7 @@
 pub mod build;
 mod handlers;
 pub mod identity;
+pub(crate) mod list_changed;
 pub mod openapi;
 pub(crate) mod search_sync;
 mod service;
