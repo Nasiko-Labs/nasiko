@@ -35,6 +35,16 @@ impl WorkspaceRoots {
     }
 }
 
+/// `path` as a comparable absolute path: `.` and `..` resolved, and a relative path placed under
+/// the first root (or `/` while the workspace is unknown), the way [`scope_of`] reads it.
+pub fn resolve_path(path: &Path, roots: &WorkspaceRoots) -> PathBuf {
+    let base = roots
+        .get()
+        .and_then(<[PathBuf]>::first)
+        .map_or_else(|| PathBuf::from("/"), Clone::clone);
+    normalize(path, &base)
+}
+
 /// Where `paths` sit against `roots`: all inside one of them, at least one outside, or none named.
 pub fn scope_of(paths: &[PathBuf], roots: &WorkspaceRoots) -> PathScope {
     if paths.is_empty() {

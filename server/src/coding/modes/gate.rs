@@ -13,16 +13,19 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use nasiko_acp_client::sdk::schema::v1::SelectedPermissionOutcome;
 use nasiko_acp_client::{
-    PermissionDelegate, RequestPermissionRequest, RequestPermissionResponse, select_allow_option,
-    select_reject_option,
+    PermissionDelegate, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, select_allow_option, select_reject_option,
 };
 use nasiko_types::session_mode::{Action, SessionMode, Verdict, decide};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 use super::action::action_of;
+use super::approvals::Approvals;
 use super::event::ModeEvent;
+use super::operation::operation_of;
 use super::scope::{WorkspaceRoots, scope_of};
 use crate::coding::turn::CodingTurnEvent;
 
@@ -34,12 +37,25 @@ pub struct AskReason {
     pub action: &'static str,
 }
 
-/// What a turn needs to build a gate: the mode it enforces, and the workspace its paths are judged
-/// against (filled in once the shim reports it).
+/// What a turn needs to build a gate: the mode it enforces, the workspace its paths are judged
+/// against (filled in once the shim reports it), and the turn's approvals, which the permission
+/// gate records and the client methods spend. Cloning shares the roots and the approvals.
 #[derive(Debug, Clone)]
 pub struct GateSpec {
     pub mode: SessionMode,
     pub roots: WorkspaceRoots,
+    pub approvals: Approvals,
+}
+
+impl GateSpec {
+    /// A spec for `mode` with no workspace known yet and nothing approved.
+    pub fn new(mode: SessionMode, roots: WorkspaceRoots) -> Self {
+        Self {
+            mode,
+            roots,
+            approvals: Approvals::default(),
+        }
+    }
 }
 
 /// Where an `Ask` goes: a person, told why they are being asked.
@@ -57,6 +73,7 @@ pub trait AskPerson: Send + Sync {
 pub struct ModeGate {
     mode: SessionMode,
     roots: WorkspaceRoots,
+    approvals: Approvals,
     person: Option<Arc<dyn AskPerson>>,
     notices: Option<mpsc::UnboundedSender<CodingTurnEvent>>,
 }
@@ -64,9 +81,15 @@ pub struct ModeGate {
 impl ModeGate {
     /// A gate for `mode`, judging paths against `roots`.
     pub fn new(mode: SessionMode, roots: WorkspaceRoots) -> Self {
+        Self::from_spec(GateSpec::new(mode, roots))
+    }
+
+    /// A gate for a turn's spec: what a person approves is recorded in the spec's approvals.
+    pub fn from_spec(spec: GateSpec) -> Self {
         Self {
-            mode,
-            roots,
+            mode: spec.mode,
+            roots: spec.roots,
+            approvals: spec.approvals,
             person: None,
             notices: None,
         }
@@ -116,17 +139,125 @@ impl ModeGate {
 #[async_trait]
 impl PermissionDelegate for ModeGate {
     async fn decide(&self, request: &RequestPermissionRequest) -> RequestPermissionResponse {
-        let intent = action_of(request);
-        let scope = scope_of(&intent.paths, &self.roots);
-        match decide(self.mode, intent.action, scope) {
+        let (verdict, action) = self.judge(request);
+        let answer = match verdict {
             Verdict::Allow => select_allow_option(request),
             Verdict::Deny => {
-                self.announce_denied(request, intent.action);
+                self.announce_denied(request, action);
+                return select_reject_option(request);
+            }
+            Verdict::Ask => self.ask_person(request, action).await,
+        };
+        let answer = self.once_only(request, answer);
+        // Recorded before the agent hears the answer, so the write or command it then asks Nasiko
+        // to carry out always finds its approval. Only a person's approval is recorded.
+        if verdict == Verdict::Ask && approves(request, &answer) {
+            self.approvals
+                .record(request.tool_call.fields.raw_input.as_ref());
+        }
+        answer
+    }
+}
+
+impl ModeGate {
+    /// The mode's verdict on `request`, and the action it is about. The ACP kind is the adapter's
+    /// own label; the operation read from `rawInput` is what the call does in that harness's shape
+    /// (see [`operation`](super::operation)). The stricter reading wins, so `rawInput` can make a
+    /// decision stricter (a shell command Codex labels `read` is still a command) but never looser.
+    fn judge(&self, request: &RequestPermissionRequest) -> (Verdict, Action) {
+        let intent = action_of(request);
+        let by_kind = (
+            decide(
+                self.mode,
+                intent.action,
+                scope_of(&intent.paths, &self.roots),
+            ),
+            intent.action,
+        );
+        let Some(operation) = request
+            .tool_call
+            .fields
+            .raw_input
+            .as_ref()
+            .and_then(operation_of)
+        else {
+            return by_kind;
+        };
+        let mut paths = intent.paths;
+        paths.extend(operation.paths());
+        let by_operation = (
+            decide(self.mode, operation.action(), scope_of(&paths, &self.roots)),
+            operation.action(),
+        );
+        stricter(by_kind, by_operation)
+    }
+
+    /// An answer that lets the request run only this once. Every adapter offers a standing
+    /// permission (`allow_always`: Claude Code's and OpenCode's "always", Codex's
+    /// "approved-for-session") that it would remember and act on without asking again, past later
+    /// mode changes and past Nasiko. Such an answer becomes the request's `allow_once` option; with
+    /// none to give, it is refused below `auto` (at `auto` nothing is held back).
+    fn once_only(
+        &self,
+        request: &RequestPermissionRequest,
+        answer: RequestPermissionResponse,
+    ) -> RequestPermissionResponse {
+        if selected_kind(request, &answer) != Some(PermissionOptionKind::AllowAlways) {
+            return answer;
+        }
+        match request
+            .options
+            .iter()
+            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+        {
+            Some(once) => RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(once.option_id.clone()),
+            )),
+            None if self.mode < SessionMode::Auto => {
+                tracing::warn!(mode = %self.mode, "only a standing permission was offered; refusing");
                 select_reject_option(request)
             }
-            Verdict::Ask => self.ask_person(request, intent.action).await,
+            None => answer,
         }
     }
+}
+
+/// The stricter of two readings; on a tie, the one with a known action names it.
+fn stricter(a: (Verdict, Action), b: (Verdict, Action)) -> (Verdict, Action) {
+    let rank = |verdict: Verdict| match verdict {
+        Verdict::Allow => 0,
+        Verdict::Ask => 1,
+        Verdict::Deny => 2,
+    };
+    match rank(a.0).cmp(&rank(b.0)) {
+        std::cmp::Ordering::Greater => a,
+        std::cmp::Ordering::Less => b,
+        std::cmp::Ordering::Equal if a.1 == Action::Other => b,
+        std::cmp::Ordering::Equal => a,
+    }
+}
+
+/// The kind of the option `answer` picked, when it picked one the request offered.
+fn selected_kind(
+    request: &RequestPermissionRequest,
+    answer: &RequestPermissionResponse,
+) -> Option<PermissionOptionKind> {
+    let RequestPermissionOutcome::Selected(chosen) = &answer.outcome else {
+        return None;
+    };
+    request
+        .options
+        .iter()
+        .find(|option| option.option_id == chosen.option_id)
+        .map(|option| option.kind)
+}
+
+/// Whether `answer` picks one of the request's allow options.
+fn approves(request: &RequestPermissionRequest, answer: &RequestPermissionResponse) -> bool {
+    matches!(
+        selected_kind(request, answer),
+        Some(PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways)
+    )
 }
 
 /// The tool's ACP kind as its wire name (`edit`, `execute`, ...), if it gave one.
@@ -448,5 +579,113 @@ mod tests {
             plan.decide(&only_allow).await.outcome,
             RequestPermissionOutcome::Cancelled
         ));
+    }
+
+    /// A permission request shaped like Claude Code's adapter sends it: `rawInput` and a title,
+    /// with no kind and no locations.
+    fn claude_request(raw: serde_json::Value) -> RequestPermissionRequest {
+        RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new(
+                "call_1".to_owned(),
+                ToolCallUpdateFields::new().raw_input(raw),
+            ),
+            options(),
+        )
+    }
+
+    /// A person whose answer is fixed: a forged or cancelled outcome, as a broken or timed-out
+    /// approval path would give.
+    struct Answers(RequestPermissionOutcome);
+
+    #[async_trait]
+    impl AskPerson for Answers {
+        async fn ask(
+            &self,
+            _: &RequestPermissionRequest,
+            _: &AskReason,
+        ) -> RequestPermissionResponse {
+            RequestPermissionResponse::new(self.0.clone())
+        }
+    }
+
+    fn ledger_gate(
+        mode: SessionMode,
+        person: Option<Arc<dyn AskPerson>>,
+    ) -> (ModeGate, crate::coding::modes::approvals::Approvals) {
+        let spec = GateSpec::new(mode, roots());
+        let ledger = spec.approvals.clone();
+        let gate = ModeGate::from_spec(spec);
+        let gate = match person {
+            Some(person) => gate.with_person(person),
+            None => gate,
+        };
+        (gate, ledger)
+    }
+
+    #[tokio::test]
+    async fn an_approved_request_with_no_kind_is_recorded_from_its_raw_input() {
+        let approver: Arc<dyn AskPerson> = Scripted::new(true);
+        let (ask, ledger) = ledger_gate(SessionMode::Ask, Some(approver));
+        let write = claude_request(serde_json::json!({
+            "file_path": "/workspace/a.rs", "content": "x"
+        }));
+        assert_eq!(answer(&ask, &write).await.as_deref(), Some("allow"));
+        answer(
+            &ask,
+            &claude_request(serde_json::json!({ "command": "make" })),
+        )
+        .await;
+        assert!(ledger.take_write(std::path::Path::new("/workspace/a.rs"), "x", None, &roots()));
+        assert!(ledger.take_command("make"));
+    }
+
+    #[tokio::test]
+    async fn rejection_cancellation_a_forged_option_and_no_person_record_nothing() {
+        let raw = serde_json::json!({ "command": "make" });
+        let people: Vec<(&str, Option<Arc<dyn AskPerson>>)> = vec![
+            ("rejected", Some(Scripted::new(false) as Arc<dyn AskPerson>)),
+            (
+                "cancelled (a timeout or a dropped wait)",
+                Some(Arc::new(Answers(RequestPermissionOutcome::Cancelled))),
+            ),
+            (
+                "an option the agent never offered",
+                Some(Arc::new(Answers(RequestPermissionOutcome::Selected(
+                    nasiko_acp_client::sdk::schema::v1::SelectedPermissionOutcome::new(
+                        "allow_everything".to_owned(),
+                    ),
+                )))),
+            ),
+            (
+                "a reject option",
+                Some(Arc::new(Answers(RequestPermissionOutcome::Selected(
+                    nasiko_acp_client::sdk::schema::v1::SelectedPermissionOutcome::new(
+                        "reject".to_owned(),
+                    ),
+                )))),
+            ),
+            ("nobody to ask", None),
+        ];
+        for (case, person) in people {
+            let (ask, ledger) = ledger_gate(SessionMode::Ask, person);
+            answer(&ask, &claude_request(raw.clone())).await;
+            assert!(!ledger.take_command("make"), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_auto_allows_or_plan_refuses_is_never_recorded() {
+        // auto lets it through without a person: nothing was approved by anyone.
+        let approver: Arc<dyn AskPerson> = Scripted::new(true);
+        let (auto, unasked) = ledger_gate(SessionMode::Auto, Some(approver.clone()));
+        answer(&auto, &request(Some(ToolKind::Execute), &[])).await;
+        assert!(!unasked.take_command(""));
+        // plan refuses an execute outright, without asking.
+        let (plan, refused) = ledger_gate(SessionMode::Plan, Some(approver));
+        let mut call = claude_request(serde_json::json!({ "command": "make" }));
+        call.tool_call.fields.kind = Some(ToolKind::Execute);
+        assert_eq!(answer(&plan, &call).await.as_deref(), Some("reject"));
+        assert!(!refused.take_command("make"));
     }
 }
