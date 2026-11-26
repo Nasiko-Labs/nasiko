@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     extract::{Multipart, Path, Query, State, rejection::JsonRejection},
     http::{HeaderValue, StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -163,6 +163,8 @@ const SESSION_LIST_SELECT: &str = r#"
              ELSE a.name
            END AS agent_name,
            (a.coding_agent_integration_id IS NOT NULL) AS is_coding_agent,
+           CASE WHEN a.workload_kind = 'harness' THEN a.harness_id END AS harness,
+           CASE WHEN a.workload_kind = 'harness' THEN cs.runtime_state END AS runtime_state,
            lm.content AS last_message,
            agg.message_count,
            agg.trace_count,
@@ -665,6 +667,17 @@ async fn delete_session(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
+    // A harness session is deleted the one way every harness session is: never while a turn is
+    // using it, and with its sandbox, its token, its attachments and its archived messages.
+    match crate::sessions::SessionStore::new(state.db.clone())
+        .get(&session_id)
+        .await
+    {
+        Ok(Some(row)) => return delete_harness_session(&state, row).await,
+        Ok(None) => {}
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+
     // Collect S3 keys — propagate DB errors so we never silently orphan file rows.
     let uris: Vec<String> = match sqlx::query_scalar(
         "SELECT storage_uri FROM chat_message_files WHERE session_id = $1",
@@ -695,20 +708,9 @@ async fn delete_session(
         }
     }
 
-    // A harness session's sandbox is released once the row is gone, so it is looked up now: the
-    // row is not readable afterwards, and an unauthorized caller's delete below matches nothing.
-    let store = crate::sessions::SessionStore::new(state.db.clone());
-    let doomed = store
-        .get(&session_id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|row| row.sandbox_ref.is_some() && row.user_id == user_id);
-    // The sandbox itself is released and its token revoked only after the delete matched, from
-    // what was read above and what `RETURNING` hands back. RETURNING gives the deleted row's
-    // sandbox-token jti, so the credential of a harness
-    // session's sandbox dies with the session. Revoking from the deleted row (not before) means
-    // a caller who may not delete the session cannot revoke its token either.
+    // A sandbox token is revoked only after the delete matched, from what `RETURNING` hands back
+    // (a row whose harness agent was deleted can still carry one). Revoking from the deleted row
+    // (not before) means a caller who may not delete the session cannot revoke its token either.
     //
     // The session row and the request to erase its tiered (cold) messages commit
     // together, so a delete never leaves cold copies behind unrecorded. Only a
@@ -738,11 +740,6 @@ async fn delete_session(
 
     match result {
         Ok(Some((jti, may_be_cold))) => {
-            // The turn running on it, if any, notices on its next heartbeat and ends with
-            // "session was deleted".
-            if let Some(row) = doomed {
-                crate::sessions::teardown::release_row_sandbox(&state, &row).await;
-            }
             if let Some(jti) = jti {
                 crate::sessions::teardown::revoke_deleted(&state, &session_id, &jti).await;
             }
@@ -762,9 +759,36 @@ async fn delete_session(
     }
 }
 
+/// `DELETE /api/chat/sessions/{id}` on a harness session the caller owns
+/// (`sessions::delete::delete_session`); a session a turn is using is 409 `session_busy`, as on
+/// `DELETE /api/sessions/{id}`.
+async fn delete_harness_session(
+    state: &AppState,
+    row: crate::sessions::model::SessionRow,
+) -> Response {
+    use crate::sessions::delete::{Deleted, delete_session};
+    let session_id = row.session_id.clone();
+    match delete_session(state, row).await {
+        Ok(Deleted::Done) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Deleted::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Deleted::Busy) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "a turn is using this session", "code": "session_busy" })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(%e, session_id, "delete harness session failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// Removes a deleted chat's tiered messages off the request path. A busy tiering
 /// lock or a cold-store error leaves the recorded request for the tiering worker.
-fn spawn_cold_session_erasure(store: nasiko_event_store::EventStore, session_id: String) {
+pub(crate) fn spawn_cold_session_erasure(
+    store: nasiko_event_store::EventStore,
+    session_id: String,
+) {
     tokio::spawn(async move {
         match store.erase_session(&session_id).await {
             Ok(true) => tracing::debug!(session_id, "cold chat messages erased"),

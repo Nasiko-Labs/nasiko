@@ -3180,6 +3180,7 @@ async fn harness_agent_stream(
     .map_err(|e| match e {
         crate::coding::turn::CodingTurnError::Busy
         | crate::coding::turn::CodingTurnError::Superseded => A2aDispatchError::SessionBusy,
+        crate::coding::turn::CodingTurnError::SessionLimit => A2aDispatchError::SessionLimit,
         crate::coding::turn::CodingTurnError::NotConfigured(message) => {
             A2aDispatchError::Unavailable(message)
         }
@@ -3720,6 +3721,9 @@ pub enum A2aDispatchError {
     SessionNotFound,
     /// The harness session already has a turn running.
     SessionBusy,
+    /// Every running session of the caller's harness agent is in use, so the session's sandbox
+    /// could not start (`sessions::room`).
+    SessionLimit,
     /// A `reconnect_after_hitl_id` reconnect was for a HITL row that exists but isn't the
     /// caller's — same rule `authorize_hitl_action` enforces for every other `/api/hitl/*` route.
     Forbidden(String),
@@ -3785,6 +3789,11 @@ impl IntoResponse for A2aDispatchError {
                 StatusCode::CONFLICT,
                 -32608,
                 "another turn is already running for this session".to_string(),
+            ),
+            Self::SessionLimit => (
+                StatusCode::CONFLICT,
+                crate::sessions::room::SESSION_LIMIT_RPC_CODE,
+                crate::coding::turn::CodingTurnError::SessionLimit.to_string(),
             ),
             Self::Internal(e) => {
                 // `e` may carry raw DB/IO/upstream error text (see call sites) — log

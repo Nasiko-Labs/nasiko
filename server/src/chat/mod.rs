@@ -8,3 +8,4 @@ mod routes;
 pub mod turn_artifacts;
 
 pub use routes::router;
+pub(crate) use routes::spawn_cold_session_erasure;

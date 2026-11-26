@@ -512,6 +512,10 @@ pub async fn agent_proxy(
                 tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
                 Ok(not_configured_answer(&message))
             }
+            Err(e @ crate::coding::turn::CodingTurnError::SessionLimit) => {
+                tracing::info!(%agent_id, "harness turn refused: every running session is in use");
+                Ok(session_limit_answer(&e.to_string()))
+            }
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
                 Err(match e {
@@ -972,6 +976,17 @@ fn not_configured_answer(message: &str) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         axum::Json(error),
     ))
+}
+
+/// A harness turn refused because every running session of the caller's harness agent is in use
+/// (`sessions::room`): a `409` JSON-RPC error with `SESSION_LIMIT_RPC_CODE`, as dispatch answers it.
+fn session_limit_answer(message: &str) -> Response {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": crate::sessions::room::SESSION_LIMIT_RPC_CODE, "message": message },
+    });
+    axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
 }
 
 /// What [`answer_harness_task`] decided.

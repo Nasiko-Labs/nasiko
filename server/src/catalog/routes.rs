@@ -14,6 +14,7 @@ use uuid::Uuid;
 use nasiko_runtime::ContainerId;
 
 use crate::auth::Claims;
+use crate::sessions::delete::AgentSessions;
 use crate::state::AppState;
 
 use super::models::{Agent, AgentSummary, AgentVersion, CreateAgent, UpdateAgent};
@@ -776,15 +777,19 @@ pub(crate) struct AgentDetailResponse {
     /// compress_enabled gives above.
     #[serde(rename = "parking_policy")]
     parking_policy: String,
-    /// The highest session mode an administrator allows on this agent (`plan`, `ask`,
-    /// `auto_edit` or `auto`); `null` is no cap.
-    #[serde(rename = "max_session_mode")]
-    max_session_mode: Option<String>,
     /// Whether this server keeps a `resident` agent always on. `false` where every framework
     /// agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
     /// so the UI shows the choice unavailable instead of offering one that has no effect.
     #[serde(rename = "resident_available")]
     resident_available: bool,
+    /// What runs the agent: `agent`, `mcp_connector`, `acp_coding_agent` or `harness` (a user's own
+    /// harness agent, which runs their coding sessions and is never shared).
+    #[serde(rename = "workload_kind")]
+    workload_kind: String,
+    /// A harness agent's harness: an id from `GET /api/harnesses`, what `POST /api/sessions`
+    /// takes. `None` for every other agent.
+    #[serde(rename = "harness_id")]
+    harness_id: Option<String>,
     /// Whether this agent's card reads as code work, and so should be offered minimal-code
     /// mode at all. Served rather than re-derived in the browser: the settings page used to
     /// run its own `/code/i` over the skills, mirroring a Postgres `ILIKE '%code%'` in the
@@ -895,10 +900,9 @@ pub(crate) async fn get_one(
 
     let can_manage = crate::acl::can_manage_agent(&state, &claims, agent.id).await;
     // Columns the shared `Agent` row does not carry, so every query mapping into it keeps working.
-    let (coding_agent_integration_id, parking_policy, max_session_mode) =
-        match sqlx::query_as::<_, (Option<String>, String, Option<String>)>(
-            "SELECT coding_agent_integration_id, parking_policy, max_session_mode \
-             FROM agents WHERE id = $1",
+    let (coding_agent_integration_id, parking_policy) =
+        match sqlx::query_as::<_, (Option<String>, String)>(
+            "SELECT coding_agent_integration_id, parking_policy FROM agents WHERE id = $1",
         )
         .bind(agent.id)
         .fetch_one(&state.db)
@@ -930,8 +934,9 @@ pub(crate) async fn get_one(
         minimal_code_enabled: agent.minimal_code_enabled,
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
-        max_session_mode,
         resident_available: state.agent_scaling.honours_resident_policy(),
+        workload_kind: agent.workload_kind.clone(),
+        harness_id: agent.harness_id.clone(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),
         metadata: agent.metadata.0.clone(),
         status: agent.status.clone(),
@@ -1119,49 +1124,6 @@ async fn has_image(state: &AppState, id: Uuid) -> sqlx::Result<bool> {
         .map(|has| has.unwrap_or(false))
 }
 
-/// A `{"error", "code"}` body (`oss/docs/API_CONVENTIONS.md` §2) for a refusal in this module.
-fn coded_error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(serde_json::json!({ "error": message, "code": code })),
-    )
-        .into_response()
-}
-
-/// The `max_session_mode` an update asks for, validated, or the response that refuses it. `None`
-/// (field absent) leaves the stored value alone; `Some(None)` (`null`) clears the cap.
-///
-/// Only a superuser may change the cap, even to the value already stored, and only a superuser may
-/// clear it: it limits what the agent's own owner can do, so a cap the owner could lift would not
-/// be one.
-fn requested_session_cap(
-    claims: &Claims,
-    raw: Option<Option<&str>>,
-) -> Result<Option<Option<&'static str>>, Response> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    if !claims.is_superuser {
-        return Err(coded_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "only a superuser can set an agent's session mode cap",
-        ));
-    }
-    let Some(raw) = raw else {
-        return Ok(Some(None));
-    };
-    raw.parse::<nasiko_types::session_mode::SessionMode>()
-        .map(|mode| Some(Some(mode.as_str())))
-        .map_err(|_| {
-            coded_error(
-                StatusCode::BAD_REQUEST,
-                "unknown_mode",
-                "max_session_mode must be one of: plan, ask, auto_edit, auto",
-            )
-        })
-}
-
 /// Update an agent's catalog metadata. Owner-or-superuser only.
 #[utoipa::path(
     put,
@@ -1241,12 +1203,6 @@ pub(crate) async fn update(
                     .into_response();
             }
         },
-    };
-
-    let requested_cap = body.max_session_mode.as_ref().map(Option::as_deref);
-    let (cap_given, max_session_mode) = match requested_session_cap(&claims, requested_cap) {
-        Ok(cap) => (cap.is_some(), cap.flatten()),
-        Err(refusal) => return refusal,
     };
 
     let mut tx = match state.db.begin().await {
@@ -1356,7 +1312,6 @@ pub(crate) async fn update(
              workload_kind = COALESCE($16, workload_kind),
              hitl_enabled = COALESCE($17, hitl_enabled),
              parking_policy = COALESCE($18, parking_policy),
-             max_session_mode = CASE WHEN $20 THEN $19 ELSE max_session_mode END,
              updated_at = now()
            WHERE id = $1
            RETURNING *"#,
@@ -1383,8 +1338,6 @@ pub(crate) async fn update(
     .bind(workload_kind)
     .bind(body.hitl_enabled)
     .bind(parking_policy)
-    .bind(max_session_mode)
-    .bind(cap_given)
     .fetch_optional(&mut *tx)
     .await;
 
@@ -1432,7 +1385,9 @@ pub enum DeleteAgentOutcome {
     Deleted(DeletedAgent),
     Forbidden,
     NotFound,
-    Error(sqlx::Error),
+    /// A harness agent one of whose sessions a turn is using.
+    Busy,
+    Error(anyhow::Error),
 }
 
 pub async fn delete_agent(
@@ -1448,6 +1403,16 @@ pub async fn delete_agent(
     };
     if !crate::acl::can_manage_agent(state, &claims, agent_id).await {
         return DeleteAgentOutcome::Forbidden;
+    }
+    // A harness agent goes with its sessions, and only its owner deletes it, superusers included:
+    // its sessions are the owner's conversations. The user's next session of that harness creates
+    // a new one.
+    match crate::sessions::delete::delete_sessions_of_harness_agent(state, user_id, agent_id).await
+    {
+        Ok(AgentSessions::NotHarness | AgentSessions::Deleted) => {}
+        Ok(AgentSessions::NotOwner) => return DeleteAgentOutcome::Forbidden,
+        Ok(AgentSessions::Busy) => return DeleteAgentOutcome::Busy,
+        Err(e) => return DeleteAgentOutcome::Error(e),
     }
 
     // Claim the delete up front: one statement is both the existence check and
@@ -1481,7 +1446,7 @@ pub async fn delete_agent(
     {
         Ok(Some(n)) => n,
         Ok(None) => return DeleteAgentOutcome::NotFound,
-        Err(e) => return DeleteAgentOutcome::Error(e),
+        Err(e) => return DeleteAgentOutcome::Error(e.into()),
     };
 
     // Tombstone the agent's credentials - a destroyed agent's leaked env must not
@@ -1582,7 +1547,7 @@ pub async fn delete_agent(
 }
 
 /// Delete an agent and tear down its running containers (best-effort).
-/// Owner-or-superuser only.
+/// Owner-or-superuser only; a harness agent owner-only, with all its sessions.
 #[utoipa::path(
     delete,
     path = "/api/agents/{id}",
@@ -1592,8 +1557,9 @@ pub async fn delete_agent(
     ),
     responses(
         (status = 200, description = "Deleted", body = DeletedAgent),
-        (status = 403, description = "Caller cannot manage this agent"),
+        (status = 403, description = "Caller cannot manage this agent (a harness agent: not its owner)"),
         (status = 404, description = "No agent with this id"),
+        (status = 409, description = "A harness agent one of whose sessions a turn is using (`session_busy`)"),
     ),
 )]
 pub(crate) async fn delete(
@@ -1610,6 +1576,14 @@ pub(crate) async fn delete(
         DeleteAgentOutcome::Deleted(deleted) => (StatusCode::OK, Json(deleted)).into_response(),
         DeleteAgentOutcome::Forbidden => StatusCode::FORBIDDEN.into_response(),
         DeleteAgentOutcome::NotFound => StatusCode::NOT_FOUND.into_response(),
+        DeleteAgentOutcome::Busy => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "a turn is running in one of this agent's sessions; stop it first",
+                "code": "session_busy",
+            })),
+        )
+            .into_response(),
         DeleteAgentOutcome::Error(e) => {
             tracing::error!(%e, %id, "delete agent: claim soft delete");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()

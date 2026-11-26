@@ -11,6 +11,7 @@
 
 pub mod admission;
 pub mod catalog;
+pub mod delete;
 pub(crate) mod handshake;
 pub mod identity;
 pub mod keys;
@@ -21,6 +22,7 @@ pub mod pending;
 pub mod profile;
 pub mod readiness;
 pub mod reaper;
+pub mod room;
 pub mod routes;
 pub mod scratch;
 pub mod start;
