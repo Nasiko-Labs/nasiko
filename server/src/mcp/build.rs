@@ -575,13 +575,10 @@ pub async fn deploy_and_verify_uploaded_connector(
 
     if let Err(e) = settings.runtime.deploy(&spec).await {
         tracing::error!(build_id = %build_id, connector_id = %connector_id, %e, "mcp server build failed");
-        fail_mcp_connector(
-            &settings.db,
-            build_id,
-            connector_id,
-            &format!("deploy: {e}"),
-        )
-        .await;
+        // A deploy the runtime declined is reported in the words of the layer that declined it.
+        let reason =
+            crate::agents::utils::declined_message(&e).unwrap_or_else(|| format!("deploy: {e}"));
+        fail_mcp_connector(&settings.db, build_id, connector_id, &reason).await;
         return false;
     }
 
@@ -794,20 +791,6 @@ async fn sync_tools(
         nasiko_mcp_gateway::repo::upsert_connector_tools(db, connector_id, &parsed).await
     {
         tracing::warn!(connector_id = %connector_id, %e, "failed to sync tools after build");
-        return;
-    }
-    // Each tool's hints, so its class can be decided (TECH-2026-019 §6).
-    let annotations: Vec<(String, Option<serde_json::Value>)> = tools
-        .iter()
-        .filter_map(|t| {
-            let name = t.get("name").and_then(|n| n.as_str())?;
-            Some((name.to_string(), t.get("annotations").cloned()))
-        })
-        .collect();
-    if let Err(e) =
-        nasiko_mcp_gateway::tool_class::store_annotations(db, connector_id, &annotations).await
-    {
-        tracing::warn!(connector_id = %connector_id, %e, "failed to keep tool annotations after build");
     }
 }
 
