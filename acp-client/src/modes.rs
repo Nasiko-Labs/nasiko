@@ -69,6 +69,16 @@ impl SessionModes {
         self
     }
 
+    /// The surface to fall back to when the one [`from_response`](Self::from_response) picked is
+    /// refused: the legacy block, when the response carried it beside a mode config option.
+    pub(crate) fn alternate_in_response(
+        modes: Option<&SessionModeState>,
+        options: Option<&[SessionConfigOption]>,
+    ) -> Option<ModeSurface> {
+        let has_option = options.and_then(Self::from_config_options).is_some();
+        (has_option && modes.is_some()).then_some(ModeSurface::Legacy)
+    }
+
     /// The modes in a `session/new` or `session/load` response: the config option when there is
     /// one, else the legacy block, else none.
     pub(crate) fn from_response(
@@ -150,19 +160,53 @@ fn agent_mode(option: &SessionConfigSelectOption) -> AgentMode {
     }
 }
 
+/// One session's modes, and the other surface the agent is known to accept a switch on.
+#[derive(Debug, Clone)]
+struct Tracked {
+    modes: SessionModes,
+    alternate: Option<ModeSurface>,
+}
+
 /// What each session's agent says about its modes, kept current as responses and notifications
 /// arrive. Cloning shares the state.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ModeTracker(Arc<Mutex<HashMap<SessionId, SessionModes>>>);
+pub(crate) struct ModeTracker(Arc<Mutex<HashMap<SessionId, Tracked>>>);
 
 impl ModeTracker {
-    /// Record the modes a response reported for `session`.
+    /// Record the modes a response or a switch reported for `session`, keeping what is known about
+    /// its other surface.
     pub(crate) fn record(&self, session: &SessionId, modes: SessionModes) {
-        self.lock().insert(session.clone(), modes);
+        let mut sessions = self.lock();
+        let alternate = sessions
+            .get(session)
+            .and_then(|tracked| tracked.alternate.clone())
+            .filter(|alternate| *alternate != modes.surface);
+        sessions.insert(session.clone(), Tracked { modes, alternate });
+    }
+
+    /// Record a `session/new` or `session/load` response's modes, and the surface to fall back to.
+    pub(crate) fn record_opened(
+        &self,
+        session: &SessionId,
+        modes: SessionModes,
+        alternate: Option<ModeSurface>,
+    ) {
+        self.lock()
+            .insert(session.clone(), Tracked { modes, alternate });
     }
 
     pub(crate) fn get(&self, session: &SessionId) -> Option<SessionModes> {
-        self.lock().get(session).cloned()
+        self.lock()
+            .get(session)
+            .map(|tracked| tracked.modes.clone())
+    }
+
+    /// The other surface `session`'s agent advertised, to retry a switch on when its preferred one
+    /// is refused.
+    pub(crate) fn alternate(&self, session: &SessionId) -> Option<ModeSurface> {
+        self.lock()
+            .get(session)
+            .and_then(|tracked| tracked.alternate.clone())
     }
 
     /// Fold one `session/update` into the tracked state; updates that are not about modes pass.
@@ -174,7 +218,7 @@ impl ModeTracker {
             }
             SessionUpdate::ConfigOptionUpdate(update) => {
                 if let Some(modes) = SessionModes::from_config_options(&update.config_options) {
-                    self.record(session, modes);
+                    self.adopt_config_option(session, modes);
                 }
             }
             _ => {}
@@ -188,14 +232,28 @@ impl ModeTracker {
     /// `current` is for display; nothing safety-relevant may lean on it (a mode is applied afresh
     /// every turn rather than skipped because `current` already matches).
     fn set_current(&self, session: &SessionId, id: String) {
-        if let Some(modes) = self.lock().get_mut(session) {
-            modes.current = Some(id);
+        if let Some(tracked) = self.lock().get_mut(session) {
+            tracked.modes.current = Some(id);
         }
+    }
+
+    /// A mode config option seen in an update becomes the session's surface; a legacy block the
+    /// session had before stays known as the one to fall back to.
+    fn adopt_config_option(&self, session: &SessionId, modes: SessionModes) {
+        let mut sessions = self.lock();
+        let alternate = match sessions.get(session) {
+            Some(tracked) if tracked.modes.surface == ModeSurface::Legacy => {
+                Some(ModeSurface::Legacy)
+            }
+            Some(tracked) => tracked.alternate.clone(),
+            None => None,
+        };
+        sessions.insert(session.clone(), Tracked { modes, alternate });
     }
 
     /// The tracker holds plain data, so a panic elsewhere while it was locked left nothing half
     /// written: take the guard rather than propagate the poison.
-    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, SessionModes>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, Tracked>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -407,6 +465,55 @@ mod tests {
         }))
         .update;
         assert_eq!(current_mode_in(&model_only), None);
+    }
+
+    #[test]
+    fn a_response_with_both_surfaces_keeps_the_legacy_one_to_fall_back_to() {
+        assert_eq!(
+            SessionModes::alternate_in_response(Some(&legacy_state()), Some(&[mode_option("b")])),
+            Some(ModeSurface::Legacy)
+        );
+        assert_eq!(
+            SessionModes::alternate_in_response(Some(&legacy_state()), None),
+            None
+        );
+        assert_eq!(
+            SessionModes::alternate_in_response(None, Some(&[mode_option("b")])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_config_option_update_on_a_legacy_session_keeps_legacy_as_the_fallback() {
+        let tracker = ModeTracker::default();
+        tracker.record_opened(&session(), SessionModes::from_legacy(&legacy_state()), None);
+        assert_eq!(tracker.alternate(&session()), None);
+        tracker.observe(&notification(json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [{
+                "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                "currentValue": "plan",
+                "options": [{ "value": "build", "name": "Build" }, { "value": "plan", "name": "Plan" }]
+            }]
+        })));
+        assert!(matches!(
+            tracker.get(&session()).unwrap().surface,
+            ModeSurface::ConfigOption { .. }
+        ));
+        assert_eq!(tracker.alternate(&session()), Some(ModeSurface::Legacy));
+    }
+
+    #[test]
+    fn a_switch_recorded_on_the_fallback_surface_drops_it_as_the_alternate() {
+        let tracker = ModeTracker::default();
+        let options = SessionModes::from_config_options(&[mode_option("build")]).unwrap();
+        tracker.record_opened(&session(), options, Some(ModeSurface::Legacy));
+        tracker.record(&session(), SessionModes::from_legacy(&legacy_state()));
+        assert_eq!(
+            tracker.alternate(&session()),
+            None,
+            "the legacy surface is now the primary"
+        );
     }
 
     #[test]

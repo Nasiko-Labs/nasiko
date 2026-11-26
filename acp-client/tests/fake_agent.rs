@@ -231,13 +231,15 @@ async fn full_turn_streams_updates_and_finishes() {
     let sid = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("new_session");
+        .expect("new_session")
+        .id;
     let mut turn = conn.prompt(sid, "do the thing").expect("prompt");
 
     let mut saw_update = false;
     let stop = loop {
         match turn.recv().await {
             Some(TurnEvent::Update(_)) => saw_update = true,
+            Some(TurnEvent::ModeChanged { .. }) => {}
             Some(TurnEvent::Finished(reason)) => break reason,
             Some(TurnEvent::Failed(e)) => panic!("turn failed: {e:?}"),
             None => panic!("stream ended without a terminal event"),
@@ -274,7 +276,8 @@ async fn overlapping_prompt_is_rejected() {
     let sid = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("new_session");
+        .expect("new_session")
+        .id;
     let mut turn = conn.prompt(sid.clone(), "first").expect("first prompt");
 
     // A second prompt while the first turn is live must be rejected up front.
@@ -339,7 +342,8 @@ async fn cancel_reaches_the_agent_mid_turn() {
     let sid = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("new_session");
+        .expect("new_session")
+        .id;
     let mut turn = conn.prompt(sid.clone(), "long task").expect("prompt");
 
     // Wait until the turn is running on the agent, then cancel it.
@@ -401,7 +405,8 @@ async fn open(transport: Channel) -> (AcpConnection, SessionId) {
     let sid = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("new_session");
+        .expect("new_session")
+        .id;
     (conn, sid)
 }
 
@@ -431,6 +436,93 @@ async fn session_new_modes_are_tracked_and_a_legacy_switch_uses_set_mode() {
     assert_eq!(outcome.modes.current.as_deref(), Some("plan"));
     assert_eq!(conn.modes(&sid).unwrap().current.as_deref(), Some("plan"));
 
+    drop(conn);
+    finish(agent).await;
+}
+
+#[tokio::test]
+async fn opening_a_session_returns_its_id_and_the_modes_it_advertised() {
+    let (transport, mut peer) = Channel::duplex();
+    let agent = tokio::spawn(async move {
+        handshake_with(&mut peer, legacy_modes("default")).await;
+        while peer.rx.next().await.is_some() {}
+    });
+    let conn = AcpConnection::connect(transport, AcpConnectConfig::default())
+        .await
+        .expect("connect");
+    let info = conn
+        .new_session(NewSessionParams::new("/workspace"))
+        .await
+        .expect("new_session");
+    assert_eq!(info.id, SessionId::new("fake-session"));
+    let modes = info.modes.expect("the response advertised modes");
+    assert_eq!(modes.advertised_ids(), ["default", "plan"]);
+    assert_eq!(modes.current.as_deref(), Some("default"));
+    drop(conn);
+    finish(agent).await;
+}
+
+#[tokio::test]
+async fn a_session_with_no_modes_opens_with_none() {
+    let (transport, mut peer) = Channel::duplex();
+    let agent = tokio::spawn(async move {
+        handshake(&mut peer).await;
+        while peer.rx.next().await.is_some() {}
+    });
+    let conn = AcpConnection::connect(transport, AcpConnectConfig::default())
+        .await
+        .expect("connect");
+    let info = conn
+        .new_session(NewSessionParams::new("/workspace"))
+        .await
+        .expect("new_session");
+    assert!(info.modes.is_none());
+    drop(conn);
+    finish(agent).await;
+}
+
+#[tokio::test]
+async fn a_refused_config_option_switch_falls_back_to_set_mode_when_both_were_advertised() {
+    let (transport, mut peer) = Channel::duplex();
+    let agent = tokio::spawn(async move {
+        let mut both = legacy_modes("default");
+        both["configOptions"] = json!([mode_option("build")]);
+        handshake_with(&mut peer, both).await;
+        let id = expect_request(&mut peer, "session/set_config_option").await;
+        respond_method_not_found(&peer, id);
+        let (id, params) = expect_request_with_params(&mut peer, "session/set_mode").await;
+        assert_eq!(params["modeId"], "plan");
+        respond(&peer, id, json!({}));
+        while peer.rx.next().await.is_some() {}
+    });
+
+    let (conn, sid) = open(transport).await;
+    let outcome = conn
+        .set_mode(sid.clone(), "plan")
+        .await
+        .expect("the fallback switch succeeds");
+    assert_eq!(outcome.modes.surface, ModeSurface::Legacy);
+    assert_eq!(outcome.modes.current.as_deref(), Some("plan"));
+    drop(conn);
+    finish(agent).await;
+}
+
+#[tokio::test]
+async fn a_refused_switch_with_no_other_surface_is_an_error() {
+    let (transport, mut peer) = Channel::duplex();
+    let agent = tokio::spawn(async move {
+        handshake_with(&mut peer, config_option_modes("build")).await;
+        let id = expect_request(&mut peer, "session/set_config_option").await;
+        respond_method_not_found(&peer, id);
+        while peer.rx.next().await.is_some() {}
+    });
+
+    let (conn, sid) = open(transport).await;
+    let refused = conn.set_mode(sid.clone(), "plan").await;
+    assert!(
+        matches!(refused, Err(AcpError::Protocol { code: -32601, .. })),
+        "{refused:?}"
+    );
     drop(conn);
     finish(agent).await;
 }
@@ -586,10 +678,18 @@ async fn a_mode_update_during_a_turn_is_tracked_and_still_streamed() {
     let (conn, sid) = open(transport).await;
     let mut turn = conn.prompt(sid.clone(), "go").expect("prompt");
     let mut streamed_mode_update = false;
+    let mut changed_to = Vec::new();
     loop {
         match turn.recv().await {
             Some(TurnEvent::Update(update)) => {
                 streamed_mode_update |= matches!(*update, SessionUpdate::CurrentModeUpdate(_));
+            }
+            Some(TurnEvent::ModeChanged { mode_id }) => {
+                assert!(
+                    streamed_mode_update,
+                    "ModeChanged follows the update that carried it"
+                );
+                changed_to.push(mode_id);
             }
             Some(TurnEvent::Finished(_)) => break,
             Some(TurnEvent::Failed(e)) => panic!("turn failed: {e:?}"),
@@ -600,6 +700,7 @@ async fn a_mode_update_during_a_turn_is_tracked_and_still_streamed() {
         streamed_mode_update,
         "the update must still reach the turn's stream"
     );
+    assert_eq!(changed_to, ["plan"], "one ModeChanged for the switch");
     assert_eq!(conn.modes(&sid).unwrap().current.as_deref(), Some("plan"));
 
     drop(conn);
@@ -636,6 +737,196 @@ async fn a_switch_while_a_turn_is_live_is_rejected() {
         }
     }
 
+    drop(conn);
+    finish(agent).await;
+}
+
+/// Answers file and terminal requests in memory, refusing writes under `/blocked`.
+struct MemoryMethods {
+    written: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl nasiko_acp_client::ClientMethods for MemoryMethods {
+    async fn read_text_file(
+        &self,
+        _: nasiko_acp_client::sdk::schema::v1::ReadTextFileRequest,
+    ) -> Result<
+        nasiko_acp_client::sdk::schema::v1::ReadTextFileResponse,
+        nasiko_acp_client::sdk::Error,
+    > {
+        Ok(nasiko_acp_client::sdk::schema::v1::ReadTextFileResponse::new("hello"))
+    }
+    async fn write_text_file(
+        &self,
+        req: nasiko_acp_client::sdk::schema::v1::WriteTextFileRequest,
+    ) -> Result<
+        nasiko_acp_client::sdk::schema::v1::WriteTextFileResponse,
+        nasiko_acp_client::sdk::Error,
+    > {
+        let path = req.path.display().to_string();
+        if path.starts_with("/blocked") {
+            return Err(nasiko_acp_client::sdk::Error::new(
+                -32003,
+                "plan mode does not allow edit",
+            ));
+        }
+        self.written.lock().unwrap().push((path, req.content));
+        Ok(nasiko_acp_client::sdk::schema::v1::WriteTextFileResponse::new())
+    }
+    async fn create_terminal(
+        &self,
+        _: nasiko_acp_client::sdk::schema::v1::CreateTerminalRequest,
+    ) -> Result<
+        nasiko_acp_client::sdk::schema::v1::CreateTerminalResponse,
+        nasiko_acp_client::sdk::Error,
+    > {
+        Ok(nasiko_acp_client::sdk::schema::v1::CreateTerminalResponse::new("term_1".to_owned()))
+    }
+    async fn terminal_output(
+        &self,
+        _: nasiko_acp_client::sdk::schema::v1::TerminalOutputRequest,
+    ) -> Result<
+        nasiko_acp_client::sdk::schema::v1::TerminalOutputResponse,
+        nasiko_acp_client::sdk::Error,
+    > {
+        Ok(nasiko_acp_client::sdk::schema::v1::TerminalOutputResponse::new("ok\n", false))
+    }
+    async fn wait_for_terminal_exit(
+        &self,
+        _: nasiko_acp_client::sdk::schema::v1::WaitForTerminalExitRequest,
+    ) -> Result<
+        nasiko_acp_client::sdk::schema::v1::WaitForTerminalExitResponse,
+        nasiko_acp_client::sdk::Error,
+    > {
+        Ok(
+            nasiko_acp_client::sdk::schema::v1::WaitForTerminalExitResponse::new(
+                nasiko_acp_client::sdk::schema::v1::TerminalExitStatus::new().exit_code(0),
+            ),
+        )
+    }
+    async fn kill_terminal(
+        &self,
+        _: nasiko_acp_client::sdk::schema::v1::KillTerminalRequest,
+    ) -> Result<
+        nasiko_acp_client::sdk::schema::v1::KillTerminalResponse,
+        nasiko_acp_client::sdk::Error,
+    > {
+        Ok(nasiko_acp_client::sdk::schema::v1::KillTerminalResponse::new())
+    }
+    async fn release_terminal(
+        &self,
+        _: nasiko_acp_client::sdk::schema::v1::ReleaseTerminalRequest,
+    ) -> Result<
+        nasiko_acp_client::sdk::schema::v1::ReleaseTerminalResponse,
+        nasiko_acp_client::sdk::Error,
+    > {
+        Ok(nasiko_acp_client::sdk::schema::v1::ReleaseTerminalResponse::new())
+    }
+}
+
+/// Send the client a request as the agent, and return the client's response as JSON.
+async fn ask_client(peer: &mut Channel, id: i64, method: &str, params: Value) -> Value {
+    let raw = RawJsonRpcMessage::request(method.to_owned(), params, RequestId::Number(id))
+        .expect("request should form valid JSON-RPC");
+    peer.tx
+        .unbounded_send(TransportFrame::Single(raw))
+        .expect("client should accept the request");
+    loop {
+        match peer.rx.next().await {
+            Some(TransportFrame::Single(msg @ RawJsonRpcMessage::Response(_))) => {
+                return serde_json::to_value(&msg).unwrap();
+            }
+            Some(_) => continue,
+            None => panic!("client closed before answering {method}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_and_terminal_requests_are_offered_and_answered_by_the_client() {
+    let (transport, mut peer) = Channel::duplex();
+    let agent = tokio::spawn(async move {
+        let (init_id, init) = expect_request_with_params(&mut peer, "initialize").await;
+        assert_eq!(init["clientCapabilities"]["fs"]["writeTextFile"], true);
+        assert_eq!(init["clientCapabilities"]["terminal"], true);
+        respond(
+            &peer,
+            init_id,
+            serde_json::to_value(InitializeResponse::new(ProtocolVersion::V1)).unwrap(),
+        );
+        let new_id = expect_request(&mut peer, "session/new").await;
+        respond(
+            &peer,
+            new_id,
+            serde_json::to_value(NewSessionResponse::new(SessionId::new("fake-session"))).unwrap(),
+        );
+        let wrote = ask_client(
+            &mut peer,
+            900,
+            "fs/write_text_file",
+            json!({"sessionId": "fake-session", "path": "/workspace/a.rs", "content": "x"}),
+        )
+        .await;
+        assert!(wrote.get("error").is_none(), "{wrote}");
+        let refused = ask_client(
+            &mut peer,
+            901,
+            "fs/write_text_file",
+            json!({"sessionId": "fake-session", "path": "/blocked/b.rs", "content": "y"}),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], -32003, "{refused}");
+        let terminal = ask_client(
+            &mut peer,
+            902,
+            "terminal/create",
+            json!({"sessionId": "fake-session", "command": "cargo", "args": ["test"]}),
+        )
+        .await;
+        assert_eq!(terminal["result"]["terminalId"], "term_1", "{terminal}");
+        let exited = ask_client(
+            &mut peer,
+            903,
+            "terminal/wait_for_exit",
+            json!({"sessionId": "fake-session", "terminalId": "term_1"}),
+        )
+        .await;
+        assert_eq!(exited["result"]["exitCode"], 0, "{exited}");
+        while peer.rx.next().await.is_some() {}
+    });
+
+    let methods = std::sync::Arc::new(MemoryMethods {
+        written: std::sync::Mutex::new(Vec::new()),
+    });
+    let config = AcpConnectConfig {
+        client_offer: nasiko_acp_client::ClientOffer {
+            fs: true,
+            terminal: true,
+            terminal_output_meta: false,
+        },
+        client_methods: Some(methods.clone()),
+        ..AcpConnectConfig::default()
+    };
+    let conn = AcpConnection::connect(transport, config)
+        .await
+        .expect("connect");
+    let _sid = conn
+        .new_session(NewSessionParams::new("/workspace"))
+        .await
+        .expect("new_session")
+        .id;
+    // Let the agent's requests round-trip before the connection drops.
+    for _ in 0..50 {
+        if agent.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        methods.written.lock().unwrap().as_slice(),
+        [("/workspace/a.rs".to_owned(), "x".to_owned())]
+    );
     drop(conn);
     finish(agent).await;
 }

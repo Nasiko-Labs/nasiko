@@ -185,9 +185,22 @@ pub struct UpdateAgent {
     /// becomes one that can be parked at its next deploy.
     pub parking_policy: Option<String>,
     /// The highest session mode a session on this agent may use: `plan`, `ask`, `auto_edit` or
-    /// `auto` (which is no cap). Omitted = leave as-is. Superusers only: a cap the agent's owner
-    /// could lift would not be one.
-    pub max_session_mode: Option<String>,
+    /// `auto`. Omitted = leave as-is; `null` = clear the cap, so the default applies again (the
+    /// level the agent's own HITL setting allows: `auto` is off by default). Superusers only, both
+    /// to set and to clear: a cap the agent's owner could lift would not be one.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    pub max_session_mode: Option<Option<String>>,
+}
+
+/// A field that is present, even as `null`, is `Some`; only an absent one is `None` (with
+/// `#[serde(default)]`), so `null` can mean "clear" and absence "leave as-is".
+fn present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn default_activate_version() -> bool {

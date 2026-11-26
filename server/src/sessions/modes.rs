@@ -7,6 +7,11 @@
 //!
 //! A session that never picked a mode keeps today's behaviour exactly (the agent's `hitl_enabled`
 //! flag decides), unless an administrator's ceiling is below what that behaviour amounts to.
+//!
+//! `auto` is off by default (TECH-2026-019 §3): with no administrator cap, the ceiling is what the
+//! agent's own configuration already allows ([`legacy_level`]), so picking a mode can make a session
+//! stricter but never looser. An agent that makes a person approve every tool call stays at `ask`
+//! until an administrator raises its cap.
 
 use nasiko_types::session_mode::{ModeSelection, SessionMode, ceiling_for};
 use serde::{Deserialize, Serialize};
@@ -52,6 +57,12 @@ impl ModeContext {
             gateable: CodingAgentKind::from_harness_id(&harness.id).is_ok(),
         }
     }
+
+    /// The highest mode a session on this agent may use: the administrator's cap, or with none the
+    /// level the agent's own configuration already allows, so `auto` is off by default.
+    pub fn ceiling(&self) -> SessionMode {
+        ceiling_for(self.max_session_mode, legacy_level(self.hitl_enabled))
+    }
 }
 
 /// What a session's mode comes to for one turn.
@@ -74,12 +85,14 @@ pub struct ResolvedMode {
 /// Resolve the stored pick (`chat_sessions.desired_mode`) against the agent's settings.
 pub fn resolve(stored_pick: Option<&str>, context: &ModeContext) -> ResolvedMode {
     let mut warnings = Vec::new();
-    let requested = read_pick(stored_pick, &mut warnings);
+    let ceiling = context.ceiling();
+    let requested = read_pick(stored_pick, &mut warnings)
+        .map(|pick| hold_agent_pick(pick, context, ceiling, &mut warnings));
     let legacy = legacy_level(context.hitl_enabled);
-    let ceiling = ceiling_for(context.max_session_mode);
     let base = match &requested {
         Some(ModeSelection::Canonical(mode)) => *mode,
-        Some(ModeSelection::Agent(id)) => context.map.canonical_for_native(id),
+        // The gate holds an agent mode to the strictest reading of it, never the loosest.
+        Some(ModeSelection::Agent(id)) => context.map.gate_mode_of(id),
         None => legacy,
     };
     let effective = base.min(ceiling);
@@ -94,6 +107,26 @@ pub fn resolve(stored_pick: Option<&str>, context: &ModeContext) -> ResolvedMode
         effective,
         ceiling,
         warnings,
+    }
+}
+
+/// A stored pick of one of the agent's own modes that the agent's ceiling no longer allows (the cap
+/// was lowered after the pick) becomes the ceiling itself. Left as an agent pick, the turn would
+/// switch the agent into its own looser mode, where it never asks and the gate cannot hold it.
+fn hold_agent_pick(
+    pick: ModeSelection,
+    context: &ModeContext,
+    ceiling: SessionMode,
+    warnings: &mut Vec<String>,
+) -> ModeSelection {
+    match pick {
+        ModeSelection::Agent(id) if context.map.canonical_for_native(&id) > ceiling => {
+            warnings.push(format!(
+                "this agent allows at most {ceiling}, so its own mode {id} runs as {ceiling}"
+            ));
+            ModeSelection::Canonical(ceiling)
+        }
+        other => other,
     }
 }
 
@@ -135,6 +168,10 @@ pub enum ModeError {
     Unknown,
     #[error("the agent has no mode with that id")]
     UnknownAgentMode,
+    /// The agent's own modes are not known until a turn has opened its session, so an id cannot
+    /// be checked yet; storing it unchecked would let a typo run unverified.
+    #[error("the agent's own modes are not known until the session's first turn")]
+    AgentModesUnknown,
     #[error("this harness's own modes cannot be selected")]
     AgentModeNotSelectable,
     #[error("this harness has no known way to gate a mode")]
@@ -161,7 +198,7 @@ pub fn validate_pick(
             context.map.canonical_for_native(id)
         }
     };
-    let ceiling = ceiling_for(context.max_session_mode);
+    let ceiling = context.ceiling();
     if counts_as > ceiling {
         return Err(ModeError::AboveCeiling {
             mode: counts_as,
@@ -175,8 +212,10 @@ pub fn validate_pick(
     Ok(selection)
 }
 
-/// An agent's own mode may be picked only if it exists and the agent can always be put back where
-/// a Nasiko mode wants it, which needs every Nasiko mode mapped to a real agent mode.
+/// An agent's own mode may be picked only if the agent advertised it and can always be put back
+/// where a Nasiko mode wants it, which needs every Nasiko mode mapped to a real agent mode. Before
+/// any turn has recorded what the agent advertises there is nothing to check an id against, so the
+/// pick waits for one.
 fn check_agent_mode(
     id: &str,
     context: &ModeContext,
@@ -185,7 +224,10 @@ fn check_agent_mode(
     if !context.map.resets_natively() {
         return Err(ModeError::AgentModeNotSelectable);
     }
-    if !advertised.is_empty() && !advertised.iter().any(|offered| offered == id) {
+    if advertised.is_empty() {
+        return Err(ModeError::AgentModesUnknown);
+    }
+    if !advertised.iter().any(|offered| offered == id) {
         return Err(ModeError::UnknownAgentMode);
     }
     Ok(())
@@ -397,13 +439,73 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_mode_counts_as_the_canonical_mode_it_maps_to() {
+    fn an_agent_mode_is_gated_as_the_strictest_mode_it_could_stand_for() {
         let at = |pick: &str| resolve(Some(pick), &context(false, None, claude())).effective;
         assert_eq!(at("agent:plan"), SessionMode::Plan);
-        assert_eq!(at("agent:default"), SessionMode::AutoEdit);
+        // `default` stands for both ask and auto_edit: the gate holds it to ask.
+        assert_eq!(at("agent:default"), SessionMode::Ask);
         assert_eq!(at("agent:bypassPermissions"), SessionMode::Auto);
-        // An id Nasiko cannot place must be assumed to allow anything.
-        assert_eq!(at("agent:dontAsk"), SessionMode::Auto);
+        // Unmapped ids are read by keyword, or asked about: never run as auto.
+        assert_eq!(at("agent:acceptEdits"), SessionMode::AutoEdit);
+        assert_eq!(at("agent:dontAsk"), SessionMode::Ask);
+        assert_eq!(at("agent:acceptEdtis"), SessionMode::AutoEdit);
+        assert_eq!(at("agent:nonsense"), SessionMode::Ask);
+    }
+
+    #[test]
+    fn with_no_cap_auto_is_off_for_an_agent_that_asks_a_person() {
+        let hitl = context(true, None, claude());
+        assert_eq!(hitl.ceiling(), SessionMode::Ask);
+        for looser in ["auto_edit", "auto"] {
+            assert!(
+                matches!(
+                    validate_pick(looser, &hitl, &[]),
+                    Err(ModeError::AboveCeiling {
+                        ceiling: SessionMode::Ask,
+                        ..
+                    })
+                ),
+                "{looser}"
+            );
+        }
+        assert!(validate_pick("plan", &hitl, &[]).is_ok());
+        assert!(validate_pick("ask", &hitl, &[]).is_ok());
+        // A stored `auto` from before the rule is held down to ask, and says so.
+        let held = resolve(Some("auto"), &hitl);
+        assert_eq!(held.effective, SessionMode::Ask);
+        assert!(!held.warnings.is_empty());
+        // An agent that never asked allows nothing more by a pick than it already does.
+        assert_eq!(context(false, None, claude()).ceiling(), SessionMode::Auto);
+    }
+
+    #[test]
+    fn an_administrator_can_still_allow_auto_on_an_agent_that_asks() {
+        let raised = context(true, Some(SessionMode::Auto), claude());
+        assert_eq!(raised.ceiling(), SessionMode::Auto);
+        assert_eq!(
+            validate_pick("auto", &raised, &[]),
+            Ok(ModeSelection::Canonical(SessionMode::Auto))
+        );
+        assert_eq!(resolve(Some("auto"), &raised).effective, SessionMode::Auto);
+    }
+
+    #[test]
+    fn an_agent_pick_above_a_lowered_cap_runs_as_the_cap_not_the_agents_own_mode() {
+        let capped = context(false, Some(SessionMode::Ask), claude());
+        let resolved = resolve(Some("agent:bypassPermissions"), &capped);
+        assert_eq!(
+            resolved.requested,
+            Some(ModeSelection::Canonical(SessionMode::Ask)),
+            "the turn must switch the agent by the map, not into bypassPermissions"
+        );
+        assert_eq!(resolved.effective, SessionMode::Ask);
+        assert!(resolved.warnings[0].contains("bypassPermissions"));
+        // A pick the cap still allows is kept as the agent's own mode.
+        let kept = resolve(Some("agent:plan"), &capped);
+        assert_eq!(
+            kept.requested,
+            Some(ModeSelection::Agent("plan".to_owned()))
+        );
     }
 
     #[test]
@@ -507,16 +609,25 @@ mod tests {
             validate_pick("agent:nope", &ctx, &advertised),
             Err(ModeError::UnknownAgentMode)
         );
-        // Before any turn has recorded the advertised modes there is nothing to check against.
-        assert!(validate_pick("agent:nope", &ctx, &[]).is_ok());
+        // Before any turn has recorded the advertised modes there is nothing to check an id
+        // against, so it is refused rather than stored unchecked.
+        assert_eq!(
+            validate_pick("agent:nope", &ctx, &[]),
+            Err(ModeError::AgentModesUnknown)
+        );
+        assert_eq!(
+            validate_pick("agent:plan", &ctx, &[]),
+            Err(ModeError::AgentModesUnknown)
+        );
     }
 
     #[test]
     fn an_agent_mode_is_held_to_the_ceiling_by_what_it_counts_as() {
         let ctx = context(false, Some(SessionMode::Ask), claude());
-        assert!(validate_pick("agent:plan", &ctx, &[]).is_ok());
+        let advertised = vec!["plan".to_owned(), "bypassPermissions".to_owned()];
+        assert!(validate_pick("agent:plan", &ctx, &advertised).is_ok());
         assert_eq!(
-            validate_pick("agent:bypassPermissions", &ctx, &[]),
+            validate_pick("agent:bypassPermissions", &ctx, &advertised),
             Err(ModeError::AboveCeiling {
                 mode: SessionMode::Auto,
                 ceiling: SessionMode::Ask

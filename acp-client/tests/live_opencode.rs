@@ -39,7 +39,8 @@ async fn full_turn_against_opencode() {
     let session = conn
         .new_session(NewSessionParams::new(cwd))
         .await
-        .expect("session/new");
+        .expect("session/new")
+        .id;
 
     let mut turn = conn
         .prompt(session, "What is 2 + 2? Reply with just the number.")
@@ -53,6 +54,7 @@ async fn full_turn_against_opencode() {
                 updates += 1;
                 eprintln!("update #{updates}: {update:?}");
             }
+            TurnEvent::ModeChanged { mode_id } => eprintln!("agent switched to {mode_id}"),
             TurnEvent::Finished(reason) => {
                 stop = Some(reason);
                 break;

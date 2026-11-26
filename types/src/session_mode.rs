@@ -238,10 +238,14 @@ fn by_mode(mode: SessionMode, [plan, ask, auto_edit, auto]: [Verdict; 4]) -> Ver
     }
 }
 
-/// The highest mode a session may use, given an agent's configured maximum. No maximum means no
-/// cap: today's behaviour, and the one place a rule about who may use `auto` would plug in.
-pub fn ceiling_for(max: Option<SessionMode>) -> SessionMode {
-    max.unwrap_or(SessionMode::Auto)
+/// The highest mode a session may use: the agent's configured maximum when an administrator set
+/// one, else `unset`, the default the caller derives from the agent's own settings.
+///
+/// The default is the caller's, not `auto`: "auto off by default" means no session may be picked
+/// into more freedom than the agent's own configuration already gives it, so an agent that makes a
+/// person approve every tool call cannot be switched to `auto` by whoever owns the session.
+pub fn ceiling_for(max: Option<SessionMode>, unset: SessionMode) -> SessionMode {
+    max.unwrap_or(unset)
 }
 
 #[cfg(test)]
@@ -435,8 +439,17 @@ mod tests {
     }
 
     #[test]
-    fn no_configured_maximum_means_no_cap() {
-        assert_eq!(ceiling_for(None), SessionMode::Auto);
-        assert_eq!(ceiling_for(Some(SessionMode::Ask)), SessionMode::Ask);
+    fn a_configured_maximum_wins_and_no_maximum_takes_the_callers_default() {
+        assert_eq!(ceiling_for(None, SessionMode::Ask), SessionMode::Ask);
+        assert_eq!(ceiling_for(None, SessionMode::Auto), SessionMode::Auto);
+        assert_eq!(
+            ceiling_for(Some(SessionMode::Auto), SessionMode::Ask),
+            SessionMode::Auto,
+            "an administrator may allow auto explicitly"
+        );
+        assert_eq!(
+            ceiling_for(Some(SessionMode::Plan), SessionMode::Auto),
+            SessionMode::Plan
+        );
     }
 }

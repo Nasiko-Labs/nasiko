@@ -85,10 +85,52 @@ impl ModeMap {
             .max()
     }
 
-    /// The Nasiko mode an agent mode counts as: [`known_mode_of`](Self::known_mode_of), or `Auto`
-    /// for an id Nasiko cannot place, because an unknown mode must be assumed to allow anything.
+    /// The Nasiko mode an agent mode counts as **against a ceiling**: [`known_mode_of`](Self::known_mode_of),
+    /// or `Auto` for an id Nasiko cannot place, because an unknown mode must be assumed to allow
+    /// anything. Only for deciding whether a pick is allowed; never the mode a gate enforces (see
+    /// [`gate_mode_of`](Self::gate_mode_of)).
     pub fn canonical_for_native(&self, native_id: &str) -> SessionMode {
         self.known_mode_of(native_id).unwrap_or(SessionMode::Auto)
+    }
+
+    /// The Nasiko mode Nasiko's own gate enforces while the agent sits in `native_id`. The opposite
+    /// reading from [`canonical_for_native`](Self::canonical_for_native): here a doubt must make the
+    /// gate stricter, never looser.
+    ///
+    /// - An id several modes share (Claude's `default` is both `ask` and `auto_edit`) is held to the
+    ///   strictest of them.
+    /// - An id the map does not name is read from its keywords (TECH-2026-019 §4: `plan`/`read`,
+    ///   `accept`, `bypass`, and `default` for `ask`), so `acceptEdits` gates as `auto_edit`, not as
+    ///   `auto`.
+    /// - An id nothing places (`dontAsk`, a typo) gates as `ask`: a person decides what no rule
+    ///   covers.
+    pub fn gate_mode_of(&self, native_id: &str) -> SessionMode {
+        self.0
+            .iter()
+            .filter(|(_, entry)| matches!(entry, NativeEntry::Mode(id) if id == native_id))
+            .map(|(mode, _)| *mode)
+            .min()
+            .or_else(|| mode_from_keywords(native_id))
+            .unwrap_or(SessionMode::Ask)
+    }
+}
+
+/// What an agent mode id says about itself (TECH-2026-019 §4's keyword guess), for judging a mode a
+/// user picked. Never used to choose a mode to switch an agent *to* — [`guess`] does that, and
+/// reaches only for the strict keywords.
+fn mode_from_keywords(native_id: &str) -> Option<SessionMode> {
+    let id = native_id.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| id.contains(word));
+    if has(&["plan", "read"]) {
+        Some(SessionMode::Plan)
+    } else if has(&["bypass"]) {
+        Some(SessionMode::Auto)
+    } else if has(&["accept"]) {
+        Some(SessionMode::AutoEdit)
+    } else if has(&["default"]) {
+        Some(SessionMode::Ask)
+    } else {
+        None
     }
 }
 
@@ -396,6 +438,46 @@ mod tests {
         assert_eq!(claude().canonical_for_native("dontAsk"), SessionMode::Auto);
         assert_eq!(codex().canonical_for_native("read-only"), SessionMode::Auto);
         assert_eq!(claude().canonical_for_native("plan"), SessionMode::Plan);
+    }
+
+    #[test]
+    fn the_gate_holds_a_shared_id_to_its_strictest_mode() {
+        assert_eq!(claude().gate_mode_of("default"), SessionMode::Ask);
+        assert_eq!(opencode().gate_mode_of("build"), SessionMode::Ask);
+        assert_eq!(claude().gate_mode_of("plan"), SessionMode::Plan);
+        assert_eq!(
+            claude().gate_mode_of("bypassPermissions"),
+            SessionMode::Auto
+        );
+    }
+
+    #[test]
+    fn the_gate_reads_an_unmapped_id_by_its_keywords_and_asks_when_none_fit() {
+        let claude = claude();
+        assert_eq!(claude.gate_mode_of("acceptEdits"), SessionMode::AutoEdit);
+        assert_eq!(claude.gate_mode_of("read-only"), SessionMode::Plan);
+        assert_eq!(
+            ModeMap::default().gate_mode_of("bypassPermissions"),
+            SessionMode::Auto
+        );
+        for unknown in ["dontAsk", "acceptEdtis-typo", "full-access", "x"] {
+            let gated = claude.gate_mode_of(unknown);
+            assert!(gated <= SessionMode::AutoEdit, "{unknown}: {gated}");
+        }
+        assert_eq!(claude.gate_mode_of("dontAsk"), SessionMode::Ask);
+        assert_eq!(claude.gate_mode_of("x"), SessionMode::Ask);
+    }
+
+    #[test]
+    fn the_gate_never_reads_an_id_looser_than_the_ceiling_does() {
+        for id in CLAUDE_MODES.iter().chain(&["build", "x", "read"]) {
+            for map in [claude(), opencode(), codex(), ModeMap::default()] {
+                assert!(
+                    map.gate_mode_of(id) <= map.canonical_for_native(id),
+                    "{id} in {map:?}"
+                );
+            }
+        }
     }
 
     #[test]

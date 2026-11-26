@@ -111,7 +111,8 @@ async fn harness_agent_id(server: &common::TestServer, harness: &str) -> Uuid {
     .unwrap()
 }
 
-async fn set_cap(server: &common::TestServer, admin: &str, harness: &str, cap: &str) {
+async fn set_cap(server: &common::TestServer, admin: &str, harness: &str, cap: impl Into<Value>) {
+    let cap: Value = cap.into();
     let agent = harness_agent_id(server, harness).await;
     let resp = common::as_superuser(
         server
@@ -406,6 +407,118 @@ async fn an_agents_own_mode_can_be_picked_once_advertised_and_counts_as_what_it_
     let unknown = put_mode(&server, &admin, &sid, "agent:nope").await;
     assert_eq!(unknown.status(), 400);
     assert_eq!(code_of(unknown).await, "unknown_agent_mode");
+
+    // `default` stands for both ask and auto_edit; the gate holds it to the stricter.
+    let shared = put_mode(&server, &admin, &sid, "agent:default").await;
+    assert_eq!(shared.status(), 200);
+    assert_eq!(
+        shared.json::<Value>().await.unwrap()["data"]["effective"],
+        "ask"
+    );
+    server.cleanup().await;
+}
+
+/// Turn the platform harness agent's HITL flag on, as an administrator would.
+async fn set_hitl(server: &common::TestServer, harness: &str, on: bool) {
+    let agent = harness_agent_id(server, harness).await;
+    sqlx::query("UPDATE agents SET hitl_enabled = $2 WHERE id = $1")
+        .bind(agent)
+        .bind(on)
+        .execute(&server.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn auto_is_off_by_default_on_an_agent_that_asks_a_person() {
+    let (server, admin) = server_with_admin().await;
+    set_hitl(&server, "claude-code", true).await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert_eq!(modes["ceiling"], "ask", "no cap: what HITL already allows");
+    assert_eq!(enabled(&modes["canonical"]), [true, true, false, false]);
+    for looser in ["auto_edit", "auto"] {
+        let refused = put_mode(&server, &admin, &sid, looser).await;
+        assert_eq!(refused.status(), 403, "{looser}");
+        assert_eq!(code_of(refused).await, "mode_above_ceiling");
+    }
+    assert!(get_modes(&server, &admin, &sid).await["desired"].is_null());
+
+    // An administrator can still allow it, and clearing the cap restores the default.
+    set_cap(&server, &admin, "claude-code", "auto").await;
+    assert_eq!(put_mode(&server, &admin, &sid, "auto").await.status(), 200);
+    assert_eq!(get_modes(&server, &admin, &sid).await["effective"], "auto");
+    set_cap(&server, &admin, "claude-code", Value::Null).await;
+    let held = get_modes(&server, &admin, &sid).await;
+    assert_eq!(held["ceiling"], "ask");
+    assert_eq!(
+        held["effective"], "ask",
+        "a stored auto is held to the default"
+    );
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_superuser_can_clear_a_cap_and_a_member_cannot() {
+    let (server, admin) = server_with_admin().await;
+    let bob = create_member(&server, &admin).await;
+    let agent = harness_agent_id(&server, "opencode").await;
+    let url = server.url(&format!("/api/agents/{agent}"));
+    let stored = |server: &common::TestServer| {
+        let db = server.db.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT max_session_mode FROM agents WHERE id = $1",
+            )
+            .bind(agent)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    set_cap(&server, &admin, "opencode", "plan").await;
+    assert_eq!(stored(&server).await.as_deref(), Some("plan"));
+
+    let member = common::as_member(server.client.put(&url), &bob, "bob")
+        .json(&json!({ "max_session_mode": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member.status(), 403);
+    assert_eq!(stored(&server).await.as_deref(), Some("plan"));
+
+    // An update that does not name the cap leaves it alone.
+    let other = common::as_superuser(server.client.put(&url), &admin, "admin")
+        .json(&json!({ "description": "changed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 200);
+    assert_eq!(stored(&server).await.as_deref(), Some("plan"));
+
+    set_cap(&server, &admin, "opencode", Value::Null).await;
+    assert_eq!(stored(&server).await, None);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn an_agent_mode_cannot_be_picked_before_the_agent_has_advertised_any() {
+    let (server, admin) = server_with_admin().await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    for pick in ["agent:plan", "agent:acceptEdtis"] {
+        let resp = put_mode(&server, &admin, &sid, pick).await;
+        assert_eq!(resp.status(), 409, "{pick}");
+        assert_eq!(code_of(resp).await, "agent_modes_unknown");
+    }
+    assert!(
+        get_modes(&server, &admin, &sid).await["desired"].is_null(),
+        "an unchecked id is never stored"
+    );
     server.cleanup().await;
 }
 

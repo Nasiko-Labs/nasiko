@@ -103,7 +103,8 @@ async fn opencode_acp_handshake_through_runtime_attach() {
     let session = conn
         .new_session(NewSessionParams::new("/workspace"))
         .await
-        .expect("session/new against real opencode");
+        .expect("session/new against real opencode")
+        .id;
     assert!(
         !session.0.is_empty(),
         "expected a non-empty agent session id"

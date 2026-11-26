@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 
-use agent_client_protocol::schema::v1::{McpServer, SessionUpdate, StopReason};
+use agent_client_protocol::schema::v1::{McpServer, SessionId, SessionUpdate, StopReason};
 use tokio::sync::mpsc;
 
 use crate::error::AcpError;
+use crate::modes::SessionModes;
 
 /// Parameters for `session/new`.
 #[derive(Debug, Clone)]
@@ -34,9 +35,18 @@ impl NewSessionParams {
     }
 }
 
+/// An opened agent session (`session/new` or `session/load`): its id, and the modes the agent
+/// advertised for it in that response (`None` when it advertised none). Later changes are read
+/// with [`AcpConnection::modes`](crate::AcpConnection::modes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub modes: Option<SessionModes>,
+}
+
 /// One event in a running turn.
 ///
-/// A turn produces zero or more `Update`s followed by exactly one terminal
+/// A turn produces zero or more `Update`s and `ModeChanged`s followed by exactly one terminal
 /// event (`Finished` or `Failed`). `SessionUpdate` is the SDK's own type, so
 /// callers (telemetry, SSE translation) see the full detail.
 #[derive(Debug)]
@@ -44,6 +54,13 @@ pub enum TurnEvent {
     /// A streamed `session/update` notification from the agent. Boxed because
     /// `SessionUpdate` is large relative to the terminal variants.
     Update(Box<SessionUpdate>),
+    /// The agent moved itself to another of its own modes during the turn (a
+    /// `current_mode_update`, or a `config_option_update` that carries the mode option). Sent right
+    /// after the `Update` that carried it, which callers that render updates still receive.
+    ModeChanged {
+        /// The agent mode it is in now.
+        mode_id: String,
+    },
     /// The turn ended; carries the agent's stop reason.
     Finished(StopReason),
     /// The turn failed (protocol error or dropped connection).
@@ -76,7 +93,7 @@ impl TurnStream {
             match event {
                 TurnEvent::Finished(reason) => return Ok(reason),
                 TurnEvent::Failed(err) => return Err(err),
-                TurnEvent::Update(_) => {}
+                TurnEvent::Update(_) | TurnEvent::ModeChanged { .. } => {}
             }
         }
         Err(AcpError::ConnectionClosed)
