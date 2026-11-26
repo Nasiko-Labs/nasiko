@@ -80,6 +80,7 @@ pub async fn handle_request(
     body: &Value,
     traceparent: Option<&str>,
     verified_flow_id: Option<&str>,
+    session_mode: Option<nasiko_types::session_mode::SessionMode>,
 ) -> Option<Value> {
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
@@ -108,7 +109,19 @@ pub async fn handle_request(
         Ok(e) => e,
         Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
     };
-    let access = EffectiveAccess::new(&perms, &entitlement);
+    // A harness session held to a mode: its tools' classes, loaded once for this request. Failing
+    // to load them fails the request rather than run it unheld.
+    let limits = match session_mode {
+        Some(mode) => {
+            let connectors: Vec<Uuid> = perms.enabled_connectors.iter().copied().collect();
+            match crate::tool_class::load_limits(&state.db, mode, &connectors).await {
+                Ok(limits) => Some(limits),
+                Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
+            }
+        }
+        None => None,
+    };
+    let access = EffectiveAccess::new(&perms, &entitlement).with_mode(limits.as_ref());
     let mut resolved = match session::resolve_session(state, user_id).await {
         Ok(r) => r,
         Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
@@ -1284,7 +1297,7 @@ async fn call_routed_tool(
                 return err(
                     req_id,
                     codes::TOOL_BLOCKED,
-                    format!("Tool '{tool_name}' is blocked or disabled for this agent."),
+                    access.denial(server.connector_id, &original, tool_name),
                 );
             }
             ToolAccess::Ask => {
@@ -1344,6 +1357,20 @@ async fn call_routed_tool(
             format!("Tool '{tool_name}' is blocked or disabled for this agent."),
         );
     }
+    // A harness session's mode holds back the meta-tools that act on data with no connector to
+    // answer for them (a workbench, a shell): their class is unknown, so they count as
+    // destructive.
+    if server.kind == ServerType::Composio
+        && direct_toolkit == COMPOSIO_META_TOOLKIT
+        && !access.mode_allows_composio_meta_tool(tool_name)
+    {
+        let mode = access.mode.map(|m| m.mode.to_string()).unwrap_or_default();
+        return err(
+            req_id,
+            codes::TOOL_BLOCKED,
+            format!("{mode} mode does not allow the tool '{tool_name}'."),
+        );
+    }
     // Meta-tools beyond the allowlist (a workbench, a shell) can act on any
     // connected toolkit, so a restricted user may not call them at all.
     if server.kind == ServerType::Composio
@@ -1396,7 +1423,7 @@ async fn call_routed_tool(
                 return err(
                     req_id,
                     codes::TOOL_BLOCKED,
-                    format!("Tool '{tool_name}' is blocked or disabled for this agent."),
+                    access.denial(cid, tool_name, tool_name),
                 );
             }
             ToolAccess::Ask => {
@@ -1496,8 +1523,9 @@ async fn call_routed_tool(
             let slug = t.get("tool_slug").and_then(|v| v.as_str()).unwrap_or("");
             if slug.is_empty() {
                 // Unattributable to any connector: harmless today, but a
-                // restricted user must not get anything through unchecked.
-                if access.is_restricted() {
+                // restricted user, or a session held to a mode, must not get
+                // anything through unchecked.
+                if access.is_restricted() || !access.mode_allows_unattributed() {
                     blocked_slugs.push(slug.to_string());
                 } else {
                     allowed.push(t.clone());
@@ -1527,8 +1555,11 @@ async fn call_routed_tool(
                     ToolAccess::Allowed => allowed.push(t.clone()),
                 },
                 // No connector to attribute the slug to: only an unrestricted
-                // user may run it, and not when its toolkit is hidden.
-                None if access.is_restricted() => blocked_slugs.push(slug.to_string()),
+                // user outside a holding mode may run it, and not when its
+                // toolkit is hidden.
+                None if access.is_restricted() || !access.mode_allows_unattributed() => {
+                    blocked_slugs.push(slug.to_string())
+                }
                 None => match hidden.contains(&toolkit).await {
                     Ok(true) => blocked_slugs.push(slug.to_string()),
                     Ok(false) => allowed.push(t.clone()),
@@ -1638,6 +1669,9 @@ async fn call_routed_tool(
         .await;
     if first_attempt.is_err() {
         tool_span::record_backend_failure(&backend);
+    }
+    if state.providers.mcp.take_tools_changed(server.connector_id) {
+        refresh_changed_tools(state, user_id, server.connector_id);
     }
     match first_attempt {
         Ok(response) if server.kind == ServerType::Composio && response.get("error").is_some() => {
@@ -2343,6 +2377,23 @@ fn successful_output(result: &Value, envelope: &Value) -> Vec<String> {
     vec![json!({ "success": true }).to_string()]
 }
 
+/// A server said its tools changed (`notifications/tools/list_changed`, TECH-2026-019 §6): re-read
+/// its catalog, which keeps each tool's annotations and so its class, and drop the user's cached
+/// tool lists so the next `tools/list` is built afresh. In the background: the call that carried
+/// the notice is answered without waiting.
+fn refresh_changed_tools(state: &McpState, user_id: Uuid, connector_id: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) =
+            crate::permissions::sync_connector_tools_by_id(&state, user_id, connector_id).await
+        {
+            tracing::warn!(%connector_id, error = %e, "re-reading a changed tool list failed");
+        }
+        let prefix = crate::aggregator::manifest_prefix(user_id);
+        crate::cache::delete_prefix(state.redis.client(), &prefix).await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2425,9 +2476,17 @@ mod tests {
     async fn unknown_method_is_rejected_before_permission_or_session_work() {
         let state = test_state();
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"});
-        let res = handle_request(&state, Uuid::new_v4(), Uuid::new_v4(), &body, None, None)
-            .await
-            .expect("a request with an id must produce a response");
+        let res = handle_request(
+            &state,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &body,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a request with an id must produce a response");
         assert_eq!(
             res["error"]["code"],
             json!(codes::METHOD_NOT_FOUND),

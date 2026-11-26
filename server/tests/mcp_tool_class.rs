@@ -1,0 +1,247 @@
+//! MCP tool classes (TECH-2026-019 §6) against a real database: annotations kept on the catalog
+//! row, an administrator's trust and per-tool override through the API, and the classes a harness
+//! session's mode is applied with.
+//!
+//! Requires infra (Postgres :5432, Redis, S3); skips when Postgres is unreachable:
+//!   cargo test -p nasiko-server --test mcp_tool_class -- --test-threads=1
+
+mod common;
+
+use nasiko_mcp_gateway::tool_class::{load_limits, store_annotations};
+use nasiko_types::mcp_class::McpClass;
+use nasiko_types::session_mode::{SessionMode, Verdict};
+use serde_json::{Value, json};
+use serial_test::serial;
+use uuid::Uuid;
+
+async fn init_admin(server: &common::TestServer) -> String {
+    let body: Value = server
+        .client
+        .post(server.url("/api/auth/initialize-admin"))
+        .json(&json!({"username": "admin", "email": "admin@test.local"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["user_id"].as_str().unwrap().to_owned()
+}
+
+/// An MCP server connector with two catalog tools, `search` and `delete_row`.
+async fn connector_with_tools(server: &common::TestServer) -> Uuid {
+    let cid: Uuid = sqlx::query_scalar(
+        "INSERT INTO mcp_connectors (provider_type, name, url, transport, auth_type) \
+         VALUES ('mcp_server', 'db', 'https://db.example.com/mcp', 'streamable_http', 'none') \
+         RETURNING id",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    for tool in ["search", "delete_row"] {
+        sqlx::query("INSERT INTO mcp_connector_tools (connector_id, tool_name) VALUES ($1, $2)")
+            .bind(cid)
+            .bind(tool)
+            .execute(&server.db)
+            .await
+            .unwrap();
+    }
+    cid
+}
+
+fn put(
+    server: &common::TestServer,
+    path: &str,
+    admin: &str,
+    body: Value,
+) -> reqwest::RequestBuilder {
+    common::as_superuser(server.client.put(server.url(path)), admin, "admin").json(&body)
+}
+
+#[tokio::test]
+#[serial]
+async fn a_trusted_servers_hints_class_its_tools_and_an_override_wins() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let cid = connector_with_tools(&server).await;
+    store_annotations(
+        &server.db,
+        cid,
+        &[
+            ("search".into(), Some(json!({"readOnlyHint": true}))),
+            ("delete_row".into(), None),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Untrusted (the default): hints are ignored, every tool is destructive.
+    let limits = load_limits(&server.db, SessionMode::Plan, &[cid])
+        .await
+        .unwrap();
+    assert_eq!(limits.class_of(cid, "search").class, McpClass::Destructive);
+    assert_eq!(limits.verdict(cid, "search"), Verdict::Deny);
+
+    let trusted = put(
+        &server,
+        &format!("/api/mcp/connectors/{cid}/hints-trust"),
+        &admin,
+        json!({"trusted": true}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(trusted.status(), 200);
+    let limits = load_limits(&server.db, SessionMode::Plan, &[cid])
+        .await
+        .unwrap();
+    assert_eq!(limits.class_of(cid, "search").class, McpClass::Read);
+    assert_eq!(limits.verdict(cid, "search"), Verdict::Allow);
+    assert_eq!(
+        limits.class_of(cid, "delete_row").class,
+        McpClass::Destructive
+    );
+
+    let overridden = put(
+        &server,
+        &format!("/api/mcp/connectors/{cid}/tools/delete_row/class"),
+        &admin,
+        json!({"class": "read"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(overridden.status(), 200);
+    let limits = load_limits(&server.db, SessionMode::Plan, &[cid])
+        .await
+        .unwrap();
+    assert_eq!(limits.class_of(cid, "delete_row").class, McpClass::Read);
+
+    let unknown = put(
+        &server,
+        &format!("/api/mcp/connectors/{cid}/tools/delete_row/class"),
+        &admin,
+        json!({"class": "dangerous"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unknown.status(), 400);
+    let missing_tool = put(
+        &server,
+        &format!("/api/mcp/connectors/{cid}/tools/nope/class"),
+        &admin,
+        json!({"class": null}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(missing_tool.status(), 404);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn only_a_superuser_sets_trust_or_a_class() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let cid = connector_with_tools(&server).await;
+    let created: Value = common::as_superuser(
+        server.client.post(server.url("/api/users")),
+        &admin,
+        "admin",
+    )
+    .json(&json!({"username": "bob", "email": "bob@test.local"}))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let member = created["id"].as_str().unwrap().to_owned();
+    let refused = common::as_member(
+        server
+            .client
+            .put(server.url(&format!("/api/mcp/connectors/{cid}/hints-trust"))),
+        &member,
+        "bob",
+    )
+    .json(&json!({"trusted": true}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 403);
+    let unknown_connector = put(
+        &server,
+        &format!("/api/mcp/connectors/{}/hints-trust", Uuid::new_v4()),
+        &admin,
+        json!({"trusted": true}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unknown_connector.status(), 404);
+    server.cleanup().await;
+}
+
+/// A harness agent's session token names its session; a call made with it after the session was
+/// deleted must not run with no mode at all.
+#[tokio::test]
+#[serial]
+async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
+    const SECRET: &str = "mcp-tool-class-session-secret";
+    let server = common::TestServer::start_with(|c| c.agent_jwt_secret = SECRET.into()).await;
+    let admin: Uuid = init_admin(&server).await.parse().unwrap();
+    nasiko_server::seed::seed_harness_agents(&server.state).await;
+    let agent: Uuid = sqlx::query_scalar(
+        "SELECT id FROM agents WHERE workload_kind = 'harness' AND harness_id = 'opencode'",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+
+    let list = |session_id: &'static str| {
+        let server = &server;
+        async move {
+            let (flow, _) = common::open_flow(&server.db, admin, agent).await;
+            sqlx::query("UPDATE flows SET session_id = $1 WHERE flow_id = $2")
+                .bind(session_id)
+                .bind(&flow)
+                .execute(&server.db)
+                .await
+                .unwrap();
+            let token = nasiko_session_token::mint_session_token(
+                &nasiko_session_token::SessionTokenInput {
+                    agent_id: agent.to_string(),
+                    user_id: admin.to_string(),
+                    session_id: session_id.into(),
+                    flow_id: flow,
+                },
+                SECRET,
+                3600,
+                nasiko_session_token::parse_algorithm(&server.state.config.agent_jwt_algorithm),
+            )
+            .unwrap()
+            .token;
+            server
+                .client
+                .post(server.url("/api/mcp"))
+                .bearer_auth(token)
+                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // A live session: its mode is read and the call goes ahead.
+    nasiko_server::sessions::SessionStore::new(server.db.clone())
+        .find_or_create_for_harness(agent, admin, "ses-live")
+        .await
+        .unwrap();
+    assert_eq!(list("ses-live").await, 200);
+    // The same agent's token for a session that no longer exists: refused.
+    assert_eq!(list("ses-deleted").await, 403);
+    server.cleanup().await;
+}

@@ -788,6 +788,58 @@ of a connector keeps full control of it.
 The calling user is whoever the gateway resolves for the request (§7.2): the flow's user, the root flow's
 user for agent-to-agent calls, and the agent owner where no flow exists.
 
+### Tool classes and session modes
+
+A harness session runs in a mode (`plan < ask < auto_edit < auto`, TECH-2026-019), and its MCP calls
+are held to it here (`mcp-gateway/src/tool_class.rs`). Each tool has a class, `read`, `write` or
+`destructive`, from `nasiko_types::mcp_class::classify`:
+
+| Input (first match wins) | Class |
+|---|---|
+| an administrator's override for the tool | the override |
+| a server whose hints are not trusted (the default) | `destructive`, hints ignored |
+| `readOnlyHint: true` | `read` |
+| `readOnlyHint: false`, `destructiveHint: false` | `write` |
+| `destructiveHint: true`, or no annotations | `destructive` |
+
+`openWorldHint: true` or missing marks the tool `external` (a network badge). The hints are the tool's
+`annotations` from `tools/list`, kept on its `mcp_connector_tools` row by every catalog sync (and by
+the post-build sync of an uploaded server); a tool with no catalog row is `destructive`. Trust is
+`mcp_connectors.hints_trusted`, separate from the SSRF exemption, set by a superuser with
+`PUT /api/mcp/connectors/{id}/hints-trust {trusted}`; the override is
+`mcp_connector_tools.class_override`, set by a superuser with
+`PUT /api/mcp/connectors/{id}/tools/{tool}/class {class | null}` (migration `0115_mcp_tool_class.sql`).
+
+A call made with a harness turn's session token names its chat session; the server resolves the
+session's enforced mode (`sessions::routes::enforced_mode`; a session that picked none is not held
+to one; an unreadable mode, or a harness agent's token whose session was deleted, fails the request
+closed with `403`) and passes it to `handle_request`, which loads the classes of the agent's enabled
+connectors once. `EffectiveAccess::decide` then joins
+`decide(mode, class)` to the agent's stance, and the stricter wins: in `plan` a `write` or
+`destructive` tool is denied (`-32000` "plan mode does not allow the tool '…'") and hidden from
+`tools/list`; below `auto` a `destructive` tool asks; `auto_edit` lets a `write` through. A mode never
+widens the agent's own rules. The deploy-time `ngt_` token names no session, so those calls are held to
+no mode.
+
+A Composio call no connector answers for has no class, so under a mode below `auto` it counts as
+destructive and, with no connector to put an approval against, is refused: the meta-tools that act
+(a workbench, a shell) and a `COMPOSIO_MULTI_EXECUTE_TOOL` entry whose toolkit maps to no connector.
+`COMPOSIO_SEARCH_TOOLS`, `COMPOSIO_GET_TOOL_SCHEMAS` and `COMPOSIO_MANAGE_CONNECTIONS` act on no data
+and stay callable.
+
+The mode is part of the tool-list cache key (`EffectiveAccess::hash`, with each known tool's verdict),
+so a list filtered for one mode, class override or trust setting is never served for another.
+
+When a server's response stream carries `notifications/tools/list_changed` (ahead of the response,
+which is the first frame that is not a notification), the gateway re-reads that connector's catalog in
+the background, which keeps each tool's annotations and so its class, and drops the user's cached tool
+lists. The gateway holds no long-lived stream to upstream servers, so a change announced outside a
+call is picked up at the next catalog sync.
+
+Not built yet: "Allow for this turn" for MCP approvals, and handing a call's class to the tool event's
+`risk` (both wait on matching an ACP `other` call to its `(server, tool)`, open question 6 of
+TECH-2026-019's epic).
+
 ---
 
 ## 13. Composio Integration
@@ -887,7 +939,7 @@ owner or a superuser via `DELETE`.
 | GET | `/api/mcp/connectors/uploads/{upload_id}` | One upload's durable status (survives the connector's deletion on a failed build) |
 | GET / PATCH / DELETE | `/api/mcp/connectors/{id}` | Read / update / delete an owned connector |
 | GET | `/api/mcp/connectors/{id}/grants` | List an owned connector's grants |
-| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with everyone (admin only: `403` for anyone else) / unshare (owner or admin) |
+| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with / unshare from everyone |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/users/{user_id}` | Share with / unshare from one user |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/agents/{agent_id}` | Share with / unshare from one agent |
 | GET | `/api/mcp/share-targets` | Search users to share a connector with (`?q=`) |

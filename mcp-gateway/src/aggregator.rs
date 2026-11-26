@@ -188,7 +188,12 @@ fn manifest_key(
 
     let raw = serde_json::to_string(&(backends, toolkits)).unwrap_or_default();
     let fp = sha256_hex16(raw.as_bytes());
-    format!("mcp:manifest:{user_id}:{fp}:{perms_hash}")
+    format!("{}{fp}:{perms_hash}", manifest_prefix(user_id))
+}
+
+/// The start of every cached tool list of `user_id`, to drop them all at once.
+pub(crate) fn manifest_prefix(user_id: Uuid) -> String {
+    format!("mcp:manifest:{user_id}:")
 }
 
 /// Stable hash of a backend's injected headers (the credential lives here). Keys

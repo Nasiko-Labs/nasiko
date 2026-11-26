@@ -45,6 +45,7 @@ mod savings;
 pub mod search;
 pub mod session;
 pub mod state;
+pub mod tool_class;
 mod tool_span;
 pub mod types;
 pub mod validation;

@@ -11,11 +11,12 @@
 //! either `application/json` or a `text/event-stream` (SSE) body carrying one
 //! `data:` frame — this client handles both, exactly like the PoC.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::error::{McpError, Result};
 use crate::types::{MCPServerConfig, ServerType};
@@ -94,6 +95,9 @@ pub struct GenericMcpProvider {
     /// horizontally-scaled nodes would be wrong — each node negotiates its own,
     /// re-negotiating on demand if a cached one goes stale.
     sessions: Arc<Mutex<HashMap<String, String>>>,
+    /// Connectors whose server announced `notifications/tools/list_changed` in a response, until
+    /// the caller takes the notice ([`take_tools_changed`](Self::take_tools_changed)).
+    tools_changed: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 impl GenericMcpProvider {
@@ -105,7 +109,18 @@ impl GenericMcpProvider {
             guarded,
             plain,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            tools_changed: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Whether `connector_id`'s server announced since the last call that its tools changed
+    /// (`notifications/tools/list_changed`, TECH-2026-019 §6); the notice is taken, so it is
+    /// acted on once.
+    pub fn take_tools_changed(&self, connector_id: Uuid) -> bool {
+        self.tools_changed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&connector_id)
     }
 
     /// Use `client` for Composio backends instead of `guarded`.
@@ -236,6 +251,12 @@ impl GenericMcpProvider {
             )));
         }
 
+        if announces_tools_changed(&content_type, &text) {
+            self.tools_changed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(server.connector_id);
+        }
         let parsed = parse_jsonrpc(&content_type, &text, &server.name)?;
         // Some backends don't follow the "400/404 + 'session'" convention
         // above — they answer with HTTP 200 and a JSON-RPC-level `error`
@@ -390,29 +411,98 @@ impl GenericMcpProvider {
 
 /// Parse an MCP response body into a JSON value. The streamable-HTTP transport
 /// may answer with either `application/json` or a `text/event-stream` (SSE) body
-/// carrying one `data:` JSON-RPC frame — handle both. `pub(crate)` so
+/// carrying the JSON-RPC response, possibly after notifications the server sends
+/// first (`notifications/tools/list_changed`, progress) — the response is the
+/// first frame that is not a notification. `pub(crate)` so
 /// `connectors::probe_initialize` can reuse it (best-effort `instructions`
 /// capture from a raw, possibly-SSE, probe response).
 pub(crate) fn parse_jsonrpc(content_type: &str, text: &str, server_name: &str) -> Result<Value> {
     if content_type.contains("text/event-stream") {
-        // Read SSE frames until the first non-empty `data:` payload.
-        for raw in text.lines() {
-            let line = raw.trim();
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-                if !data.is_empty() && data != "[DONE]" {
-                    return Ok(serde_json::from_str(data)?);
-                }
+        for frame in sse_frames(text) {
+            let frame: Value = serde_json::from_str(frame)?;
+            if !is_notification(&frame) {
+                return Ok(frame);
             }
         }
         return Err(McpError::Backend(format!(
-            "backend '{server_name}' returned an empty event-stream"
+            "backend '{server_name}' returned no response in its event-stream"
         )));
     }
     Ok(serde_json::from_str(text)?)
 }
 
+/// The non-empty `data:` payloads of an SSE body.
+fn sse_frames(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter_map(|raw| raw.trim().strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|data| !data.is_empty() && *data != "[DONE]")
+}
+
+/// A JSON-RPC notification: a method and no id.
+fn is_notification(frame: &Value) -> bool {
+    frame.get("method").is_some() && frame.get("id").is_none()
+}
+
+/// Whether an SSE body carries `notifications/tools/list_changed`.
+fn announces_tools_changed(content_type: &str, text: &str) -> bool {
+    content_type.contains("text/event-stream")
+        && sse_frames(text).any(|frame| {
+            serde_json::from_str::<Value>(frame).is_ok_and(|frame| {
+                is_notification(&frame) && frame["method"] == "notifications/tools/list_changed"
+            })
+        })
+}
+
 /// Truncate on a char boundary for safe error messages.
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SSE: &str = "text/event-stream";
+
+    #[test]
+    fn the_response_is_found_after_notifications_the_server_sends_first() {
+        let body = "event: message\n\
+            data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n\
+            data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+        let parsed = parse_jsonrpc(SSE, body, "db").unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["result"]["ok"], true);
+        assert!(announces_tools_changed(SSE, body));
+    }
+
+    #[test]
+    fn a_plain_response_announces_nothing() {
+        let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        assert!(!announces_tools_changed(SSE, body));
+        assert!(!announces_tools_changed(
+            "application/json",
+            "{\"method\":\"notifications/tools/list_changed\"}"
+        ));
+        let other = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
+            data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        assert!(!announces_tools_changed(SSE, other));
+    }
+
+    #[test]
+    fn an_event_stream_of_only_notifications_has_no_response() {
+        let body =
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
+        assert!(parse_jsonrpc(SSE, body, "db").is_err());
+    }
+
+    #[test]
+    fn a_notice_is_taken_once_per_connector() {
+        let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
+        let (changed, other) = (Uuid::new_v4(), Uuid::new_v4());
+        provider.tools_changed.lock().unwrap().insert(changed);
+        assert!(!provider.take_tools_changed(other));
+        assert!(provider.take_tools_changed(changed));
+        assert!(!provider.take_tools_changed(changed), "acted on once");
+    }
 }
