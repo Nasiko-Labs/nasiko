@@ -24,19 +24,19 @@ pub async fn health(key: Option<String>, headers: HeaderMap) -> Response {
         .filter(|c| !c.is_empty() && c.len() <= MAX_CHALLENGE_LEN);
     let mut resp = "ok".into_response();
     if let (Some(key), Some(challenge)) = (key.as_deref(), challenge)
-        && let Ok(v) = HeaderValue::from_str(&proof(key, challenge))
+        && let Some(v) = proof(key, challenge).and_then(|p| HeaderValue::from_str(&p).ok())
     {
         resp.headers_mut().insert(PROOF_HEADER, v);
     }
     resp
 }
 
-/// Hex HMAC-SHA256 of `challenge` under `key`.
-pub fn proof(key: &str, challenge: &str) -> String {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC takes any key length");
+/// Hex HMAC-SHA256 of `challenge` under `key`. HMAC takes a key of any length, so `None` never happens in
+/// practice; the response then just carries no proof, which the client refuses.
+pub fn proof(key: &str, challenge: &str) -> Option<String> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes()).ok()?;
     mac.update(challenge.as_bytes());
-    hex::encode(mac.finalize().into_bytes())
+    Some(hex::encode(mac.finalize().into_bytes()))
 }
 
 #[cfg(test)]
@@ -52,7 +52,10 @@ mod tests {
     #[tokio::test]
     async fn a_server_with_a_key_answers_the_challenge_with_its_proof() {
         let resp = health(Some("k".repeat(32)), challenged("abc")).await;
-        assert_eq!(resp.headers()[PROOF_HEADER], proof(&"k".repeat(32), "abc"));
+        assert_eq!(
+            resp.headers()[PROOF_HEADER],
+            proof(&"k".repeat(32), "abc").unwrap()
+        );
         assert_ne!(proof(&"k".repeat(32), "abc"), proof(&"j".repeat(32), "abc"));
         assert_ne!(proof(&"k".repeat(32), "abc"), proof(&"k".repeat(32), "abd"));
     }
@@ -77,8 +80,8 @@ mod tests {
     fn the_proof_is_hmac_sha256() {
         // RFC 4231 test case 2.
         assert_eq!(
-            proof("Jefe", "what do ya want for nothing?"),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+            proof("Jefe", "what do ya want for nothing?").as_deref(),
+            Some("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
         );
     }
 }
