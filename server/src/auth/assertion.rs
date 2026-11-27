@@ -22,7 +22,6 @@
 //! first. Unlike the exchange, that path creates or links the user under the
 //! workspace's ordinary sign-in rules.
 
-use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -520,7 +519,7 @@ enum SignInOutcome {
     /// Retrying may work: the dashboard re-enters on its own, session kept.
     Retry,
     /// Retrying cannot help: the sign-in page shows the code.
-    Refused(Cow<'static, str>),
+    Refused(&'static str),
     /// Carries the new workspace session token.
     SignedIn(String),
 }
@@ -558,7 +557,7 @@ pub async fn sign_in(
     let clearing = clearing_cookies(secure);
     match outcome {
         SignInOutcome::Retry => found(&retry_url(&origin), clearing),
-        SignInOutcome::Refused(code) => found(&refused_url(&origin, &code), clearing),
+        SignInOutcome::Refused(code) => found(&refused_url(&origin, code), clearing),
         SignInOutcome::SignedIn(token) => {
             let mut response = found(&target, clearing);
             response
@@ -606,7 +605,7 @@ async fn complete_sign_in(
         Ok(email) => email,
         Err(e) => {
             tracing::error!(error = %e, "assertion sign-in: user lookup failed");
-            return SignInOutcome::Refused("user_save_failed".into());
+            return SignInOutcome::Refused("user_save_failed");
         }
     };
     // An assertion carries no IdP claims, so the OIDC callback's steps that
@@ -624,33 +623,62 @@ async fn complete_sign_in(
                 workspace = %verified.workspace,
                 "assertion sign-in: signed in"
             );
-            SignInOutcome::SignedIn(result.token)
+            match session_dated_by_sign_in(state, result, verified.auth_time).await {
+                Ok(token) => SignInOutcome::SignedIn(token),
+                Err(e) => {
+                    tracing::error!(error = %e, "assertion sign-in: could not issue the session");
+                    SignInOutcome::Refused("user_save_failed")
+                }
+            }
         }
-        Err(nasiko_auth::AuthError::NotInvited) => SignInOutcome::Refused("not_invited".into()),
-        Err(nasiko_auth::AuthError::Disabled) => {
-            SignInOutcome::Refused("account_deactivated".into())
-        }
-        // A policy refused making the account (a capacity gate, a database
-        // limit). The reason is a caller-facing code, never internal detail.
-        Err(nasiko_auth::AuthError::Forbidden(reason)) => {
-            tracing::info!(reason, "assertion sign-in: refused making the account");
-            SignInOutcome::Refused(reason.into())
-        }
+        Err(nasiko_auth::AuthError::NotInvited) => SignInOutcome::Refused("not_invited"),
+        Err(nasiko_auth::AuthError::Disabled) => SignInOutcome::Refused("account_deactivated"),
         // No error text: `Conflict` says "no free username derived from '<username>'",
         // and the username here is the full address. A soft-deleted row that still
         // holds the address makes every insert conflict.
         Err(nasiko_auth::AuthError::Conflict(_)) => {
             tracing::error!("assertion sign-in: no free username for the new user (conflict)");
-            SignInOutcome::Refused("user_save_failed".into())
+            SignInOutcome::Refused("user_save_failed")
         }
         // `%e`, not `?e`: every other variant's Display is a fixed message or a
         // reason code (`Database` and `Internal` are scrubbed on purpose), while a
         // unique-violation's Debug carries the address it rejected.
         Err(e) => {
             tracing::error!(error = %e, "assertion sign-in: upsert_oauth_user failed");
-            SignInOutcome::Refused("user_save_failed".into())
+            SignInOutcome::Refused("user_save_failed")
         }
     }
+}
+
+/// The workspace session for an assertion sign-in, dated by the sign-in at the
+/// dashboard and not by this moment. The dashboard signs an assertion from any
+/// live session of its own, and the app re-enters the workspace without asking
+/// the person for anything, so "this token is new" says nothing about when they
+/// last proved who they are. A dashboard that sends no `auth_time` (one from
+/// before the claim) gets a session dated at the epoch: never recent, which is
+/// the only safe reading of "unknown".
+///
+/// The upsert's own token is revoked, never handed out: it is dated now.
+async fn session_dated_by_sign_in(
+    state: &AppState,
+    signed_in: nasiko_auth::LoginResult,
+    auth_time: Option<u64>,
+) -> Result<String, nasiko_auth::AuthError> {
+    let identity = nasiko_auth::Identity {
+        user_id: signed_in.user_id,
+        username: signed_in.username,
+        is_superuser: signed_in.is_superuser,
+    };
+    let token = state
+        .auth
+        .issue_token_signed_in_at(&identity, auth_time.unwrap_or(0))
+        .await?;
+    if let Some(jti) = nasiko_auth::jwt::extract_jti(&signed_in.token)
+        && let Err(e) = state.auth.revoke_token(&jti).await
+    {
+        tracing::warn!(error = %e, "assertion sign-in: unused token not revoked");
+    }
+    Ok(token)
 }
 
 /// The address as this workspace stores it. The upsert and the members-only

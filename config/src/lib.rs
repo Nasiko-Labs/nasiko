@@ -3,10 +3,8 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
-mod evals;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
-pub use evals::EvalsConfig;
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
 /// Model for a platform task call (selector, titles, capability generation, MCP
@@ -88,14 +86,6 @@ fn delegation_audience_from_env() -> String {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
-    /// How long a stopping server keeps serving after it starts answering `/ready` with 503, from
-    /// `SERVER_DRAIN_DELAY_SECS`, default `5`, clamped 0..=60: time for the load balancer to stop
-    /// sending it requests before it stops accepting them.
-    pub shutdown_drain_delay_secs: u64,
-    /// Then how long requests already in flight get to finish before the process exits, from
-    /// `SERVER_SHUTDOWN_GRACE_SECS`, default `60`, clamped 0..=3600. Keep the pod's termination
-    /// grace period above this plus the drain delay, or the kubelet kills it first.
-    pub shutdown_grace_secs: u64,
     pub domain: Option<String>,
     /// Audience string this control plane stamps into, and requires on,
     /// delegated tokens (ui/docs/adr/0001a). It is this deployment's public
@@ -228,8 +218,6 @@ pub struct Config {
     pub coding_agent_otlp_endpoint: Option<String>,
     /// Rate, concurrency and Tempo-age limits on coding-agent telemetry ingest.
     pub coding_agent_ingest: CodingAgentIngestConfig,
-    /// Replay evals run by this server (`EVAL_*`).
-    pub evals: EvalsConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -268,6 +256,19 @@ pub struct Config {
     /// loop expires it. `oss/hitl`'s own store applies this at row-creation time — see
     /// `PgHitlStore::with_ttl_days`.
     pub hitl_request_ttl_days: i64,
+    /// Lifetime of a paired phone's device-bound session token (`oss/server/src/router/devices.rs`).
+    /// Renewed by a signed refresh before it lapses; revoking the device ends it at once.
+    pub device_token_ttl_days: u64,
+    /// How long a pairing code shown on a phone stays confirmable.
+    pub device_pairing_ttl_secs: i64,
+    /// How recently the session that confirms a pairing must have signed in
+    /// (`DEVICE_PAIRING_MAX_SESSION_AGE_SECS`, default 600; `0` turns the check
+    /// off). Pairing turns a browser session into a phone that can approve for
+    /// 30 days and renews itself, so a session left open for days is not enough.
+    pub device_pairing_max_session_age_secs: u64,
+    /// Accepted clock difference, either way, between a phone's `signed_at` and the server on a
+    /// signed decision or refresh proof.
+    pub device_signature_skew_secs: i64,
     /// `nasiko_hitl::dispatcher::DispatcherConfig`'s remaining tunables (the `mcp_tool`-origin
     /// resume dispatcher, `oss/hitl/src/dispatcher.rs`) — every comparable tunable elsewhere in
     /// this codebase goes through this single `Config` struct, and `hitl_request_ttl_days` right
@@ -301,12 +302,11 @@ pub struct Config {
     /// satisfied (see [`Config::validate_session_lifecycle`]).
     pub coding_agent_idle_ttl_secs: i64,
     /// Where coding-agent sandboxes run, from `SANDBOX_PROVIDER`: `docker`
-    /// (default), `pod` or `harness-agent`. Docker is the OSS default and
+    /// (default), `pod`, `shared-pod` or `harness-agent`. Docker is the OSS default and
     /// needs no cluster; the others are implemented by enterprise crates and
     /// selected at cluster create. An unknown value fails startup rather than
     /// silently falling back, because running sessions on the wrong provider
-    /// changes isolation and cost. So does a retired one (`shared-pod`), with a
-    /// message naming its replacement.
+    /// changes isolation and cost.
     pub sandbox_provider: SandboxProviderSetting,
     /// Whether users can open coding sessions on this server, from `HARNESS_SESSIONS_ENABLED`
     /// (**default `false`**). Off, startup creates no harness agents and hides (soft-deletes)
@@ -617,12 +617,6 @@ pub struct Config {
     /// so at 50 turns a second the pool carries about 2,500 a second. Keep it under Postgres's
     /// own `max_connections` (100 by default), less what other clients use.
     pub database_max_connections: u32,
-    /// Dashboard reads (the Overview, the spend pages, the session list) one server serves at
-    /// once; the rest wait up to a few seconds for a turn and are then answered `503`.
-    /// DASHBOARD_MAX_CONCURRENT, default an eighth of `database_max_connections` (at least 1),
-    /// clamped to 1..=500. One such read holds up to six connections at a time, so a burst of
-    /// them can no longer take the pool from chat (`dashboard_limit`).
-    pub dashboard_max_concurrent: u32,
     /// Number of agent/connector image builds the build worker runs
     /// concurrently. BUILD_CONCURRENCY, default 4. Clamped to 1..=256: each
     /// in-flight build is a `docker build` on this host (OSS) or a build on the
@@ -679,10 +673,6 @@ pub struct Config {
     /// unconnected catalog cards — changes rarely, so a much longer TTL than
     /// the permission/session caches.
     pub mcp_toolcount_ttl_seconds: u64,
-    /// How many upstream MCP servers' `notifications/tools/list_changed` event streams this
-    /// replica holds open at once. MCP_LIST_CHANGED_MAX_STREAMS, default 64; 0 turns the feature
-    /// off (a changed tool list is then picked up only when the manifest cache expires).
-    pub mcp_list_changed_max_streams: usize,
     /// Comma-separated Composio toolkit names to auto-register at first boot.
     /// SEED_TOOLKITS, default empty. Requires COMPOSIO_API_KEY to be set.
     pub seed_toolkits: Vec<String>,
@@ -702,8 +692,7 @@ pub struct Config {
     /// since users without a key would silently run on that shared one.
     /// Holds API keys — deliver it as a secret. Example:
     /// `[{"name":"firecrawl","url":"https://mcp.firecrawl.dev/v2/mcp","auth_type":"bearer"},{"name":"anakin","url":"https://mcp.anakin.io/mcp","auth_type":"oauth2"}]`
-    /// (both per-user; the Helm chart's default seeds these plus Tavily, also
-    /// `oauth2`).
+    /// (both per-user; the Helm chart seeds exactly these by default).
     pub seed_connectors: String,
     /// MCP tool search mode: `semantic` (embedding cosine, default), `keyword`
     /// (BM25 fallback), or `none` (eager fan-out, no search — rollback).
@@ -829,11 +818,8 @@ impl Config {
         )
         .map_err(anyhow::Error::msg)?;
         let build_concurrency = env_parse("BUILD_CONCURRENCY", 4).clamp(1, 256);
-        let database_max_connections = env_parse("DATABASE_MAX_CONNECTIONS", 50).clamp(1, 500);
         let config = Self {
             bind: env_or("CP_BIND", "0.0.0.0:8080"),
-            shutdown_drain_delay_secs: env_parse("SERVER_DRAIN_DELAY_SECS", 5).clamp(0, 60),
-            shutdown_grace_secs: env_parse("SERVER_SHUTDOWN_GRACE_SECS", 60).clamp(0, 3600),
             domain: std::env::var("CP_DOMAIN").ok(),
             delegation_audience: delegation_audience_from_env(),
             delegation_enabled: std::env::var("DELEGATION_ENABLED")
@@ -934,7 +920,6 @@ impl Config {
                 .map(|value| value.trim_end_matches('/').to_owned())
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
-            evals: EvalsConfig::from_env(),
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a
@@ -954,6 +939,13 @@ impl Config {
             // it has to live at least as long.
             flow_timeout_secs: env_parse("NASIKO_FLOW_TIMEOUT_SECS", 600),
             hitl_request_ttl_days: env_parse("HITL_REQUEST_TTL_DAYS", 7),
+            device_token_ttl_days: env_parse("DEVICE_TOKEN_TTL_DAYS", 30),
+            device_pairing_ttl_secs: env_parse("DEVICE_PAIRING_TTL_SECS", 300),
+            device_pairing_max_session_age_secs: env_parse(
+                "DEVICE_PAIRING_MAX_SESSION_AGE_SECS",
+                600,
+            ),
+            device_signature_skew_secs: env_parse("DEVICE_SIGNATURE_SKEW_SECS", 300),
             // Defaults match `nasiko_hitl::dispatcher::DispatcherConfig::default()` exactly, so
             // an unset env var changes nothing.
             hitl_resume_poll_interval_secs: env_parse("HITL_RESUME_POLL_INTERVAL_SECS", 5),
@@ -1119,12 +1111,7 @@ impl Config {
             mcp_servers_network: env_or("MCP_SERVERS_NETWORK", "nasiko-mcp-servers-net"),
             mcp_upload_max_replicas: env_parse("MCP_UPLOAD_MAX_REPLICAS", 1),
             agent_max_replicas: env_parse("AGENT_MAX_REPLICAS", 1),
-            database_max_connections,
-            dashboard_max_concurrent: env_parse(
-                "DASHBOARD_MAX_CONCURRENT",
-                (database_max_connections / 8).max(1),
-            )
-            .clamp(1, 500),
+            database_max_connections: env_parse("DATABASE_MAX_CONNECTIONS", 50).clamp(1, 500),
             build_concurrency,
             build_push_rate_limit_per_minute: env_parse(
                 "BUILD_PUSH_RATE_LIMIT_PER_MINUTE",
@@ -1137,7 +1124,6 @@ impl Config {
             agent_memory_volume: env_or("AGENT_MEMORY_VOLUME", "nasiko-agent-memory"),
             agent_memory_init_image: env_or("AGENT_MEMORY_INIT_IMAGE", "alpine:3.21"),
             mcp_toolcount_ttl_seconds: env_parse("MCP_TOOLCOUNT_TTL_SECONDS", 3600),
-            mcp_list_changed_max_streams: env_parse("MCP_LIST_CHANGED_MAX_STREAMS", 64),
             seed_toolkits: std::env::var("SEED_TOOLKITS")
                 .unwrap_or_default()
                 .split(',')
@@ -1327,13 +1313,10 @@ pub fn openai_base_url_without_v1(base_url: &str) -> &str {
 pub enum SandboxProviderSetting {
     Docker,
     Pod,
+    SharedPod,
     /// Each user's own harness agent runs every session of that user and harness.
     HarnessAgent,
 }
-
-/// Providers that were once accepted and are no longer: an install still naming one is refused
-/// with the replacement, not with the generic list of allowed values.
-const RETIRED_SANDBOX_PROVIDERS: [&str; 2] = ["shared-pod", "substrate"];
 
 impl std::str::FromStr for SandboxProviderSetting {
     type Err = String;
@@ -1342,13 +1325,10 @@ impl std::str::FromStr for SandboxProviderSetting {
         match raw.trim().to_ascii_lowercase().as_str() {
             "docker" => Ok(Self::Docker),
             "pod" => Ok(Self::Pod),
+            "shared-pod" => Ok(Self::SharedPod),
             "harness-agent" => Ok(Self::HarnessAgent),
-            retired if RETIRED_SANDBOX_PROVIDERS.contains(&retired) => Err(format!(
-                "SANDBOX_PROVIDER {raw:?} was retired: set harness-agent (each user's sessions in \
-                 their own harness agent) or pod (a pod per session)"
-            )),
             _ => Err(format!(
-                "SANDBOX_PROVIDER must be one of docker, pod, harness-agent, got {raw:?}"
+                "SANDBOX_PROVIDER must be one of docker, pod, shared-pod, harness-agent, got {raw:?}"
             )),
         }
     }
@@ -1609,7 +1589,8 @@ mod tests {
         for (raw, want) in [
             ("docker", SandboxProviderSetting::Docker),
             ("Pod", SandboxProviderSetting::Pod),
-            (" Harness-Agent ", SandboxProviderSetting::HarnessAgent),
+            (" Shared-Pod ", SandboxProviderSetting::SharedPod),
+            ("harness-agent", SandboxProviderSetting::HarnessAgent),
         ] {
             assert_eq!(raw.parse::<SandboxProviderSetting>(), Ok(want));
         }
@@ -1619,16 +1600,10 @@ mod tests {
     fn unknown_sandbox_provider_names_key_and_allowed_values() {
         let err = "firecracker".parse::<SandboxProviderSetting>().unwrap_err();
         assert!(err.contains("SANDBOX_PROVIDER"), "{err}");
-        assert!(err.contains("docker, pod, harness-agent"), "{err}");
-    }
-
-    #[test]
-    fn a_retired_sandbox_provider_names_its_replacement() {
-        for retired in ["shared-pod", " Shared-Pod ", "substrate"] {
-            let err = retired.parse::<SandboxProviderSetting>().unwrap_err();
-            assert!(err.contains("was retired"), "{err}");
-            assert!(err.contains("harness-agent"), "{err}");
-        }
+        assert!(
+            err.contains("docker, pod, shared-pod, harness-agent"),
+            "{err}"
+        );
     }
 
     #[test]

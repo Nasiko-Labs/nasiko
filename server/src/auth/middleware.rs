@@ -100,10 +100,24 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
         req.extensions_mut()
             .insert(super::delegate::SessionJti(jti));
     }
+    // When this session's person signed in, for a handler that needs a recent sign-in
+    // (`router::devices`): the token is the one `validate_bearer` just verified.
+    if let Some(signed_in_at) =
+        extract_token(req.headers()).and_then(|t| nasiko_auth::jwt::extract_sign_in_time(&t))
+    {
+        req.extensions_mut().insert(SessionSignedInAt(signed_in_at));
+    }
     crate::error_reporting::identify(&claims.sub);
     req.extensions_mut().insert(claims);
     next.run(req).await
 }
+
+/// When the caller signed in (seconds since the epoch): the session token's
+/// `auth_time` where it has one (a session entered from a dashboard), else its
+/// `iat`. Absent for a delegated token and for a
+/// token without the claim, which a recency check reads as "not recent".
+#[derive(Debug, Clone, Copy)]
+pub struct SessionSignedInAt(pub u64);
 
 /// True for a state-changing request that is authenticated only by the
 /// session cookie and that another origin started (NAS-1239).

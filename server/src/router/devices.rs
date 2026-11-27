@@ -13,6 +13,7 @@
 //! the next request: `auth::middleware::validate_session_token` checks
 //! `user_devices.revoked_at` for every device-bound token.
 
+use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -27,6 +28,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::auth::Claims;
+use crate::auth::middleware::SessionSignedInAt;
 use crate::rate_limit::RateLimiter;
 use crate::state::AppState;
 
@@ -300,6 +302,7 @@ pub(crate) struct PairPreviewRequest {
 async fn pair_preview(
     State(state): State<AppState>,
     claims: Claims,
+    signed_in_at: Option<Extension<SessionSignedInAt>>,
     Json(req): Json<PairPreviewRequest>,
 ) -> Response {
     if claims.device_id.is_some() {
@@ -345,8 +348,50 @@ async fn pair_preview(
         "biometrics_enrolled": draft.biometrics_enrolled,
         "expires_in": remaining.num_seconds(),
         "requested_at": requested_at.to_rfc3339(),
+        // Told here, before the person decides, so the page can ask for the
+        // sign-in first instead of failing the confirm.
+        "sign_in_required": !signed_in_recently(&state, signed_in_at.map(|e| e.0)),
     }))
     .into_response()
+}
+
+/// The stable code of the refusal below; the page offers a sign-in on it.
+const RECENT_SIGN_IN_REQUIRED: &str = "recent_sign_in_required";
+
+/// Whether the session that is confirming signed in recently enough to pair a
+/// phone (`DEVICE_PAIRING_MAX_SESSION_AGE_SECS`; `0` = not checked).
+///
+/// Pairing turns this session into something stronger than itself: a phone
+/// that answers and approves as the person for `DEVICE_TOKEN_TTL_DAYS`, renews
+/// its own token, and outlives the session's sign-out. A session that has been
+/// open in a browser for days is not proof the person is at the keyboard, so
+/// the confirm needs a sign-in from the last few minutes, as approving a
+/// desktop sign-in does. The time is the sign-in's, not the token's: a session
+/// entered from a dashboard is as old as the sign-in there. A session with no
+/// readable sign-in time is not recent.
+fn signed_in_recently(state: &AppState, signed_in_at: Option<SessionSignedInAt>) -> bool {
+    let max_age = state.config.device_pairing_max_session_age_secs;
+    if max_age == 0 {
+        return true;
+    }
+    let Some(SessionSignedInAt(signed_in_at)) = signed_in_at else {
+        return false;
+    };
+    let now = Utc::now().timestamp().max(0) as u64;
+    // A sign-in dated in the future (a signer's fast clock) counts as just made.
+    now.saturating_sub(signed_in_at) <= max_age
+}
+
+fn recent_sign_in_required(state: &AppState) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": RECENT_SIGN_IN_REQUIRED,
+            "message": "sign in again to pair a phone",
+            "max_age_secs": state.config.device_pairing_max_session_age_secs,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -360,6 +405,7 @@ pub(crate) struct PairConfirmRequest {
 async fn pair_confirm(
     State(state): State<AppState>,
     claims: Claims,
+    signed_in_at: Option<Extension<SessionSignedInAt>>,
     Json(req): Json<PairConfirmRequest>,
 ) -> Response {
     // Only a person's own session may pair a phone to them — never a phone
@@ -370,6 +416,9 @@ async fn pair_confirm(
             "confirm a pairing from a signed-in browser or desktop session",
         )
             .into_response();
+    }
+    if !signed_in_recently(&state, signed_in_at.map(|e| e.0)) {
+        return recent_sign_in_required(&state);
     }
     let user_id = match claims.user_uuid() {
         Ok(u) => u,

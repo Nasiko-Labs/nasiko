@@ -133,6 +133,7 @@ fn login_claims(email: &str, nonce: &str) -> AssertionClaims {
         exp: now + ASSERTION_MAX_TTL_SECS,
         token_type: LOGIN_ASSERTION_TOKEN_TYPE.to_owned(),
         nonce: Some(nonce.to_owned()),
+        auth_time: None,
     }
 }
 
@@ -471,6 +472,72 @@ async fn a_valid_assertion_signs_the_person_in_once() {
     let replay = present(&server, Some(&token), &started.cookies, false).await;
     assert_retry(replay, "http://alias.test", false, "a replayed assertion").await;
     assert_eq!(user_rows(&server, "new.person@corp.test").await, 1);
+
+    server.cleanup().await;
+}
+
+/// Signs in with an assertion carrying `auth_time`, then asks to confirm a pairing with a code
+/// that names nothing. The recent-sign-in rule is checked before the code, so 403 means the
+/// session read as old and 404 that it read as recent.
+async fn pairing_probe(
+    server: &common::TestServer,
+    email: &str,
+    auth_time: Option<u64>,
+) -> StatusCode {
+    let started = start(server, None, false).await;
+    let mut claims = login_claims(email, &started.state);
+    claims.auth_time = auth_time;
+    let response = present(server, Some(&sign(&claims)), &started.cookies, false).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let session = cookie_named(&set_cookies(&response), "access_token").expect("a session cookie");
+    let token = value_of(&session).to_owned();
+    assert_eq!(
+        nasiko_auth::jwt::extract_sign_in_time(&token),
+        Some(auth_time.unwrap_or(0)),
+        "the session is dated by the dashboard's sign-in"
+    );
+    reqwest::Client::new()
+        .post(server.url("/api/devices/pair/confirm"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "code": "ZZZZ-ZZZZ" }))
+        .send()
+        .await
+        .expect("pair/confirm")
+        .status()
+}
+
+/// Entering the workspace mints a new session from a dashboard session of any age. The new
+/// session must not read as a new sign-in: it carries the dashboard's sign-in time.
+#[tokio::test]
+#[serial]
+async fn the_session_is_as_old_as_the_sign_in_at_the_dashboard() {
+    let server = start_server().await;
+    let now = now_secs();
+
+    assert_eq!(
+        pairing_probe(&server, "fresh@corp.test", Some(now - 30)).await,
+        StatusCode::NOT_FOUND,
+        "signed in at the dashboard half a minute ago: recent"
+    );
+    assert_eq!(
+        pairing_probe(&server, "stale@corp.test", Some(now - 3 * 86_400)).await,
+        StatusCode::FORBIDDEN,
+        "signed in three days ago, entered just now: not recent"
+    );
+    assert_eq!(
+        pairing_probe(&server, "unknown@corp.test", None).await,
+        StatusCode::FORBIDDEN,
+        "a dashboard that does not say when: not recent"
+    );
+    // Each upsert's own token, dated now, was revoked and never handed out: three sign-ins
+    // (one account: the probes share a dashboard subject) leave three live sessions of six.
+    let (live, all): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE revoked_at IS NULL), COUNT(*) FROM auth_tokens",
+    )
+    .fetch_one(&server.db)
+    .await
+    .expect("count tokens");
+    assert_eq!((live, all), (3, 6));
 
     server.cleanup().await;
 }

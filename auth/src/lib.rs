@@ -104,6 +104,35 @@ pub struct Identity {
 pub trait AuthService: Send + Sync + 'static {
     async fn validate_token(&self, token: &str) -> Result<Identity, AuthError>;
     async fn issue_token(&self, identity: &Identity) -> Result<String, AuthError>;
+    /// A session token for a person who signed in elsewhere, at `signed_in_at`
+    /// (seconds since the epoch): a dashboard vouched for them with an
+    /// assertion. Recorded and revocable like `issue_token`'s, and it carries
+    /// that time, so a route that wants a recent sign-in is not answered by
+    /// how recently this token was minted. The default refuses: handing out an
+    /// ordinary token here would date the sign-in to now.
+    async fn issue_token_signed_in_at(
+        &self,
+        _identity: &Identity,
+        _signed_in_at: u64,
+    ) -> Result<String, AuthError> {
+        Err(AuthError::Unsupported)
+    }
+    /// Mint a session token bound to a paired mobile device (`token_type =
+    /// "device"`, `dev` = `device_id`), valid for `ttl_secs`, recorded like a
+    /// session so per-jti and per-user revocation cover it. The server refuses
+    /// it once the device is revoked, whatever the token's own expiry. The
+    /// default refuses: an auth service that cannot record tokens cannot
+    /// issue one that must be revocable.
+    async fn issue_device_token(
+        &self,
+        _identity: &Identity,
+        _device_id: &str,
+        _ttl_secs: u64,
+    ) -> Result<String, AuthError> {
+        Err(AuthError::InvalidToken(
+            "device tokens are not supported by this auth service".into(),
+        ))
+    }
     /// Mint a short-lived, scoped, audience-bound token FROM an authenticated
     /// session (ui/docs/adr/0001a). The token is recorded like a session so
     /// per-user and per-jti revocation cover it. Scopes outside
@@ -157,23 +186,6 @@ pub trait AuthService: Send + Sync + 'static {
     async fn revoke_all_tokens(&self) -> Result<u64, AuthError>;
     async fn revoke_tokens_for_agent(&self, agent_id: &str) -> Result<u64, AuthError>;
     async fn can_access_agent(&self, identity: &Identity, agent_id: &str) -> bool;
-
-    /// The agents in `agent_ids` that `identity` may access, by the rule [`Self::can_access_agent`]
-    /// applies to one. A database-backed impl answers in one read, so a view scoped to everything
-    /// the caller can see costs one query, not one per agent in the deployment.
-    async fn accessible_agents(
-        &self,
-        identity: &Identity,
-        agent_ids: &[uuid::Uuid],
-    ) -> Vec<uuid::Uuid> {
-        let mut accessible = Vec::new();
-        for id in agent_ids {
-            if self.can_access_agent(identity, &id.to_string()).await {
-                accessible.push(*id);
-            }
-        }
-        accessible
-    }
 
     // ─── Permission checks (OSS: allow-all; EE: DB-backed RBAC) ──────────────────
 
@@ -241,29 +253,6 @@ pub trait AuthService: Send + Sync + 'static {
     }
 }
 
-/// Why `AuthService::authenticate` refused a password login. Recorded, never
-/// shown: every variant is answered with the same 401.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginRefusal {
-    UnknownName,
-    WrongPassword,
-    Deactivated,
-    /// The account is locked, or this wrong password is the one that locked it.
-    Locked,
-}
-
-impl LoginRefusal {
-    /// The reason as the log line and any recorder write it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::UnknownName => "unknown_name",
-            Self::WrongPassword => "wrong_password",
-            Self::Deactivated => "deactivated",
-            Self::Locked => "locked",
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("missing token")]
@@ -275,21 +264,20 @@ pub enum AuthError {
     Expired,
     #[error("token revoked")]
     Revoked,
-    /// A refused password login: an unknown name, a wrong password, a deactivated
-    /// account or a locked one. Maps to one 401 with one body, so the answer never
-    /// says which. `reason` and `user_id` (`None` for an unknown name) are for the
-    /// server's own recorders and must never reach a response.
+    /// Bad username/access-key or wrong secret. Maps to 401.
+    /// `remaining_attempts` is `Some` when login lockout is approaching.
     #[error("invalid credentials")]
-    InvalidCredentials {
-        reason: LoginRefusal,
-        user_id: Option<String>,
-    },
+    InvalidCredentials { remaining_attempts: Option<i32> },
     /// Account is deactivated. Maps to 401/403.
     #[error("account disabled")]
     Disabled,
     /// Sign-in is members-only and this account has not been invited. Maps to 403.
     #[error("this account has not been invited")]
     NotInvited,
+    /// Too many failed login attempts — account temporarily locked.
+    /// `retry_after_secs` is the number of seconds until the lockout expires.
+    #[error("account locked")]
+    AccountLocked { retry_after_secs: u64 },
     /// Requested user/agent/record does not exist. Maps to 404.
     #[error("not found")]
     NotFound,

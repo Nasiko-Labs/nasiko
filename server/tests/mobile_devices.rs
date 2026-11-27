@@ -275,6 +275,81 @@ async fn a_code_can_be_previewed_before_it_is_confirmed() {
     assert_eq!(preview(code).await.unwrap().status(), 409);
 }
 
+/// Pairing needs a sign-in from the last few minutes: an old session cannot confirm, a fresh one can,
+/// and the phone keeps waiting in between.
+#[tokio::test]
+#[serial]
+async fn only_a_recent_sign_in_can_pair_a_phone() {
+    let server =
+        common::TestServer::start_with(|c| c.device_pairing_max_session_age_secs = 1).await;
+    let user = seed_user(&server, "mobile-user-stale").await;
+    let start = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({
+            "platform": "ios",
+            "name": "iPhone",
+            "pubkey_spki": spki_b64(&phone_key(41)),
+            "biometrics_enrolled": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let code = start["code"].as_str().unwrap().to_owned();
+    let pairing_id = start["pairing_id"].as_str().unwrap().to_owned();
+
+    // A session from before the window: signed now, used after the window has passed.
+    let old_session = common::sign_token(&user.to_string(), "mobile-user-stale", false, "member");
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let with = |token: &str, path: &str| {
+        server
+            .client
+            .post(server.url(path))
+            .bearer_auth(token)
+            .json(&json!({ "code": code }))
+            .send()
+    };
+
+    // The preview says so before the person decides.
+    let seen = with(&old_session, "/api/devices/pair/preview")
+        .await
+        .unwrap();
+    assert_eq!(seen.status(), 200);
+    assert_eq!(
+        seen.json::<Value>().await.unwrap()["sign_in_required"],
+        true
+    );
+
+    let refused = with(&old_session, "/api/devices/pair/confirm")
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let body = refused.json::<Value>().await.unwrap();
+    assert_eq!(body["error"], "recent_sign_in_required");
+    assert_eq!(body["max_age_secs"], 1);
+
+    // Nothing was bound: the phone is still waiting, and the code still works.
+    let poll = server
+        .client
+        .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.json::<Value>().await.unwrap()["status"], "pending");
+
+    let fresh = common::sign_token(&user.to_string(), "mobile-user-stale", false, "member");
+    let seen = with(&fresh, "/api/devices/pair/preview").await.unwrap();
+    assert_eq!(
+        seen.json::<Value>().await.unwrap()["sign_in_required"],
+        false
+    );
+    let ok = with(&fresh, "/api/devices/pair/confirm").await.unwrap();
+    assert_eq!(ok.status(), 200, "{}", ok.text().await.unwrap());
+}
+
 /// A signed-in account cannot walk the code space: ten tries a minute, then a 429, and only for that caller.
 #[tokio::test]
 #[serial]
