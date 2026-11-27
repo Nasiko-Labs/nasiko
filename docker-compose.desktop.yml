@@ -89,12 +89,18 @@ services:
   loki:
     image: docker.io/grafana/loki:3.3.2
     command: ["-config.file=/etc/loki/local-config.yaml"]
+    # Loki takes about 20 s to shut down cleanly; Docker's default 10 s kills it part-way.
+    stop_grace_period: 45s
     restart: unless-stopped
     networks:
       - nasiko-local
 
   server:
     image: ${NASIKO_SERVER_IMAGE:?set NASIKO_SERVER_IMAGE to the nasiko-server image}
+    # The server is the image's entrypoint and has no SIGTERM handler, and PID 1 ignores a signal it doesn't
+    # handle, so Stop waited 10 s and then killed it. Docker's init forwards the signal and it ends at once;
+    # its writes are transactions, so Postgres keeps none half done.
+    init: true
     ports:
       - "127.0.0.1:${NASIKO_LOCAL_PORT:-8080}:8080"
     env_file:
