@@ -1,5 +1,5 @@
 //! The replay-eval API (`/api/evals/*`) against a real database, with a fake batch runner and
-//! no GitHub: where a session ran is recorded on ingest, sessions are labelled,
+//! no GitHub: where a session ran is recorded on ingest, sessions are judged eligible or not,
 //! work is refused where it cannot run, every object is its owner's only, and a run is queued,
 //! shown, cancelled and deleted. The job worker is not started, so queued jobs stay queued.
 //!
@@ -220,7 +220,7 @@ async fn call(
 
 #[tokio::test]
 #[serial]
-async fn sessions_carry_their_repository_and_are_labelled() {
+async fn sessions_carry_their_repository_and_are_judged_eligible_or_not() {
     let server = start(false).await;
     let db = &server.db;
     let dev = seed_user(db, "dev").await;
@@ -251,62 +251,61 @@ async fn sessions_carry_their_repository_and_are_labelled() {
         &server,
         dev,
         reqwest::Method::GET,
-        "/api/evals/context",
+        "/api/evals/harnesses",
         None,
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["role"], "engineer");
-    assert_eq!(body["data"]["email"], "dev@test.local");
+    let harnesses = body["data"]["harnesses"].as_array().unwrap();
+    assert_eq!(harnesses.len(), 1, "{body}");
+    assert_eq!(harnesses[0]["id"], "claude");
+    assert_eq!(harnesses[0]["sessions"], 4);
+    assert_eq!(harnesses[0]["supported"], true);
     assert_eq!(body["data"]["github_connected"], false);
     assert_eq!(body["data"]["runner_available"], false);
-    assert_eq!(body["data"]["schedules"], json!([]));
 
     let (status, body) = call(
         &server,
         dev,
         reqwest::Method::GET,
-        "/api/evals/sessions",
+        "/api/evals/harnesses/claude/sessions",
         None,
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let sessions = body["data"]["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 4, "{body}");
-    let labels: std::collections::BTreeSet<String> = sessions
+    let by_source: std::collections::BTreeMap<String, Value> = body["data"]["sessions"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|s| s["label"].as_str().unwrap().to_string())
+        .map(|s| (s["session_id"].as_str().unwrap().to_string(), s.clone()))
         .collect();
-    // GitHub is not connected and two have no GitHub repository: no commit can be found.
-    assert_eq!(labels, ["no_commit".to_string()].into_iter().collect());
-    let placed: Vec<&Value> = sessions
-        .iter()
+    let reasons: std::collections::BTreeSet<String> = by_source
+        .values()
+        .map(|s| {
+            s["ineligible_reason"]
+                .as_str()
+                .unwrap_or("eligible")
+                .to_string()
+        })
+        .collect();
+    // GitHub is not connected, so the two GitHub sessions say so; the others say why not.
+    assert_eq!(
+        reasons,
+        ["github_not_connected", "no_repo", "not_github"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    let placed: Vec<&Value> = by_source
+        .values()
         .filter(|s| s["repo"] == "acme/app")
         .collect();
     assert_eq!(placed.len(), 3, "placed, backfilled and gitlab: {body}");
     assert!(
         placed
             .iter()
-            .all(|s| s["turns"] == 1 && s["status"] == "not_tried" && s["work_type"] == "unknown")
+            .all(|s| s["turns"] == 1 && s["models"] == json!(["claude-opus-5-5"]))
     );
-    assert_eq!(body["data"]["groups"][0]["repo"], "acme/app");
-    assert_eq!(body["data"]["groups"][0]["sessions"], 3);
-
-    let ids: Vec<String> = sessions
-        .iter()
-        .map(|s| s["id"].as_str().unwrap().to_string())
-        .collect();
-    let (status, body) = call(
-        &server,
-        dev,
-        reqwest::Method::GET,
-        &format!("/api/evals/eligibility?ids={},nope", ids.join(",")),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let labels = body["data"]["labels"].as_object().unwrap();
-    assert_eq!(labels.len(), 4, "an unknown id gets no label: {body}");
 
     let stored: (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT git_branch, repo_root FROM chat_sessions cs \
@@ -347,12 +346,24 @@ async fn sessions_carry_their_repository_and_are_labelled() {
         &server,
         other,
         reqwest::Method::GET,
-        "/api/evals/sessions",
+        "/api/evals/harnesses",
         None,
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(body["data"]["sessions"], json!([]));
+    assert_eq!(body["data"]["harnesses"], json!([]));
+    let (status, body) = call(
+        &server,
+        other,
+        reqwest::Method::GET,
+        "/api/evals/harnesses/claude/sessions",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (404, Some("harness_not_connected"))
+    );
 }
 
 #[tokio::test]
@@ -361,12 +372,12 @@ async fn work_is_refused_where_it_cannot_run() {
     let disabled = start(false).await;
     let dev = seed_user(&disabled.db, "dev").await;
     connect_claude(&disabled.db, dev, "dev-claude").await;
-    let body = json!({"session_ids": ["s"]});
+    let body = json!({"harness": "claude", "session_ids": ["s"]});
     let (status, reply) = call(
         &disabled,
         dev,
         reqwest::Method::POST,
-        "/api/evals",
+        "/api/evals/datasets",
         Some(body.clone()),
     )
     .await;
@@ -382,7 +393,7 @@ async fn work_is_refused_where_it_cannot_run() {
         &enabled,
         dev,
         reqwest::Method::POST,
-        "/api/evals",
+        "/api/evals/datasets",
         Some(body),
     )
     .await;
@@ -391,41 +402,13 @@ async fn work_is_refused_where_it_cannot_run() {
         (409, Some("github_not_connected")),
         "{reply}"
     );
-    let (status, reply) = call(
-        &enabled,
-        dev,
-        reqwest::Method::POST,
-        "/api/evals",
-        Some(json!({"sample": {"size": 10}})),
-    )
-    .await;
-    assert_eq!(
-        (status, reply["code"].as_str()),
-        (400, Some("sample_unsupported"))
-    );
-
-    // The organisation pages are not on this server.
-    for path in ["/api/evals/settings", "/api/evals/scope"] {
-        let (status, reply) = call(&enabled, dev, reqwest::Method::GET, path, None).await;
-        assert_eq!((status, reply["code"].as_str()), (403, Some("forbidden")));
-    }
-    // The dataset and run routes are gone.
-    for path in [
-        "/api/evals/harnesses",
-        "/api/evals/datasets",
-        "/api/evals/runs",
-    ] {
-        let (status, _) = call(&enabled, dev, reqwest::Method::GET, path, None).await;
-        assert_ne!(status, 200, "{path}");
-    }
 }
 
-/// An eval with one task of `status`, as a finished harvest, build and screen leave it.
-async fn ready_eval(db: &sqlx::PgPool, user: Uuid, status: &str) -> (Uuid, Uuid) {
+/// A dataset with one verified task, as a finished harvest, build and screen leave it.
+async fn ready_dataset(db: &sqlx::PgPool, user: Uuid, status: &str) -> (Uuid, Uuid) {
     let dataset: Uuid = sqlx::query_scalar(
-        "INSERT INTO eval_datasets (user_id, harness, status, session_ids, outcomes, name) \
-         VALUES ($1, 'claude', 'ready', ARRAY['s', 'gone'], \
-                 '{\"s\": \"task\", \"gone\": \"no_tests\"}', 'app · Nov 30') RETURNING id",
+        "INSERT INTO eval_datasets (user_id, harness, status, session_ids) \
+         VALUES ($1, 'claude', 'ready', ARRAY['s']) RETURNING id",
     )
     .bind(user)
     .fetch_one(db)
@@ -437,9 +420,6 @@ async fn ready_eval(db: &sqlx::PgPool, user: Uuid, status: &str) -> (Uuid, Uuid)
     .unwrap();
     instance["x_nasiko"]["status"] = json!(status);
     instance["x_nasiko"]["orig"]["model"] = json!("claude-opus-5-5");
-    if status == "rejected" {
-        instance["x_nasiko"]["reject_reason"] = json!("gate: NoFailToPass");
-    }
     let source = json!({
         "session_id": "s", "source": "claude-code", "git_branch": null,
         "started_at": "2026-11-01T10:00:00Z", "ended_at": "2026-11-01T11:00:00Z",
@@ -447,18 +427,12 @@ async fn ready_eval(db: &sqlx::PgPool, user: Uuid, status: &str) -> (Uuid, Uuid)
         "context_messages": [], "commit_subjects": [], "changed_files": [],
         "usage_by_model": []
     });
-    let stage = if status == "reproducible" {
-        "review"
-    } else {
-        "done"
-    };
     let task: Uuid = sqlx::query_scalar(
         "INSERT INTO eval_tasks (dataset_id, repo, source_session_id, status, stage, instance, source, link) \
-         VALUES ($1, 'acme/app', 's', $2, $3, $4, $5, '{}') RETURNING id",
+         VALUES ($1, 'acme/app', 's', $2, 'done', $3, $4, '{}') RETURNING id",
     )
     .bind(dataset)
     .bind(status)
-    .bind(stage)
     .bind(&instance)
     .bind(&source)
     .fetch_one(db)
@@ -469,115 +443,84 @@ async fn ready_eval(db: &sqlx::PgPool, user: Uuid, status: &str) -> (Uuid, Uuid)
 
 #[tokio::test]
 #[serial]
-async fn an_eval_is_shown_renamed_run_and_cancelled_by_its_owner_only() {
+async fn a_run_is_queued_shown_cancelled_and_deleted_by_its_owner_only() {
     let server = start(true).await;
     let db = &server.db;
     let dev = seed_user(db, "dev").await;
     let other = seed_user(db, "other").await;
-    let (eval, task) = ready_eval(db, dev, "verified").await;
-    llm_config(db, dev, "opus", "claude-opus-5-5").await;
-    llm_config(db, dev, "haiku", "claude-haiku-4-5").await;
-    llm_config(db, other, "theirs", "gpt-4o").await;
-    let path = format!("/api/evals/{eval}");
+    let (dataset, task) = ready_dataset(db, dev, "verified").await;
+    let opus = llm_config(db, dev, "opus", "claude-opus-5-5").await;
+    let haiku = llm_config(db, dev, "haiku", "claude-haiku-4-5").await;
+    let foreign = llm_config(db, other, "theirs", "gpt-4o").await;
 
-    let (status, body) = call(&server, dev, reqwest::Method::GET, &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    let view = &body["data"];
-    assert_eq!(view["status"], "ready");
-    assert_eq!(view["name"], "app · Nov 30");
-    assert_eq!(view["repo"], "acme/app");
-    assert_eq!(
-        view["funnel"],
-        json!({"sessions": 2, "became": 1, "ready": 1})
-    );
-    let rows = view["build_rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{body}");
-    assert_eq!(rows[0]["state"], "ready");
-    assert_eq!(rows[0]["stage"], 5);
-    assert_eq!(rows[1]["state"], "cant_use");
-    assert_eq!(rows[1]["reason"], "no_tests");
-    assert_eq!(view["tasks_list"][0]["id"], task.to_string());
-    assert_eq!(view["tasks_list"][0]["usable"], true);
-    assert_eq!(view["runs"], json!([]));
-
-    let (status, body) = call(&server, dev, reqwest::Method::GET, "/api/evals", None).await;
-    assert_eq!(status, 200);
-    assert_eq!(body["data"]["evals"].as_array().unwrap().len(), 1);
-    let (status, body) = call(&server, other, reqwest::Method::GET, "/api/evals", None).await;
-    assert_eq!(
-        (status, body["data"]["evals"].as_array().unwrap().len()),
-        (200, 0)
-    );
-    let (status, body) = call(&server, other, reqwest::Method::GET, &path, None).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (404, Some("eval_not_found")),
-        "another user's eval is not found"
-    );
-
-    let (status, body) = call(
-        &server,
-        dev,
-        reqwest::Method::PATCH,
-        &path,
-        Some(json!({"name": "  first eval ", "email_me": false})),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["name"], "first eval");
-    assert_eq!(body["data"]["email_me"], false);
-    let (_, body) = call(
-        &server,
-        dev,
-        reqwest::Method::PATCH,
-        &path,
-        Some(json!({"name": " "})),
-    )
-    .await;
-    assert_eq!(
-        body["data"]["name"], "first eval",
-        "a blank name is ignored"
-    );
-
-    // The models list: the sessions' model is the baseline, the others are to test.
     let (status, body) = call(
         &server,
         dev,
         reqwest::Method::GET,
-        &format!("/api/evals/models?eval={eval}"),
+        &format!("/api/evals/datasets/{dataset}"),
         None,
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["baseline"]["name"], "claude-opus-5-5");
-    assert_eq!(body["data"]["baseline_connected"], true);
-    assert_eq!(body["data"]["models"][0]["name"], "claude-haiku-4-5");
-    assert_eq!(body["data"]["models"][0]["setup"], "haiku");
+    let view = &body["data"];
+    assert_eq!(view["status"], "ready");
+    assert_eq!(view["repos"], json!(["acme/app"]));
+    assert_eq!(view["tasks"][0]["status"], "verified");
+    assert_eq!(view["tasks"][0]["original"]["model"], "claude-opus-5-5");
+    let models: Vec<(String, bool)> = view["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["name"].as_str().unwrap().to_string(),
+                m["used"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(models, vec![("haiku".into(), false), ("opus".into(), true)]);
 
-    let runs = format!("{path}/runs");
-    for (body, code) in [
-        (
-            json!({"task_ids": [], "models": ["haiku"]}),
-            "empty_selection",
-        ),
-        (
-            json!({"task_ids": [task], "models": ["gpt-4o"]}),
-            "invalid_model",
-        ),
-        (
-            json!({"task_ids": [Uuid::new_v4()], "models": ["haiku"]}),
-            "invalid_tasks",
-        ),
-    ] {
-        let (status, reply) = call(&server, dev, reqwest::Method::POST, &runs, Some(body)).await;
-        assert_eq!((status, reply["code"].as_str()), (400, Some(code)));
-    }
+    let (status, _) = call(
+        &server,
+        other,
+        reqwest::Method::GET,
+        &format!("/api/evals/datasets/{dataset}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "another user's dataset is not found");
+
+    let runs = format!("/api/evals/datasets/{dataset}/runs");
+    let (status, body) = call(
+        &server,
+        dev,
+        reqwest::Method::POST,
+        &runs,
+        Some(json!({"task_ids": [task], "model_ids": [foreign]})),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("invalid_model"))
+    );
+    let (status, body) = call(
+        &server,
+        dev,
+        reqwest::Method::POST,
+        &runs,
+        Some(json!({"task_ids": [Uuid::new_v4()], "model_ids": [haiku]})),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("invalid_tasks"))
+    );
     let (status, _) = call(
         &server,
         other,
         reqwest::Method::POST,
         &runs,
-        Some(json!({"task_ids": [task], "models": ["gpt-4o"]})),
+        Some(json!({"task_ids": [task], "model_ids": [foreign]})),
     )
     .await;
     assert_eq!(status, 404);
@@ -587,27 +530,21 @@ async fn an_eval_is_shown_renamed_run_and_cancelled_by_its_owner_only() {
         dev,
         reqwest::Method::POST,
         &runs,
-        Some(json!({"task_ids": [task], "models": ["claude-haiku-4-5", "opus"], "attempts": 2})),
+        Some(json!({"task_ids": [task], "model_ids": [haiku, opus], "attempts": 2})),
     )
     .await;
-    assert_eq!(status, 201, "{body}");
-    let run = &body["data"]["runs"][0];
-    assert_eq!(body["data"]["status"], "done");
-    assert_eq!(run["status"], "running");
+    assert_eq!(status, 202, "{body}");
+    let run = &body["data"];
+    assert_eq!(run["status"], "queued");
     assert_eq!(run["progress"], json!({"done": 0, "total": 4}));
-    let models: Vec<&str> = run["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        models,
-        vec!["claude-opus-5-5", "claude-haiku-4-5"],
-        "baseline first"
+    assert_eq!(run["results"].as_array().unwrap().len(), 4);
+    assert!(
+        run["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "pending" && r["score"].is_null())
     );
-    assert_eq!(run["models"][0]["baseline"], true);
-    assert_eq!(run["rows"][0]["cells"][0]["status"], "pending");
     let run_id = run["id"].as_str().unwrap().to_string();
     let preflights: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM eval_jobs WHERE run_id = $1::uuid AND kind = 'run_preflight' AND status = 'pending'",
@@ -618,72 +555,86 @@ async fn an_eval_is_shown_renamed_run_and_cancelled_by_its_owner_only() {
     .unwrap();
     assert_eq!(preflights, 2, "one preflight per model");
 
-    // The task drawer: the request, the real fix, and each model's attempt so far.
-    let (status, body) = call(
-        &server,
-        dev,
-        reqwest::Method::GET,
-        &format!("{path}/tasks/{task}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["attempts"].as_array().unwrap().len(), 2);
-    assert_eq!(body["data"]["attempts"][0]["steps"][0]["depth"], 0);
-    assert!(
-        !body["data"]["real_fix"].as_array().unwrap().is_empty(),
-        "{body}"
-    );
+    let (status, body) = call(&server, dev, reqwest::Method::GET, "/api/evals/runs", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["harness"], "claude");
     let (status, body) = call(
         &server,
         other,
         reqwest::Method::GET,
-        &format!("{path}/tasks/{task}"),
+        "/api/evals/runs",
+        None,
+    )
+    .await;
+    assert_eq!((status, body["data"].as_array().unwrap().len()), (200, 0));
+    let (status, _) = call(
+        &server,
+        other,
+        reqwest::Method::GET,
+        &format!("/api/evals/runs/{run_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _) = call(
+        &server,
+        dev,
+        reqwest::Method::DELETE,
+        &format!("/api/evals/runs/{run_id}"),
         None,
     )
     .await;
     assert_eq!(
-        (status, body["code"].as_str()),
-        (404, Some("eval_not_found"))
-    );
-
-    let (status, _) = call(&server, dev, reqwest::Method::DELETE, &path, None).await;
-    assert_eq!(
         status, 409,
-        "a running eval is cancelled before it is deleted"
+        "a running run is cancelled before it is deleted"
     );
     let (status, body) = call(
         &server,
         dev,
         reqwest::Method::POST,
-        &format!("{runs}/{run_id}/cancel"),
+        &format!("/api/evals/runs/{run_id}/cancel"),
         None,
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["runs"][0]["status"], "cancelled");
-    let (status, _) = call(&server, dev, reqwest::Method::DELETE, &path, None).await;
+    assert_eq!(body["data"]["status"], "cancelled");
+    assert!(
+        body["data"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "cancelled")
+    );
+    let (status, _) = call(
+        &server,
+        dev,
+        reqwest::Method::DELETE,
+        &format!("/api/evals/runs/{run_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (status, _) = call(
+        &server,
+        dev,
+        reqwest::Method::DELETE,
+        &format!("/api/evals/datasets/{dataset}"),
+        None,
+    )
+    .await;
     assert_eq!(status, 204);
 }
 
 #[tokio::test]
 #[serial]
-async fn a_person_decides_any_task_the_gate_found_reproducible() {
+async fn a_person_decides_a_task_no_reviewer_could() {
     let server = start(true).await;
     let db = &server.db;
     let dev = seed_user(db, "dev").await;
-    let (eval, task) = ready_eval(db, dev, "reproducible").await;
-    let (_, body) = call(
-        &server,
-        dev,
-        reqwest::Method::GET,
-        &format!("/api/evals/{eval}"),
-        None,
-    )
-    .await;
-    assert_eq!(body["data"]["build_rows"][0]["reason"], "needs_review");
-
-    let review = format!("/api/evals/{eval}/tasks/{task}/review");
+    let (_, task) = ready_dataset(db, dev, "reproducible").await;
+    let review = format!("/api/evals/tasks/{task}/review");
     let (status, body) = call(
         &server,
         dev,
@@ -693,23 +644,9 @@ async fn a_person_decides_any_task_the_gate_found_reproducible() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["tasks_list"][0]["usable"], true);
-    assert_eq!(body["data"]["tasks_list"][0]["difficulty"], "15_60");
+    assert_eq!(body["data"]["status"], "verified");
+    assert_eq!(body["data"]["difficulty"], "15 min - 1 hour");
 
-    // A rejected task the gate found reproducible stays reviewable, so it can be approved
-    // again (the same holds for one the reviewer models rejected).
-    sqlx::query("UPDATE eval_tasks SET gate = $2 WHERE id = $1")
-        .bind(task)
-        .bind(json!({"verdict": {"verdict": "reproducible"}, "runs": []}))
-        .execute(db)
-        .await
-        .unwrap();
-    let rejected = json!({"clarity": 0, "test_validity": 0, "effort": "<15 min fix",
-                          "other_problems": ["rejected by a person"]});
-    let (status, body) = call(&server, dev, reqwest::Method::POST, &review, Some(rejected)).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["tasks_list"][0]["usable"], false);
-    assert_eq!(body["data"]["tasks_list"][0]["reason"], "unfair_tests");
     let (status, body) = call(
         &server,
         dev,
@@ -718,250 +655,19 @@ async fn a_person_decides_any_task_the_gate_found_reproducible() {
         Some(json!({"clarity": 0, "test_validity": 0, "effort": "<15 min fix"})),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["tasks_list"][0]["usable"], true);
-
-    // A task the gate rejected has nothing a person could keep, nor anything to try again.
-    let (gated_eval, gated) = ready_eval(db, dev, "rejected").await;
-    let (status, body) = call(
-        &server,
-        dev,
-        reqwest::Method::POST,
-        &format!("/api/evals/{gated_eval}/tasks/{gated}/review"),
-        Some(json!({"clarity": 0, "test_validity": 0, "effort": "<15 min fix"})),
-    )
-    .await;
     assert_eq!(
         (status, body["code"].as_str()),
         (409, Some("not_reviewable"))
     );
-    let (status, body) = call(
-        &server,
-        dev,
-        reqwest::Method::POST,
-        &format!("/api/evals/{gated_eval}/tasks/{gated}/retry"),
-        None,
-    )
-    .await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (409, Some("not_retryable"))
-    );
-
-    // A task that failed for a reason that may pass is built again.
-    sqlx::query(
-        "UPDATE eval_tasks SET instance = jsonb_set(instance, '{x_nasiko,reject_reason}', \
-         '\"error: timed out\"') WHERE id = $1",
-    )
-    .bind(gated)
-    .execute(db)
-    .await
-    .unwrap();
-    let (status, body) = call(
-        &server,
-        dev,
-        reqwest::Method::POST,
-        &format!("/api/evals/{gated_eval}/tasks/{gated}/retry"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["status"], "building");
-    let builds: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM eval_jobs WHERE task_id = $1 AND kind = 'task_build' AND status = 'pending'",
-    )
-    .bind(gated)
-    .fetch_one(db)
-    .await
-    .unwrap();
-    assert_eq!(builds, 1);
 
     let other = seed_user(db, "other").await;
     let (status, _) = call(
         &server,
         other,
         reqwest::Method::GET,
-        &format!("/api/evals/{eval}/tasks/{task}"),
+        &format!("/api/evals/tasks/{task}"),
         None,
     )
     .await;
     assert_eq!(status, 404);
-}
-
-#[tokio::test]
-#[serial]
-async fn the_monitor_card_counts_the_last_30_days_not_the_calendar_month() {
-    let server = start(false).await;
-    let db = &server.db;
-    let dev = seed_user(db, "dev").await;
-    connect_claude(db, dev, "dev-claude").await;
-    let agent: Uuid = sqlx::query_scalar("SELECT id FROM agents WHERE name = 'dev-claude'")
-        .fetch_one(db)
-        .await
-        .unwrap();
-    // Spend 10 and 25 days ago counts, whatever the date (on the 1st both are last month); 40 days
-    // ago is outside the window.
-    for (days, cost) in [(10, 15.0_f64), (25, 10.0), (40, 500.0)] {
-        sqlx::query(
-            "INSERT INTO trace_usage (trace_id, agent_name, agent_id, user_id, session_id, cost_usd, started_at)
-             VALUES ($1, 'dev-claude', $2, $3, $1, $4, now() - make_interval(days => $5))",
-        )
-        .bind(format!("t{days}"))
-        .bind(agent)
-        .bind(dev)
-        .bind(cost)
-        .bind(days)
-        .execute(db)
-        .await
-        .unwrap();
-    }
-
-    let (status, body) = call(
-        &server,
-        dev,
-        reqwest::Method::GET,
-        "/api/evals/monitor-hint",
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["spend"], 25.0);
-    assert_eq!(body["data"]["sessions"], 2);
-    assert_eq!(body["data"]["show"], true);
-
-    // Any spend shows the card; none at all does not ("You spent $0.00" would mean nothing).
-    let idle = seed_user(db, "idle").await;
-    let (_, body) = call(
-        &server,
-        idle,
-        reqwest::Method::GET,
-        "/api/evals/monitor-hint",
-        None,
-    )
-    .await;
-    assert_eq!(body["data"]["show"], false);
-}
-
-#[tokio::test]
-#[serial]
-async fn an_admin_reads_everyones_evals_but_changes_none() {
-    let server = start(true).await;
-    let db = &server.db;
-    let dev = seed_user(db, "dev").await;
-    let admin = seed_user(db, "boss").await;
-    let peer = seed_user(db, "peer").await;
-    let (eval, task) = ready_eval(db, dev, "verified").await;
-    // The admin's own eval is in their own list, not the team's.
-    ready_eval(db, admin, "verified").await;
-    let as_admin = |method: reqwest::Method, path: &str| {
-        common::as_superuser(
-            server.client.request(method, server.url(path)),
-            &admin.to_string(),
-            "boss",
-        )
-    };
-
-    let (status, body) = call(&server, dev, reqwest::Method::GET, "/api/evals/team", None).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (403, Some("forbidden")),
-        "{body}"
-    );
-    let (_, body) = call(
-        &server,
-        dev,
-        reqwest::Method::GET,
-        "/api/evals/context",
-        None,
-    )
-    .await;
-    assert_eq!(body["data"]["can_view_team"], false);
-
-    let response = as_admin(reqwest::Method::GET, "/api/evals/context")
-        .send()
-        .await
-        .unwrap();
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["data"]["can_view_team"], true);
-
-    let response = as_admin(reqwest::Method::GET, "/api/evals/team")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    let body: Value = response.json().await.unwrap();
-    let evals = body["data"]["evals"].as_array().unwrap();
-    assert_eq!(evals.len(), 1, "{body}");
-    assert_eq!(evals[0]["id"], eval.to_string());
-    assert_eq!(evals[0]["owner"], "dev");
-    assert_eq!(evals[0]["tasks"], 1);
-    assert!(
-        evals[0].get("tasks_list").is_none() && evals[0].get("build_rows").is_none(),
-        "a summary only: {body}"
-    );
-
-    // The admin opens the eval and its task as the owner sees them, marked read-only.
-    let path = format!("/api/evals/{eval}");
-    let task_path = format!("{path}/tasks/{task}");
-    let response = as_admin(reqwest::Method::GET, &path).send().await.unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["data"]["read_only"], true, "{body}");
-    assert_eq!(body["data"]["owner"], "dev");
-    assert_eq!(body["data"]["tasks_list"].as_array().unwrap().len(), 1);
-    let response = as_admin(reqwest::Method::GET, &task_path)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["data"]["id"], task.to_string(), "{body}");
-
-    // The owner's own view is not read-only and names no owner.
-    let (_, body) = call(&server, dev, reqwest::Method::GET, &path, None).await;
-    assert_eq!(body["data"]["read_only"], false, "{body}");
-    assert!(body["data"].get("owner").is_none());
-
-    // Anyone else who is not an admin still finds nothing.
-    let (status, body) = call(&server, peer, reqwest::Method::GET, &path, None).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (404, Some("eval_not_found"))
-    );
-    let (status, _) = call(&server, peer, reqwest::Method::GET, &task_path, None).await;
-    assert_eq!(status, 404);
-
-    // Every write stays the owner's.
-    let writes = [
-        (
-            reqwest::Method::PATCH,
-            path.clone(),
-            json!({ "name": "mine now" }),
-        ),
-        (
-            reqwest::Method::POST,
-            format!("{path}/runs"),
-            json!({ "task_ids": [task], "models": ["anything"], "attempts": 1 }),
-        ),
-        (
-            reqwest::Method::POST,
-            format!("{task_path}/retry"),
-            json!({}),
-        ),
-        (reqwest::Method::DELETE, path.clone(), json!({})),
-    ];
-    for (method, path, body) in writes {
-        let response = as_admin(method.clone(), &path)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), 404, "{method} {path}");
-    }
-    let name: String = sqlx::query_scalar("SELECT name FROM eval_datasets WHERE id = $1")
-        .bind(eval)
-        .fetch_one(db)
-        .await
-        .unwrap();
-    assert_eq!(name, "app · Nov 30");
 }

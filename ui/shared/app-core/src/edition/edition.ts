@@ -134,6 +134,11 @@ export interface PersonalSettingsLink {
    * group to a member for it (MT: the Free plan's admin-only Registry and MCP toolkits, which say so).
    */
   group?: 'workspace' | 'security'
+  /**
+   * The link is a full page load, not an in-app move: for a page the server serves as its own document (MT:
+   * `/security`, which has a stricter Content-Security-Policy than the app's).
+   */
+  reloadDocument?: boolean
   /** The layer's own check that the page exists on this server; the link is listed once it answers true. */
   available?: (userId: string) => SlotQuery<boolean>
 }

@@ -30,6 +30,7 @@ import { Route as AppBuildsIndexRouteImport } from './../../../shared/app-shell/
 import { Route as AppBuildsBuildIdRouteImport } from './../../../shared/app-shell/src/routes/_app/builds.$buildId'
 import { Route as AppChatIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/chat.index'
 import { Route as AppChatSessionIdRouteImport } from './../../../shared/app-shell/src/routes/_app/chat.$sessionId'
+import { Route as AppEvalsIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/evals.index'
 import { Route as AppFlowsIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/flows.index'
 import { Route as AppFlowsFlowIdRouteImport } from './../../../shared/app-shell/src/routes/_app/flows.$flowId'
 import { Route as AppMcpIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/mcp.index'
@@ -152,6 +153,11 @@ const AppChatIndexRoute = AppChatIndexRouteImport.update({
 const AppChatSessionIdRoute = AppChatSessionIdRouteImport.update({
   id: '/chat/$sessionId',
   path: '/chat/$sessionId',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppEvalsIndexRoute = AppEvalsIndexRouteImport.update({
+  id: '/evals/',
+  path: '/evals/',
   getParentRoute: () => AppRoute,
 } as any)
 const AppFlowsIndexRoute = AppFlowsIndexRouteImport.update({
@@ -286,6 +292,7 @@ export interface FileRoutesByFullPath {
   '/agents/': typeof AppAgentsIndexRoute
   '/builds/': typeof AppBuildsIndexRoute
   '/chat/': typeof AppChatIndexRoute
+  '/evals/': typeof AppEvalsIndexRoute
   '/flows/': typeof AppFlowsIndexRoute
   '/mcp/': typeof AppMcpIndexRoute
   '/sessions/': typeof AppSessionsIndexRoute
@@ -327,6 +334,7 @@ export interface FileRoutesByTo {
   '/agents': typeof AppAgentsIndexRoute
   '/builds': typeof AppBuildsIndexRoute
   '/chat': typeof AppChatIndexRoute
+  '/evals': typeof AppEvalsIndexRoute
   '/flows': typeof AppFlowsIndexRoute
   '/mcp': typeof AppMcpIndexRoute
   '/sessions': typeof AppSessionsIndexRoute
@@ -370,6 +378,7 @@ export interface FileRoutesById {
   '/_app/agents/': typeof AppAgentsIndexRoute
   '/_app/builds/': typeof AppBuildsIndexRoute
   '/_app/chat/': typeof AppChatIndexRoute
+  '/_app/evals/': typeof AppEvalsIndexRoute
   '/_app/flows/': typeof AppFlowsIndexRoute
   '/_app/mcp/': typeof AppMcpIndexRoute
   '/_app/sessions/': typeof AppSessionsIndexRoute
@@ -413,6 +422,7 @@ export interface FileRouteTypes {
     | '/agents/'
     | '/builds/'
     | '/chat/'
+    | '/evals/'
     | '/flows/'
     | '/mcp/'
     | '/sessions/'
@@ -454,6 +464,7 @@ export interface FileRouteTypes {
     | '/agents'
     | '/builds'
     | '/chat'
+    | '/evals'
     | '/flows'
     | '/mcp'
     | '/sessions'
@@ -496,6 +507,7 @@ export interface FileRouteTypes {
     | '/_app/agents/'
     | '/_app/builds/'
     | '/_app/chat/'
+    | '/_app/evals/'
     | '/_app/flows/'
     | '/_app/mcp/'
     | '/_app/sessions/'
@@ -655,6 +667,13 @@ declare module '@tanstack/react-router' {
       path: '/chat/$sessionId'
       fullPath: '/chat/$sessionId'
       preLoaderRoute: typeof AppChatSessionIdRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/evals/': {
+      id: '/_app/evals/'
+      path: '/evals'
+      fullPath: '/evals/'
+      preLoaderRoute: typeof AppEvalsIndexRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/flows/': {
@@ -827,6 +846,7 @@ interface AppRouteChildren {
   AppAgentsIndexRoute: typeof AppAgentsIndexRoute
   AppBuildsIndexRoute: typeof AppBuildsIndexRoute
   AppChatIndexRoute: typeof AppChatIndexRoute
+  AppEvalsIndexRoute: typeof AppEvalsIndexRoute
   AppFlowsIndexRoute: typeof AppFlowsIndexRoute
   AppMcpIndexRoute: typeof AppMcpIndexRoute
   AppSessionsIndexRoute: typeof AppSessionsIndexRoute
@@ -868,6 +888,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppAgentsIndexRoute: AppAgentsIndexRoute,
   AppBuildsIndexRoute: AppBuildsIndexRoute,
   AppChatIndexRoute: AppChatIndexRoute,
+  AppEvalsIndexRoute: AppEvalsIndexRoute,
   AppFlowsIndexRoute: AppFlowsIndexRoute,
   AppMcpIndexRoute: AppMcpIndexRoute,
   AppSessionsIndexRoute: AppSessionsIndexRoute,

@@ -22,6 +22,7 @@ mod locality;
 mod model;
 mod onboarding;
 mod pace;
+mod place;
 mod queue;
 mod report;
 mod sanitize;
