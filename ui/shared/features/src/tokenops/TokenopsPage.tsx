@@ -72,6 +72,7 @@ import { SavingsHighlight } from './components/SavingsHighlight'
 import { summarizeOptimisation } from './optimisation'
 import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { ImportingOr, ImportNotice } from '@nasiko/features/harnesses/components/ImportNotice'
+import { EvalsMonitorCard } from '@nasiko/features/evals/EntryPoints'
 import { PanelError } from '@nasiko/ui/composites/panel'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { EmptyState, StateCard } from '@nasiko/ui/composites/state-card'
@@ -476,6 +477,8 @@ export function TokenopsPage({
 
       {/* Coding agents' spend is still arriving while the desktop imports them. */}
       <ImportNotice />
+      {/* Evals' way in: Claude Code spend, and a test on cheaper models (docs/superpowers/specs/2026-11-27-evals-redesign.md). */}
+      {showLoader ? null : <EvalsMonitorCard />}
       {showLoader ? <PageLoader label="Loading TokenOps" /> : null}
       {showLoader ? null : unknownAgent ? (
         <Notice tone="warning">

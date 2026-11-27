@@ -1,7 +1,7 @@
 // The shared composites (plan §8 Phase 1), one story each. Every story runs as a browser test with axe
 // (`npm run test:stories`), in light and dark.
 import type { Meta, StoryObj } from '@storybook/react-vite'
-import { Bot, Database, ListChecks, Scale, SquareTerminal } from 'lucide-react'
+import { Bot, Database, ListChecks, Scale } from 'lucide-react'
 import { useState } from 'react'
 import { expect, userEvent, within } from 'storybook/test'
 import { Badge } from '@nasiko/ui/primitives/badge'
@@ -208,31 +208,24 @@ export const PrevNextSteps: Story = {
   ),
 }
 
-// Clicking an open step moves there; Continue opens the next; the last step stays locked until the one before it ran.
+// Next moves the current step on; the ones before it are checked.
 function StepperDemo() {
   const [active, setActive] = useState(1)
-  const [reached, setReached] = useState(1)
   const steps = [
-    { title: 'Harness', icon: SquareTerminal, detail: 'Claude Code' },
-    { title: 'Sessions', icon: ListChecks },
-    { title: 'Dataset', icon: Database },
-    { title: 'Compare', icon: Scale },
+    { title: 'Pick sessions', icon: ListChecks, detail: '3 selected' },
+    { title: 'Build tasks and pick models', icon: Database, detail: 'About 10 min per session' },
+    { title: 'Results', icon: Scale, detail: 'Models compared on the same tasks' },
   ]
-  const next = () => {
-    setActive(active + 1)
-    setReached(Math.max(reached, active + 1))
-  }
   return (
-    <Stepper
-      label="Demo steps"
-      steps={steps}
-      active={active}
-      canOpen={(i) => i <= reached}
-      onStepChange={setActive}
-      action={active < steps.length - 1 ? <Button onClick={next}>Continue</Button> : undefined}
-    >
-      <p className="text-sm text-muted-foreground">The {steps[active]?.title} step's content.</p>
-    </Stepper>
+    <div className="flex flex-col gap-6">
+      <Stepper label="Demo steps" steps={steps} active={active} />
+      <Button
+        className="self-end"
+        onClick={() => setActive((a) => Math.min(a + 1, steps.length - 1))}
+      >
+        Next
+      </Button>
+    </div>
   )
 }
 
@@ -240,11 +233,10 @@ export const StepperSteps: Story = {
   render: () => <StepperDemo />,
   play: async ({ canvasElement }) => {
     const c = within(canvasElement)
-    await expect(c.getByRole('button', { name: 'Compare step' })).toBeDisabled()
-    await userEvent.click(c.getByRole('button', { name: 'Continue' }))
-    await expect(c.getByRole('button', { name: 'Dataset step' })).toHaveAttribute(
-      'aria-current',
-      'step',
-    )
+    const current = () =>
+      c.getAllByRole('listitem').find((li) => li.getAttribute('aria-current') === 'step')
+    await expect(current()).toHaveTextContent('Build tasks and pick models')
+    await userEvent.click(c.getByRole('button', { name: 'Next' }))
+    await expect(current()).toHaveTextContent('Results')
   },
 }

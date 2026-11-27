@@ -68,8 +68,6 @@ const PUBLIC = {
     // The agent hub's deploy markers (plans/feat-agent-centric.md eng): the agent's builds read and its record type.
     'api',
     'types',
-    // Evals reads sessions' repositories through GitHub, and connects it the way the GitHub tab does.
-    'github',
   ],
   // Flows (plans/feat-flows.md): the call model and its duration format (the flow narrative), and "Open flow" (F19).
   // The agent hub's Flows list reads the list query (plans/feat-agent-centric.md eng PUBLIC adds).
@@ -182,6 +180,8 @@ const PUBLIC = {
   ],
   // The hairline rows every Settings page is built from (EE uses them too).
   settings: ['components/SettingRow', 'components/Chosen', 'components/tileStyles'],
+  // Evals' entry points: Observe › Sessions picks sessions to test, Monitor shows the Claude Code spend card.
+  evals: ['EntryPoints', 'picker'],
   sessions: ['api', 'search', 'LogDrawer'],
   tokenops: [
     'api',
@@ -195,13 +195,13 @@ const PUBLIC = {
     'series',
     // The budget burn's Table view shares the chart panels' table shell (plans/feat-budget-burn.md F1).
     'components/ChartTable',
+    // Evals' sort and filter switches (docs/superpowers/specs/2026-11-27-evals-redesign.md).
+    'components/Segmented',
   ],
   // The session ledger (PR1b) shares the session pages' breadcrumb.
   trace: ['api', 'Waterfall', 'Crumbs'],
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
-  // The session-mode picker: no page mounts it yet. The PR that does adds the modules it imports (`SessionModePicker`).
-  'session-modes': [],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */
