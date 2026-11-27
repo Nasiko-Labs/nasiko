@@ -6,7 +6,6 @@
  */
 import { Link } from '@tanstack/react-router'
 import {
-  AlertTriangle,
   CheckCircle2,
   Copy,
   DollarSign,
@@ -37,7 +36,6 @@ import {
   AlertDialogTitle,
 } from '@nasiko/ui/primitives/alert-dialog'
 import { asButton, Button } from '@nasiko/ui/primitives/button'
-import { Progress } from '@nasiko/ui/primitives/progress'
 import {
   Table,
   TableBody,
@@ -54,13 +52,11 @@ import { Choice } from './Choice'
 import { copy } from './copy'
 import {
   baselineOf,
-  cardOrder,
   dateTime,
   headline,
   leadModel,
   lowestCost,
   pctOff,
-  perSolved,
   routeModel,
   shortDate,
   shortName,
@@ -70,6 +66,7 @@ import {
 import { ActionBar, Chip, EvalSteps } from './parts'
 import type { EvalSearch } from './search'
 import { TaskDrawer } from './TaskDrawer'
+import { CompareModels } from './CompareModels'
 import type { Connections, EvalDetail, ModelResult, Role, Run, TeamRow } from './types'
 
 const PAGE = 10
@@ -200,19 +197,7 @@ export function Results({
           />
         </div>
       </div>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-3.5">
-        {cardOrder(run.models, sort).map((m) => (
-          <ModelCard
-            key={m.name}
-            m={m}
-            run={run}
-            base={base}
-            focused={m === focus}
-            showFocus={others > 1}
-            onFocus={() => setFocusName(m.name)}
-          />
-        ))}
-      </div>
+      <CompareModels run={run} base={base} focus={focus} sort={sort} onFocus={setFocusName} />
 
       {sample && ev.connections ? (
         <WhoRoutes c={ev.connections} lead={role === 'team_lead'} />
@@ -255,95 +240,6 @@ export function Results({
         onClose={() => setSearch({ task: undefined, model: undefined })}
       />
     </>
-  )
-}
-
-function ModelCard({
-  m,
-  run,
-  base,
-  focused,
-  showFocus,
-  onFocus,
-}: {
-  m: ModelResult
-  run: Run
-  base: ModelResult | null
-  focused: boolean
-  showFocus: boolean
-  onFocus: () => void
-}) {
-  const per = perSolved(m)
-  const body = (
-    <>
-      <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-sm font-medium">{m.name}</span>
-        {m.baseline ? (
-          <Chip tone="line">{copy.home.baselineChip}</Chip>
-        ) : (
-          <span className="text-xs text-muted-foreground">{m.provider}</span>
-        )}
-      </div>
-      <div className="mt-2.5 text-2xl font-semibold tabular-nums">{usd(m.cost)}</div>
-      {m.baseline ? (
-        <div className="text-xs text-muted-foreground">{copy.results.baselineCost}</div>
-      ) : base ? (
-        m.cost < base.cost ? (
-          <div className="text-xs font-medium text-success">
-            {copy.results.less(usd(base.cost - m.cost), pctOff(m.cost, base.cost))}
-          </div>
-        ) : (
-          <div className="text-xs font-medium text-warning">
-            {copy.results.more(usd(m.cost - base.cost), pctOff(m.cost, base.cost))}
-          </div>
-        )
-      ) : (
-        <div className="text-xs text-muted-foreground">
-          {copy.results.originalCost(usd(run.original_cost))}
-        </div>
-      )}
-      <div className="mt-3 text-xs">
-        {copy.results.solvedOf(m.solved, run.tasks)}
-        {!m.baseline && base ? copy.results.matched(m.matched ?? 0, base.solved) : ''}
-      </div>
-      <Progress
-        className="mt-2 h-1.5"
-        value={run.tasks ? Math.round((m.solved / run.tasks) * 100) : 0}
-        aria-label={copy.results.solvedOf(m.solved, run.tasks)}
-      />
-      <div className="mt-2 text-xs text-muted-foreground">
-        {per === null ? copy.results.noneSolved : copy.results.perSolved(usd(per))}
-      </div>
-      {m.builder ? (
-        <p className="mt-2 flex gap-1.5 text-xs text-warning">
-          <AlertTriangle aria-hidden className="mt-0.5 size-3.5 shrink-0" />
-          {copy.results.inflated}
-        </p>
-      ) : null}
-      {focused && showFocus ? (
-        <div className="mt-2 text-xs text-muted-foreground">{copy.results.inHeadline}</div>
-      ) : null}
-    </>
-  )
-  const box = cn(
-    'rounded-xl border bg-card px-5 py-4 text-left',
-    focused && showFocus ? 'border-foreground ring-1 ring-foreground ring-inset' : 'border-border',
-  )
-  return m.baseline ? (
-    <div className={box}>{body}</div>
-  ) : (
-    <Button
-      variant="ghost"
-      aria-pressed={focused}
-      aria-label={copy.results.focus(m.name)}
-      onClick={onFocus}
-      className={cn(
-        box,
-        'flex h-auto w-full flex-col items-stretch justify-start font-normal whitespace-normal hover:border-foreground/25 hover:bg-card',
-      )}
-    >
-      {body}
-    </Button>
   )
 }
 
