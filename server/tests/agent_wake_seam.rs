@@ -185,9 +185,18 @@ async fn a_refusing_seam_answers_503_before_the_agent_proxy_forwards() {
 
     assert_eq!(refused.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
-        refused.text().await.expect("body"),
-        REFUSAL,
-        "the client is told why"
+        refused
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap()),
+        Some("5"),
+        "and when to try again"
+    );
+    let reason: Value = refused.json().await.expect("a JSON body");
+    assert_eq!(
+        reason,
+        json!({"error": REFUSAL, "code": "agent_unavailable"}),
+        "the client is told why, in the error shape"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the agent");
     assert_eq!(
@@ -531,5 +540,39 @@ async fn a_hitl_resume_asks_the_seam_before_delivering_to_the_agent() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1, "the retried delivery");
 
+    server.cleanup().await;
+}
+
+/// Start on a parked agent is the wake its next call would get, so a refused one answers in the
+/// same shape as the proxy: the refusal's reason and code, not a plain-text 503.
+#[tokio::test]
+#[serial]
+async fn a_refused_start_of_a_parked_agent_answers_like_the_proxy() {
+    let wake = ScriptedWake::refusing();
+    let server = common::TestServer::start_with_agent_wake(wake.clone()).await;
+    let owner = seed_owner(&server).await;
+    let name = format!("wake-seam-start-{}", Uuid::new_v4().simple());
+    let agent = seed_named_agent(&server, owner, &name, "http://127.0.0.1:1").await;
+    sqlx::query("UPDATE agents SET status = 'parked', url = NULL WHERE id = $1")
+        .bind(agent)
+        .execute(&server.db)
+        .await
+        .unwrap();
+
+    let refused = post_as(
+        &server,
+        owner,
+        &format!("/api/containers/{name}/start"),
+        &json!({}),
+    )
+    .await;
+
+    assert_eq!(refused.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let reason: Value = refused.json().await.unwrap();
+    assert_eq!(
+        reason,
+        json!({"error": REFUSAL, "code": "agent_unavailable"})
+    );
+    assert_eq!(wake.asked(), vec![agent]);
     server.cleanup().await;
 }

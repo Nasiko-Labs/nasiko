@@ -591,7 +591,11 @@ async fn start(
     // and the answer waits until it serves, or it stays parked. Before the lifecycle lock, which
     // the wake takes itself; inline, so a wake seam that refuses the wake can still answer.
     if is_parked(&state, agent_id).await {
-        if let Err(refused) = state.agent_wake.before_forward(agent_id, None).await {
+        if let Err(refused) = state
+            .agent_wake
+            .before_forward_or_decline(agent_id, None)
+            .await
+        {
             // The same answer the proxy gives a refused wake: a client handles one shape.
             return crate::agent_proxy::wake_refusal(&refused);
         }

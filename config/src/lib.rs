@@ -3,10 +3,8 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
-mod evals;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
-pub use evals::EvalsConfig;
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
 /// Model for a platform task call (selector, titles, capability generation, MCP
@@ -127,10 +125,6 @@ pub struct Config {
     /// Where `POST /api/assessments` forwards the free-assessment form: the Nasiko
     /// intake that stores it. Unset → the route answers 503.
     pub assessment_intake_url: Option<String>,
-    /// A key the server proves it holds when `/health` is challenged (`server_proof.rs`), so a client that
-    /// shares it (the desktop app, for its local stack) knows it reached this server before it sends
-    /// credentials. Unset → no proof.
-    pub server_proof_key: Option<String>,
     pub secrets_encryption_key: String,
     pub oci_storage_bucket: String,
     /// Registry prefix prepended to agent image tags at build time.
@@ -232,8 +226,6 @@ pub struct Config {
     pub coding_agent_otlp_endpoint: Option<String>,
     /// Rate, concurrency and Tempo-age limits on coding-agent telemetry ingest.
     pub coding_agent_ingest: CodingAgentIngestConfig,
-    /// Replay evals run by this server (`EVAL_*`).
-    pub evals: EvalsConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -862,10 +854,6 @@ impl Config {
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
-            server_proof_key: std::env::var("SERVER_PROOF_KEY")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
             secrets_encryption_key: required_env("SECRETS_ENCRYPTION_KEY")?,
             oci_storage_bucket: env_or("OCI_STORAGE_BUCKET", "nasiko-artifacts"),
             agent_image_registry: env_or("AGENT_IMAGE_REGISTRY", ""),
@@ -938,7 +926,6 @@ impl Config {
                 .map(|value| value.trim_end_matches('/').to_owned())
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
-            evals: EvalsConfig::from_env(),
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a
