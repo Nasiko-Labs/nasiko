@@ -88,11 +88,17 @@ impl Resolve for GuardedResolver {
 /// backends. Reuses the platform's rustls stack; per-request timeouts are set by
 /// the caller. Honors the `MCP_ALLOW_PRIVATE_URLS` dev/test bypass.
 pub fn guarded_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .dns_resolver(Arc::new(GuardedResolver))
+    guarded_client_builder()
         .redirect(guarded_redirect_policy())
         .build()
         .expect("failed to build SSRF-guarded reqwest client")
+}
+
+/// The builder behind [`guarded_http_client`], for callers that set their own timeouts,
+/// pooling and redirect policy. A redirect to an IP literal skips the resolver, so a
+/// caller that follows redirects to user-chosen hosts must turn them off.
+pub fn guarded_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().dns_resolver(Arc::new(GuardedResolver))
 }
 
 /// [`guarded_http_client`] that never reuses a connection, for MCP servers a

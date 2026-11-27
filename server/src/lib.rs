@@ -34,12 +34,14 @@ mod coding_agent_usage;
 pub mod composio_settings;
 pub mod context_selection;
 pub mod current_time;
+pub mod dashboard_limit;
 pub mod embedding_change;
 pub mod error_reporting;
 pub mod flow_sweeper;
 pub mod flows;
 pub mod github;
 pub mod hitl;
+pub mod invalidation;
 pub mod llm_configs;
 pub mod llm_router;
 pub mod maf;
@@ -67,6 +69,7 @@ pub mod seed_workflows;
 pub mod serve;
 pub mod sessions;
 pub mod settings;
+pub mod shutdown;
 /// The SPA serving shared by every binary that embeds a UI bundle.
 pub use nasiko_spa as spa;
 pub mod spend_gate;
@@ -78,7 +81,7 @@ pub mod usage;
 pub mod users;
 
 use axum::handler::Handler;
-use axum::http::{HeaderValue, Method};
+use axum::http::Method;
 use axum::response::IntoResponse;
 use axum::{
     Json, Router, middleware,
@@ -86,47 +89,26 @@ use axum::{
 };
 use serde::Serialize;
 use std::time::Duration;
-use tower_http::cors::{AllowCredentials, AllowOrigin, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth::Claims;
-use crate::rate_limit::RateLimiter;
+use crate::rate_limit::{RateLimitStore, RateLimiter};
 use crate::state::AppState;
-
-/// The origins a native app shell's WebView loads its bundled page from (the
-/// mobile companion app: Tauri's `tauri://localhost` on iOS and
-/// `http://tauri.localhost` on Android). Such a page holds no cookie for this
-/// server; it signs in by pairing and sends a device-bound bearer token.
-///
-/// They are allowed to *read* responses, and nothing more: no credentials, and
-/// no place in `CORS_ALLOWED_ORIGINS`. That list is also the set of origins
-/// trusted to make cookie-authenticated writes
-/// (`auth::middleware::is_cross_origin_cookie_write`) and to receive a sign-in
-/// hand-off (`auth::assertion`), and neither origin identifies one app: every
-/// Tauri app has the first, and any program listening on a phone or computer's
-/// own port 80 has the second. Without credentials they can do what any HTTP
-/// client can.
-pub const NATIVE_APP_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
 
 /// Explicit origin allowlist — never `CorsLayer::permissive()`. The UI is
 /// served same-origin by this binary's own static handler in normal
-/// deployments (see `main.rs`'s `static_handler`), so cross-origin access with
-/// the session cookie is opt-in only, via `CORS_ALLOWED_ORIGINS`. With an empty
-/// allowlist (the default) the only cross-origin readers are
-/// [`NATIVE_APP_ORIGINS`], and those never with credentials.
+/// deployments (see `main.rs`'s `static_handler`), so cross-origin access is
+/// opt-in only, via `CORS_ALLOWED_ORIGINS`. An empty allowlist (the default)
+/// allows no cross-origin browser requests at all.
 pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
-    let trusted: Vec<HeaderValue> = allowed_origins
+    let origins: Vec<_> = allowed_origins
         .iter()
         .filter_map(|o| o.parse().ok())
         .collect();
-    let readable: Vec<HeaderValue> = trusted
-        .iter()
-        .cloned()
-        .chain(NATIVE_APP_ORIGINS.map(HeaderValue::from_static))
-        .collect();
 
     CorsLayer::new()
-        .allow_origin(AllowOrigin::list(readable))
+        .allow_origin(AllowOrigin::list(origins))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -139,10 +121,7 @@ pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
             axum::http::header::AUTHORIZATION,
             "a2a-version".parse().unwrap(),
         ])
-        // Only an origin the operator listed may send the cookie.
-        .allow_credentials(AllowCredentials::predicate(move |origin, _| {
-            trusted.contains(origin)
-        }))
+        .allow_credentials(true)
 }
 
 /// Generic paginated response wrapper.
@@ -178,7 +157,12 @@ where
     F: Handler<T, ()> + Clone + Send + 'static,
     T: 'static,
 {
-    let login_limiter = RateLimiter::new(30, Duration::from_secs(60));
+    let login_limiter = RateLimiter::new(
+        &RateLimitStore::Redis(state.redis.clone()),
+        "login",
+        30,
+        Duration::from_secs(60),
+    );
     // Agent grants/visibility API (list grants, public toggle, user and
     // agent-agent shares, ownership transfer). Mounted HERE and not in
     // `agents::router()` so a caller composing its own app can replace it
@@ -357,25 +341,19 @@ where
 
     // Fixed-window limiters — see rate_limit.rs for why this app has none of
     // its own otherwise (gateway removal took the last rate limiting with it).
-    let a2a_limiter = RateLimiter::new(30, Duration::from_secs(60));
-    let oci_limiter = RateLimiter::new(300, Duration::from_secs(60));
-    let non_login_limiter = RateLimiter::new(30, Duration::from_secs(60));
-    // A pairing start mints a code: a global window like login's. A poll is an
-    // unauthenticated lookup that a waiting phone repeats every few seconds, so
-    // its window is sized for many phones waiting at once (20 polls a minute
-    // each at the app's 3 s interval).
-    let pairing_limiter = RateLimiter::new(30, Duration::from_secs(60));
-    let pairing_poll_limiter = RateLimiter::new(600, Duration::from_secs(60));
-    // Reading or confirming a pairing code, per caller: a person needs two calls
-    // and a few typos; a loop guessing codes gets nowhere at this rate.
-    let pairing_code_limiter = RateLimiter::new(10, Duration::from_secs(60));
-    let registry_limiter = RateLimiter::new(60, Duration::from_secs(60));
+    // Counted in Redis, so each budget holds across every replica.
+    let rate_limits = RateLimitStore::Redis(state.redis.clone());
+    let minute = Duration::from_secs(60);
+    let a2a_limiter = RateLimiter::new(&rate_limits, "a2a", 30, minute);
+    let oci_limiter = RateLimiter::new(&rate_limits, "oci-bearer", 300, minute);
+    let non_login_limiter = RateLimiter::new(&rate_limits, "auth-public", 30, minute);
+    let registry_limiter = RateLimiter::new(&rate_limits, "a2a-registry", 60, minute);
     // Per-caller, not global: /auth/change-password is authenticated, and it
     // costs two bcrypt cost-12 hashes. 10/min is generous for a human changing
     // their own password and still bounds the CPU burn from a scripted loop.
-    let change_password_limiter = RateLimiter::new(10, Duration::from_secs(60));
+    let change_password_limiter = RateLimiter::new(&rate_limits, "change-password", 10, minute);
     // Each assessment is an S3 write; a human submits the form once or twice.
-    let assessment_limiter = RateLimiter::new(5, Duration::from_secs(60));
+    let assessment_limiter = RateLimiter::new(&rate_limits, "assessments", 5, minute);
     // Starting a MAF run is the single most expensive authenticated action in
     // the product: the executor makes 4 LLM calls minimum (plan, per-step
     // placeholder fill, per-step extraction, final synthesis) plus one agent
@@ -384,12 +362,12 @@ where
     // the deployment for the lot. `/maf/generate` and
     // `/maf/workflow/from-instruction` share the budget: both are LLM-backed
     // and neither is something a human does at speed.
-    let maf_run_limiter = RateLimiter::new(10, Duration::from_secs(60));
+    let maf_run_limiter = RateLimiter::new(&rate_limits, "maf-run", 10, minute);
     // MAF's read/CRUD surface. Loose on purpose — the UI polls
     // `/maf/execution/{id}` and `/maf/execution/{id}/usage` every couple of
     // seconds while a workflow runs, so this has to allow steady polling and
     // only bounds the pathological case.
-    let maf_read_limiter = RateLimiter::new(120, Duration::from_secs(60));
+    let maf_read_limiter = RateLimiter::new(&rate_limits, "maf-read", 120, minute);
 
     // Public A2A registry (agent discovery) — see registry_a2a.rs for why it
     // is unauthenticated; the global fixed window bounds enumeration abuse.
@@ -419,7 +397,7 @@ where
         .merge(context_selection::router())
         .merge(onboarding::router())
         .merge(assessment::router(assessment_limiter))
-        .merge(overview::router())
+        .merge(overview::router(state.clone()))
         .merge(coding_agent_onboarding::router())
         .merge(sessions::router())
         .merge(coding_agent_telemetry::router(state.clone()))
@@ -434,7 +412,6 @@ where
         .merge(usage::routes::router())
         .merge(flows::router())
         .merge(router::hitl::router())
-        .merge(router::devices::router(pairing_code_limiter))
         .nest(
             "/observability",
             observability::protected_router(state.clone()),
@@ -483,19 +460,34 @@ where
     // Blob deletes commit a reclaim tombstone and then remove the bytes, so a
     // crash or storage outage between the two leaves work queued. Drain it in the
     // background at boot — inline would delay serving on a slow storage backend,
-    // and nothing else ever revisits a stranded tombstone.
+    // and nothing else ever revisits a stranded tombstone. Upload sessions a client
+    // abandoned a day or more ago are removed with their staged chunks, at boot and
+    // then hourly on one replica: a long-lived replica would otherwise hold them
+    // until it next restarts.
     {
+        const ABANDONED_UPLOAD_SWEEP: nasiko_leader::LockKey =
+            nasiko_leader::LockKey::named("oci.abandoned_upload_sweep");
         let sweep_state = oci_state.clone();
+        let db = state.db.clone();
         tokio::spawn(async move {
             nasiko_oci::ops::blobs::sweep_pending_blob_gc(&sweep_state).await;
+            nasiko_leader::every(
+                db,
+                ABANDONED_UPLOAD_SWEEP,
+                std::time::Duration::from_secs(3600),
+                || nasiko_oci::ops::blobs::sweep_abandoned_uploads(&sweep_state),
+            )
+            .await;
         });
     }
-    let oci_pull_limiter = RateLimiter::new(300, Duration::from_secs(60));
+    let oci_pull_limiter = RateLimiter::new(&rate_limits, "oci-agent", 300, minute);
     // Every in-cluster build pushes as the one `build-service` identity, so it gets a budget of
     // its own sized for overlapping builds instead of one agent's pull budget.
     let build_push_limiter = RateLimiter::new(
+        &rate_limits,
+        "oci-build-push",
         state.config.build_push_rate_limit_per_minute,
-        Duration::from_secs(60),
+        minute,
     );
     let build_push_token_hash = (!state.config.build_push_token.is_empty())
         .then(|| nasiko_oci::pull_credentials::hash_token(&state.config.build_push_token));
@@ -526,8 +518,10 @@ where
             auth::AgentCallerAuth {
                 app: state.clone(),
                 limiter: RateLimiter::new(
+                    &rate_limits,
+                    "agent-peer-calls",
                     state.config.agent_peer_call_rate_limit_per_minute,
-                    Duration::from_secs(60),
+                    minute,
                 ),
             },
             auth::require_user_or_agent,
@@ -551,6 +545,12 @@ where
     // Both sync loops below read the router's effective config, resolved once here
     // rather than re-read from env per loop.
     let llm_cfg = llm_ctx.cfg.clone();
+    // A member's custom provider is a URL they typed: the router reaches it, catalog sync
+    // included, only through a client that refuses private addresses at connect time.
+    nasiko_llm_router::install_public_only_client(
+        nasiko_mcp_gateway::net::guarded_client_builder(),
+        std::time::Duration::from_secs(llm_cfg.provider_timeout_secs),
+    );
     let llm_routes = nasiko_llm_router::router(llm_ctx);
     // Keep the provider model catalog (tier-routing candidates) fresh from each
     // provider's GET /models. Runs immediately, then every 24 h; fail-open.
@@ -598,13 +598,10 @@ where
 
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .merge(observability::router())
         .merge(openapi::router())
         .merge(auth::login::non_login_public_router(non_login_limiter))
-        .merge(router::devices::public_router(
-            pairing_limiter,
-            pairing_poll_limiter,
-        ))
         .merge(github::public_router())
         .merge(mcp::composio_callback_router())
         .merge(registry_routes)
@@ -612,6 +609,7 @@ where
         .merge(error_reporting::router(
             error_reporting::current_config(),
             state.http_client.clone(),
+            &rate_limits,
         ))
         .nest("/api", protected)
         .nest("/api", proxy_routes)
@@ -678,6 +676,8 @@ where
         // Outermost, so the request's Sentry transaction is the parent of the span above. A
         // pass-through unless this server reports to Sentry (see `error_reporting`).
         .layer(middleware::from_fn(error_reporting::trace_requests))
+        // The server's in-flight count, which its autoscaler reads (`telemetry::server_load`).
+        .layer(middleware::from_fn(telemetry::server_load::track))
 }
 
 /// The 404 for an unmatched `/api` path, in the envelope every other API error
@@ -776,6 +776,7 @@ async fn authenticate_oci_request(
             if let Err(retry_after) = auth_state
                 .build_push_limiter
                 .check(nasiko_oci::BUILD_SERVICE_USERNAME)
+                .await
             {
                 return rate_limit::too_many_requests_after(retry_after);
             }
@@ -791,6 +792,7 @@ async fn authenticate_oci_request(
                 if let Err(retry_after) = auth_state
                     .agent_credential_limiter
                     .check(&agent_id.to_string())
+                    .await
                 {
                     return rate_limit::too_many_requests_after(retry_after);
                 }
@@ -822,7 +824,7 @@ async fn authenticate_oci_request(
             };
         }
     };
-    if let Err(retry_after) = auth_state.bearer_limiter.check(&claims.sub) {
+    if let Err(retry_after) = auth_state.bearer_limiter.check(&claims.sub).await {
         return rate_limit::too_many_requests_after(retry_after);
     }
     req.extensions_mut().insert(nasiko_oci::CallerIdentity {
@@ -850,6 +852,18 @@ fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String
 
 async fn health() -> &'static str {
     "ok"
+}
+
+/// Readiness, separate from `/health` (liveness): 503 once this replica is draining, so the load
+/// balancer moves its traffic to the others before it stops accepting connections.
+async fn ready(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> (axum::http::StatusCode, &'static str) {
+    if state.shutdown.is_draining() {
+        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "draining")
+    } else {
+        (axum::http::StatusCode::OK, "ok")
+    }
 }
 
 async fn me(claims: Claims) -> Json<Claims> {

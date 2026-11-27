@@ -1717,6 +1717,7 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             _: &str,
+            _: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
             Ok(None)
         }
@@ -1772,8 +1773,9 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             name: &str,
+            user: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
-            self.inner.fetch_custom_provider(name).await
+            self.inner.fetch_custom_provider(name, user).await
         }
         async fn fetch_org_embedding_default(
             &self,
@@ -2720,8 +2722,9 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             label: &str,
+            user: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
-            self.0.fetch_custom_provider(label).await
+            self.0.fetch_custom_provider(label, user).await
         }
         async fn fetch_org_embedding_default(
             &self,
@@ -2843,6 +2846,7 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             _: &str,
+            _: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
             Ok(None)
         }
@@ -3285,6 +3289,7 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             _: &str,
+            _: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
             Ok(None)
         }
@@ -3944,6 +3949,7 @@ mod tests {
         async fn fetch_custom_provider(
             &self,
             _: &str,
+            _: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
             Ok(Some(self.custom.clone()))
         }
@@ -4403,6 +4409,7 @@ mod tests {
                 dialect: crate::providers::ProviderDialect::BedrockConverse,
                 api_key: "bedrock-key".into(),
                 default_model: None,
+                public_only: false,
             },
         };
         chat_core(
