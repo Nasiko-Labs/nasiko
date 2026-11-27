@@ -306,6 +306,11 @@ impl TerminalBlock {
         if output.len() <= TERMINAL_CAP {
             return;
         }
+        // Mask before cutting: a secret the cut runs through must not leave a readable half.
+        *output = args::mask_text(output);
+        if output.len() <= TERMINAL_CAP {
+            return;
+        }
         let mut cut = output.len() - TERMINAL_CAP;
         while !output.is_char_boundary(cut) {
             cut += 1;
@@ -581,6 +586,8 @@ impl EventStream {
         tool.authorization.is_some().then(|| self.tool_event(tool))
     }
 
+    /// Every event leaves through here, so this is where secrets are masked: the stream's own
+    /// records stay raw (see [`event_mask`](super::event_mask)).
     fn event(&mut self, body: EventBody) -> Event {
         self.seq += 1;
         Event {
@@ -589,7 +596,7 @@ impl EventStream {
             ts: Utc::now(),
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
-            body,
+            body: super::event_mask::masked(body),
         }
     }
 
@@ -2034,5 +2041,295 @@ mod tests {
         block.append(&"x\n".repeat(TERMINAL_CAP));
         assert!(block.output.as_ref().unwrap().len() <= TERMINAL_CAP);
         assert_eq!(block.truncated, Some(true));
+    }
+
+    // Masking: what leaves the stream is masked, what the stream keeps is raw.
+
+    const SECRET: &str = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    const BASIC: &str = "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ=";
+
+    /// Nothing of `secret` may remain in what a client is sent.
+    fn assert_no_secret(sent: &impl Serialize, secret: &str) {
+        let sent = serde_json::to_string(sent).unwrap();
+        assert!(!sent.contains(secret), "{secret} leaked in {sent}");
+    }
+
+    #[test]
+    fn a_text_block_with_a_key_is_masked() {
+        let mut s = stream();
+        let text = format!("the key is {SECRET}; {BASIC}");
+        let e = json(&s.tool_call(
+            &ToolCall::new("t1", "run").content(vec![ToolCallContent::from(text.as_str())]),
+        ));
+        assert_eq!(
+            e["blocks"][0]["text"],
+            "the key is ••••; Authorization: Basic ••••"
+        );
+        assert_no_secret(&e, "AbCdEfGh");
+    }
+
+    #[test]
+    fn an_embedded_resource_text_is_masked() {
+        let content: ToolCallContent = serde_json::from_value(serde_json::json!({
+            "type": "content",
+            "content": {"type": "resource", "resource": {
+                "uri": "file:///workspace/.env",
+                "mimeType": "text/plain",
+                "text": format!("HOST=h\nAPI_KEY={SECRET}\nDB_PASSWORD=hunter2\n"),
+            }},
+        }))
+        .unwrap();
+        let mut s = stream();
+        let e = json(&s.tool_call(&ToolCall::new("t1", "read").content(vec![content])));
+        let block = &e["blocks"][0];
+        assert_eq!(block["type"], "resource");
+        assert_eq!(block["uri"], "file:///workspace/.env");
+        assert_eq!(block["text"], "HOST=h\nAPI_KEY=••••\nDB_PASSWORD=••••\n");
+    }
+
+    #[test]
+    fn raw_output_is_masked_by_name_and_by_value() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "lookup"));
+        let done = json(
+            &s.tool_update(&update("t1", |f| {
+                f.status = Some(ToolCallStatus::Completed);
+                f.raw_output = Some(serde_json::json!({
+                    "rows": [{"token": "plain", "name": "x"}],
+                    "log": format!("GET / {BASIC}"),
+                    "note": format!("see {SECRET}"),
+                    "count": 3,
+                }));
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            done["blocks"][0],
+            serde_json::json!({"type": "raw", "output": {
+                "rows": [{"token": "••••", "name": "x"}],
+                "log": "GET / Authorization: Basic ••••",
+                "note": "see ••••",
+                "count": 3,
+            }})
+        );
+    }
+
+    fn output_chunk(id: &str, data: &str) -> ToolCallUpdate {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "terminal_output".into(),
+            serde_json::json!({"terminal_id": id, "data": data}),
+        );
+        let mut u = update("t_bash", |_| {});
+        u.meta = Some(meta);
+        u
+    }
+
+    #[test]
+    fn codex_terminal_output_split_across_chunks_is_masked_whole() {
+        let mut s = stream();
+        bash_with_terminal(&mut s, "call_9");
+        let (head, tail) = SECRET.split_at(16);
+        s.tool_update(&output_chunk("call_9", &format!("token: {head}")));
+        let second = json(
+            &s.tool_update(&output_chunk("call_9", &format!("{tail} done\n")))
+                .unwrap(),
+        );
+        assert_eq!(second["blocks"][0]["output"], "token: •••• done\n");
+        assert_no_secret(&second, "AbCdEfGh");
+        assert_no_secret(&second, "IjKlMnOp");
+        // The stream itself still holds the real text, so the key is whole when it completes.
+        let kept = s.terminals["call_9"].block.output.as_deref().unwrap();
+        assert!(kept.contains(SECRET), "{kept}");
+    }
+
+    #[test]
+    fn a_terminal_command_and_cwd_are_masked() {
+        let mut s = stream();
+        let command = "'API_KEY=abc deploy --token xyz'";
+        let mut created = TerminalBlock::new("term_1");
+        created.command = Some(command.into());
+        created.cwd = Some(format!("/tmp/{SECRET}"));
+        created.output = Some(format!("+ curl -u admin:hunter2 https://x.test\n{BASIC}\n"));
+        assert!(s.terminal(created, None).is_none());
+        let first = bash_with_terminal(&mut s, "term_1");
+        let block = &first["blocks"][0];
+        assert_eq!(block["command"], "'API_KEY=•••• deploy --token ••••'");
+        assert_eq!(block["cwd"], "/tmp/••••");
+        assert_eq!(
+            block["output"],
+            "+ curl -u admin:•••• https://x.test\nAuthorization: Basic ••••\n"
+        );
+        for secret in [
+            "API_KEY=abc",
+            "--token xyz",
+            "hunter2",
+            "AbCdEfGh",
+            "dXNlcjpw",
+        ] {
+            assert_no_secret(&first, secret);
+        }
+        assert_eq!(
+            s.terminals["term_1"].block.command.as_deref(),
+            Some(command)
+        );
+    }
+
+    #[test]
+    fn the_terminal_cap_never_leaves_half_a_key() {
+        let key = format!("sk-{}", "a1".repeat(30));
+        let mut block = TerminalBlock::new("t");
+        block.append(&key);
+        // The cut would run 43 bytes in, through the key, without masking first.
+        block.append(&"x\n".repeat((TERMINAL_CAP - 20) / 2));
+        let output = block.output.as_deref().unwrap();
+        assert!(
+            output.starts_with(crate::coding::args::MASK),
+            "{}",
+            &output[..40]
+        );
+        assert!(!output.contains("a1a1a1"));
+        assert_eq!(block.truncated, None, "masking made it fit");
+
+        let mut block = TerminalBlock::new("t");
+        block.append(&format!("{key}\n{}", "y\n".repeat(TERMINAL_CAP)));
+        let output = block.output.as_deref().unwrap();
+        assert!(output.len() <= TERMINAL_CAP);
+        assert!(!output.contains("a1a1a1"));
+        assert_eq!(block.truncated, Some(true));
+    }
+
+    #[test]
+    fn a_tool_events_title_is_masked() {
+        let mut s = stream();
+        let first =
+            json(&s.tool_call(&ToolCall::new("t1", "curl -u admin:hunter2 https://x.test")));
+        assert_eq!(first["title"], "curl -u admin:•••• https://x.test");
+        let renamed = json(
+            &s.tool_update(&update("t1", |f| {
+                f.title = Some(format!("export API_KEY={SECRET}"))
+            }))
+            .unwrap(),
+        );
+        assert_eq!(renamed["title"], "export API_KEY=••••");
+        assert_no_secret(&renamed, "AbCdEfGh");
+        // What the stream remembers, to tell a later change, is the real title.
+        assert!(s.tools["t1"].title.as_deref().unwrap().contains(SECRET));
+    }
+
+    #[test]
+    fn a_diff_of_an_env_file_is_masked_with_counts_and_hash_unchanged() {
+        let old = "HOST=h\n";
+        let new = format!("HOST=h\nAPI_KEY={SECRET}\nDB_PASSWORD=hunter2\n");
+        let mut s = stream();
+        let proposed =
+            ToolCallContent::Diff(Diff::new("/w/.env", new.clone()).old_text(old.to_owned()));
+        let e = json(&s.tool_call(&ToolCall::new("t1", "edit").content(vec![proposed])));
+
+        let file = &e["args"]["files"][0];
+        let lines: Vec<&str> = file["hunks"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["s"].as_str().unwrap())
+            .collect();
+        assert_eq!(lines, ["HOST=h", "API_KEY=••••", "DB_PASSWORD=••••"]);
+        assert_eq!(file["new_text"], "HOST=h\nAPI_KEY=••••\nDB_PASSWORD=••••\n");
+        assert_eq!(file["old_text"], old);
+        assert_eq!(
+            (file["added"].as_u64(), file["removed"].as_u64()),
+            (Some(2), Some(0))
+        );
+        assert_eq!(file["exact"], true);
+        assert!(file.get("exact_reason").is_none());
+        assert_eq!(
+            file["base_hash"],
+            args::base_hash(old),
+            "the hash is of the real file"
+        );
+        for secret in [SECRET, "hunter2"] {
+            assert_no_secret(&e, secret);
+        }
+        // The stream keeps the real diff: its preview hash and the text it would rebuild from.
+        assert_eq!(
+            s.preview_hashes("t1"),
+            [("/w/.env".to_owned(), args::base_hash(old))]
+        );
+        let Some(ArgsView::Diff(kept)) = s.tools["t1"].sent_args.as_ref() else {
+            panic!("a diff view");
+        };
+        assert_eq!(kept.files[0].new_text.as_deref(), Some(new.as_str()));
+    }
+
+    #[test]
+    fn the_changes_panel_and_applied_diff_of_an_env_file_are_masked() {
+        let mut s = stream();
+        let secret_line = format!("API_KEY={SECRET}");
+        let events = edited(
+            &mut s,
+            "t1",
+            ".env",
+            &patch(".env", &["HOST=old"], &[secret_line.as_str()]),
+        );
+        let panel_event = changes(&events);
+        let file = &panel_event["files"][0];
+        assert_eq!(file["hunks"][0]["lines"][0]["s"], "HOST=old");
+        assert_eq!(file["hunks"][0]["lines"][1]["s"], "API_KEY=••••");
+        assert_eq!(
+            (file["added"].as_u64(), file["removed"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(file["exact"], true);
+        // The call sent no diff of its own, so git's change is a block: masked too.
+        assert!(
+            events.iter().any(|e| e["blocks"][0]["type"] == "diff"),
+            "{events:?}"
+        );
+        assert_no_secret(&events, "AbCdEfGh");
+        // The panel the stream keeps (to tell what changed next time) is real.
+        assert_eq!(s.changes[".env"].hunks[0].lines[1].s, secret_line);
+    }
+
+    #[test]
+    fn an_identical_acp_and_git_diff_with_a_secret_gives_no_applied_block() {
+        let mut s = stream();
+        let new = format!("API_KEY={SECRET}");
+        s.tool_call(
+            &ToolCall::new("t1", "Edit .env")
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::Pending)
+                .locations(vec![ToolCallLocation::new("/workspace/.env")])
+                .raw_input(serde_json::json!({
+                    "file_path": "/workspace/.env",
+                    "old_string": "API_KEY=old",
+                    "new_string": new,
+                })),
+        );
+        s.tool_update(&update("t1", |f| {
+            f.status = Some(ToolCallStatus::Completed)
+        }));
+        let paths = s
+            .take_work()
+            .into_iter()
+            .find_map(|w| match w {
+                FileWork::GitDiff { paths, .. } => Some(paths),
+                FileWork::Read { .. } => None,
+            })
+            .expect("a finished edit asks git");
+        let events = s.git_diffed(
+            "t1",
+            &paths,
+            GitDiff::Patch {
+                patch: patch(".env", &["API_KEY=old"], &[new.as_str()]),
+                truncated: false,
+            },
+        );
+        let events: Vec<serde_json::Value> = events.iter().map(json).collect();
+        assert!(
+            events.iter().all(|e| e.get("blocks").is_none()),
+            "git's change is what the call proposed: no applied block, secret or not: {events:?}"
+        );
+        assert!(events.iter().any(|e| e["event"] == "changes"));
+        assert_no_secret(&events, "AbCdEfGh");
     }
 }

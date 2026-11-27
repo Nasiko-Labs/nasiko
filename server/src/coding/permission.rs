@@ -26,6 +26,7 @@ use nasiko_hitl::{HitlError, HitlStatus, HitlStore, NewHitlRequest};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::args;
 use super::events::{ApprovalSettled, ApprovalStatus};
 use super::modes::gate::{AskPerson, AskReason};
 use super::turn::CodingTurnEvent;
@@ -346,15 +347,16 @@ impl Settlement {
 }
 
 /// A short label for the gated tool, stored as `tool_name` for display. Prefers
-/// the tool call's own title, falling back to a generic label.
+/// the tool call's own title, falling back to a generic label. Secrets are masked: for Codex
+/// the title of an `execute` call is the command line.
 fn tool_label(request: &RequestPermissionRequest) -> String {
     request
         .tool_call
         .fields
         .title
-        .clone()
+        .as_deref()
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| "coding-agent tool".to_owned())
+        .map_or_else(|| "coding-agent tool".to_owned(), args::mask_title)
 }
 
 /// The human-facing question payload. Carries three things the chat UI reads to
@@ -366,17 +368,21 @@ fn tool_label(request: &RequestPermissionRequest) -> String {
 ///
 /// When the mode gate is the one asking, `decision` says why a person is being asked (the mode and
 /// what the call does); a legacy HITL ask has none, and the field is absent.
+///
+/// The question is stored, served and streamed as built here, so it is masked here, once: the tool
+/// call and what is derived from it (`tool_name`, `action`) carry no secret, and the option
+/// names are masked. `request` is not touched, and the agent is answered from it, never from this.
 fn permission_question(
     request: &RequestPermissionRequest,
     why: Option<&AskReason>,
 ) -> serde_json::Value {
-    let tool_call = serde_json::to_value(&request.tool_call).unwrap_or(serde_json::Value::Null);
+    let tool_call = masked_tool_call(request);
     let mut question = serde_json::json!({
         "kind": "acp_tool_permission",
         "tool_name": tool_display_name(&tool_call),
         "action": permission_action(&tool_call),
-        "tool_call": request.tool_call,
-        "options": request.options,
+        "tool_call": tool_call,
+        "options": masked_options(request),
     });
     if let (Some(why), Some(fields)) = (why, question.as_object_mut()) {
         fields.insert(
@@ -385,6 +391,43 @@ fn permission_question(
         );
     }
     question
+}
+
+/// Keys of the ACP tool call that identify and classify it; clients and the stream match on them,
+/// so they are never masked.
+const TOOL_CALL_IDENTITY: [&str; 3] = ["toolCallId", "kind", "status"];
+
+/// The request's tool call as JSON with secrets masked (by field name and by value, in the input,
+/// the content's diffs and text, the output and `_meta`), and its title masked as a command line.
+fn masked_tool_call(request: &RequestPermissionRequest) -> serde_json::Value {
+    let original = serde_json::to_value(&request.tool_call).unwrap_or(serde_json::Value::Null);
+    let mut masked = original.clone();
+    args::mask_json(&mut masked, &mut Vec::new());
+    if let (Some(masked), Some(original)) = (masked.as_object_mut(), original.as_object()) {
+        for key in TOOL_CALL_IDENTITY {
+            if let Some(value) = original.get(key) {
+                masked.insert(key.to_owned(), value.clone());
+            }
+        }
+        if let Some(title) = original.get("title").and_then(|t| t.as_str()) {
+            masked.insert("title".to_owned(), args::mask_title(title).into());
+        }
+    }
+    masked
+}
+
+/// The options as offered, their names masked (a name may quote a command). Option ids and kinds
+/// are what the agent is answered with and what the card matches, and stay exact.
+fn masked_options(request: &RequestPermissionRequest) -> serde_json::Value {
+    let mut options = serde_json::to_value(&request.options).unwrap_or(serde_json::Value::Null);
+    for option in options.as_array_mut().into_iter().flatten() {
+        if let Some(name) = option.get_mut("name")
+            && let Some(text) = name.as_str()
+        {
+            *name = args::mask_text(text).into();
+        }
+    }
+    options
 }
 
 /// The tool's display name for the card heading: its ACP `title` (e.g. the file
@@ -637,6 +680,161 @@ mod tests {
         let action = permission_action(&tc);
         assert_eq!(action["type"], "raw");
         assert_eq!(action["value"]["foo"], "bar");
+    }
+
+    const KEY: &str = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
+    const CURL: &str = "curl -u admin:hunter2 https://x.test/api";
+
+    /// A request whose input, diff, output and title all carry secrets.
+    fn secret_request(execute: bool) -> RequestPermissionRequest {
+        use nasiko_acp_client::sdk::schema::v1::{Diff, ToolCallContent, ToolCallStatus, ToolKind};
+        let mut fields = ToolCallUpdateFields::default();
+        fields.title = Some(CURL.to_owned());
+        fields.kind = Some(if execute {
+            ToolKind::Execute
+        } else {
+            ToolKind::Edit
+        });
+        fields.status = Some(ToolCallStatus::Pending);
+        fields.raw_input = Some(serde_json::json!({
+            "command": CURL,
+            "env": {"API_KEY": "plain"},
+            "note": format!("use {KEY}"),
+        }));
+        fields.raw_output = Some(serde_json::json!({"log": format!("token {KEY}")}));
+        if !execute {
+            fields.content = Some(vec![ToolCallContent::Diff(
+                Diff::new("/w/.env", format!("API_KEY={KEY}\n")).old_text("HOST=old\n".to_owned()),
+            )]);
+        }
+        RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields),
+            vec![
+                opt("once", PermissionOptionKind::AllowOnce),
+                opt("always", PermissionOptionKind::AllowAlways),
+                opt("no", PermissionOptionKind::RejectOnce),
+            ],
+        )
+    }
+
+    #[test]
+    fn the_question_carries_no_secret_and_keeps_its_shape() {
+        for execute in [false, true] {
+            let req = secret_request(execute);
+            let question = permission_question(&req, None);
+
+            let text = serde_json::to_string(&question).unwrap();
+            for secret in ["hunter2", KEY, "AbCdEfGh"] {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+            // What clients and the stream match on is exactly what the agent sent.
+            let raw = serde_json::to_value(&req.tool_call).unwrap();
+            assert_eq!(question["kind"], "acp_tool_permission");
+            assert_eq!(question["tool_call"]["toolCallId"], raw["toolCallId"]);
+            assert_eq!(question["tool_call"]["kind"], raw["kind"]);
+            assert_eq!(question["tool_call"]["status"], raw["status"]);
+            assert_eq!(
+                question["options"],
+                serde_json::to_value(&req.options).unwrap()
+            );
+            assert_eq!(question["action"]["type"], permission_action(&raw)["type"]);
+            assert_eq!(
+                question["action"]["type"],
+                if execute { "command" } else { "edit" }
+            );
+            assert_eq!(
+                question["tool_name"],
+                "curl -u admin:•••• https://x.test/api"
+            );
+        }
+        let question = permission_question(&secret_request(false), None);
+        assert_eq!(question["action"]["newText"], "API_KEY=••••\n");
+        assert_eq!(question["action"]["oldText"], "HOST=old\n");
+        assert_eq!(question["tool_call"]["rawInput"]["env"]["API_KEY"], "••••");
+        assert_eq!(
+            question["tool_call"]["rawInput"]["command"],
+            "curl -u admin:•••• https://x.test/api"
+        );
+        let command = permission_question(&secret_request(true), None);
+        assert_eq!(
+            command["action"]["command"],
+            "curl -u admin:•••• https://x.test/api"
+        );
+    }
+
+    #[test]
+    fn the_agent_is_still_answered_with_the_original_option_ids() {
+        let req = secret_request(false);
+        let _ = permission_question(&req, None);
+        let chosen = |response: RequestPermissionResponse| match response.outcome {
+            RequestPermissionOutcome::Selected(sel) => sel.option_id.to_string(),
+            other => panic!("expected an option, got {other:?}"),
+        };
+        assert_eq!(chosen(approve(&req)), "once");
+        assert_eq!(chosen(deny(&req)), "no");
+        let raw_input = req.tool_call.fields.raw_input.as_ref().unwrap().to_string();
+        assert!(
+            raw_input.contains(KEY) && raw_input.contains("hunter2"),
+            "the request is not masked"
+        );
+    }
+
+    #[test]
+    fn the_stored_tool_name_is_masked() {
+        assert_eq!(
+            tool_label(&secret_request(true)),
+            "curl -u admin:•••• https://x.test/api"
+        );
+    }
+
+    #[test]
+    fn option_names_are_masked_and_their_ids_and_kinds_are_not() {
+        let mut req = secret_request(true);
+        req.options = vec![PermissionOption::new(
+            "always".to_owned(),
+            format!("Always allow `{CURL}`"),
+            PermissionOptionKind::AllowAlways,
+        )];
+        let question = permission_question(&req, None);
+        assert_eq!(
+            question["options"][0],
+            serde_json::json!({
+                "optionId": "always",
+                "name": "Always allow `curl -u admin:•••• https://x.test/api`",
+                "kind": "allow_always",
+            })
+        );
+    }
+
+    #[test]
+    fn a_question_with_nothing_secret_is_unchanged() {
+        use nasiko_acp_client::sdk::schema::v1::{Diff, ToolCallContent, ToolCallStatus, ToolKind};
+        let mut fields = ToolCallUpdateFields::default();
+        fields.title = Some("Edit /workspace/a.rs".to_owned());
+        fields.kind = Some(ToolKind::Edit);
+        fields.status = Some(ToolCallStatus::Pending);
+        fields.raw_input =
+            Some(serde_json::json!({"filepath": "/workspace/a.rs", "tokenizer": "bpe"}));
+        fields.content = Some(vec![ToolCallContent::Diff(
+            Diff::new("/workspace/a.rs", "fn b() {}\n").old_text("fn a() {}\n".to_owned()),
+        )]);
+        let req = RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields),
+            vec![opt("once", PermissionOptionKind::AllowOnce)],
+        );
+        let tc = serde_json::to_value(&req.tool_call).unwrap();
+        assert_eq!(
+            permission_question(&req, None),
+            serde_json::json!({
+                "kind": "acp_tool_permission",
+                "tool_name": tool_display_name(&tc),
+                "action": permission_action(&tc),
+                "tool_call": req.tool_call,
+                "options": req.options,
+            })
+        );
     }
 
     #[derive(Default)]

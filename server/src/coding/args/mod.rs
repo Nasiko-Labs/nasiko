@@ -10,7 +10,9 @@
 //! 5. the command, path, fetch and form views, by the call's kind and keys,
 //! 6. the raw input, secrets masked.
 //!
-//! Secrets are masked before a view is built, and every view names the fields it masked.
+//! Secrets are masked before a view is built, and every view names the fields it masked. Masking
+//! is by field name and by value ([`mask`]); a diff view is the exception, masked on the way out of
+//! the event stream so the server keeps the real text it compares and hashes.
 
 mod diff;
 mod exact;
@@ -26,6 +28,7 @@ use serde_json::Value;
 use super::events::Location;
 
 pub use exact::{FileRead, base_hash, upgrade};
+pub(crate) use mask::{mask_files, mask_json, mask_text, mask_title};
 pub use risk::{McpFacts, Risk, risk};
 
 /// What replaces a masked value.
@@ -401,7 +404,7 @@ fn raw_note(kind: &str) -> Option<&'static str> {
 fn raw(input: &Value, note: Option<&str>) -> ArgsView {
     let mut input = input.clone();
     let mut redacted = Vec::new();
-    mask::mask_value(&mut input, &mut redacted);
+    mask::mask_json(&mut input, &mut redacted);
     let binary = take_binary(&mut input);
     let text = input.to_string();
     let truncated = text.len() > RAW_CAP;

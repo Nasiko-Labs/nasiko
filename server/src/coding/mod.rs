@@ -14,6 +14,7 @@ use crate::state::AppState;
 pub mod args;
 pub mod client_methods;
 pub mod entry;
+mod event_mask;
 pub mod events;
 pub mod files;
 pub mod lifecycle;

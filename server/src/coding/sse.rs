@@ -301,13 +301,13 @@ fn legacy_tool_call_sse(task_id: &str, context_id: &str, update: &SessionUpdate)
     let part = match update {
         SessionUpdate::ToolCall(call) => data_part(serde_json::json!({
             "id": call.tool_call_id.0,
-            "title": call.title,
+            "title": args::mask_title(&call.title),
             "tool_kind": call.kind,
             "status": call.status,
         })),
         SessionUpdate::ToolCallUpdate(update) => data_part(serde_json::json!({
             "id": update.tool_call_id.0,
-            "title": update.fields.title,
+            "title": update.fields.title.as_deref().map(args::mask_title),
             "tool_kind": update.fields.kind,
             "status": update.fields.status,
         })),
@@ -886,6 +886,44 @@ mod tests {
             })
             .unwrap();
         assert!(approval.get("warnings").is_none(), "{approval}");
+    }
+
+    #[test]
+    fn the_legacy_tool_call_frame_and_the_tool_event_mask_the_title() {
+        use agent_client_protocol::schema::v1::{
+            ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        };
+        let call = ToolCall::new("t_run", "curl -u admin:hunter2 https://x.test")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::Pending);
+        let mut renamed = ToolCallUpdateFields::default();
+        renamed.title = Some("export API_KEY=sk-proj-AbCdEfGhIjKlMnOpQrStUvWx".to_owned());
+        let frames = run(vec![
+            update(SessionUpdate::ToolCall(call)),
+            update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "t_run".to_owned(),
+                renamed,
+            ))),
+        ]);
+
+        let legacy: Vec<&serde_json::Value> = frames
+            .iter()
+            .filter_map(|f| match tagged(f) {
+                (Some("tool_call"), Some(data)) => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0]["title"], "curl -u admin:•••• https://x.test");
+        assert_eq!(legacy[1]["title"], "export API_KEY=••••");
+        let tools = tool_events(&frames);
+        assert_eq!(tools[0]["title"], "curl -u admin:•••• https://x.test");
+        assert_eq!(tools[1]["title"], "export API_KEY=••••");
+        let everything = serde_json::to_string(&frames).unwrap();
+        assert!(
+            !everything.contains("hunter2") && !everything.contains("AbCdEfGh"),
+            "{everything}"
+        );
     }
 
     /// An edit the agent describes only by title and location, as a loosely-typed adapter does.

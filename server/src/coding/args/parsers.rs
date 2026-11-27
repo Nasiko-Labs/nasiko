@@ -220,7 +220,12 @@ pub(super) fn command(kind: &str, input: &Value, is_mcp: bool) -> Option<Command
     };
     let mut redacted = Vec::new();
     let cmd = cut(&mask::mask_command(&cmd, &mut redacted), ARG_CAP);
-    let argv = argv.map(|argv| mask_argv(argv, &mut redacted));
+    let argv = argv.map(|argv| {
+        mask::mask_argv(argv, &mut redacted)
+            .into_iter()
+            .map(|arg| cut(&arg, ARG_CAP))
+            .collect()
+    });
     let env_changes = obj
         .get("env")
         .and_then(Value::as_object)
@@ -277,25 +282,6 @@ fn join(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Mask an argument list item by item: a secret flag's value is the next item.
-fn mask_argv(argv: Vec<String>, redacted: &mut Vec<String>) -> Vec<String> {
-    let mut masked = Vec::with_capacity(argv.len());
-    let mut secret_flag: Option<String> = None;
-    for arg in argv {
-        if let Some(flag) = secret_flag.take() {
-            note(redacted, &flag);
-            masked.push(MASK.to_owned());
-            continue;
-        }
-        let flag = arg.trim_start_matches('-');
-        if arg.starts_with('-') && !flag.contains('=') && is_secret_name(flag) {
-            secret_flag = Some(flag.to_owned());
-        }
-        masked.push(cut(&mask::mask_command(&arg, redacted), ARG_CAP));
-    }
-    masked
-}
-
 /// A web request: a `fetch` call, or an `other` one (not an MCP tool) with an http(s) `url`.
 pub(super) fn fetch(kind: &str, input: &Value, is_mcp: bool) -> Option<FetchView> {
     if kind != "fetch" && (kind != "other" || is_mcp) {
@@ -312,7 +298,7 @@ pub(super) fn fetch(kind: &str, input: &Value, is_mcp: bool) -> Option<FetchView
         .filter(|b| !b.is_null())
         .map(|body| {
             let mut body = body.clone();
-            mask::mask_value(&mut body, &mut redacted);
+            mask::mask_json(&mut body, &mut redacted);
             let body = body
                 .as_str()
                 .map_or_else(|| body.to_string(), str::to_owned);
@@ -471,7 +457,7 @@ pub(super) fn form(schema: &Value, input: &Value) -> Option<FormView> {
             note(&mut redacted, name);
             value = Value::String(MASK.to_owned());
         } else {
-            mask::mask_value(&mut value, &mut redacted);
+            mask::mask_json(&mut value, &mut redacted);
             if let Value::String(s) = &value {
                 value = Value::String(cut(s, ARG_CAP));
             }
@@ -500,7 +486,7 @@ pub(super) fn form(schema: &Value, input: &Value) -> Option<FormView> {
     }
     let raw_fallback = (!fits).then(|| {
         let mut exact = input.clone();
-        mask::mask_value(&mut exact, &mut redacted);
+        mask::mask_json(&mut exact, &mut redacted);
         exact
     });
     Some(FormView {
