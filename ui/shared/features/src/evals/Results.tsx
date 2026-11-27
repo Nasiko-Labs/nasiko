@@ -67,6 +67,7 @@ import { ActionBar, Chip, EvalSteps } from './parts'
 import type { EvalSearch } from './search'
 import { TaskDrawer } from './TaskDrawer'
 import { CompareModels } from './CompareModels'
+import { SolvedByDifficulty } from './SolvedByDifficulty'
 import type { Connections, EvalDetail, ModelResult, Role, Run, TeamRow } from './types'
 
 const PAGE = 10
@@ -198,6 +199,7 @@ export function Results({
         </div>
       </div>
       <CompareModels run={run} base={base} focus={focus} sort={sort} onFocus={setFocusName} />
+      <SolvedByDifficulty run={run} base={base} focus={focus} />
 
       {sample && ev.connections ? (
         <WhoRoutes c={ev.connections} lead={role === 'team_lead'} />

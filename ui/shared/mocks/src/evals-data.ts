@@ -748,6 +748,23 @@ export const RUNS_NOV24 = [
     ]),
     rows: rows([BASELINE, 'GLM-5.3', 'GLM-5.3-Flash', 'Kimi-K3'], NOV24_ROWS),
     original: 1486.3,
+    byDifficulty: [
+      {
+        difficulty: 'under_15' as const,
+        tasks: 90,
+        solved: { 'claude-opus-5-5': 88, 'GLM-5.3': 87, 'GLM-5.3-Flash': 66, 'Kimi-K3': 88 },
+      },
+      {
+        difficulty: '15_60' as const,
+        tasks: 70,
+        solved: { 'claude-opus-5-5': 65, 'GLM-5.3': 56, 'GLM-5.3-Flash': 21, 'Kimi-K3': 62 },
+      },
+      {
+        difficulty: 'over_60' as const,
+        tasks: 22,
+        solved: { 'claude-opus-5-5': 18, 'GLM-5.3': 11, 'GLM-5.3-Flash': 3, 'Kimi-K3': 16 },
+      },
+    ],
   },
   {
     ago: 16,
@@ -763,6 +780,19 @@ export const RUNS_NOV24 = [
       })),
     ),
     original: 1486.3,
+    byDifficulty: [
+      {
+        difficulty: 'under_15' as const,
+        tasks: 90,
+        solved: { 'claude-opus-5-5': 88, 'GLM-5.2': 84 },
+      },
+      { difficulty: '15_60' as const, tasks: 70, solved: { 'claude-opus-5-5': 65, 'GLM-5.2': 48 } },
+      {
+        difficulty: 'over_60' as const,
+        tasks: 22,
+        solved: { 'claude-opus-5-5': 18, 'GLM-5.2': 9 },
+      },
+    ],
   },
   {
     ago: 29,
@@ -783,6 +813,23 @@ export const RUNS_NOV24 = [
       })),
     ),
     original: 1486.3,
+    byDifficulty: [
+      {
+        difficulty: 'under_15' as const,
+        tasks: 90,
+        solved: { 'claude-opus-5-5': 88, 'GLM-5.2': 84, 'GLM-5.2-Flash': 55 },
+      },
+      {
+        difficulty: '15_60' as const,
+        tasks: 70,
+        solved: { 'claude-opus-5-5': 65, 'GLM-5.2': 48, 'GLM-5.2-Flash': 14 },
+      },
+      {
+        difficulty: 'over_60' as const,
+        tasks: 22,
+        solved: { 'claude-opus-5-5': 18, 'GLM-5.2': 9, 'GLM-5.2-Flash': 2 },
+      },
+    ],
   },
 ]
 
@@ -828,6 +875,15 @@ export const RUN_PAY = {
     ],
   ),
   original: 96.4,
+  byDifficulty: [
+    {
+      difficulty: 'under_15' as const,
+      tasks: 13,
+      solved: { 'claude-opus-5-5': 13, 'Kimi-K3': 12 },
+    },
+    { difficulty: '15_60' as const, tasks: 8, solved: { 'claude-opus-5-5': 6, 'Kimi-K3': 6 } },
+    { difficulty: 'over_60' as const, tasks: 2, solved: { 'claude-opus-5-5': 1, 'Kimi-K3': 1 } },
+  ],
 }
 
 /** The organisation sample (admin) and the Platform sample (team lead). */
@@ -889,6 +945,15 @@ export const RUN_ORG = {
     ],
   ),
   original: 112.6,
+  byDifficulty: [
+    {
+      difficulty: 'under_15' as const,
+      tasks: 14,
+      solved: { 'claude-opus-5-5': 14, 'GLM-5.3': 14 },
+    },
+    { difficulty: '15_60' as const, tasks: 9, solved: { 'claude-opus-5-5': 8, 'GLM-5.3': 7 } },
+    { difficulty: 'over_60' as const, tasks: 3, solved: { 'claude-opus-5-5': 2, 'GLM-5.3': 2 } },
+  ],
 }
 export const RUN_PLATFORM = {
   models: results([
@@ -928,6 +993,11 @@ export const RUN_PLATFORM = {
     ],
   ),
   original: 41.2,
+  byDifficulty: [
+    { difficulty: 'under_15' as const, tasks: 6, solved: { 'claude-opus-5-5': 6, 'GLM-5.3': 6 } },
+    { difficulty: '15_60' as const, tasks: 3, solved: { 'claude-opus-5-5': 3, 'GLM-5.3': 3 } },
+    { difficulty: 'over_60' as const, tasks: 1, solved: { 'claude-opus-5-5': 1, 'GLM-5.3': 1 } },
+  ],
 }
 
 export const ORG_TEAMS: TeamRow[] = [

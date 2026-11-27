@@ -1,6 +1,6 @@
 /** Evals arithmetic and wording rules (docs/superpowers/specs/2026-11-27-evals-redesign.md): pure, tested in logic.test.ts. */
 import { copy } from './copy'
-import type { ModelResult, Run, RunRow } from './types'
+import { DIFFICULTIES, type DifficultyBand, type ModelResult, type Run, type RunRow } from './types'
 
 const usdFmt = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -159,4 +159,45 @@ export function cardOrder(models: readonly ModelResult[], by: 'save' | 'solved')
     .filter((m) => !m.baseline)
     .sort((a, b) => (by === 'save' ? a.cost - b.cost : b.solved - a.solved || a.cost - b.cost))
   return base ? [base, ...rest] : rest
+}
+
+/** The fewest tasks a difficulty band needs before the takeaway compares it. */
+export const MIN_BAND_TASKS = 5
+
+/** Tasks solved per difficulty band: the server's totals when the rows are a page, else counted from the rows. */
+export function difficultyBands(run: Pick<Run, 'rows' | 'by_difficulty'>): DifficultyBand[] {
+  if (run.by_difficulty?.length) return run.by_difficulty
+  return DIFFICULTIES.map((difficulty) => {
+    const rows = run.rows.filter((r) => r.difficulty === difficulty)
+    const solved: Record<string, number> = {}
+    for (const r of rows)
+      for (const c of r.cells) solved[c.model] = (solved[c.model] ?? 0) + (c.solved ? 1 : 0)
+    return { difficulty, tasks: rows.length, solved }
+  }).filter((b) => b.tasks > 0)
+}
+
+export const bandShare = (b: DifficultyBand, model: string) =>
+  b.tasks ? (b.solved[model] ?? 0) / b.tasks : 0
+
+/**
+ * The takeaway for one model against the baseline: where it keeps up and where it falls behind, in points of the
+ * share solved. Null without a baseline or with fewer than two bands (nothing to contrast).
+ */
+export function difficultyTakeaway(
+  bands: readonly DifficultyBand[],
+  model: string,
+  base: string,
+): { keeps: DifficultyBand; keepsGap: number; drops: DifficultyBand; dropsGap: number } | null {
+  // A band of a handful of tasks says nothing (one task is 100 points); compare only bands with enough of them.
+  const enough = bands.filter((b) => b.tasks >= MIN_BAND_TASKS)
+  if (enough.length < 2) return null
+  const gaps = enough.map((b) => ({
+    b,
+    gap: Math.round((bandShare(b, base) - bandShare(b, model)) * 100),
+  }))
+  const sorted = [...gaps].sort((x, y) => x.gap - y.gap)
+  const keeps = sorted[0]
+  const drops = sorted.at(-1)
+  if (!keeps || !drops) return null
+  return { keeps: keeps.b, keepsGap: keeps.gap, drops: drops.b, dropsGap: drops.gap }
 }

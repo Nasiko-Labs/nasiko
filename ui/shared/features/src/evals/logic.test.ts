@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildEstimate,
+  difficultyBands,
+  difficultyTakeaway,
   cardOrder,
   headline,
   leadModel,
@@ -99,5 +101,50 @@ describe('Evals arithmetic (docs/superpowers/specs/2026-11-27-evals-redesign.md)
     const r = runEstimate(3, [0.62, 0.2, 0.03], 1)
     expect(r.cost).toBeCloseTo(2.55)
     expect(r.minutes).toBe(30)
+  })
+
+  it('splits tasks solved by difficulty and names where a model keeps up', () => {
+    const cell = (model: string, solved: boolean) => ({
+      model,
+      solved,
+      cost: 1,
+      minutes: 1,
+      outcome: null,
+      broke: null,
+    })
+    const row = (d: 'under_15' | 'over_60', a: boolean, b: boolean) => ({
+      task_id: d + String(a) + String(b),
+      title: 't',
+      difficulty: d,
+      original: { cost: 1, minutes: 1 },
+      cells: [cell('opus', a), cell('glm', b)],
+    })
+    const bands = difficultyBands({
+      by_difficulty: null,
+      rows: [
+        row('under_15', true, true),
+        row('under_15', true, false),
+        row('over_60', true, false),
+        row('over_60', true, false),
+      ],
+    })
+    expect(bands.map((b) => [b.difficulty, b.tasks, b.solved])).toEqual([
+      ['under_15', 2, { opus: 2, glm: 1 }],
+      ['over_60', 2, { opus: 2, glm: 0 }],
+    ])
+    // Two tasks a band is too few to compare.
+    expect(difficultyTakeaway(bands, 'glm', 'opus')).toBeNull()
+    const big = bands.map((b) => ({
+      ...b,
+      tasks: b.tasks * 5,
+      solved: { opus: (b.solved.opus ?? 0) * 5, glm: (b.solved.glm ?? 0) * 5 },
+    }))
+    const t = difficultyTakeaway(big, 'glm', 'opus')
+    expect([t?.keeps.difficulty, t?.keepsGap, t?.drops.difficulty, t?.dropsGap]).toEqual([
+      'under_15',
+      50,
+      'over_60',
+      100,
+    ])
   })
 })

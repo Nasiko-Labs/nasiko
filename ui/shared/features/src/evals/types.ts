@@ -183,7 +183,21 @@ export const runSchema = z.looseObject({
   original_cost: z.number(),
   /** The rows the server sends: an eval with many tasks sends a page, and says so ("Showing 5 of 182"). */
   rows: z.array(runRowSchema),
+  /**
+   * Tasks solved per difficulty band over the whole run, when the rows are only a page of it; absent, the page counts
+   * them from the rows.
+   */
+  by_difficulty: z
+    .array(
+      z.looseObject({
+        difficulty: z.enum(DIFFICULTIES),
+        tasks: z.number(),
+        solved: z.record(z.string(), z.number()),
+      }),
+    )
+    .nullish(),
 })
+export type DifficultyBand = NonNullable<z.infer<typeof runSchema>['by_difficulty']>[number]
 export type Run = z.infer<typeof runSchema>
 
 export const teamRowSchema = z.looseObject({

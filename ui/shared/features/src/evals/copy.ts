@@ -311,6 +311,23 @@ export const copy = {
     noneSolved: 'No tasks solved',
     inflated: 'Score may be inflated: this model also wrote or checked this task.',
     inHeadline: 'Shown in the headline',
+    byDifficulty: 'Solved by difficulty',
+    byDifficultyHint: 'Where a cheaper model keeps up, and where it falls behind.',
+    bandLabel: (band: string, tasks: number) =>
+      `${band} · ${tasks} ${tasks === 1 ? 'task' : 'tasks'}`,
+    bandValue: (solved: number, tasks: number, pct: number) => `${solved} of ${tasks} · ${pct}%`,
+    keepsUp: (model: string, base: string) => `${model} keeps up with ${base} at every difficulty.`,
+    takeaway: (
+      model: string,
+      base: string,
+      keeps: string,
+      keepsGap: number,
+      drops: string,
+      dropsGap: number,
+    ) =>
+      keepsGap <= 2
+        ? `${model} keeps up with ${base} on ${keeps}, and falls ${dropsGap} points behind on ${drops}.`
+        : `${model} is ${keepsGap} points behind ${base} on ${keeps}, and ${dropsGap} points behind on ${drops}.`,
     chartTitle: 'Cost against tasks solved',
     chartHint: 'Top left is the goal: as many tasks as the baseline, for less.',
     chartLabel: 'Chart of each model’s total cost against the share of tasks it solved',
@@ -412,6 +429,13 @@ export const copy = {
     loading: 'Loading the task…',
     failed: 'Couldn’t load this task.',
   },
+
+  /** A band inside a sentence: "on tasks under 15 min". */
+  difficultyPhrase: {
+    under_15: 'tasks under 15 min',
+    '15_60': 'tasks of 15 min to 1 hour',
+    over_60: 'tasks over 1 hour',
+  } satisfies Record<Difficulty, string>,
 
   difficulty: {
     under_15: 'Under 15 min',

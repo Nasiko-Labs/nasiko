@@ -15,6 +15,7 @@ import type {
   BuildRow,
   CantReason,
   Cell,
+  DifficultyBand,
   Connections,
   EvalDetail,
   EvalSession,
@@ -109,6 +110,7 @@ interface MockRun {
   rows: RunRow[]
   original: number
   tasks: number
+  byDifficulty: DifficultyBand[] | null
 }
 
 interface MockEval {
@@ -162,10 +164,19 @@ const sessionsByIds = (ids: string[]) =>
 function seedRun(
   id: string,
   at: number,
-  r: { models: ModelResult[]; rows: RunRow[]; original: number },
+  r: { models: ModelResult[]; rows: RunRow[]; original: number; byDifficulty?: DifficultyBand[] },
   tasks: number,
 ): MockRun {
-  return { id, at, attempts: 1, models: r.models, rows: r.rows, original: r.original, tasks }
+  return {
+    id,
+    at,
+    attempts: 1,
+    models: r.models,
+    rows: r.rows,
+    original: r.original,
+    tasks,
+    byDifficulty: r.byDifficulty ?? null,
+  }
 }
 
 function seed(now: number): MockEval[] {
@@ -492,6 +503,7 @@ function detail(ev: MockEval, now: number): EvalDetail {
       models: r.models,
       original_cost: r.original,
       rows: r.rows,
+      by_difficulty: r.byDifficulty,
     })),
     builders: [BUILDER],
     by_team: ev.byTeam,
@@ -584,6 +596,7 @@ function makeRun(
     rows,
     original: Math.round(rows.reduce((a, r) => a + r.original.cost, 0) * 100) / 100,
     tasks: rows.length,
+    byDifficulty: null,
   }
 }
 
