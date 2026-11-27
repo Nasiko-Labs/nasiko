@@ -3,6 +3,7 @@
  * components/shared/copy-button), error note, first-run steps, monogram, "Learn more" link,
  * and `Section` (the shared `Panel`, named by its heading).
  */
+import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { Link, type HistoryState } from '@tanstack/react-router'
 import { ChevronRight, ExternalLink, MessagesSquare, RotateCw } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
@@ -36,12 +37,15 @@ export function StatusBadge({
   className?: string
 }) {
   const info = STATUS[display]
+  // A layer whose plan meters compute names a parked agent its own way (edition `useParkedWords`).
+  const parked = useSlots().useParkedWords()
+  const label = display === 'parked' && parked ? parked.label : info.label
   return (
     <Tooltip>
       <TooltipTrigger
         render={<Badge variant={info.tone} className={className} data-status={display} />}
       >
-        {info.label}
+        {label}
       </TooltipTrigger>
       <TooltipContent>{statusTooltip(display, raw)}</TooltipContent>
     </Tooltip>
