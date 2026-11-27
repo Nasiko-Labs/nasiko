@@ -822,7 +822,7 @@ the post-build sync of an uploaded server); a tool with no catalog row is `destr
 `mcp_connectors.hints_trusted`, separate from the SSRF exemption, set by a superuser with
 `PUT /api/mcp/connectors/{id}/hints-trust {trusted}`; the override is
 `mcp_connector_tools.class_override`, set by a superuser with
-`PUT /api/mcp/connectors/{id}/tools/{tool}/class {class | null}` (migration `0116_mcp_tool_class.sql`).
+`PUT /api/mcp/connectors/{id}/tools/{tool}/class {class | null}` (migration `0121_mcp_tool_class.sql`).
 
 A call made with a harness session's sandbox token (the ACP MCP header, the same on every turn of the
 session) names its chat session; the server resolves the

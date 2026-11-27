@@ -155,6 +155,11 @@ pub struct AppState {
     pub resource_stats: Arc<dyn nasiko_runtime::ResourceStatsProvider>,
     /// Shared GitHubService instance — None if GitHub OAuth is not configured.
     pub github_svc: Option<Arc<GitHubService>>,
+    /// Runs replay evals' containers. Refuses every job until the composition root installs a
+    /// backend (`evals::runner`).
+    pub batch_runner: Arc<crate::evals::runner::SwappableBatchRunner>,
+    /// Wakes the eval worker when a job is enqueued (`evals::jobs`).
+    pub eval_jobs: Arc<tokio::sync::Notify>,
     /// Wakes the build worker immediately when a new job is enqueued.
     pub build_tx: mpsc::Sender<()>,
     /// HITL persistence (`hitl_requests`) — detection, human-facing API, and the resume
@@ -565,6 +570,9 @@ impl AppState {
         // From here on, a rebuild on this replica also has every other replica rebuild.
         let invalidations = crate::invalidation::Invalidations::start(redis.clone());
         crate::mcp::search_sync::install(&mut mcp, db.clone(), &invalidations);
+        // And a connector whose server says its tools changed is re-synced, which rebuilds the
+        // index just wrapped above.
+        crate::mcp::list_changed::install(&mcp, config.mcp_list_changed_max_streams);
 
         let coding_agent_ingest = crate::coding_agent_ingest_guard::IngestGuard::new(
             &config.coding_agent_ingest,
@@ -618,6 +626,10 @@ impl AppState {
             history_embedding_cache,
             observability,
             github_svc,
+            batch_runner: Arc::new(crate::evals::runner::SwappableBatchRunner::unavailable(
+                "no container backend runs batch jobs on this server (EVAL_ENABLED is off)",
+            )),
+            eval_jobs: Arc::new(tokio::sync::Notify::new()),
             build_tx,
             hitl_store,
             hitl_resume_tx,

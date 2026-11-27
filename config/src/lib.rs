@@ -3,8 +3,10 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
+mod evals;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
+pub use evals::EvalsConfig;
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
 /// Model for a platform task call (selector, titles, capability generation, MCP
@@ -226,6 +228,8 @@ pub struct Config {
     pub coding_agent_otlp_endpoint: Option<String>,
     /// Rate, concurrency and Tempo-age limits on coding-agent telemetry ingest.
     pub coding_agent_ingest: CodingAgentIngestConfig,
+    /// Replay evals run by this server (`EVAL_*`).
+    pub evals: EvalsConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -675,6 +679,10 @@ pub struct Config {
     /// unconnected catalog cards — changes rarely, so a much longer TTL than
     /// the permission/session caches.
     pub mcp_toolcount_ttl_seconds: u64,
+    /// How many upstream MCP servers' `notifications/tools/list_changed` event streams this
+    /// replica holds open at once. MCP_LIST_CHANGED_MAX_STREAMS, default 64; 0 turns the feature
+    /// off (a changed tool list is then picked up only when the manifest cache expires).
+    pub mcp_list_changed_max_streams: usize,
     /// Comma-separated Composio toolkit names to auto-register at first boot.
     /// SEED_TOOLKITS, default empty. Requires COMPOSIO_API_KEY to be set.
     pub seed_toolkits: Vec<String>,
@@ -926,6 +934,7 @@ impl Config {
                 .map(|value| value.trim_end_matches('/').to_owned())
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
+            evals: EvalsConfig::from_env(),
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a
@@ -1128,6 +1137,7 @@ impl Config {
             agent_memory_volume: env_or("AGENT_MEMORY_VOLUME", "nasiko-agent-memory"),
             agent_memory_init_image: env_or("AGENT_MEMORY_INIT_IMAGE", "alpine:3.21"),
             mcp_toolcount_ttl_seconds: env_parse("MCP_TOOLCOUNT_TTL_SECONDS", 3600),
+            mcp_list_changed_max_streams: env_parse("MCP_LIST_CHANGED_MAX_STREAMS", 64),
             seed_toolkits: std::env::var("SEED_TOOLKITS")
                 .unwrap_or_default()
                 .split(',')

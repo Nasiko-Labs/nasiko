@@ -6,7 +6,7 @@
  * The rules are `sessions/modes.rs` ported to TypeScript (`resolve`, `validate_pick`, `view`), so the mock refuses what
  * the server refuses: a pick above the agent's ceiling is a 403, an agent mode of a harness that cannot be reset
  * natively is not selectable, a canonical pick below `auto` needs a gateable harness. The harness mode maps are the
- * seeds of `oss/migrations/0112_session_modes.sql`.
+ * seeds of `oss/migrations/0120_session_modes.sql`.
  *
  * Four seeded sessions (ids `5eed0021-*`): a fresh Claude Code session that never picked a mode, one that ran a turn
  * and picked Plan, an OpenCode session whose pick was held down by the agent's ceiling, and a Codex session whose own

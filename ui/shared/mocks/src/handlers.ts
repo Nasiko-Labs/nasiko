@@ -126,8 +126,10 @@ import {
 import { composioHandlers, resetComposioMock } from './composio'
 import { buildMcpState, mcpHandlers, type McpState } from './mcp'
 import { optimizationHandlers, resetOptimizationMock } from './optimization'
+import { resetSessionModesMock, sessionModesHandlers } from './sessionModes'
 import { buildWorkflowsState, workflowHandlers, type WorkflowsState } from './workflows'
 import { buildFlowsState, flowHandlers, type FlowsState } from './flows'
+import { evalsHandlers, resetEvalsMock } from './evals'
 import { eventHandlers } from './events'
 import {
   AGENTS_ONBOARDING_VARIANTS,
@@ -321,6 +323,10 @@ export const MOCK_VARIANTS = [
   // Flows (plans/feat-flows.md §2a): no flows yet (first run), or a server without /api/flows (bare 404).
   'flows-empty',
   'flows-absent',
+  // Evals (docs/superpowers/specs/2026-11-23-evals-design.md): a server without /api/evals (bare 404).
+  'evals-absent',
+  // Evals: a viewer whose GitHub is not connected (sessions say so; building a dataset is refused).
+  'evals-github-off',
   // Agent hub (plans/feat-agent-centric.md DX mocks): the gate's dashboard read for one agent answers 404 "agent not
   // found" (not visible), 500, or 400 (unknown or deleted); every marker read fails; this agent has no savings row;
   // an agent with more builds in the window than the read returns; a server without the proposed event log.
@@ -720,6 +726,8 @@ export function resetAgentsMock() {
   assessmentBookings = []
   codingAgentsState = null
   resetOptimizationMock()
+  resetSessionModesMock()
+  resetEvalsMock()
   resetChatMock()
   resetOverviewMock()
   tryRunAt = {}
@@ -1002,6 +1010,11 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       }),
     ),
   ]),
+  // A harness session's mode (oss/server/src/sessions/modes.rs; mocks/sessionModes.ts): the picker's GET and PUT.
+  'session-modes': sessionModesHandlers({
+    loggedIn: () => loggedIn,
+    unauthorized: () => unauthorized(),
+  }),
   // Coding-agent sync progress (`coding_agent_onboarding.rs`: bare JSON, plain-text errors) and the desktop app's
   // own `/__nasiko/coding-agents/*` (a 404 unless a desktop variant is on).
   'coding-agents': codingAgentsHandlers({
@@ -2169,6 +2182,15 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
   // and the `?mock=budgets-*` variants keep working in both editions' harnesses.
   budgets: [],
   'budgets-fill': [],
+  // Evals (mocks/evals.ts): the viewer's harnesses and sessions from the harness seed.
+  evals: evalsHandlers({
+    loggedIn: () => loggedIn,
+    unauthorized: () => unauthorized(),
+    absent: () => hasVariant('evals-absent'),
+    githubOff: () => hasVariant('evals-github-off'),
+    harnessSeed: () => harnessData(),
+    viewerId: () => viewer().id,
+  }),
   // Set after chatCtx below, like chat: its estate reads the other groups' state.
   overview: [],
   chat: [],

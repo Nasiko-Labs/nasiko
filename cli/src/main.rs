@@ -4,7 +4,8 @@ use clap_complete::Shell;
 use nasiko::commands;
 use nasiko::commands::local_agents::{self, ConnectOptions, DisconnectOptions};
 use nasiko::{
-    AgentDevCommands, AgentOpsCommands, IntegrationSubCommands, McpSubCommands, RegistrySubCommands,
+    AgentDevCommands, AgentOpsCommands, EvalSubCommands, IntegrationSubCommands, McpSubCommands,
+    RegistrySubCommands,
 };
 
 /// Nasiko CLI — Build, deploy, and manage AI agents.
@@ -48,7 +49,7 @@ const HELP_TEXT: &str = "\
   history    Show message history for a session
   delete-session  Delete a session
   harnesses  List coding-agent harnesses
-  session    Harness sessions (new/show/suspend); chat with `chat --session <id>`
+  session    Harness sessions (new/show/mode/suspend); chat with `chat --session <id>`
   context-strategy  How your chat history is selected (pacms/topk/lastk)
   budget     How much chat history a request carries (low/medium/high)
 
@@ -78,6 +79,9 @@ const HELP_TEXT: &str = "\
 
 \x1b[33mRegistry:\x1b[0m
   registry   Connect to and browse the artifact registry
+
+\x1b[33mEvals:\x1b[0m
+  eval       Replay finished coding tasks on other models (sessions/datasets/runs/report; `local` on this machine)
 
 \x1b[33mMCP:\x1b[0m
   mcp        MCP Gateway — connectors, connections, sharing, credentials, oauth, agent-tools
@@ -123,6 +127,8 @@ enum Commands {
     Mcp(McpCommands),
     #[command(flatten)]
     Integration(IntegrationCommands),
+    #[command(flatten)]
+    Eval(EvalCommands),
 }
 
 #[derive(Subcommand)]
@@ -237,6 +243,16 @@ enum RegistryCommands {
     Registry {
         #[command(subcommand)]
         command: RegistrySubCommands,
+    },
+}
+
+#[derive(Subcommand)]
+#[command(next_help_heading = "Evals")]
+enum EvalCommands {
+    /// Replay finished coding tasks on other models and compare quality and cost
+    Eval {
+        #[command(subcommand)]
+        command: EvalSubCommands,
     },
 }
 
@@ -403,6 +419,9 @@ fn main() -> Result<()> {
         Commands::Mcp(cmd) => match cmd {
             McpCommands::Mcp { command } => nasiko::dispatch_mcp(command),
         },
+        Commands::Eval(cmd) => match cmd {
+            EvalCommands::Eval { command } => nasiko::dispatch_eval(command),
+        },
         Commands::Integration(cmd) => match cmd {
             IntegrationCommands::Integration { command } => nasiko::dispatch_integration(command),
             IntegrationCommands::Integrations => {
@@ -464,6 +483,111 @@ impl<W: std::io::Write> std::io::Write for IgnoreBrokenPipe<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nasiko::EvalLocalCommands;
+
+    #[test]
+    fn parses_local_eval_harvest_and_tasks() {
+        let cli = Cli::try_parse_from([
+            "nasiko",
+            "eval",
+            "local",
+            "harvest",
+            "--repo",
+            "/r",
+            "--since",
+            "2026-11-01",
+            "--redo",
+        ])
+        .unwrap();
+        let Commands::Eval(EvalCommands::Eval {
+            command:
+                EvalSubCommands::Local {
+                    command:
+                        EvalLocalCommands::Harvest {
+                            repo, since, redo, ..
+                        },
+                },
+        }) = cli.command
+        else {
+            panic!("expected eval local harvest");
+        };
+        assert_eq!(repo, std::path::PathBuf::from("/r"));
+        assert_eq!(since.map(|d| d.to_string()).as_deref(), Some("2026-11-01"));
+        assert!(redo);
+
+        let cli = Cli::try_parse_from([
+            "nasiko",
+            "eval",
+            "local",
+            "tasks",
+            "--status",
+            "candidate",
+            "-j",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Eval(EvalCommands::Eval {
+                command: EvalSubCommands::Local {
+                    command: EvalLocalCommands::Tasks {
+                        status: Some(nasiko_evals::TaskStatus::Candidate),
+                        json: true
+                    }
+                }
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["nasiko", "eval", "local", "tasks", "--status", "done"]).is_err(),
+            "unknown status is refused"
+        );
+    }
+
+    #[test]
+    fn parses_cluster_eval_commands() {
+        let cli = Cli::try_parse_from([
+            "nasiko",
+            "eval",
+            "runs",
+            "create",
+            "--dataset",
+            "d1",
+            "--model",
+            "opus",
+            "--model",
+            "haiku",
+            "--attempts",
+            "2",
+            "--wait",
+        ])
+        .unwrap();
+        let Commands::Eval(EvalCommands::Eval {
+            command:
+                EvalSubCommands::Runs {
+                    command:
+                        nasiko::EvalRunCommands::Create {
+                            dataset,
+                            models,
+                            attempts,
+                            wait,
+                            tasks,
+                        },
+                },
+        }) = cli.command
+        else {
+            panic!("expected eval runs create");
+        };
+        assert_eq!(dataset, "d1");
+        assert_eq!(models, vec!["opus", "haiku"]);
+        assert_eq!((attempts, wait, tasks.len()), (2, true, 0));
+        assert!(
+            Cli::try_parse_from(["nasiko", "eval", "runs", "create", "--dataset", "d1"]).is_err(),
+            "a run names at least one model"
+        );
+        assert!(
+            Cli::try_parse_from(["nasiko", "eval", "datasets", "create", "--limit", "5"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["nasiko", "eval", "tasks", "d1"]).is_ok());
+    }
 
     #[test]
     fn parses_opencode_connect_options() {
@@ -764,6 +888,7 @@ mod tests {
                 nasiko::SessionCommands::New {
                     harness,
                     repo,
+                    mode,
                     json,
                 },
         }) = cli.command
@@ -772,6 +897,7 @@ mod tests {
         };
         assert_eq!(harness, "opencode");
         assert_eq!(repo.as_deref(), Some("https://x/y.git"));
+        assert_eq!(mode, None);
         assert!(!json);
 
         assert!(Cli::try_parse_from(["nasiko", "session", "new"]).is_err());
@@ -781,6 +907,50 @@ mod tests {
         assert!(Cli::try_parse_from(["nasiko", "session", "rm", "s1", "--yes"]).is_ok());
         assert!(Cli::try_parse_from(["nasiko", "session", "rm"]).is_err());
         assert!(Cli::try_parse_from(["nasiko", "harnesses"]).is_ok());
+    }
+
+    #[test]
+    fn session_mode_shows_or_picks_and_chat_mode_needs_a_session() {
+        let cli = Cli::try_parse_from(["nasiko", "session", "mode", "s1"]).unwrap();
+        let Commands::Ops(AgentOpsCommands::Session {
+            command: nasiko::SessionCommands::Mode { id, mode, json },
+        }) = cli.command
+        else {
+            panic!("expected session mode");
+        };
+        assert_eq!((id.as_str(), mode, json), ("s1", None, false));
+
+        let picked =
+            Cli::try_parse_from(["nasiko", "session", "mode", "s1", "agent:plan"]).unwrap();
+        let Commands::Ops(AgentOpsCommands::Session {
+            command: nasiko::SessionCommands::Mode { mode, .. },
+        }) = picked.command
+        else {
+            panic!("expected session mode");
+        };
+        assert_eq!(mode.as_deref(), Some("agent:plan"));
+
+        assert!(Cli::try_parse_from(["nasiko", "session", "mode"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "nasiko",
+                "session",
+                "new",
+                "--harness",
+                "h",
+                "--mode",
+                "plan"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["nasiko", "chat", "--session", "s1", "--mode", "ask", "hi"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["nasiko", "chat", "--mode", "ask", "hi"]).is_err(),
+            "--mode only makes sense with --session"
+        );
     }
 
     #[test]
