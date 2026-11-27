@@ -732,6 +732,44 @@ async fn opening_a_session_in_a_mode_it_cannot_have_creates_nothing() {
     server.cleanup().await;
 }
 
+/// A user's first open of a harness is judged against the harness agent it would create (no cap,
+/// approvals off), and a refused mode creates neither that agent nor a session.
+#[tokio::test]
+#[serial]
+async fn a_refused_mode_on_a_first_open_creates_no_harness_agent() {
+    let (server, admin) = server_with_admin().await;
+    for (mode, status, code) in [
+        ("turbo", 400, "unknown_mode"),
+        ("auto", 403, "mode_above_ceiling"),
+        ("agent:plan", 409, "agent_modes_unknown"),
+    ] {
+        let resp = open_with(&server, &admin, json!({ "mode": mode })).await;
+        assert_eq!(resp.status(), status, "{mode}");
+        assert_eq!(code_of(resp).await, code, "{mode}");
+    }
+    let count = |sql: &'static str| {
+        let db = server.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM agents WHERE workload_kind = 'harness'").await,
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM chat_sessions").await, 0);
+
+    // The default ceiling lets `auto_edit` in on a first open.
+    let resp = open_with(&server, &admin, json!({ "mode": "auto_edit" })).await;
+    assert_eq!(resp.status(), 201);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["data"]["desired_mode"], "auto_edit");
+    server.cleanup().await;
+}
+
 /// A user's own harness agent never asks a person by default, and the user controls that flag, so
 /// it cannot be what keeps `auto` off: with no cap `auto` cannot be picked, on any agent, until a
 /// superuser allows it.

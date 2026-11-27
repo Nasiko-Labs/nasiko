@@ -7,7 +7,8 @@
 //! runs without optional locks, so it never takes the index lock from the harness.
 //!
 //! Every path is confined to the workspace: an absolute path must lie under it, `..` is refused,
-//! and a symlink that leads out of it is refused.
+//! and a symlink that leads out of it is refused, including one a not-yet-existing path would be
+//! created through.
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -246,12 +247,27 @@ pub(crate) fn confine(mount: &Path, path: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let joined = mount.join(rel);
-    match joined.canonicalize() {
-        // An existing path: wherever its symlinks lead must still be in the workspace.
-        Ok(real) => real.starts_with(mount.canonicalize().ok()?).then_some(real),
-        // Nothing there to follow.
-        Err(_) => Some(joined),
+    let root = mount.canonicalize().ok()?;
+    let real = resolve(&mount.join(rel))?;
+    real.starts_with(&root).then_some(real)
+}
+
+/// Where `path` really leads: its deepest existing ancestor with every symlink followed, and the
+/// rest of the path (which does not exist yet) appended. Following only the full path would miss
+/// a write to `docs/new` where `docs` links out of the workspace. `None` when an entry exists but
+/// cannot be followed, such as a symlink to nothing: writing there would create its target.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(real) => return Some(missing.iter().rev().fold(real, |p, part| p.join(part))),
+            Err(_) if existing.symlink_metadata().is_ok() => return None,
+            Err(_) => {
+                missing.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+        }
     }
 }
 
@@ -315,6 +331,42 @@ mod tests {
         let mount = dir.path().canonicalize().unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret"), mount.join("link")).unwrap();
         assert_eq!(confine(&mount, "link"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_through_a_symlinked_directory_out_of_the_workspace_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path(), mount.join("docs")).unwrap();
+        assert_eq!(confine(&mount, "docs/new.txt"), None);
+        assert_eq!(confine(&mount, "docs/deeper/new.txt"), None);
+        let abs = mount.join("docs/new.txt");
+        assert_eq!(confine(&mount, abs.to_str().unwrap()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_out_of_the_workspace_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("not-yet"), mount.join("link")).unwrap();
+        assert_eq!(confine(&mount, "link"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_through_a_symlink_inside_the_workspace_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(mount.join("src")).unwrap();
+        std::os::unix::fs::symlink(mount.join("src"), mount.join("alias")).unwrap();
+        assert_eq!(
+            confine(&mount, "alias/new/file.rs"),
+            Some(mount.join("src/new/file.rs"))
+        );
     }
 
     #[tokio::test]

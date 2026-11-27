@@ -47,13 +47,27 @@ impl ModeContext {
     /// The context for `target`'s harness. A catalog `mode_map` that cannot be read leaves an empty
     /// map, which only ever guesses stricter modes and forbids agent-mode selection.
     pub fn new(target: &HarnessTarget, harness: &Harness) -> Self {
+        Self::with_settings(target.hitl_enabled, target.max_session_mode, harness)
+    }
+
+    /// The context for a user's harness agent of `harness` that does not exist yet, as opening a
+    /// session will create it: approvals off and no administrator cap (`own_agent::ensure`).
+    pub fn for_new_agent(harness: &Harness) -> Self {
+        Self::with_settings(false, None, harness)
+    }
+
+    fn with_settings(
+        hitl_enabled: bool,
+        max_session_mode: Option<SessionMode>,
+        harness: &Harness,
+    ) -> Self {
         let map = ModeMap::from_json(&harness.mode_map).unwrap_or_else(|error: ModeMapError| {
             tracing::error!(harness = %harness.id, %error, "unreadable mode_map; using none");
             ModeMap::default()
         });
         Self {
-            hitl_enabled: target.hitl_enabled,
-            max_session_mode: target.max_session_mode,
+            hitl_enabled,
+            max_session_mode,
             map,
             gateable: CodingAgentKind::from_harness_id(&harness.id).is_ok(),
         }

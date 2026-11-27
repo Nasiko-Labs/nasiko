@@ -247,5 +247,14 @@ async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
     assert_eq!(list("ses-live").await, 200);
     // The same agent's token for a session that no longer exists: refused.
     assert_eq!(list("ses-deleted").await, 403);
+
+    // The session still exists but its harness agent was deleted: its mode cannot be worked out,
+    // so the call is refused rather than run with no mode.
+    sqlx::query("UPDATE agents SET deleted_at = now() WHERE id = $1")
+        .bind(agent)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(list("ses-live").await, 403);
     server.cleanup().await;
 }
