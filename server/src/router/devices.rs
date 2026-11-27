@@ -494,6 +494,15 @@ async fn pair_confirm(
     {
         return internal_error("pair_confirm: mark", e);
     }
+    let paired = crate::account_notices::DevicePaired {
+        user_id,
+        device_id,
+        device_name: name.clone(),
+        platform: draft.platform.clone(),
+    };
+    if let Err(e) = state.account_notices.device_paired(&mut tx, &paired).await {
+        return internal_error("pair_confirm: notice", e);
+    }
     if let Err(e) = tx.commit().await {
         return internal_error("pair_confirm: commit", e);
     }
