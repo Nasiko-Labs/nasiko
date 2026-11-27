@@ -199,6 +199,13 @@ turn ends (it completes, reaches `AGENT_CALL_TIMEOUT_SECS`, is cancelled, or los
 approvals it asked that nobody answered are closed. An answer given after that does not resume the
 work; send a new message.
 
+A person answers an approval with `POST /api/hitl/{id}/resolve` (`decision`, and optionally `scope`
+and `note`). Every answer is for that one call: the pending `approval` event's `scopes` is `["once"]`,
+and the agent is answered with its one-time option whatever the person chose (the agent's own
+standing options are never offered; see [session modes](#session-modes)). A coding approval takes `scope: "session"` as an
+alias of `once`, which older clients send: it is recorded as `once`, so the settled `approval`
+event reports `once`, and no standing grant is stored. Any other scope, `turn` included, is `400`.
+
 Only users drive harness sessions. An agent calling through the proxy cannot start a turn on one
 (the request is refused with a JSON-RPC invalid-request error).
 

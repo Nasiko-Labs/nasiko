@@ -92,6 +92,8 @@ export interface HitlOption {
  * will run (server: `coding/permission.rs` `permission_action`).
  */
 interface HitlQuestion {
+  /** `acp_tool_permission` on a coding agent's permission request (`CODING_PERMISSION_KIND`). */
+  kind?: string
   message?: string
   header?: string
   options?: HitlOption[]

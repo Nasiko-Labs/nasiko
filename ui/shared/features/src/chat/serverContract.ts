@@ -14,6 +14,22 @@ export const TRUNCATION_MARKER =
 /** The title the server gives a harness session it records (`observability/service.rs` `ensure_session`). */
 export const CODING_SESSION_TITLE = 'Coding session'
 
+/** `question.kind` of a coding agent's permission request (`coding/permission.rs`); its row's origin is `coding_agent`. */
+export const CODING_PERMISSION_KIND = 'acp_tool_permission'
+
+/**
+ * Whether a tool approval is a coding agent's permission request. A history row names its `origin`;
+ * a live `hitl` frame has none, only the question's `kind`. Either says yes. The server answers such
+ * a request with one allow-once per call, so there is no "always allow" to offer
+ * (`router/hitl.rs` `tool_approval_scope`: `session` is accepted as `once`, any other scope is a 400).
+ */
+export function isCodingApproval(
+  origin: string | undefined,
+  question: { kind?: unknown } | null | undefined,
+): boolean {
+  return origin === 'coding_agent' || question?.kind === CODING_PERMISSION_KIND
+}
+
 /** The 429 body `rate_limit.rs:59` sends (plain text; 30 requests a minute per user, reconnects included). */
 export const RATE_LIMIT_BODY = 'rate limit exceeded, try again shortly'
 

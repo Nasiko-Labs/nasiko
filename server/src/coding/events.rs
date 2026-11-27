@@ -26,8 +26,9 @@ use super::files::GitDiff;
 /// The contract's version. A client that sees a newer major version knows it may miss fields.
 pub const SCHEMA_VERSION: &str = "1.0";
 
-/// The approval scopes Nasiko offers: this call, or every matching call until the turn ends.
-const APPROVAL_SCOPES: [&str; 2] = ["once", "turn"];
+/// The approval scopes Nasiko offers: this call only. Every answer reaches the agent as one
+/// allow-once, so there is no standing scope for a client to pick.
+const APPROVAL_SCOPES: [&str; 1] = ["once"];
 
 /// One event of a turn's stream.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1648,7 +1649,7 @@ mod tests {
         assert_eq!(approval["hitl_id"], hitl.to_string());
         assert_eq!(approval["tool_id"], "t1");
         assert_eq!(approval["status"], "pending");
-        assert_eq!(approval["scopes"], serde_json::json!(["once", "turn"]));
+        assert_eq!(approval["scopes"], serde_json::json!(["once"]));
         let kinds: Vec<_> = approval["options"]
             .as_array()
             .unwrap()

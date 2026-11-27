@@ -2846,6 +2846,16 @@ async fn ask_runs_each_harness_command_only_after_a_person_approves_and_only_onc
         .await
         .unwrap();
         assert_eq!(why.as_deref(), Some("execute"), "{}", shape.id);
+        // What was recorded, and so what the settled approval event reports, is the one call.
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT human_response->>'scope' FROM hitl_requests \
+             WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(w.alice_agent)
+        .fetch_one(&w.server.db)
+        .await
+        .unwrap();
+        assert_eq!(recorded.as_deref(), Some("once"), "{}", shape.id);
 
         // The same request next turn is asked again, and a rejection is passed on as one.
         script_turn(&dir, Some(ask.clone()), None);

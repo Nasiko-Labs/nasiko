@@ -107,6 +107,58 @@ impl HitlPause {
     pub fn is_coding_agent_permission(&self) -> bool {
         self.question.get("kind").and_then(|k| k.as_str()) == Some("acp_tool_permission")
     }
+
+    /// What the approval prompt offers. A coding agent is answered once per call, so it has no
+    /// standing "Always allow" to give; an MCP tool approval does.
+    fn approval_choices(&self) -> &'static [ApprovalChoice] {
+        if self.is_coding_agent_permission() {
+            &CODING_AGENT_CHOICES
+        } else {
+            &TOOL_APPROVAL_CHOICES
+        }
+    }
+}
+
+/// One answer to a tool-approval prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalChoice {
+    AllowOnce,
+    AlwaysAllow,
+    Deny,
+}
+
+const TOOL_APPROVAL_CHOICES: [ApprovalChoice; 3] = [
+    ApprovalChoice::AllowOnce,
+    ApprovalChoice::AlwaysAllow,
+    ApprovalChoice::Deny,
+];
+const CODING_AGENT_CHOICES: [ApprovalChoice; 2] = [ApprovalChoice::AllowOnce, ApprovalChoice::Deny];
+
+impl ApprovalChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "Allow once",
+            Self::AlwaysAllow => "Always allow",
+            Self::Deny => "Deny",
+        }
+    }
+
+    /// The `decision` and `scope` `POST /hitl/{id}/resolve` takes for this answer.
+    fn resolution(self) -> (&'static str, &'static str) {
+        match self {
+            Self::AllowOnce => ("approve", "once"),
+            Self::AlwaysAllow => ("approve", "session"),
+            Self::Deny => ("reject", "once"),
+        }
+    }
+}
+
+/// The answer behind the selected menu row. An interrupted or unreadable prompt, or a row the menu
+/// does not have, is a denial: never treat "couldn't ask" as permission granted.
+fn chosen(choices: &[ApprovalChoice], selected: Option<usize>) -> ApprovalChoice {
+    selected
+        .and_then(|row| choices.get(row).copied())
+        .unwrap_or(ApprovalChoice::Deny)
 }
 
 /// The most lines, and characters, of a diff the approval panel shows: enough to judge a change,
@@ -209,24 +261,20 @@ pub fn prompt_and_resolve_hitl(pause: &HitlPause) -> Result<()> {
             }
             println!();
             term::print_box(Some("⏸ APPROVAL NEEDED"), &panel, "33");
-            // Same three choices the web UI's tool-approval card offers — "session"
-            // scope (§5 of the HITL plan) is a real, separately-meaningful option, not
-            // just a variant of "once", so it needs its own place in the prompt rather
-            // than being folded into a yes/no.
-            let options = ["Allow once", "Always allow", "Deny"];
-            let choice = dialoguer::Select::new()
+            // An MCP tool approval offers the web UI's three choices — "session" scope (§5 of
+            // the HITL plan) is a real, separately-meaningful option, not just a variant of
+            // "once", so it needs its own place in the prompt rather than being folded into a
+            // yes/no. A coding agent's permission has no session grant behind it, so it offers
+            // only once and deny.
+            let choices = pause.approval_choices();
+            let labels: Vec<&str> = choices.iter().map(|choice| choice.label()).collect();
+            let selected = dialoguer::Select::new()
                 .with_prompt("Approve?")
-                .items(&options)
+                .items(&labels)
                 .default(0)
                 .interact()
-                // Fail closed on an interrupted/unreadable prompt — never treat "couldn't
-                // ask" as permission granted.
-                .unwrap_or(2);
-            let (decision, scope) = match choice {
-                0 => ("approve", "once"),
-                1 => ("approve", "session"),
-                _ => ("reject", "once"),
-            };
+                .ok();
+            let (decision, scope) = chosen(choices, selected).resolution();
             serde_json::json!({ "decision": decision, "scope": scope })
         }
         "auth_required" => {
@@ -859,5 +907,72 @@ mod approval_preview_tests {
         assert!(!pause(json!({ "tool_name": "send_email" })).is_coding_agent_permission());
         assert!(!pause(json!({ "kind": "input_required" })).is_coding_agent_permission());
         assert!(!pause(serde_json::Value::Null).is_coding_agent_permission());
+    }
+}
+
+#[cfg(test)]
+mod approval_choice_tests {
+    use super::{ApprovalChoice, HitlPause, chosen};
+    use serde_json::json;
+
+    fn pause(question: serde_json::Value) -> HitlPause {
+        HitlPause {
+            id: "h1".into(),
+            kind: "tool_approval".into(),
+            question,
+            agent: None,
+        }
+    }
+
+    #[test]
+    fn a_coding_agents_permission_offers_only_allow_once_and_deny() {
+        let coding = pause(json!({ "kind": "acp_tool_permission" }));
+        assert_eq!(
+            coding.approval_choices(),
+            [ApprovalChoice::AllowOnce, ApprovalChoice::Deny]
+        );
+    }
+
+    #[test]
+    fn an_mcp_tool_approval_still_offers_always_allow() {
+        let mcp = pause(json!({ "tool_name": "send_email" }));
+        assert_eq!(
+            mcp.approval_choices(),
+            [
+                ApprovalChoice::AllowOnce,
+                ApprovalChoice::AlwaysAllow,
+                ApprovalChoice::Deny
+            ]
+        );
+    }
+
+    #[test]
+    fn each_choice_maps_to_its_decision_and_scope() {
+        assert_eq!(ApprovalChoice::AllowOnce.resolution(), ("approve", "once"));
+        assert_eq!(
+            ApprovalChoice::AlwaysAllow.resolution(),
+            ("approve", "session")
+        );
+        assert_eq!(ApprovalChoice::Deny.resolution(), ("reject", "once"));
+
+        // The menu rows a person can pick resolve through `chosen` the same way.
+        let coding = pause(json!({ "kind": "acp_tool_permission" })).approval_choices();
+        assert_eq!(chosen(coding, Some(0)).resolution(), ("approve", "once"));
+        assert_eq!(chosen(coding, Some(1)).resolution(), ("reject", "once"));
+        let mcp = pause(json!({ "tool_name": "send_email" })).approval_choices();
+        assert_eq!(chosen(mcp, Some(1)).resolution(), ("approve", "session"));
+        assert_eq!(chosen(mcp, Some(2)).resolution(), ("reject", "once"));
+    }
+
+    #[test]
+    fn an_interrupted_prompt_denies_in_either_menu() {
+        for question in [
+            json!({ "kind": "acp_tool_permission" }),
+            json!({ "tool_name": "send_email" }),
+        ] {
+            let choices = pause(question).approval_choices();
+            assert_eq!(chosen(choices, None), ApprovalChoice::Deny);
+            assert_eq!(chosen(choices, Some(choices.len())), ApprovalChoice::Deny);
+        }
     }
 }

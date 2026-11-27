@@ -2,6 +2,8 @@
  * A request that pauses a turn (plan §6.8, EN5, DS7). Buttons render only while the request is
  * pending: `allowed_actions` is static per kind (hitl.rs:256-262), so it can't tell a receipt
  * from a live request. Tool approvals carry no arguments on this server (protocol.rs:700-730).
+ * A coding agent's permission request is answered once per call, so its card has no "Always
+ * allow" (`isCodingApproval`).
  * The typed answer is react-hook-form + zod (plan §2.4). It has no leave guard: the card sits in a
  * live turn, not a page form, and leaving the chat keeps the request pending to answer later.
  */
@@ -21,6 +23,7 @@ import { fmtLongDay, fmtUtcTime } from '@nasiko/ui/lib/format'
 import type { ResolveBody } from '../api'
 import { announce } from '../announce'
 import { copy } from '../copy'
+import { isCodingApproval } from '../serverContract'
 import type { HitlDto, HitlFrame, HitlOption } from '../types'
 
 export interface RequestActions {
@@ -156,6 +159,8 @@ export function RequestCard({
   const allowCustom =
     question?.allow_custom_input === true || (!options.length && kind === 'input_required')
   const tool = typeof question?.tool_name === 'string' ? question.tool_name : copy.request.thisTool
+  // An MCP tool's approval can be given for the chat; a coding agent's is answered one call at a time.
+  const offersAlwaysAllow = !isCodingApproval(request?.execution.origin, question)
   const provider =
     typeof question?.provider === 'string' ? question.provider : copy.request.theService
   const agentId = request?.execution.agent_id ?? null
@@ -250,16 +255,18 @@ export function RequestCard({
               >
                 {copy.request.approveOnce}
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="pointer-coarse:min-h-11"
-                disabled={!!busy}
-                aria-describedby={hintId}
-                onClick={() => void resolve('session', { decision: 'approve', scope: 'session' })}
-              >
-                {copy.request.alwaysAllow(tool)}
-              </Button>
+              {offersAlwaysAllow ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="pointer-coarse:min-h-11"
+                  disabled={!!busy}
+                  aria-describedby={hintId}
+                  onClick={() => void resolve('session', { decision: 'approve', scope: 'session' })}
+                >
+                  {copy.request.alwaysAllow(tool)}
+                </Button>
+              ) : null}
               <Button
                 size="sm"
                 variant="outline"
@@ -269,9 +276,11 @@ export function RequestCard({
               >
                 {copy.request.reject}
               </Button>
-              <span id={hintId} className="w-full text-xs text-muted-foreground">
-                {copy.request.alwaysAllowHint}
-              </span>
+              {offersAlwaysAllow ? (
+                <span id={hintId} className="w-full text-xs text-muted-foreground">
+                  {copy.request.alwaysAllowHint}
+                </span>
+              ) : null}
             </div>
           ) : null}
 

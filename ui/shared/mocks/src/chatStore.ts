@@ -16,6 +16,7 @@ import {
   CODING_SESSION_TITLE,
   RATE_LIMIT_BODY,
   TRUNCATION_MARKER,
+  isCodingApproval,
 } from '@nasiko/features/chat/serverContract'
 import { SHOWCASE_SESSION } from './observability'
 import { SPAWN_CALLS } from './subagents'
@@ -1527,9 +1528,14 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
         if (typeof answered === 'string') return text(answered, 400)
         response = answered
       } else if (h.kind === 'tool_approval') {
+        // A coding agent's approval is answered once per call, so `session` is stored as `once`
+        // (router/hitl.rs `tool_approval_scope`); an MCP tool's keeps the scope it was given.
+        const scope = isCodingApproval(h.execution.origin, h.question)
+          ? 'once'
+          : (body.scope ?? 'once')
         response = {
           decision: body.decision,
-          scope: body.decision === 'approve' ? (body.scope ?? 'once') : null,
+          scope: body.decision === 'approve' ? scope : null,
           note: body.note ?? null,
         }
       } else {

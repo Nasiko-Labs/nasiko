@@ -157,6 +157,46 @@ describe('RequestCard', () => {
     expect(a.resolve).toHaveBeenCalledWith('h1', { decision: 'approve', scope: 'session' })
   })
 
+  it('a coding agent approval is answered once per call: no Always allow, and Approve once sends once', async () => {
+    const a = actions()
+    await renderInApp(
+      <RequestCard
+        request={request({
+          kind: 'tool_approval',
+          question: { kind: 'acp_tool_permission', tool_name: 'bash' },
+          execution: { ...request().execution, origin: 'coding_agent' },
+          allowed_actions: ['approve', 'reject', 'cancel'],
+        })}
+        agentName="opencode"
+        actions={a}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /Always allow/ })).not.toBeInTheDocument()
+    expect(screen.queryByText(/won't ask again/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Tell the agent no' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Approve once' }))
+    expect(a.resolve).toHaveBeenCalledWith('h1', { decision: 'approve', scope: 'once' })
+  })
+
+  it('a live frame is a coding agent approval by its question kind, before history has the row', async () => {
+    const a = actions()
+    await renderInApp(
+      <RequestCard
+        frame={{
+          id: 'h2',
+          kind: 'tool_approval',
+          question: { kind: 'acp_tool_permission', tool_name: 'edit' },
+        }}
+        agentName="opencode"
+        actions={a}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /Always allow/ })).not.toBeInTheDocument()
+    expect(screen.queryByText(/won't ask again/)).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Approve once' }))
+    expect(a.resolve).toHaveBeenCalledWith('h2', { decision: 'approve', scope: 'once' })
+  })
+
   it('tool approval shows the file diff a coding agent will write', async () => {
     const a = actions()
     await renderInApp(

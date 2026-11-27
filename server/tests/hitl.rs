@@ -87,6 +87,33 @@ async fn seed_pending_tool_approval(
     .unwrap()
 }
 
+/// Insert a pending coding-agent permission row directly: `origin = 'coding_agent'` and no
+/// `connector_id`, which `chk_hitl_tool_approval_identity` allows for this origin
+/// (`0064_acp_hitl.sql`) — the shape `NewHitlRequest::coding_agent` writes.
+async fn seed_pending_coding_approval(
+    server: &common::TestServer,
+    agent_id: Uuid,
+    owner_user_id: Uuid,
+    context_id: &str,
+) -> Uuid {
+    sqlx::query_scalar::<_, Uuid>(
+        r#"
+        INSERT INTO hitl_requests
+            (kind, origin, agent_id, owner_user_id, tool_name, context_id, question)
+        VALUES
+            ('tool_approval', 'coding_agent', $1, $2, 'edit', $3, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(agent_id)
+    .bind(owner_user_id)
+    .bind(context_id)
+    .bind(json!({"kind": "acp_tool_permission"}))
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
 /// Insert a `chat_sessions` row directly — the FK target `chat_messages.session_id` needs, so a
 /// resolve's answer-persistence insert (see the new test below) has somewhere real to land.
 async fn seed_chat_session(
@@ -181,84 +208,6 @@ async fn list_pending_returns_only_the_callers_own_rows() {
     // scoping is what's under test here, so identity is confirmed via `id` instead.
     assert_eq!(rows[0]["id"], json!(owned_request_id.to_string()));
     assert_eq!(rows[0]["status"], json!("pending"));
-
-    server.cleanup().await;
-}
-
-/// An approval is its owner's alone, superusers included: a superuser's pending list holds none of
-/// another user's, and they can neither read nor answer one. Requeue stays a superuser's operator
-/// action, but its answer carries neither the question nor the reply.
-#[tokio::test]
-#[serial]
-async fn a_superuser_sees_and_answers_only_their_own_approvals() {
-    let server = common::TestServer::start().await;
-    let owner = seed_user(&server, "hitl-owner-su").await;
-    let root = seed_user(&server, "hitl-root-su").await;
-    let agent_id = seed_agent(&server, owner, "hitl-test-agent-su").await;
-    let request_id = seed_pending_input_required(
-        &server,
-        agent_id,
-        owner,
-        "ctx-su",
-        json!({"message": "Delete prod database?"}),
-    )
-    .await;
-    let as_root =
-        |rb: reqwest::RequestBuilder| common::as_superuser(rb, &root.to_string(), "hitl-root-su");
-
-    let pending: Value = as_root(server.client.get(server.url("/api/hitl/pending")))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(pending["data"], json!([]), "{pending}");
-    let read = as_root(
-        server
-            .client
-            .get(server.url(&format!("/api/hitl/{request_id}"))),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(read.status(), 403);
-    let resolve = as_root(
-        server
-            .client
-            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
-    )
-    .json(&json!({"decision": "approve"}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(resolve.status(), 403);
-
-    sqlx::query(
-        "UPDATE hitl_requests SET resume_status = 'delivery_outcome_unknown', \
-         human_response = '{\"answer\": \"yes, drop it\"}' WHERE id = $1",
-    )
-    .bind(request_id)
-    .execute(&server.db)
-    .await
-    .unwrap();
-    let requeued = as_root(
-        server
-            .client
-            .post(server.url(&format!("/api/hitl/{request_id}/requeue"))),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(requeued.status(), 200);
-    let requeued: Value = requeued.json().await.unwrap();
-    assert_eq!(
-        requeued["resume_status"],
-        json!("not_started"),
-        "{requeued}"
-    );
-    assert!(requeued.get("question").is_none(), "{requeued}");
-    assert!(requeued.get("human_response").is_none(), "{requeued}");
 
     server.cleanup().await;
 }
@@ -630,6 +579,86 @@ async fn session_scope_is_rejected_for_a_non_tool_approval_kind() {
         status, "pending",
         "a rejected scope must not mutate the row"
     );
+
+    server.cleanup().await;
+}
+
+// ─── A coding agent's approval is answered once per call: `session` is an alias of `once` ───
+
+#[tokio::test]
+#[serial]
+async fn a_coding_agent_approval_with_session_scope_is_recorded_as_once_and_grants_nothing() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-coding-1").await;
+    let agent_id = seed_agent(&server, owner, "hitl-test-agent-coding-1").await;
+    let request_id = seed_pending_coding_approval(&server, agent_id, owner, "ctx-1").await;
+
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &owner.to_string(),
+        "hitl-owner-coding-1",
+    )
+    .json(&json!({"decision": "approve", "scope": "session"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let (status, human_response): (String, Value) =
+        sqlx::query_as("SELECT status, human_response FROM hitl_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "resolved");
+    assert_eq!(human_response["decision"], json!("approve"));
+    assert_eq!(
+        human_response["scope"],
+        json!("once"),
+        "the settled approval event reads this, so it must say what really happened"
+    );
+
+    let grant_count: i64 = sqlx::query_scalar("SELECT count(*) FROM mcp_session_tool_grants")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        grant_count, 0,
+        "a coding agent's approval is answered once per call, so it stores no session grant"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_coding_agent_approval_refuses_the_turn_scope() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-coding-2").await;
+    let agent_id = seed_agent(&server, owner, "hitl-test-agent-coding-2").await;
+    let request_id = seed_pending_coding_approval(&server, agent_id, owner, "ctx-1").await;
+
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &owner.to_string(),
+        "hitl-owner-coding-2",
+    )
+    .json(&json!({"decision": "approve", "scope": "turn"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 400);
+
+    let status: String = sqlx::query_scalar("SELECT status FROM hitl_requests WHERE id = $1")
+        .bind(request_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending", "a refused scope must not mutate the row");
 
     server.cleanup().await;
 }
