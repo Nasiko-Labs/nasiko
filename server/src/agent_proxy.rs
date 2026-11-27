@@ -508,11 +508,8 @@ pub async fn agent_proxy(
         };
         return match turn {
             Ok(response) => Ok(response),
-            Err(
-                crate::coding::turn::CodingTurnError::NotConfigured(message)
-                | crate::coding::turn::CodingTurnError::ModeNotEnforceable(message),
-            ) => {
-                tracing::warn!(%agent_id, %message, "coding-agent turn refused");
+            Err(crate::coding::turn::CodingTurnError::NotConfigured(message)) => {
+                tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
                 Ok(not_configured_answer(&message))
             }
             Err(e) => {
@@ -963,9 +960,8 @@ async fn refuse_agent_driving_coding_target(
     ))
 }
 
-/// A coding turn this server cannot run as asked (it is not set up for it, or the session's mode
-/// cannot be enforced on the agent), answered as a `503` JSON-RPC error carrying the message, in
-/// the same shape the orchestrator dispatch uses, instead of an empty `502`.
+/// A coding turn this server is not set up to run, answered as a `503` JSON-RPC error carrying the
+/// setup message, in the same shape the orchestrator dispatch uses, instead of an empty `502`.
 fn not_configured_answer(message: &str) -> Response {
     let error = serde_json::json!({
         "jsonrpc": "2.0",

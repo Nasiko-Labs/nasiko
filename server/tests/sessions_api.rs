@@ -2072,32 +2072,3 @@ async fn with_sessions_switched_off_the_harnesses_are_hidden_and_sessions_refuse
     assert_nothing_written(&server).await;
     server.cleanup().await;
 }
-
-#[tokio::test]
-#[serial]
-async fn the_changes_diff_is_owner_only_and_needs_a_running_sandbox() {
-    let server = sessions_server().await;
-    let admin = init_admin(&server).await;
-    let bob = create_member(&server, &admin).await;
-    // Made without the open's start, so it stays parked.
-    let sid = &parked_session(&server, &admin, "opencode").await;
-    let url = server.url(&format!("/api/sessions/{sid}/tools/t1/diff?path=a.rs"));
-
-    let other = common::as_member(server.client.get(&url), &bob, "bob")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(other.status(), 404);
-
-    // A parked session has no running sandbox: its files are not read, and it is not woken.
-    let own = common::as_superuser(server.client.get(&url), &admin, "admin")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(own.status(), 409);
-    assert_eq!(
-        own.json::<Value>().await.unwrap()["code"],
-        "sandbox_not_running"
-    );
-    server.cleanup().await;
-}

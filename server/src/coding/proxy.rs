@@ -8,7 +8,6 @@
 //! [`DeploymentSpec`] to bring its container up.
 
 use nasiko_runtime::{ContainerId, DeploymentSpec, WorkloadKind};
-use nasiko_types::session_mode::SessionMode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -41,8 +40,6 @@ pub struct HarnessTarget {
     pub harness_id: String,
     /// Whether tool use is gated behind human approval.
     pub hitl_enabled: bool,
-    /// The highest session mode an administrator allows on this agent; `None` is no cap.
-    pub max_session_mode: Option<SessionMode>,
 }
 
 /// What an A2A request to a code-driving agent resolves to.
@@ -153,32 +150,20 @@ pub fn derive_acp_command(image: &str, hitl_enabled: bool) -> Option<Vec<String>
 
 /// The command-line overrides that make Codex ask before acting (see [`derive_acp_command`]).
 /// Appended to whatever argv launches it, so a catalog-defined argv keeps its own arguments.
-///
-/// `web_search="disabled"` because Codex's built-in web search is a tool the model calls with no
-/// approval at all (it defaults to `cached`), so it would be a fetch no person ever approved.
-/// Codex's patches and its shell commands outside its read-only safe list all ask under
-/// `untrusted` (`codex-rs/core/src/safety.rs`).
 pub fn codex_hitl_args() -> Vec<String> {
     vec![
         "-c".to_owned(),
         "approval_policy=\"untrusted\"".to_owned(),
         "-c".to_owned(),
         "sandbox_mode=\"workspace-write\"".to_owned(),
-        "-c".to_owned(),
-        "web_search=\"disabled\"".to_owned(),
     ]
-}
-
-/// OpenCode's permissions an ask posture turns from `allow` to `ask`: every file change (`edit`
-/// covers its edit, write and apply_patch tools), every shell command (`bash`), and both ways it
-/// reaches the network (`webfetch`, `websearch`). Everything else stays at OpenCode's own defaults.
-pub fn opencode_ask_permissions() -> serde_json::Value {
-    serde_json::json!({ "edit": "ask", "bash": "ask", "webfetch": "ask", "websearch": "ask" })
 }
 
 /// The env that flips OpenCode's permissions from `allow` to `ask` (see [`routed_model_env`]).
 pub fn opencode_hitl_env() -> std::collections::HashMap<String, String> {
-    let config = serde_json::json!({ "permission": opencode_ask_permissions() });
+    let config = serde_json::json!({
+        "permission": { "edit": "ask", "bash": "ask", "webfetch": "ask" }
+    });
     std::collections::HashMap::from([("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())])
 }
 
@@ -228,7 +213,7 @@ pub enum LoadTargetError {
 }
 
 /// The `agents` columns [`load_agent_target`] reads: `(name, image, owner_id, writable_path,
-/// hitl_enabled, workload_kind, harness_id, max_session_mode)`.
+/// hitl_enabled, workload_kind, harness_id)`.
 type AnyTargetRow = (
     String,
     Option<String>,
@@ -236,7 +221,6 @@ type AnyTargetRow = (
     Option<String>,
     bool,
     String,
-    Option<String>,
     Option<String>,
 );
 
@@ -254,8 +238,7 @@ pub async fn load_agent_target(
     agent_id: Uuid,
 ) -> Result<Option<AgentTarget>, LoadTargetError> {
     let row: Option<AnyTargetRow> = sqlx::query_as(
-        "SELECT name, image, owner_id, writable_path, hitl_enabled, workload_kind, harness_id, \
-                max_session_mode \
+        "SELECT name, image, owner_id, writable_path, hitl_enabled, workload_kind, harness_id \
          FROM agents \
          WHERE id = $1 AND workload_kind IN ('acp_coding_agent', 'harness') \
            AND deleted_at IS NULL",
@@ -263,9 +246,7 @@ pub async fn load_agent_target(
     .bind(agent_id)
     .fetch_optional(db)
     .await?;
-    let Some((name, image, owner_id, writable_path, hitl_enabled, kind, harness_id, max_mode)) =
-        row
-    else {
+    let Some((name, image, owner_id, writable_path, hitl_enabled, kind, harness_id)) = row else {
         return Ok(None);
     };
     if kind == "harness" {
@@ -276,7 +257,6 @@ pub async fn load_agent_target(
             owner_id,
             harness_id,
             hitl_enabled,
-            max_session_mode: stored_ceiling(max_mode.as_deref(), agent_id),
         })));
     }
     let Some(image) = image else {
@@ -284,16 +264,6 @@ pub async fn load_agent_target(
     };
     coding_target(name, image, owner_id, writable_path, hitl_enabled)
         .map(|t| Some(AgentTarget::Coding(t)))
-}
-
-/// The cap stored on an agent. The column's CHECK constraint makes an unparseable value
-/// impossible, but if one ever appears the safe reading is the strictest mode, never "no cap".
-fn stored_ceiling(stored: Option<&str>, agent_id: Uuid) -> Option<SessionMode> {
-    let stored = stored?;
-    Some(stored.parse().unwrap_or_else(|_| {
-        tracing::error!(%agent_id, stored, "unreadable max_session_mode; treating it as plan");
-        SessionMode::Plan
-    }))
 }
 
 /// Build the exec-path target, rejecting an image no adapter can drive.
@@ -422,9 +392,7 @@ mod tests {
                 "-c",
                 "approval_policy=\"untrusted\"",
                 "-c",
-                "sandbox_mode=\"workspace-write\"",
-                "-c",
-                "web_search=\"disabled\""
+                "sandbox_mode=\"workspace-write\""
             ]
         );
         // OpenCode (nudged via env) and Claude Code (asks by default) are the
@@ -477,7 +445,6 @@ mod tests {
         assert_eq!(config["permission"]["edit"], "ask");
         assert_eq!(config["permission"]["bash"], "ask");
         assert_eq!(config["permission"]["webfetch"], "ask");
-        assert_eq!(config["permission"]["websearch"], "ask");
     }
 
     #[test]

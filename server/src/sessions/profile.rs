@@ -249,7 +249,7 @@ fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
     if inputs.hitl {
         config.insert(
             "permission".into(),
-            crate::coding::proxy::opencode_ask_permissions(),
+            serde_json::json!({ "edit": "ask", "bash": "ask", "webfetch": "ask" }),
         );
     }
     HarnessProfile {
@@ -398,7 +398,6 @@ mod tests {
         assert_eq!(config["permission"]["edit"], "ask");
         assert_eq!(config["permission"]["bash"], "ask");
         assert_eq!(config["permission"]["webfetch"], "ask");
-        assert_eq!(config["permission"]["websearch"], "ask");
         assert_eq!(config["model"], "openai-chat/gpt-4o");
     }
 

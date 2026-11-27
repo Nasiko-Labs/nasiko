@@ -113,9 +113,6 @@ pub enum SessionResolution {
         agent_id: Uuid,
         user_id: Uuid,
         flow_id: String,
-        /// The chat session the token was minted for; the gateway holds the session's calls to
-        /// its mode (TECH-2026-019 §6).
-        session_id: String,
     },
     /// Not a session token (the ngt_ gateway token, or anything else) — the
     /// caller should fall back to the deploy-time-token + traceparent path.
@@ -191,7 +188,6 @@ pub async fn session_identity(
                 agent_id,
                 user_id,
                 flow_id: attributed.flow_id,
-                session_id: claims.session_id.clone(),
             }
         }
         Ok(true) => SessionResolution::Deny(deny("session token revoked".into())),
