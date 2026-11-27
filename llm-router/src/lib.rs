@@ -101,17 +101,11 @@ pub struct LlmRouterCtx {
     /// through this — the DB trigger that used to do it returned NULL for any
     /// model missing from `model_pricing`, which booked 92.8% of calls at $0.
     pub pricing: Arc<PricingEngine>,
-    /// Which models of a gated provider (Together, Novita, Mistral, Fireworks) may be offered
-    /// and served: only those a trusted source prices. [`routing::price_gate::PgModelAdmission`]
-    /// in production, mode from `PRICE_GATE_MODE`.
-    pub price_gate: Arc<routing::price_gate::PriceGate>,
-    /// Router picks a provider refused, which routing passes over for
-    /// [`routing::refusals::REFUSAL_TTL`] in favour of the configured model.
-    pub refused_picks: Arc<routing::refusals::RefusedPicks>,
     pub body_permits: Arc<tokio::sync::Semaphore>,
     pub attachment_store: Arc<dyn AttachmentStore>,
     pub attachment_cache: Arc<AttachmentCache>,
     pub marker_signer: Option<Arc<MarkerSigner>>,
+
     /// Receives each priced call on the transaction of its `trace_usage` write.
     /// [`NoUsageLedger`] unless the host supplies its own.
     pub ledger: Arc<dyn UsageLedger>,
@@ -150,20 +144,12 @@ impl LlmRouterCtx {
             anthropic_api_base = %cfg.anthropic_api_base,
             gemini_api_base = %cfg.gemini_api_base,
             llm_gateway_base_url = %cfg.llm_gateway_base_url,
-            price_gate_mode = ?cfg.price_gate_mode,
             "llm-router: initializing with effective GatewayConfig"
         );
         let cache = Arc::new(ConfigCache::new(Duration::from_secs(
             cfg.llm_config_cache_ttl_secs,
         )));
-        let price_gate = Arc::new(routing::price_gate::PriceGate::new(
-            Arc::new(routing::price_gate::PgModelAdmission::new(
-                db.clone(),
-                Duration::from_secs(cfg.llm_config_cache_ttl_secs),
-            )),
-            cfg.price_gate_mode,
-        ));
-        let tier_registry = Arc::new(PgTierRegistry::new(db.clone(), price_gate.clone()));
+        let tier_registry = Arc::new(PgTierRegistry::new(db.clone()));
         tracing::info!(
             target: "nasiko::llm_router::startup",
             "llm-router: tier registry = PgTierRegistry (operator model_registry overrides, then live provider catalog ranked by price)"
@@ -195,8 +181,7 @@ impl LlmRouterCtx {
             salience_gate,
             classifier,
             pricing,
-            price_gate,
-            refused_picks: Arc::default(),
+
             body_permits,
             attachment_store: Arc::new(NoAttachmentStore),
             attachment_cache,

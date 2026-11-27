@@ -148,10 +148,6 @@ async fn responses_core_as(
         turn_ordinal: user_turn_ordinal(body.get("input")),
         is_tool_continuation: is_tool_continuation(body.get("input")),
         query,
-        needs_tools: body
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty()),
     };
     let mut routed = resolve_routed_request(
         ctx,
@@ -1208,7 +1204,7 @@ mod tests {
 
     #[async_trait]
     impl crate::routing::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: crate::routing::Tier, _: bool) -> Option<String> {
+        async fn model_for(&self, _: &str, _: crate::routing::Tier) -> Option<String> {
             None
         }
     }
@@ -1316,8 +1312,6 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
-            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
-            refused_picks: Arc::default(),
             body_permits: crate::handlers::auth_layer::body_permit_pool(256 * 1024 * 1024),
             attachment_store: Arc::new(crate::attachments::NoAttachmentStore),
             attachment_cache: Arc::new(crate::attachments::AttachmentCache::new(
@@ -1792,7 +1786,6 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
-            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
         };
@@ -2296,7 +2289,6 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
-            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
         };
@@ -2348,7 +2340,6 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
-            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
         };

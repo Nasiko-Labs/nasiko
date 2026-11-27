@@ -100,19 +100,6 @@ async fn embeddings_core(
         }
         resolved => resolved.map_err(|e| payer::allowance_error(e, retry_after))?,
     };
-    // The gate judges a model by prices drawn from the provider's own model list. An embedding
-    // model that list never names (Novita's `/models` holds chat models only) cannot be judged,
-    // so it is served, as the gate serves a provider it cannot judge; a failed read still judges.
-    if resolved.custom_endpoint.is_some()
-        && store
-            .lists_model(&resolved.provider, &resolved.model)
-            .await
-            .unwrap_or(true)
-    {
-        ctx.price_gate
-            .ensure(&resolved.provider, &resolved.model)
-            .await?;
-    }
 
     // Exactly one attempt. A failure here is the caller's answer — swapping in another
     // embedding model would return vectors in a different space, which is worse than an
@@ -209,12 +196,8 @@ mod tests {
     struct Store {
         config: Option<crate::resolver::LLMConfig>,
         org_embedding_default: Option<crate::resolver::OrgEmbeddingDefault>,
-        /// A registered custom provider: its label and base URL.
-        custom: Option<(String, String)>,
         /// The user the flow belongs to; `None` is unattributed.
         flow_user: Option<Uuid>,
-        /// Models the custom provider's own model list does not name.
-        unlisted: Vec<String>,
     }
 
     /// An agent configured for *chat* against Anthropic — which has no embeddings API at
@@ -277,23 +260,10 @@ mod tests {
         }
         async fn fetch_custom_provider(
             &self,
-            label: &str,
+            _: &str,
             _: Option<Uuid>,
         ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
-            Ok(self
-                .custom
-                .as_ref()
-                .filter(|(registered, _)| registered == label)
-                .map(|(_, base_url)| crate::resolver::CustomProvider {
-                    base_url: base_url.clone(),
-                    dialect: crate::providers::dialect::ProviderDialect::OpenAi,
-                    api_key: "provider-key".into(),
-                    default_model: None,
-                    public_only: false,
-                }))
-        }
-        async fn lists_model(&self, _: &str, model: &str) -> Result<bool, sqlx::Error> {
-            Ok(!self.unlisted.iter().any(|unlisted| unlisted == model))
+            Ok(None)
         }
         async fn fetch_org_embedding_default(
             &self,
@@ -324,8 +294,6 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
-            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
-            refused_picks: Arc::default(),
             body_permits: crate::handlers::auth_layer::body_permit_pool(256 * 1024 * 1024),
             attachment_store: Arc::new(crate::attachments::NoAttachmentStore),
             attachment_cache: Arc::new(crate::attachments::AttachmentCache::new(
@@ -602,124 +570,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, GatewayError::BadRequest(_)));
-    }
-    // ── the price gate ─────────────────────────────────────────────────────
-
-    use crate::routing::price_gate::{GateMode, PriceGate, StaticAdmission};
-
-    /// An agent whose embeddings go to the custom provider `together-demo`, at `base_url`.
-    fn together_store(model: &str, base_url: &str) -> Store {
-        Store {
-            config: Some(anthropic_chat_config(Some(("together-demo", model)))),
-            custom: Some(("together-demo".into(), base_url.into())),
-            ..Default::default()
-        }
-    }
-
-    fn gated(ctx: &mut LlmRouterCtx, admitted: &[&str]) {
-        ctx.price_gate = Arc::new(PriceGate::new(
-            Arc::new(StaticAdmission::admitting(admitted)),
-            GateMode::Enforce,
-        ));
-    }
-
-    #[tokio::test]
-    async fn an_embedding_model_without_a_trusted_price_is_refused_before_any_call() {
-        let mut upstream = mockito::Server::new_async().await;
-        let never_called = upstream
-            .mock("POST", "/embeddings")
-            .expect(0)
-            .create_async()
-            .await;
-        let mut ctx = ctx_with("http://unused".into());
-        gated(&mut ctx, &["priced-embed"]);
-        let token =
-            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
-
-        let err = embeddings_core(
-            &ctx,
-            &together_store("unpriced-embed", &upstream.url()),
-            &auth_headers(&token),
-            json!({ "input": "hi" }),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(
-            matches!(&err, GatewayError::BadRequest(text)
-            if text.contains("'unpriced-embed'") && text.contains("'together-demo'")),
-            "{err:?}"
-        );
-        never_called.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn an_embedding_model_the_providers_list_never_names_is_not_judged() {
-        // Novita's `/models` lists chat models only, so no trusted price can ever exist for its
-        // embedding models: the gate cannot judge them and must not refuse calls that work.
-        let (upstream, mock) = openai_embeddings_mock("baai/bge-m3").await;
-        let mut ctx = ctx_with("http://unused".into());
-        gated(&mut ctx, &["priced-chat-model"]);
-        let token =
-            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
-        let store = Store {
-            unlisted: vec!["baai/bge-m3".into()],
-            ..together_store("baai/bge-m3", &upstream.url())
-        };
-
-        let resp = embeddings_core(
-            &ctx,
-            &store,
-            &auth_headers(&token),
-            json!({ "input": "hi" }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(body_json(resp).await["model"], "baai/bge-m3");
-        mock.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn an_embedding_model_with_a_trusted_price_is_served() {
-        let (upstream, mock) = openai_embeddings_mock("priced-embed").await;
-        let mut ctx = ctx_with("http://unused".into());
-        gated(&mut ctx, &["priced-embed"]);
-        let token =
-            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
-
-        let resp = embeddings_core(
-            &ctx,
-            &together_store("priced-embed", &upstream.url()),
-            &auth_headers(&token),
-            json!({ "input": "hi" }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(body_json(resp).await["model"], "priced-embed");
-        mock.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn a_built_in_providers_embedding_model_never_consults_the_gate() {
-        let (upstream, mock) = openai_embeddings_mock("text-embedding-3-large").await;
-        let mut ctx = ctx_with(upstream.url());
-        gated(&mut ctx, &[]);
-        let token =
-            crate::auth::mint_agent_token(AGENT, OWNER, SECRET, 3600, Algorithm::HS256).unwrap();
-
-        let resp = embeddings_core(
-            &ctx,
-            &Store::default(),
-            &auth_headers(&token),
-            json!({ "model": "text-embedding-3-large", "input": "hello" }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(body_json(resp).await["model"], "text-embedding-3-large");
-        mock.assert_async().await;
     }
 
     #[tokio::test]
