@@ -37,6 +37,7 @@ pub mod current_time;
 pub mod dashboard_limit;
 pub mod embedding_change;
 pub mod error_reporting;
+pub mod evals;
 pub mod flow_sweeper;
 pub mod flows;
 pub mod github;
@@ -67,6 +68,7 @@ pub mod seed_mirror;
 pub mod seed_registry_ready;
 pub mod seed_workflows;
 pub mod serve;
+pub mod server_proof;
 pub mod sessions;
 pub mod settings;
 pub mod shutdown;
@@ -401,6 +403,7 @@ where
         .merge(coding_agent_onboarding::router())
         .merge(sessions::router())
         .merge(coding_agent_telemetry::router(state.clone()))
+        .merge(evals::router())
         .merge(maf::router(maf_run_limiter, maf_read_limiter))
         .merge(secrets::router())
         .merge(llm_configs::router())
@@ -596,8 +599,12 @@ where
         // from.
         .route("/api/{*rest}", any(api_not_found));
 
+    let proof_key = state.config.server_proof_key.clone();
     Router::new()
-        .route("/health", get(health))
+        .route(
+            "/health",
+            get(move |headers| server_proof::health(proof_key.clone(), headers)),
+        )
         .route("/ready", get(ready))
         .merge(observability::router())
         .merge(openapi::router())
@@ -848,10 +855,6 @@ fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String
     let decoded = String::from_utf8(decoded).ok()?;
     let (username, password) = decoded.split_once(':')?;
     Some((username.to_string(), password.to_string()))
-}
-
-async fn health() -> &'static str {
-    "ok"
 }
 
 /// Readiness, separate from `/health` (liveness): 503 once this replica is draining, so the load
