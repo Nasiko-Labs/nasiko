@@ -51,6 +51,8 @@ export const HARNESS_MOCK_VARIANTS = [
   'optimization-down',
   'flows-empty',
   'flows-absent',
+  'evals-absent',
+  'evals-github-off',
   'hub-not-visible',
   'hub-gate-error',
   'hub-deleted',

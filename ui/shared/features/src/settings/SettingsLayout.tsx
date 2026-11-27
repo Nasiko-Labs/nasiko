@@ -14,8 +14,7 @@
  * in Workspace, after those sections, and shows the group to a member too. This is the sidebar's Organization → Settings.
  * With `account`, the same layout holds the account's own settings (the account menu's Settings): Appearance
  * (`/account/appearance`; the lab's, this browser's mode and theme) and Password (`/account/password`; Change
- * password), then a layer's `personalSettingsLinks` rows with `group: 'account'` (EE: Devices). Optimization moved to
- * /optimization (plans/feat-optimization-page.md P2).
+ * password). Optimization moved to /optimization (plans/feat-optimization-page.md P2).
  */
 import { skipToken, useQueries, useQuery, type UseQueryOptions } from '@tanstack/react-query'
 import { Link, useRouterState } from '@tanstack/react-router'
@@ -48,6 +47,7 @@ interface Row {
   // core's — same widening `LayerNavItem` uses for the app sidebar (edition.ts).
   to: string
   section?: string
+  reloadDocument?: boolean
 }
 
 /** `rows` with each layer section inserted after the row it names (or appended). */
@@ -87,10 +87,10 @@ export function SettingsLayout({
   const links = personalSettingsLinks.filter((l, i) => !l.available || linkChecks[i]?.data === true)
   // Every user's own, like Secrets — never gated by `admin` (personalSettingsLinks is a plain nav link to the layer's
   // own route, not a `/settings?section=` page).
-  const linkRows = (g: 'workspace' | 'security' | 'account') =>
+  const linkRows = (g: 'workspace' | 'security') =>
     links
       .filter((l) => (l.group ?? 'security') === g)
-      .map((l): Row => ({ key: l.key, label: l.label, to: l.to }))
+      .map((l): Row => ({ key: l.key, label: l.label, to: l.to, reloadDocument: l.reloadDocument }))
   // A layer's section with its own `available` check is listed once that answers true (EE: Memory recall, absent
   // while memory is off). Asked only for an admin, who alone sees the sections.
   const sectionChecks = useQueries({
@@ -139,8 +139,6 @@ export function SettingsLayout({
           rows: [
             { key: 'appearance', label: copy.appearance.label, to: '/account/appearance' },
             { key: 'password', label: copy.password.label, to: '/account/password' },
-            // A layer's own account pages (EE: Devices), before the read-only shortcuts list.
-            ...linkRows('account'),
             { key: 'shortcuts', label: copy.shortcuts.label, to: '/account/shortcuts' },
           ],
         },
@@ -172,6 +170,7 @@ export function SettingsLayout({
     search: r.to === '/settings' ? { section: r.section } : undefined,
     // Sections of the workspace page replace each other; a move between pages is pushed.
     replace: r.to === '/settings' && !onSubPage,
+    reloadDocument: r.reloadDocument,
     'aria-current': current === r.key ? ('page' as const) : undefined,
   })
   const nav = (framed = false, onNavigate?: () => void) => (
@@ -243,6 +242,7 @@ interface NavProps {
     to: Row['to']
     search: { section?: string } | undefined
     replace: boolean
+    reloadDocument: boolean | undefined
     'aria-current': 'page' | undefined
   }
   /** Closes the sheet after a pick. */

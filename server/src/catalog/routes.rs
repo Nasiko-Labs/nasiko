@@ -14,7 +14,6 @@ use uuid::Uuid;
 use nasiko_runtime::ContainerId;
 
 use crate::auth::Claims;
-use crate::sessions::delete::AgentSessions;
 use crate::state::AppState;
 
 use super::models::{Agent, AgentSummary, AgentVersion, CreateAgent, UpdateAgent};
@@ -53,17 +52,20 @@ pub(crate) struct RegisterCodingAgentResponse {
     created: bool,
 }
 
-fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
     match integration_id {
         "claude" => Some(("claude-code", "Claude Code")),
         "opencode" => Some(("opencode", "OpenCode")),
         "codex" => Some(("codex", "Codex")),
         "cursor" => Some(("cursor", "Cursor")),
+        // The replay-eval runner's own identity: its calls may carry an attempt tag
+        // (`x-nasiko-eval-attempt`), which the router keeps for this integration only.
+        "eval" => Some(("nasiko-eval", "Nasiko Eval")),
         _ => None,
     }
 }
 
-fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
+pub(crate) fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
     let mut normalized = String::new();
     let mut pending_separator = false;
     for character in username.chars().flat_map(char::to_lowercase) {
@@ -782,14 +784,6 @@ pub(crate) struct AgentDetailResponse {
     /// so the UI shows the choice unavailable instead of offering one that has no effect.
     #[serde(rename = "resident_available")]
     resident_available: bool,
-    /// What runs the agent: `agent`, `mcp_connector`, `acp_coding_agent` or `harness` (a user's own
-    /// harness agent, which runs their coding sessions and is never shared).
-    #[serde(rename = "workload_kind")]
-    workload_kind: String,
-    /// A harness agent's harness: an id from `GET /api/harnesses`, what `POST /api/sessions`
-    /// takes. `None` for every other agent.
-    #[serde(rename = "harness_id")]
-    harness_id: Option<String>,
     /// Whether this agent's card reads as code work, and so should be offered minimal-code
     /// mode at all. Served rather than re-derived in the browser: the settings page used to
     /// run its own `/code/i` over the skills, mirroring a Postgres `ILIKE '%code%'` in the
@@ -935,8 +929,6 @@ pub(crate) async fn get_one(
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
         resident_available: state.agent_scaling.honours_resident_policy(),
-        workload_kind: agent.workload_kind.clone(),
-        harness_id: agent.harness_id.clone(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),
         metadata: agent.metadata.0.clone(),
         status: agent.status.clone(),
@@ -1385,9 +1377,7 @@ pub enum DeleteAgentOutcome {
     Deleted(DeletedAgent),
     Forbidden,
     NotFound,
-    /// A harness agent one of whose sessions a turn is using.
-    Busy,
-    Error(anyhow::Error),
+    Error(sqlx::Error),
 }
 
 pub async fn delete_agent(
@@ -1403,16 +1393,6 @@ pub async fn delete_agent(
     };
     if !crate::acl::can_manage_agent(state, &claims, agent_id).await {
         return DeleteAgentOutcome::Forbidden;
-    }
-    // A harness agent goes with its sessions, and only its owner deletes it, superusers included:
-    // its sessions are the owner's conversations. The user's next session of that harness creates
-    // a new one.
-    match crate::sessions::delete::delete_sessions_of_harness_agent(state, user_id, agent_id).await
-    {
-        Ok(AgentSessions::NotHarness | AgentSessions::Deleted) => {}
-        Ok(AgentSessions::NotOwner) => return DeleteAgentOutcome::Forbidden,
-        Ok(AgentSessions::Busy) => return DeleteAgentOutcome::Busy,
-        Err(e) => return DeleteAgentOutcome::Error(e),
     }
 
     // Claim the delete up front: one statement is both the existence check and
@@ -1446,7 +1426,7 @@ pub async fn delete_agent(
     {
         Ok(Some(n)) => n,
         Ok(None) => return DeleteAgentOutcome::NotFound,
-        Err(e) => return DeleteAgentOutcome::Error(e.into()),
+        Err(e) => return DeleteAgentOutcome::Error(e),
     };
 
     // Tombstone the agent's credentials - a destroyed agent's leaked env must not
@@ -1547,7 +1527,7 @@ pub async fn delete_agent(
 }
 
 /// Delete an agent and tear down its running containers (best-effort).
-/// Owner-or-superuser only; a harness agent owner-only, with all its sessions.
+/// Owner-or-superuser only.
 #[utoipa::path(
     delete,
     path = "/api/agents/{id}",
@@ -1557,9 +1537,8 @@ pub async fn delete_agent(
     ),
     responses(
         (status = 200, description = "Deleted", body = DeletedAgent),
-        (status = 403, description = "Caller cannot manage this agent (a harness agent: not its owner)"),
+        (status = 403, description = "Caller cannot manage this agent"),
         (status = 404, description = "No agent with this id"),
-        (status = 409, description = "A harness agent one of whose sessions a turn is using (`session_busy`)"),
     ),
 )]
 pub(crate) async fn delete(
@@ -1576,14 +1555,6 @@ pub(crate) async fn delete(
         DeleteAgentOutcome::Deleted(deleted) => (StatusCode::OK, Json(deleted)).into_response(),
         DeleteAgentOutcome::Forbidden => StatusCode::FORBIDDEN.into_response(),
         DeleteAgentOutcome::NotFound => StatusCode::NOT_FOUND.into_response(),
-        DeleteAgentOutcome::Busy => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "a turn is running in one of this agent's sessions; stop it first",
-                "code": "session_busy",
-            })),
-        )
-            .into_response(),
         DeleteAgentOutcome::Error(e) => {
             tracing::error!(%e, %id, "delete agent: claim soft delete");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
