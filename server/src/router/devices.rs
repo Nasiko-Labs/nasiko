@@ -309,8 +309,10 @@ async fn pair_preview(
         )
             .into_response();
     }
-    let row: Option<PairingRow> = match sqlx::query_as(
-        "SELECT id, device_draft, confirmed_user, device_id, expires_at
+    // (draft, confirmed by, expires, requested)
+    type Preview = (Value, Option<Uuid>, DateTime<Utc>, DateTime<Utc>);
+    let row: Option<Preview> = match sqlx::query_as(
+        "SELECT device_draft, confirmed_user, expires_at, created_at
            FROM device_pairings WHERE code_hash = $1",
     )
     .bind(code_hash(&req.code))
@@ -320,25 +322,29 @@ async fn pair_preview(
         Ok(r) => r,
         Err(e) => return internal_error("pair_preview: lookup", e),
     };
-    let Some(row) = row else {
+    let Some((device_draft, confirmed_user, expires_at, requested_at)) = row else {
         return (StatusCode::NOT_FOUND, "no pairing with that code").into_response();
     };
-    let remaining = row.expires_at - Utc::now();
+    let remaining = expires_at - Utc::now();
     if remaining <= chrono::Duration::zero() {
         return (StatusCode::GONE, "pairing expired").into_response();
     }
-    if row.confirmed_user.is_some() {
+    if confirmed_user.is_some() {
         return (StatusCode::CONFLICT, "this code was already confirmed").into_response();
     }
-    let draft: DeviceDraft = match serde_json::from_value(row.device_draft) {
+    let draft: DeviceDraft = match serde_json::from_value(device_draft) {
         Ok(d) => d,
         Err(e) => return internal_error("pair_preview: draft", e),
     };
+    // Everything about the phone here is the phone's own claim; `requested_at`
+    // is the one fact the server adds, so a person can tell a code they just
+    // asked for from one somebody sent them.
     Json(json!({
         "name": draft.name,
         "platform": draft.platform,
         "biometrics_enrolled": draft.biometrics_enrolled,
         "expires_in": remaining.num_seconds(),
+        "requested_at": requested_at.to_rfc3339(),
     }))
     .into_response()
 }

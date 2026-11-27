@@ -239,6 +239,11 @@ async fn a_code_can_be_previewed_before_it_is_confirmed() {
     assert_eq!(seen["platform"], "android");
     assert_eq!(seen["biometrics_enrolled"], true);
     assert!(seen["expires_in"].as_i64().unwrap() > 0);
+    // The one fact the server adds to the phone's own claims: when the code was asked for.
+    let requested =
+        chrono::DateTime::parse_from_rfc3339(seen["requested_at"].as_str().unwrap()).unwrap();
+    let age = chrono::Utc::now() - requested.with_timezone(&chrono::Utc);
+    assert!(age.num_seconds().abs() < 60);
 
     // Looking changed nothing: the phone is still waiting, and the user has no device.
     let poll = server

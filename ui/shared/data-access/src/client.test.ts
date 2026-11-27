@@ -177,4 +177,19 @@ describe('the API base', () => {
       'https://acme.app.nasiko.com/api/chat/files/f/download',
     )
   })
+
+  it('sends no cookie to another origin for an edition that signs in with a token', async () => {
+    const sent: (RequestCredentials | undefined)[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+      sent.push(init?.credentials)
+      return Promise.resolve(new Response('{}'))
+    })
+    setApiBase('https://runtime.example.com', { cookies: false })
+    await apiFetch('/api/devices')
+    await fetchApi('/api/hitl/stream')
+    // The next edition to set a base without the option gets the default back.
+    setApiBase('https://acme.app.nasiko.com')
+    await apiFetch('/api/me')
+    expect(sent).toEqual(['omit', 'omit', 'include'])
+  })
 })
