@@ -52,20 +52,17 @@ pub(crate) struct RegisterCodingAgentResponse {
     created: bool,
 }
 
-pub(crate) fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
+fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
     match integration_id {
         "claude" => Some(("claude-code", "Claude Code")),
         "opencode" => Some(("opencode", "OpenCode")),
         "codex" => Some(("codex", "Codex")),
         "cursor" => Some(("cursor", "Cursor")),
-        // The replay-eval runner's own identity: its calls may carry an attempt tag
-        // (`x-nasiko-eval-attempt`), which the router keeps for this integration only.
-        "eval" => Some(("nasiko-eval", "Nasiko Eval")),
         _ => None,
     }
 }
 
-pub(crate) fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
+fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
     let mut normalized = String::new();
     let mut pending_separator = false;
     for character in username.chars().flat_map(char::to_lowercase) {
