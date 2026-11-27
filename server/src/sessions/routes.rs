@@ -699,6 +699,8 @@ async fn get_tool_diff(
     if truncated && let Some(last) = files.last_mut() {
         last.truncated = Some(true);
     }
+    // The workspace holds the real text; what leaves the server is masked.
+    let files = crate::coding::args::mask_files(&files);
     Ok(Json(json!({ "data": { "tool_id": tool_id, "files": files } })).into_response())
 }
 

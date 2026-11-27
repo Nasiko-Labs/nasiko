@@ -199,8 +199,44 @@ turn ends (it completes, reaches `AGENT_CALL_TIMEOUT_SECS`, is cancelled, or los
 approvals it asked that nobody answered are closed. An answer given after that does not resume the
 work; send a new message.
 
+A person answers an approval with `POST /api/hitl/{id}/resolve` (`decision`, and optionally `scope`
+and `note`). Every answer is for that one call: the pending `approval` event's `scopes` is `["once"]`,
+and the agent is answered with its one-time option whatever the person chose (the agent's own
+standing options are never offered; see [session modes](#session-modes)). A coding approval takes `scope: "session"` as an
+alias of `once`, which older clients send: it is recorded as `once`, so the settled `approval`
+event reports `once`, and no standing grant is stored. Any other scope, `turn` included, is `400`.
+
 Only users drive harness sessions. An agent calling through the proxy cannot start a turn on one
 (the request is refused with a JSON-RPC invalid-request error).
+
+### Masking secrets
+
+What a session sends to clients and stores is a masked copy. These carry no secret that the masking
+recognizes: a tool call's output (text blocks, embedded text resources, raw output), a terminal's command,
+working directory and output, a tool call's title (for Codex the title of a command is the command line),
+the text of a diff (its hunk lines and its whole old and new text, in a call's `args`, in the applied-change
+block, in the "Changes" panel and in `GET /api/sessions/{id}/tools/{tool_id}/diff`), and the approval question
+(its tool call, its `action`, the names of its options, and the `tool_name` stored with it). Masking changes
+only the copy that leaves the server. It never touches what is written to the workspace, what the agent
+receives or is answered with, or the hashes a diff is checked against. A masked diff keeps its structure: the
+same lines, counts, line numbers and `exact`, with only the text of a line replaced.
+
+A secret is found by name and by value, and replaced by `••••`:
+
+- **By name:** a JSON field, a flag (`--token x`) or a variable (`API_KEY=x`) whose name has `token`, `secret`,
+  `password`, `credential`, `authorization`, `api_key`, … as a whole word. `issue_key` and `monkey` are not
+  secret. In free text a plural alone (`max_tokens=4096`) is a count, not a secret.
+- **By value:** `sk-…` keys (OpenAI, Anthropic), GitHub, Slack, AWS and Google API keys, a Nasiko gateway
+  credential, a JWT, the credential of an `Authorization: Basic` or `Bearer` header and a bare
+  `Basic <base64>`, the password of `scheme://user:password@host` and of `-u user:password` /
+  `--user user:password` on curl, wget and httpie (the user stays), and PEM private keys (every line of the key
+  is masked, so a diff keeps its line count).
+
+Masking is best-effort, not a guarantee. It finds the forms above and nothing else: a password written
+`password: x`, a key of a provider not listed, or a secret in a sentence is sent as written. A key still
+arriving in a terminal's streamed output is shown as far as it has come until enough of it is there to be
+recognized; the block is then sent again, masked. The agent's reply and thought text are not masked, and neither
+is the reply stored in the session's history.
 
 ### Tasks
 
