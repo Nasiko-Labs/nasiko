@@ -121,8 +121,9 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// The task's test scope: the Cargo packages ([`spec::task_test_scope`]) or Go package directories
-/// ([`spec::go_task_scope`]) owning the files the fix and its tests change; `None` when none does.
+/// The task's test scope: the Cargo packages ([`spec::task_test_scope`]), Go package directories
+/// ([`spec::go_task_scope`]) or Python test directories owning the files the fix and its tests
+/// change; `None` when none does.
 async fn test_scope(
     forge: &Forge,
     task: &TaskInstance,

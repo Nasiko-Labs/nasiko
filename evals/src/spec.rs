@@ -130,7 +130,7 @@ fn has_python_markers(root_files: &[String]) -> bool {
 
 fn python_spec(repo: &str, toolchain: Option<&str>) -> EnvSpec {
     let collect = "python -m pytest";
-    let common = "--rootdir=. -o addopts= -p no:cacheprovider --continue-on-collection-errors {scope}";
+    let common = "--rootdir=. -o addopts= -o log_cli=false -p no:cacheprovider --continue-on-collection-errors {scope}";
     let sh = |s: &str| s.to_string();
     EnvSpec {
         repo: repo.to_string(),
@@ -141,7 +141,7 @@ fn python_spec(repo: &str, toolchain: Option<&str>) -> EnvSpec {
             .unwrap_or_else(|| DEFAULT_PYTHON_IMAGE.to_string()),
         system_packages: vec![],
         setup: vec![
-            sh("printf '%s\\n' '*.egg-info/' 'build/' '.eggs/' '__pycache__/' '.pytest_cache/' '.hypothesis/' '.coverage' >> .git/info/exclude"),
+            sh("printf '%s\\n' '*.egg-info/' '/build/' '/.eggs/' '__pycache__/' '.pytest_cache/' '.hypothesis/' '.coverage' >> .git/info/exclude"),
             sh("python -m pip install -U pip || true"),
             sh("python -m pip install pytest || true"),
             sh("for f in *requirements*.txt requirements/*.txt tests/requirements*.txt; do [ -f \"$f\" ] && python -m pip install -r \"$f\" || true; done"),
@@ -150,7 +150,7 @@ fn python_spec(repo: &str, toolchain: Option<&str>) -> EnvSpec {
             sh("git add -A && git -c user.name=eval -c user.email=eval@nasiko.local commit -q --amend --no-edit"),
         ],
         build_cmd: format!("{collect} --collect-only -q {common} || [ $? -le 5 ]"),
-        test_cmd: format!("timeout -s INT -k 30s 25m {collect} -v -rfE --color=no {common}"),
+        test_cmd: format!("timeout -s INT -k 30s {{timeout}} {collect} -v -rfE --color=no {common}"),
         test_paths: vec![
             "**/tests/**".into(),
             "**/test_*.py".into(),
@@ -691,6 +691,15 @@ mod tests {
     }
 
     #[test]
+    fn python_test_timeout_follows_the_spec_timeout() {
+        let mut spec = propose("o/r", &["pyproject.toml".into()], None).unwrap();
+        let scope = ["tests".to_string()];
+        assert!(test_command(&spec, &scope).starts_with("timeout -s INT -k 30s 1620s python -m pytest"));
+        spec.timeout_secs = 600;
+        assert!(test_command(&spec, &scope).starts_with("timeout -s INT -k 30s 540s python -m pytest"));
+    }
+
+    #[test]
     fn rust_test_command_is_unchanged() {
         let spec = propose("o/r", &["Cargo.toml".into()], None).unwrap();
         let scope = ["-p".to_string(), "x".to_string()];
@@ -846,10 +855,11 @@ mod tests {
         assert_eq!(s.setup.len(), 7);
         assert!(s.setup.last().unwrap().contains("commit -q --amend --no-edit"));
         for cmd in [&s.build_cmd, &s.test_cmd] {
-            assert!(cmd.contains("--rootdir=.") && cmd.contains("-o addopts=") && cmd.contains("{scope}"));
+            assert!(cmd.contains("--rootdir=.") && cmd.contains("-o addopts= -o log_cli=false") && cmd.contains("{scope}"));
             assert!(cmd.contains("-p no:cacheprovider") && cmd.contains("--continue-on-collection-errors"));
         }
-        assert!(s.test_cmd.starts_with("timeout -s INT -k 30s 25m python -m pytest -v -rfE --color=no"));
+        assert!(s.test_cmd.starts_with("timeout -s INT -k 30s {timeout} python -m pytest -v -rfE --color=no"));
+        assert!(s.setup[0].contains("'/build/' '/.eggs/'"));
         assert!(s.build_cmd.contains("--collect-only") && s.build_cmd.ends_with("|| [ $? -le 5 ]"));
         assert_eq!(serde_json::to_string(&Language::Python).unwrap(), "\"python\"");
     }
