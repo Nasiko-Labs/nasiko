@@ -177,6 +177,74 @@ pub fn mcnemar_exact(candidate_only: u32, control_only: u32) -> f64 {
     (2.0 * tail).min(1.0)
 }
 
+/// One-sided 95% normal quantile.
+pub const Z_ONE_SIDED_95: f64 = 1.644854;
+/// Normal quantile for 80% power.
+pub const Z_POWER_80: f64 = 0.841621;
+/// The chance of a wrong SWITCH or KEEP the task floors allow.
+pub const ERROR_LEVEL: f64 = 0.05;
+
+/// What to do about a candidate model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchVerdict {
+    Switch,
+    Keep,
+    Inconclusive,
+}
+
+/// A non-inferiority verdict on the paired difference, with its one-sided 95% bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwitchDecision {
+    pub verdict: SwitchVerdict,
+    pub margin: f64,
+    pub lower_bound: f64,
+    pub upper_bound: f64,
+    pub tasks: u32,
+    pub tasks_needed: u32,
+}
+
+/// Tasks a one-sided 5% test with 80% power needs to show the difference is above `−margin`.
+pub fn tasks_for_non_inferiority(sd_diff: f64, margin: f64) -> u32 {
+    (((Z_ONE_SIDED_95 + Z_POWER_80) * sd_diff / margin).powi(2)).ceil() as u32
+}
+
+/// SWITCH when the candidate is at most `margin` worse with 95% confidence, KEEP when it is
+/// surely more than `margin` worse, otherwise INCONCLUSIVE. Both verdicts need a minimum number
+/// of tasks: agreement on a few tasks proves little.
+pub fn switch_decision(paired: &PairedComparison, margin: f64) -> SwitchDecision {
+    let n = paired.tasks;
+    let half = if n == 0 {
+        0.0
+    } else {
+        Z_ONE_SIDED_95 * paired.sd_diff / f64::from(n).sqrt()
+    };
+    let lower_bound = paired.mean_diff - half;
+    let upper_bound = paired.mean_diff + half;
+    let n_switch = tasks_to_rule_out(1.0 - margin);
+    let n_keep = tasks_to_rule_out((1.0 + margin) / 2.0);
+    let verdict = if n >= n_switch && lower_bound > -margin {
+        SwitchVerdict::Switch
+    } else if n >= n_keep && upper_bound < -margin {
+        SwitchVerdict::Keep
+    } else {
+        SwitchVerdict::Inconclusive
+    };
+    SwitchDecision {
+        verdict,
+        margin,
+        lower_bound,
+        upper_bound,
+        tasks: n,
+        tasks_needed: n_switch.max(tasks_for_non_inferiority(paired.sd_diff, margin)),
+    }
+}
+
+/// The fewest straight outcomes, each with chance `p`, whose joint chance is at most 5%.
+fn tasks_to_rule_out(p: f64) -> u32 {
+    (ERROR_LEVEL.ln() / p.ln()).ceil() as u32
+}
+
 /// Bootstrap rounds for the 95% ranges.
 pub const BOOTSTRAP_ROUNDS: u32 = 1000;
 /// Fixed seed, so the same records always give the same report.
@@ -392,6 +460,57 @@ mod tests {
             ratio_of_sums_range(&[(1.0, 0.0), (2.0, 0.0), (3.0, 0.0)]),
             None
         );
+    }
+
+    #[test]
+    fn tasks_for_non_inferiority_known_answer() {
+        assert_eq!(tasks_for_non_inferiority(0.3078, 0.10), 59);
+        assert_eq!(tasks_for_non_inferiority(0.0, 0.10), 0);
+    }
+
+    fn decide(
+        both: usize,
+        candidate_only: usize,
+        control_only: usize,
+        neither: usize,
+    ) -> SwitchDecision {
+        switch_decision(
+            &paired(&one_attempt_pairs(
+                both,
+                candidate_only,
+                control_only,
+                neither,
+            )),
+            0.10,
+        )
+    }
+
+    #[test]
+    fn switch_decisions() {
+        let example = decide(10, 0, 2, 8);
+        assert_eq!(example.verdict, SwitchVerdict::Inconclusive);
+        assert!(
+            close(example.lower_bound, -0.2132) && close(example.upper_bound, 0.0132),
+            "{example:?}"
+        );
+        assert_eq!((example.tasks, example.tasks_needed), (20, 59));
+
+        let good = decide(30, 2, 1, 7);
+        assert_eq!(good.verdict, SwitchVerdict::Switch);
+        assert!(close(good.lower_bound, -0.0468), "{good:?}");
+
+        let bad = decide(11, 0, 9, 0);
+        assert_eq!(bad.verdict, SwitchVerdict::Keep);
+        assert!(close(bad.upper_bound, -0.2623), "{bad:?}");
+
+        let few = decide(5, 0, 0, 0);
+        assert_eq!(few.verdict, SwitchVerdict::Inconclusive);
+        assert_eq!(few.tasks_needed, 29);
+
+        assert_eq!(decide(28, 0, 0, 0).verdict, SwitchVerdict::Inconclusive);
+        assert_eq!(decide(29, 0, 0, 0).verdict, SwitchVerdict::Switch);
+        assert_eq!(decide(0, 0, 5, 0).verdict, SwitchVerdict::Inconclusive);
+        assert_eq!(decide(0, 0, 6, 0).verdict, SwitchVerdict::Keep);
     }
 
     #[test]
