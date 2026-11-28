@@ -284,9 +284,17 @@ pub fn run(args: &run::RunArgs) -> Result<()> {
     nasiko_utils::term::print_success(&format!("Run {} finished.", info.run_id));
     println!(
         "{}",
-        report::render(&store, &info.run_id, report::Format::Text)?
+        report::render(&store, &info.run_id, &text_report())?.text
     );
     Ok(())
+}
+
+/// The plain-text report at the default margin, printed after `run` and `costs`.
+fn text_report() -> report::ReportOptions {
+    report::ReportOptions {
+        format: report::Format::Text,
+        margin: report::DEFAULT_MARGIN,
+    }
 }
 
 /// `nasiko eval report`.
@@ -295,7 +303,11 @@ pub fn report_run(run_id: &str, format: report::Format) -> Result<()> {
     if !report::run_exists(&store, run_id) {
         anyhow::bail!("no run {run_id} under {}", store.layout().root().display());
     }
-    println!("{}", report::render(&store, run_id, format)?);
+    let options = report::ReportOptions {
+        format,
+        margin: report::DEFAULT_MARGIN,
+    };
+    println!("{}", report::render(&store, run_id, &options)?.text);
     Ok(())
 }
 
@@ -304,6 +316,6 @@ pub fn costs(run_id: &str) -> Result<()> {
     let store = open_store();
     let router = router::RouterClient::from_login()?;
     run::attach_costs(&store, &router, &store.layout().run_dir(run_id), run_id)?;
-    println!("{}", report::render(&store, run_id, report::Format::Text)?);
+    println!("{}", report::render(&store, run_id, &text_report())?.text);
     Ok(())
 }
