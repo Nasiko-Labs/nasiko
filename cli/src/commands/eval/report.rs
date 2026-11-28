@@ -192,6 +192,7 @@ fn markdown(
     s.push_str(&verdict_lines(summaries, decisions, control, margin));
     s.push_str(&headlines(summaries, control, &dataset));
     s.push_str(&how_sure(data, summaries, control));
+    s.push_str(&setups_table(info, summaries));
     s.push_str(&results_table(info, summaries));
     s.push_str(&by_difficulty(summaries));
     s.push_str(&failures(summaries));
@@ -370,6 +371,87 @@ fn advice(m: &ModelSummary) -> String {
         ));
     }
     s
+}
+
+/// One row per phase of each setup: what was asked, what the router sent, cost and its share,
+/// output tokens per call and the serving models. Absent when no record carries a setup.
+fn setups_table(info: &RunInfo, summaries: &[ModelSummary]) -> String {
+    if summaries.iter().all(|m| m.phases.is_empty()) {
+        return String::new();
+    }
+    let mut s = String::from(
+        "## Setups\n\n| Setup | Phase | Model | Asked | Sent (router) | Cost (US$) | Share | Out tok/call | Served by |\n|---|---|---|---|---|---|---|---|---|\n",
+    );
+    for m in summaries {
+        for p in &m.phases {
+            let asked = if p.params.is_empty() {
+                dash()
+            } else {
+                p.params.clone()
+            };
+            let sent = p
+                .params_sent
+                .as_ref()
+                .map(flatten_sent)
+                .filter(|keys| !keys.is_empty())
+                .unwrap_or_else(dash);
+            let per_call = if p.calls == 0 {
+                dash()
+            } else {
+                (p.output_tokens / u64::from(p.calls)).to_string()
+            };
+            let mismatch = if p.mismatched_attempts > 0 {
+                format!(
+                    " ({} attempts served by another model)",
+                    p.mismatched_attempts
+                )
+            } else {
+                String::new()
+            };
+            s.push_str(&format!(
+                "| {}{} | {} | {} | {asked} | {sent} | {:.4} | {} | {per_call} | {}{mismatch} |\n",
+                m.model,
+                label_suffix(info, m),
+                p.phase.name(),
+                p.model,
+                p.cost_usd,
+                pct(p.cost_share),
+                p.served_by.join(", "),
+            ));
+        }
+    }
+    s.push_str("\nRanges above are per comparison and are not adjusted for the number of setups compared.\n");
+    s.push_str("Reasoning-token counts are not available from the router; output tokens per call are the evidence that effort took effect.\n\n");
+    s
+}
+
+/// `{"provider":{"require_parameters":true},"reasoning":{"effort":"low"}}` →
+/// `reasoning.effort=low, provider.require_parameters`.
+fn flatten_sent(sent: &serde_json::Value) -> String {
+    fn walk(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                // The parameters first, the router's own `provider` constraint last.
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort_by_key(|k| (k.as_str() == "provider", k.as_str()));
+                for key in keys {
+                    let inner = &map[key];
+                    let path = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    walk(&path, inner, out);
+                }
+            }
+            serde_json::Value::Bool(true) => out.push(prefix.to_string()),
+            serde_json::Value::String(text) => out.push(format!("{prefix}={text}")),
+            other => out.push(format!("{prefix}={other}")),
+        }
+    }
+    let mut out = Vec::new();
+    walk("", sent, &mut out);
+    out.join(", ")
 }
 
 /// `Tasks: 20. Attempts: 40 (2 per task). Control: claude.`
@@ -973,6 +1055,116 @@ mod tests {
         );
         let unknown = gate(&two, Some("claude"));
         assert!(unknown.is_err() && exit_status_of(unknown).is_none());
+    }
+
+    mod setups {
+        use super::super::*;
+        use super::{info, record};
+        use nasiko_evals::report::{AttemptSetup, PhaseRecord};
+        use nasiko_evals::setup::{Params, Phase};
+
+        fn phase(phase: Phase, model: &str, cost: f64, served_by: &[&str]) -> PhaseRecord {
+            PhaseRecord {
+                phase,
+                model: model.into(),
+                model_id: format!("id/{model}"),
+                params: Params::default(),
+                params_sent: None,
+                exit: None,
+                wall_secs: 1,
+                calls: 2,
+                usage: Some(nasiko_evals::TokenUsage {
+                    output: 500,
+                    ..Default::default()
+                }),
+                cost_usd: Some(cost),
+                served_by: served_by.iter().map(|s| s.to_string()).collect(),
+            }
+        }
+
+        fn with(mut r: AttemptRecord, phases: Vec<PhaseRecord>) -> AttemptRecord {
+            r.setup = Some(AttemptSetup {
+                phases,
+                failed_phase: None,
+            });
+            r
+        }
+
+        fn markdown(records: Vec<AttemptRecord>) -> String {
+            let data = RunData {
+                info: info(Some("sonnet")),
+                records,
+                history: Ok(History::default()),
+                run_tasks: Ok(Vec::new()),
+            };
+            document(
+                &data,
+                &ReportOptions {
+                    format: Format::Markdown,
+                    margin: DEFAULT_MARGIN,
+                },
+            )
+            .text
+        }
+
+        #[test]
+        fn the_setups_table_lists_every_phase() {
+            let mut low = phase(Phase::Build, "sonnet", 0.2, &["id/sonnet"]);
+            low.params = Params::parse("effort=low").expect("params");
+            low.params_sent = Some(serde_json::json!({
+                "reasoning": {"effort": "low"}, "provider": {"require_parameters": true}
+            }));
+            let text = markdown(vec![
+                with(
+                    record("t1", "sonnet", 1, true, 1.0),
+                    vec![phase(Phase::Build, "sonnet", 1.0, &["id/sonnet"])],
+                ),
+                with(record("t1", "sonnet@effort=low", 1, true, 0.2), vec![low]),
+                with(
+                    record("t1", "tandem", 1, true, 0.4),
+                    vec![
+                        phase(Phase::Plan, "opus", 0.30, &["id/opus"]),
+                        phase(Phase::Build, "haiku", 0.10, &["id/haiku", "id/other"]),
+                    ],
+                ),
+            ]);
+            let start = text.find("## Setups").expect("setups section");
+            assert!(text.find("## How sure are we?").expect("how sure") < start);
+            let section = &text[start..];
+            let rows: Vec<&str> = section
+                .lines()
+                .filter(|l| l.starts_with("| ") && !l.starts_with("| Setup"))
+                .take(4)
+                .collect();
+            assert_eq!(rows.len(), 4, "{section}");
+            assert!(rows[0].starts_with("| sonnet (control) | build | sonnet | — | — | 1.0000 | 100% | 250 | id/sonnet |"), "{}", rows[0]);
+            assert!(
+                rows[1].contains(
+                    "| effort=low | reasoning.effort=low, provider.require_parameters | 0.2000 |"
+                ),
+                "{}",
+                rows[1]
+            );
+            assert!(
+                rows[2].starts_with("| tandem | plan | opus |") && rows[2].contains("| 75% |"),
+                "{}",
+                rows[2]
+            );
+            assert!(rows[3].contains("| 25% |"), "{}", rows[3]);
+            assert!(
+                rows[3].ends_with("id/haiku, id/other (1 attempts served by another model) |"),
+                "{}",
+                rows[3]
+            );
+            assert!(section.contains("Ranges above are per comparison and are not adjusted for the number of setups compared."));
+            assert!(section.contains("Reasoning-token counts are not available from the router; output tokens per call are the evidence that effort took effect."));
+        }
+
+        #[test]
+        fn reports_without_setups_have_no_setups_section() {
+            let text = markdown(vec![record("t1", "sonnet", 1, true, 1.0)]);
+            assert!(!text.contains("## Setups"));
+        }
     }
 
     mod which_model {
