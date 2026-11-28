@@ -407,6 +407,7 @@ async fn translated_attempt(
                         &mut request,
                         &mut config,
                         &mut applied,
+                        &[],
                     ) {
                         continue;
                     }
@@ -457,6 +458,7 @@ async fn translated_attempt(
                         &mut request,
                         &mut config,
                         &mut applied,
+                        &[],
                     ) {
                         continue;
                     }

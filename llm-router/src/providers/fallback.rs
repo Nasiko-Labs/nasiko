@@ -222,6 +222,7 @@ async fn chat_attempts(
                             work_req.to_mut(),
                             &mut work_cfg,
                             &mut applied,
+                            log.locked_params(),
                         )
                     {
                         log.settle();
@@ -378,6 +379,7 @@ async fn chat_stream_attempts(
                             work_req.to_mut(),
                             &mut work_cfg,
                             &mut applied,
+                            log.locked_params(),
                         )
                     {
                         log.settle();
@@ -443,21 +445,27 @@ fn warn_attempt(attempt: &ResolvedConfig, err: &ProviderError, i: usize, total: 
 /// model. Two repairs, in order: drop a param the provider says it doesn't accept, or
 /// set one it says it needs at a specific value. Either way the param is recorded in
 /// `applied`, which caps the total and guards the loop. Returns `true` when the caller
-/// should retry.
+/// should retry. A param named in `locked` was set on purpose by the caller (an eval overlay):
+/// it is neither dropped nor rewritten, so the upstream error reaches the caller.
 pub(crate) fn try_fix_param(
     provider: &dyn ProviderClient,
     err: &ProviderError,
     req: &mut ChatRequest,
     cfg: &mut ResolvedConfig,
     applied: &mut Vec<ParamFix>,
+    locked: &[String],
 ) -> bool {
     if applied.len() >= MAX_PARAM_FIXES {
         return false;
     }
+    let is_locked = |param: &str| locked.iter().any(|l| l == param);
     // Guard against a provider that re-reports the same param: if we already adjusted it
     // (or the adjustment is a no-op), retrying would just fail identically — give up.
     if let Some(param) = provider.droppable_param(err) {
-        if applied.iter().any(|(p, _)| p == &param) || !strip_param(req, cfg, &param) {
+        if is_locked(&param)
+            || applied.iter().any(|(p, _)| p == &param)
+            || !strip_param(req, cfg, &param)
+        {
             return false;
         }
         applied.push((param, Value::Null));
@@ -466,6 +474,9 @@ pub(crate) fn try_fix_param(
     let Some((param, value)) = provider.repairable_param(err) else {
         return false;
     };
+    if is_locked(&param) {
+        return false;
+    }
     // A repair, unlike a drop, may legitimately revisit a param it already set: a model
     // that rejects the first remedy names a second one. What it must never do is cycle —
     // a model whose two remedies contradict each other (refusing function tools at its
@@ -709,7 +720,8 @@ mod tests {
             &err,
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("none")));
         assert_eq!(
@@ -726,7 +738,8 @@ mod tests {
             &err,
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert_eq!(applied.len(), 1);
     }
@@ -756,7 +769,8 @@ mod tests {
             &err,
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert_eq!(cfg.temperature, None);
         assert_eq!(
@@ -764,6 +778,78 @@ mod tests {
             vec![("temperature".to_string(), serde_json::Value::Null)]
         );
         assert!(!req.extra.contains_key("reasoning_effort"));
+    }
+
+    fn temperature_rejection() -> ProviderError {
+        ProviderError::Status {
+            status: 400,
+            message: json!({
+                "error": {
+                    "message": "Unsupported parameter: 'temperature' is not supported with this model.",
+                    "param": "temperature",
+                    "code": "unsupported_parameter"
+                }
+            })
+            .to_string(),
+            retryable: false,
+        }
+    }
+
+    #[test]
+    fn a_locked_param_is_neither_stripped_nor_rewritten() {
+        let provider =
+            crate::providers::OpenAiProvider::new(reqwest::Client::new(), "http://x".into());
+        let mut req = chat_req();
+        req.temperature = Some(0.3);
+        let mut cfg = primary("openai", vec![]);
+        let mut applied: Vec<ParamFix> = Vec::new();
+        assert!(!try_fix_param(
+            &provider,
+            &temperature_rejection(),
+            &mut req,
+            &mut cfg,
+            &mut applied,
+            &["temperature".to_string()]
+        ));
+        assert_eq!((req.temperature, cfg.temperature), (Some(0.3), Some(0.3)));
+
+        let before = serde_json::to_value(&req).expect("serialises");
+        assert!(!try_fix_param(
+            &provider,
+            &reasoning_effort_rejection(),
+            &mut req,
+            &mut cfg,
+            &mut applied,
+            &["reasoning_effort".to_string()]
+        ));
+        assert_eq!(serde_json::to_value(&req).expect("serialises"), before);
+        assert!(applied.is_empty());
+    }
+
+    #[test]
+    fn an_unlocked_param_is_still_fixed() {
+        let provider =
+            crate::providers::OpenAiProvider::new(reqwest::Client::new(), "http://x".into());
+        let mut req = chat_req();
+        req.temperature = Some(0.3);
+        let mut cfg = primary("openai", vec![]);
+        let mut applied: Vec<ParamFix> = Vec::new();
+        assert!(try_fix_param(
+            &provider,
+            &temperature_rejection(),
+            &mut req,
+            &mut cfg,
+            &mut applied,
+            &[]
+        ));
+        assert!(try_fix_param(
+            &provider,
+            &reasoning_effort_rejection(),
+            &mut req,
+            &mut cfg,
+            &mut applied,
+            &[]
+        ));
     }
 
     #[test]
@@ -783,7 +869,8 @@ mod tests {
             },
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert!(applied.is_empty());
         assert!(req.extra.is_empty());
@@ -805,7 +892,8 @@ mod tests {
             &reasoning_effort_rejection(),
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert!(!req.extra.contains_key("reasoning_effort"));
     }
@@ -839,7 +927,8 @@ mod tests {
             &err,
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert!(cfg.agent_id.is_empty());
         assert!(!try_fix_param(
@@ -847,7 +936,8 @@ mod tests {
             &err,
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
     }
 
@@ -1187,7 +1277,8 @@ mod tests {
             &reasoning_effort_rejection(),
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("none")));
         assert!(try_fix_param(
@@ -1195,7 +1286,8 @@ mod tests {
             &none_unsupported,
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("low")));
 
@@ -1206,7 +1298,8 @@ mod tests {
             &reasoning_effort_rejection(),
             &mut req,
             &mut cfg,
-            &mut applied
+            &mut applied,
+            &[]
         ));
         assert_eq!(
             applied.len(),
