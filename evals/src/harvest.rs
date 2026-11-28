@@ -20,6 +20,7 @@ use crate::diff::{self, DiffError, FileDiff, SplitPatch, TestPathRules};
 use crate::instance::{self, NasikoExtras, OriginalRun, TaskInstance, TaskStatus, TestSource};
 use crate::link::{self, CommitFacts, LinkDecision, LinkScore};
 use crate::session::SessionRecord;
+use crate::spec::EnvSpec;
 use crate::{patch, rust_tests};
 
 /// What happened to one session.
@@ -181,12 +182,14 @@ fn one_task(
     })
 }
 
-/// The linked commits' full diff (`first.parent..last`), split into fix and test files.
-pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
-    Ok(diff::split_tests(
-        diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
-    ))
+/// The linked commits' full diff (`first.parent..last`), split into fix and test files by the
+/// repo spec's test paths (the same rules that later drop a model's test edits), or Rust's
+/// defaults when the repo has no spec.
+pub fn split(full_diff: &str, spec: Option<&EnvSpec>) -> Result<SplitPatch, DiffError> {
+    let rules = spec.map_or_else(TestPathRules::rust_default, |s| {
+        TestPathRules::from_globs(&s.test_paths)
+    });
+    Ok(diff::split_tests(diff::parse_unified(full_diff)?, &rules))
 }
 
 /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
@@ -501,7 +504,7 @@ mod tests {
             Some("pub fn b() -> u8 { 1 }\n"),
             "pub fn b() -> u8 { 2 }\n",
         );
-        let task = draft_task("o/r", linked, split(&diff).expect("splits"));
+        let task = draft_task("o/r", linked, split(&diff, None).expect("splits"));
         assert_eq!(task.instance_id, "r__abcdef12");
         assert_eq!(task.base_commit, "base");
         assert_eq!(task.problem_statement, "make b return 2");
@@ -569,10 +572,41 @@ mod tests {
     }
 
     #[test]
+    fn go_tests_and_golden_files_go_to_the_test_patch() {
+        let go = crate::spec::propose("o/r", &["go.mod".into()], None).expect("go");
+        let mut diff = patch::diff_texts(
+            "cache/lru.go",
+            Some("package cache\n"),
+            "package cache\n\nvar N = 2\n",
+        );
+        diff.push_str(&patch::diff_texts(
+            "cache/lru_test.go",
+            None,
+            "package cache\n",
+        ));
+        diff.push_str(&patch::diff_texts(
+            "cache/testdata/want.json",
+            Some("1\n"),
+            "2\n",
+        ));
+        let parts = split(&diff, Some(&go)).expect("splits");
+        let paths = |fs: &[FileDiff]| fs.iter().map(|f| f.path().to_string()).collect::<Vec<_>>();
+        assert_eq!(paths(&parts.gold), ["cache/lru.go"]);
+        assert_eq!(
+            paths(&parts.test),
+            ["cache/lru_test.go", "cache/testdata/want.json"]
+        );
+        assert!(inline_test_paths(&parts).is_empty());
+        // Rust's defaults would have left the Go tests in the fix for the model to write.
+        assert!(!has_tests(&split(&diff, None).expect("splits")));
+    }
+
+    #[test]
     fn inline_tests_move_to_the_test_patch() {
         let base = "pub fn b() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {}\n}\n";
         let gold = "pub fn b() -> u8 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {}\n\n    #[test]\n    fn new() { assert_eq!(super::b(), 2) }\n}\n";
-        let mut parts = split(&patch::diff_texts("src/lib.rs", Some(base), gold)).expect("splits");
+        let mut parts =
+            split(&patch::diff_texts("src/lib.rs", Some(base), gold), None).expect("splits");
         assert_eq!(inline_test_paths(&parts), vec!["src/lib.rs"]);
         let versions = BTreeMap::from([(
             "src/lib.rs".to_string(),
@@ -593,7 +627,7 @@ mod tests {
     #[test]
     fn a_commit_changing_only_test_helpers_or_no_tests_has_none() {
         let only = |path: &str, old: &str, new: &str| {
-            split(&patch::diff_texts(path, Some(old), new)).expect("splits")
+            split(&patch::diff_texts(path, Some(old), new), None).expect("splits")
         };
         assert!(!has_tests(&only("justfile", "run:\n", "run: build\n")));
         assert!(!has_tests(&only(
