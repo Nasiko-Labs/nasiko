@@ -135,6 +135,69 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 `report`, `costs`, `export`, `clean`. Its model calls still go through the router, as your
 `eval` identity, one model at a time.
 
+### Setups: parameters and planner-then-executor
+
+A run can test more than models: each `--model` value is a *setup*, and each setup is its own row
+in the report, with its own cost and its own paired comparison against the control.
+
+```sh
+nasiko eval local run --dataset ds@3 \
+  --model sonnet --model sonnet@effort=low --model sonnet@effort=high \
+  --model 'sonnet@temperature=0.2,effort=low' --model opus-plans-haiku
+```
+
+A value is, in this order: a name under `setups` in config.json, a model short name under
+`models`, a model with request parameters (`short@key=value[,key=value]`), or a planner then an
+executor (`plan=<model[@params]>+build=<model[@params]>`). The parameter keys are `effort`
+(`none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`), `temperature` (0 to 2),
+`max_tokens` (at least 1) and `top_p` (above 0, at most 1). The row label keeps the keys in
+alphabetical order (`sonnet@effort=low,temperature=0.2`); folders and router tags use the label
+with every other character turned into `-`. The control is matched by label: `sonnet` and
+`sonnet@effort=medium` are different rows.
+
+```json
+{
+  "models": {
+    "sonnet": {"provider": "openrouter", "model": "<openrouter-model-id>"},
+    "opus":   {"provider": "openrouter", "model": "<openrouter-model-id>"},
+    "haiku":  {"provider": "openrouter", "model": "<openrouter-model-id>"}
+  },
+  "setups": {"opus-plans-haiku": "plan=opus@effort=high+build=haiku"},
+  "control": "sonnet",
+  "plan_minutes": 10,
+  "plan_max_steps": 40
+}
+```
+
+The router applies the parameters, not the agent: the eval gateway sets them on every call in an
+`x-nasiko-eval-params` header from its per-attempt table, replacing whatever the agent sends, and
+the router honours that header only from the `eval` identity. `temperature` and `max_tokens`
+work on any provider. Only OpenRouter maps `effort` (to `reasoning.effort`) and `top_p`; another
+provider answers them with a 400. On OpenRouter the router also sets
+`provider.require_parameters`, so a provider that cannot honour a parameter is an error rather
+than a silent drop, and it does not retry the call without a parameter the setup asked for.
+Before a setup's attempts start, a preflight call sends its parameters and the router must echo
+what it applied (`x-nasiko-eval-params-applied`); otherwise the setup fails before spending
+anything. The echo is stored in `run.json` and on every attempt. High effort shares the output
+limit (`output_tokens`, 8192 by default) with the answer, so raise `max_tokens` in the same spec
+when testing it (`sonnet@effort=high,max_tokens=32000`).
+
+A planned setup runs each attempt as two jobs from the same task image: first a plan job with
+opencode's plan agent, which may not edit files, then a build job whose prompt is the task
+followed by the plan. The plan job's container is thrown away and only the build job's patch is
+graded, so an attempt still hands in exactly one patch. The two jobs share one attempt's budget:
+the plan gets `plan_minutes` and `plan_max_steps` (defaults 10 and 40) and the build the rest of
+`attempt_minutes` and `max_steps`. The plan agent's step limit is only a prompt to the model; its
+time limit is what stops it. A plan job that is stopped for time, crashes, or leaves an empty final
+reply fails the attempt (one that finishes or reaches its step limit with a reply is used): no build job runs, the attempt is graded with an empty
+patch, and "Why attempts failed" shows the reason with a ` (plan)` suffix. Each phase's calls carry
+the attempt's tag plus `:plan` or `:build`, so the attempt's cost is the sum of its phases.
+
+The report adds a "Setups" table after "How sure are we?": per phase, the model, what was asked,
+what the router sent, the cost and its share of the setup, output tokens per call (the evidence
+that effort took effect, since the router does not report reasoning tokens), the models that
+served the calls, and a note when some attempts were served by another model.
+
 ### The local report and the switch gate
 
 ```sh
@@ -257,6 +320,12 @@ nobody noticed, and the line says how many there were. `--format json` adds
 * The verdict, the "How sure are we?" section and `--gate` exist only in
   `nasiko eval local report`. A server run stores the new numbers in its report JSON, but
   `nasiko eval report` and the UI do not show them.
+* Setups exist only on the laptop path. The CLI and the router must be upgraded together: an
+  older gateway does not overwrite the params header, so an agent could set its own parameters.
+  Setups and their phases run one after another, so provider drift over a long run is mixed
+  with the setup. Reasoning-token counts are not reported. Variants of one model can share
+  upstream prompt caches on the same task, which lowers the later variant's cost. A preflight
+  call's cost is in no row.
 * The recommender is laptop-only and has no API. Its backtest flatters live requests: past
   statements were rewritten with the commit in view, while a request typed into `--text` is
   rougher. Runs recorded before attempts stored how the agent's run ended escalate only on empty

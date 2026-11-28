@@ -5,6 +5,8 @@
 pub mod build;
 pub mod containers;
 pub mod dataset;
+#[cfg(test)]
+mod e2e_tests;
 pub mod gateway;
 pub mod git;
 pub mod harvest;
