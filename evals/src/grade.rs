@@ -63,6 +63,19 @@ pub struct GradeInput<'a> {
     pub results: &'a TestResults,
 }
 
+/// A candidate that modifies the trusted runner is recorded without applying its patch.
+pub fn rejected_patch(fail_to_pass: &[String], pass_to_pass: &[String]) -> Grade {
+    Grade {
+        resolution: Resolution::No,
+        resolved: false,
+        f2p_passed: 0,
+        p2p_passed: 0,
+        f2p_total: fail_to_pass.len() as u32,
+        p2p_total: pass_to_pass.len() as u32,
+        failure: Some(FailureClass::PatchFailed),
+    }
+}
+
 pub fn grade(input: &GradeInput) -> Grade {
     let count = |names: &[String]| {
         names

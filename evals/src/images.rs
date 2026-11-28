@@ -147,7 +147,12 @@ mod tests {
     use super::*;
 
     fn rust_spec() -> EnvSpec {
-        spec::propose("Nasiko-Labs/nasiko-cloud-rs", &["Cargo.toml".into()], None).expect("rust")
+        spec::propose(
+            "Nasiko-Labs/nasiko-cloud-rs",
+            &["Cargo.toml".into()],
+            &Default::default(),
+        )
+        .expect("rust")
     }
 
     #[test]

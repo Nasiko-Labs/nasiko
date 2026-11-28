@@ -1231,6 +1231,27 @@ pub enum EvalSubCommands {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// Whether a run shows a model switch keeps results: exits 0 pass, 1 block, 2 too little evidence
+    Gate {
+        run: String,
+        /// The model to switch to (LLM config name or id)
+        #[arg(long)]
+        candidate: String,
+        /// The model in use now (LLM config name or id)
+        #[arg(long)]
+        reference: String,
+        /// Largest resolved-rate drop allowed, as a share; the 95% range's low end must stay above it
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MAX_QUALITY_LOSS)]
+        max_quality_loss: f64,
+        /// Smallest saving worth a switch, as a share of the reference's cost
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MIN_SAVINGS)]
+        min_savings: f64,
+        /// Fewer paired tasks than this is no evidence
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MIN_TASKS)]
+        min_tasks: u32,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
     /// The pipeline on this machine: local Claude Code logs, local git and Docker
     Local {
         #[command(subcommand)]
@@ -2116,6 +2137,25 @@ pub fn dispatch_eval(cmd: EvalSubCommands) -> Result<()> {
             EvalRunCommands::Rm { id } => remote::delete_run(&id),
         },
         EvalSubCommands::Report { run, format } => remote::report(&run, &format),
+        EvalSubCommands::Gate {
+            run,
+            candidate,
+            reference,
+            max_quality_loss,
+            min_savings,
+            min_tasks,
+            json,
+        } => remote::gate(
+            &run,
+            nasiko_evals::switch::Policy {
+                candidate,
+                reference,
+                max_quality_loss,
+                min_savings,
+                min_tasks,
+            },
+            json,
+        ),
         EvalSubCommands::Local { command } => dispatch_eval_local(command),
     }
 }

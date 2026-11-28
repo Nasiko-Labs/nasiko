@@ -1,0 +1,7 @@
+{
+  "tests/test_collection.py": "failed",
+  "tests/test_examples.py::test_expected": "passed",
+  "tests/test_examples.py::test_no": "failed",
+  "tests/test_examples.py::test_ok": "passed",
+  "tests/test_examples.py::test_with_spaces[a": "passed"
+}

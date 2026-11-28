@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use nasiko_evals::grade::{self, FailureClass, Grade, GradeInput, Resolution};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::report::{self, AttemptRecord};
-use nasiko_evals::{PriceQuality, RouterUsage, TestPathRules, TokenUsage, agent, diff, harvest};
+use nasiko_evals::{PriceQuality, RouterUsage, TokenUsage, agent, diff, harvest};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner, BatchStop};
 use serde_json::json;
 use uuid::Uuid;
@@ -184,7 +184,19 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         record.as_ref().is_some_and(|r| r.hit_step_limit),
     );
     let raw = outcome.output_text(agent::PATCH_FILE).unwrap_or_default();
-    let model_patch = graded_patch(state, job.user_id, task, &spec, &raw).await?;
+    let files = diff::parse_unified(&raw).context("the agent's diff is unreadable")?;
+    let rejected = spec.protected_change(&files).is_some();
+    let model_patch = if rejected {
+        String::new()
+    } else {
+        graded_patch(
+            state,
+            job.user_id,
+            task,
+            diff::without_tests(files, &spec.test_rules()),
+        )
+        .await?
+    };
 
     let mut artifacts = BTreeMap::new();
     let agent_log = format!(
@@ -214,17 +226,22 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         )
         .await?;
         save_artifact(state, &attempt, "grade.log", &graded.logs, &mut artifacts).await;
-        let results = nasiko_evals::testlog::parse(spec.log_parser, &graded.logs);
+        let results = nasiko_evals::testlog::parse_for_grading(spec.log_parser, &graded.logs)
+            .map_err(anyhow::Error::msg)?;
         (graded.exit_code, results)
     };
-    let grade = grade::grade(&GradeInput {
-        fail_to_pass: &task.fail_to_pass,
-        pass_to_pass: &task.pass_to_pass,
-        agent_exit: exit,
-        patch_is_empty: model_patch.trim().is_empty(),
-        script_exit,
-        results: &results,
-    });
+    let grade = if rejected {
+        grade::rejected_patch(&task.fail_to_pass, &task.pass_to_pass)
+    } else {
+        grade::grade(&GradeInput {
+            fail_to_pass: &task.fail_to_pass,
+            pass_to_pass: &task.pass_to_pass,
+            agent_exit: exit,
+            patch_is_empty: model_patch.trim().is_empty(),
+            script_exit,
+            results: &results,
+        })
+    };
     let record = AttemptRecord {
         instance_id: task.instance_id.clone(),
         model: model_name(&run.models.0, attempt.model_id),
@@ -246,13 +263,8 @@ async fn graded_patch(
     state: &AppState,
     user_id: Uuid,
     task: &nasiko_evals::TaskInstance,
-    spec: &nasiko_evals::spec::EnvSpec,
-    raw: &str,
+    files: Vec<diff::FileDiff>,
 ) -> Result<String> {
-    let files = diff::without_tests(
-        diff::parse_unified(raw).context("the agent's diff is unreadable")?,
-        &TestPathRules::from_globs(&spec.test_paths),
-    );
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {
         BTreeMap::new()

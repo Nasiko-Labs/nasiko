@@ -185,6 +185,27 @@ pub fn rate(hits: &[bool]) -> Rate {
     }
 }
 
+/// The mean of `values` with a bootstrap 95% range, seeded like [`rate`]. `n` is the count.
+pub fn mean_with_range(values: &[f64]) -> Rate {
+    let n = values.len();
+    if n == 0 {
+        return rate(&[]);
+    }
+    let mean = |pick: &mut dyn FnMut() -> f64| (0..n).map(|_| pick()).sum::<f64>() / n as f64;
+    let mut rng = SplitMix64(BOOTSTRAP_SEED);
+    let mut samples: Vec<f64> = (0..BOOTSTRAP_ROUNDS)
+        .map(|_| mean(&mut || values[rng.below(n)]))
+        .collect();
+    samples.sort_by(f64::total_cmp);
+    let at = |q: f64| samples[((samples.len() - 1) as f64 * q).round() as usize];
+    Rate {
+        value: values.iter().sum::<f64>() / n as f64,
+        low95: at(0.025),
+        high95: at(0.975),
+        n: n as u32,
+    }
+}
+
 /// A tiny seeded generator, so reports need no `rand` crate and are repeatable.
 struct SplitMix64(u64);
 

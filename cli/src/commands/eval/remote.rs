@@ -638,6 +638,42 @@ pub fn report(id: &str, format: &str) -> Result<()> {
     Ok(())
 }
 
+/// `nasiko eval gate`: prints the decision, then exits with its code (0 pass, 1 block, 2
+/// insufficient evidence), so a deploy script can stop on it.
+pub fn gate(id: &str, policy: nasiko_evals::switch::Policy, json: bool) -> Result<()> {
+    let run = get(&format!("/evals/runs/{}", encode(id)))?;
+    let decision = nasiko_evals::switch::decide_run(&run, &policy);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&decision)?);
+    } else {
+        let pct = |v: f64| format!("{:.0}%", v * 100.0);
+        println!(
+            "{:?}: {} paired tasks{}{}{}",
+            decision.verdict,
+            decision.paired,
+            decision
+                .difference
+                .map(|d| format!(
+                    ", resolved-rate change {} (95% range {} to {})",
+                    pct(d.value),
+                    pct(d.low95),
+                    pct(d.high95)
+                ))
+                .unwrap_or_default(),
+            decision
+                .savings
+                .map(|s| format!(", saving {}", pct(s)))
+                .unwrap_or_default(),
+            if decision.reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", decision.reasons.join(", "))
+            },
+        );
+    }
+    std::process::exit(decision.verdict.exit_code());
+}
+
 /// The report's summary as a table, then each model's headline.
 fn render(report: &Value, markdown: bool) -> String {
     let pct = |v: &Value| {

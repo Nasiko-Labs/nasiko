@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use nasiko_evals::harvest::{self, FileVersions, Linked, Outcome};
 use nasiko_evals::link;
-use nasiko_evals::{TaskSource, TaskStatus};
+use nasiko_evals::{TaskSource, TaskStatus, TestPathRules};
 use serde_json::json;
 
 use super::forge::Forge;
@@ -136,19 +136,42 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
-    let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
-        versions.insert(
-            path.clone(),
-            FileVersions {
-                base: forge.file_at(&base, &path).await?,
-                gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
-            },
-        );
+    let spec = store::spec(db, user, &forge.repo).await?;
+    let rules = spec
+        .as_ref()
+        .map_or_else(TestPathRules::rust_default, |s| s.test_rules());
+    let mut split =
+        harvest::split_with(&forge.diff(&base, &gold).await?, &rules).context("unreadable diff")?;
+    if spec
+        .as_ref()
+        .is_none_or(|s| s.language == nasiko_evals::spec::Language::Rust)
+    {
+        let mut versions = BTreeMap::new();
+        for path in harvest::inline_test_paths(&split) {
+            versions.insert(
+                path.clone(),
+                FileVersions {
+                    base: forge.file_at(&base, &path).await?,
+                    gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
+                },
+            );
+        }
+        harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
     }
-    harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
-    if !harvest::has_tests(&split) {
+    let harness = spec
+        .as_ref()
+        .and_then(|s| {
+            s.protected_change(&split.gold)
+                .or_else(|| s.protected_change(&split.test))
+        })
+        .map(String::from);
+    if harness.is_none()
+        && !harvest::has_language_tests(
+            &split,
+            spec.as_ref()
+                .map_or(nasiko_evals::spec::Language::Rust, |s| s.language),
+        )
+    {
         return Err(skipped(Outcome::NoTests.label()));
     }
     let mut task = harvest::draft_task(&forge.repo, linked, split);
@@ -157,11 +180,17 @@ async fn draft_and_insert(
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
-    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+        task.x_nasiko.reject_reason = Some(
+            "unsupported: only Cargo (Rust) and pytest (Python) repositories can be built".into(),
+        );
+        "done"
+    } else if let Some(path) = harness {
+        task.x_nasiko.status = TaskStatus::Rejected;
+        task.x_nasiko.reject_reason = Some(format!(
+            "protected_patch_path: the fix changes the runner or an unsupported path ({path})"
+        ));
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"
@@ -214,16 +243,20 @@ async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Resul
     if store::spec(&state.db, user, &forge.repo).await?.is_some() {
         return Ok(());
     }
-    let head = forge.default_branch.as_str();
-    let root = forge.root_files(head).await?;
-    let mut toolchain = None;
-    for name in ["rust-toolchain.toml", "rust-toolchain"] {
-        if root.iter().any(|f| f == name) {
-            toolchain = forge.file_at(head, name).await?;
-            break;
+    let head = forge.head_commit().await?;
+    let mut root = forge.root_files(&head).await?;
+    if nasiko_evals::spec::needs_python_tree(&root) {
+        root = forge.python_layout(&head).await?;
+    }
+    let mut files = BTreeMap::new();
+    for name in nasiko_evals::spec::DETECT_FILES {
+        if root.iter().any(|f| f == name)
+            && let Some(text) = forge.file_at(&head, name).await?
+        {
+            files.insert(name.to_string(), text);
         }
     }
-    if let Some(spec) = nasiko_evals::spec::propose(&forge.repo, &root, toolchain.as_deref()) {
+    if let Ok(spec) = nasiko_evals::spec::propose(&forge.repo, &root, &files) {
         store::save_spec(&state.db, user, &forge.repo, &spec).await?;
     }
     Ok(())

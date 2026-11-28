@@ -24,6 +24,7 @@ pub mod rust_tests;
 pub mod screen;
 pub mod session;
 pub mod spec;
+pub mod switch;
 pub mod testlog;
 
 pub use cost::{PriceQuality, RouterUsage, TokenUsage};

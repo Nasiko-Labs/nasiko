@@ -176,7 +176,11 @@ const INLINE_TEST_MARKERS: [&str; 2] = ["#[cfg(test)]", "#[test]"];
 pub fn split_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> SplitPatch {
     let mut split = SplitPatch::default();
     for file in files {
-        if rules.is_test(file.path()) {
+        if [&file.old_path, &file.new_path]
+            .into_iter()
+            .flatten()
+            .any(|p| rules.is_test(p))
+        {
             split.test.push(file);
             continue;
         }
@@ -196,7 +200,12 @@ pub fn split_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> SplitPatch {
 pub fn without_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> Vec<FileDiff> {
     files
         .into_iter()
-        .filter(|f| !rules.is_test(f.path()))
+        .filter(|f| {
+            ![&f.old_path, &f.new_path]
+                .into_iter()
+                .flatten()
+                .any(|p| rules.is_test(p))
+        })
         .collect()
 }
 

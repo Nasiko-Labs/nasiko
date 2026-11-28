@@ -152,6 +152,7 @@ use crate::state::AppState;
         crate::evals::api::create_run,
         crate::evals::api::list_runs,
         crate::evals::api::get_run,
+        crate::evals::api::get_decision,
         crate::evals::api::get_attempt,
         crate::evals::api::cancel_run,
         crate::evals::api::delete_run,
@@ -414,6 +415,26 @@ pub fn merged_spec() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evals_session_schema_does_not_replace_observability_sessions() {
+        let doc = serde_json::to_value(merged_spec()).expect("serialize schema");
+        let schemas = &doc["components"]["schemas"];
+        assert!(
+            schemas["SessionSummary"]["properties"]
+                .get("start_time")
+                .is_some()
+        );
+        assert!(
+            schemas["EvalSessionSummary"]["properties"]
+                .get("eligible")
+                .is_some()
+        );
+        assert_eq!(
+            schemas["SessionList"]["properties"]["sessions"]["items"]["$ref"],
+            "#/components/schemas/EvalSessionSummary"
+        );
+    }
 
     /// Building the spec walks every registered schema; a self-referential
     /// schema without `#[schema(no_recursion)]` overflows the stack here
