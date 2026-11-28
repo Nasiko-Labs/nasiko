@@ -27,9 +27,18 @@ pub const EXIT_CODE_FILE: &str = "exit_code";
 
 /// Runs the agent, then saves its session and the diff whatever happened.
 pub fn script(agent_timeout_secs: u64) -> String {
+    phase_script(opencode::BUILD_AGENT, agent_timeout_secs)
+}
+
+/// [`script`] with opencode's plan agent, which may not edit files.
+pub fn plan_script(agent_timeout_secs: u64) -> String {
+    phase_script(opencode::PLAN_AGENT, agent_timeout_secs)
+}
+
+fn phase_script(agent: &str, agent_timeout_secs: u64) -> String {
     format!(
         "#!/bin/bash\nset -u\nmkdir -p \"$HOME\" /eval/out\ncd /testbed\n\
-         timeout --signal=TERM {agent_timeout_secs} opencode run --model {model} --agent build --format json --auto --dir /testbed \"$(cat /eval/in/prompt.md)\" > /eval/out/events.jsonl 2> /eval/out/agent.log\n\
+         timeout --signal=TERM {agent_timeout_secs} opencode run --model {model} --agent {agent} --format json --auto --dir /testbed \"$(cat /eval/in/prompt.md)\" > /eval/out/events.jsonl 2> /eval/out/agent.log\n\
          echo $? > /eval/out/exit_code\n\
          SID=$(node -e 'const l=require(\"fs\").readFileSync(\"/eval/out/events.jsonl\",\"utf8\").split(\"\\n\");for(const x of l){{try{{const j=JSON.parse(x);if(j.sessionID){{console.log(j.sessionID);break}}}}catch(e){{}}}}')\n\
          if [ -n \"$SID\" ]; then opencode export \"$SID\" > /eval/out/session-export.json 2>> /eval/out/agent.log; fi\n\
@@ -74,6 +83,18 @@ pub fn exit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_script_runs_the_plan_agent() {
+        let plan = plan_script(60);
+        assert!(plan.contains("--agent plan "), "{plan}");
+        assert!(!plan.contains("--agent build"));
+        let build = script(60);
+        assert!(build.contains(
+            "timeout --signal=TERM 60 opencode run --model eval/router --agent build --format json --auto --dir /testbed"
+        ));
+        assert_eq!(plan.replace("--agent plan ", "--agent build "), build);
+    }
 
     #[test]
     fn the_script_saves_session_and_diff_after_a_timeout() {

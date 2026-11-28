@@ -7,7 +7,7 @@ mod features;
 mod history;
 mod predict;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use backtest::{
     Backtest, BacktestInput, PolicyKind, PolicyResult, WARM_UP_TASKS, backtest, recommender_choices,

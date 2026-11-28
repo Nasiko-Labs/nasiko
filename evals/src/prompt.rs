@@ -8,7 +8,7 @@ use crate::session::TaskSource;
 use crate::spec::{self, EnvSpec};
 
 /// Recorded with every run, so a result can be traced to the exact wording.
-pub const PROMPT_VERSION: &str = "2026-11-24.2";
+pub const PROMPT_VERSION: &str = "2026-11-28.1";
 
 /// A system + user message pair.
 #[derive(Debug, Clone, PartialEq)]
@@ -234,6 +234,40 @@ pub fn agent_task_prompt(task: &TaskInstance, spec: &EnvSpec) -> String {
         .replace("{test_cmd}", &spec::with_scope(&spec.test_cmd, scope))
 }
 
+/// The plan phase's task: the same issue and commands as P4, and no edits.
+const P4_PLAN: &str = "You are working in a git repository at /testbed. Plan how to resolve the issue below; another engineer will implement your plan.
+
+<issue>
+{problem_statement}
+</issue>
+
+Rules:
+1. Do not edit any file. Investigate, then give your plan as your final message: the files to change, the change in each, and how to check it.
+2. There is no internet access. All dependencies are already installed; do not try to install packages.
+3. You may build and run tests to understand the code:
+   build: {build_cmd}
+   tests: {test_cmd}
+4. Do not ask questions. Nobody will answer. Make the most reasonable choice and continue.
+";
+
+/// The plan phase's task prompt. Like P4 it names the issue and the scoped commands, never a
+/// test name.
+pub fn plan_task_prompt(task: &TaskInstance, spec: &EnvSpec) -> String {
+    let scope = &task.x_nasiko.test_scope;
+    P4_PLAN
+        .replace("{problem_statement}", &task.problem_statement)
+        .replace("{build_cmd}", &spec::with_scope(&spec.build_cmd, scope))
+        .replace("{test_cmd}", &spec::with_scope(&spec.test_cmd, scope))
+}
+
+/// The build phase's task: P4 followed by the plan from the plan phase.
+pub fn build_with_plan_prompt(task: &TaskInstance, spec: &EnvSpec, plan: &str) -> String {
+    format!(
+        "{}\n## Plan from a first pass\n\n{plan}\n",
+        agent_task_prompt(task, spec)
+    )
+}
+
 /// The first `{ … }` object in a reply, also when wrapped in a code fence or prose.
 fn from_reply<T: for<'de> Deserialize<'de>>(reply: &str) -> Result<T, PromptError> {
     let start = reply.find('{').ok_or(PromptError::NoJson)?;
@@ -247,6 +281,49 @@ fn from_reply<T: for<'de> Deserialize<'de>>(reply: &str) -> Result<T, PromptErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hidden_task() -> TaskInstance {
+        let mut t = crate::recommend::test_support::task(
+            "o__1",
+            "o/r",
+            "Retries stop after the first failure in the upload loop.",
+            1,
+        );
+        t.fail_to_pass = vec!["hidden::secret_case".into()];
+        t.test_patch = "+fn secret_case_body() { assert_eq!(gold_marker_test(), 2); }".into();
+        t.patch = "+fn gold_marker_fix() -> u8 { 2 }".into();
+        t
+    }
+
+    fn rust_spec() -> EnvSpec {
+        spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust spec")
+    }
+
+    #[test]
+    fn the_plan_prompt_carries_no_test_names() {
+        let task = hidden_task();
+        for prompt in [
+            plan_task_prompt(&task, &rust_spec()),
+            build_with_plan_prompt(&task, &rust_spec(), "change src/a.rs"),
+        ] {
+            assert!(!prompt.contains("secret_case"), "{prompt}");
+            assert!(!prompt.contains("gold_marker"), "{prompt}");
+        }
+        let plan = plan_task_prompt(&task, &rust_spec());
+        assert!(plan.contains("Do not edit any file."));
+        assert!(plan.contains(&task.problem_statement));
+    }
+
+    #[test]
+    fn the_build_prompt_carries_issue_and_plan() {
+        let task = hidden_task();
+        let prompt = build_with_plan_prompt(&task, &rust_spec(), "change src/a.rs");
+        let issue = prompt.find(&task.problem_statement).expect("issue");
+        let heading = prompt.find("## Plan from a first pass").expect("heading");
+        let plan = prompt.find("change src/a.rs").expect("plan");
+        assert!(issue < heading && heading < plan);
+        assert!(prompt.starts_with(&agent_task_prompt(&task, &rust_spec())));
+    }
 
     #[test]
     fn distill_prompt_drops_workflow_instructions() {

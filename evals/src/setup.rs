@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::grade::AgentExit;
+
 /// Reasoning effort, as OpenRouter names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +202,39 @@ pub enum SetupError {
     SlugCollision(String),
     #[error("router tag {0:?} is longer than 128 characters")]
     TagTooLong(String),
+}
+
+/// The longest plan handed to the build phase; a longer one is cut on a character boundary.
+pub const PLAN_MAX_BYTES: usize = 32 * 1024;
+
+/// Whether a plan phase produced something the build phase can use.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanOutcome {
+    Usable { plan: String, truncated: bool },
+    Failed(AgentExit),
+}
+
+/// Usable only when the planner finished (or hit its step limit) and left a non-empty final
+/// reply. There is no fallback to building without a plan.
+pub fn plan_outcome(exit: AgentExit, reply: Option<&str>) -> PlanOutcome {
+    let text = reply.map(str::trim).unwrap_or_default();
+    if !matches!(exit, AgentExit::Finished | AgentExit::StepLimit) || text.is_empty() {
+        return PlanOutcome::Failed(exit);
+    }
+    if text.len() <= PLAN_MAX_BYTES {
+        return PlanOutcome::Usable {
+            plan: text.to_string(),
+            truncated: false,
+        };
+    }
+    let mut end = PLAN_MAX_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    PlanOutcome::Usable {
+        plan: text[..end].to_string(),
+        truncated: true,
+    }
 }
 
 /// Longest slug, so tags stay well under the router's limit.
@@ -460,6 +495,39 @@ mod tests {
             preflight_tag("r", "s", Phase::Plan).expect("short"),
             "r:preflight:s.plan"
         );
+    }
+
+    #[test]
+    fn a_plan_is_usable_only_when_finished_with_text() {
+        let usable = |exit, reply| matches!(plan_outcome(exit, reply), PlanOutcome::Usable { .. });
+        assert!(usable(AgentExit::Finished, Some("do x")));
+        assert!(usable(AgentExit::StepLimit, Some("do x")));
+        assert_eq!(
+            plan_outcome(AgentExit::TimeLimit, Some("do x")),
+            PlanOutcome::Failed(AgentExit::TimeLimit)
+        );
+        assert_eq!(
+            plan_outcome(AgentExit::Crashed, None),
+            PlanOutcome::Failed(AgentExit::Crashed)
+        );
+        assert_eq!(
+            plan_outcome(AgentExit::Finished, Some("  ")),
+            PlanOutcome::Failed(AgentExit::Finished)
+        );
+        let long = "é".repeat(20_000);
+        let PlanOutcome::Usable { plan, truncated } =
+            plan_outcome(AgentExit::Finished, Some(&long))
+        else {
+            panic!("a long plan is still usable");
+        };
+        assert!(truncated);
+        assert!(plan.len() <= PLAN_MAX_BYTES && plan.len() > PLAN_MAX_BYTES - 4);
+        assert!(plan.chars().all(|c| c == 'é'));
+        let PlanOutcome::Usable { truncated, .. } = plan_outcome(AgentExit::Finished, Some("x"))
+        else {
+            panic!("usable");
+        };
+        assert!(!truncated);
     }
 
     #[test]

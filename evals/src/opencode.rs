@@ -17,6 +17,11 @@ pub struct AgentConfig {
     pub max_steps: u32,
 }
 
+/// opencode's built-in agent that edits (the single-phase and build-phase agent).
+pub const BUILD_AGENT: &str = "build";
+/// opencode's built-in agent that plans without editing.
+pub const PLAN_AGENT: &str = "plan";
+
 /// The provider id and model id opencode is pointed at: `--model eval/router`.
 pub const MODEL_ARG: &str = "eval/router";
 
@@ -56,6 +61,35 @@ pub fn config_json(cfg: &AgentConfig) -> Value {
         "share": "disabled",
         "snapshot": false
     })
+}
+
+/// [`config_json`] for a plan phase: edits are denied everywhere (a top-level allow would
+/// re-enable them in the plan agent), and the plan agent gets the step limit.
+pub fn plan_config_json(cfg: &AgentConfig) -> Value {
+    let mut value = config_json(cfg);
+    value["permission"]["edit"] = json!("deny");
+    value["agent"] = json!({
+        PLAN_AGENT: { "steps": cfg.max_steps, "permission": { "edit": "deny" } }
+    });
+    value
+}
+
+/// The text of the last assistant message in `opencode export` output, its text parts joined
+/// by blank lines; `None` when there is no assistant message.
+pub fn final_reply(export: &str) -> Option<String> {
+    let export: Export = serde_json::from_str(export).ok()?;
+    let last = export
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.info.get("role").and_then(Value::as_str) == Some("assistant"))?;
+    let texts: Vec<&str> = last
+        .parts
+        .iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect();
+    Some(texts.join("\n\n"))
 }
 
 /// Where [`token_config_json`] reads the router's base URL and the attempt's token from.
@@ -199,6 +233,38 @@ mod tests {
         assert_eq!(r.usage.input, 120);
         assert_eq!(r.usage.cache_read, 200);
         assert!(!r.hit_step_limit);
+    }
+
+    #[test]
+    fn the_plan_config_denies_edits_and_limits_steps() {
+        let cfg = AgentConfig {
+            context_tokens: 32768,
+            output_tokens: 8192,
+            max_steps: 40,
+        };
+        let plan = plan_config_json(&cfg);
+        assert_eq!(plan["permission"]["edit"], "deny");
+        assert_eq!(plan["agent"]["plan"]["permission"]["edit"], "deny");
+        assert_eq!(plan["agent"]["plan"]["steps"], 40);
+        assert!(plan["agent"].get("build").is_none());
+        let build = config_json(&cfg);
+        assert_eq!(build["permission"]["edit"], "allow");
+        assert_eq!(build["agent"], json!({ "build": { "steps": 40 } }));
+        assert_eq!((PLAN_AGENT, BUILD_AGENT), ("plan", "build"));
+    }
+
+    #[test]
+    fn the_final_reply_is_the_last_assistant_text() {
+        let export = r#"{"info":{},"messages":[
+          {"info":{"role":"user"},"parts":[{"type":"text","text":"hi"}]},
+          {"info":{"role":"assistant"},"parts":[{"type":"text","text":"first"}]},
+          {"info":{"role":"assistant"},"parts":[
+            {"type":"step-start"},{"type":"text","text":"a"},{"type":"tool","tool":"read"},
+            {"type":"text","text":"b"},{"type":"step-finish","reason":"stop"}]}]}"#;
+        assert_eq!(final_reply(export).as_deref(), Some("a\n\nb"));
+        let none = r#"{"info":{},"messages":[{"info":{"role":"user"},"parts":[{"type":"text","text":"hi"}]}]}"#;
+        assert_eq!(final_reply(none), None);
+        assert_eq!(final_reply("not json"), None);
     }
 
     #[test]
