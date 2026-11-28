@@ -34,6 +34,9 @@ const NODE_IMAGE: &str = "node:22-bookworm-slim";
 const CARGO_LEAN_ENV: &str = "ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
                               CARGO_PROFILE_TEST_DEBUG=0\n";
 
+/// Go images run offline: the `golang` base is the toolchain, so Go must not fetch another one.
+const GO_ENV: &str = "ENV GOTOOLCHAIN=local\n";
+
 /// Compile jobs for the warm build: it runs on a shared image builder with little memory, where
 /// a large workspace at full parallelism runs out of it. Test runs keep their own CPUs.
 const WARM_BUILD_JOBS: u32 = 2;
@@ -41,7 +44,7 @@ const WARM_BUILD_JOBS: u32 = 2;
 pub fn env_dockerfile(spec: &EnvSpec) -> String {
     let mut packages = vec!["git", "ca-certificates", "curl", "ripgrep"];
     packages.extend(spec.system_packages.iter().map(String::as_str));
-    let cargo = if is_cargo(spec) { CARGO_LEAN_ENV } else { "" };
+    let lang_env = language_env(spec);
     format!(
         "FROM {toolchain}\n\
          RUN apt-get update \\\n    && apt-get install -y --no-install-recommends {packages} \\\n    && rm -rf /var/lib/apt/lists/*\n\
@@ -50,7 +53,7 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
          COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
          RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n\
          ENV OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 \\\n    OPENCODE_DISABLE_DEFAULT_PLUGINS=1 OPENCODE_DISABLE_LSP_DOWNLOAD=1 \\\n    OPENCODE_DISABLE_PROJECT_CONFIG=1\n\
-         {cargo}",
+         {lang_env}",
         toolchain = spec.toolchain_image,
         packages = packages.join(" "),
         version = opencode_version(),
@@ -119,6 +122,14 @@ pub fn task_image_tag(spec: &EnvSpec, base_commit: &str, scope: &[String]) -> St
 
 fn is_cargo(spec: &EnvSpec) -> bool {
     matches!(spec.language, spec::Language::Rust)
+}
+
+/// The env block a language's image needs on top of the shared steps.
+fn language_env(spec: &EnvSpec) -> &'static str {
+    match spec.language {
+        spec::Language::Rust => CARGO_LEAN_ENV,
+        spec::Language::Go => GO_ENV,
+    }
 }
 
 fn slug(repo: &str) -> String {
@@ -201,5 +212,14 @@ mod tests {
         let mut t = rust_spec();
         t.setup.push("cargo build".into());
         assert_ne!(a, task_image_tag(&t, "0123456789abcdef", &["-p a".into()]));
+    }
+
+    #[test]
+    fn go_images_start_from_golang_and_never_fetch_toolchains() {
+        let spec = spec::propose("o/r", &["go.mod".into()], Some("module x\ngo 1.22\n")).unwrap();
+        let df = env_dockerfile(&spec);
+        assert!(df.starts_with("FROM golang:1.22\n"));
+        assert!(df.contains("GOTOOLCHAIN=local"));
+        assert!(!df.contains("CARGO_"));
     }
 }
