@@ -288,7 +288,7 @@ fn is_test_target(path: &str) -> bool {
         _ => return false,
     };
     match rest.split('/').collect::<Vec<_>>().as_slice() {
-        [file] => file.ends_with(".rs") || file.ends_with("_test.go"),
+        [file] => file.ends_with(".rs") || file.ends_with("_test.go") || crate::spec::is_js_test_file(file),
         [_, "main.rs"] => true,
         _ => false,
     }
@@ -684,6 +684,38 @@ func TestUsers(t *testing.T) {}
         assert!(from_harvest.is_test("pkg/test_a.py") && !from_harvest.is_test("test/x.py"));
         assert!(!from_harvest.is_test("contest.py") && !from_harvest.is_test("pkg/latest.py"));
         assert!(from_harvest.is_test("conftest.py"));
+    }
+
+    fn js_diff() -> String {
+        patch::diff_texts("src/a.ts", Some("export const a = 1;\n"), "export const a = 2;\n")
+            + &patch::diff_texts("src/a.test.ts", Some("a\n"), "test('a', () => {});\n")
+            + &patch::diff_texts("src/__snapshots__/a.test.ts.snap", Some("a\n"), "b\n")
+            + &patch::diff_texts("src/__fixtures__/in.json", Some("{}\n"), "{\"a\":1}\n")
+    }
+
+    #[test]
+    fn js_test_files_snapshots_and_fixtures_are_split_into_the_test_patch() {
+        let split = split(&js_diff()).unwrap();
+        let mut test: Vec<_> = split.test.iter().map(|f| f.path()).collect();
+        test.sort();
+        assert_eq!(
+            test,
+            ["src/__fixtures__/in.json", "src/__snapshots__/a.test.ts.snap", "src/a.test.ts"]
+        );
+        assert!(has_tests(&split));
+    }
+
+    #[test]
+    fn js_tests_under_a_tests_folder_still_count() {
+        let diff = patch::diff_texts("tests/api.test.ts", Some("a\n"), "test('a', () => {});\n");
+        assert!(has_tests(&split(&diff).unwrap()));
+    }
+
+    #[test]
+    fn a_js_commit_with_only_source_and_a_mock_is_dropped() {
+        let diff = patch::diff_texts("src/a.ts", Some("a\n"), "b\n")
+            + &patch::diff_texts("src/__mocks__/b.ts", Some("a\n"), "b\n");
+        assert!(!has_tests(&split(&diff).unwrap()));
     }
 
     #[test]
