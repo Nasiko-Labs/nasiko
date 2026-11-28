@@ -20,11 +20,14 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain", "go.mod"]
+    let files: Vec<String> = spec::toolchain_files(&root)
         .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
+        .filter(|f| root.iter().any(|r| r == **f))
+        .filter_map(|f| repo.file_at("HEAD", f).ok().flatten())
+        .collect();
+    let toolchain = (!files.is_empty()).then(|| files.join("\n"));
     let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) and Go repositories are supported so far")?;
+        .context("only Cargo (Rust), Go and Python repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -357,6 +360,21 @@ mod tests {
         assert_eq!(
             spec::test_command(&spec, &["./pkg/a".into()]),
             "go test -v -count=1 -timeout 1620s ./pkg/a"
+        );
+    }
+
+    #[test]
+    fn python_repos_get_a_python_spec_from_their_pyproject() {
+        let root = vec!["pyproject.toml".to_string(), "README.md".to_string()];
+        assert_eq!(
+            spec::toolchain_files(&root),
+            [".python-version", "pyproject.toml", "setup.cfg", "setup.py"]
+        );
+        let spec = spec::propose("o/r", &root, Some("requires-python = \">=3.12\"")).unwrap();
+        assert_eq!(spec.language, spec::Language::Python);
+        assert!(
+            spec::with_scope(&spec.test_cmd, &["tests".into()])
+                .ends_with("--continue-on-collection-errors tests")
         );
     }
 
