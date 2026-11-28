@@ -136,7 +136,13 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
+    let spec = store::spec(db, user, &forge.repo).await?;
+    let rules = spec
+        .as_ref()
+        .map(|s| nasiko_evals::TestPathRules::from_globs(&s.test_paths))
+        .unwrap_or_else(nasiko_evals::TestPathRules::rust_default);
+    let mut split = harvest::split_with_rules(&forge.diff(&base, &gold).await?, &rules)
+        .context("unreadable diff")?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(
@@ -157,11 +163,10 @@ async fn draft_and_insert(
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
-    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+            Some("unsupported: only Cargo (Rust) and C repositories can be built so far".into());
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"

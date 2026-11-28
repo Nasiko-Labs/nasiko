@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use nasiko_evals::grade::{self, FailureClass, Grade, GradeInput, Resolution};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::report::{self, AttemptRecord};
+use nasiko_evals::spec::Language;
 use nasiko_evals::{PriceQuality, RouterUsage, TestPathRules, TokenUsage, agent, diff, harvest};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner, BatchStop};
 use serde_json::json;
@@ -134,15 +135,20 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
             name: format!("eval-agent-{}", attempt.id),
             image: task.image.clone(),
             command: vec!["bash".into(), format!("/eval/in/{}", agent::SCRIPT_FILE)],
-            env: vec![
-                (
-                    "OPENCODE_CONFIG".into(),
-                    format!("/eval/in/{}", agent::CONFIG_FILE),
-                ),
-                (opencode::ROUTER_TOKEN_ENV.into(), token),
-                ("HOME".into(), "/tmp/home".into()),
-                ("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()),
-            ],
+            env: {
+                let mut env = vec![
+                    (
+                        "OPENCODE_CONFIG".into(),
+                        format!("/eval/in/{}", agent::CONFIG_FILE),
+                    ),
+                    (opencode::ROUTER_TOKEN_ENV.into(), token),
+                    ("HOME".into(), "/tmp/home".into()),
+                ];
+                if spec.language == Language::Rust {
+                    env.push(("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()));
+                }
+                env
+            },
             inputs: vec![
                 text(
                     agent::CONFIG_FILE,

@@ -42,7 +42,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         Ok(forge) => forge,
         Err(refusal) => bail!("the repository cannot be read: {}", refusal.code()),
     };
-    let Some(scope) = test_scope(&forge, &task).await? else {
+    let Some(scope) = test_scope(&forge, &spec, &task).await? else {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
             Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
@@ -119,9 +119,17 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]); `None` when no package owns them.
-async fn test_scope(forge: &Forge, task: &TaskInstance) -> Result<Option<Vec<String>>> {
+/// The task's test scope: for Cargo, the packages owning the files the fix and its tests change
+/// ([`spec::task_test_scope`]), or `None` when no package owns them; for C, an empty scope so
+/// the repository's configured build and test commands run.
+async fn test_scope(
+    forge: &Forge,
+    spec: &EnvSpec,
+    task: &TaskInstance,
+) -> Result<Option<Vec<String>>> {
+    if spec.language != spec::Language::Rust {
+        return Ok(Some(Vec::new()));
+    }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {
@@ -198,10 +206,14 @@ pub async fn test_run(
                 "cp /eval/in/model.patch /eval/in/test.patch /eval/ && exec bash /eval/in/run.sh"
                     .into(),
             ],
-            env: vec![(
-                "CARGO_BUILD_JOBS".into(),
-                nasiko_evals::agent::CARGO_JOBS.into(),
-            )],
+            env: if spec.language == spec::Language::Rust {
+                vec![(
+                    "CARGO_BUILD_JOBS".into(),
+                    nasiko_evals::agent::CARGO_JOBS.into(),
+                )]
+            } else {
+                Vec::new()
+            },
             inputs: vec![
                 file("model.patch", model_patch),
                 file("test.patch", test_patch),

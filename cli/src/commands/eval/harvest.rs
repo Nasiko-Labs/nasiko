@@ -177,7 +177,16 @@ fn save_task(
     linked: harvest::Linked,
 ) -> Result<Option<String>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
+    let rules = match store.load_spec(&repo.slug())? {
+        Some(spec) => nasiko_evals::TestPathRules::from_globs(&spec.test_paths),
+        None => {
+            let root = repo.root_files("HEAD").unwrap_or_default();
+            nasiko_evals::spec::propose(&repo.full_name(), &root, None)
+                .map(|spec| nasiko_evals::spec::test_path_rules(spec.language))
+                .unwrap_or_else(nasiko_evals::TestPathRules::rust_default)
+        }
+    };
+    let mut split = harvest::split_with_rules(&repo.diff(&base, &gold)?, &rules)?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(

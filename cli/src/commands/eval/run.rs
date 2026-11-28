@@ -19,7 +19,7 @@ use nasiko_evals::grade::{self, AgentExit, Grade, GradeInput};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::prompt::{self, ChatPrompt};
 use nasiko_evals::report::AttemptRecord;
-use nasiko_evals::spec::EnvSpec;
+use nasiko_evals::spec::{EnvSpec, Language};
 use nasiko_evals::{TaskInstance, TestPathRules, agent, cost, diff, harvest, testlog};
 use serde::{Deserialize, Serialize};
 
@@ -378,14 +378,19 @@ impl ModelRun<'_> {
                     read_only: false,
                 },
             ],
-            env: vec![
-                ("OPENCODE_CONFIG".into(), "/eval/in/opencode.json".into()),
-                ("OPENAI_BASE_URL".into(), base_url.to_string()),
-                ("EVAL_GATEWAY_SECRET".into(), key.secret.clone()),
-                ("HOME".into(), "/tmp/home".into()),
-                // Fewer parallel rustc jobs: lower peak memory, so builds are not OOM-killed.
-                ("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()),
-            ],
+            env: {
+                let mut env = vec![
+                    ("OPENCODE_CONFIG".into(), "/eval/in/opencode.json".into()),
+                    ("OPENAI_BASE_URL".into(), base_url.to_string()),
+                    ("EVAL_GATEWAY_SECRET".into(), key.secret.clone()),
+                    ("HOME".into(), "/tmp/home".into()),
+                ];
+                if spec.language == Language::Rust {
+                    // Fewer parallel rustc jobs: lower peak memory, so builds are not OOM-killed.
+                    env.push(("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()));
+                }
+                env
+            },
             limits: JobLimits {
                 wall: Duration::from_secs(wall),
                 cpus: 4.0,
@@ -548,7 +553,11 @@ pub fn grade_patch(
             container: "/eval".into(),
             read_only: true,
         }],
-        env: vec![("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into())],
+        env: if spec.language == Language::Rust {
+            vec![("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into())]
+        } else {
+            Vec::new()
+        },
         limits,
         label: label.to_string(),
         before_stop: None,

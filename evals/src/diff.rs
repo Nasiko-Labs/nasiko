@@ -132,6 +132,20 @@ impl TestPathRules {
         ])
     }
 
+    /// Default test-path rules for a C repository.
+    pub fn c_default() -> Self {
+        Self::from_globs(&[
+            "**/tests/**".to_string(),
+            "**/test/**".to_string(),
+            "**/*_test.c".to_string(),
+            "**/*_tests.c".to_string(),
+            "**/test_*.c".to_string(),
+            "**/tests_*.c".to_string(),
+            "**/test.c".to_string(),
+            "**/tests.c".to_string(),
+        ])
+    }
+
     pub fn is_test(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.is_match(path))
     }
@@ -180,11 +194,13 @@ pub fn split_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> SplitPatch {
             split.test.push(file);
             continue;
         }
-        if file.added.iter().any(|l| {
-            INLINE_TEST_MARKERS
-                .iter()
-                .any(|m| l.trim_start().starts_with(m))
-        }) {
+        if file.path().ends_with(".rs")
+            && file.added.iter().any(|l| {
+                INLINE_TEST_MARKERS
+                    .iter()
+                    .any(|m| l.trim_start().starts_with(m))
+            })
+        {
             split.mixed.push(file.path().to_string());
         }
         split.gold.push(file);
@@ -248,6 +264,30 @@ new file mode 100644
         assert!(rules.is_test("tests/a.rs"));
         assert!(rules.is_test("oss/x/src/foo_test.rs"));
         assert!(!rules.is_test("oss/x/src/testing.rs"));
+
+        let c_rules = TestPathRules::c_default();
+        assert!(c_rules.is_test("tests/test_parse.c"));
+        assert!(c_rules.is_test("test/unit.c"));
+        assert!(c_rules.is_test("src/foo_test.c"));
+        assert!(c_rules.is_test("src/test_foo.c"));
+        assert!(!c_rules.is_test("src/testing.c"));
+        assert!(!c_rules.is_test("src/parser.c"));
+    }
+
+    #[test]
+    fn non_rust_files_do_not_trigger_rust_inline_markers() {
+        let c_diff = "\
+diff --git a/src/foo.c b/src/foo.c
+--- a/src/foo.c
++++ b/src/foo.c
+@@ -1 +1,2 @@
+ int f(void) { return 1; }
++/* #[test] comment */
+";
+        let files = parse_unified(c_diff).expect("valid diff");
+        let split = split_tests(files, &TestPathRules::c_default());
+        assert!(split.mixed.is_empty());
+        assert_eq!(split.gold.len(), 1);
     }
 
     #[test]
