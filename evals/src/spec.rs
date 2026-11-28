@@ -606,6 +606,64 @@ pub fn go_task_scope(files: &[ChangedFile]) -> Option<Vec<String>> {
     })
 }
 
+/// A changed file as [`js_task_scope`] sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeFile {
+    pub path: String,
+    pub deleted: bool,
+}
+
+/// `*.test.*` / `*.spec.*` with a JS/TS extension, or anything under a `__tests__` folder.
+pub fn is_js_test_file(path: &str) -> bool {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    if dir.split('/').any(|c| c == "__tests__") {
+        return true;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"].contains(&ext)
+        && [".test", ".spec"]
+            .iter()
+            .any(|m| stem.strip_suffix(m).is_some_and(|s| !s.is_empty()))
+}
+
+/// Node test scope: the changed test files (a `__snapshots__/X.snap` counts as test file `X`),
+/// shell-quoted; Jest gets `--runTestsByPath` first. Empty means the whole suite.
+pub fn js_task_scope(runner: JsRunner, files: &[ScopeFile]) -> Vec<String> {
+    let mut paths: Vec<String> = files
+        .iter()
+        .filter(|f| !f.deleted)
+        .filter_map(|f| {
+            let p = f.path.as_str();
+            if let Some((above, snap)) = p.rsplit_once("/__snapshots__/") {
+                let x = snap.strip_suffix(".snap").filter(|x| is_js_test_file(x))?;
+                return Some(format!("{above}/{x}"));
+            }
+            if let Some(x) = p
+                .strip_prefix("__snapshots__/")
+                .and_then(|s| s.strip_suffix(".snap"))
+                .filter(|x| is_js_test_file(x))
+            {
+                return Some(x.to_string());
+            }
+            is_js_test_file(p).then(|| p.to_string())
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    // shortcut: a path with `'` cannot be single-quoted, so widen to the whole suite.
+    if paths.is_empty() || paths.iter().any(|p| p.contains('\'')) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    if runner == JsRunner::Jest {
+        out.push("--runTestsByPath".into());
+    }
+    out.extend(paths.iter().map(|p| format!("'{p}'")));
+    out
+}
+
 /// The runnable test command: scope filled in, and `{timeout}` set to 90% of the spec timeout
 /// (at least 60s) so Go reports the hung test before the harness kills the run.
 pub fn test_command(spec: &EnvSpec, scope: &[String]) -> String {
@@ -1152,5 +1210,63 @@ mod tests {
         let s = propose("o/r", &["pyproject.toml".into()], &files(&[])).unwrap();
         assert!(s.setup.iter().all(|c| !c.contains('\n')));
         assert!(s.setup[0].contains("'%s\\n'"));
+    }
+
+    fn sf(path: &str) -> ScopeFile {
+        ScopeFile { path: path.into(), deleted: false }
+    }
+
+    #[test]
+    fn jest_scope_lists_changed_test_files_literally() {
+        let files = [sf("src/a.ts"), sf("src/a.test.ts"), sf("src/b.spec.tsx")];
+        assert_eq!(
+            js_task_scope(JsRunner::Jest, &files),
+            ["--runTestsByPath", "'src/a.test.ts'", "'src/b.spec.tsx'"]
+        );
+    }
+    #[test]
+    fn vitest_scope_is_the_quoted_paths_alone() {
+        assert_eq!(js_task_scope(JsRunner::Vitest, &[sf("src/a.test.ts")]), ["'src/a.test.ts'"]);
+    }
+    #[test]
+    fn a_task_with_no_test_file_tests_everything() {
+        assert!(js_task_scope(JsRunner::Jest, &[sf("src/a.ts"), sf("package.json")]).is_empty());
+    }
+    #[test]
+    fn added_and_deleted_modules_do_not_change_the_scope() {
+        let deleted_src = ScopeFile { path: "src/old.ts".into(), deleted: true };
+        assert_eq!(
+            js_task_scope(JsRunner::Vitest, &[deleted_src, sf("src/new.ts"), sf("src/new.test.ts")]),
+            ["'src/new.test.ts'"]
+        );
+    }
+    #[test]
+    fn a_deleted_test_file_is_not_run() {
+        let gone = ScopeFile { path: "src/a.test.ts".into(), deleted: true };
+        assert!(js_task_scope(JsRunner::Vitest, &[gone]).is_empty());
+    }
+    #[test]
+    fn snapshots_map_to_their_test_file() {
+        assert_eq!(
+            js_task_scope(JsRunner::Vitest, &[sf("src/__snapshots__/a.test.ts.snap"), sf("src/a.test.ts")]),
+            ["'src/a.test.ts'"]
+        );
+    }
+    #[test]
+    fn route_style_paths_are_quoted_and_a_quote_widens_to_the_whole_suite() {
+        assert_eq!(
+            js_task_scope(JsRunner::Vitest, &[sf("app/(g)/[id]/page.test.tsx")]),
+            ["'app/(g)/[id]/page.test.tsx'"]
+        );
+        assert!(js_task_scope(JsRunner::Vitest, &[sf("a/it's.test.ts"), sf("b.test.ts")]).is_empty());
+    }
+    #[test]
+    fn which_paths_are_js_test_files() {
+        for p in ["a.test.ts", "x/b.spec.mjs", "src/__tests__/helper.ts", "c.test.jsx"] {
+            assert!(is_js_test_file(p), "{p}");
+        }
+        for p in ["a.ts", "contest.ts", "a.test.ts.orig", "latest.js", "a.test.json", "src/test.ts"] {
+            assert!(!is_js_test_file(p), "{p}");
+        }
     }
 }
