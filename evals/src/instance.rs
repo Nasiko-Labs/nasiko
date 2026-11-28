@@ -113,8 +113,6 @@ pub enum TestSource {
 pub enum SessionSource {
     ClaudeCode,
     Codex,
-    #[serde(rename = "opencode")]
-    OpenCode,
 }
 
 /// Number of session-id characters used in an instance id.

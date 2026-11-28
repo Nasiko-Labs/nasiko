@@ -7,10 +7,9 @@
 //! 2. [`link_tasks`]: given the commits in the session's window, which one (or which unbroken
 //!    run) is its work, or, for a long session, which commits are each a task of their own, and
 //!    which slice of the session produced each. Steps 3 to 5 then run once per task.
-//! 3. [`split_for`] the linked commits' diff into fix and tests, then
-//!    [`split_inline_rust_tests`] with the base and gold text of [`inline_test_paths`] (Rust
-//!    only; it does nothing for other languages).
-//! 4. [`has_tests_for`]: a commit that changes no test cannot be a task.
+//! 3. [`split`] the linked commits' diff into fix and tests, then
+//!    [`split_inline_rust_tests`] with the base and gold text of [`inline_test_paths`].
+//! 4. [`has_tests`]: a commit that changes no test cannot be a task.
 //! 5. [`draft_task`].
 
 use std::collections::BTreeMap;
@@ -21,7 +20,6 @@ use crate::diff::{self, DiffError, FileDiff, SplitPatch, TestPathRules};
 use crate::instance::{self, NasikoExtras, OriginalRun, TaskInstance, TaskStatus, TestSource};
 use crate::link::{self, CommitFacts, LinkDecision, LinkScore};
 use crate::session::SessionRecord;
-use crate::spec::Language;
 use crate::{patch, rust_tests};
 
 /// What happened to one session.
@@ -183,18 +181,12 @@ fn one_task(
     })
 }
 
-/// The linked commits' full diff (`first.parent..last`), split into fix and test files with the
-/// test-path rules of `language`.
-pub fn split_for(full_diff: &str, language: Language) -> Result<SplitPatch, DiffError> {
+/// The linked commits' full diff (`first.parent..last`), split into fix and test files.
+pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
     Ok(diff::split_tests(
         diff::parse_unified(full_diff)?,
-        &TestPathRules::for_language(language),
+        &TestPathRules::rust_default(),
     ))
-}
-
-/// [`split_for`] for a Rust repository.
-pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
-    split_for(full_diff, Language::Rust)
 }
 
 /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
@@ -267,21 +259,16 @@ pub fn split_inline_rust_tests(
     Ok(())
 }
 
-/// Whether the test patch changes a test, not just test helpers, in `language`: a commit whose
-/// only test changes are in shared helpers (`tests/common/mod.rs`, `tests/conftest.py`) or that
-/// has none cannot yield a test that fails before the fix and passes after it.
-pub fn has_tests_for(split: &SplitPatch, language: Language) -> bool {
-    split.test.iter().any(|f| match language {
-        Language::Rust => {
-            !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f)
-        }
-        Language::Python => is_python_test_file(f.path()) || adds_python_test(f),
-    })
-}
-
-/// [`has_tests_for`] for a Rust repository.
+/// Whether the test patch changes a test, not just test helpers: a commit whose only test
+/// changes are in shared helpers (`tests/common/mod.rs`) or that has none cannot yield a test
+/// that fails before the fix and passes after it. A test file counts when it is an integration
+/// test target (`tests/<name>.rs`, `tests/<name>/main.rs`), lies outside a `tests/` folder (an
+/// inline test module moved here, a `*_test.rs`), or adds a `#[…test…]` attribute.
 pub fn has_tests(split: &SplitPatch) -> bool {
-    has_tests_for(split, Language::Rust)
+    split
+        .test
+        .iter()
+        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f))
 }
 
 fn in_tests_folder(path: &str) -> bool {
@@ -299,23 +286,6 @@ fn is_test_target(path: &str) -> bool {
         [_, "main.rs"] => true,
         _ => false,
     }
-}
-
-/// A file pytest collects by default: `test_*.py` or `*_test.py`.
-fn is_python_test_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
-}
-
-/// Adds a pytest test to a file whose name pytest may not collect (`tests/helpers.py`): a
-/// `def test_…`, an `async def test_…`, or a `class Test…`.
-fn adds_python_test(file: &FileDiff) -> bool {
-    file.added.iter().any(|line| {
-        let line = line.trim_start();
-        line.starts_with("def test_")
-            || line.starts_with("async def test_")
-            || line.starts_with("class Test")
-    })
 }
 
 /// Adds an attribute whose last path segment names a test: `#[test]`, `#[tokio::test]`,
@@ -647,38 +617,6 @@ mod tests {
             "\n",
             "fn h() {}\n"
         )));
-    }
-
-    #[test]
-    fn python_tests_split_and_count_by_pytest_names() {
-        let only = |path: &str, old: &str, new: &str| {
-            split_for(&patch::diff_texts(path, Some(old), new), Language::Python).expect("splits")
-        };
-        let tests = only(
-            "tests/test_math.py",
-            "def test_a():\n    assert 1 == 1\n",
-            "def test_a():\n    assert 1 == 1\n\ndef test_b():\n    assert 2 == 2\n",
-        );
-        assert_eq!(tests.test.len(), 1);
-        assert!(tests.gold.is_empty());
-        assert!(has_tests_for(&tests, Language::Python));
-
-        // `conftest.py` is a helper, not a test.
-        let conftest = only("tests/conftest.py", "\n", "import pytest\n");
-        assert!(!has_tests_for(&conftest, Language::Python));
-
-        // A test function in a file pytest does not collect by name still counts.
-        let helpers = only("tests/helpers.py", "\n", "def test_x():\n    assert True\n");
-        assert!(has_tests_for(&helpers, Language::Python));
-
-        // The fix file is not a test file.
-        let fix = only(
-            "pkg/math.py",
-            "def add(a, b):\n    return a - b\n",
-            "def add(a, b):\n    return a + b\n",
-        );
-        assert!(fix.test.is_empty());
-        assert!(!has_tests_for(&fix, Language::Python));
     }
 
     #[test]

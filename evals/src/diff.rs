@@ -2,8 +2,6 @@
 
 use regex::Regex;
 
-use crate::spec::Language;
-
 /// One file's part of a unified diff.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileDiff {
@@ -134,24 +132,6 @@ impl TestPathRules {
         ])
     }
 
-    /// Default test-path rules for a Python repository: pytest's default file names
-    /// (`test_*.py`, `*_test.py`) and anything under a `tests/` folder.
-    pub fn python_default() -> Self {
-        Self::from_globs(&[
-            "**/test_*.py".to_string(),
-            "**/*_test.py".to_string(),
-            "**/tests/**".to_string(),
-        ])
-    }
-
-    /// The default rules for `language`.
-    pub fn for_language(language: Language) -> Self {
-        match language {
-            Language::Rust => Self::rust_default(),
-            Language::Python => Self::python_default(),
-        }
-    }
-
     pub fn is_test(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.is_match(path))
     }
@@ -268,20 +248,6 @@ new file mode 100644
         assert!(rules.is_test("tests/a.rs"));
         assert!(rules.is_test("oss/x/src/foo_test.rs"));
         assert!(!rules.is_test("oss/x/src/testing.rs"));
-    }
-
-    #[test]
-    fn python_test_rules_match_pytest_files() {
-        let rules = TestPathRules::python_default();
-        assert!(rules.is_test("tests/test_math.py"));
-        assert!(rules.is_test("pkg/math_test.py"));
-        assert!(rules.is_test("test_root.py"));
-        assert!(rules.is_test("tests/conftest.py"));
-        assert!(!rules.is_test("pkg/math.py"));
-        assert!(!rules.is_test("pkg/testing.py"));
-        // The language picks its own defaults.
-        assert!(TestPathRules::for_language(Language::Python).is_test("test_a.py"));
-        assert!(!TestPathRules::for_language(Language::Rust).is_test("test_a.py"));
     }
 
     #[test]

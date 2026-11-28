@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use nasiko_evals::harvest::{self, FileVersions, Linked, Outcome};
 use nasiko_evals::link;
-use nasiko_evals::spec::Language;
 use nasiko_evals::{TaskSource, TaskStatus};
 use serde_json::json;
 
@@ -137,10 +136,7 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let spec = store::spec(db, user, &forge.repo).await?;
-    let language = spec.as_ref().map(|s| s.language).unwrap_or(Language::Rust);
-    let mut split = harvest::split_for(&forge.diff(&base, &gold).await?, language)
-        .context("unreadable diff")?;
+    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(
@@ -152,7 +148,7 @@ async fn draft_and_insert(
         );
     }
     harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
-    if !harvest::has_tests_for(&split, language) {
+    if !harvest::has_tests(&split) {
         return Err(skipped(Outcome::NoTests.label()));
     }
     let mut task = harvest::draft_task(&forge.repo, linked, split);
@@ -161,10 +157,11 @@ async fn draft_and_insert(
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
+    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("unsupported: the repository's language cannot be built yet".into());
+            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"

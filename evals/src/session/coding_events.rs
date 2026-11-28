@@ -3,10 +3,9 @@
 //! server. Only the fields used here are read, and every one is optional, so the crate does
 //! not depend on the platform's event types.
 //!
-//! Typed messages come from each turn's `prompt`, edits from Edit / Write / MultiEdit (Claude
-//! Code) or edit / write (OpenCode) tool calls' `arguments` (the coding agent's raw tool input),
-//! and usage from each model call, keyed by the provider's message id so a reply split over
-//! several calls counts once.
+//! Typed messages come from each turn's `prompt`, edits from Edit / Write / MultiEdit tool
+//! calls' `arguments` (the coding agent's raw tool input), and usage from each model call,
+//! keyed by the provider's message id so a reply split over several calls counts once.
 
 use std::collections::BTreeSet;
 
@@ -37,16 +36,11 @@ pub fn from_payloads(
     if place.source_session_id.is_empty() {
         return Err(SessionError::NoSessionId);
     }
-    let events: Vec<Event> = payloads
+    let mut turns: Vec<Turn> = payloads
         .iter()
         .filter_map(|p| serde_json::from_value::<Event>(p.clone()).ok())
+        .map(|e| e.turn)
         .collect();
-    let source = events
-        .iter()
-        .find_map(|e| e.source.as_ref())
-        .map(session_source)
-        .unwrap_or(SessionSource::ClaudeCode);
-    let mut turns: Vec<Turn> = events.into_iter().map(|e| e.turn).collect();
     turns.sort_by_key(|t| t.started_at);
     let (Some(first), Some(last)) = (turns.first(), turns.iter().map(|t| t.ended_at).max()) else {
         return Err(SessionError::NoTimestamps);
@@ -100,7 +94,7 @@ pub fn from_payloads(
     edits.sort_by_key(|e: &FileEdit| e.at);
     Ok(SessionRecord {
         session_id: place.source_session_id.clone(),
-        source,
+        source: SessionSource::ClaudeCode,
         cwd: place.cwd.clone().unwrap_or_default(),
         git_branch: place.git_branch.clone().filter(|b| !b.is_empty()),
         git_branches: super::branches_in_order(place.git_branches.iter().cloned()),
@@ -122,40 +116,20 @@ fn file_edits(tool: &ToolCall, turn_start: DateTime<Utc>) -> Vec<FileEdit> {
     let Some(args) = tool.arguments.as_ref() else {
         return Vec::new();
     };
-    // Claude Code names the field `file_path`; OpenCode's tools use `path` (older OpenCode
-    // builds used `filePath`).
-    let path = ["file_path", "path", "filePath"]
-        .iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str));
-    let Some(path) = path else {
+    let Some(path) = args.get("file_path").and_then(Value::as_str) else {
         return Vec::new();
     };
-    // Claude Code capitalises its tool names and uses snake_case arguments; OpenCode uses
-    // lowercase names and camelCase arguments.
-    let text = |v: &Value, keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| v.get(*key).and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string()
-    };
-    let pairs: Vec<(String, String)> = match tool.name.to_ascii_lowercase().as_str() {
-        "edit" => vec![(
-            text(args, &["old_string", "oldString"]),
-            text(args, &["new_string", "newString"]),
-        )],
-        "write" => vec![(String::new(), text(args, &["content"]))],
-        "multiedit" => args
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let pairs: Vec<(String, String)> = match tool.name.as_str() {
+        "Edit" => vec![(text(args, "old_string"), text(args, "new_string"))],
+        "Write" => vec![(String::new(), text(args, "content"))],
+        "MultiEdit" => args
             .get("edits")
             .and_then(Value::as_array)
             .map(|edits| {
                 edits
                     .iter()
-                    .map(|e| {
-                        (
-                            text(e, &["old_string", "oldString"]),
-                            text(e, &["new_string", "newString"]),
-                        )
-                    })
+                    .map(|e| (text(e, "old_string"), text(e, "new_string")))
                     .collect()
             })
             .unwrap_or_default(),
@@ -179,28 +153,9 @@ fn file_edits(tool: &ToolCall, turn_start: DateTime<Utc>) -> Vec<FileEdit> {
         .collect()
 }
 
-/// Which harness the turn payloads came from, from the event's `source` (the platform's
-/// integration id). Payloads written before that field existed are Claude Code's.
-fn session_source(source: &Source) -> SessionSource {
-    let id = source.agent_id.as_deref().or(source.agent_name.as_deref());
-    match id {
-        Some("opencode") => SessionSource::OpenCode,
-        Some("codex") => SessionSource::Codex,
-        _ => SessionSource::ClaudeCode,
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct Event {
-    #[serde(default)]
-    source: Option<Source>,
     turn: Turn,
-}
-
-#[derive(Debug, Deserialize)]
-struct Source {
-    agent_id: Option<String>,
-    agent_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,67 +291,6 @@ mod tests {
             vec!["src/lib.rs", "src/m.rs", "tests/t.rs"]
         );
         assert!(has_content(&payloads[0]));
-    }
-
-    #[test]
-    fn reads_opencode_tools_and_source() {
-        let payloads = vec![json!({
-            "version": 1, "event_id": "t", "captured_at": "2026-11-01T10:00:00Z",
-            "capture_policy": "content",
-            "source": {"agent_id": "opencode", "agent_name": "opencode"},
-            "session": {"id": "s", "source_id": "ses_1"},
-            "turn": {"id": "t", "prompt": "do it",
-                     "started_at": "2026-11-01T10:00:00Z", "ended_at": "2026-11-01T10:05:00Z",
-                     "llm_calls": [],
-                     "tool_calls": [
-                       {"id": "e", "name": "edit",
-                        "arguments": {"path": "/r/src/a.rs", "oldString": "a", "newString": "b"}},
-                       {"id": "w", "name": "write",
-                        "arguments": {"path": "/r/tests/t.py", "content": "def test(): pass\n"}}
-                     ]}
-        })];
-        let place = SessionPlace {
-            source_session_id: "ses_1".into(),
-            cwd: Some("/r".into()),
-            ..SessionPlace::default()
-        };
-
-        let s = from_payloads(&place, &payloads).expect("rebuilds");
-
-        assert_eq!(s.source, SessionSource::OpenCode);
-        let paths: Vec<_> = s.edits.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, vec!["/r/src/a.rs", "/r/tests/t.py"]);
-        assert_eq!(s.edits[0].added_lines, vec!["b"]);
-        assert_eq!(s.edits[1].added_lines, vec!["def test(): pass"]);
-    }
-
-    #[test]
-    fn windows_separators_in_the_session_folder_and_edits_still_match() {
-        let payloads = vec![json!({
-            "version": 1, "capture_policy": "content",
-            "source": {"agent_id": "opencode", "agent_name": "opencode"},
-            "session": {"id": "s", "source_id": "ses_1"},
-            "turn": {"id": "t", "prompt": "do it",
-                     "started_at": "2026-11-01T10:00:00Z", "ended_at": "2026-11-01T10:05:00Z",
-                     "llm_calls": [],
-                     "tool_calls": [
-                       {"id": "e", "name": "edit",
-                        "arguments": {"path": "C:\\r\\src\\a.rs", "oldString": "a", "newString": "b"}}
-                     ]}
-        })];
-        let place = SessionPlace {
-            source_session_id: "ses_1".into(),
-            cwd: Some("C:/r".into()),
-            ..SessionPlace::default()
-        };
-
-        let s = from_payloads(&place, &payloads).expect("rebuilds");
-
-        assert_eq!(s.edited_paths_in(&["C:/r".into()]), vec!["src/a.rs"]);
-        assert_eq!(
-            s.task_start(&["C:/r".into()], &["src/a.rs".into()]),
-            Some("2026-11-01T10:00:00Z".parse().expect("time"))
-        );
     }
 
     #[test]
