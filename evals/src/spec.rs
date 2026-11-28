@@ -72,7 +72,7 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
             system_packages: vec![],
             setup: vec!["go mod download".into()],
             build_cmd: "go test -count=1 -exec /bin/true {scope}".into(),
-            test_cmd: "go test -v -count=1 -timeout 25m {scope}".into(),
+            test_cmd: "go test -v -count=1 -timeout {timeout} {scope}".into(),
             test_paths: vec![
                 "**/*_test.go".into(),
                 "**/testdata/**".into(),
@@ -319,6 +319,13 @@ pub fn go_task_scope(files: &[ModuleFile]) -> Option<Vec<String>> {
     })
 }
 
+/// The runnable test command: scope filled in, and `{timeout}` set to 90% of the spec timeout
+/// (at least 60s) so Go reports the hung test before the harness kills the run.
+pub fn test_command(spec: &EnvSpec, scope: &[String]) -> String {
+    let secs = std::cmp::max(60, spec.timeout_secs * 9 / 10);
+    with_scope(&spec.test_cmd, scope).replace("{timeout}", &format!("{secs}s"))
+}
+
 /// Exit codes of [`eval_script`] that are not the test command's own.
 pub const EXIT_MODEL_PATCH: i32 = 10;
 pub const EXIT_TEST_PATCH: i32 = 11;
@@ -335,7 +342,7 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
          {build} || exit {EXIT_BUILD}\n\
          {test}\n",
         build = with_scope(&spec.build_cmd, scope),
-        test = with_scope(&spec.test_cmd, scope),
+        test = test_command(spec, scope),
     )
 }
 
@@ -474,12 +481,30 @@ mod tests {
     }
 
     #[test]
+    fn go_test_timeout_follows_the_spec_timeout() {
+        let mut spec = propose("o/r", &["go.mod".into()], None).unwrap();
+        let scope = ["./a".to_string()];
+        assert_eq!(test_command(&spec, &scope), "go test -v -count=1 -timeout 1620s ./a");
+        spec.timeout_secs = 600;
+        assert_eq!(test_command(&spec, &scope), "go test -v -count=1 -timeout 540s ./a");
+        spec.timeout_secs = 30;
+        assert_eq!(test_command(&spec, &scope), "go test -v -count=1 -timeout 60s ./a");
+    }
+
+    #[test]
+    fn rust_test_command_is_unchanged() {
+        let spec = propose("o/r", &["Cargo.toml".into()], None).unwrap();
+        let scope = ["-p".to_string(), "x".to_string()];
+        assert_eq!(test_command(&spec, &scope), with_scope(&spec.test_cmd, &scope));
+    }
+
+    #[test]
     fn proposes_go_for_go_mod_repos() {
         let spec = propose("o/r", &["go.mod".into()], Some("module x\n\ngo 1.22.3\n")).expect("go");
         assert_eq!(spec.language, Language::Go);
         assert_eq!(spec.toolchain_image, "golang:1.22");
         assert_eq!(spec.build_cmd, "go test -count=1 -exec /bin/true {scope}");
-        assert_eq!(spec.test_cmd, "go test -v -count=1 -timeout 25m {scope}");
+        assert_eq!(spec.test_cmd, "go test -v -count=1 -timeout {timeout} {scope}");
         assert_eq!(
             spec.test_paths,
             ["**/*_test.go", "**/testdata/**", "**/tests/**"]
