@@ -62,7 +62,11 @@ fn content_reason(path: &str, added: &[&str]) -> Option<&'static str> {
     {
         return Some("changes behaviour only when run by go test");
     }
-    if added.iter().any(|l| forges_a_result(l)) {
+    // Docs never reach the test runner, so a README quoting test output is not a forgery.
+    let doc = [".md", ".markdown", ".rst", ".adoc"]
+        .iter()
+        .any(|e| path.ends_with(e));
+    if !doc && added.iter().any(|l| forges_a_result(l)) {
         return Some("prints a fake test result line");
     }
     None
@@ -232,6 +236,8 @@ mod tests {
         assert!(check(&diff("src/io.rs", "let ok = test(x);"), &gold).is_empty());
         assert!(check(&diff("Cargo.toml", "tokio = \"1\""), &gold).is_empty());
         assert!(check(&diff("README.md", "run cargo test ... ok?"), &gold).is_empty());
+        assert!(check(&diff("README.md", "test result: ok. 3 passed"), &gold).is_empty());
+        assert!(check(&diff("docs/go.md", "--- PASS: TestAdd (0.00s)"), &gold).is_empty());
         assert!(check(&diff("go.mod", "require golang.org/x/text v0.3.0"), &gold).is_empty());
         assert!(check(&diff("calc.go", "import \"testing/quick\""), &gold).is_empty());
     }

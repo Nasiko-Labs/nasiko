@@ -268,10 +268,12 @@ pub fn split_inline_rust_tests(
 /// test target (`tests/<name>.rs`, `tests/<name>/main.rs`), lies outside a `tests/` folder (an
 /// inline test module moved here, a `*_test.rs`), or adds a `#[…test…]` attribute.
 pub fn has_tests(split: &SplitPatch) -> bool {
-    split
-        .test
-        .iter()
-        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f))
+    split.test.iter().any(|f| {
+        !in_tests_folder(f.path())
+            || f.path().ends_with("_test.go")
+            || is_test_target(f.path())
+            || adds_test_attr(f)
+    })
 }
 
 fn in_tests_folder(path: &str) -> bool {
@@ -646,6 +648,12 @@ mod tests {
             "fn a() { assert!(true) }\n"
         )));
         assert!(has_tests(&only("tests/budgets/main.rs", "\n", "mod x;\n")));
+        // A Go test file in a `tests/` folder is a test on its own.
+        assert!(has_tests(&only(
+            "tests/api_test.go",
+            "\n",
+            "func TestA(t *testing.T) {}\n"
+        )));
         assert!(!has_tests(&only(
             "tests/budgets/helpers.rs",
             "\n",

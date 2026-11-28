@@ -57,6 +57,10 @@ pub struct ModelSummary {
     /// the tasks both ran. A range that holds 0 means the run cannot tell the two apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_vs_control: Option<Rate>,
+    /// Paired tasks where this model and the control got different results; ties say nothing
+    /// about which is better, so only these count towards calling a gap real.
+    #[serde(default)]
+    pub differing_tasks: u32,
     /// Share of tasks where every attempt resolved (pass^k); set when a task has several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every_attempt: Option<Rate>,
@@ -174,7 +178,8 @@ fn summarise_model(
     let resolved = hits.iter().filter(|h| **h).count();
     // An unpriced attempt adds nothing to `cost_usd` but can still be resolved, so dividing
     // would understate the cost of a solved task; say nothing instead of a number too low.
-    let unpriced_attempts = mine.iter().filter(|r| r.cost_usd.is_none()).count() as u32;
+    // Over `all`, like `cost_usd`: an infra-error attempt can have spent money too.
+    let unpriced_attempts = all.iter().filter(|r| r.cost_usd.is_none()).count() as u32;
     let (mut mine_vs_orig, mut orig) = (0.0, 0.0);
     for r in first_attempts(records, model) {
         if let (Some(c), Some(o)) = (r.cost_usd, r.original_cost_usd) {
@@ -205,6 +210,7 @@ fn summarise_model(
         failures,
         unpriced_attempts,
         delta_vs_control: (!is_control && !deltas.is_empty()).then(|| bootstrap(&deltas)),
+        differing_tasks: deltas.iter().filter(|d| d.0 != 0.0).count() as u32,
         every_attempt,
     }
 }
@@ -248,8 +254,8 @@ fn wilson(p: f64, n: f64) -> (f64, f64) {
     ((centre - half).max(0.0), (centre + half).min(1.0))
 }
 
-/// Paired tasks below which no gap is called real: even a clean sweep of 5 tasks has a two-sided
-/// sign-test p of 2 × 0.5^5 = 0.0625.
+/// Tasks with differing results below which no gap is called real: even a clean sweep of 5 has a
+/// two-sided sign-test p of 2 × 0.5^5 = 0.0625.
 const MIN_PAIRED_TASKS: u32 = 6;
 
 /// Σscore ÷ Σweight over `(score, weight)` units, with a 95% range from resampling whole units.
@@ -330,7 +336,7 @@ pub fn headline(m: &ModelSummary, control: Option<&str>, dataset: &str) -> Strin
         m.model, m.attempts
     );
     if let (Some(c), Some(d)) = (control, m.delta_vs_control) {
-        let verdict = if d.n < MIN_PAIRED_TASKS {
+        let verdict = if m.differing_tasks < MIN_PAIRED_TASKS {
             "too few tasks to tell"
         } else if d.low95 > 0.0 || d.high95 < 0.0 {
             "a real gap"
@@ -449,6 +455,19 @@ mod tests {
         assert!(headline(&s[1], Some("claude"), "ds").contains("a real gap"));
         assert_eq!(s[0].delta_vs_control, None);
         assert_eq!(s[1].every_attempt, None);
+        // Three wins and three ties: only three tasks tell the models apart.
+        let ties: Vec<AttemptRecord> = (0..6)
+            .flat_map(|i| {
+                let id = format!("t{i}");
+                [
+                    rec(&id, "claude", false, 1.0),
+                    rec(&id, "flint", i < 3, 0.0),
+                ]
+            })
+            .collect();
+        let s = summarise(&ties, "claude");
+        assert_eq!(s[1].differing_tasks, 3);
+        assert!(headline(&s[1], Some("claude"), "ds").contains("too few tasks to tell"));
         // One task, two attempts: one resolved. 50% resolved, 0% on every attempt.
         let mut again = rec("t0", "flint", true, 0.0);
         again.attempt = 2;
@@ -500,8 +519,9 @@ mod tests {
         assert_eq!((s[0].resolved.value, s[0].resolved.n), (1.0, 1));
         assert_eq!(s[0].attempts, 2);
         assert_eq!(s[0].failures.get("infra_error"), Some(&1));
-        assert_eq!(s[0].unpriced_attempts, 0);
-        assert_eq!(s[0].cost_per_resolved, Some(1.0));
+        // It may have made paid calls before failing: an unknown cost hides the per-solve figure.
+        assert_eq!(s[0].unpriced_attempts, 1);
+        assert_eq!(s[0].cost_per_resolved, None);
         assert!(headline(&s[0], None, "ds").contains("1 attempts hit a platform error"));
     }
 
