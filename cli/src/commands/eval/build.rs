@@ -384,6 +384,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn node_repos_get_a_jest_spec_and_a_test_file_scope() {
+        let files = BTreeMap::from([(
+            "package.json".to_string(),
+            r#"{"devDependencies":{"jest":"29"}}"#.to_string(),
+        )]);
+        let spec = spec::propose("o/r", &["package.json".into()], &files).unwrap();
+        assert_eq!(spec.language, spec::Language::TypeScript);
+        let scope = spec::js_task_scope(
+            spec::js_runner_of(&spec),
+            &[spec::ScopeFile { path: "src/a.test.ts".into(), deleted: false }],
+        );
+        assert!(
+            spec::with_scope(&spec.test_cmd, &scope)
+                .contains("--runTestsByPath 'src/a.test.ts'")
+        );
+    }
+
     fn outcome(code: i32, out: &str) -> JobOutcome {
         JobOutcome {
             exit_code: Some(code),
