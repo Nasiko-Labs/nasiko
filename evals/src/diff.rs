@@ -388,6 +388,16 @@ pub fn split_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> SplitPatch {
     split
 }
 
+/// Drops edits to `Cargo.lock`, which cargo writes itself. The task image's build can rewrite a
+/// stale committed lock file, and an agent's diff then carries changes that no longer apply to
+/// the grading image; cargo regenerates whatever the graded code needs.
+pub fn without_lock_files(files: Vec<FileDiff>) -> Vec<FileDiff> {
+    files
+        .into_iter()
+        .filter(|f| f.path().rsplit('/').next() != Some("Cargo.lock"))
+        .collect()
+}
+
 /// Drops test files, e.g. to clean a model's patch before grading.
 pub fn without_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> Vec<FileDiff> {
     files
@@ -487,6 +497,19 @@ mod tests {
         assert!(kept.is_empty());
         assert_eq!(denied.len(), 1);
         assert!(denied[0].sets_program);
+    }
+
+    #[test]
+    fn lock_files_are_left_out_of_the_graded_patch() {
+        let patch: String = ["Cargo.lock", "crates/a/Cargo.lock", "src/lib.rs"]
+            .iter()
+            .map(|p| section(p, "+x = 1"))
+            .collect();
+        let kept: Vec<String> = without_lock_files(parse_unified(&patch).expect("valid"))
+            .iter()
+            .map(|f| f.path().to_string())
+            .collect();
+        assert_eq!(kept, ["src/lib.rs"]);
     }
 
     #[test]

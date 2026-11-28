@@ -953,7 +953,10 @@ pub(super) struct GradeJob<'a> {
 pub(super) fn grade_attempt(job: &GradeJob) -> Result<(Grade, Option<Canary>)> {
     let (task, spec) = (job.task, job.spec);
     let rules = TestPathRules::from_globs(&spec.test_paths);
-    let files = diff::without_tests(diff::parse_unified(job.raw_patch)?, &rules);
+    let files = diff::without_lock_files(diff::without_tests(
+        diff::parse_unified(job.raw_patch)?,
+        &rules,
+    ));
     let (files, denied) = diff::without_build_config(files);
     let repo = spec
         .local_path
