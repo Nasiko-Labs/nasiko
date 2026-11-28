@@ -82,3 +82,6 @@ gke-key.json
 
 # lakehouse local cold data
 /data/
+
+# local eval smoke-test clones (never committed)
+.eval-smoke/
