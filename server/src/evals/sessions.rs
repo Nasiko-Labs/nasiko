@@ -99,6 +99,7 @@ impl Ineligible {
 
 /// One session in the harness's list.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
+#[schema(as = EvalSessionSummary)]
 pub struct SessionSummary {
     pub session_id: String,
     pub title: String,

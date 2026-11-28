@@ -89,6 +89,18 @@ struct ContentEntry {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct RecursiveTree {
+    tree: Vec<TreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+pub struct TreeEntry {
+    pub path: String,
+    pub mode: String,
+}
+
 impl GitHubService {
     /// The repository, when the token can read it; `Ok(None)` when GitHub answers 404 (it does
     /// for a private repository the token cannot see).
@@ -210,6 +222,30 @@ impl GitHubService {
             Err(Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// A complete Git tree at an immutable commit. Refuse truncated listings.
+    #[instrument(skip(self, token))]
+    pub async fn recursive_tree(
+        &self,
+        token: &str,
+        repo: &str,
+        commit: &str,
+    ) -> Result<Vec<TreeEntry>> {
+        validate_repo_full_name(repo)?;
+        validate_ref(commit)?;
+        let result: RecursiveTree = self
+            .api_client
+            .get_authed_params(
+                &format!("/repos/{repo}/git/trees/{commit}"),
+                token,
+                &[("recursive", "1")],
+            )
+            .await?;
+        if result.truncated {
+            return Err(Error::GitClone("repository tree was truncated".into()));
+        }
+        Ok(result.tree)
     }
 
     /// Names of the files and folders at the repository's root at `git_ref`.

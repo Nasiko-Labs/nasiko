@@ -158,6 +158,26 @@ impl Repo {
             .collect())
     }
 
+    pub fn head_commit(&self) -> Result<String> {
+        Ok(self
+            .git(&["rev-parse", "--verify", "HEAD^{commit}"])?
+            .trim()
+            .to_owned())
+    }
+
+    /// Read the tracked tree including directories. A file or symlink named tests is not a suite.
+    pub fn python_layout(&self, sha: &str) -> Result<Vec<String>> {
+        let tree = self.git(&["ls-tree", "-r", "-t", "-z", sha])?;
+        Ok(tree
+            .split_terminator('\0')
+            .filter_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let mode = meta.split_once(' ')?.0;
+                nasiko_evals::spec::python_layout_entry(path, mode).then(|| path.to_string())
+            })
+            .collect())
+    }
+
     /// Writes `git archive <sha>` (a tar of the tree, no history) to `out`.
     pub fn archive(&self, sha: &str, out: &Path) -> Result<()> {
         let out_arg = format!("--output={}", out.display());

@@ -245,6 +245,18 @@ pub async fn spec(db: &PgPool, user_id: Uuid, repo: &str) -> Result<Option<EnvSp
     Ok(row.map(|j| j.0))
 }
 
+/// Read only the display fields needed for a dataset in one tenant-scoped query.
+pub async fn repo_languages(
+    db: &PgPool,
+    user_id: Uuid,
+    repos: &[String],
+) -> Result<BTreeMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT repo, spec->>'language' FROM eval_specs WHERE user_id = $1 AND repo = ANY($2) AND jsonb_typeof(spec->'language') = 'string'"
+    ).bind(user_id).bind(repos).fetch_all(db).await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn save_spec(db: &PgPool, user_id: Uuid, repo: &str, spec: &EnvSpec) -> Result<()> {
     sqlx::query(
         "INSERT INTO eval_specs (user_id, repo, spec) VALUES ($1, $2, $3) \

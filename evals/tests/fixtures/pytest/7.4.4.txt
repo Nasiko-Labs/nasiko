@@ -1,0 +1,8 @@
+PASSED tests/test_examples.py::test_ok
+PASSED tests/test_examples.py::test_with_spaces[a b]
+PASSED tests/test_examples.py::test_with_spaces[a c]
+SKIPPED [1] tests/test_examples.py:17: optional display
+XFAIL tests/test_examples.py::test_expected - expected difference
+XPASS tests/test_examples.py::test_unexpected already works
+ERROR tests/test_collection.py - ValueError: controlled collection fixture
+FAILED tests/test_examples.py::test_no - assert 3 == 4

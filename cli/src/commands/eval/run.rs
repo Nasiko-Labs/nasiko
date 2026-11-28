@@ -20,7 +20,7 @@ use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::prompt::{self, ChatPrompt};
 use nasiko_evals::report::AttemptRecord;
 use nasiko_evals::spec::EnvSpec;
-use nasiko_evals::{TaskInstance, TestPathRules, agent, cost, diff, harvest, testlog};
+use nasiko_evals::{TaskInstance, agent, cost, diff, harvest, testlog};
 use serde::{Deserialize, Serialize};
 
 use super::build::{sanitize, test_limits};
@@ -410,8 +410,13 @@ impl ModelRun<'_> {
             .and_then(|e| opencode::parse_export(e).ok());
         let exit = agent_exit(&outcome, &out_dir, agent_record.as_ref());
         let raw = fs::read_to_string(out_dir.join("raw.patch")).unwrap_or_default();
-        let rules = TestPathRules::from_globs(&spec.test_paths);
-        let files = diff::without_tests(diff::parse_unified(&raw)?, &rules);
+        let files = diff::parse_unified(&raw)?;
+        let rejected = spec.protected_change(&files).is_some();
+        let files = if rejected {
+            Vec::new()
+        } else {
+            diff::without_tests(files, &spec.test_rules())
+        };
         let repo = spec
             .local_path
             .as_deref()
@@ -436,14 +441,18 @@ impl ModelRun<'_> {
                 self.run_id,
             )?
         };
-        let grade = grade::grade(&GradeInput {
-            fail_to_pass: &task.fail_to_pass,
-            pass_to_pass: &task.pass_to_pass,
-            agent_exit: exit,
-            patch_is_empty: model_patch.trim().is_empty(),
-            script_exit,
-            results: &results,
-        });
+        let grade = if rejected {
+            grade::rejected_patch(&task.fail_to_pass, &task.pass_to_pass)
+        } else {
+            grade::grade(&GradeInput {
+                fail_to_pass: &task.fail_to_pass,
+                pass_to_pass: &task.pass_to_pass,
+                agent_exit: exit,
+                patch_is_empty: model_patch.trim().is_empty(),
+                script_exit,
+                results: &results,
+            })
+        };
         let record = AttemptRecord {
             instance_id: task.instance_id.clone(),
             model: self.short.to_string(),
@@ -560,7 +569,10 @@ pub fn grade_patch(
     } else {
         outcome.exit_code
     };
-    Ok((exit, testlog::parse(spec.log_parser, &log)))
+    Ok((
+        exit,
+        testlog::parse_for_grading(spec.log_parser, &log).map_err(anyhow::Error::msg)?,
+    ))
 }
 
 fn outcome_word(g: &Grade) -> String {

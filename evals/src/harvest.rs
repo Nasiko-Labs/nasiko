@@ -34,6 +34,7 @@ pub enum Outcome {
     Unreadable,
     /// The linked commits change no test, so nothing could prove the task was done.
     NoTests,
+    ProtectedPatchPath,
 }
 
 impl Outcome {
@@ -46,6 +47,7 @@ impl Outcome {
             Outcome::Ambiguous => "ambiguous",
             Outcome::Unreadable => "unreadable",
             Outcome::NoTests => "no_tests",
+            Outcome::ProtectedPatchPath => "protected_patch_path",
         }
     }
 }
@@ -183,10 +185,12 @@ fn one_task(
 
 /// The linked commits' full diff (`first.parent..last`), split into fix and test files.
 pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
-    Ok(diff::split_tests(
-        diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
-    ))
+    split_with(full_diff, &TestPathRules::rust_default())
+}
+
+/// [`split`] with a repository's own test rules ([`crate::spec::EnvSpec::test_rules`]).
+pub fn split_with(full_diff: &str, rules: &TestPathRules) -> Result<SplitPatch, DiffError> {
+    Ok(diff::split_tests(diff::parse_unified(full_diff)?, rules))
 }
 
 /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
@@ -269,6 +273,18 @@ pub fn has_tests(split: &SplitPatch) -> bool {
         .test
         .iter()
         .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f))
+}
+
+/// A Python task must add or change a collected test module. Cargo uses its own target rules.
+pub fn has_language_tests(split: &SplitPatch, language: crate::spec::Language) -> bool {
+    match language {
+        crate::spec::Language::Rust => has_tests(split),
+        crate::spec::Language::Python => split.test.iter().any(|f| {
+            f.new_path
+                .as_deref()
+                .is_some_and(crate::spec::is_pytest_module)
+        }),
+    }
 }
 
 fn in_tests_folder(path: &str) -> bool {

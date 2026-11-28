@@ -19,12 +19,21 @@ use super::store::Store;
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
-    let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
-        .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
-    let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+    let head = repo.head_commit()?;
+    let mut root = repo.root_files(&head)?;
+    if spec::needs_python_tree(&root) {
+        root = repo.python_layout(&head)?;
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for name in spec::DETECT_FILES {
+        if root.iter().any(|f| f == name)
+            && let Some(text) = repo.file_at(&head, name)?
+        {
+            files.insert(name.to_string(), text);
+        }
+    }
+    let mut spec = spec::propose(&repo.full_name(), &root, &files)
+        .context("this repository can't be built for evals")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -116,7 +125,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, &spec, task)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -165,9 +174,14 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
+/// The task's test scope: for Python the test modules its tests change
+/// ([`spec::python_test_scope`]); for Rust the Cargo packages owning the files the fix and its
+/// tests change ([`spec::task_test_scope`]).
+fn test_scope(repo: &Repo, env: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
+    if env.language == spec::Language::Python {
+        return spec::python_test_scope(&diff::parse_unified(&task.test_patch)?)
+            .context("unsupported Python test path");
+    }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {
@@ -279,7 +293,8 @@ impl GateCtx<'_> {
         let built = outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD);
         Ok(RunOutcome {
             built,
-            results: testlog::parse(spec.log_parser, &log),
+            results: testlog::parse_for_grading(spec.log_parser, &log)
+                .map_err(anyhow::Error::msg)?,
         })
     }
 }
@@ -348,7 +363,7 @@ mod tests {
             outcome(EXIT_BUILD, "error: could not compile"),
             outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
         ];
-        let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let spec = spec::propose("o/r", &["Cargo.toml".into()], &Default::default()).expect("rust");
         let task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         let limits = test_limits(&spec, 2048);
@@ -375,6 +390,127 @@ mod tests {
             jobs.iter()
                 .all(|j| j.network == Network::None && j.limits.disk_mib == 2048)
         );
+    }
+
+    #[test]
+    fn python_repair_is_harvested_screened_and_frozen() -> Result<()> {
+        use super::super::{dataset, screen};
+        use nasiko_evals::{Difficulty, harvest};
+        use std::process::Command;
+
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("arithmetic");
+        fs::create_dir_all(project.join("tests"))?;
+        let git = |args: &[&str]| -> Result<()> {
+            let output = Command::new("git")
+                .current_dir(&project)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()?;
+            if !output.status.success() {
+                bail!("fixture git: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        fs::write(
+            project.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\n",
+        )?;
+        fs::write(project.join("requirements.txt"), "pytest==8.3.5\n")?;
+        fs::write(project.join("total.py"), "total = 1\n")?;
+        let test_path = project.join("tests/test_sum.py");
+        let original = "from total import total\n\ndef test_old(): assert total > 0\n";
+        fs::write(&test_path, original)?;
+        git(&["add", "."])?;
+        git(&["commit", "-qm", "base"])?;
+        let repo = Repo::open(&project)?;
+        let base = repo.head_commit()?;
+        fs::write(project.join("total.py"), "total = 2\n")?;
+        fs::write(
+            test_path,
+            format!(
+                "{original}\ndef test_fix(): assert total == 2\n\ndef test_order(): assert total > 0\n"
+            ),
+        )?;
+        git(&["commit", "-qam", "repair"])?;
+        let gold = repo.head_commit()?;
+
+        let store = Store::new(EvalLayout::new(temp.path().join("store")));
+        let spec = spec_detect(&store, &project)?;
+        let split = harvest::split_with(&repo.diff(&base, &gold)?, &spec.test_rules())?;
+        assert!(harvest::has_language_tests(&split, spec.language));
+        let mut task: TaskInstance = serde_json::from_str(include_str!("testdata/task.json"))?;
+        task.repo = repo.full_name();
+        task.base_commit = base.clone();
+        task.environment_setup_commit = base;
+        task.x_nasiko.gold_commit = gold;
+        task.patch = diff::join(&split.gold);
+        task.test_patch = diff::join(&split.test);
+        store.save_task(&task)?;
+
+        // The container boundary replays controlled stdout, including one transient failure.
+        let old = "PASSED tests/test_sum.py::test_old\n";
+        let run = |fixed, order| {
+            format!(
+                "{old}{fixed} tests/test_sum.py::test_fix\n{order} tests/test_sum.py::test_order\n"
+            )
+        };
+        let fake = FakeContainers::default();
+        *fake.outcomes.lock().unwrap() = vec![
+            outcome(0, old),
+            outcome(1, &run("FAILED", "PASSED")),
+            outcome(0, &run("PASSED", "PASSED")),
+            outcome(1, &run("FAILED", "FAILED")),
+            outcome(0, &run("PASSED", "PASSED")),
+        ];
+        let reports = build(
+            &store,
+            &fake,
+            &BuildArgs {
+                only: vec![],
+                runs: 2,
+            },
+        )?;
+        let Ok(GateVerdict::Reproducible(lists)) = &reports[0].verdict else {
+            bail!("unexpected gate: {:?}", reports[0].verdict);
+        };
+        assert_eq!(lists.flaky, ["tests/test_sum.py::test_order"]);
+        assert_eq!(lists.fail_to_pass, ["tests/test_sum.py::test_fix"]);
+        assert_eq!(lists.pass_to_pass, ["tests/test_sum.py::test_old"]);
+        let candidate = screen::needing_people(&store)?
+            .pop()
+            .context("awaiting screen")?;
+        assert_eq!(candidate.x_nasiko.test_scope, ["tests/test_sum.py"]);
+        assert_eq!(candidate.log_parser, "parse_log_pytest");
+        assert!(dataset::freeze(&store, "repairs").is_err());
+        screen::record_human_review(
+            &store,
+            candidate,
+            screen::HumanScores {
+                reviewer: "synthetic-fixture".into(),
+                clarity: 0,
+                test_validity: 0,
+                effort: Difficulty::Under15Min,
+                problems: vec![],
+            },
+        )?;
+        dataset::freeze(&store, "repairs")?;
+        let (_, frozen) = dataset::load(&store, "repairs@1")?;
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0].x_nasiko.status, TaskStatus::Verified);
+        assert_eq!(frozen[0].fail_to_pass, lists.fail_to_pass);
+        assert_eq!(frozen[0].pass_to_pass, lists.pass_to_pass);
+        Ok(())
     }
 
     #[test]

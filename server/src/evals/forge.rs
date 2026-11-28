@@ -174,6 +174,26 @@ impl Forge {
         Ok(texts)
     }
 
+    pub async fn head_commit(&self) -> Result<String> {
+        Ok(self
+            .svc
+            .commit(&self.token, &self.repo, &self.default_branch)
+            .await?
+            .sha)
+    }
+
+    pub async fn python_layout(&self, commit: &str) -> Result<Vec<String>> {
+        let entries = self
+            .svc
+            .recursive_tree(&self.token, &self.repo, commit)
+            .await?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| nasiko_evals::spec::python_layout_entry(&e.path, &e.mode))
+            .map(|e| e.path)
+            .collect())
+    }
+
     pub async fn root_files(&self, git_ref: &str) -> Result<Vec<String>> {
         Ok(self
             .svc

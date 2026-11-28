@@ -2,11 +2,11 @@
  * The Evals flow as stepper steps. The first is the dataset's source: the harness's sessions, or, when it has none, the
  * pre-defined SWE benchmarks.
  */
-import { Database, ListChecks, Scale, Trophy } from 'lucide-react'
+import { ClipboardCheck, Database, ListChecks, Scale, Trophy } from 'lucide-react'
 import type { StepperStep } from '@nasiko/ui/composites/stepper'
 import { copy } from './copy'
 
-export const STEP = { source: 0, dataset: 1, compare: 2 } as const
+export const STEP = { source: 0, dataset: 1, compare: 2, decision: 3 } as const
 export type Step = (typeof STEP)[keyof typeof STEP]
 
 export type Source = 'sessions' | 'benchmarks'
@@ -21,4 +21,5 @@ export const evalSteps = (
     : { title: copy.steps.benchmarks, icon: Trophy, detail: picked.source },
   { title: copy.steps.dataset, icon: Database, detail: picked.dataset },
   { title: copy.steps.compare, icon: Scale },
+  { title: copy.decision.title, icon: ClipboardCheck },
 ]

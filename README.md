@@ -94,6 +94,7 @@ Your cost history, policy and model choice stay with you, not with any one vendo
 | **Discovery**         | Finds Claude Code, Codex, OpenCode and Cursor CLI on a machine. Read-only: no account, nothing sent. |
 | **Session reporting** | Every completed turn, with its tokens and cost, lands in one dashboard. Past sessions are imported.  |
 | **Model routing**     | Point a harness at Nasiko instead of its vendor. Claude Code can run on your OpenAI key.             |
+| **[Replay evals](docs/EVALS.md)** | Replay Rust and supported Python tasks on two models. Compare resolved tasks and Router costs before switching. |
 
 ### TokenOps
 

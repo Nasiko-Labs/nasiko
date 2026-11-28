@@ -1,0 +1,2 @@
+fastmcp==2.14.7
+agntid-sdk @ git+https://github.com/AGNTID-AI/agntid-python.git@69556717061960ca610051076f341288412ee50d

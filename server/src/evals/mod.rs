@@ -80,6 +80,7 @@ pub fn router() -> Router<AppState> {
             get(api::get_run).delete(api::delete_run),
         )
         .route("/evals/runs/{id}/cancel", post(api::cancel_run))
+        .route("/evals/runs/{id}/decision", get(api::get_decision))
         .route(
             "/evals/runs/{id}/attempts/{attempt_id}",
             get(api::get_attempt),
