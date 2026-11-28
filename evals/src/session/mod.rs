@@ -101,12 +101,10 @@ impl SessionRecord {
             .iter()
             .filter(|e| after.is_none_or(|a| e.at > a))
             .filter(|e| {
-                repo_roots.iter().any(|r| {
-                    let root = format!("{}/", r.trim_end_matches('/'));
-                    e.path
-                        .strip_prefix(&root)
-                        .is_some_and(|rel| files.iter().any(|f| f == rel))
-                })
+                repo_roots
+                    .iter()
+                    .filter_map(|r| relative_to(&e.path, r))
+                    .any(|rel| files.contains(&rel))
             })
             .map(|e| e.at)
             .min()?;
@@ -160,20 +158,29 @@ impl SessionRecord {
     /// root are dropped. A repo can have several roots: its main folder and its `git worktree`s,
     /// which share one history, and a session may edit any of them.
     pub fn edited_paths_in(&self, repo_roots: &[String]) -> Vec<String> {
-        let roots: Vec<String> = repo_roots
-            .iter()
-            .map(|r| format!("{}/", r.trim_end_matches('/')))
-            .collect();
         let mut paths: Vec<String> = self
             .edits
             .iter()
-            .filter_map(|e| roots.iter().find_map(|r| e.path.strip_prefix(r.as_str())))
-            .map(str::to_string)
+            .filter_map(|e| repo_roots.iter().find_map(|r| relative_to(&e.path, r)))
             .collect();
         paths.sort();
         paths.dedup();
         paths
     }
+}
+
+/// `path` relative to `root`, with `/` separators. Accepts Windows paths (`\` separators,
+/// drive letter in either case), which Claude Code records verbatim on Windows.
+fn relative_to(path: &str, root: &str) -> Option<String> {
+    let norm = |p: &str| {
+        let mut p = p.replace('\\', "/");
+        if p.as_bytes().get(1) == Some(&b':') {
+            p[..1].make_ascii_lowercase();
+        }
+        p
+    };
+    let root = format!("{}/", norm(root).trim_end_matches('/'));
+    norm(path).strip_prefix(&root).map(str::to_string)
 }
 
 /// Most typed messages kept as context for rewriting the request (prompt P1).
@@ -246,4 +253,80 @@ pub enum SessionError {
     NoWorkingFolder,
     #[error("the log has no timestamps")]
     NoTimestamps,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_editing(paths: &[&str]) -> SessionRecord {
+        let at: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+        SessionRecord {
+            session_id: "s".into(),
+            source: SessionSource::ClaudeCode,
+            cwd: "/r".into(),
+            git_branch: None,
+            git_branches: vec![],
+            started_at: at,
+            ended_at: at,
+            user_messages: vec![UserMessage {
+                at,
+                text: "go".into(),
+            }],
+            edits: paths
+                .iter()
+                .map(|p| FileEdit {
+                    at,
+                    path: p.to_string(),
+                    added_lines: vec![],
+                })
+                .collect(),
+            usage: vec![],
+        }
+    }
+
+    const WIN_ROOT: &str = r"E:\nasiko hackathon\eval-go-demo";
+
+    #[test]
+    fn windows_paths_are_made_repo_relative_with_forward_slashes() {
+        let s = session_editing(&[
+            r"E:\nasiko hackathon\eval-go-demo\ordinals.go",
+            r"E:\nasiko hackathon\eval-go-demo\sub\x.go",
+            r"E:\nasiko hackathon\other\y.go",
+        ]);
+        assert_eq!(
+            s.edited_paths_in(&[WIN_ROOT.into()]),
+            ["ordinals.go", "sub/x.go"]
+        );
+    }
+
+    #[test]
+    fn drive_letter_case_and_slash_style_of_the_root_do_not_matter() {
+        let s = session_editing(&[r"E:\nasiko hackathon\eval-go-demo\ordinals.go"]);
+        for root in [
+            r"e:\nasiko hackathon\eval-go-demo",
+            "E:/nasiko hackathon/eval-go-demo",
+            r"e:\nasiko hackathon\eval-go-demo\",
+        ] {
+            assert_eq!(s.edited_paths_in(&[root.into()]), ["ordinals.go"], "{root}");
+        }
+    }
+
+    #[test]
+    fn task_start_finds_windows_edits() {
+        let s = session_editing(&[r"E:\nasiko hackathon\eval-go-demo\sub\x.go"]);
+        assert!(
+            s.task_start(&[WIN_ROOT.into()], &["sub/x.go".into()])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn posix_paths_still_work_and_outside_paths_are_dropped() {
+        let s = session_editing(&["/r/src/a.rs", "/rr/b.rs", "/x/c.rs"]);
+        assert_eq!(
+            s.edited_paths_in(&["/r".into(), "/r/".into()]),
+            ["src/a.rs"]
+        );
+    }
 }
