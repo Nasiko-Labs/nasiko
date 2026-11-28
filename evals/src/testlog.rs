@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum LogParserKind {
     Cargo,
+    GoTest,
 }
 
 impl LogParserKind {
@@ -17,6 +18,7 @@ impl LogParserKind {
     pub fn swebench_name(self) -> &'static str {
         match self {
             LogParserKind::Cargo => "parse_log_cargo",
+            LogParserKind::GoTest => "parse_log_gotest",
         }
     }
 }
@@ -36,7 +38,41 @@ pub type TestResults = BTreeMap<String, TestStatus>;
 pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
     match kind {
         LogParserKind::Cargo => parse_cargo(output),
+        LogParserKind::GoTest => parse_gotest(output),
     }
+}
+
+/// Reads `go test -v` output. `--- PASS|FAIL|SKIP: <name>` lines are held until the package's
+/// `ok|FAIL <pkg> …` summary line names the package. Anything still held at the end (timeout,
+/// kill) is kept under its bare name.
+fn parse_gotest(output: &str) -> TestResults {
+    let mut results = TestResults::new();
+    let mut pending: Vec<(String, TestStatus)> = Vec::new();
+    for line in output.lines() {
+        let verdict = line.trim_start().strip_prefix("--- ").and_then(|r| {
+            let (word, rest) = r.split_once(": ")?;
+            let status = match word {
+                "PASS" => TestStatus::Passed,
+                "FAIL" => TestStatus::Failed,
+                "SKIP" => TestStatus::Ignored,
+                _ => return None,
+            };
+            Some((rest.split_whitespace().next()?.to_string(), status))
+        });
+        if let Some(entry) = verdict {
+            pending.push(entry);
+        } else if !line.starts_with(char::is_whitespace)
+            && let mut f = line.split_whitespace()
+            && matches!(f.next(), Some("ok" | "FAIL"))
+            && let Some(pkg) = f.next()
+        {
+            for (name, status) in pending.drain(..) {
+                results.insert(format!("{pkg}::{name}"), status);
+            }
+        }
+    }
+    results.extend(pending);
+    results
 }
 
 /// Reads `cargo test` output: `Running … (target/debug/deps/<bin>-<hash>)` or
@@ -120,5 +156,58 @@ test src/lib.rs - compress (line 10) ... ok
             Some(&TestStatus::Passed)
         );
         assert_eq!(r.len(), 5);
+    }
+
+    const GO_OUT: &str = "\
+=== RUN   TestParse
+--- PASS: TestParse (0.00s)
+=== RUN   TestTable
+=== RUN   TestTable/one
+    --- PASS: TestTable/one (0.00s)
+=== RUN   TestTable/two
+    --- FAIL: TestTable/two (0.00s)
+--- FAIL: TestTable (0.00s)
+FAIL
+FAIL\texample.com/m/a\t0.01s
+=== RUN   TestParse
+--- PASS: TestParse (0.00s)
+=== RUN   TestSlow
+--- SKIP: TestSlow (0.00s)
+ok  \texample.com/m/b\t0.02s
+FAIL\texample.com/m/c [build failed]
+?   \texample.com/m/d\t[no test files]
+=== RUN   TestLast
+--- PASS: TestLast (0.00s)
+ok  \texample.com/m/e\t0.01s
+";
+
+    #[test]
+    fn go_results_are_keyed_by_package_so_same_names_do_not_collide() {
+        let r = parse(LogParserKind::GoTest, GO_OUT);
+        assert_eq!(r.get("example.com/m/a::TestParse"), Some(&TestStatus::Passed));
+        assert_eq!(r.get("example.com/m/b::TestParse"), Some(&TestStatus::Passed));
+    }
+
+    #[test]
+    fn go_subtests_skips_and_failures_are_recorded() {
+        let r = parse(LogParserKind::GoTest, GO_OUT);
+        assert_eq!(r.get("example.com/m/a::TestTable/one"), Some(&TestStatus::Passed));
+        assert_eq!(r.get("example.com/m/a::TestTable/two"), Some(&TestStatus::Failed));
+        assert_eq!(r.get("example.com/m/a::TestTable"), Some(&TestStatus::Failed));
+        assert_eq!(r.get("example.com/m/b::TestSlow"), Some(&TestStatus::Ignored));
+    }
+
+    #[test]
+    fn a_go_package_that_fails_to_build_adds_nothing_and_parsing_continues() {
+        let r = parse(LogParserKind::GoTest, GO_OUT);
+        assert!(!r.keys().any(|k| k.starts_with("example.com/m/c::")));
+        assert_eq!(r.get("example.com/m/e::TestLast"), Some(&TestStatus::Passed));
+        assert_eq!(r.len(), 7);
+    }
+
+    #[test]
+    fn go_parser_serialises_as_gotest() {
+        assert_eq!(serde_json::to_string(&LogParserKind::GoTest).unwrap(), "\"gotest\"");
+        assert_eq!(LogParserKind::GoTest.swebench_name(), "parse_log_gotest");
     }
 }
