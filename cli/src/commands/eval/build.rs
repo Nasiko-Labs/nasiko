@@ -189,16 +189,10 @@ fn test_scope(repo: &Repo, task: &TaskInstance, spec: &EnvSpec) -> Result<Vec<St
         }
         spec::Language::Go => {
             let mut files = Vec::new();
-            for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
-                for file in diff::parse_unified(text)? {
-                    if let Some(module) = repo.go_module_of(sha, file.path())? {
-                        files.push(spec::ModuleFile {
-                            path: file.path().to_string(),
-                            module,
-                            adds_or_removes_source: !in_tests
-                                && (file.old_path.is_none() || file.new_path.is_none()),
-                        });
-                    }
+            for mut file in spec::changed_files(&task.patch, &task.test_patch)? {
+                if let Some(module) = repo.go_module_of(sha, &file.path)? {
+                    file.owner = module;
+                    files.push(file);
                 }
             }
             spec::go_task_scope(&files)

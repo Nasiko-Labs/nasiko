@@ -263,27 +263,62 @@ pub fn manifests_named_above(path: &str, name: &str) -> Vec<String> {
     out
 }
 
-/// A file a Go task changes, with the nearest `go.mod` that owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Modified,
+    Added,
+    Deleted,
+}
+
+/// A file a task changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleFile {
+pub struct ChangedFile {
     pub path: String,
-    /// Path of the nearest `go.mod` (`"go.mod"` for the root module).
-    pub module: String,
-    /// The fix creates or deletes this source file, so its package may not exist at one commit.
-    pub adds_or_removes_source: bool,
+    /// Path of the nearest manifest that owns the file (`"go.mod"` for the Go root module);
+    /// `""` for languages without one.
+    pub owner: String,
+    /// The file is in the test patch, not the fix.
+    pub in_tests: bool,
+    pub change: ChangeKind,
+}
+
+/// Every file of the fix patch then the test patch, with `owner` left empty.
+pub fn changed_files(
+    fix_patch: &str,
+    test_patch: &str,
+) -> Result<Vec<ChangedFile>, crate::diff::DiffError> {
+    let mut out = Vec::new();
+    for (text, in_tests) in [(fix_patch, false), (test_patch, true)] {
+        for f in crate::diff::parse_unified(text)? {
+            let change = if f.old_path.is_none() {
+                ChangeKind::Added
+            } else if f.new_path.is_none() {
+                ChangeKind::Deleted
+            } else {
+                ChangeKind::Modified
+            };
+            out.push(ChangedFile {
+                path: f.path().to_string(),
+                owner: String::new(),
+                in_tests,
+                change,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Go test scope: the package directories (`.`, `./pkg/a`) the files belong to, or `./...` when
 /// none is a Go package file. `None` when no file is in the root module (nested modules are
 /// unsupported).
-pub fn go_task_scope(files: &[ModuleFile]) -> Option<Vec<String>> {
-    let root: Vec<&ModuleFile> = files.iter().filter(|f| f.module == "go.mod").collect();
+pub fn go_task_scope(files: &[ChangedFile]) -> Option<Vec<String>> {
+    let root: Vec<&ChangedFile> = files.iter().filter(|f| f.owner == "go.mod").collect();
     if root.is_empty() {
         return None;
     }
     if root
         .iter()
-        .any(|f| f.adds_or_removes_source && f.path.ends_with(".go"))
+        .any(|f| !f.in_tests && f.change != ChangeKind::Modified && f.path.ends_with(".go"))
     {
         return Some(vec!["./...".into()]);
     }
@@ -444,18 +479,47 @@ mod tests {
         assert!(propose("o/r", &["package.json".into()], None).is_none());
     }
 
-    fn mf(path: &str, module: &str) -> ModuleFile {
-        ModuleFile {
+    fn mf(path: &str, module: &str) -> ChangedFile {
+        ChangedFile {
             path: path.into(),
-            module: module.into(),
-            adds_or_removes_source: false,
+            owner: module.into(),
+            in_tests: false,
+            change: ChangeKind::Modified,
         }
+    }
+
+    fn fix_diff() -> String {
+        use crate::patch::diff_texts;
+        diff_texts("a/a.py", Some("x\n"), "y\n") + &diff_texts("a/b.py", None, "z\n")
+    }
+
+    fn test_diff() -> String {
+        "diff --git a/t/test_old.py b/t/test_old.py\ndeleted file mode 100644\n--- a/t/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n".into()
+    }
+
+    #[test]
+    fn changed_files_marks_side_and_kind() {
+        let files = changed_files(&fix_diff(), &test_diff()).unwrap();
+        let cf = |path: &str, in_tests, change| ChangedFile {
+            path: path.into(),
+            owner: "".into(),
+            in_tests,
+            change,
+        };
+        assert_eq!(
+            files,
+            vec![
+                cf("a/a.py", false, ChangeKind::Modified),
+                cf("a/b.py", false, ChangeKind::Added),
+                cf("t/test_old.py", true, ChangeKind::Deleted),
+            ]
+        );
     }
 
     #[test]
     fn a_go_fix_that_adds_or_removes_a_source_file_tests_the_whole_module() {
         let mut added = mf("pkg/new/n.go", "go.mod");
-        added.adds_or_removes_source = true;
+        added.change = ChangeKind::Added;
         assert_eq!(
             go_task_scope(&[added, mf("a/a.go", "go.mod")]),
             Some(vec!["./...".into()])
@@ -465,7 +529,7 @@ mod tests {
     #[test]
     fn adding_a_non_go_file_does_not_widen_the_go_scope() {
         let mut doc = mf("doc.md", "go.mod");
-        doc.adds_or_removes_source = true;
+        doc.change = ChangeKind::Added;
         assert_eq!(
             go_task_scope(&[doc, mf("internal/parse/lexer.go", "go.mod")]),
             Some(vec!["./internal/parse".into()])
