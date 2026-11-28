@@ -181,12 +181,16 @@ fn one_task(
     })
 }
 
-/// The linked commits' full diff (`first.parent..last`), split into fix and test files.
+/// The linked commits' full diff (`first.parent..last`), split into fix and test files using
+/// Rust's default test-path rules.
 pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
-    Ok(diff::split_tests(
-        diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
-    ))
+    split_with_rules(full_diff, &TestPathRules::rust_default())
+}
+
+/// The linked commits' full diff (`first.parent..last`), split into fix and test files using the
+/// given test-path rules.
+pub fn split_with_rules(full_diff: &str, rules: &TestPathRules) -> Result<SplitPatch, DiffError> {
+    Ok(diff::split_tests(diff::parse_unified(full_diff)?, rules))
 }
 
 /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
@@ -262,17 +266,23 @@ pub fn split_inline_rust_tests(
 /// Whether the test patch changes a test, not just test helpers: a commit whose only test
 /// changes are in shared helpers (`tests/common/mod.rs`) or that has none cannot yield a test
 /// that fails before the fix and passes after it. A test file counts when it is an integration
-/// test target (`tests/<name>.rs`, `tests/<name>/main.rs`), lies outside a `tests/` folder (an
-/// inline test module moved here, a `*_test.rs`), or adds a `#[…test…]` attribute.
+/// test target (`tests/<name>.rs`, `tests/<name>/main.rs`), a C test file, lies outside a
+/// `tests/` / `test/` folder (an inline test module moved here, a `*_test.rs`, `*_test.c`),
+/// or adds a Rust `#[…test…]` attribute / C test assertion.
 pub fn has_tests(split: &SplitPatch) -> bool {
-    split
-        .test
-        .iter()
-        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f))
+    split.test.iter().any(|f| {
+        !in_tests_folder(f.path())
+            || is_test_target(f.path())
+            || is_c_test_file(f)
+            || adds_test_attr(f)
+    })
 }
 
 fn in_tests_folder(path: &str) -> bool {
-    path.starts_with("tests/") || path.contains("/tests/")
+    path.starts_with("tests/")
+        || path.contains("/tests/")
+        || path.starts_with("test/")
+        || path.contains("/test/")
 }
 
 /// `…/tests/<name>.rs` or `…/tests/<name>/main.rs`.
@@ -286,6 +296,63 @@ fn is_test_target(path: &str) -> bool {
         [_, "main.rs"] => true,
         _ => false,
     }
+}
+
+/// A `.c` file inside `test/` or `tests/` counts when it is named as a test file (`test_*.c`,
+/// `*_test.c`, etc.), is a top-level test source (not a helper/common/mock file), or adds C test
+/// macros or assertions. Header files (`.h`) alone do not count.
+fn is_c_test_file(file: &FileDiff) -> bool {
+    let path = file.path();
+    if !path.ends_with(".c") {
+        return false;
+    }
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    let stem = filename.strip_suffix(".c").unwrap_or(filename);
+    if matches!(stem, "test" | "tests")
+        || stem.starts_with("test_")
+        || stem.starts_with("tests_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+    {
+        return true;
+    }
+    let is_direct_under_test_dir = ["tests/", "test/"].iter().any(|dir| {
+        path.rsplit_once(dir).is_some_and(|(before, rest)| {
+            (before.is_empty() || before.ends_with('/')) && !rest.contains('/')
+        })
+    });
+    if is_direct_under_test_dir
+        && !matches!(
+            stem,
+            "common"
+                | "helper"
+                | "helpers"
+                | "util"
+                | "utils"
+                | "mock"
+                | "mocks"
+                | "fixture"
+                | "fixtures"
+        )
+    {
+        return true;
+    }
+    const C_TEST_MARKERS: [&str; 11] = [
+        "TEST(",
+        "TEST_F(",
+        "TEST_CASE(",
+        "START_TEST(",
+        "cmocka_unit_test",
+        "RUN_TEST(",
+        "CU_add_test",
+        "mu_run_test",
+        "assert(",
+        "void test_",
+        "int main(",
+    ];
+    file.added
+        .iter()
+        .any(|line| C_TEST_MARKERS.iter().any(|m| line.contains(m)))
 }
 
 /// Adds an attribute whose last path segment names a test: `#[test]`, `#[tokio::test]`,
@@ -636,5 +703,49 @@ mod tests {
         let files = diff::parse_unified(&patch::diff_texts("src/lib.rs", Some(base), &tests_only))
             .expect("parses");
         assert!(graded_files(files, &texts).expect("grades").is_empty());
+    }
+
+    #[test]
+    fn c_commits_split_tests_and_ignore_test_helpers() {
+        let rules = TestPathRules::c_default();
+        let diff_str = format!(
+            "{}{}",
+            patch::diff_texts(
+                "src/calc.c",
+                Some("int add(int a, int b) { return a; }\n"),
+                "int add(int a, int b) { return a + b; }\n",
+            ),
+            patch::diff_texts(
+                "tests/test_calc.c",
+                Some("int main(void) { return 0; }\n"),
+                "#include <assert.h>\nint main(void) { assert(add(1, 2) == 3); return 0; }\n",
+            ),
+        );
+        let parts = split_with_rules(&diff_str, &rules).expect("splits");
+        assert_eq!(parts.gold.len(), 1);
+        assert_eq!(parts.test.len(), 1);
+        assert!(parts.mixed.is_empty());
+        assert!(has_tests(&parts));
+
+        let helper_only = split_with_rules(
+            &patch::diff_texts("tests/common/helpers.c", Some(""), "void helper(void) {}\n"),
+            &rules,
+        )
+        .expect("splits");
+        assert!(!has_tests(&helper_only));
+
+        let header_only = split_with_rules(
+            &patch::diff_texts("tests/helpers.h", Some(""), "#define H 1\n"),
+            &rules,
+        )
+        .expect("splits");
+        assert!(!has_tests(&header_only));
+
+        let in_test_dir = split_with_rules(
+            &patch::diff_texts("test/parser_test.c", Some(""), "void test_a(void) {}\n"),
+            &rules,
+        )
+        .expect("splits");
+        assert!(has_tests(&in_test_dir));
     }
 }

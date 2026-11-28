@@ -178,6 +178,21 @@ mod tests {
     }
 
     #[test]
+    fn c_images_omit_cargo_env_and_warm_build_the_c_project() {
+        let c = spec::propose("o/c-repo", &["CMakeLists.txt".into()], None).expect("c");
+        let env = env_dockerfile(&c);
+        assert!(env.starts_with(&format!("FROM {}\n", spec::DEFAULT_C_IMAGE)));
+        assert!(env.contains("build-essential cmake ninja-build pkg-config"));
+        assert!(!env.contains("CARGO_INCREMENTAL"));
+        let task = task_dockerfile("env:c", &c, &[]);
+        assert!(task.contains("RUN cmake -B build -DCMAKE_BUILD_TYPE=Debug || true"));
+        assert!(task.contains(
+            "RUN cmake -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j2 || true"
+        ));
+        assert!(!task.contains("CARGO_BUILD_JOBS"));
+    }
+
+    #[test]
     fn the_combined_recipe_is_env_then_task_steps() {
         let s = rust_spec();
         let df = combined_dockerfile(&s, &["-p a".into()]);

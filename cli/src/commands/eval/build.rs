@@ -24,7 +24,7 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
         .iter()
         .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
     let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+        .context("only Cargo (Rust) and C repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -116,7 +116,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, &spec, task)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -165,9 +165,13 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
+/// The task's test scope: for Cargo, the packages owning the files the fix and its tests change
+/// ([`spec::task_test_scope`]); for C, an empty scope so the repo's configured build and test
+/// commands run.
+fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
+    if spec.language != spec::Language::Rust {
+        return Ok(Vec::new());
+    }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {
@@ -380,5 +384,55 @@ mod tests {
     #[test]
     fn names_are_safe_for_docker() {
         assert_eq!(sanitize("repo__a1/b c"), "repo__a1-b-c");
+    }
+
+    #[test]
+    fn gate_runs_c_tasks_and_detects_compile_errors_and_ctest_failures() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(EvalLayout::new(dir.path()));
+        let fake = FakeContainers::default();
+        let ctest_pristine = "1/1 Test #1: test_add .........................   Passed    0.01 sec\n__NASIKO_C_TEST_EXIT__=0\n";
+        let ctest_after = "\
+1/2 Test #1: test_add .........................   Passed    0.01 sec
+2/2 Test #2: test_sub .........................***Failed    0.01 sec
+";
+        let ctest_pass = "\
+1/2 Test #1: test_add .........................   Passed    0.01 sec
+2/2 Test #2: test_sub .........................   Passed    0.01 sec
+__NASIKO_C_TEST_EXIT__=0
+";
+        *fake.outcomes.lock().expect("lock") = vec![
+            outcome(0, ctest_pristine),
+            outcome(EXIT_BUILD, "error: implicit declaration of function 'sub'"),
+            outcome(0, ctest_pass),
+        ];
+        let spec = spec::propose("o/c-repo", &["CMakeLists.txt".into()], None).expect("c");
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.eval_script = spec::eval_script(&spec, &[]);
+        task.log_parser = spec.log_parser.swebench_name().to_string();
+        let ctx = GateCtx {
+            store: &store,
+            containers: &fake,
+            task: &task,
+            spec: &spec,
+            limits: test_limits(&spec, 2048),
+        };
+        let run = |s, n| ctx.run(s, n).expect("runs");
+        let runs = GateRuns {
+            pristine: run(Setup::Pristine, 1),
+            before: vec![run(Setup::Before, 1)],
+            after: vec![run(Setup::After, 1)],
+        };
+        let GateVerdict::Reproducible(lists) = gate::judge(&runs) else {
+            panic!("reproducible");
+        };
+        assert_eq!(lists.fail_to_pass, vec!["test_sub"]);
+        assert_eq!(lists.pass_to_pass, vec!["test_add"]);
+        // Also verify CTest failure parsing keeps test_sub failing.
+        assert_eq!(
+            testlog::parse(spec.log_parser, ctest_after).get("test_sub"),
+            Some(&testlog::TestStatus::Failed)
+        );
     }
 }
