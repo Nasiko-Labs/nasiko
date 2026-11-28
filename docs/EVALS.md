@@ -145,10 +145,9 @@ reference to the dereference of a raw pointer`). The cap turns both kinds into w
 With lints capped by a hand-edited spec that set `RUSTFLAGS=--cap-lints=warn` in both
 commands, all 9 passed with no flaky test: 18 of 20.
 
-That figure was measured with the hand-edited spec, not with the setting described here.
-The setting (a variable in the image, below) has not been run in Docker; only its effect on
-cargo was checked, on a small crate with cargo 1.100. Quote 18 of 20 as "with lints capped
-by hand" until the gate has been run again with this setting.
+The gate was then run again from scratch with the setting described here (a variable in the
+image, below) and no change to the commands: again 18 of 20, this time with one flaky test
+found and dropped in one task. That is one repository; other repositories were not gated.
 
 * *How.* The repository's images set `CARGO_BUILD_RUSTFLAGS=--cap-lints=warn`. It is in the
   image, not in the commands, so the warm build, the gate, the agent's own `cargo` runs and
