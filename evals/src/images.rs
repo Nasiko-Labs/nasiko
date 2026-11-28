@@ -220,6 +220,7 @@ mod tests {
         let df = env_dockerfile(&spec);
         assert!(df.starts_with("FROM golang:1.22\n"));
         assert!(df.contains("GOTOOLCHAIN=local"));
+        assert!(df.contains("GOFLAGS=-p=2"));
         assert!(!df.contains("CARGO_"));
     }
 }

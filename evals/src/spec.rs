@@ -73,7 +73,11 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
             setup: vec!["go mod download".into()],
             build_cmd: "go test -count=1 -exec /bin/true {scope}".into(),
             test_cmd: "go test -v -count=1 -timeout 25m {scope}".into(),
-            test_paths: vec!["**/*_test.go".into(), "**/testdata/**".into()],
+            test_paths: vec![
+                "**/*_test.go".into(),
+                "**/testdata/**".into(),
+                "**/tests/**".into(),
+            ],
             log_parser: LogParserKind::GoTest,
             timeout_secs: 1800,
             memory_mib: DEFAULT_MEMORY_MIB,
@@ -456,6 +460,10 @@ mod tests {
         assert_eq!(spec.toolchain_image, "golang:1.22");
         assert_eq!(spec.build_cmd, "go test -count=1 -exec /bin/true {scope}");
         assert_eq!(spec.test_cmd, "go test -v -count=1 -timeout 25m {scope}");
+        assert_eq!(
+            spec.test_paths,
+            ["**/*_test.go", "**/testdata/**", "**/tests/**"]
+        );
         assert_eq!(spec.log_parser, LogParserKind::GoTest);
         assert_eq!(
             propose("o/r", &["go.mod".into()], None)
