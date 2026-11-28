@@ -44,7 +44,7 @@ heartbeat, and a job whose server stopped is taken over.
   with a price in the router's price book: a model the router cannot price stops at the
   preflight rather than producing a guessed cost. The attempt runs on the config's own model,
   pinned, so neither tier routing nor a fallback stands in for it.
-* Only Claude Code sessions and Cargo (Rust) repositories, so far.
+* Only Claude Code sessions and Cargo (Rust) or TypeScript (Vitest) repositories, so far.
 
 ### A local model served by llama-server
 
@@ -137,7 +137,7 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 
 ## Limits and known gaps
 
-* Claude Code sessions and Cargo repositories only.
+* Claude Code sessions and Cargo (Rust) / TypeScript (Vitest) repositories only.
 * A session is usable only if it was synced with chat history, and after its repository was
   recorded (re-sync older sessions to backfill it).
 * Tests run per affected Cargo package; integration tests that need a database or network fail
