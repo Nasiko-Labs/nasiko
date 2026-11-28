@@ -158,6 +158,10 @@ async fn test_scope(
             }
             Ok(spec::go_task_scope(&files))
         }
+        spec::Language::Python => Ok(Some(spec::python_task_scope(&spec::changed_files(
+            &task.patch,
+            &task.test_patch,
+        )?))),
     }
 }
 

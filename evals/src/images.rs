@@ -129,6 +129,7 @@ fn language_env(spec: &EnvSpec) -> &'static str {
     match spec.language {
         spec::Language::Rust => CARGO_LEAN_ENV,
         spec::Language::Go => GO_ENV,
+        spec::Language::Python => "",
     }
 }
 

@@ -42,6 +42,7 @@ pub struct EnvSpec {
 pub enum Language {
     Rust,
     Go,
+    Python,
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
@@ -52,14 +53,23 @@ pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
 /// Default Go toolchain image when `go.mod` gives no usable version.
 pub const DEFAULT_GO_IMAGE: &str = "golang:1";
 
-/// Proposes a spec from the files at the repo root; `toolchain` is the content of
-/// `rust-toolchain(.toml)` (Rust) or `go.mod` (Go) when present. `Cargo.toml` wins over `go.mod`.
+/// Default Python image when the repo's version files give no usable version.
+pub const DEFAULT_PYTHON_IMAGE: &str = "python:3.11";
+
+/// Proposes a spec from the files at the repo root; `toolchain` is the joined content of the
+/// files [`toolchain_files`] names. Precedence: `Cargo.toml`, then `go.mod`, then Python markers.
 /// `None` for unsupported repos.
 pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
     let has = |name: &str| root_files.iter().any(|f| f == name);
     if !has("Cargo.toml") {
         if !has("go.mod") {
-            return None;
+            let python = has("pyproject.toml")
+                || has("setup.py")
+                || has("setup.cfg")
+                || root_files
+                    .iter()
+                    .any(|f| f.starts_with("requirements") && f.ends_with(".txt"));
+            return python.then(|| python_spec(repo, toolchain));
         }
         let image = toolchain
             .and_then(go_version)
@@ -114,6 +124,135 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
         memory_mib: DEFAULT_MEMORY_MIB,
         local_path: None,
     })
+}
+
+fn python_spec(repo: &str, toolchain: Option<&str>) -> EnvSpec {
+    let collect = "python -m pytest";
+    let common = "--rootdir=. -o addopts= -p no:cacheprovider --continue-on-collection-errors {scope}";
+    let sh = |s: &str| s.to_string();
+    EnvSpec {
+        repo: repo.to_string(),
+        language: Language::Python,
+        toolchain_image: toolchain
+            .and_then(python_version)
+            .map(|v| format!("python:{v}"))
+            .unwrap_or_else(|| DEFAULT_PYTHON_IMAGE.to_string()),
+        system_packages: vec![],
+        setup: vec![
+            sh("printf '%s\n' '*.egg-info/' 'build/' '.eggs/' '__pycache__/' '.pytest_cache/' '.hypothesis/' '.coverage' >> .git/info/exclude"),
+            sh("python -m pip install -U pip || true"),
+            sh("python -m pip install pytest || true"),
+            sh("for f in *requirements*.txt requirements/*.txt tests/requirements*.txt; do [ -f \"$f\" ] && python -m pip install -r \"$f\" || true; done"),
+            sh("for g in test tests dev; do python -m pip install --group \"$g\" || true; done"),
+            sh("python -m pip install -e \".[test,tests,testing,dev]\" || python -m pip install -e . || python -m pip install . || true"),
+            sh("git add -A && git -c user.name=eval -c user.email=eval@nasiko.local commit -q --amend --no-edit"),
+        ],
+        build_cmd: format!("{collect} --collect-only -q {common} || [ $? -le 5 ]"),
+        test_cmd: format!("timeout -s INT -k 30s 25m {collect} -v -rfE --color=no {common}"),
+        test_paths: vec![
+            "**/tests/**".into(),
+            "**/test_*.py".into(),
+            "**/*_test.py".into(),
+            "**/conftest.py".into(),
+        ],
+        log_parser: LogParserKind::Pytest,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    }
+}
+
+/// The version-bearing files to read for the language [`propose`] would choose, in order.
+pub fn toolchain_files(root_files: &[String]) -> &'static [&'static str] {
+    let has = |name: &str| root_files.iter().any(|f| f == name);
+    if has("Cargo.toml") {
+        &["rust-toolchain.toml", "rust-toolchain"]
+    } else if has("go.mod") {
+        &["go.mod"]
+    } else if has("pyproject.toml")
+        || has("setup.py")
+        || has("setup.cfg")
+        || root_files
+            .iter()
+            .any(|f| f.starts_with("requirements") && f.ends_with(".txt"))
+    {
+        &[".python-version", "pyproject.toml", "setup.cfg", "setup.py"]
+    } else {
+        &[]
+    }
+}
+
+/// `3.12.1` or `>=3` as numeric parts; `None` when it does not start with a digit.
+fn version_parts(s: &str) -> Option<Vec<u32>> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let parts: Vec<u32> = digits.split('.').map_while(|p| p.parse().ok()).collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The Python image version (`major.minor`) from the joined version files: the declared lower
+/// bound (`requires-python`, `python_requires`, else a `.python-version` line) raised to at
+/// least 3.11, or the lower bound (at least 3.9) when an upper bound rules 3.11 out. `None`
+/// when no lower bound is declared.
+pub fn python_version(text: &str) -> Option<String> {
+    let mm = |p: &[u32]| (p[0], p.get(1).copied().unwrap_or(0));
+    let (mut lower, mut upper, mut pin) = (None, None, None);
+    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        if line.starts_with("requires-python") || line.starts_with("python_requires") {
+            let spec = line.split_once('=').map_or("", |(_, r)| r);
+            for clause in spec.split(',') {
+                let clause = clause.trim_matches(|c: char| c.is_whitespace() || "\"'".contains(c));
+                let (op, rest) = ["<=", ">=", "~=", "==", "<", ">"]
+                    .iter()
+                    .find_map(|op| clause.strip_prefix(op).map(|r| (*op, r.trim())))
+                    .unwrap_or(("", clause));
+                let Some(p) = version_parts(rest) else { continue };
+                let (major, minor) = mm(&p);
+                let next = Some((major, minor + 1));
+                match op {
+                    ">=" | ">" => lower = lower.or(Some((major, minor))),
+                    "~=" => {
+                        lower = lower.or(Some((major, minor)));
+                        if p.len() > 2 {
+                            upper = upper.or(next);
+                        }
+                    }
+                    "==" => {
+                        lower = lower.or(Some((major, minor)));
+                        if rest.ends_with(".*") {
+                            upper = upper.or(next);
+                        }
+                    }
+                    "<" => upper = upper.or(Some((major, minor))),
+                    "<=" => upper = upper.or(next),
+                    _ => {}
+                }
+            }
+        } else if pin.is_none() && line.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            pin = version_parts(line).map(|p| mm(&p));
+        }
+    }
+    let lower = lower.or(pin)?;
+    let v = lower.max((3, 11));
+    let v = if upper.is_some_and(|u| v >= u) { lower.max((3, 9)) } else { v };
+    Some(format!("{}.{}", v.0, v.1))
+}
+
+/// Python test scope: the folders of the test-side files the task adds or changes (a fixture
+/// widens to its folder), minus folders another entry covers; `["."]` when none is left.
+pub fn python_task_scope(files: &[ChangedFile]) -> Vec<String> {
+    let mut dirs: Vec<String> = files
+        .iter()
+        .filter(|f| f.in_tests && f.change != ChangeKind::Deleted)
+        .map(|f| f.path.rsplit_once('/').map_or(".", |(d, _)| d).to_string())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let all = dirs.clone();
+    dirs.retain(|d| !all.iter().any(|o| o != d && (o == "." || d.starts_with(&format!("{o}/")))));
+    if dirs.is_empty() {
+        dirs.push(".".into());
+    }
+    dirs
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -684,4 +823,105 @@ mod tests {
         assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast"));
         assert_eq!(cargo_scope(&[]), vec!["--workspace"]);
     }
+
+fn tf(path: &str, in_tests: bool, change: ChangeKind) -> ChangedFile {
+    ChangedFile { path: path.into(), owner: "".into(), in_tests, change }
+}
+fn t(path: &str) -> ChangedFile { tf(path, true, ChangeKind::Modified) }
+
+#[test]
+fn proposes_python_for_python_markers_and_cargo_then_go_win() {
+    for root in [vec!["pyproject.toml"], vec!["setup.py"], vec!["setup.cfg"],
+                 vec!["requirements.txt"], vec!["requirements-dev.txt"]] {
+        let root: Vec<String> = root.into_iter().map(String::from).collect();
+        assert_eq!(propose("o/r", &root, None).unwrap().language, Language::Python);
+    }
+    assert!(propose("o/r", &["requirements.md".into(), "README.md".into()], None).is_none());
+    assert_eq!(propose("o/r", &["pyproject.toml".into(), "go.mod".into()], None).unwrap().language, Language::Go);
+    assert_eq!(propose("o/r", &["pyproject.toml".into(), "Cargo.toml".into()], None).unwrap().language, Language::Rust);
+}
+
+#[test]
+fn python_spec_values_are_pinned() {
+    let s = propose("o/r", &["pyproject.toml".into()], None).unwrap();
+    assert_eq!(s.toolchain_image, "python:3.11");
+    assert_eq!(s.log_parser, LogParserKind::Pytest);
+    assert_eq!(s.test_paths, ["**/tests/**", "**/test_*.py", "**/*_test.py", "**/conftest.py"]);
+    assert_eq!(s.setup.len(), 7);
+    assert!(s.setup.last().unwrap().contains("commit -q --amend --no-edit"));
+    for cmd in [&s.build_cmd, &s.test_cmd] {
+        assert!(cmd.contains("--rootdir=.") && cmd.contains("-o addopts=") && cmd.contains("{scope}"));
+        assert!(cmd.contains("-p no:cacheprovider") && cmd.contains("--continue-on-collection-errors"));
+    }
+    assert!(s.test_cmd.starts_with("timeout -s INT -k 30s 25m python -m pytest -v -rfE --color=no"));
+    assert!(s.build_cmd.contains("--collect-only") && s.build_cmd.ends_with("|| [ $? -le 5 ]"));
+    assert_eq!(serde_json::to_string(&Language::Python).unwrap(), "\"python\"");
+}
+
+#[test]
+fn python_version_floors_at_the_default_and_respects_upper_bounds() {
+    let v = |s: &str| python_version(s).unwrap();
+    assert_eq!(v("requires-python = \">=3.8\""), "3.11");
+    assert_eq!(v("requires-python = \">=3.12\""), "3.12");
+    assert_eq!(v("requires-python = \">=3.9,<3.12\""), "3.11");
+    assert_eq!(v("requires-python = \">=3.8,<3.10\""), "3.9");
+    assert_eq!(v("requires-python = \">=3.7,<3.11\""), "3.9");
+    assert_eq!(v("requires-python = \"~=3.10.2\""), "3.10");
+    assert_eq!(v("requires-python = \"==3.12.*\""), "3.12");
+    assert_eq!(v("python_requires=\">=3.13\""), "3.13");
+    assert_eq!(v("python_requires = >=3.8"), "3.11");
+    assert_eq!(v("requires-python = \">=3\""), "3.11");
+}
+
+#[test]
+fn python_version_reads_python_version_files_and_ignores_noise() {
+    assert_eq!(python_version("3.12.1\n").as_deref(), Some("3.12"));
+    assert_eq!(python_version("3.10\n").as_deref(), Some("3.11"));
+    assert_eq!(python_version("3.12\n\n[project]\nrequires-python = \">=3.10\"\n").as_deref(), Some("3.11"));
+    assert_eq!(python_version("# requires-python = \">=3.13\"\n"), None);
+    assert_eq!(python_version("pypy3.10\n"), None);
+    assert_eq!(python_version("requires-python = \"<4\"\n"), None);
+    assert_eq!(python_version("[project]\nname = \"x\"\n"), None);
+}
+
+#[test]
+fn toolchain_files_follow_the_detection_precedence() {
+    let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(toolchain_files(&r(&["Cargo.toml", "go.mod", "pyproject.toml"])), ["rust-toolchain.toml", "rust-toolchain"]);
+    assert_eq!(toolchain_files(&r(&["go.mod", "pyproject.toml"])), ["go.mod"]);
+    assert_eq!(toolchain_files(&r(&["setup.py"])), [".python-version", "pyproject.toml", "setup.cfg", "setup.py"]);
+    assert!(toolchain_files(&r(&["README.md"])).is_empty());
+}
+
+#[test]
+fn a_joined_rust_toolchain_pair_gives_the_same_channel_as_the_toml_alone() {
+    let toml = "[toolchain]\nchannel = \"1.92\"\n";
+    assert_eq!(rust_channel(&format!("{toml}\n1.80\n")), rust_channel(toml));
+}
+
+#[test]
+fn python_scope_is_the_directories_of_the_touched_test_side_files() {
+    assert_eq!(python_task_scope(&[t("tests/test_a.py"), tf("src/pkg/a.py", false, ChangeKind::Modified)]), ["tests"]);
+    assert_eq!(python_task_scope(&[t("tests/unit/test_a.py"), t("tests/integ/test_b.py")]), ["tests/integ", "tests/unit"]);
+    assert_eq!(python_task_scope(&[t("src/pkg/test_x.py")]), ["src/pkg"]);
+    assert_eq!(python_task_scope(&[t("test_root.py")]), ["."]);
+}
+
+#[test]
+fn python_scope_widens_for_conftest_and_data_and_drops_covered_entries() {
+    assert_eq!(python_task_scope(&[t("tests/conftest.py"), t("tests/unit/test_a.py")]), ["tests"]);
+    assert_eq!(python_task_scope(&[t("tests/data/in.json"), t("tests/test_a.py")]), ["tests"]);
+    assert_eq!(python_task_scope(&[t("conftest.py"), t("tests/test_a.py")]), ["."]);
+    assert_eq!(python_task_scope(&[t("tests/test_a.py"), t("tests_extra/test_b.py")]), ["tests", "tests_extra"]);
+}
+
+#[test]
+fn python_scope_skips_deleted_tests_keeps_added_ones_and_never_returns_empty() {
+    assert_eq!(python_task_scope(&[tf("tests/new/test_n.py", true, ChangeKind::Added)]), ["tests/new"]);
+    assert_eq!(python_task_scope(&[tf("tests/test_old.py", true, ChangeKind::Deleted)]), ["."]);
+    assert_eq!(python_task_scope(&[tf("src/a.py", false, ChangeKind::Modified)]), ["."]);
+    let s = python_task_scope(&[t("tests/test_a.py"), t("tests/test_b.py")]);
+    assert!(s.iter().all(|e| !e.starts_with("./") && !e.ends_with('/')));
+    assert_eq!(s, ["tests"]);
+}
 }

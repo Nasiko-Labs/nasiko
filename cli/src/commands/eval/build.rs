@@ -198,6 +198,10 @@ fn test_scope(repo: &Repo, task: &TaskInstance, spec: &EnvSpec) -> Result<Vec<St
             spec::go_task_scope(&files)
                 .context("no file of the task is in the repository's root Go module")
         }
+        spec::Language::Python => Ok(spec::python_task_scope(&spec::changed_files(
+            &task.patch,
+            &task.test_patch,
+        )?)),
     }
 }
 
