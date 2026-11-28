@@ -17,10 +17,17 @@ import type { components } from '@nasiko/data-access/schema.gen'
 
 type S = components['schemas']
 
-export type SessionListResponse = S['SessionListResponse']
-export type SessionSummary = S['SessionSummary']
-export type SessionDetailResponse = S['SessionDetailResponse']
-export type SessionDetail = S['SessionDetail']
+// The recorded sessions API predates subagent totals. Older servers omit these
+// fields entirely, while current servers provide them even for a childless session.
+type OptionalFields<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>
+export type SessionSummary = OptionalFields<S['SessionSummary'], 'subagent_count' | 'subagents'>
+export type SessionDetail = OptionalFields<S['SessionDetail'], 'subagents'>
+export type SessionListResponse = {
+  data: Omit<S['SessionListData'], 'sessions'> & { sessions: SessionSummary[] }
+}
+export type SessionDetailResponse = {
+  data: Omit<S['SessionDetailData'], 'session'> & { session: SessionDetail }
+}
 export type TraceEntry = S['TraceEntry']
 export type TraceDetailResponse = S['TraceDetailResponse']
 export type TraceDetail = S['TraceDetail']

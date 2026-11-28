@@ -52,6 +52,8 @@ describe('Evals (docs/superpowers/specs/2026-11-23-evals-design.md)', () => {
     expect(stepButton(copy.steps.dataset)).toHaveAttribute('aria-current', 'step')
     const run = screen.getByRole('button', { name: copy.run })
     await waitFor(() => expect(run).toBeEnabled(), T)
+    // Each task names its repository's language.
+    expect(within(dataset).getAllByText(/ · (Rust|Python) · /).length).toBeGreaterThan(0)
     const models = within(dataset)
       .getAllByRole('checkbox')
       .filter((c) => c.id.startsWith('model-'))
@@ -70,11 +72,39 @@ describe('Evals (docs/superpowers/specs/2026-11-23-evals-design.md)', () => {
       within(table).getAllByText(`${copy.results.best}:`, { exact: false }).length,
     ).toBeGreaterThan(0)
     expect(within(results).getAllByText(copy.results.bestOverall).length).toBeGreaterThan(0)
+    // With two or more models, the Decision says whether switching from the first keeps results.
+    if (used.length > 1) {
+      await userEvent.click(stepButton(copy.decision.title))
+      const decision = await screen.findByRole('region', { name: copy.decision.title }, T)
+      expect(
+        await within(decision).findByText(
+          new RegExp(Object.values(copy.decision.verdict).join('|')),
+          {},
+          T,
+        ),
+      ).toBeInTheDocument()
+    }
 
     // Back on Sessions, the run is saved, and reopens from the URL.
     await userEvent.click(stepButton(copy.steps.sessions))
     const saved = await screen.findByRole('link', { name: /Open the run of/ }, T)
     expect(saved.getAttribute('href')).toMatch(/^\/evals\?dataset=.+&run=.+/)
+  })
+
+  it('shows a Python dataset with verified, rejected and flaky-dropped tasks', async () => {
+    renderApp('/evals')
+    await sessionBoxes()
+    const rows = screen.getAllByRole('row').filter((row) => within(row).queryByText('acme/billing'))
+    const box = rows
+      .flatMap((row) => within(row).queryAllByRole('checkbox'))
+      .find((b) => !b.hasAttribute('data-disabled'))
+    expect(box).toBeDefined()
+    await userEvent.click(box!)
+    await userEvent.click(screen.getByRole('button', { name: copy.generate(1) }))
+    const ds = await screen.findByRole('region', { name: copy.steps.dataset }, T)
+    expect(await within(ds).findByText(/Python · Verified/, {}, T)).toBeVisible()
+    expect(within(ds).getByText(/Python · Not usable · gate: NoFailToPass/)).toBeVisible()
+    expect(within(ds).getByText(/Python · Not usable · gate: AllFlaky/)).toBeVisible()
   })
 
   it('with no reviewer model, a person approves a kept task and it can run', async () => {

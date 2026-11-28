@@ -5,12 +5,14 @@ import { isEndpointAbsent } from '@nasiko/data-access/detect'
 import {
   benchmarksSchema,
   datasetSchema,
+  decisionSchema,
   runSchema,
   runsSchema,
   sessionsSchema,
   setupSchema,
   type EvalBenchmark,
   type EvalDataset,
+  type EvalDecision,
   type EvalRun,
   type EvalRunSummary,
   type EvalSession,
@@ -28,6 +30,8 @@ export const evalsKeys = {
   dataset: (id: string) => ['evals', 'dataset', id] as const,
   run: (id: string) => ['evals', 'run', id] as const,
   runs: ['evals', 'runs'] as const,
+  decision: (run: string, candidate: string, reference: string) =>
+    ['evals', 'decision', run, candidate, reference] as const,
 }
 
 const post = (body: unknown): RequestInit => ({
@@ -148,6 +152,24 @@ export function useEvalRun(id: string | undefined) {
         schema: runSchema,
       }),
     refetchInterval: (q) => (runBusy(q.state.data) ? EVALS_POLL_MS : false),
+  })
+}
+
+/** Whether a finished run shows that switching from `reference` to `candidate` keeps results. */
+export function useEvalDecision(
+  run: string,
+  candidate: string,
+  reference: string,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: evalsKeys.decision(run, candidate, reference),
+    enabled,
+    queryFn: ({ signal }) =>
+      apiData<EvalDecision>(
+        `/api/evals/runs/${encodeURIComponent(run)}/decision?${new URLSearchParams({ candidate, reference })}`,
+        { signal, schema: decisionSchema },
+      ),
   })
 }
 

@@ -24,6 +24,7 @@ import {
   fmtLatency,
   fmtLocalDateTime,
   fmtMoneyFine,
+  fmtPct,
   fmtShortDay,
 } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -33,6 +34,13 @@ import { asButton, Button } from '@nasiko/ui/primitives/button'
 import { Checkbox } from '@nasiko/ui/primitives/checkbox'
 import { Label } from '@nasiko/ui/primitives/label'
 import { Progress } from '@nasiko/ui/primitives/progress'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@nasiko/ui/primitives/select'
 import {
   Table,
   TableBody,
@@ -47,6 +55,7 @@ import {
   evalsKeys,
   useEvalBenchmarks,
   useEvalDataset,
+  useEvalDecision,
   useEvalRun,
   useEvalRuns,
   useEvalSessions,
@@ -67,7 +76,7 @@ import {
 } from './logic'
 import type { EvalsSearch } from './search'
 import { evalSteps, STEP, type Source, type Step } from './steps'
-import type { EvalBenchmark, EvalDataset, EvalRun, EvalSession } from './types'
+import type { EvalDecision, EvalBenchmark, EvalDataset, EvalRun, EvalSession } from './types'
 
 /** ponytail: Claude Code is the one harness evals support; a harness step comes back with a second one. */
 const HARNESS = 'claude'
@@ -336,16 +345,21 @@ export function EvalsPage({
   const source: Source = sessions.data.length ? 'sessions' : 'benchmarks'
   const fromBenchmarks = !!ds?.tasks.some((t) => t.benchmark_id)
   // The step asked for, unless what it shows isn't in the URL: then the last step that is.
+  const finishedRun =
+    runQuery.data?.status === 'done' && runQuery.data.models.length > 1 ? runQuery.data : undefined
   const shown: Step =
-    step === STEP.compare && search.run
-      ? STEP.compare
-      : step !== STEP.source && search.dataset
-        ? STEP.dataset
-        : STEP.source
+    step === STEP.decision && finishedRun
+      ? STEP.decision
+      : step === STEP.compare && search.run
+        ? STEP.compare
+        : step !== STEP.source && search.dataset
+          ? STEP.dataset
+          : STEP.source
   const canOpen = (i: number) =>
     i === STEP.source ||
     (i === STEP.dataset && !!search.dataset) ||
-    (i === STEP.compare && !!search.run)
+    (i === STEP.compare && !!search.run) ||
+    (i === STEP.decision && !!finishedRun)
   // Sessions need a server that runs evals and keeps chat history; unknown yet, the server decides.
   const canBuild = !setup.data || (setup.data.runner_available && setup.data.chat_history)
 
@@ -462,6 +476,8 @@ export function EvalsPage({
           )}
           {startRun.isError ? <Failed>{copy.runFailed}</Failed> : null}
         </>
+      ) : shown === STEP.decision && finishedRun ? (
+        <Decision key={finishedRun.id} run={finishedRun} />
       ) : (
         <>
           <StepHeading title={copy.results.title} />
@@ -646,6 +662,10 @@ function PickBox({ title, hint, children }: { title: string; hint: string; child
   )
 }
 
+function displayLanguage(language: string) {
+  return Object.hasOwn(copy.dataset.language, language) ? copy.dataset.language[language] : language
+}
+
 /** The dataset while it is built, why it failed, or its tasks and models to pick from. */
 function DatasetStep({
   dataset,
@@ -671,7 +691,9 @@ function DatasetStep({
       {sessions ? <Status>{copy.dataset.outcomes(tasks, sessions)}</Status> : null}
       <div className="grid gap-4 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <PickBox
-          title={copy.dataset.tasks}
+          title={[copy.dataset.tasks, ...(dataset.languages ?? []).map(displayLanguage)].join(
+            ' · ',
+          )}
           hint={fromBenchmarks ? copy.dataset.benchmarkTasksHint : copy.dataset.tasksHint}
         >
           <ul className="flex max-h-80 flex-col overflow-y-auto">
@@ -715,6 +737,7 @@ function DatasetStep({
                   <span className="min-w-0 truncate">{t.title}</span>
                   <span className="ml-auto shrink-0 text-xs text-muted-foreground">
                     {t.repo ? `${t.repo} · ` : ''}
+                    {t.language ? `${displayLanguage(t.language)} · ` : ''}
                     {copy.dataset.status[t.status] ?? t.status}
                     {t.reject_reason ? ` · ${t.reject_reason}` : ''}
                   </span>
@@ -998,5 +1021,105 @@ function Results({
       </ScrollTable>
       <p className="mt-2 text-xs text-muted-foreground">{copy.results.caption}</p>
     </>
+  )
+}
+
+const TONE = { pass: 'success', block: 'destructive', insufficient_evidence: 'warning' } as const
+
+/** Whether switching from the model in use to another keeps results, as the server's gate decides. */
+function Decision({ run }: { run: EvalRun }) {
+  const [reference, setReference] = useState(run.models[0]?.id ?? '')
+  const [candidate, setCandidate] = useState(run.models[1]?.id ?? '')
+  const same = reference === candidate
+  const decision = useEvalDecision(run.id, candidate, reference, !same)
+  const pick = (label: string, value: string, set: (v: string) => void) => (
+    <div className="flex flex-col gap-1">
+      <Label>{label}</Label>
+      <Select value={value} onValueChange={set}>
+        <SelectTrigger size="sm" aria-label={label} className="w-56 max-w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {run.models.map((m) => (
+            <SelectItem key={m.id} value={m.id}>
+              {m.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  )
+  const d = decision.data
+  return (
+    <div className="flex flex-col gap-3">
+      <h3 id="evals-decision" className="text-sm font-medium">
+        {copy.decision.title}
+      </h3>
+      <p className="text-sm text-muted-foreground">{copy.decision.hint}</p>
+      <div className="flex flex-wrap gap-4">
+        {pick(copy.decision.reference, reference, setReference)}
+        {pick(copy.decision.candidate, candidate, setCandidate)}
+      </div>
+      {same ? (
+        <Status>{copy.decision.chooseTwo}</Status>
+      ) : decision.isPending ? (
+        <PageLoader label={copy.loading} />
+      ) : decision.isError ? (
+        <LoadFailed title={copy.decision.loadFailed} retry={() => void decision.refetch()} />
+      ) : d ? (
+        <DecisionResult d={d} models={run.models} />
+      ) : null}
+    </div>
+  )
+}
+
+export function DecisionResult({ d, models }: { d: EvalDecision; models: EvalRun['models'] }) {
+  const pct = (v: number) => fmtPct(v * 100)
+  return (
+    <div role="status" className="flex flex-col gap-1 text-sm">
+      <Badge variant={TONE[d.verdict]}>{copy.decision.verdict[d.verdict] ?? d.verdict}</Badge>
+      {d.models.map((m) => (
+        <div key={m.model}>
+          <strong>{models.find((row) => row.id === m.model)?.name ?? m.model}</strong>
+          <span>
+            {' '}
+            ·{' '}
+            {copy.decision.rate(
+              pct(m.resolved.value),
+              pct(m.resolved.low95),
+              pct(m.resolved.high95),
+            )}
+          </span>
+          <span>
+            {' '}
+            ·{' '}
+            {m.cost_per_task_usd === null
+              ? copy.decision.missingPrice
+              : copy.decision.perTask(money(m.cost_per_task_usd))}
+          </span>
+          {m.share_of_reference !== null ? (
+            <span> · {copy.decision.share(pct(m.share_of_reference))}</span>
+          ) : null}
+        </div>
+      ))}
+      <span>{copy.decision.paired(d.paired)}</span>
+      {d.difference ? (
+        <span>
+          {copy.decision.difference(
+            pct(d.difference.value),
+            pct(d.difference.low95),
+            pct(d.difference.high95),
+          )}
+        </span>
+      ) : null}
+      {d.savings !== null ? <span>{copy.decision.savings(pct(d.savings))}</span> : null}
+      {d.reasons.length ? (
+        <ul className="list-disc pl-5 text-muted-foreground">
+          {d.reasons.map((r) => (
+            <li key={r}>{copy.decision.reasons[r] ?? r}</li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   )
 }

@@ -91,7 +91,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List the caller's deployments (superuser → all, newest 50 first). Callers
+         * List the caller's deployments (superuser → all, newest 50 first), skipping
+         *     soft-deleted agents — their rows are history, not deployments. Callers
          *     below deployer role get `200 {"available": false}` instead of an error —
          *     see `nasiko_server::unavailable`.
          */
@@ -142,6 +143,22 @@ export interface paths {
         get: operations["dev_env"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/discovered": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_discovered_agents"];
+        put?: never;
+        post: operations["register_discovered_agents"];
         delete?: never;
         options?: never;
         head?: never;
@@ -269,6 +286,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/{agent_id}/secrets/inherited": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The secret names an agent inherits from its owner's Settings → Secrets, each marked when the
+         *     agent's own secret of that name overrides it. Names only, never values. Owner-or-superuser
+         *     only; the list is the agent owner's, not the caller's.
+         */
+        get: operations["list_inherited_secrets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/{agent_id}/secrets/{name}": {
         parameters: {
             query?: never;
@@ -364,11 +402,24 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Issue a short-lived agent identity token for a local SDK process. The caller
-         *     must own the agent; the signing secret never leaves the control plane.
+         * Issue an agent identity token for a local SDK process. The caller must own the agent;
+         *     the signing secret never leaves the control plane.
+         * @description Short-lived (10 minutes) for coding agents, whose credential helper re-mints it on
+         *     demand. An A2A agent the CLI discovered (`discovered_on` set) reads its key once from its
+         *     environment at startup, so it gets the lifetime a deployed agent's key has
+         *     ([`DEFAULT_TTL_SECONDS`], one year).
          */
         post: operations["issue_llm_token"];
-        delete?: never;
+        /**
+         * Revoke every LLM routing token issued for the agent so far. `nasiko disconnect <coding-agent>`
+         *     calls this so a session still holding a cached token stops spending through the router at
+         *     once instead of when its token expires: the router refuses agent tokens issued before
+         *     `agents.llm_tokens_revoked_at`. Tokens issued afterwards work, so reconnecting needs nothing
+         *     more. Owner or superuser, like the MCP-token DELETE; idempotent. The time comes from this
+         *     process's clock, the clock that stamps a token's `iat`, not the database's. For a deployed
+         *     agent this also refuses its deploy-time token until its next redeploy re-mints one.
+         */
+        delete: operations["revoke_llm_tokens"];
         options?: never;
         head?: never;
         patch?: never;
@@ -388,8 +439,9 @@ export interface paths {
          * @description The same credential a deployed container receives as `MCP_GATEWAY_TOKEN`
          *     at deploy time (`mcp::wiring::inject_agent_gateway_token`), minted here on
          *     demand for a local coding agent (Claude Code / Codex / OpenCode, bound via
-         *     `nasiko connect`), which is never deployed and so never receives one
-         *     automatically. Owner-only, and restricted to CLI-bound rows
+         *     `nasiko connect`) or an A2A agent the CLI discovered on the user's machine
+         *     (`discovered_on` set), neither of which is ever deployed and so never
+         *     receives one automatically. Owner-only, and restricted to those rows
          *     (`coding_agent_integration_id` set): minting for a deployed agent would
          *     leave its running container(s) holding a token the row stops recognizing
          *     once the rotation grace window lapses, with no way to hand them the new
@@ -411,6 +463,31 @@ export interface paths {
          *     documented recovery.
          */
         delete: operations["revoke_mcp_token"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/my-llm-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The config the caller chose for this agent, used for the caller's own calls through it. Anyone who may
+         *     use the agent and does not own it.
+         */
+        get: operations["get_my_llm_config"];
+        /**
+         * Choose one of the caller's own configs for this agent: the caller's calls through it then run on that
+         *     config and the caller's key. Replaces an earlier choice.
+         */
+        put: operations["set_my_llm_config"];
+        post?: never;
+        /** Drop the caller's choice for this agent. Succeeds when nothing was set. */
+        delete: operations["delete_my_llm_config"];
         options?: never;
         head?: never;
         patch?: never;
@@ -495,6 +572,250 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/evals/datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_datasets"];
+        put?: never;
+        post: operations["create_dataset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/datasets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_dataset"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_dataset"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/datasets/{id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["create_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/harnesses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_harnesses"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/harnesses/{id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_sessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/price": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post_price"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/runs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_run"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_run"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/runs/{id}/attempts/{attempt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_attempt"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/runs/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cancel_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/runs/{id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whether the run shows that switching from `reference` to `candidate` keeps results: the same
+         *     check as `nasiko eval gate` (`nasiko_evals::switch`), so the page and a deploy script agree.
+         */
+        get: operations["get_decision"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/specs/{owner}/{repo}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_spec"];
+        put: operations["put_spec"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/tasks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_task"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/tasks/{id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["review_task"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/evals/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/import/github": {
         parameters: {
             query?: never;
@@ -523,8 +844,8 @@ export interface paths {
         put?: never;
         /**
          * Import an agent from an OCI registry: a source-tarball layer is built and
-         *     deployed like `/import/upload`; a plain container image is pulled and
-         *     deployed directly.
+         *     deployed like `/import/upload`; a plain container image is deployed
+         *     directly, pulled by the runtime.
          */
         post: operations["import_registry"];
         delete?: never;
@@ -670,7 +991,8 @@ export interface paths {
          *     2. `tools/list` (and initialize/ping) → allowed with agent-only identity
          *     3. `tools/call` with no/unknown/dead-flow traceparent → 403
          *     3b. …unless the agent's row is a CLI-bound local coding agent
-         *         (`coding_agent_integration_id` set) — such a row is never
+         *         (`coding_agent_integration_id` set) or an A2A agent the CLI discovered
+         *         on the user's machine (`discovered_on` set) — such a row is never
          *         dispatched through a flow, so a flow-less `tools/call` resolves to its
          *         owner instead of 403 (`agent_owner`, below `dispatch`)
          *     4. `tools/call` where the agent is not a recorded flow participant → 403
@@ -765,6 +1087,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mcp/agents/{agent_id}/my-connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/mcp/agents/{agent_id}/my-connections` — the connectors enabled on this agent,
+         *     each with where the *caller* stands (`ready`, `connected`, `needs_connection`,
+         *     `not_shared`). An agent's tools run on the chatting user's own connections, never its
+         *     owner's, so a user the agent is shared with reads this to see which they must connect.
+         *     Open to anyone who can use the agent; it reveals nothing about other users' connections.
+         */
+        get: operations["list_caller_connections"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mcp/agents/{agent_id}/permissions": {
         parameters: {
             query?: never;
@@ -794,8 +1139,9 @@ export interface paths {
          * @description Agent-wide (every connector's rules at once), so a non-agent-manager never
          *     gets the unfiltered view: if they can't manage the whole agent, the result
          *     is narrowed to only the connector(s) they themselves can manage
-         *     (`can_manage_agent_connector` — reachable, and either already granted to
-         *     this agent or the caller has at least ordinary access to it), e.g. so
+         *     (`can_manage_agent_connector` — reachable, and either owned by the caller
+         *     and already granted to this agent, or the caller has at least ordinary
+         *     access to it), e.g. so
          *     `agent-tools set-rule`'s read-modify-write can find that connector's
          *     existing rules. This works with zero relationship to the agent itself,
          *     e.g. a connector owner whose connector was granted to someone else's agent.
@@ -1378,6 +1724,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/me/coding-agents/privacy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["coding_agent_privacy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/me/coding-agents/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_sync_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/me/coding-agents/sync/{device_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["report_sync"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/me/coding-agents/sync/{device_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask a device to re-send its quarantined turns. The server only records the request; the
+         *     client sees a `retry_requested_at` newer than the last one it handled on its next report.
+         */
+        post: operations["request_sync_retry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/me/context": {
         parameters: {
             query?: never;
@@ -1559,6 +1973,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/observability/coding-agents/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_coding_agent_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/observability/finops/agent-hours": {
         parameters: {
             query?: never;
@@ -1676,6 +2106,27 @@ export interface paths {
         put?: never;
         /** LLM-generated cost insights from the caller-supplied FinOps KPI snapshot. */
         post: operations["get_finops_insights"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/observability/finops/model-routing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How the LLM router chose the model over the window: calls per precedence level and per tier
+         *     (NAS-1263). Scoped exactly as `/finops/savings` is — the caller's accessible agents, and only
+         *     the calls [`usage_user_ids`] lets them see.
+         */
+        get: operations["get_model_routing"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2355,8 +2806,10 @@ export interface components {
         Agent: {
             capabilities: unknown;
             /**
-             * @description Per-agent opt-in for structural payload compression on this agent's LLM calls
-             *     (`nasiko-compress`, applied in the LLM router). Off unless explicitly enabled.
+             * @description Per-agent opt-in for compression on this agent's traffic: structural payload compression
+             *     on its LLM calls (`nasiko-compress`, applied in the LLM router), brevity
+             *     (`llm-router/src/brevity.rs`) and session-history compression on a direct chat with it
+             *     (`router/a2a_dispatch.rs`). Off unless explicitly enabled.
              */
             compress_enabled?: boolean;
             /** Format: date-time */
@@ -2366,6 +2819,12 @@ export interface components {
             description?: string | null;
             display_name?: string | null;
             documentation_url?: string | null;
+            /**
+             * @description Whether this coding agent gates its tool use behind human approval
+             *     (NAS-842). Off unless explicitly enabled; only meaningful for
+             *     `workload_kind = acp_coding_agent`.
+             */
+            hitl_enabled?: boolean;
             icon_url?: string | null;
             /** Format: uuid */
             id: string;
@@ -2398,6 +2857,12 @@ export interface components {
             updated_at: string;
             url?: string | null;
             version: string;
+            /**
+             * @description Workload kind: `agent` (default), `mcp_connector`, or `acp_coding_agent`.
+             *     Exposed so clients can tell a coding agent apart from a normal one (e.g.
+             *     `nasiko chat` labels it, and `--coding-agent` asserts on it).
+             */
+            workload_kind?: string;
         };
         AgentDetailResponse: {
             additionalInterfaces?: unknown;
@@ -2430,6 +2895,11 @@ export interface components {
              *     missed `coding` (no "code" in it) while matching `encode`.
              */
             has_coding_skills: boolean;
+            /**
+             * @description Whether this coding agent gates its tool use behind human approval
+             *     (NAS-842). Served so a client can show and toggle the current state.
+             */
+            hitl_enabled: boolean;
             iconUrl?: string | null;
             /** Format: uuid */
             id: string;
@@ -2457,9 +2927,21 @@ export interface components {
              * @description Owner's user UUID — lets the UI label the owner row in grant lists.
              */
             owner_id: string;
+            /**
+             * @description The owner's parking choice: `auto` (parked when idle, woken by the next call) or
+             *     `resident` (always on). The Settings choice renders from this, for the reason
+             *     compress_enabled gives above.
+             */
+            parking_policy: string;
             preferredTransport: string;
             protocolVersion: string;
             provider?: unknown;
+            /**
+             * @description Whether this server keeps a `resident` agent always on. `false` where every framework
+             *     agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
+             *     so the UI shows the choice unavailable instead of offering one that has no effect.
+             */
+            resident_available: boolean;
             security: unknown[];
             securitySchemes: unknown;
             signatures: unknown[];
@@ -2527,6 +3009,11 @@ export interface components {
             previous?: null | components["schemas"]["AgentFinopsPrevious"];
             /** Format: int64 */
             prompt_tokens: number;
+            /**
+             * Format: double
+             * @description Sandbox-minutes this agent consumed in the dashboard window.
+             */
+            sandbox_minutes: number;
             /** Format: int64 */
             tool_call_count: number;
             /** Format: double */
@@ -2649,8 +3136,6 @@ export interface components {
             agent_name?: string | null;
             /** Format: double */
             avg_latency_ms?: number | null;
-            /** Format: int64 */
-            traces: number;
             /** Format: double */
             total_cost_usd: number;
             /** Format: int64 */
@@ -2659,6 +3144,8 @@ export interface components {
             total_output_tokens: number;
             /** Format: int64 */
             total_tokens: number;
+            /** Format: int64 */
+            traces: number;
         };
         /**
          * @description Doc-only schema for `crate::Paginated<AgentUsage>` (the generic envelope
@@ -2705,6 +3192,47 @@ export interface components {
              */
             pinned_model?: string | null;
         };
+        /** @description One attempt's totals. */
+        AttemptUsage: {
+            /** @description The attempt tag, as the eval runner sent it. */
+            attempt: string;
+            /** Format: int64 */
+            cache_creation_tokens: number;
+            /** Format: int64 */
+            cache_read_tokens: number;
+            /**
+             * Format: int64
+             * @description Calls the router served for the attempt, failed ones included.
+             */
+            calls: number;
+            /** Format: double */
+            cost_usd: number;
+            /**
+             * Format: int64
+             * @description Calls whose cost is an estimate: priced at an inferred rate, with no price record, or failed
+             *     with an unreported prompt (its cost may be understated).
+             */
+            estimated_calls: number;
+            /**
+             * Format: int64
+             * @description Of `calls`, those that reached the provider and failed.
+             */
+            failed_calls: number;
+            /**
+             * Format: int64
+             * @description Fresh prompt tokens, disjoint from the two cache counts.
+             */
+            input_tokens: number;
+            /** @description Every model that served a call, sorted. */
+            models: string[];
+            /** Format: int64 */
+            output_tokens: number;
+            /**
+             * @description The least certain price any call was given: `Exact` < `Family` < `Static` < `Ratio` <
+             *     `Default`. A call with no price record counts as `Default`.
+             */
+            worst_price_source: string;
+        };
         AuthorizeRequest: {
             client_id?: string | null;
             redirect_url?: string | null;
@@ -2714,6 +3242,14 @@ export interface components {
         };
         ChangeRoleRequest: {
             role: string;
+        };
+        /** @description What this server keeps of a local coding agent's sessions. */
+        CodingAgentPrivacy: {
+            /**
+             * @description Whether chat history — prompts, responses, tool output — is kept. When false (every hosted
+             *     server), only what prices a session is: tokens, model, cost, timings, tool names.
+             */
+            chat_history: boolean;
         };
         ConnectRequest: {
             /** Format: uuid */
@@ -2779,6 +3315,12 @@ export interface components {
             description?: string | null;
             display_name?: string | null;
             documentation_url?: string | null;
+            /**
+             * @description Enable human-in-the-loop approval for this coding agent's tool use
+             *     (NAS-842): each ACP permission request is routed to a human instead of
+             *     auto-approved. Omitted = off. Only meaningful for `acp_coding_agent`.
+             */
+            hitl_enabled?: boolean | null;
             icon_url?: string | null;
             image?: string | null;
             metadata?: unknown;
@@ -2787,6 +3329,13 @@ export interface components {
             tags?: string[] | null;
             url?: string | null;
             version?: string | null;
+            /**
+             * @description Workload kind for this agent: `agent` (default), `mcp_connector`, or
+             *     `acp_coding_agent`. Set to `acp_coding_agent` to register an ACP coding
+             *     agent so the proxy drives it over a stdio turn instead of HTTP. Omitted
+             *     defaults to `agent`.
+             */
+            workload_kind?: string | null;
         };
         CreateAuthConfig: {
             client_id?: string | null;
@@ -2812,9 +3361,35 @@ export interface components {
             name: string;
             oauth_client_id?: string | null;
             oauth_client_secret?: string | null;
+            /** @description Explicit OAuth scope (space-separated), replacing automatic selection. */
+            oauth_scopes?: string | null;
+            /**
+             * @description Force (`true`) or suppress (`false`) the RFC 8707 `resource` parameter;
+             *     omit to let discovery decide.
+             */
+            oauth_send_resource?: boolean | null;
             transport?: string;
             url: string;
             url_param_name?: string | null;
+        };
+        /** @description `POST /api/evals/datasets` body. */
+        CreateDataset: {
+            /**
+             * Format: int32
+             * @description Runs of each gate set-up, 1-5 (default 3).
+             */
+            gate_runs?: number | null;
+            harness: string;
+            /** @description The LLM configs that screen tasks; default: the rewriter. Empty: the caller reviews. */
+            reviewer_ids?: string[] | null;
+            /**
+             * Format: uuid
+             * @description The LLM config that rewrites requests as issues; default: the config of the model the
+             *     sessions mostly used, else the caller's default config.
+             */
+            rewriter_id?: string | null;
+            /** @description Up to 50 of the harness's session ids. */
+            session_ids: string[];
         };
         CreateLlmConfigRequest: {
             /**
@@ -2870,6 +3445,18 @@ export interface components {
             tier2_model?: string | null;
             tier3_model?: string | null;
         };
+        /** @description `POST /api/evals/datasets/{id}/runs` body. */
+        CreateRun: {
+            /**
+             * Format: int32
+             * @description Attempts per task and model, 1-5 (default 1).
+             */
+            attempts?: number | null;
+            /** @description The caller's LLM configs to test (`models[].id` of the dataset). */
+            model_ids: string[];
+            /** @description Verified tasks of the dataset. */
+            task_ids: string[];
+        };
         CreateSecret: {
             name: string;
             value: string;
@@ -2907,12 +3494,42 @@ export interface components {
         DailyUsage: {
             /** Format: date */
             date: string;
-            /** Format: int64 */
-            traces: number;
             /** Format: double */
             total_cost_usd: number;
             /** Format: int64 */
             total_tokens: number;
+            /** Format: int64 */
+            traces: number;
+        };
+        /** @description A dataset in the caller's list. */
+        DatasetSummary: {
+            /** Format: date-time */
+            created_at: string;
+            harness: string;
+            /** Format: uuid */
+            id: string;
+            sessions: number;
+            status: string;
+        };
+        /** @description A dataset as the Evals section shows it. */
+        DatasetView: {
+            /** Format: date-time */
+            created_at: string;
+            error?: string | null;
+            harness: string;
+            /** Format: uuid */
+            id: string;
+            languages: string[];
+            models: components["schemas"]["ModelView"][];
+            /** @description What happened to each picked session (`task`, `no_match`, `no_repo`, ...). */
+            outcomes: {
+                [key: string]: string;
+            };
+            progress: components["schemas"]["Progress"];
+            repos: string[];
+            /** @description `harvesting`, `preparing`, `ready` or `failed`. */
+            status: string;
+            tasks: components["schemas"]["TaskView"][];
         };
         DeletedAgent: {
             /** Format: uuid */
@@ -2951,6 +3568,39 @@ export interface components {
                 [key: string]: string;
             };
         };
+        DiscoveredAgentEntry: {
+            /** @description The card's `name`, as last reported. */
+            card_name: string;
+            /** Format: uuid */
+            id: string;
+            /** @description The copy id the CLI reported it with; `null` when it reported none. */
+            instance?: string | null;
+            /**
+             * Format: date-time
+             * @description When the router last handled an LLM call made with this agent's key; `null` if never.
+             */
+            last_llm_call_at?: string | null;
+            /** @description The catalog name. */
+            name: string;
+            /** @description `registered` while the machine's last report included it, `stopped` once one did not. */
+            status: string;
+            /**
+             * Format: date-time
+             * @description When a report last changed it: its last registration, or when it was marked stopped.
+             */
+            updated_at: string;
+        };
+        DiscoveredAgentInput: {
+            /** @description The agent card as the agent serves it. */
+            card: unknown;
+            /**
+             * @description Which copy of the agent this is, when the machine runs it more than once: an opaque id
+             *     that stays the same across restarts (the CLI hashes the folder or container serving
+             *     it). Two copies with one card name are two agents; without it, the card name alone
+             *     identifies the agent on its machine.
+             */
+            instance?: string | null;
+        };
         /**
          * @description Doc-only schema for the standard `ApiResponse` envelope when a handler has
          *     no payload to return (`ApiResponse::ok(json!(null), …)`): `data` is always
@@ -2964,6 +3614,23 @@ export interface components {
              * @example 200
              */
             status_code: number;
+        };
+        /** @description One session in the harness's list. */
+        EvalSessionSummary: {
+            /** Format: double */
+            cost_usd: number;
+            eligible: boolean;
+            git_branch?: string | null;
+            ineligible_reason?: null | components["schemas"]["Ineligible"];
+            models: string[];
+            /** @description `owner/name`, when the session's repository is known. */
+            repo?: string | null;
+            session_id: string;
+            /** Format: date-time */
+            started_at: string;
+            title: string;
+            /** Format: int64 */
+            turns: number;
         };
         FinopsAttributions: {
             rows: components["schemas"]["AgentFinopsRow"][];
@@ -2992,6 +3659,12 @@ export interface components {
             spend_by_agent: components["schemas"]["SpendByAgentBreakdown"];
             summary: components["schemas"]["FinopsSummary"];
             token_usage: components["schemas"]["FinopsTokenUsage"];
+            /**
+             * @description Who spent it: one row per user in the window, largest spender first, under the same
+             *     filters as everything above. A caller who may not see other users gets only their own
+             *     row (`handler::get_finops_dashboard`).
+             */
+            users: components["schemas"]["UserFinopsRow"][];
         };
         FinopsDashboardResponse: {
             data: components["schemas"]["FinopsDashboardData"];
@@ -3090,13 +3763,22 @@ export interface components {
             /** Format: double */
             total_cost: number;
             total_operations: number;
+            /**
+             * Format: double
+             * @description Sandbox-minutes (Running time) consumed in the dashboard window, deleted agents
+             *     included. Container-hours carry no price here, so sandbox time is reported in minutes
+             *     only and is not part of `total_cost`. `finops/insights` does not carry it: that endpoint
+             *     only relays client-supplied figures to the model.
+             */
+            total_sandbox_minutes: number;
             /** @description Older materializations without recorded pricing confidence. */
             unknown_confidence_calls: number;
             /**
-             * @description Calls in the window that consumed tokens but carry no cost (no price row
-             *     for the model — e.g. a custom provider with no price book). `SUM(cost_usd)`
-             *     silently skips these, so `total_cost` under-reports; this surfaces the gap
-             *     as a known number rather than a smaller one.
+             * @description Calls in the window that consumed tokens with no price row for the model
+             *     (e.g. a custom provider with no price book): they carry no cost, or a cost
+             *     at the default rate (`metadata.pricing.source = 'Default'`). Either way
+             *     `total_cost` is not a looked-up figure for them; this surfaces the gap as a
+             *     known number.
              */
             unpriced_calls: number;
         };
@@ -3131,6 +3813,151 @@ export interface components {
             /** @description `"owner/repo"` — the caller's GitHub connection must already be authorized for it. */
             repository: string;
         };
+        /** @description One connected coding harness. */
+        Harness: {
+            /** @description The integration id (`claude`, `codex`, `opencode`, `cursor`). */
+            id: string;
+            /** Format: date-time */
+            last_active_at?: string | null;
+            /** Format: int64 */
+            sessions: number;
+            /** @description Whether evals can be built from its sessions yet (Claude Code only, for now). */
+            supported: boolean;
+        };
+        HarnessEntry: components["schemas"]["HarnessTotals"] & {
+            harness: string;
+            /**
+             * @description Most turns first, ties by name. A mixed-model turn has no single model
+             *     (`trace_usage.model` is NULL) and is left out, so these need not add up
+             *     to the harness's own totals.
+             */
+            models: components["schemas"]["HarnessModel"][];
+            /**
+             * Format: int64
+             * @description Subagent sessions whose first turn started in the window.
+             */
+            subagent_runs: number;
+            /** @description Most calls first, ties by name. */
+            tools: components["schemas"]["HarnessTool"][];
+            /** @description The first names in `models`. */
+            top_models: string[];
+        };
+        /** @description `GET /api/evals/harnesses` answer. */
+        HarnessList: {
+            /** @description Whether this server keeps coding sessions' chat history, which tasks are built from. */
+            chat_history: boolean;
+            /** @description Whether the caller's GitHub account is connected (repositories are read through it). */
+            github_connected: boolean;
+            harnesses: components["schemas"]["Harness"][];
+            /**
+             * @description Whether this server builds datasets and runs evals (`EVAL_ENABLED` and a container
+             *     backend).
+             */
+            runner_available: boolean;
+        };
+        /** @description One model's share of a harness's turns in the window. */
+        HarnessModel: {
+            /** Format: double */
+            cost_usd: number;
+            model: string;
+            /**
+             * Format: int64
+             * @description Every token class, as `HarnessTotals::tokens` counts them.
+             */
+            tokens: number;
+            /** Format: int64 */
+            turns: number;
+        };
+        /** @description One tool's calls through a harness in the window. */
+        HarnessTool: {
+            /** Format: int64 */
+            calls: number;
+            /**
+             * Format: int64
+             * @description Calls that ended `failed` or `timed_out`: ingest's `turn_tool_errors`
+             *     rule. A denied or cancelled call is the user's decision, not a failure.
+             */
+            failed: number;
+            name: string;
+        };
+        HarnessTotals: {
+            /** Format: int64 */
+            active_devs: number;
+            /** Format: double */
+            cost_usd: number;
+            /**
+             * Format: double
+             * @description Change in **turns** against the previous window, one decimal. `null`
+             *     without `compare`, and when the previous window had no turns — an
+             *     undefined percentage, not a fabricated 0.
+             */
+            delta_pct?: number | null;
+            /**
+             * Format: int64
+             * @description Registered (developer, harness) pairs with no turn in the window.
+             */
+            idle_seats: number;
+            /**
+             * Format: int64
+             * @description Users with at least one non-deleted agent row for (owner, harness).
+             */
+            registered_devs: number;
+            /**
+             * Format: int64
+             * @description Distinct active, non-deleted users in scope. Always 1 here: the caller.
+             */
+            scope_devs: number;
+            /** Format: int64 */
+            sessions: number;
+            /** Format: int64 */
+            tokens: number;
+            /** Format: int64 */
+            turns: number;
+            /** Format: int64 */
+            unpriced_calls: number;
+        };
+        /** @description One agent's past-session import. */
+        ImportProgress: {
+            /**
+             * Format: int32
+             * @description Sessions processed so far.
+             */
+            done: number;
+            error?: string | null;
+            /**
+             * Format: int32
+             * @description Sessions that could not be read.
+             */
+            failed: number;
+            /**
+             * Format: int32
+             * @description Turns queued locally that the server has not accepted yet.
+             */
+            pending?: number;
+            /**
+             * Format: int32
+             * @description Turns quarantined by the client.
+             */
+            rejected?: number;
+            /** @description Why turns were quarantined, most frequent first. */
+            rejected_reasons?: components["schemas"]["RejectedReason"][];
+            /**
+             * Format: int32
+             * @description Sessions that had new turns.
+             */
+            sessions: number;
+            status: components["schemas"]["ImportStatus"];
+            /**
+             * Format: int32
+             * @description Sessions to process.
+             */
+            total: number;
+            /**
+             * Format: int32
+             * @description Turns queued.
+             */
+            turns: number;
+        };
         ImportResult: {
             /** Format: uuid */
             agent_id: string;
@@ -3145,6 +3972,8 @@ export interface components {
         ImportSecretsResponse: {
             imported: number;
         };
+        /** @enum {string} */
+        ImportStatus: "waiting" | "running" | "done" | "failed" | "skipped";
         /**
          * @description Multipart form for `POST /api/import/upload` — a single `package` file
          *     field holding a zip/tar.gz with `AgentCard.json` + `Dockerfile` at its root.
@@ -3152,6 +3981,16 @@ export interface components {
         ImportUploadForm: {
             /** Format: binary */
             package: string;
+        };
+        /**
+         * @description Why a session cannot become a task.
+         * @enum {string}
+         */
+        Ineligible: "no_chat_history" | "no_edits" | "no_repo" | "not_github" | "github_not_connected" | "repo_not_accessible" | "unsupported_harness";
+        InheritedSecret: {
+            name: string;
+            /** @description The agent has a secret of its own with this name, which is the value it gets. */
+            overridden: boolean;
         };
         InsightsData: {
             insights: string[];
@@ -3188,6 +4027,9 @@ export interface components {
             current: number;
             /** Format: double */
             previous: number;
+        };
+        ListDiscoveredResponse: {
+            agents: components["schemas"]["DiscoveredAgentEntry"][];
         };
         /** @description `crate::mcp::ApiResponse` envelope around [`LlmConfigResponse`]. */
         LlmConfigEnvelope: {
@@ -3347,13 +4189,48 @@ export interface components {
             /** Format: int32 */
             status_code: number;
         };
+        ModelRoutingData: {
+            /**
+             * @description Every precedence level, in precedence order, zeros included: a level that served nothing is
+             *     a fact about the window, and a missing row would read as a missing feature.
+             */
+            by_level: components["schemas"]["RoutingBucket"][];
+            /** @description Tier 1 → 3, zeros included, for the same reason. */
+            by_tier: components["schemas"]["RoutingBucket"][];
+            /** Format: int64 */
+            calls: number;
+            /** Format: double */
+            cost_usd: number;
+            /**
+             * Format: int64
+             * @description Calls where routing overrode the model the resolver had picked.
+             */
+            model_overridden: number;
+            /** Format: int64 */
+            tokens: number;
+            /**
+             * Format: int64
+             * @description Trace rows carrying a routing record.
+             */
+            traces: number;
+            /**
+             * Format: int64
+             * @description Rows in the window with no routing record (see the module docs).
+             */
+            unrecorded_traces: number;
+            window: components["schemas"]["RoutingWindow"];
+        };
+        ModelRoutingResponse: {
+            data: components["schemas"]["ModelRoutingData"];
+            message: string;
+            /** Format: int32 */
+            status_code: number;
+        };
         ModelUsage: {
             /** Format: double */
             avg_latency_ms?: number | null;
             model: string;
             provider: string;
-            /** Format: int64 */
-            traces: number;
             /** Format: double */
             total_cost_usd: number;
             /** Format: int64 */
@@ -3362,6 +4239,8 @@ export interface components {
             total_output_tokens: number;
             /** Format: int64 */
             total_tokens: number;
+            /** Format: int64 */
+            traces: number;
         };
         /**
          * @description Doc-only schema for `crate::Paginated<ModelUsage>` (the generic envelope
@@ -3371,12 +4250,57 @@ export interface components {
             data: components["schemas"]["ModelUsage"][];
             total: number;
         };
+        /** @description One of the caller's LLM configs, offered as a model to test. */
+        ModelView: {
+            /**
+             * Format: uuid
+             * @description The `llm_configs.id`.
+             */
+            id: string;
+            model?: string | null;
+            name: string;
+            provider: string;
+            /** @description An original session used this model: ticked by default, as the fair comparison. */
+            used: boolean;
+        };
+        /** @description `crate::mcp::ApiResponse` envelope around [`MyLlmConfigResponse`]. */
+        MyLlmConfigEnvelope: {
+            data: components["schemas"]["MyLlmConfigResponse"];
+            message: string;
+            /** Format: int32 */
+            status_code: number;
+        };
+        /** @description The caller's own config choice for an agent they use but do not own. */
+        MyLlmConfigResponse: {
+            /** Format: uuid */
+            agent_id: string;
+            llm_config?: unknown;
+            /**
+             * Format: uuid
+             * @description The config the caller chose; `null` when unset or when the chosen config was deleted.
+             */
+            llm_config_id?: string | null;
+        };
         NestedCostSummary: {
-            cache_creation: components["schemas"]["CostOnly"];
-            cache_read: components["schemas"]["CostOnly"];
+            cache_creation?: null | components["schemas"]["CostOnly"];
+            cache_read?: null | components["schemas"]["CostOnly"];
             completion: components["schemas"]["CostOnly"];
             prompt: components["schemas"]["CostOnly"];
             total: components["schemas"]["CostOnly"];
+        };
+        /** @description What the original session did: the baseline every model is compared with. */
+        OriginalView: {
+            /**
+             * Format: double
+             * @description Priced by the router's engine; `None` when a model has no real price.
+             */
+            cost_usd?: number | null;
+            /**
+             * Format: int64
+             * @description From the message that led to the work to the commit.
+             */
+            latency_ms?: number | null;
+            model: string;
         };
         /**
          * @description A user's chosen conversation-history tier. Mirrors the Postgres
@@ -3401,8 +4325,47 @@ export interface components {
         PreviewRequest: {
             strategy: components["schemas"]["ContextSelectionStrategy"];
         };
+        /** @description The single-object envelope. */
+        PriceEnvelope: {
+            data: components["schemas"]["PricedTokens"];
+        };
+        /**
+         * @description `POST /api/evals/price` body. Token classes are disjoint, as Anthropic reports them:
+         *     `input_tokens` excludes both cache counts.
+         */
+        PriceRequest: {
+            /** Format: int64 */
+            cache_creation_tokens?: number;
+            /** Format: int64 */
+            cache_read_tokens?: number;
+            /** Format: int64 */
+            input_tokens?: number;
+            model: string;
+            /** Format: int64 */
+            output_tokens?: number;
+            /**
+             * @description The provider the model is served by (`anthropic`, `openai`, …); helps resolve a bare model
+             *     name. Omitted, the model name alone decides.
+             */
+            provider?: string | null;
+        };
+        /** @description What the tokens cost at today's rates. */
+        PricedTokens: {
+            /** Format: double */
+            cost_usd: number;
+            /** @description True when any rate was inferred rather than looked up. */
+            estimated: boolean;
+            /** @description Where the rates came from: `Exact`, `Family`, `Static`, `Ratio` or `Default`. */
+            source: string;
+        };
         ProbeRequest: {
             url: string;
+        };
+        Progress: {
+            /** Format: int64 */
+            done: number;
+            /** Format: int64 */
+            total: number;
         };
         ProjectRef: {
             id: string;
@@ -3425,6 +4388,15 @@ export interface components {
             message: string;
             /** Format: int32 */
             status_code: number;
+        };
+        RecentSession: {
+            /** Format: double */
+            cost_usd: number;
+            harness: string;
+            session_id: string;
+            started_at: string;
+            /** Format: int64 */
+            turns: number;
         };
         /**
          * @description One-time credential material — the only time `access_secret` is ever
@@ -3450,6 +4422,39 @@ export interface components {
         RegisterCredential: {
             value: string;
         };
+        RegisterDiscoveredRequest: {
+            /** @description Every agent currently running there. Agents of this machine left out are marked stopped. */
+            agents: components["schemas"]["DiscoveredAgentInput"][];
+            /** @description The machine the agents run on, as the CLI names it (its hostname). */
+            machine: string;
+        };
+        RegisterDiscoveredResponse: {
+            agents: components["schemas"]["RegisteredAgent"][];
+            /**
+             * Format: int64
+             * @description How many of this machine's agents were marked stopped by this call.
+             */
+            stopped: number;
+        };
+        RegisteredAgent: {
+            /** @description The card's `name`, as sent. */
+            card_name: string;
+            created: boolean;
+            /** Format: uuid */
+            id: string;
+            /** @description The copy id, as sent. */
+            instance?: string | null;
+            /**
+             * Format: date-time
+             * @description When the router last handled an LLM call made with this agent's key; `null` if never.
+             */
+            last_llm_call_at?: string | null;
+            /**
+             * @description The catalog name: the card name's slug, or the slug and machine when the slug is taken.
+             *     A second copy on one machine also carries the start of its copy id (`planner-3fa2`).
+             */
+            name: string;
+        };
         RegistryImportRequest: {
             /**
              * @description OCI reference: `"registry.host/owner/name[:tag]"`. The host must be
@@ -3474,6 +4479,11 @@ export interface components {
             /** Format: int32 */
             status_code: number;
         };
+        RejectedReason: {
+            /** Format: int32 */
+            count: number;
+            reason: string;
+        };
         /**
          * @description Response envelope for `restart_deployment` — documents the shape of the ad
          *     hoc `serde_json::json!` object the handler returns. `deployment_id` is
@@ -3484,6 +4494,54 @@ export interface components {
             /** Format: uuid */
             deployment_id?: string | null;
             warnings?: string[] | null;
+        };
+        /** @description One attempt: a cell of the comparison table. */
+        ResultView: {
+            /** Format: int32 */
+            attempt: number;
+            /** Format: uuid */
+            attempt_id: string;
+            /** @description The model also rewrote or screened the task: its score is optimistic. */
+            builder: boolean;
+            /**
+             * Format: double
+             * @description The router's cost for the attempt; `None` until the run is finalized or when unpriced.
+             */
+            cost_usd?: number | null;
+            error?: string | null;
+            /** @description Why it was not resolved (`no_patch`, `tests_failed`, `regression`, ...). */
+            failure?: string | null;
+            /** Format: int64 */
+            latency_ms?: number | null;
+            /** Format: uuid */
+            model_id: string;
+            /** @description SWE-bench's rule: every FAIL_TO_PASS and PASS_TO_PASS test passes. */
+            resolved?: boolean | null;
+            /**
+             * Format: int32
+             * @description 0-100: the share of the task's failing tests the model fixed, 0 if it broke others.
+             */
+            score?: number | null;
+            /** @description `pending`, `running`, `done`, `failed` or `cancelled`. */
+            status: string;
+            /** Format: uuid */
+            task_id: string;
+        };
+        /** @description `POST /api/evals/tasks/{id}/review` body: a person's verdict, on prompt P3's scale. */
+        ReviewBody: {
+            /**
+             * Format: int32
+             * @description 0 (clear) to 3 (unclear).
+             */
+            clarity: number;
+            /** @description `<15 min fix`, `15 min - 1 hour`, `1-4 hours` or `>4 hours`. */
+            effort: string;
+            other_problems?: string[];
+            /**
+             * Format: int32
+             * @description 0 (any correct fix passes) to 3 (only this exact fix passes).
+             */
+            test_validity: number;
         };
         RollbackRequest: {
             reason?: string | null;
@@ -3561,6 +4619,93 @@ export interface components {
             /** Format: int64 */
             successful_calls?: number | null;
         };
+        /** @description One precedence level or tier over the window. */
+        RoutingBucket: {
+            /**
+             * Format: int64
+             * @description Calls on traces this bucket served alone — the ones `tokens` and `cost_usd` cover.
+             */
+            attributed_calls: number;
+            /**
+             * Format: double
+             * @description `calls / total calls`, rounded to 2dp. `null` when nothing was routed in the window — an
+             *     undefined share, not a zero one.
+             */
+            call_share_pct?: number | null;
+            /** Format: int64 */
+            calls: number;
+            /** Format: double */
+            cost_usd: number;
+            /** @description The counter key: a level (`small_talk`) or a tier (`tier3`). */
+            key: string;
+            /** Format: int64 */
+            tokens: number;
+            /**
+             * Format: int64
+             * @description Traces with at least one call served this way.
+             */
+            traces: number;
+        };
+        RoutingWindow: {
+            /** Format: date-time */
+            end: string;
+            /** Format: date-time */
+            start: string;
+        };
+        /** @description One model a run tests: one of the caller's LLM configs, as it was when the run started. */
+        RunModel: {
+            /** @description It also rewrote or screened the dataset's tasks, so its scores are optimistic. */
+            builder: boolean;
+            /**
+             * Format: uuid
+             * @description The `llm_configs.id`.
+             */
+            id: string;
+            model?: string | null;
+            name: string;
+            provider: string;
+        };
+        /** @description A run in the caller's list (saved evals). */
+        RunSummary: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            dataset_id: string;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** @description The dataset's harness, so a saved run links back to its page. */
+            harness: string;
+            /** Format: uuid */
+            id: string;
+            models: components["schemas"]["RunModel"][];
+            status: string;
+        };
+        /**
+         * @description A run: its status, one result per attempt (the comparison table's cells) and, once done,
+         *     its report.
+         */
+        RunView: {
+            /** Format: int32 */
+            attempts: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            dataset_id: string;
+            error?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            models: components["schemas"]["RunModel"][];
+            progress: components["schemas"]["Progress"];
+            /** @description Per model (`ModelSummary`: resolved rate with its 95% range, cost, saving, ...). */
+            report: Record<string, never>;
+            results: components["schemas"]["ResultView"][];
+            /** Format: date-time */
+            started_at?: string | null;
+            /** @description `queued`, `running`, `finalizing`, `done`, `failed` or `cancelled`. */
+            status: string;
+        };
         SecretEntry: {
             /** Format: date-time */
             created_at: string;
@@ -3577,6 +4722,16 @@ export interface components {
         SecretValue: {
             name: string;
             value: string;
+        };
+        SeriesPoint: {
+            /** Format: int64 */
+            active_devs: number;
+            /** Format: double */
+            cost_usd: number;
+            date: string;
+            harness: string;
+            /** Format: int64 */
+            tokens: number;
         };
         SessionDetail: {
             agent_name?: string | null;
@@ -3605,7 +4760,18 @@ export interface components {
             metrics_complete: boolean;
             num_traces: number;
             pagination: components["schemas"]["Pagination"];
+            /** @description The session that spawned this one, when it is a subagent. */
+            parent_session_id?: string | null;
             session_id: string;
+            /** @description The parent's tool call that spawned this session. */
+            spawn_tool_call_id?: string | null;
+            /** @description The subagent's kind as the coding agent names it (e.g. "Explore"). */
+            subagent_type?: string | null;
+            /**
+             * @description Sessions this one spawned, oldest first, each with its own totals —
+             *     never included in this session's own figures.
+             */
+            subagents: components["schemas"]["SubagentRun"][];
             /**
              * @description LLM-derived session name from `chat_sessions`. `None` for sessions that
              *     never went through chat (CLI / direct A2A), where the id is the heading.
@@ -3619,6 +4785,12 @@ export interface components {
         };
         SessionDetailResponse: {
             data: components["schemas"]["SessionDetailData"];
+        };
+        /** @description `GET /api/evals/harnesses/{id}/sessions` answer. */
+        SessionList: {
+            /** Format: date-time */
+            next_cursor?: string | null;
+            sessions: components["schemas"]["EvalSessionSummary"][];
         };
         SessionListData: {
             /**
@@ -3665,16 +4837,32 @@ export interface components {
             last_output?: string | null;
             /** Format: int32 */
             num_traces?: number | null;
+            /** @description The session that spawned this one, when it is a subagent; `null` at the top level. */
+            parent_session_id?: string | null;
             session_annotation_summaries: Record<string, never>[];
             session_annotations: Record<string, never>[];
             session_id: string;
+            /** @description The parent's tool call that spawned this session. */
+            spawn_tool_call_id?: string | null;
             start_time?: string | null;
             /**
-             * @description `running` | `ok` | `failed`, derived from the session's flow rows — the
+             * @description `running` | `ok` | `failed` | `timed_out`, derived from the session's flow rows — the
              *     outcome recorded at the proxy. `null` when the session has no recorded
              *     flow, which is "unknown", never "ok".
              */
             status?: string | null;
+            /**
+             * Format: int32
+             * @description Sessions this one spawned.
+             */
+            subagent_count: number;
+            /** @description The subagent's kind as the coding agent names it (e.g. "Explore"). */
+            subagent_type?: string | null;
+            /**
+             * @description Those sessions' own totals. Never included in this row's own
+             *     `num_traces`, `token_usage` or `cost_summary`.
+             */
+            subagents: components["schemas"]["SubagentTotals"];
             token_usage: components["schemas"]["TokenUsageSummary"];
             /** Format: double */
             trace_latency_ms_p50?: number | null;
@@ -3683,6 +4871,13 @@ export interface components {
         };
         SetConnectorAccess: {
             enabled: boolean;
+        };
+        SetMyLlmConfigRequest: {
+            /**
+             * Format: uuid
+             * @description One of the caller's own configs.
+             */
+            llm_config_id: string;
         };
         SetSecretRequest: {
             name: string;
@@ -3898,6 +5093,128 @@ export interface components {
             /** Format: double */
             top_agent_spend_usd?: number | null;
         };
+        /** @description One child of a session, as its detail lists it. */
+        SubagentRun: {
+            /** Format: double */
+            cost?: number | null;
+            end_time?: string | null;
+            session_id: string;
+            /** @description The parent's tool call that spawned it. */
+            spawn_tool_call_id?: string | null;
+            start_time?: string | null;
+            /** @description The subagent's kind as the coding agent names it (e.g. "Explore"). */
+            subagent_type?: string | null;
+            /** @description What the harness called the run, from its `agent-<id>.meta.json` description. */
+            title?: string | null;
+            /** Format: int64 */
+            tokens?: number | null;
+            /** Format: int32 */
+            turns: number;
+        };
+        /** @description What a session's children add up to, beside (never inside) its own totals. */
+        SubagentTotals: {
+            /**
+             * Format: double
+             * @description `null` while no child turn is priced.
+             */
+            cost?: number | null;
+            /**
+             * Format: int64
+             * @description `null` while no child turn reported token counts.
+             */
+            tokens?: number | null;
+            /** Format: int32 */
+            turns: number;
+        };
+        SyncAgent: {
+            connected: boolean;
+            detected: boolean;
+            /** @description Integration id, e.g. `claude`, `codex`, `opencode`, `cursor`. */
+            id: string;
+            import: components["schemas"]["ImportProgress"];
+            /** @description Display name, e.g. `Claude Code`. */
+            name: string;
+        };
+        /** @enum {string} */
+        SyncClient: "desktop" | "cli";
+        /**
+         * @description Where a device's run is. Clients no longer send `awaiting_consent` (consent is local to the
+         *     client); it is still accepted so a report from an older client is not a 400.
+         * @enum {string}
+         */
+        SyncPhase: "awaiting_consent" | "discovering" | "connecting" | "importing" | "sending" | "done" | "failed";
+        /** @description The body a local client sends to `PUT /api/me/coding-agents/sync/{device_id}`. */
+        SyncReport: {
+            agents: components["schemas"]["SyncAgent"][];
+            client: components["schemas"]["SyncClient"];
+            device_name: string;
+            error?: string | null;
+            phase: components["schemas"]["SyncPhase"];
+            /** @description Read windows, newest first. Absent from v1 clients. */
+            windows?: components["schemas"]["SyncWindow"][];
+        };
+        /** @description One device's latest run, as stored. */
+        SyncRun: {
+            agents: components["schemas"]["SyncAgent"][];
+            client: components["schemas"]["SyncClient"];
+            device_id: string;
+            device_name: string;
+            error?: string | null;
+            phase: components["schemas"]["SyncPhase"];
+            /**
+             * Format: date-time
+             * @description When the user last asked this device to re-send its quarantined turns; `null` if never.
+             */
+            retry_requested_at?: string | null;
+            /**
+             * Format: date-time
+             * @description When the current run entered `discovering`; `null` if this device never started one.
+             */
+            started_at?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+            windows: components["schemas"]["SyncWindow"][];
+        };
+        SyncRunsResponse: {
+            runs: components["schemas"]["SyncRun"][];
+        };
+        /** @description One slice of history the client reads, newest first (e.g. "Last 8 hours"). */
+        SyncWindow: {
+            label: string;
+            /** Format: int32 */
+            sessions: number;
+            status: components["schemas"]["WindowStatus"];
+            /** Format: int32 */
+            turns: number;
+        };
+        /** @description One task in a dataset. */
+        TaskView: {
+            difficulty?: string | null;
+            fail_to_pass: number;
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description The repository's language (`rust` or `python`), from its build settings; `None` until
+             *     they exist.
+             */
+            language?: string | null;
+            original: components["schemas"]["OriginalView"];
+            pass_to_pass: number;
+            reject_reason?: string | null;
+            repo: string;
+            /**
+             * @description Whether a person may approve or reject it (`POST /api/evals/tasks/{id}/review`): the gate
+             *     found it reproducible, whatever the reviewer models decided.
+             */
+            reviewable: boolean;
+            session_id: string;
+            /** @description The next step: `rewrite`, `build`, `screen`, `review` (a person) or `done`. */
+            stage: string;
+            /** @description `candidate`, `reproducible`, `verified` (runnable) or `rejected`. */
+            status: string;
+            /** @description The task's request (the issue P1 wrote, else the person's first message), first line. */
+            title: string;
+        };
         TierTable: {
             /** Format: int64 */
             high: number;
@@ -3960,23 +5277,45 @@ export interface components {
             description?: string | null;
             display_name?: string | null;
             documentation_url?: string | null;
+            /**
+             * @description Toggle human-in-the-loop approval for this coding agent (NAS-842).
+             *     Omitted = leave as-is, so an ordinary metadata edit never flips it.
+             */
+            hitl_enabled?: boolean | null;
             icon_url?: string | null;
             image?: string | null;
             metadata?: unknown;
             minimal_code_enabled?: boolean | null;
+            /**
+             * @description `auto` (the platform may park the agent when idle) or `resident` (always running).
+             *     Omitted = leave as-is. A `parked` agent flipped to `resident` is woken by its next call and
+             *     then stays up. A running `resident` agent flipped to `auto` is parked once idle; its workload
+             *     becomes one that can be parked at its next deploy.
+             */
+            parking_policy?: string | null;
             skills?: components["schemas"]["Skill"][] | null;
             status?: string | null;
             tags?: string[] | null;
             url?: string | null;
             version?: string | null;
+            /**
+             * @description Workload kind: `agent`, `mcp_connector`, or `acp_coding_agent`. Omitted =
+             *     leave as-is (so an ordinary metadata edit never clears it); present =
+             *     overwrite, which is how `nasiko deploy --coding-agent` promotes an
+             *     already-registered agent to a coding agent.
+             */
+            workload_kind?: string | null;
         };
         /**
          * @description Multipart form for `PUT /{id}/update` — a `.zip` `source` file plus optional
          *     `version` (a strategy keyword `auto`/`patch`/`minor`/`major`, or an explicit
-         *     semver string greater than the current version) and `changelog` fields.
+         *     semver string greater than the current version), `changelog` and `parking_policy`
+         *     fields.
          */
         UpdateAgentForm: {
             changelog?: string | null;
+            /** @description `auto` | `resident`. Omit to keep the agent's stored policy. */
+            parking_policy?: string | null;
             /** Format: binary */
             source: string;
             version?: string | null;
@@ -4006,6 +5345,10 @@ export interface components {
             is_active?: boolean | null;
             logo_url?: string | null;
             name?: string | null;
+            /** @description Explicit OAuth scope; an empty string returns to automatic selection. */
+            oauth_scopes?: string | null;
+            /** @description Omitted leaves it unchanged; explicit `null` returns to automatic (discovery decides). */
+            oauth_send_resource?: boolean | null;
             transport?: string | null;
             url?: string | null;
             url_param_name?: string | null;
@@ -4080,14 +5423,35 @@ export interface components {
         UploadAndDeployForm: {
             /** @description JSON object of extra env vars, e.g. `{"FOO":"bar"}`. */
             env?: string | null;
+            /**
+             * @description `"true"`/`"false"` — human-in-the-loop approval for a coding agent's tool
+             *     use. Tri-state like `writable`: omit to take the default for the kind on a
+             *     new agent (ON for `acp_coding_agent`, OFF otherwise) and to keep an existing
+             *     agent's stored setting — the CLI only sends it when `--hitl`/`--no-hitl`
+             *     was passed.
+             */
+            hitl?: string | null;
             /** @description `openai` (default) | `anthropic` | `gemini` — which SDK the agent's code speaks. */
             inbound_format?: string | null;
             name: string;
+            /**
+             * @description `auto` (default: the platform parks the agent when idle) | `resident` (always
+             *     running). Omit to keep an existing agent's stored policy.
+             */
+            parking_policy?: string | null;
             /** @description Comma-separated container ports (defaults to `8000`). */
             ports?: string | null;
             /** Format: binary */
             source: string;
             version_tag?: string | null;
+            /**
+             * @description `agent` (default) | `mcp_connector` | `acp_coding_agent` — the workload
+             *     kind. `acp_coding_agent` registers an ACP coding agent, deployed port-less
+             *     and driven over a stdio turn. Tri-state like `writable`: omit to keep an
+             *     existing agent's stored kind (`agent` for a new agent) — the CLI only
+             *     sends it when `--coding-agent` (or an AgentCard `workloadKind`) applies.
+             */
+            workload_kind?: string | null;
             /**
              * @description `"true"`/`"false"` to mount / not mount a persistent, private-per-agent
              *     directory at `/workspace`. Tri-state: omit the field to keep an existing
@@ -4188,10 +5552,16 @@ export interface components {
             version_tag?: string | null;
         };
         UploadedConnectorResponse: {
-            connector_id: string;
+            connector_id?: string | null;
             connector_name: string;
+            /** Format: date-time */
+            created_at: string;
             description?: string | null;
             icon_url?: string | null;
+            source: string;
+            /** Format: date-time */
+            updated_at: string;
+            upload_id: string;
             upload_info: components["schemas"]["UploadInfoMcp"];
             url?: string | null;
         };
@@ -4210,13 +5580,42 @@ export interface components {
              */
             tier: number;
         };
+        UsageEnvelope: {
+            data: components["schemas"]["UsageResponse"];
+        };
+        /** @description The list envelope (`oss/docs/API_CONVENTIONS.md` §1). */
+        UsagePage: {
+            data: components["schemas"]["AttemptUsage"][];
+            has_more: boolean;
+            next_cursor?: string | null;
+            prev_cursor?: string | null;
+        };
+        UsageResponse: {
+            by_harness: components["schemas"]["HarnessEntry"][];
+            has_more: boolean;
+            next_cursor?: string | null;
+            /** Format: int64 */
+            overlap_devs: number;
+            prev_cursor?: string | null;
+            recent_sessions?: components["schemas"]["RecentSession"][] | null;
+            /** @description The scope's children. Always empty at the Individual level. */
+            rows: Record<string, never>[];
+            scope: components["schemas"]["UsageScope"];
+            series: components["schemas"]["SeriesPoint"][];
+            totals: components["schemas"]["HarnessTotals"];
+            window: components["schemas"]["UsageWindow"];
+        };
+        UsageScope: {
+            kind: string;
+            label: string;
+            user_id?: string | null;
+            visibility: string;
+        };
         UsageSummaryResponse: {
             /** Format: double */
             avg_latency_ms?: number | null;
             /** Format: int64 */
             period_days: number;
-            /** Format: int64 */
-            traces: number;
             /** Format: double */
             total_cost_usd: number;
             /** Format: int64 */
@@ -4225,6 +5624,44 @@ export interface components {
             total_output_tokens: number;
             /** Format: int64 */
             total_tokens: number;
+            /** Format: int64 */
+            traces: number;
+        };
+        UsageWindow: {
+            end_time: string;
+            range?: string | null;
+            start_time: string;
+        };
+        /** @description One user's usage in the dashboard window. */
+        UserFinopsRow: {
+            /**
+             * Format: int64
+             * @description How many agents the user's calls went to.
+             */
+            agents: number;
+            /** Format: int64 */
+            cache_creation_tokens: number;
+            /** Format: int64 */
+            cache_read_tokens: number;
+            /** Format: int64 */
+            completion_tokens: number;
+            email?: string | null;
+            /** Format: int64 */
+            operations: number;
+            /** Format: int64 */
+            prompt_tokens: number;
+            /** Format: int64 */
+            tool_call_count: number;
+            /** Format: double */
+            total_cost: number;
+            /**
+             * Format: int64
+             * @description Prompt, completion and both cache counts, as the dashboard's `token_usage` counts them.
+             */
+            total_tokens: number;
+            /** @description `None` for calls no user made: the platform's own routing and planning. */
+            user_id?: string | null;
+            username?: string | null;
         };
         /**
          * @description Response envelope for `GET /users` — the JSON shape of `Paginated<UserRow>`,
@@ -4267,11 +5704,11 @@ export interface components {
          * @description User search. Field boosts: username×3.0, display_name×2.5, email×1.5.
          *     Scoring: exact (100×boost) > prefix (90×boost) > contains (70×boost).
          *     Minimum query length: 2 chars. Sort: score DESC, username ASC.
-         *     Returns all matching users (no limit).
+         *     Email is returned only for the caller themself (to prevent enumeration).
          */
         UserSearchResult: {
             display_name: string;
-            email: string;
+            email?: string | null;
             /** Format: uuid */
             id: string;
             role?: string | null;
@@ -4279,6 +5716,8 @@ export interface components {
             score: number;
             username: string;
         };
+        /** @enum {string} */
+        WindowStatus: "waiting" | "running" | "done";
         WorkflowFinopsRow: {
             /** Format: double */
             avg_cost_per_execution: number;
@@ -4550,6 +5989,74 @@ export interface operations {
             };
         };
     };
+    list_discovered_agents: {
+        parameters: {
+            query: {
+                /** @description The machine whose agents to list, as the CLI names it (its hostname). */
+                machine: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's agents last reported from this machine */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListDiscoveredResponse"];
+                };
+            };
+            /** @description Missing machine */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    register_discovered_agents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterDiscoveredRequest"];
+            };
+        };
+        responses: {
+            /** @description Catalog updated to the machine's running agents */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegisterDiscoveredResponse"];
+                };
+            };
+            /** @description Missing machine, more than 100 agents, or a card without a usable name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No free catalog name for an agent */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_upload_agents: {
         parameters: {
             query?: never;
@@ -4592,7 +6099,7 @@ export interface operations {
                     "application/json": components["schemas"]["UploadAndDeployResponse"];
                 };
             };
-            /** @description Missing/invalid name, version_tag, or source zip */
+            /** @description Missing/invalid name, version_tag, parking_policy, or source zip */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4760,6 +6267,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ImportSecretsResponse"];
+                };
+            };
+            /** @description Caller cannot manage this agent */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_inherited_secrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The owner's secret names the agent inherits */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InheritedSecret"][];
                 };
             };
             /** @description Caller cannot manage this agent */
@@ -5087,7 +6624,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Short-lived LLM routing token */
+            /** @description LLM routing token */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -5112,6 +6649,41 @@ export interface operations {
             };
             /** @description LLM router authentication is not configured */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    revoke_llm_tokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description LLM routing tokens revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Caller is neither the agent owner nor a superuser */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such agent */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5154,7 +6726,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Not a CLI-bound coding-agent row — a deployed agent's credential rotates on redeploy instead */
+            /** @description Neither a CLI-bound coding-agent row nor a discovered A2A agent — a deployed agent's credential rotates on redeploy instead */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5190,6 +6762,121 @@ export interface operations {
                 content?: never;
             };
             /** @description No such agent */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_my_llm_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's chosen config, or nulls when unset */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyLlmConfigEnvelope"];
+                };
+            };
+            /** @description The caller owns the agent */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such agent, or the caller may not use it */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    set_my_llm_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetMyLlmConfigRequest"];
+            };
+        };
+        responses: {
+            /** @description Chosen */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyLlmConfigEnvelope"];
+                };
+            };
+            /** @description The caller owns the agent */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such agent, the caller may not use it, or the config is not a live config of the caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_my_llm_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Choice removed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmptyEnvelope"];
+                };
+            };
+            /** @description The caller owns the agent */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such agent, or the caller may not use it */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -5286,7 +6973,7 @@ export interface operations {
                     "application/json": components["schemas"]["UpdateAgentResponse"];
                 };
             };
-            /** @description Invalid version/strategy or non-.zip source */
+            /** @description Invalid version/strategy or parking_policy, non-.zip or empty source, or an unreadable upload */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -5309,6 +6996,13 @@ export interface operations {
             };
             /** @description Version already exists or is not greater than current */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Upload larger than 100 MiB */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5383,6 +7077,635 @@ export interface operations {
             };
             /** @description Cannot delete the active version */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_datasets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's datasets, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetSummary"][];
+                };
+            };
+        };
+    };
+    create_dataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDataset"];
+            };
+        };
+        responses: {
+            /** @description The dataset, harvesting */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetView"];
+                };
+            };
+            /** @description `invalid_sessions`, `invalid_model` or `invalid_gate_runs` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `harness_not_connected` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_not_connected` or `chat_history_off` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `eval_runner_unavailable` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_dataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The dataset, its tasks and the models to test */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetView"];
+                };
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_dataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted, with its tasks and runs */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `busy`: it is still being built or run */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRun"];
+            };
+        };
+        responses: {
+            /** @description The run, queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunView"];
+                };
+            };
+            /** @description `invalid_tasks`, `invalid_model` or `invalid_attempts` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `eval_runner_unavailable` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_harnesses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's connected coding harnesses */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HarnessList"];
+                };
+            };
+        };
+    };
+    list_sessions: {
+        parameters: {
+            query?: {
+                /** @description Page size, 1-100 (default 50). */
+                limit?: number | null;
+                /** @description `next_cursor` of the previous page. */
+                cursor?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Harness id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The harness's newest sessions, each marked eligible or not */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionList"];
+                };
+            };
+            /** @description `harness_not_connected` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_price: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PriceRequest"];
+            };
+        };
+        responses: {
+            /** @description The tokens' cost at today's rates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PriceEnvelope"];
+                };
+            };
+            /** @description `invalid_model`: the model is empty */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_body`: not a price request */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_runs: {
+        parameters: {
+            query?: {
+                /** @description Only this dataset's runs. */
+                dataset_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's runs, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunSummary"][];
+                };
+            };
+        };
+    };
+    get_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run, its results and report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunView"];
+                };
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `busy`: cancel it first */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_attempt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The attempt: graded patch, grade, logs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    cancel_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled: no new attempt starts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunView"];
+                };
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_decision: {
+        parameters: {
+            query: {
+                /** @description The run's model (LLM config id) to switch to. */
+                candidate: string;
+                /** @description The run's model in use now. */
+                reference: string;
+                /** @description Largest resolved-rate drop allowed, as a share (default 0.05). */
+                max_quality_loss?: number | null;
+                /** @description Smallest saving worth a switch, as a share of the reference's cost (default 0). */
+                min_savings?: number | null;
+                /** @description Fewer paired tasks than this is no evidence (default 10). */
+                min_tasks?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description Run id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description `nasiko_evals::switch::Decision`: verdict (`pass`, `block`, `insufficient_evidence`), reasons, paired tasks, difference with its 95% range, savings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_spec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                owner: string;
+                repo: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The repository's build and test settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    put_spec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                owner: string;
+                repo: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description Saved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_spec` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_task: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Task id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The task: SWE-bench row, link candidates, gate, reviews */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    review_task: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Task id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewBody"];
+            };
+        };
+        responses: {
+            /** @description The task, decided again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_review` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_reviewable`: only tasks the gate found reproducible are reviewed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_usage: {
+        parameters: {
+            query?: {
+                /** @description The run id: attempts tagged `<run>:…` are returned. Characters `A-Z a-z 0-9 : . _ / -`. */
+                run?: string | null;
+                /** @description `next_cursor` from the previous page. */
+                cursor?: string | null;
+                /** @description Attempts per page, 1-1000 (default 200). */
+                limit?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's attempts of the run, in tag order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsagePage"];
+                };
+            };
+            /** @description `invalid_run`, `invalid_cursor` or `invalid_limit` */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5480,13 +7803,6 @@ export interface operations {
             };
             /** @description Registry unreachable or returned an error */
             502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description docker pull timed out */
-            504: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5854,7 +8170,7 @@ export interface operations {
             header: {
                 /** @description `Bearer <MCP_GATEWAY_TOKEN>` — the per-agent gateway credential injected into the container env at deploy time */
                 Authorization: string;
-                /** @description W3C trace context naming the flow this call belongs to — required for `tools/call`, except for a CLI-bound local coding-agent row (`coding_agent_integration_id` set), which resolves to its owner when the flow lookup fails; otherwise the user identity is resolved from the flow record */
+                /** @description W3C trace context naming the flow this call belongs to — required for `tools/call`, except for a CLI-bound local coding-agent row (`coding_agent_integration_id` set) or a discovered A2A agent (`discovered_on` set), which resolves to its owner when the flow lookup fails; otherwise the user identity is resolved from the flow record */
                 traceparent?: string | null;
                 /** @description Negotiated MCP protocol version; an unsupported value is rejected with 400 on implemented methods */
                 "MCP-Protocol-Version"?: string | null;
@@ -5901,7 +8217,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `tools/call` outside a live flow the agent participates in (except a local coding-agent row, which resolves to its owner instead), or identity store unavailable */
+            /** @description `tools/call` outside a live flow the agent participates in (except a local coding-agent row or a discovered A2A agent, which resolves to its owner instead), or identity store unavailable */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -6021,6 +8337,38 @@ export interface operations {
             };
         };
     };
+    list_caller_connections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The agent's enabled connectors with the caller's own standing — `data.connectors` is a list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpEnvelope"];
+                };
+            };
+            /** @description Caller cannot use this agent */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpEnvelope"];
+                };
+            };
+        };
+    };
     reset: {
         parameters: {
             query?: never;
@@ -6042,7 +8390,7 @@ export interface operations {
                     "application/json": components["schemas"]["McpEnvelope"];
                 };
             };
-            /** @description Caller cannot manage this agent */
+            /** @description Caller cannot manage this agent, or is restricted to a subset of tools */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -7523,6 +9871,124 @@ export interface operations {
             };
         };
     };
+    coding_agent_privacy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether this server keeps coding agents' chat history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodingAgentPrivacy"];
+                };
+            };
+        };
+    };
+    list_sync_runs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's runs updated in the last 24 hours, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncRunsResponse"];
+                };
+            };
+            /** @description Read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    report_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The reporting device: 1 to 64 characters of [A-Za-z0-9_-] */
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SyncReport"];
+            };
+        };
+        responses: {
+            /** @description The stored run */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncRun"];
+                };
+            };
+            /** @description Plain text: which field failed validation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    request_sync_retry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The device whose quarantined turns to re-send */
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run, with `retry_requested_at` set to now */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncRun"];
+                };
+            };
+            /** @description Plain text: the device_id is malformed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Plain text: this device has no run for the caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     update_context: {
         parameters: {
             query?: never;
@@ -7920,6 +10386,51 @@ export interface operations {
             };
         };
     };
+    get_coding_agent_usage: {
+        parameters: {
+            query?: {
+                scope?: string | null;
+                unit_id?: string | null;
+                user_id?: string | null;
+                group_by?: string | null;
+                range?: string | null;
+                start_time?: string | null;
+                end_time?: string | null;
+                compare?: string | null;
+                cursor?: string | null;
+                limit?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Usage for the level */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageEnvelope"];
+                };
+            };
+            /** @description Malformed scope, group_by, range, window or cursor */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Level not found or not visible (always coded) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_agent_hours: {
         parameters: {
             query?: {
@@ -7966,12 +10477,17 @@ export interface operations {
                 model?: string | null;
                 provider?: string | null;
                 view?: string | null;
-                /** @description "cost" | "tokens" | "operations" | "avg_latency" | "container_hours" | "name" */
+                /** @description "cost" | "tokens" | "operations" | "avg_latency" | "container_hours" | "sandbox_minutes" | "name" */
                 sort_by?: string | null;
                 /** @description "asc" | "desc" (default "desc") */
                 sort_dir?: string | null;
                 limit?: number | null;
                 offset?: number | null;
+                /**
+                 * @description One user's usage only (a user UUID). An admin may name anyone; anyone else only
+                 *     themselves (403 otherwise).
+                 */
+                user_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -8105,6 +10621,11 @@ export interface operations {
                  *     (default 5, clamped 1-20). The rest fold into `other`.
                  */
                 top?: number | null;
+                /**
+                 * @description One user's usage only (a user UUID). An admin may name anyone; anyone else only
+                 *     themselves (403 otherwise).
+                 */
+                user_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -8168,6 +10689,47 @@ export interface operations {
             };
         };
     };
+    get_model_routing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Model-routing breakdown */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelRoutingResponse"];
+                };
+            };
+            /** @description Malformed range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Agent filter names an agent the caller cannot see */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_finops_spend_calendar: {
         parameters: {
             query: {
@@ -8177,6 +10739,13 @@ export interface operations {
                 agent_id?: string | null;
                 model?: string | null;
                 provider?: string | null;
+                /** @description "agent" | "coding" | "acp" — restricts spend to one `trace_usage.source`. */
+                source?: string | null;
+                /**
+                 * @description One user's usage only (a user UUID). An admin may name anyone; anyone else only
+                 *     themselves (403 otherwise).
+                 */
+                user_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -8210,6 +10779,11 @@ export interface operations {
                 agent_id?: string | null;
                 model?: string | null;
                 provider?: string | null;
+                /**
+                 * @description One user's usage only (a user UUID). An admin may name anyone; anyone else only
+                 *     themselves (403 otherwise).
+                 */
+                user_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -8289,6 +10863,11 @@ export interface operations {
                  *     (default 5, clamped 1-20). The rest fold into `other`.
                  */
                 top?: number | null;
+                /**
+                 * @description One user's usage only (a user UUID). An admin may name anyone; anyone else only
+                 *     themselves (403 otherwise).
+                 */
+                user_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -8344,6 +10923,11 @@ export interface operations {
                  *     handler for why `cost` is rejected rather than approximated.
                  */
                 sort?: string | null;
+                /**
+                 * @description A session id: list that session's subagent sessions instead of the top
+                 *     level. The window does not apply; ownership does, as for any list.
+                 */
+                parent?: string | null;
             };
             header?: never;
             path?: never;
@@ -9136,6 +11720,20 @@ export interface operations {
                     "application/json": components["schemas"]["CreateUserResponse"];
                 };
             };
+            /** @description The database rejected a value, such as an unknown or retired role */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Only a superuser can create a superuser */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Username or email already exists */
             409: {
                 headers: {
@@ -9274,7 +11872,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Cannot deactivate your own account */
+            /** @description Cannot deactivate your own account, or the target is a superuser and the caller is not */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -9316,7 +11914,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Cannot delete your own account */
+            /** @description Cannot delete your own account, or the target is a superuser and the caller is not */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -9330,7 +11928,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description User still owns agents */
+            /** @description User still owns agents, or other rows still reference the user */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9381,7 +11979,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Cannot deactivate your own account */
+            /** @description Cannot deactivate your own account, or the target is a superuser and the caller is not */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -9425,6 +12023,13 @@ export interface operations {
                     "application/json": components["schemas"]["RegenerateCredentialsResponse"];
                 };
             };
+            /** @description The target is a superuser and the caller is not */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     reinstate: {
@@ -9441,6 +12046,13 @@ export interface operations {
         responses: {
             /** @description Reinstated */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The target is a superuser and the caller is not */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9485,7 +12097,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Cannot change your own role */
+            /** @description Cannot change your own role, or the target is a superuser and the caller is not */
             403: {
                 headers: {
                     [name: string]: unknown;

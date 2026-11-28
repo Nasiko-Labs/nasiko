@@ -68,6 +68,8 @@ export interface EvalTask {
   session_id?: string | null | undefined
   benchmark_id?: string | null | undefined
   repo: string
+  /** The repository's language (`rust`, `python`), once its build settings exist. */
+  language?: string | null | undefined
   title: string
   /** Only `verified` tasks can run. */
   status: TaskStatus
@@ -92,6 +94,7 @@ export interface EvalModel {
 }
 
 export interface EvalDataset {
+  languages?: string[] | undefined
   id: string
   status: DatasetStatus
   progress: { done: number; total: number }
@@ -198,6 +201,7 @@ export const benchmarksSchema = z.looseObject({
 })
 
 export const datasetSchema = z.looseObject({
+  languages: z.array(z.string()).optional(),
   id: z.string(),
   status: z.enum(['harvesting', 'preparing', 'ready', 'failed']),
   progress: z.looseObject({ done: z.number(), total: z.number() }),
@@ -209,6 +213,7 @@ export const datasetSchema = z.looseObject({
       session_id: nullable(z.string()),
       benchmark_id: nullable(z.string()),
       repo: z.string(),
+      language: nullable(z.string()),
       title: z.string(),
       status: z.enum(['candidate', 'reproducible', 'verified', 'rejected']),
       stage: z.string(),
@@ -232,6 +237,44 @@ export const datasetSchema = z.looseObject({
       used: z.boolean(),
     }),
   ),
+})
+
+export type Verdict = 'pass' | 'block' | 'insufficient_evidence'
+
+/** `GET /api/evals/runs/{id}/decision`: the same check as `nasiko eval gate`, computed by the server. */
+export interface EvalDecision {
+  models: {
+    model: string
+    resolved: { value: number; low95: number; high95: number }
+    cost_per_task_usd: number | null
+    share_of_reference: number | null
+  }[]
+  verdict: Verdict
+  reasons: string[]
+  /** Tasks both models attempted and were graded on. */
+  paired: number
+  /** Candidate's resolved rate minus the reference's, with its 95% range. */
+  difference: { value: number; low95: number; high95: number } | null
+  /** 1 − candidate cost ÷ reference cost, over the paired tasks. */
+  savings: number | null
+}
+
+export const decisionSchema = z.looseObject({
+  models: z.array(
+    z.looseObject({
+      model: z.string(),
+      resolved: z.looseObject({ value: z.number(), low95: z.number(), high95: z.number() }),
+      cost_per_task_usd: z.number().nullable(),
+      share_of_reference: z.number().nullable(),
+    }),
+  ),
+  verdict: z.enum(['pass', 'block', 'insufficient_evidence']),
+  reasons: z.array(z.string()),
+  paired: z.number(),
+  difference: z
+    .looseObject({ value: z.number(), low95: z.number(), high95: z.number() })
+    .nullable(),
+  savings: z.number().nullable(),
 })
 
 const runModels = z.array(z.looseObject({ id: z.string(), name: z.string() }))

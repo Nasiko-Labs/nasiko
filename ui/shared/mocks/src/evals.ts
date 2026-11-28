@@ -186,16 +186,21 @@ function judged(
 /** A session's tasks: usually verified, one in three rejected by the gate (as real sessions often are). */
 function tasksOf(sessionId: string, original: string): EvalTask[] {
   const h = hash(sessionId)
-  return Array.from({ length: 1 + (h % 2) }, (_, j) => {
-    const rejected = (h + j) % 3 === 2
+  const repo = repoOf(sessionId)
+  const python = repo === 'acme/billing'
+  // One Python source demonstrates each qualification outcome, independent of its seed hash.
+  return Array.from({ length: python ? 3 : 1 + (h % 2) }, (_, j) => {
+    const rejected = python ? j > 0 : (h + j) % 3 === 2
+    const reason = python && j === 2 ? 'gate: AllFlaky' : 'gate: NoFailToPass'
     return {
       id: `${sessionId}:${j}`,
       session_id: sessionId,
-      repo: repoOf(sessionId),
+      repo,
+      language: python ? 'python' : 'rust',
       title: PROMPTS[(h + j) % PROMPTS.length]!,
       status: rejected ? 'rejected' : 'verified',
       stage: 'done',
-      reject_reason: rejected ? 'gate: NoFailToPass' : null,
+      reject_reason: rejected ? reason : null,
       reviewable: !rejected,
       original: {
         model: original,
@@ -311,6 +316,7 @@ function datasetView(ctx: EvalsCtx, d: DatasetState): EvalDataset {
   return {
     id: d.id,
     status: ready ? 'ready' : 'harvesting',
+    languages: [...new Set(tasks.flatMap((task) => (task.language ? [task.language] : [])))].sort(),
     progress: { done: tasks.length, total: tasks.length },
     outcomes: ready ? Object.fromEntries(picked.map((s) => [s.session_id, 'task'])) : {},
     error: null,
@@ -490,6 +496,24 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       }
       runs.set(r.id, r)
       return HttpResponse.json({ data: runView(r) }, { status: 202 })
+    }),
+    // The real numbers come from the server's gate (`nasiko_evals::switch`); this only shapes them.
+    http.get('/api/evals/runs/:id/decision', ({ params }) => {
+      const stop = gate()
+      if (stop) return stop
+      const r = runs.get(String(params.id))
+      if (!r) return notFound('no such run', 'not_found')
+      // This fixture has no settled Router ledger for a switch.
+      return HttpResponse.json({
+        data: {
+          verdict: 'insufficient_evidence',
+          reasons: ['unpriced_attempt'],
+          paired: 0,
+          models: [],
+          difference: null,
+          savings: null,
+        },
+      })
     }),
     http.get('/api/evals/runs/:id', ({ params }) => {
       const stop = gate()
