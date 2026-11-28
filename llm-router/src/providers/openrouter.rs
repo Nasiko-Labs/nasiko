@@ -581,6 +581,25 @@ mod tests {
     }
 
     #[test]
+    fn an_eval_overlay_reaches_the_body() {
+        let mut req = crate::eval_params::tests::request(json!({}));
+        let mut cfg = resolved("anthropic/claude-x", None);
+        let params: crate::eval_params::EvalParams =
+            serde_json::from_str(r#"{"effort":"low","top_p":0.9}"#).expect("params");
+        crate::eval_params::apply(&params, "openrouter", &mut req, &mut cfg).expect("applies");
+        let provider = OpenRouterProvider::new(
+            reqwest::Client::new(),
+            "http://x".into(),
+            String::new(),
+            String::new(),
+        );
+        let body = serde_json::to_value(provider.outbound(&req, &cfg, false)).expect("body");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["provider"]["require_parameters"], true);
+    }
+
+    #[test]
     fn droppable_param_extracts_offending_field() {
         let provider = provider("http://x".into());
         let unsupported = ProviderError::Status {

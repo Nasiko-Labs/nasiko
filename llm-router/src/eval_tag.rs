@@ -15,7 +15,7 @@ use axum::http::HeaderMap;
 pub const EVAL_ATTEMPT_HEADER: &str = "x-nasiko-eval-attempt";
 
 /// The coding-agent integration id whose calls may carry an attempt tag.
-const EVAL_INTEGRATION: &str = "eval";
+pub(crate) const EVAL_INTEGRATION: &str = "eval";
 
 /// The longest attempt tag kept, in characters. Long enough for `<run>:<task>:<attempt>` built from
 /// UUIDs, short enough that a tag is never a payload.
