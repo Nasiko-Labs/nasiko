@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum LogParserKind {
     Cargo,
+    Pytest,
 }
 
 impl LogParserKind {
@@ -17,6 +18,7 @@ impl LogParserKind {
     pub fn swebench_name(self) -> &'static str {
         match self {
             LogParserKind::Cargo => "parse_log_cargo",
+            LogParserKind::Pytest => "parse_log_pytest",
         }
     }
 }
@@ -36,6 +38,7 @@ pub type TestResults = BTreeMap<String, TestStatus>;
 pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
     match kind {
         LogParserKind::Cargo => parse_cargo(output),
+        LogParserKind::Pytest => parse_pytest(output),
     }
 }
 
@@ -64,6 +67,32 @@ fn parse_cargo(output: &str) -> TestResults {
     results
 }
 
+/// Reads verbose pytest output: `tests/test_api.py::test_name PASSED`.
+fn parse_pytest(output: &str) -> TestResults {
+    let mut results = TestResults::new();
+    for line in output.lines().map(str::trim) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let status = match fields.iter().find(|field| {
+            matches!(
+                **field,
+                "PASSED" | "FAILED" | "SKIPPED" | "ERROR" | "XFAIL" | "XPASS"
+            )
+        }) {
+            Some(&"PASSED") | Some(&"XPASS") => TestStatus::Passed,
+            Some(&"FAILED") | Some(&"ERROR") => TestStatus::Failed,
+            Some(&"SKIPPED") | Some(&"XFAIL") => TestStatus::Ignored,
+            _ => continue,
+        };
+        let name = fields[0].trim_end_matches(':');
+        if name.contains("::") {
+            results.insert(format!("pytest::{name}"), status);
+        }
+    }
+    results
+}
 /// `unittests src/lib.rs (target/debug/deps/nasiko_compress-1a2b)` → `nasiko_compress`;
 /// `tests/it.rs (target/debug/deps/it-9f)` → `it`.
 fn binary_name(running: &str) -> String {

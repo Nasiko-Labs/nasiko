@@ -41,6 +41,7 @@ pub struct EnvSpec {
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Python,
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
@@ -51,41 +52,83 @@ pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
 /// Proposes a spec from the files at the repo root; `toolchain` is the content of
 /// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
 pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
-    if !root_files.iter().any(|f| f == "Cargo.toml") {
+    // Keep Rust detection first for repositories that contain both manifests.
+    if root_files.iter().any(|f| f == "Cargo.toml") {
+        let image = toolchain
+            .and_then(rust_channel)
+            .map(|v| format!("rust:{v}-trixie"))
+            .unwrap_or_else(|| DEFAULT_RUST_IMAGE.to_string());
+
+        return Some(EnvSpec {
+            repo: repo.to_string(),
+            language: Language::Rust,
+            toolchain_image: image,
+            system_packages: vec![
+                "pkg-config".into(),
+                "libssl-dev".into(),
+                "protobuf-compiler".into(),
+                "libprotobuf-dev".into(),
+            ],
+            setup: vec!["cargo fetch".into()],
+            build_cmd: "cargo test {scope} --no-run".into(),
+            test_cmd: "cargo test {scope} --no-fail-fast".into(),
+            test_paths: vec![
+                "**/tests/**".into(),
+                "**/*_test.rs".into(),
+                "**/*_tests.rs".into(),
+                "**/tests.rs".into(),
+            ],
+            log_parser: LogParserKind::Cargo,
+            timeout_secs: 1800,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            local_path: None,
+        });
+    }
+
+    let is_python = [
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.cfg",
+        "tox.ini",
+        "requirements.txt",
+    ]
+    .iter()
+    .any(|marker| root_files.iter().any(|f| f == marker));
+
+    if !is_python {
         return None;
     }
-    let image = toolchain
-        .and_then(rust_channel)
-        .map(|v| format!("rust:{v}-trixie"))
-        .unwrap_or_else(|| DEFAULT_RUST_IMAGE.to_string());
+
+    let mut setup = vec![
+        "python -m pip install --upgrade pip".into(),
+        "python -m pip install pytest".into(),
+    ];
+
+    if root_files.iter().any(|f| f == "requirements.txt") {
+        setup.push("python -m pip install -r requirements.txt".into());
+    }
+
     Some(EnvSpec {
         repo: repo.to_string(),
-        language: Language::Rust,
-        toolchain_image: image,
-        // `libprotobuf-dev` ships protobuf's well-known types (`google/protobuf/*.proto`), which
-        // build scripts compiling `.proto` files import (`lance-encoding`, for one).
-        system_packages: vec![
-            "pkg-config".into(),
-            "libssl-dev".into(),
-            "protobuf-compiler".into(),
-            "libprotobuf-dev".into(),
-        ],
-        setup: vec!["cargo fetch".into()],
-        build_cmd: "cargo test {scope} --no-run".into(),
-        test_cmd: "cargo test {scope} --no-fail-fast".into(),
+        language: Language::Python,
+        toolchain_image: "python:3.12-slim".into(),
+        system_packages: vec!["git".into()],
+        setup,
+        build_cmd: "python -m compileall -q .".into(),
+        test_cmd: "python -m pytest -v {scope}".into(),
         test_paths: vec![
             "**/tests/**".into(),
-            "**/*_test.rs".into(),
-            "**/*_tests.rs".into(),
-            "**/tests.rs".into(),
+            "**/test_*.py".into(),
+            "**/*_test.py".into(),
+            "test_*.py".into(),
+            "*_test.py".into(),
         ],
-        log_parser: LogParserKind::Cargo,
+        log_parser: LogParserKind::Pytest,
         timeout_secs: 1800,
         memory_mib: DEFAULT_MEMORY_MIB,
         local_path: None,
     })
 }
-
 /// A build container's memory limit unless the spec says otherwise.
 pub const DEFAULT_MEMORY_MIB: u32 = 6144;
 
@@ -317,6 +360,22 @@ mod tests {
         assert_eq!(rust_channel("[toolchain]\nchannel = \"stable\"\n"), None);
     }
 
+    #[test]
+    fn proposes_python_for_pytest_repos() {
+        let files = vec!["pyproject.toml".into(), "requirements.txt".into()];
+        let spec = propose("o/python-app", &files, None).expect("python");
+
+        assert_eq!(spec.language, Language::Python);
+        assert_eq!(spec.toolchain_image, "python:3.12-slim");
+        assert_eq!(spec.log_parser, LogParserKind::Pytest);
+        assert!(spec.test_cmd.contains("pytest"));
+        assert!(spec.setup.iter().any(|s| s.contains("requirements.txt")));
+    }
+
+    #[test]
+    fn rejects_unsupported_repositories() {
+        assert!(propose("o/other", &["package.json".into()], None).is_none());
+    }
     #[test]
     fn proposes_rust_for_cargo_repos() {
         let spec =
