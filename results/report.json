@@ -1,0 +1,503 @@
+{
+  "attempts": [
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 1,
+        "f2p_total": 1,
+        "failure": null,
+        "p2p_passed": 95,
+        "p2p_total": 95,
+        "resolution": "full",
+        "resolved": true
+      },
+      "instance_id": "boltons__73838fc2-73838fc",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 302496,
+        "cache_write": 0,
+        "input": 68882,
+        "output": 4322,
+        "reasoning": 0
+      },
+      "wall_secs": 181,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 1,
+        "f2p_total": 1,
+        "failure": null,
+        "p2p_passed": 95,
+        "p2p_total": 95,
+        "resolution": "full",
+        "resolved": true
+      },
+      "instance_id": "boltons__73838fc2-73838fc",
+      "model": "nvidia-weak",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 143616,
+        "cache_write": 0,
+        "input": 26748,
+        "output": 4753,
+        "reasoning": 0
+      },
+      "wall_secs": 101,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "15 min - 1 hour",
+      "grade": {
+        "f2p_passed": 3,
+        "f2p_total": 3,
+        "failure": null,
+        "p2p_passed": 7,
+        "p2p_total": 7,
+        "resolution": "full",
+        "resolved": true
+      },
+      "instance_id": "boltons__76e92098-76e9209",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 412096,
+        "cache_write": 0,
+        "input": 88715,
+        "output": 8049,
+        "reasoning": 0
+      },
+      "wall_secs": 229,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "15 min - 1 hour",
+      "grade": {
+        "f2p_passed": 3,
+        "f2p_total": 3,
+        "failure": null,
+        "p2p_passed": 7,
+        "p2p_total": 7,
+        "resolution": "full",
+        "resolved": true
+      },
+      "instance_id": "boltons__76e92098-76e9209",
+      "model": "nvidia-weak",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 420288,
+        "cache_write": 0,
+        "input": 49981,
+        "output": 31258,
+        "reasoning": 0
+      },
+      "wall_secs": 213,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 6,
+        "f2p_total": 8,
+        "failure": "tests_failed",
+        "p2p_passed": 178,
+        "p2p_total": 178,
+        "resolution": "partial",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__2eacdcbf-2eacdcb",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 548000,
+        "cache_write": 0,
+        "input": 171854,
+        "output": 9320,
+        "reasoning": 0
+      },
+      "wall_secs": 346,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 8,
+        "f2p_total": 8,
+        "failure": null,
+        "p2p_passed": 178,
+        "p2p_total": 178,
+        "resolution": "full",
+        "resolved": true
+      },
+      "instance_id": "tomlkit__2eacdcbf-2eacdcb",
+      "model": "nvidia-weak",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 893376,
+        "cache_write": 0,
+        "input": 120140,
+        "output": 32138,
+        "reasoning": 0
+      },
+      "wall_secs": 566,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "1-4 hours",
+      "grade": {
+        "f2p_passed": 0,
+        "f2p_total": 2,
+        "failure": "no_patch",
+        "p2p_passed": 0,
+        "p2p_total": 301,
+        "resolution": "no",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__543fcef3-543fcef",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 653216,
+        "cache_write": 0,
+        "input": 343630,
+        "output": 11154,
+        "reasoning": 0
+      },
+      "wall_secs": 346,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "1-4 hours",
+      "grade": {
+        "f2p_passed": 0,
+        "f2p_total": 2,
+        "failure": "tests_failed",
+        "p2p_passed": 301,
+        "p2p_total": 301,
+        "resolution": "no",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__543fcef3-543fcef",
+      "model": "nvidia-weak",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 838464,
+        "cache_write": 0,
+        "input": 147953,
+        "output": 34586,
+        "reasoning": 0
+      },
+      "wall_secs": 400,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 0,
+        "f2p_total": 20,
+        "failure": "agent_crashed",
+        "p2p_passed": 0,
+        "p2p_total": 158,
+        "resolution": "no",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__63853a9b-63853a9",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 464704,
+        "cache_write": 0,
+        "input": 160983,
+        "output": 6470,
+        "reasoning": 0
+      },
+      "wall_secs": 298,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 0,
+        "f2p_total": 20,
+        "failure": "no_patch",
+        "p2p_passed": 0,
+        "p2p_total": 158,
+        "resolution": "no",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__63853a9b-63853a9",
+      "model": "nvidia-weak",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 927168,
+        "cache_write": 0,
+        "input": 143897,
+        "output": 29587,
+        "reasoning": 0
+      },
+      "wall_secs": 396,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "15 min - 1 hour",
+      "grade": {
+        "f2p_passed": 1,
+        "f2p_total": 1,
+        "failure": null,
+        "p2p_passed": 10,
+        "p2p_total": 10,
+        "resolution": "full",
+        "resolved": true
+      },
+      "instance_id": "tomlkit__7133174a-7133174",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 526080,
+        "cache_write": 0,
+        "input": 147953,
+        "output": 10840,
+        "reasoning": 0
+      },
+      "wall_secs": 786,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "15 min - 1 hour",
+      "grade": {
+        "f2p_passed": 1,
+        "f2p_total": 1,
+        "failure": null,
+        "p2p_passed": 10,
+        "p2p_total": 10,
+        "resolution": "full",
+        "resolved": true
+      },
+      "instance_id": "tomlkit__7133174a-7133174",
+      "model": "nvidia-weak",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 445632,
+        "cache_write": 0,
+        "input": 52663,
+        "output": 18642,
+        "reasoning": 0
+      },
+      "wall_secs": 231,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 0,
+        "f2p_total": 3,
+        "failure": "agent_crashed",
+        "p2p_passed": 0,
+        "p2p_total": 155,
+        "resolution": "no",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__7bf7284d-7bf7284",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 175360,
+        "cache_write": 0,
+        "input": 66620,
+        "output": 1568,
+        "reasoning": 0
+      },
+      "wall_secs": 149,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 0,
+        "f2p_total": 10,
+        "failure": "agent_crashed",
+        "p2p_passed": 0,
+        "p2p_total": 145,
+        "resolution": "no",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__d41d2371-d41d237",
+      "model": "nvidia-strong",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 4384,
+        "cache_write": 0,
+        "input": 82309,
+        "output": 958,
+        "reasoning": 0
+      },
+      "wall_secs": 180,
+      "worst_price": "Exact"
+    },
+    {
+      "attempt": 1,
+      "cost_usd": 0.0,
+      "difficulty": "<15 min fix",
+      "grade": {
+        "f2p_passed": 0,
+        "f2p_total": 10,
+        "failure": "regression",
+        "p2p_passed": 139,
+        "p2p_total": 145,
+        "resolution": "no",
+        "resolved": false
+      },
+      "instance_id": "tomlkit__d41d2371-d41d237",
+      "model": "nvidia-weak",
+      "original_cost_usd": 0.0,
+      "usage": {
+        "cache_read": 863808,
+        "cache_write": 0,
+        "input": 143629,
+        "output": 26549,
+        "reasoning": 0
+      },
+      "wall_secs": 298,
+      "worst_price": "Exact"
+    }
+  ],
+  "run": {
+    "attempts": 1,
+    "builders_tested": [
+      "nvidia-strong"
+    ],
+    "control": "nvidia-strong",
+    "dataset": "python-commits",
+    "dataset_version": 1,
+    "finished_at": "2026-11-28T12:01:45.315323900Z",
+    "models": [
+      "nvidia-strong",
+      "nvidia-weak"
+    ],
+    "opencode_version": "1.19.5",
+    "prompt_version": "2026-11-24.2",
+    "run_id": "20261128T113121-706237",
+    "started_at": "2026-11-28T11:31:21.529172400Z"
+  },
+  "summaries": [
+    {
+      "attempts": 8,
+      "by_level": {
+        "easy": {
+          "high95": 0.6,
+          "low95": 0.0,
+          "n": 5,
+          "value": 0.2
+        },
+        "hard": {
+          "high95": 0.0,
+          "low95": 0.0,
+          "n": 1,
+          "value": 0.0
+        },
+        "medium": {
+          "high95": 1.0,
+          "low95": 1.0,
+          "n": 2,
+          "value": 1.0
+        }
+      },
+      "cost_per_resolved": 0.0,
+      "cost_usd": 0.0,
+      "failures": {
+        "agent_crashed": 3,
+        "no_patch": 1,
+        "tests_failed": 1
+      },
+      "is_control": true,
+      "match_rate": null,
+      "model": "nvidia-strong",
+      "resolved": {
+        "high95": 0.75,
+        "low95": 0.125,
+        "n": 8,
+        "value": 0.375
+      },
+      "saving_vs_control": null,
+      "saving_vs_original": null,
+      "unpriced_attempts": 0
+    },
+    {
+      "attempts": 7,
+      "by_level": {
+        "easy": {
+          "high95": 1.0,
+          "low95": 0.0,
+          "n": 4,
+          "value": 0.5
+        },
+        "hard": {
+          "high95": 0.0,
+          "low95": 0.0,
+          "n": 1,
+          "value": 0.0
+        },
+        "medium": {
+          "high95": 1.0,
+          "low95": 1.0,
+          "n": 2,
+          "value": 1.0
+        }
+      },
+      "cost_per_resolved": 0.0,
+      "cost_usd": 0.0,
+      "failures": {
+        "no_patch": 1,
+        "regression": 1,
+        "tests_failed": 1
+      },
+      "is_control": false,
+      "match_rate": {
+        "high95": 1.0,
+        "low95": 1.0,
+        "n": 3,
+        "value": 1.0
+      },
+      "model": "nvidia-weak",
+      "resolved": {
+        "high95": 0.8571428571428571,
+        "low95": 0.14285714285714285,
+        "n": 7,
+        "value": 0.5714285714285714
+      },
+      "saving_vs_control": null,
+      "saving_vs_original": null,
+      "unpriced_attempts": 0
+    }
+  ]
+}

@@ -20,7 +20,7 @@ use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::prompt::{self, ChatPrompt};
 use nasiko_evals::report::AttemptRecord;
 use nasiko_evals::spec::EnvSpec;
-use nasiko_evals::{TaskInstance, TestPathRules, agent, cost, diff, harvest, testlog};
+use nasiko_evals::{TaskInstance, agent, cost, diff, harvest, lang, testlog};
 use serde::{Deserialize, Serialize};
 
 use super::build::{sanitize, test_limits};
@@ -410,8 +410,7 @@ impl ModelRun<'_> {
             .and_then(|e| opencode::parse_export(e).ok());
         let exit = agent_exit(&outcome, &out_dir, agent_record.as_ref());
         let raw = fs::read_to_string(out_dir.join("raw.patch")).unwrap_or_default();
-        let rules = TestPathRules::from_globs(&spec.test_paths);
-        let files = diff::without_tests(diff::parse_unified(&raw)?, &rules);
+        let files = lang::graded_changes(diff::parse_unified(&raw)?, &spec);
         let repo = spec
             .local_path
             .as_deref()
