@@ -161,10 +161,11 @@ found and dropped in one task. That is one repository; other repositories were n
   holds for a model's fix as much as for the old code: a fix that trips such a lint builds
   here, the agent sees only a warning, and the project's own CI might refuse it. The report
   does not flag this. A new spec is capped for every Rust repository, also one that would
-  build without the cap. Type, borrow and name errors are not lints and still fail the build. Lints do not
-  change the compiled code, so a test that passes without the cap passes with it. Not
-  covered: doc tests (rustdoc does not read this variable) and tests that compile code and
-  expect a lint error (`trybuild` and the like), which can now see a warning instead.
+  build without the cap. Type, borrow and name errors are not lints and still fail the
+  build. Lints do not change the compiled code, so a test that passes without the cap
+  passes with it. Not covered: doc tests (rustdoc does not read this variable) and tests
+  that compile code and expect a lint error (`trybuild` and the like), which can now see a
+  warning instead.
 * *When it does not apply.* Cargo reads rustflags from one source only: `RUSTFLAGS` (or
   `CARGO_ENCODED_RUSTFLAGS`) in the environment, else `target.<triple>.rustflags` or
   `target.<cfg>.rustflags` in the repository's `.cargo/config.toml` (a
@@ -178,46 +179,63 @@ found and dropped in one task. That is one repository; other repositories were n
 * *Turning it off.* Set `"cap_lints": false` in the spec. The images are rebuilt, because
   their names include their recipe.
 * *Specs saved earlier.* A spec that does not mention `cap_lints` is not capped. Nothing
-  changes for it: its images keep their recipe and their names, so nothing is built again,
-  and tasks gated last month and tasks gated today are built and graded under the same
-  flags. (Reading such a spec as capped would have rebuilt its images and split its dataset
-  in two without a word.) You are told the cap is off in two places: `spec detect` on the
-  repository says so in one sentence, and `build` says so when it rejects a task as
-  `BaseDoesNotBuild`.
+  changes for it: its images keep their recipe and their names, so nothing is built again.
+  Tasks gated last month and tasks gated today are built and graded under the same flags.
+  If the cap switched on by itself, old and new tasks of one dataset would be built with
+  different settings. Two commands tell you the cap is off: `spec detect`, and `build` when
+  it rejects a task because the old code does not build.
 * *Turning it on for such a spec.* Set `"cap_lints": true` in `specs/<repo>.json`. Then
-  build again every task of the repository that was gated without it
-  (`nasiko eval local build --only <ids>`) and freeze again any dataset made from them, so
-  that all its tasks are built and graded under the same flags. A task already gated keeps
-  the image and the grading script it was gated with until it is built again; nothing
-  checks that a dataset's tasks were all gated the same way.
+  build this repository's tasks again (`nasiko eval local build --only <ids>`) and freeze
+  the dataset again. That way all its tasks are built and graded under the same flags. A
+  task already gated keeps the image and the grading script it was gated with until it is
+  built again. Nothing records which tasks were gated without the cap, and nothing checks
+  that a dataset's tasks were all gated the same way: you have to know the ids.
 * *On the server* the rule is the same, because it reads the same settings: a spec saved
   before the setting stays uncapped, a spec the server proposes for a repository it has not
   seen is capped, and a spec sent to `PUT /api/evals/specs/…` without `cap_lints` is saved
   uncapped (send `"cap_lints": true` to cap it). The server prints neither of the two
   notices above.
-* *A spec capped by hand.* If `build_cmd` and `test_cmd` carry `RUSTFLAGS=…`, remove it: it
-  replaces the repository's own `build.rustflags`, and the agent's plain `cargo` runs
-  compile with other flags. Then **build every task gated under it again**
-  (`nasiko eval local build --only <ids>`) and freeze again any dataset made from them,
+* *A spec capped by hand.* Its `build_cmd` and `test_cmd` carry `RUSTFLAGS=…`, and it was
+  saved before the setting existed, so `cap_lints` is off. Do two things together: remove
+  `RUSTFLAGS` from the commands, and set `"cap_lints": true`. Removing it alone leaves the
+  repository with no cap at all. Why move the cap: `RUSTFLAGS` in a command replaces the
+  repository's own `build.rustflags`, and the agent's plain `cargo` runs do not get it. If
+  `RUSTFLAGS` is there for another reason, keep it and add `--cap-lints=warn` to it; the
+  setting cannot reach a command that sets its own flags. Then **build this repository's
+  tasks again** (`nasiko eval local build --only <ids>`) and freeze the dataset again,
   before the next `run`. `run` shows the agent the commands of the spec as it is now, but
   uses the image and the grading script saved with each task. Skip the rebuild and the agent
   is told to run plain `cargo test …` in an old image without the cap, where the untouched
   code does not compile, while the grader still runs the old capped script. Nothing warns
   about this state.
 * *`spec detect` on a repository that already has a spec* keeps the saved one. It prints the
-  settings in which it differs from today's proposal, whether a command mentions
-  `RUSTFLAGS` (a plain text check: any mention counts), and, when the cap is off:
+  settings in which it differs from today's proposal. It also prints at most one note about
+  lints. Which one depends on two things: whether `cap_lints` is on, and whether a command
+  mentions `RUSTFLAGS` (a plain text check: any mention counts).
+
+  With the cap off and plain commands:
 
   ```
-  note: the lint cap, which turns lints that stop an old commit's build on a newer compiler into warnings, is off for this spec, as it is for every spec saved before the setting existed; to turn it on, set "cap_lints": true in specs/http.json, then build again every task of this repository that was gated without it (`nasiko eval local build --only <ids>`) and freeze again any dataset made from them, so that all of its tasks are built and graded under the same flags.
+  note: lints (compiler warnings that can fail a build) are not capped for this repository, so old commits may fail to build on a newer compiler. To cap them: set "cap_lints": true in specs/http.json. Then run `nasiko eval local build --only <ids>` for this repository's tasks and freeze the dataset again. If you left the cap off on purpose, ignore this note.
   ```
 
-  (The cap is not also listed among the differing settings.) A better proposal, or a
-  `rust-toolchain` file changed since, therefore does not reach a saved spec by itself;
-  delete `specs/<repo>.json` to start again from the proposal. Specs are filed by repository
-  name alone, so `a/tool` and `b/tool` share one file: the command says so when it meets the
-  other one's spec, keeps its settings and renames it. A spec file that cannot be read
-  stops the command; it is not overwritten.
+  With the cap off and `RUSTFLAGS` in a command (a spec capped by hand):
+
+  ```
+  note: a command of the spec (build_cmd, test_cmd or setup) mentions RUSTFLAGS, and cap_lints is off. If RUSTFLAGS is there only to cap lints (compiler warnings that can fail a build), use the cap_lints setting instead. Do both: remove RUSTFLAGS from the commands, and set "cap_lints": true in specs/http.json. Removing it alone leaves old commits with no cap. The setting also covers the agent's own cargo runs. Then run `nasiko eval local build --only <ids>` for this repository's tasks and freeze the dataset again.
+  ```
+
+  With the cap on and `RUSTFLAGS` in a command, the note says that command runs without the
+  cap, and to remove `RUSTFLAGS` if it is there only to cap lints.
+
+  The first note is printed on every `spec detect` while the cap is off. The command cannot
+  tell a spec saved before the setting from one whose owner wrote `false`: once saved again,
+  both files say `"cap_lints": false`. The cap is not listed among the differing settings.
+  A better proposal, or a `rust-toolchain` file changed since, does not reach a saved spec
+  by itself; delete `specs/<repo>.json` to start again from the proposal. Specs are filed by
+  repository name alone, so `a/tool` and `b/tool` share one file: the command says so when
+  it meets the other one's spec, keeps its settings and renames it. A spec file that cannot
+  be read stops the command; it is not overwritten.
 
 **Why the gate rejected a task.** The reason is saved on the task as `reject_reason`, in
 the form `gate: BaseDoesNotBuild` (the server's stored gate verdict names the same reasons
@@ -240,20 +258,22 @@ each rejection in words and, for a failed build, its first compiler error and th
 path:
 
 ```
-  http__03c8cd7f: rejected (BaseDoesNotBuild): the build command fails on the old code in this image with no patch applied, so the fix was not judged. Read the first error. Often it is an old commit on a newer compiler: pin an older toolchain_image in the spec. If the error is a lint, the lint cap is not reaching the compiler: check that the spec has cap_lints on, that its commands do not set RUSTFLAGS, and that the repository's .cargo/config.toml sets no target rustflags (those switch the cap off). If the build was killed, raise memory_mib
+  http__03c8cd7f: rejected (BaseDoesNotBuild): the build command fails on the old code in this image with no patch applied, so the fix was not judged. Read the first error. Often it is an old commit on a newer compiler: pin an older toolchain_image in the spec. If the first error is a lint (a warning treated as an error), the lint cap did not reach the compiler. Check three things: cap_lints is true in the spec, its commands do not set RUSTFLAGS, and the repository's .cargo/config.toml sets no target rustflags. If the build was killed, raise memory_mib in the spec.
     pristine-1: error: use of deprecated constant `std::u16::MAX`: replaced by the `MAX` associated constant on this type
     log: ~/.nasiko/eval/tasks/http__03c8cd7f/gate/pristine-1/output.log
 ```
 
 (The lines are what the code prints for that failure; the example was put together from a
 unit test, not copied from a Docker run.) That is the wording for a spec with the cap on.
-With the cap off, the sentence about lints says to turn it on instead:
+With the cap off, the two sentences about lints say to turn it on instead:
 
 ```
-  … If the error is a lint (a warning the code or the compiler turns into an error), the lint cap would let it through, and it is off for this spec: set "cap_lints": true in the spec, then build again this task and every task of the repository gated without the cap, so that all are built and graded under the same flags. If the build was killed, raise memory_mib
+  … If the first error is a lint (a warning treated as an error): cap_lints is off for this repository. Set "cap_lints": true in specs/<repo>.json, then build this repository's tasks again. If the build was killed, raise memory_mib in the spec.
 ```
 
 `build` does not check whether the first error is a lint: read it before turning the cap on.
+With the cap off, `build` also does not look at the commands. A spec capped by hand
+(`RUSTFLAGS` in its commands) gets the same words; follow "A spec capped by hand" above.
 What the local `build` does with a failed run:
 
 * The error line is printed, not saved: `reject_reason` holds the reason's name only, the
@@ -313,83 +333,122 @@ that date on is kept, also one that sits behind an older commit). `--max N` stop
 once N commits are usable tasks: tasks of an earlier run count, rejected ones do not, so the
 same command run again after `rewrite` rejected some goes further back and replaces them.
 Every commit gets exactly one outcome, printed as a funnel. A dry run on this repository's
-public history, a shallow clone of 203 commits:
+history, a shallow clone of 206 commits:
 
 ```
-nasiko: 203 commits reachable from HEAD
-  commits scanned                     203
-    merge or root commit               83
+nasiko: 206 commits reachable from HEAD
+  commits scanned                     206
+    merge or first commit              83  (82 by subject alone; 8 of those pass every other rule)
     too many files                      3
     no Rust code change                27
     no tests                           23
-    fix over 500 lines                 16
-    too thin a message                  0
-    unreadable                          0
-    would become a candidate task      51  (45 with a detailed message)
+    Rust fix over 500 lines            15
+    message too short                   0
+    could not be read                   0
+    would become a candidate task      55  (49 with a detailed message; 6 with a fix mostly outside Rust)
 ```
 
-The command says when a clone is shallow: its oldest commit then counts as a root commit (one
-of the 83 above), and nothing older is listed. With `--since` the first line ends in
-`since <date>`.
+Read it top to bottom: a commit is counted in the first row whose rule it meets. The two
+notes in brackets are there so you can check two rules yourself; both are explained below.
+
+The command says when a clone is shallow. Its oldest commit then counts as a first commit
+(one of the 83 above; git calls it a root commit), and nothing older is listed. With
+`--since` the first line ends in `since <date>`.
 
 | Outcome | Rule |
 |---|---|
-| merge or root commit | Not exactly one parent: a merge's diff is not one change, and a root commit has no code to start from. Also a commit with one parent whose subject says it merged a branch or a pull request (82 of the 83 above; see "Merges with one parent" below). |
+| merge or first commit | Not exactly one parent. A merge's diff is not one change, and a first commit has no code to start from. Also a commit with one parent whose subject says it merged a branch or a pull request. The note counts those: 82 of the 83 above (see "Merges with one parent" below). |
 | too many files | More than 40 changed files, the limit a session's commit has too. |
 | no Rust code change | Once the diff is split into fix and tests (the same split as for sessions, inline `#[cfg(test)]` modules included), the fix has no `.rs` file: the commit changes only tests, documentation, manifests, other languages or binary files, or nothing. |
 | no tests | It adds nothing to a test: it has none, changes only shared test helpers (the `no_tests` rule above), or only removes tests, as a revert does. |
-| fix over 500 lines | It has a fix and tests, but the fix adds and removes more than 500 lines. Tests and lock files are not counted (see "Why 500 lines" below). |
-| too thin a message | It has a fix of at most 500 lines and tests, but its message has fewer than five words (and fewer than ten characters of a script written without spaces, such as Chinese) once trailers and bare numbers such as `#712` are left out ("fix bug", "Fix #712"). Trailers are lines like `Signed-off-by: …` or `Fixes: #712` in the last paragraph; a line such as `Before: total(0.5) returned 0` is kept. |
+| Rust fix over 500 lines | It has a fix and tests, but the fix is too big: more than 500 lines of Rust added plus removed. Tests and other languages are not counted (see "Why 500 lines of Rust" below). |
+| message too short | It has a Rust fix of at most 500 lines and tests, but its message has fewer than five words (and fewer than ten characters of a script written without spaces, such as Chinese) once trailers and bare numbers such as `#712` are left out ("fix bug", "Fix #712"). Trailers are lines like `Signed-off-by: …` or `Fixes: #712` in the last paragraph; a line such as `Before: total(0.5) returned 0` is kept. |
 | task id taken | Two commits share their first 8 sha characters; the second is skipped (the row is shown only when it happens). |
+| could not be read | git could not give the commit's change. A warning names the commit. |
 | candidate task | Everything else. Its id is `<repo>__<first 8 characters of the commit sha>`. |
 
 `--dry-run` prints the funnel and the commits that would become tasks, and writes nothing: use
 it to see whether a repository has enough of them before building anything.
 
-**Merges with one parent.** A history that was rewritten into one line keeps each merge as an
-ordinary commit with one parent. This repository's public history is one: none of its 203
-commits has two parents. What such a commit changes against its parent is whatever the
-rewriting left: a whole branch, a part of a pull request, or nothing. Only its subject still
-says it was a merge, so three kinds of subject count as one:
+**Merges with one parent.** Some published repositories are flattened copies: every commit
+has one parent, even those that were merges. This repository's history is one: none of its
+206 commits has two parents. Such a commit's diff can be a whole branch, part of a pull
+request, or empty, so it is not one piece of work. Only its subject still says it was a
+merge, so three kinds of subject count as one:
 
 * what git writes for a branch merge: `Merge branch '…'`, `Merge remote-tracking branch '…'`,
-  `Merge tag '…'` (28 of the 83);
+  `Merge tag '…'` (28 of the 82);
 * what GitHub writes for the merge commit of a pull request: `Merge pull request #12 from
-  owner/branch` (36 of the 83). Of those 36, 22 change nothing and 14 change between 2 and
+  owner/branch` (36 of the 82). Of those 36, 22 change nothing and 14 change between 2 and
   2,385 lines; two of the 14 are a one-line change under the subject of a merge of
   `development`. So the diff is not known to be the pull request the message describes;
 * a hand-written subject that names the merged branch: `Merge development into …`,
-  `merge: origin/main into …`, `Merge origin/feat/page: …` (18 of the 83). The name must come
+  `merge: origin/main into …`, `Merge origin/feat/page: …` (18 of the 82). The name must come
   right after `Merge` and be a path (`feat/x`) or one of `main`, `master`, `trunk`, `develop`,
   `development`, `dev`, `staging`, `release`, `production`; after it comes `into` (a remark in
-  brackets may stand between), a colon, or nothing.
+  brackets may stand between), a colon, or nothing. A path that ends like a file
+  (`src/a.rs`, `docs/setup.md`) is a file, not a branch.
 
 A squash merge is kept. It has one parent and the whole pull request as its diff, which is
 one piece of work, and GitHub by default names it by the pull request's title (`Fix b (#12)`)
-or by its only commit's subject, not `Merge pull request …`. A merge with two parents is left out by its parents, and the commits
-it brought in are read on their own.
+or by its only commit's subject, not `Merge pull request …`. A true merge commit is skipped.
+The commits it merged are each looked at separately.
+
+**Check this rule on your own history.** It reads words, so it can be wrong. The funnel
+shows what it did: `82 by subject alone; 8 of those pass every other rule`. The 82 have one
+parent and were dropped for their subject. The 8 have a Rust fix, tests, a size under the
+limit and a message: without this rule they would be candidates. Here those 8 are four
+pull-request merges and four merges of `development` into a branch. A small number means
+the rule cost little. A large one means your history may keep pull requests only as merge
+commits; then read some of them. This lists the one-parent commits whose subject starts
+with `Merge`:
+
+```sh
+git log --max-parents=1 -i --grep='^merge' --oneline
+```
 
 What this rule costs and what it misses:
 
 * Where a history kept only the merge commits of its pull requests (first parents only), with
-  one parent each, those pull requests give no task.
-* A merge under any other subject is not recognised. One `sync: …` commit is among the 51
-  candidates above, and only the rewriter can turn it down. Bitbucket's `Merged in …` passes
-  on purpose: by default Bitbucket gives a squash merge the same subject.
+  one parent each, those pull requests give no task. The funnel's note is the only sign.
+* A merge under any other subject is not recognised. Four `sync: …` commits and one
+  `Merge G2 (…) into the single branch` are not matched here. One of the `sync: …` commits
+  is among the 55 candidates. Only the `rewrite` step can reject it.
+* Bitbucket's `Merged in …` and Azure DevOps' `Merged PR 12: …` pass on purpose: those
+  tools are said to give a squash merge the same subject. We wrote that from memory and
+  did not check it against either tool.
 * The hand-written rule reads words, not intent. `Merge tag parsing into the lexer` passes,
-  as it should; `Merge read/write into one lock` is taken for a branch merge, and `Merge the
-  release branch into main` is not.
+  as it should. Work that reads as a branch merge and is dropped: `Merge read/write into one
+  lock`, `Merge client/server: one handshake type`, `Merge release: 1.4.0 notes`. Branch
+  merges that do not read as one and stay: `Merge the release branch into main`, `Merge
+  hotfix into production`, `Merge main, fix conflicts`, `Merge 'main' into feature/x`, and
+  a branch named like a file (`Merge feat/upgrade-node.js into main`).
 
-**Why 500 lines.** The 40-file limit alone lets through a commit that rewrites a few files
-from top to bottom. A fix of thousands of lines is a feature or a merged branch: one commit
-message does not describe it, the tests it adds check a part of it, and an agent has one
-attempt of 45 minutes to write it. The real fixes of SWE-bench change 32.8 lines on average
-(its paper, table 1); 500 is about fifteen times that. In the dry run above, 67 commits have a
-fix and tests: 16 are over the limit (632 to 7,380 lines; ten of them are named `feat`) and
-51 are under it (5 to 497 lines, half of them 92 or fewer). The limit was chosen by reading
-those commits in one repository. It was not tuned on eval results: a fix under it can still
-be several changes at once, and one over it can be one change that moved a lot of code. It is
-the constant `MAX_FIX_LINES`; there is no flag to change it.
+**Why 500 lines of Rust.** The 40-file limit alone lets through a commit that rewrites a few
+files from top to bottom. A fix of thousands of lines is a feature or a merged branch: one
+commit message does not describe it, the tests it adds check a part of it, and an agent has
+one attempt of 45 minutes to write it. The real fixes of SWE-bench change 32.8 lines on
+average (its paper, table 1); 500 is about fifteen times that.
+
+What is counted: lines added plus lines removed in the fix's `.rs` files, once tests are
+split off. Rust is the part the hidden tests can judge. Not counted: tests, lock files,
+documentation, data, and code in other languages. A file that only moved counts as zero:
+git is always asked to detect renames, whatever your git settings say.
+
+In the dry run above, 70 commits have a fix and tests. 15 are over the limit (612 to 7,190
+lines of Rust; nine of them are named `feat`). 55 are under it (4 to 491 lines, half of them
+90 or fewer). The limit was chosen by reading those commits in one repository. It was not
+tuned on eval results: a fix under it can still be several changes at once, and one over it
+can be one change that rewrote a lot of code. It is the constant `MAX_FIX_LINES`; there is
+no flag to change it. Two things to know about where the line falls here:
+
+* One `sync: …` commit is a candidate with 491 lines of Rust, 9 under the limit. It is a
+  merge under another name, not one piece of work.
+* The limit does not see other languages. The funnel says so: `6 with a fix mostly outside
+  Rust` means 6 candidates change more lines outside Rust than in it. The largest here has
+  11 lines of Rust in a fix of 1,391 lines; the rest is UI code. Such a task asks for more
+  than its tests grade. Read these before you keep them (`nasiko eval local tasks --json`
+  shows each task's `patch`).
 
 A commit that a task on disk already covers is left alone and counted as `already a task`: the
 commit the task ends in, and, for a session's task made of several commits, every commit from
@@ -438,7 +497,7 @@ ledger (`harvest/<repo>.json`, beside the sessions'). `--redo` looks at every co
 commit whose task already exists, from an earlier run or from a session that ended in it, is
 left as it is, so a task keeps its gate results, its rewritten statement or its rejection.
 That also holds for a task an earlier harvest made from a commit that today's rules would
-turn away (a merge by its subject, a fix over 500 lines): `--redo` does not remove it.
+turn away (a merge by its subject, a Rust fix over 500 lines): `--redo` does not remove it.
 The other way round, `harvest` (from sessions) rejects the commit-history task of a commit
 that one of its sessions produced and says so: the session's task has the real request and
 the real cost, and one commit is never two tasks of a dataset.
@@ -460,14 +519,23 @@ tasks", and ignore the cost comparison (there is no original cost).
 * A task from commit history has no original session, so no original cost and no original
   model: set `control` in `config.json` so the report compares the models with each other
   (see "What a commit-history task does not have" above for what the report says otherwise).
-* The fix of a commit-history task must change a `.rs` file and at most 500 lines, and the
-  commit must add to a test; a pull request merged as several commits is several candidates,
-  not one. The 500 is a cut-off read off one repository's history, not a tuned value, and
-  there is no flag for it.
+* The fix of a commit-history task must change a `.rs` file and at most 500 lines of Rust,
+  and the commit must add to a test. A pull request merged as several commits is several
+  candidates, not one. The 500 is a cut-off read off one repository's history, not a tuned
+  value, and there is no flag for it.
+* The 500-line limit counts Rust only. A candidate can carry a much larger change in another
+  language, which no hidden test judges. The funnel counts such candidates (`with a fix
+  mostly outside Rust`); nothing rejects them.
+* The size limit is for commit-history tasks only. A task from a session has the 40-file
+  limit and no line limit.
 * A commit with one parent is taken for a merge by its subject alone (`Merge branch '…'`,
-  `Merge pull request #… from …`, `Merge <branch> into …`). A history that kept only the
-  merge commits of its pull requests gives no task from them, and a merge under another
-  subject (`sync: …`) is still a candidate that only `rewrite` can turn down.
+  `Merge pull request #… from …`, `Merge <branch> into …`). This is a rule about words and
+  it errs both ways; the funnel says how many commits it dropped and how many of those
+  every other rule would have kept. A history that kept only the merge commits of its pull
+  requests gives no task from them. A merge under another subject (`sync: …`) is still a
+  candidate that only `rewrite` can reject.
+* What other tools name a squash merge (Bitbucket, Azure DevOps) was written from memory
+  and not checked.
 * For a public repository the real fix may be in a model's training data. Read such a run as
   a comparison between models, not as an absolute rate.
 * A session is usable only if it was synced with chat history, and after its repository was
@@ -495,8 +563,11 @@ tasks", and ignore the cost comparison (there is no original cost).
 * The cap is off for every spec saved before the setting existed, until its owner sets
   `"cap_lints": true`. Old commits of such a repository that fail on a newer compiler's lints
   are rejected as `gate: BaseDoesNotBuild` until then. After turning it on, the tasks gated
-  without it must be built again by hand; nothing checks that all tasks of a dataset were
-  gated under the same flags, and the server prints no notice that a spec is uncapped.
+  without it must be built again by hand. Nothing records which tasks those are, nothing
+  checks that all tasks of a dataset were gated under the same flags, and the server prints
+  no notice that a spec is uncapped.
+* `spec detect` cannot tell a spec saved before `cap_lints` existed from one whose owner
+  wrote `false`. It prints the same note for both, each time it runs.
 * After a spec's commands are edited, tasks gated before the edit keep their old image and
   grading script while the agent is shown the new commands; `run` does not detect the
   mismatch. Build those tasks again and freeze the dataset again.

@@ -60,56 +60,67 @@ pub enum GateRejection {
     BaseDoesNotBuild,
 }
 
-/// What to try for a base that does not build when the spec's lint cap is off. The same words
-/// as [`GateRejection::explain`] up to the lint, where the cap cannot be "not reaching the
-/// compiler": it was never set.
-const BASE_DOES_NOT_BUILD_UNCAPPED: &str = "\
+/// What the gate saw when the old code does not build, and the first things to try. The same
+/// words whether the spec caps lints or not; what to do about a lint follows
+/// ([`lint_advice`]), then [`IF_THE_BUILD_WAS_KILLED`].
+const BASE_DOES_NOT_BUILD: &str = "\
     the build command fails on the old code in this image with no patch applied, so the fix \
     was not judged. Read the first error. Often it is an old commit on a newer compiler: pin \
-    an older toolchain_image in the spec. If the error is a lint (a warning the code or the \
-    compiler turns into an error), the lint cap would let it through, and it is off for this \
-    spec: set \"cap_lints\": true in the spec, then build again this task and every task of \
-    the repository gated without the cap, so that all are built and graded under the same \
-    flags. If the build was killed, raise memory_mib";
+    an older toolchain_image in the spec.";
+
+/// How every advice about a failed build ends: a compiler killed for memory prints no error
+/// of its own.
+const IF_THE_BUILD_WAS_KILLED: &str = "If the build was killed, raise memory_mib in the spec.";
+
+/// What to do when the first error of a base that does not build is a lint. With the cap on,
+/// the lint should have been a warning, so something keeps the cap from the compiler. With it
+/// off there is nothing to look for: the cap was never set, and the remedy is to set it.
+fn lint_advice(lint_cap: LintCap) -> &'static str {
+    match lint_cap {
+        LintCap::On => {
+            "If the first error is a lint (a warning treated as an error), the lint cap did \
+             not reach the compiler. Check three things: cap_lints is true in the spec, its \
+             commands do not set RUSTFLAGS, and the repository's .cargo/config.toml sets no \
+             target rustflags."
+        }
+        LintCap::Off => {
+            "If the first error is a lint (a warning treated as an error): cap_lints is off \
+             for this repository. Set \"cap_lints\": true in specs/<repo>.json, then build \
+             this repository's tasks again."
+        }
+    }
+}
 
 impl GateRejection {
-    /// [`GateRejection::explain`], worded for a spec whose lint cap is as given: with the cap
-    /// off, a base that does not build is told to turn it on, not to look for what keeps a
-    /// cap that was never set from the compiler. The other reasons read the same either way.
-    pub fn explain_for(self, lint_cap: LintCap) -> &'static str {
-        match (self, lint_cap) {
-            (GateRejection::BaseDoesNotBuild, LintCap::Off) => BASE_DOES_NOT_BUILD_UNCAPPED,
-            _ => self.explain(),
+    /// What the gate saw and what to try, in plain words a user can act on, for a spec whose
+    /// lint cap is as given. Only a base that does not build reads differently by the cap
+    /// ([`lint_advice`]). Written for a build that failed; a run stopped at a limit needs
+    /// other words from the caller.
+    pub fn explain_for(self, lint_cap: LintCap) -> String {
+        match self {
+            GateRejection::GoldDoesNotBuild => format!(
+                "the build command works on the old code but fails on the real fix with its \
+                 tests. Read the first error. {IF_THE_BUILD_WAS_KILLED}"
+            ),
+            GateRejection::NoFailToPass => {
+                "no test went from failing to passing, so nothing would show the task was done."
+                    .to_string()
+            }
+            GateRejection::AllFlaky => {
+                "every test that could prove the fix changed its result between identical runs."
+                    .to_string()
+            }
+            GateRejection::BaseDoesNotBuild => format!(
+                "{BASE_DOES_NOT_BUILD} {} {IF_THE_BUILD_WAS_KILLED}",
+                lint_advice(lint_cap)
+            ),
         }
     }
 
-    /// One plain sentence a user can act on: what the gate saw, and what to try. Written for
-    /// a build that failed; a run stopped at a limit needs other words from the caller. For a
-    /// base that does not build it takes the lint cap to be on ([`GateRejection::explain_for`]
-    /// when the caller has the spec).
-    pub fn explain(self) -> &'static str {
-        match self {
-            GateRejection::GoldDoesNotBuild => {
-                "the build command works on the old code but fails on the real fix with its \
-                 tests: read the first error; if the build was killed, raise memory_mib in \
-                 the spec"
-            }
-            GateRejection::NoFailToPass => {
-                "no test went from failing to passing, so nothing would show the task was done"
-            }
-            GateRejection::AllFlaky => {
-                "every test that could prove the fix changed its result between identical runs"
-            }
-            GateRejection::BaseDoesNotBuild => {
-                "the build command fails on the old code in this image with no patch applied, \
-                 so the fix was not judged. Read the first error. Often it is an old commit \
-                 on a newer compiler: pin an older toolchain_image in the spec. If the error \
-                 is a lint, the lint cap is not reaching the compiler: check that the spec \
-                 has cap_lints on, that its commands do not set RUSTFLAGS, and that the \
-                 repository's .cargo/config.toml sets no target rustflags (those switch the \
-                 cap off). If the build was killed, raise memory_mib"
-            }
-        }
+    /// [`GateRejection::explain_for`] for a caller that has no spec: it takes the lint cap to
+    /// be on, as it is in every spec proposed today.
+    pub fn explain(self) -> String {
+        self.explain_for(LintCap::On)
     }
 }
 
@@ -375,18 +386,64 @@ mod tests {
     fn a_base_that_does_not_build_without_the_cap_is_told_to_turn_it_on() {
         let base = GateRejection::BaseDoesNotBuild;
         let off = base.explain_for(LintCap::Off);
-        assert!(off.contains("it is off for this spec"), "{off}");
-        assert!(off.contains("set \"cap_lints\": true"), "{off}");
-        assert!(off.contains("every task of the repository gated without the cap"));
-        assert!(!off.contains("not reaching the compiler"), "{off}");
-        // The rest of the advice is the same with the cap on or off.
-        for kept in ["the fix was not judged", "toolchain_image", "memory_mib"] {
-            assert!(off.contains(kept), "{kept}: {off}");
-        }
+        assert!(
+            off.contains("cap_lints is off for this repository"),
+            "{off}"
+        );
+        assert!(
+            off.contains("Set \"cap_lints\": true in specs/<repo>.json"),
+            "{off}"
+        );
+        assert!(off.contains("build this repository's tasks again"), "{off}");
+        assert!(!off.contains("did not reach the compiler"), "{off}");
         assert_eq!(base.explain_for(LintCap::On), base.explain());
-        assert!(base.explain().contains("not reaching the compiler"));
+        assert!(base.explain().contains("did not reach the compiler"));
+    }
 
-        // A reason the cap has no part in reads the same either way.
+    /// The two wordings of a base that does not build are one text with one sentence
+    /// exchanged, so an edit to the shared advice cannot reach only one of them.
+    #[test]
+    fn the_advice_for_a_base_that_does_not_build_differs_only_in_the_lint_sentence() {
+        let base = GateRejection::BaseDoesNotBuild;
+        let (on, off) = (
+            base.explain_for(LintCap::On),
+            base.explain_for(LintCap::Off),
+        );
+        let around = |text: &str, advice: &str| -> (String, String) {
+            let (before, after) = text.split_once(advice).expect("the lint advice is in it");
+            (before.to_string(), after.to_string())
+        };
+        assert_eq!(
+            around(&on, lint_advice(LintCap::On)),
+            around(&off, lint_advice(LintCap::Off))
+        );
+        for kept in ["the fix was not judged", "toolchain_image", "memory_mib"] {
+            assert!(on.contains(kept) && off.contains(kept), "{kept}");
+        }
+    }
+
+    /// Easy to read: no sentence of an explanation runs past 25 words.
+    #[test]
+    fn no_sentence_of_an_explanation_is_long() {
+        let reasons = [
+            GateRejection::BaseDoesNotBuild,
+            GateRejection::GoldDoesNotBuild,
+            GateRejection::NoFailToPass,
+            GateRejection::AllFlaky,
+        ];
+        for text in reasons
+            .into_iter()
+            .flat_map(|reason| [LintCap::On, LintCap::Off].map(|cap| reason.explain_for(cap)))
+        {
+            for sentence in text.split(". ") {
+                let words = sentence.split_whitespace().count();
+                assert!(words <= 25, "{words} words: {sentence}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_the_cap_has_no_part_in_reads_the_same_either_way() {
         for reason in [
             GateRejection::GoldDoesNotBuild,
             GateRejection::NoFailToPass,

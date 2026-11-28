@@ -196,8 +196,13 @@ impl Repo {
     }
 
     /// The full diff between two commits, as `git apply` takes it.
+    ///
+    /// Renames are always detected (`--find-renames`, git's own default), whatever the user's
+    /// `diff.renames` says. Without it a moved file is one file removed and one added, so the
+    /// same commit would count twice its lines on one machine and none on another, and the
+    /// size limit of a commit task would depend on who ran the harvest.
     pub fn diff(&self, from: &str, to: &str) -> Result<String> {
-        self.git(&["diff", "--no-color", "--binary", from, to])
+        self.git(&["diff", "--no-color", "--binary", "--find-renames", from, to])
     }
 
     /// Names of the files and folders at the repo root at a commit.
@@ -282,6 +287,49 @@ fn history_commit(record: &str) -> Result<HistoryCommit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(identity)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {stderr}");
+    }
+
+    /// A user's `diff.renames = false` must not turn a moved file into one file removed and
+    /// one added: the size of the same commit would then differ from machine to machine.
+    #[test]
+    fn a_moved_file_is_a_rename_whatever_the_users_git_config_says() {
+        let dir = tempfile::tempdir().expect("repo folder");
+        let root = dir.path();
+        let body: String = (0..300).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        git_in(root, &["init", "-q"]);
+        git_in(root, &["config", "diff.renames", "false"]);
+        std::fs::write(root.join("old.rs"), &body).expect("writes");
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-q", "-m", "add"]);
+        git_in(root, &["mv", "old.rs", "new.rs"]);
+        let changed = body.replace("pub fn f7()", "pub fn seven()");
+        std::fs::write(root.join("new.rs"), changed).expect("writes");
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-q", "-m", "move"]);
+
+        let repo = Repo::open(root).expect("opens");
+        let diff = repo.diff("HEAD~1", "HEAD").expect("diffs");
+        assert!(diff.contains("rename from old.rs"), "{diff}");
+        assert!(diff.contains("rename to new.rs"), "{diff}");
+        let changed_lines = diff
+            .lines()
+            .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++"))
+            .filter(|l| !l.starts_with("---"))
+            .count();
+        assert_eq!(changed_lines, 2, "one line removed, one added");
+    }
 
     #[test]
     fn slugs_come_from_ssh_and_https_remotes() {

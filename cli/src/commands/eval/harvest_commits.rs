@@ -6,13 +6,17 @@
 //! a candidate task for the same later steps a session's task goes through. The shared
 //! harvest steps (`nasiko_evals::harvest`) classify and draft; this module lists the commits,
 //! asks local git for what those steps need, and counts what each commit turned out to be.
+//!
+//! One rule reads words only: a commit with one parent is a merge when its subject says so.
+//! The funnel therefore counts those commits apart ([`MergesBySubject`]) and says how many of
+//! them every other rule would have kept, so a user can check the rule on their own history.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use nasiko_evals::diff::DiffError;
+use nasiko_evals::diff::{DiffError, SplitPatch};
 use nasiko_evals::harvest::{self, CommitOutcome, HistoryCommit, Linked};
 use nasiko_evals::{TaskInstance, TaskStatus};
 
@@ -47,6 +51,50 @@ pub struct CommitTask {
     pub instance_id: String,
     pub committed_at: DateTime<Utc>,
     pub subject: String,
+    /// Its fix changes more lines outside Rust than in it. The size limit counts Rust lines
+    /// only and the hidden tests judge Rust only, so such a task asks for more than it grades.
+    pub fix_mostly_outside_rust: bool,
+}
+
+/// The commits with one parent that only their subject turned away as merges
+/// ([`harvest::is_merge_by_subject`]), among those counted as
+/// [`CommitOutcome::MergeOrRoot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergesBySubject {
+    pub total: usize,
+    /// Of those, the commits every other rule would have kept: what the subject rule costs
+    /// wherever it is wrong about a commit.
+    pub otherwise_tasks: usize,
+    /// Of those, the commits whose change git could not give: what they would be is unknown.
+    pub unread: usize,
+}
+
+impl MergesBySubject {
+    /// Counts one such commit; `without_the_rule` is what it would be had its subject not
+    /// been read, or `None` when its change could not be read.
+    fn record(&mut self, without_the_rule: Option<CommitOutcome>) {
+        self.total += 1;
+        match without_the_rule {
+            Some(CommitOutcome::Task) => self.otherwise_tasks += 1,
+            Some(_) => {}
+            None => self.unread += 1,
+        }
+    }
+
+    /// `  (82 by subject alone; 4 of those pass every other rule)`.
+    fn note(&self) -> String {
+        if self.total == 0 {
+            return "  (0 by subject alone)".to_string();
+        }
+        let unread = match self.unread {
+            0 => String::new(),
+            unread => format!(", {unread} could not be read"),
+        };
+        format!(
+            "  ({} by subject alone; {} of those pass every other rule{unread})",
+            self.total, self.otherwise_tasks
+        )
+    }
 }
 
 /// Result of one commit-history harvest: what every commit turned out to be.
@@ -69,6 +117,8 @@ pub struct CommitHarvestSummary {
     pub unread_task_ranges: usize,
     /// The commits looked at this time, by what they turned out to be.
     pub outcomes: BTreeMap<CommitOutcome, usize>,
+    /// How many of the merge-or-first commits a text rule alone turned away.
+    pub merges_by_subject: MergesBySubject,
     /// How many of the thin-message commits name an issue or pull request.
     pub thin_naming_an_issue: usize,
     /// How many of the new tasks have a message long enough to likely survive the rewrite.
@@ -90,6 +140,7 @@ impl CommitHarvestSummary {
             already_tasks: 0,
             unread_task_ranges: 0,
             outcomes: BTreeMap::new(),
+            merges_by_subject: MergesBySubject::default(),
             thin_naming_an_issue: 0,
             detailed_messages: 0,
             new_tasks: Vec::new(),
@@ -147,12 +198,12 @@ impl CommitHarvestSummary {
             self.thin_naming_an_issue,
             "name an issue or pull request",
         );
-        let detailed = self.note(
-            CommitOutcome::Task,
-            self.detailed_messages,
-            "with a detailed message",
-        );
-        let large_fix = format!("fix over {} lines", harvest::MAX_FIX_LINES);
+        let detailed = self.candidates_note();
+        let by_subject = match self.count(CommitOutcome::MergeOrRoot) {
+            0 => String::new(),
+            _ => self.merges_by_subject.note(),
+        };
+        let large_fix = large_fix_label();
         let mut lines = String::new();
         if self.skipped_seen > 0 {
             lines += &funnel_row("already harvested", self.skipped_seen, "");
@@ -169,18 +220,22 @@ impl CommitHarvestSummary {
         }
         lines += &funnel_row("commits scanned", self.commits_scanned(), "");
         for (outcome, label, note) in [
-            (CommitOutcome::MergeOrRoot, "merge or root commit", ""),
+            (
+                CommitOutcome::MergeOrRoot,
+                "merge or first commit",
+                by_subject.as_str(),
+            ),
             (CommitOutcome::TooLarge, "too many files", ""),
             (CommitOutcome::NoCodeChange, "no Rust code change", ""),
             (CommitOutcome::NoTests, "no tests", ""),
             (CommitOutcome::FixTooLarge, large_fix.as_str(), ""),
             (
                 CommitOutcome::ThinMessage,
-                "too thin a message",
+                "message too short",
                 thin.as_str(),
             ),
             (CommitOutcome::IdTaken, "task id taken", ""),
-            (CommitOutcome::Unreadable, "unreadable", ""),
+            (CommitOutcome::Unreadable, "could not be read", ""),
             (CommitOutcome::Task, became, detailed.as_str()),
         ] {
             // A clash of ids is too rare to show a row of zeroes for.
@@ -190,6 +245,28 @@ impl CommitHarvestSummary {
             lines += &funnel_row(&format!("  {label}"), self.count(outcome), note);
         }
         lines
+    }
+
+    /// What the candidates' row says after its count: how many have a detailed message, and,
+    /// when there are any, how many have a fix mostly outside Rust
+    /// ([`CommitTask::fix_mostly_outside_rust`]). Nothing for an empty row.
+    fn candidates_note(&self) -> String {
+        if self.count(CommitOutcome::Task) == 0 {
+            return String::new();
+        }
+        let outside_rust = self
+            .new_tasks
+            .iter()
+            .filter(|task| task.fix_mostly_outside_rust)
+            .count();
+        let outside_rust = match outside_rust {
+            0 => String::new(),
+            count => format!("; {count} with a fix mostly outside Rust"),
+        };
+        format!(
+            "  ({} with a detailed message{outside_rust})",
+            self.detailed_messages
+        )
     }
 
     /// `  (3 name an issue)` for a row that has commits; nothing for an empty one.
@@ -204,6 +281,12 @@ impl CommitHarvestSummary {
 
 fn funnel_row(label: &str, count: usize, note: &str) -> String {
     format!("  {label:<32} {count:>6}{note}\n")
+}
+
+/// The funnel's name for [`CommitOutcome::FixTooLarge`]. It says "Rust" because only the
+/// Rust lines of a fix are counted ([`harvest::fix_lines`]).
+fn large_fix_label() -> String {
+    format!("Rust fix over {} lines", harvest::MAX_FIX_LINES)
 }
 
 /// `1 commit`, `2 commits`.
@@ -303,11 +386,21 @@ impl Walk<'_> {
         } else {
             let outcome = self.harvester.harvest(commit)?;
             self.summary.record(commit, outcome);
+            self.audit_subject_rule(commit);
             self.usable_tasks += usize::from(outcome == CommitOutcome::Task);
             outcome
         };
         self.ledger.insert(key, outcome.label().to_string());
         Ok(())
+    }
+
+    /// For a commit its subject alone turned away as a merge: counts it, with what it would
+    /// have been otherwise. The outcome stays a merge; this only shows what the rule cost.
+    fn audit_subject_rule(&mut self, commit: &HistoryCommit) {
+        if harvest::is_merge_by_subject(commit) {
+            let without_the_rule = self.harvester.without_the_subject_rule(commit);
+            self.summary.merges_by_subject.record(without_the_rule);
+        }
     }
 }
 
@@ -416,8 +509,30 @@ impl CommitHarvester<'_> {
             instance_id,
             committed_at: commit.committed_at,
             subject: commit.subject().to_string(),
+            fix_mostly_outside_rust: drafted.fix_mostly_outside_rust,
         });
         Ok(CommitOutcome::Task)
+    }
+
+    /// What a commit that its subject turned away would be by its change alone:
+    /// [`CommitOutcome::Task`] when every other rule keeps it. `None` when git or the diff
+    /// failed, with a warning: then nothing is known, and nothing is guessed.
+    fn without_the_subject_rule(&self, commit: &HistoryCommit) -> Option<CommitOutcome> {
+        let [parent] = commit.parents.as_slice() else {
+            return Some(CommitOutcome::MergeOrRoot);
+        };
+        match task_change(&self.repo, parent, commit) {
+            Ok(_) => Some(CommitOutcome::Task),
+            Err(NotDrafted::Verdict(outcome)) => Some(outcome),
+            Err(NotDrafted::Failed(e)) => {
+                eprintln!(
+                    "warning: commit {}: its change could not be read to check the merge \
+                     rule: {e:#}",
+                    commit.sha
+                );
+                None
+            }
+        }
     }
 }
 
@@ -425,6 +540,8 @@ impl CommitHarvester<'_> {
 struct Drafted {
     task: TaskInstance,
     linked: Linked,
+    /// [`CommitTask::fix_mostly_outside_rust`].
+    fix_mostly_outside_rust: bool,
 }
 
 /// Why a commit has no drafted task.
@@ -460,16 +577,33 @@ fn draft(
     commit: &HistoryCommit,
 ) -> std::result::Result<Drafted, NotDrafted> {
     let parent = harvest::change_base(commit)?;
+    let split = task_change(repo, parent, commit)?;
+    let linked = harvest::linked_from_commit(commit, &split)?;
+    let fix_mostly_outside_rust =
+        harvest::fix_lines_outside_rust(&split) > harvest::fix_lines(&split);
+    let task = harvest::draft_task(repo_full_name, &linked, split);
+    Ok(Drafted {
+        task,
+        linked,
+        fix_mostly_outside_rust,
+    })
+}
+
+/// The commit's diff against `parent`, split into fix and tests, when every rule about the
+/// change itself keeps it ([`harvest::classify_change`]); else why it is no task. Whether the
+/// commit is a merge is the caller's question, not this one's.
+fn task_change(
+    repo: &Repo,
+    parent: &str,
+    commit: &HistoryCommit,
+) -> std::result::Result<SplitPatch, NotDrafted> {
     let mut split = harvest::split(&repo.diff(parent, &commit.sha)?)?;
     harvest::commit_precheck(&split)?;
     split_inline_tests(repo, parent, &commit.sha, &mut split)?;
-    let outcome = harvest::classify_commit(commit, &split);
-    if outcome != CommitOutcome::Task {
-        return Err(outcome.into());
+    match harvest::classify_change(commit, &split) {
+        CommitOutcome::Task => Ok(split),
+        outcome => Err(outcome.into()),
     }
-    let linked = harvest::linked_from_commit(commit, &split)?;
-    let task = harvest::draft_task(repo_full_name, &linked, split);
-    Ok(Drafted { task, linked })
 }
 
 #[cfg(test)]
@@ -944,11 +1078,19 @@ mod tests {
             "Merge development into main for the release\n\nCallers of b() expect 5, and got 4.",
         );
 
+        // A merge by its subject that no other rule would keep either: it changes no code.
+        let docs_only = commit(
+            dir,
+            &[("README.md", "b returns 5\n")],
+            "Merge branch 'docs' into main",
+        );
+
         let store = Store::new(EvalLayout::new(home.path()));
         let summary = harvest_commits(&store, &args_for(dir, Writes::Save)).expect("harvests");
-        // The root, the fix merged with two parents, its merge, and the three landed as one.
-        assert_eq!(summary.commits_listed, 6);
-        assert_eq!(summary.commits_scanned(), 6, "each commit has one outcome");
+        // The root, the fix merged with two parents, its merge, the three landed as one, and
+        // the documentation commit.
+        assert_eq!(summary.commits_listed, 7);
+        assert_eq!(summary.commits_scanned(), 7, "each commit has one outcome");
         let ids: Vec<&str> = summary
             .new_tasks
             .iter()
@@ -968,7 +1110,41 @@ mod tests {
         assert_eq!(recorded(&squash), Some("task"));
         assert_eq!(recorded(&flattened), Some("merge_or_root"));
         assert_eq!(recorded(&sync), Some("merge_or_root"));
-        assert_eq!(summary.count(CommitOutcome::MergeOrRoot), 4);
+        assert_eq!(recorded(&docs_only), Some("merge_or_root"));
+        assert_eq!(summary.count(CommitOutcome::MergeOrRoot), 5);
+
+        // The funnel tells apart what the subject alone turned away, so the text rule can be
+        // checked: three of the five (the root and the true merge are known by their
+        // parents), and two of those three have a fix and tests that every other rule keeps.
+        assert_eq!(
+            summary.merges_by_subject,
+            MergesBySubject {
+                total: 3,
+                otherwise_tasks: 2,
+                unread: 0
+            }
+        );
+        let funnel = summary.funnel();
+        let row = funnel.lines().find(|line| line.contains("merge or first"));
+        let row = row.map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "));
+        assert_eq!(
+            row.as_deref(),
+            Some("merge or first commit 5 (3 by subject alone; 2 of those pass every other rule)"),
+            "{funnel}"
+        );
+    }
+
+    #[test]
+    fn a_merge_by_subject_whose_change_cannot_be_read_is_counted_as_not_read() {
+        let mut by_subject = MergesBySubject::default();
+        by_subject.record(Some(CommitOutcome::Task));
+        by_subject.record(Some(CommitOutcome::NoTests));
+        by_subject.record(None);
+        assert_eq!(
+            by_subject.note(),
+            "  (3 by subject alone; 1 of those pass every other rule, 1 could not be read)"
+        );
+        assert_eq!(MergesBySubject::default().note(), "  (0 by subject alone)");
     }
 
     #[test]
@@ -1004,21 +1180,58 @@ mod tests {
             ],
             CLEAR,
         );
+        // As many lines again in another language beside a one-line Rust fix: only the Rust
+        // lines are the fix a task asks for, so this is a small fix too.
+        let with_a_page = commit(
+            dir,
+            &[
+                ("src/lib.rs", "pub fn b() -> u8 {\n    3\n}\n"),
+                (
+                    "ui/src/Page.tsx",
+                    &many("export function row", harvest::MAX_FIX_LINES + 1),
+                ),
+                ("tests/b3.rs", "#[test]\nfn b_is_three() {}\n"),
+            ],
+            "Fix b returning the wrong value\n\nCallers of b() expect 3, and the page shows it.",
+        );
 
         let store = Store::new(EvalLayout::new(home.path()));
         let summary = harvest_commits(&store, &args_for(dir, Writes::Save)).expect("harvests");
-        assert_eq!(summary.commits_scanned(), 3, "each commit has one outcome");
+        assert_eq!(summary.commits_scanned(), 4, "each commit has one outcome");
         assert_eq!(summary.count(CommitOutcome::FixTooLarge), 1);
-        let [task] = summary.new_tasks.as_slice() else {
-            panic!("one task, got {}", summary.new_tasks.len());
-        };
-        assert_eq!(task.instance_id, task_id(&summary.repo, &well_tested));
+        let ids: Vec<&str> = summary
+            .new_tasks
+            .iter()
+            .map(|t| t.instance_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                task_id(&summary.repo, &with_a_page),
+                task_id(&summary.repo, &well_tested)
+            ]
+        );
+        // The limit let the page through, so the funnel says how many candidates are like it.
+        let mostly_outside: Vec<bool> = summary
+            .new_tasks
+            .iter()
+            .map(|t| t.fix_mostly_outside_rust)
+            .collect();
+        assert_eq!(mostly_outside, [true, false]);
+        assert!(
+            summary
+                .funnel()
+                .contains("(0 with a detailed message; 1 with a fix mostly outside Rust)"),
+            "{}",
+            summary.funnel()
+        );
         let ledger = store.load_ledger(&summary.repo).expect("ledger");
         assert_eq!(
             ledger.get(&ledger_key(&feature)).map(String::as_str),
             Some("fix_too_large")
         );
-        let row = format!("fix over {} lines", harvest::MAX_FIX_LINES);
+        let row = large_fix_label();
+        assert_eq!(row, "Rust fix over 500 lines");
         let funnel = summary.funnel();
         let counted = funnel.lines().find(|line| line.contains(&row));
         assert!(
@@ -1207,13 +1420,13 @@ mod tests {
             [
                 "already harvested 3",
                 "commits scanned 17",
-                "merge or root commit 2",
+                "merge or first commit 2 (0 by subject alone)",
                 "too many files 0",
                 "no Rust code change 0",
                 "no tests 9",
-                "fix over 500 lines 0",
-                "too thin a message 2 (1 name an issue or pull request)",
-                "unreadable 0",
+                "Rust fix over 500 lines 0",
+                "message too short 2 (1 name an issue or pull request)",
+                "could not be read 0",
                 "became a candidate task 4 (3 with a detailed message)",
             ]
         );

@@ -48,22 +48,22 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
 const START_AGAIN: &str = "To start again from the proposal, delete the spec's file under specs/ and run this \
      command again.";
 
+/// How every note that changes how a repository is built ends: its tasks keep the image and
+/// the grading script they were gated with until they are built again.
+const BUILD_AND_FREEZE_AGAIN: &str = "Then run `nasiko eval local build --only <ids>` for this repository's tasks and freeze the \
+     dataset again.";
+
 /// The spec `spec detect` saves, and what to tell the user about it. A spec already saved is
 /// kept, not replaced by the proposal: its settings may be the user's own (a pinned toolchain,
 /// more memory), and tasks already gated were built with them. So a better proposal, or a
 /// `rust-toolchain` file changed since, reaches a saved spec only as a note. The same holds
 /// for the lint cap, which a spec saved before the setting existed does not have: it stays
-/// off, with a note of its own that says how to turn it on.
+/// off, with a note that says how to turn it on ([`lint_note`]).
 fn settle_spec(saved: Option<EnvSpec>, proposed: EnvSpec) -> (EnvSpec, Vec<String>) {
     let mut notes = Vec::new();
     let spec = match saved {
         Some(mut saved) => {
-            // The cap is left out of this list: its own note below says more about it.
-            let cap_aside = EnvSpec {
-                cap_lints: proposed.cap_lints,
-                ..saved.clone()
-            };
-            let differing = spec::differing_settings(&cap_aside, &proposed);
+            let differing = spec::differing_settings(&saved, &proposed);
             if !differing.is_empty() {
                 notes.push(format!(
                     "kept the saved spec, which differs from what would be proposed today in: \
@@ -81,46 +81,65 @@ fn settle_spec(saved: Option<EnvSpec>, proposed: EnvSpec) -> (EnvSpec, Vec<Strin
                 ));
                 saved.repo = proposed.repo;
             }
-            if spec::lint_cap(&saved) == LintCap::Off {
-                notes.push(lint_cap_off_note(&saved));
-            }
             saved
         }
         None => proposed,
     };
-    if spec::commands_set_rustflags(&spec) {
-        notes.push(rustflags_note());
-    }
+    notes.extend(lint_note(&spec));
     (spec, notes)
 }
 
-/// What to tell the owner of a saved spec whose lint cap is off, in one sentence: that it is
-/// off, how to turn it on, and what has to be built again after.
+/// What to tell the owner about how the spec caps lints, when there is something to do. One
+/// note at most, so that no two notes give advice that only works together: a spec capped by
+/// hand (`RUSTFLAGS` in its commands, the setting off) must lose the one and gain the other
+/// in the same step.
+fn lint_note(spec: &EnvSpec) -> Option<String> {
+    let by_hand = spec::commands_set_rustflags(spec);
+    match (spec::lint_cap(spec), by_hand) {
+        (LintCap::On, false) => None,
+        (LintCap::On, true) => Some(rustflags_over_the_cap_note()),
+        (LintCap::Off, false) => Some(lint_cap_off_note(spec)),
+        (LintCap::Off, true) => Some(capped_by_hand_note(spec)),
+    }
+}
+
+/// For a spec whose lint cap is off and whose commands set no flags: that it is off, how to
+/// turn it on, and what to build again after. It reads the same for a spec saved before the
+/// setting existed and for one whose owner wrote `false`: the file does not tell them apart.
 fn lint_cap_off_note(spec: &EnvSpec) -> String {
     format!(
-        "the lint cap, which turns lints that stop an old commit's build on a newer compiler \
-         into warnings, is off for this spec, as it is for every spec saved before the \
-         setting existed; to turn it on, set \"cap_lints\": true in specs/{slug}.json, then \
-         build again every task of this repository that was gated without it (`nasiko eval \
-         local build --only <ids>`) and freeze again any dataset made from them, so that all \
-         of its tasks are built and graded under the same flags.",
+        "lints (compiler warnings that can fail a build) are not capped for this repository, \
+         so old commits may fail to build on a newer compiler. To cap them: set \
+         \"cap_lints\": true in specs/{slug}.json. {BUILD_AND_FREEZE_AGAIN} If you left the \
+         cap off on purpose, ignore this note.",
         slug = repo_slug(&spec.repo)
     )
 }
 
-/// What to tell the owner of a spec whose commands mention compiler flags.
-fn rustflags_note() -> String {
-    let (name, value) = spec::LINT_CAP_ENV;
+/// For a spec whose lint cap is off while its commands mention compiler flags: most likely
+/// it was capped by hand before the setting existed. Removing the flags alone would leave
+/// its old commits with no cap at all, so both steps are named together.
+fn capped_by_hand_note(spec: &EnvSpec) -> String {
     format!(
-        "a command of the spec (build_cmd, test_cmd or setup) mentions RUSTFLAGS. If it sets \
-         them, that replaces the lint cap the images set ({name}={value}, the cap_lints \
-         setting) for that command, and the agent's own cargo runs compile with other flags, \
-         so each side compiles from scratch. If it is there only to cap lints, remove it, \
-         and then build again every task that was gated with it (`nasiko eval local build \
-         --only <ids>`) and freeze again any dataset made from them before the next `run`. \
-         A task keeps the image and the grading script it was gated with, while the agent is \
-         shown the spec's commands as they are now: without the rebuild the agent would be \
-         told to run a command that fails in the old image."
+        "a command of the spec (build_cmd, test_cmd or setup) mentions RUSTFLAGS, and \
+         cap_lints is off. If RUSTFLAGS is there only to cap lints (compiler warnings that \
+         can fail a build), use the cap_lints setting instead. Do both: remove RUSTFLAGS \
+         from the commands, and set \"cap_lints\": true in specs/{slug}.json. Removing it \
+         alone leaves old commits with no cap. The setting also covers the agent's own \
+         cargo runs. {BUILD_AND_FREEZE_AGAIN}",
+        slug = repo_slug(&spec.repo)
+    )
+}
+
+/// For a spec whose lint cap is on while its commands mention compiler flags: flags a command
+/// sets replace the cap the images set ([`spec::LINT_CAP_ENV`]) for that command.
+fn rustflags_over_the_cap_note() -> String {
+    format!(
+        "a command of the spec (build_cmd, test_cmd or setup) mentions RUSTFLAGS, and \
+         cap_lints is on. If a command sets RUSTFLAGS, that command runs without the cap. If \
+         RUSTFLAGS is there only to cap lints, remove it: cap_lints already does that. \
+         {BUILD_AND_FREEZE_AGAIN} Skip that and the agent may be shown a command that fails \
+         in an old image."
     )
 }
 
@@ -222,7 +241,7 @@ impl Gated {
             .and_then(|f| Some((f.stopped?, f.run.as_str())));
         let words = match stopped {
             Some((limit, run)) => unfinished_words(limit, run),
-            None => reason.explain_for(self.lint_cap).to_string(),
+            None => reason.explain_for(self.lint_cap),
         };
         let mut note = format!("  {id}: rejected ({reason:?}): {words}");
         for failed in &self.failed_builds {
@@ -256,9 +275,9 @@ fn unfinished_words(limit: StopReason, run: &str) -> String {
         StopReason::DiskLimit => ("disk", "raise grade_storage_mib in config.json"),
     };
     format!(
-        "the {run} run was stopped at the {limit} limit before it finished, so the gate does \
+        "the {run} run was stopped at the {limit} limit before it finished. So the gate does \
          not know whether that code builds, and the reason's name says more than was seen. \
-         To find out, {remedy} and build the task again"
+         To find out, {remedy} and build the task again."
     )
 }
 
@@ -745,19 +764,22 @@ mod tests {
         assert_eq!(gated.lint_cap, LintCap::Off);
         let note = rejection_note_of(&task, &gated);
         assert!(note.contains("rejected (BaseDoesNotBuild)"), "{note}");
-        assert!(note.contains("it is off for this spec"), "{note}");
-        assert!(note.contains("set \"cap_lints\": true"), "{note}");
+        assert!(
+            note.contains("cap_lints is off for this repository"),
+            "{note}"
+        );
+        assert!(note.contains("Set \"cap_lints\": true"), "{note}");
         assert!(
             note.contains("pristine-1: error: use of deprecated"),
             "{note}"
         );
 
-        // With the cap on, the same failure means the cap is not reaching the compiler.
+        // With the cap on, the same failure means the cap did not reach the compiler.
         let (task, gated) = gate_with(vec![outcome(EXIT_BUILD, lint); 3], 1);
         assert_eq!(gated.lint_cap, LintCap::On);
         let note = rejection_note_of(&task, &gated);
-        assert!(note.contains("not reaching the compiler"), "{note}");
-        assert!(!note.contains("it is off for this spec"), "{note}");
+        assert!(note.contains("did not reach the compiler"), "{note}");
+        assert!(!note.contains("cap_lints is off"), "{note}");
 
         // A rejection the cap has no part in says nothing about it.
         let passing = outcome(0, &format!("{RUNNING}test old ... ok\n"));
@@ -982,22 +1004,81 @@ mod tests {
             "{notes:?}"
         );
 
-        // A spec edited by hand before the cap existed: kept, and the leftover is pointed out.
+        // The cap is on and a command still sets flags of its own: kept, and pointed out.
         saved.build_cmd = "env RUSTFLAGS=--cap-lints=warn cargo test {scope} --no-run".into();
         let (kept, notes) = settle_spec(Some(saved.clone()), proposed);
         assert_eq!(kept.build_cmd, saved.build_cmd);
         // Removing it is not enough: the tasks gated with it keep their image and script.
         let note = notes.iter().find(|n| n.contains("mentions RUSTFLAGS"));
         let note = note.unwrap_or_else(|| panic!("a RUSTFLAGS note in {notes:?}"));
+        assert!(note.contains("cap_lints is on"), "{note}");
         assert!(
-            note.contains("build --only") && note.contains("freeze again"),
+            note.contains("build --only") && note.contains("freeze the dataset again"),
             "{note}"
         );
     }
 
+    /// A spec capped by hand: saved before `cap_lints` existed, with `RUSTFLAGS` in both
+    /// commands. The setting is off there, so the images set no cap. Telling the owner only
+    /// to remove the flags would leave the repository with no cap at all.
+    #[test]
+    fn a_spec_capped_by_hand_is_told_to_remove_the_flags_and_turn_the_setting_on_together() {
+        let mut before = spec_json_from_before_the_lint_cap("o/tool");
+        let by_hand = "env RUSTFLAGS=--cap-lints=warn cargo test {scope}";
+        before["build_cmd"] = serde_json::json!(format!("{by_hand} --no-run"));
+        before["test_cmd"] = serde_json::json!(format!("{by_hand} --no-fail-fast"));
+        let saved: EnvSpec = serde_json::from_value(before).expect("an old spec still loads");
+        assert_eq!(spec::lint_cap(&saved), LintCap::Off);
+        let proposed = spec::propose("o/tool", &["Cargo.toml".into()], None).expect("rust");
+
+        let (kept, notes) = settle_spec(Some(saved.clone()), proposed);
+        assert_eq!(kept, saved, "nothing is changed for the owner");
+        let about_lints: Vec<&String> = notes
+            .iter()
+            .filter(|n| n.contains("RUSTFLAGS") || n.contains("cap_lints"))
+            .collect();
+        let [note] = about_lints.as_slice() else {
+            panic!("one note about lints, so no advice works only with another: {notes:?}");
+        };
+        assert!(note.contains("cap_lints is off"), "{note}");
+        assert!(
+            note.contains("remove RUSTFLAGS from the commands"),
+            "{note}"
+        );
+        assert!(
+            note.contains("set \"cap_lints\": true in specs/tool.json"),
+            "{note}"
+        );
+        assert!(note.contains("build --only"), "{note}");
+        // The images of this spec set no cap, so no note may say a command replaces one.
+        let (name, value) = spec::LINT_CAP_ENV;
+        for claim in ["the images set", "without the cap", name, value] {
+            assert!(
+                notes.iter().all(|n| !n.contains(claim)),
+                "{claim}: {notes:?}"
+            );
+        }
+    }
+
+    /// Every note is short sentences: none runs past 25 words.
+    #[test]
+    fn no_sentence_of_a_spec_note_is_long() {
+        let spec = spec::propose("o/tool", &["Cargo.toml".into()], None).expect("rust");
+        for note in [
+            lint_cap_off_note(&spec),
+            capped_by_hand_note(&spec),
+            rustflags_over_the_cap_note(),
+        ] {
+            for sentence in note.split(". ") {
+                let words = sentence.split_whitespace().count();
+                assert!(words <= 25, "{words} words: {sentence}");
+            }
+        }
+    }
+
     /// A spec file saved before `cap_lints` existed does not mention it. `spec detect` must
-    /// leave it uncapped (its tasks were gated without the cap) and say so in one sentence:
-    /// that the cap is off, how to turn it on, and what to build again after.
+    /// leave it uncapped (its tasks were gated without the cap) and say so in short
+    /// sentences: that lints are not capped, how to cap them, and what to build again after.
     #[test]
     fn spec_detect_leaves_an_older_spec_uncapped_and_says_how_to_turn_the_cap_on() {
         let home = tempfile::tempdir().expect("temp dir");
@@ -1020,18 +1101,21 @@ mod tests {
         let [note] = notes.as_slice() else {
             panic!("one note, and no second one listing cap_lints: {notes:?}");
         };
-        assert!(note.contains("is off for this spec"), "{note}");
+        assert!(
+            note.contains("are not capped for this repository"),
+            "{note}"
+        );
         assert!(
             note.contains("\"cap_lints\": true in specs/tool.json"),
             "{note}"
         );
         assert!(
-            note.contains("build --only") && note.contains("freeze again"),
+            note.contains("build --only") && note.contains("freeze the dataset again"),
             "{note}"
         );
-        // One sentence: the only full stop that ends one is the last character.
-        assert_eq!(note.matches(". ").count(), 0, "{note}");
-        assert!(note.ends_with('.'), "{note}");
+        // It holds for an owner who wrote `false` too: it does not say why the cap is off.
+        assert!(!note.contains("before the setting existed"), "{note}");
+        assert!(note.contains("on purpose, ignore this note"), "{note}");
 
         // Saved again, the file says what the spec is, and it stays that way.
         store.save_spec("tool", &kept).expect("saves");

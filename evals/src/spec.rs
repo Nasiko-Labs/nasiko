@@ -161,7 +161,10 @@ pub fn commands_set_rustflags(spec: &EnvSpec) -> bool {
 }
 
 /// The settings in which a saved spec differs from a fresh proposal for the same repo, by
-/// field name. `local_path` is left out: it says where the checkout is, not how to build it.
+/// field name. Two fields are left out. `local_path` says where the checkout is, not how to
+/// build it. `cap_lints` is on in every proposal, so it differs exactly when the saved spec
+/// has it off, and a bare field name would not tell the owner what that costs: the caller
+/// says it in words of its own ([`lint_cap`]).
 pub fn differing_settings(saved: &EnvSpec, proposed: &EnvSpec) -> Vec<&'static str> {
     let checks = [
         ("language", saved.language != proposed.language),
@@ -180,7 +183,6 @@ pub fn differing_settings(saved: &EnvSpec, proposed: &EnvSpec) -> Vec<&'static s
         ("log_parser", saved.log_parser != proposed.log_parser),
         ("timeout_secs", saved.timeout_secs != proposed.timeout_secs),
         ("memory_mib", saved.memory_mib != proposed.memory_mib),
-        ("cap_lints", saved.cap_lints != proposed.cap_lints),
     ];
     checks
         .into_iter()
@@ -523,10 +525,15 @@ mod tests {
         assert!(differing_settings(&saved, &proposed).is_empty());
         saved.memory_mib = 3072;
         saved.toolchain_image = "rust:1.75-bookworm".into();
+        assert_eq!(
+            differing_settings(&saved, &proposed),
+            ["toolchain_image", "memory_mib"]
+        );
+        // The cap is not a row of this list: its caller says in words that it is off.
         saved.cap_lints = false;
         assert_eq!(
             differing_settings(&saved, &proposed),
-            ["toolchain_image", "memory_mib", "cap_lints"]
+            ["toolchain_image", "memory_mib"]
         );
     }
 
