@@ -456,6 +456,7 @@ impl ModelRun<'_> {
             wall_secs: outcome.wall.as_secs(),
             original_cost_usd: None,
             agent_exit: Some(exit),
+            setup: None,
         };
         self.store.save_json(
             &dir.join("attempt.json"),

@@ -9,6 +9,7 @@ use crate::cost::{PriceQuality, TokenUsage};
 use crate::grade::{AgentExit, FailureClass, Grade};
 use crate::instance::Difficulty;
 use crate::screen::level;
+use crate::setup::{Params, Phase};
 
 /// One graded attempt, as stored in `attempt.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +29,64 @@ pub struct AttemptRecord {
     /// How the agent's run ended; absent in records written before it was stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_exit: Option<AgentExit>,
+    /// The setup's phases with their parameters and costs; absent in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<AttemptSetup>,
+}
+
+/// The phases one attempt ran, and the phase that failed before a patch existed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttemptSetup {
+    pub phases: Vec<PhaseRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_phase: Option<Phase>,
+}
+
+/// One phase of an attempt: what was asked, what the router sent, and what it cost.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhaseRecord {
+    pub phase: Phase,
+    /// The short name in `config.json`.
+    pub model: String,
+    /// The provider's model id.
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub params: Params,
+    /// The router's echo of the body keys it set.
+    #[serde(default)]
+    pub params_sent: Option<serde_json::Value>,
+    #[serde(default)]
+    pub exit: Option<AgentExit>,
+    #[serde(default)]
+    pub wall_secs: u64,
+    #[serde(default)]
+    pub calls: u32,
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// The model ids the router reports for the phase's calls.
+    #[serde(default)]
+    pub served_by: Vec<String>,
+}
+
+/// One phase of a label, summed over its attempts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhaseSummary {
+    pub phase: Phase,
+    pub model: String,
+    /// `Params::canonical()`.
+    pub params: String,
+    pub params_sent: Option<serde_json::Value>,
+    pub cost_usd: f64,
+    /// This phase's share of the label's phase costs; 0 when they total 0.
+    pub cost_share: f64,
+    pub calls: u32,
+    pub output_tokens: u64,
+    pub served_by: Vec<String>,
+    /// Attempts whose calls were served by a model other than the phase's.
+    pub mismatched_attempts: u32,
 }
 
 pub use crate::stats::{BOOTSTRAP_ROUNDS, BOOTSTRAP_SEED, Rate};
@@ -70,6 +129,9 @@ pub struct ModelSummary {
     pub cost_per_resolved_range: Option<Interval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saving_vs_control_range: Option<Interval>,
+    /// Cost and evidence per phase of the label's setup; empty for records without one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<PhaseSummary>,
 }
 
 /// One label's records, grouped by task.
@@ -155,7 +217,54 @@ fn summarise_model(
                 .collect::<Vec<_>>(),
         ),
         saving_vs_control_range,
+        phases: phase_summaries(&all),
     }
+}
+
+/// One summary per phase, in phase order, summed over the label's attempts.
+fn phase_summaries(all: &[&AttemptRecord]) -> Vec<PhaseSummary> {
+    let mut phases: BTreeMap<Phase, PhaseSummary> = BTreeMap::new();
+    let records = all
+        .iter()
+        .filter_map(|r| r.setup.as_ref())
+        .flat_map(|s| &s.phases);
+    for p in records {
+        let sum = phases.entry(p.phase).or_insert_with(|| PhaseSummary {
+            phase: p.phase,
+            model: p.model.clone(),
+            params: p.params.canonical(),
+            params_sent: None,
+            cost_usd: 0.0,
+            cost_share: 0.0,
+            calls: 0,
+            output_tokens: 0,
+            served_by: Vec::new(),
+            mismatched_attempts: 0,
+        });
+        if sum.params_sent.is_none() {
+            sum.params_sent = p.params_sent.clone();
+        }
+        sum.cost_usd += p.cost_usd.unwrap_or(0.0);
+        sum.calls += p.calls;
+        sum.output_tokens += p.usage.as_ref().map_or(0, |u| u.output);
+        for model in &p.served_by {
+            if !sum.served_by.contains(model) {
+                sum.served_by.push(model.clone());
+            }
+        }
+        if p.served_by.iter().any(|m| *m != p.model_id) {
+            sum.mismatched_attempts += 1;
+        }
+    }
+    let total: f64 = phases.values().map(|p| p.cost_usd).sum();
+    phases
+        .into_values()
+        .map(|mut p| {
+            p.served_by.sort();
+            p.cost_share = if total > 0.0 { p.cost_usd / total } else { 0.0 };
+            p
+        })
+        .collect()
 }
 
 /// Each level's task-clustered rate.
@@ -179,10 +288,21 @@ fn rates_by_level(all: &[&AttemptRecord]) -> BTreeMap<String, Rate> {
         .collect()
 }
 
+/// Failures by reason; a plan phase that failed is counted as `<reason> (plan)`.
 fn failure_counts(all: &[&AttemptRecord]) -> BTreeMap<String, u32> {
     let mut failures = BTreeMap::new();
-    for f in all.iter().filter_map(|r| r.grade.failure) {
-        *failures.entry(failure_name(f).to_string()).or_insert(0) += 1;
+    for r in all {
+        let Some(f) = r.grade.failure else { continue };
+        let in_plan = r
+            .setup
+            .as_ref()
+            .is_some_and(|s| s.failed_phase == Some(Phase::Plan));
+        let key = if in_plan {
+            format!("{} (plan)", failure_name(f))
+        } else {
+            failure_name(f).to_string()
+        };
+        *failures.entry(key).or_insert(0) += 1;
     }
     failures
 }
@@ -359,6 +479,7 @@ mod tests {
             wall_secs: 1,
             original_cost_usd: None,
             agent_exit: None,
+            setup: None,
         }
     }
 
@@ -524,6 +645,98 @@ mod tests {
         }"#;
         let r: AttemptRecord = serde_json::from_str(record).expect("old record loads");
         assert!(r.grade.resolved);
+    }
+
+    fn phase(phase: Phase, model: &str, cost: f64, served_by: &[&str]) -> PhaseRecord {
+        PhaseRecord {
+            phase,
+            model: model.into(),
+            model_id: format!("{model}-id"),
+            params: Params::default(),
+            params_sent: None,
+            exit: Some(AgentExit::Finished),
+            wall_secs: 1,
+            calls: 2,
+            usage: Some(TokenUsage {
+                output: 100,
+                ..TokenUsage::default()
+            }),
+            cost_usd: Some(cost),
+            served_by: served_by.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn with_setup(mut r: AttemptRecord, phases: Vec<PhaseRecord>) -> AttemptRecord {
+        r.setup = Some(AttemptSetup {
+            phases,
+            failed_phase: None,
+        });
+        r
+    }
+
+    #[test]
+    fn old_records_without_setup_load() {
+        let json = serde_json::to_string(&rec("t1", "flint", true, 0.5)).expect("serialises");
+        assert!(!json.contains("setup"), "{json}");
+        let back: AttemptRecord = serde_json::from_str(&json).expect("loads");
+        assert_eq!(back.setup, None);
+        assert!(summarise(&[back], "none")[0].phases.is_empty());
+    }
+
+    #[test]
+    fn a_planned_row_splits_cost_by_phase() {
+        let records: Vec<AttemptRecord> = ["a", "b"]
+            .iter()
+            .map(|id| {
+                with_setup(
+                    rec(id, "opus-plans-haiku", true, 0.4),
+                    vec![
+                        phase(Phase::Plan, "opus", 0.30, &["opus-id"]),
+                        phase(Phase::Build, "haiku", 0.10, &["haiku-id"]),
+                    ],
+                )
+            })
+            .collect();
+        let phases = &summarise(&records, "none")[0].phases;
+        assert_eq!(phases.len(), 2);
+        assert_eq!(
+            (phases[0].phase, phases[1].phase),
+            (Phase::Plan, Phase::Build)
+        );
+        assert!((phases[0].cost_usd - 0.60).abs() < 1e-9);
+        assert!((phases[1].cost_usd - 0.20).abs() < 1e-9);
+        assert!((phases[0].cost_share - 0.75).abs() < 1e-9);
+        assert!((phases[1].cost_share - 0.25).abs() < 1e-9);
+        assert_eq!((phases[0].calls, phases[0].output_tokens), (4, 200));
+        assert_eq!(phases[0].model, "opus");
+    }
+
+    #[test]
+    fn a_failed_plan_is_counted_under_its_phase() {
+        let mut r = rec("a", "opus-plans-haiku", false, 0.3);
+        r.grade.failure = Some(FailureClass::Budget);
+        r.setup = Some(AttemptSetup {
+            phases: vec![phase(Phase::Plan, "opus", 0.3, &[])],
+            failed_phase: Some(Phase::Plan),
+        });
+        let failures = &summarise(&[r], "none")[0].failures;
+        assert_eq!(failures.get("budget (plan)"), Some(&1));
+        assert_eq!(failures.get("budget"), None);
+    }
+
+    #[test]
+    fn a_foreign_serving_model_is_counted() {
+        let mut first = phase(Phase::Build, "a", 0.1, &["a", "b"]);
+        first.model_id = "a".into();
+        let mut second = phase(Phase::Build, "a", 0.1, &["a"]);
+        second.model_id = "a".into();
+        let records = vec![
+            with_setup(rec("t1", "a", true, 0.1), vec![first]),
+            with_setup(rec("t2", "a", true, 0.1), vec![second]),
+        ];
+        let phases = &summarise(&records, "none")[0].phases;
+        assert_eq!(phases[0].mismatched_attempts, 1);
+        assert_eq!(phases[0].served_by, ["a", "b"]);
     }
 
     #[test]

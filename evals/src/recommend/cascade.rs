@@ -219,6 +219,7 @@ mod tests {
             wall_secs: 1,
             original_cost_usd: None,
             agent_exit: exit,
+            setup: None,
         }
     }
 

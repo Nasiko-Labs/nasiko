@@ -237,6 +237,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         wall_secs: outcome.wall.as_secs(),
         original_cost_usd: None,
         agent_exit: Some(exit),
+        setup: None,
     };
     store::finish_attempt(&state.db, attempt.id, &record, &model_patch, &artifacts).await
 }
@@ -404,6 +405,7 @@ fn failed_record(models: &[RunModel], attempt: &AttemptRow) -> AttemptRecord {
         wall_secs: 0,
         original_cost_usd: None,
         agent_exit: None,
+        setup: None,
     }
 }
 

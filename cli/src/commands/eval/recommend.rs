@@ -153,6 +153,7 @@ pub(crate) mod testkit {
             wall_secs: 1,
             original_cost_usd: None,
             agent_exit: Some(AgentExit::Finished),
+            setup: None,
         }
     }
 
