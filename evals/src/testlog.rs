@@ -424,9 +424,8 @@ pub fn parse_node(output: &str) -> TestResults {
     let mut pending: Option<PendingTapTest> = None;
     let mut yaml_indent: Option<usize> = None;
 
-    for raw_line in output.split('\n') {
-        let line_no_cr = raw_line.trim_end_matches('\r');
-        let clean = strip_ansi(line_no_cr);
+    for raw_line in output.split(['\n', '\r']) {
+        let clean = strip_ansi(raw_line);
         let (indent, rest) = tap_indent_and_rest(clean.as_ref().trim_end());
 
         if indent == 0 && rest == "--- stderr ---" {
@@ -497,8 +496,8 @@ pub fn parse_node(output: &str) -> TestResults {
 }
 
 fn has_top_level_tap_version(output: &str) -> bool {
-    for raw_line in output.split('\n') {
-        let clean = strip_ansi(raw_line.trim_end_matches('\r'));
+    for raw_line in output.split(['\n', '\r']) {
+        let clean = strip_ansi(raw_line);
         let (indent, rest) = tap_indent_and_rest(clean.as_ref().trim_end());
         if indent == 0 && rest == "--- stderr ---" {
             break;
@@ -1468,6 +1467,16 @@ ok 2 - runs after yaml
             Some(&TestStatus::Failed)
         );
         assert_eq!(r.len(), 2);
+
+        // Standalone `\r` separators must also split TAP records cleanly.
+        let cr_only = "ok 1 - first cr\rnot ok 2 - second cr\r";
+        assert_eq!(
+            parse(LogParserKind::Node, cr_only),
+            BTreeMap::from([
+                ("first cr".into(), TestStatus::Passed),
+                ("second cr".into(), TestStatus::Failed),
+            ])
+        );
     }
 
     #[test]
@@ -1609,5 +1618,99 @@ ok 3 - should never be recorded
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn node_file_wrapped_subtests_and_captured_timeouts_hooks_import_errors() {
+        // Node 18/20 style file-wrapped TAP prevents identical leaf names in separate files from colliding.
+        let file_wrapped = "\
+TAP version 13
+# Subtest: tests/a.test.js
+    # Subtest: works
+    ok 1 - works
+      ---
+      duration_ms: 0.4
+      ...
+    1..1
+ok 1 - tests/a.test.js
+  ---
+  duration_ms: 12.0
+  ...
+# Subtest: tests/b.test.js
+    # Subtest: works
+    not ok 1 - works
+      ---
+      duration_ms: 0.5
+      ...
+    1..1
+not ok 2 - tests/b.test.js
+  ---
+  duration_ms: 13.0
+  ...
+1..2
+";
+        let wrapped = parse(LogParserKind::Node, file_wrapped);
+        assert_eq!(
+            wrapped.get("tests/a.test.js::works"),
+            Some(&TestStatus::Passed)
+        );
+        assert_eq!(
+            wrapped.get("tests/b.test.js::works"),
+            Some(&TestStatus::Failed)
+        );
+        assert!(!wrapped.contains_key("tests/a.test.js"));
+        assert!(!wrapped.contains_key("tests/b.test.js"));
+        assert_eq!(wrapped.len(), 2);
+
+        // Captured from `node v26.13.0 --test --test-reporter=tap`: timeouts, empty-suite before hook,
+        // failing after hook with passing child, and top-level ESM import failure.
+        let captured = "\
+TAP version 13
+# Subtest: empty suite before fail
+not ok 1 - empty suite before fail
+  ---
+  duration_ms: 0.33225
+  type: 'suite'
+  failureType: 'hookFailed'
+  error: 'empty suite before boom'
+  ...
+# Subtest: parent timeouts after passing child
+    # Subtest: quick pass
+    ok 1 - quick pass
+      ---
+      duration_ms: 0.069833
+      type: 'test'
+      ...
+    1..1
+not ok 2 - parent timeouts after passing child
+  ---
+  duration_ms: 16.4395
+  type: 'test'
+  failureType: 'testTimeoutFailure'
+  error: 'test timed out after 15ms'
+  ...
+# Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/repo/missing_mod.mjs' imported from /repo/broken.test.mjs
+# Subtest: /repo/broken.test.mjs
+not ok 3 - /repo/broken.test.mjs
+  ---
+  duration_ms: 28.198541
+  type: 'test'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  ...
+1..3
+";
+        let r = parse(LogParserKind::Node, captured);
+        assert_eq!(r.get("empty suite before fail"), Some(&TestStatus::Failed));
+        assert_eq!(
+            r.get("parent timeouts after passing child::quick pass"),
+            Some(&TestStatus::Passed)
+        );
+        assert_eq!(
+            r.get("parent timeouts after passing child"),
+            Some(&TestStatus::Failed)
+        );
+        assert_eq!(r.get("/repo/broken.test.mjs"), Some(&TestStatus::Failed));
+        assert_eq!(r.len(), 4);
     }
 }
