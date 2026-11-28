@@ -11,7 +11,13 @@ use crate::selfcheck::SelfCheck;
 /// Most findings joined into the story of one failed attempt.
 const MAX_STORY_FINDINGS: usize = 3;
 
-/// What stands out in how a failed attempt worked, as one line: the first
+/// The story of a failed attempt whose session shows none of the findings.
+pub const NOTHING_STANDS_OUT: &str = "Nothing stands out in what its session shows.";
+
+/// The story of a failed attempt that left no session to read.
+pub const NO_SESSION: &str = "It left no session this report could read.";
+
+/// What stands out in how a failed attempt worked, as one line of short sentences: the first
 /// [`MAX_STORY_FINDINGS`] of the findings below that apply, in the report's order. A likely
 /// story for a person to check against the session, not the reason the attempt failed.
 pub fn story(method: &Method, self_check: Option<&SelfCheck>) -> String {
@@ -28,9 +34,9 @@ pub fn story(method: &Method, self_check: Option<&SelfCheck>) -> String {
     .take(MAX_STORY_FINDINGS)
     .collect();
     if findings.is_empty() {
-        "Failed; nothing stands out in what its session shows.".into()
+        NOTHING_STANDS_OUT.into()
     } else {
-        format!("Failed. Its session shows {}.", findings.join("; "))
+        format!("Its session shows {}.", findings.join(". It shows "))
     }
 }
 
@@ -120,7 +126,7 @@ mod tests {
     fn the_story_joins_the_first_findings_as_what_the_session_shows() {
         assert_eq!(
             story(&a_hasty_attempt(), Some(&unchecked())),
-            "Failed. Its session shows no look at src/uri/path.rs, which the real fix changed; no build or test run before its first change to existing code; no look at src/lib.rs before editing it."
+            "Its session shows no look at src/uri/path.rs, which the real fix changed. It shows no build or test run before its first change to existing code. It shows no look at src/lib.rs before editing it."
         );
         let looked = measured(
             vec![read(LIB_RS), read(PATH_RS), shell("cargo test"), edit_lib()],
@@ -128,7 +134,7 @@ mod tests {
         );
         assert_eq!(
             story(&looked, Some(&unchecked())),
-            "Failed. Its session shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed; no search for the name of 3 shared item(s) it changed (parse, port, host); no build or test run after its last edit."
+            "Its session shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed. It shows no search for the name of 3 shared item(s) it changed (parse, port, host). It shows no build or test run after its last edit."
         );
     }
 
@@ -153,7 +159,7 @@ mod tests {
         };
         assert_eq!(
             story(&listed, Some(&checked)),
-            "Failed. Its session shows src/uri/path.rs only in a search result or named in a command, never opened, though the real fix changed it."
+            "Its session shows src/uri/path.rs only in a search result or named in a command, never opened, though the real fix changed it."
         );
     }
 
@@ -178,7 +184,7 @@ mod tests {
         };
         assert_eq!(
             story(&reverted, Some(&checked)),
-            "Failed. Its session shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed; 4 line(s) written and none kept."
+            "Its session shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed. It shows 4 line(s) written and none kept."
         );
     }
 
@@ -201,10 +207,7 @@ mod tests {
             ],
             &the_fix(),
         );
-        assert_eq!(
-            story(&careful, Some(&checked)),
-            "Failed; nothing stands out in what its session shows."
-        );
+        assert_eq!(story(&careful, Some(&checked)), NOTHING_STANDS_OUT);
         // A glob may have shown the file: the story does not say it was never looked at.
         let unclear = measured(
             vec![
@@ -215,9 +218,6 @@ mod tests {
             ],
             &lib_only(),
         );
-        assert_eq!(
-            story(&unclear, Some(&checked)),
-            "Failed; nothing stands out in what its session shows."
-        );
+        assert_eq!(story(&unclear, Some(&checked)), NOTHING_STANDS_OUT);
     }
 }

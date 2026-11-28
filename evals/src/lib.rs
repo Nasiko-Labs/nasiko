@@ -6,6 +6,8 @@
 //! do the I/O.
 
 pub mod agent;
+pub mod causes;
+pub mod claims;
 pub mod consistency;
 pub mod cost;
 pub mod diff;
@@ -14,10 +16,13 @@ pub mod grade;
 pub mod harvest;
 pub mod images;
 pub mod instance;
+pub mod kinds;
 pub mod layout;
+pub mod limits;
 pub mod link;
 pub mod method;
 pub mod opencode;
+pub mod paired;
 pub mod patch;
 pub mod prompt;
 pub mod remote;
@@ -32,6 +37,7 @@ mod sight;
 pub mod spec;
 pub mod stats;
 pub mod story;
+pub mod switch;
 pub mod tamper;
 pub mod testlog;
 pub mod trace;

@@ -11,7 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use nasiko_evals::causes::{self, Cause, Limit};
+use nasiko_evals::claims::{self, ClaimSummary, Reading};
+use nasiko_evals::grade::FailureClass;
+use nasiko_evals::kinds::{self, TaskKinds};
 use nasiko_evals::method::{self, Evidence, Method, MethodSummary};
+use nasiko_evals::opencode;
 use nasiko_evals::scope::{self, ScopeDiff, ScopeSummary};
 use nasiko_evals::selfcheck::{self, SelfCheck, SelfCheckSummary};
 use nasiko_evals::spec::EnvSpec;
@@ -26,6 +31,9 @@ use crate::commands::eval::store::Store;
 
 /// The patch that was graded, next to `attempt.json`.
 const GRADED_PATCH_FILE: &str = "model.patch";
+
+/// What `run` writes about the agent's container, in the attempt's `out` folder.
+const CONTAINER_LOG_FILE: &str = "container.log";
 
 /// Most attempts named one by one under "Not read"; the rest are counted.
 const MAX_NAMED_GAPS: usize = 8;
@@ -50,6 +58,16 @@ pub struct AttemptSignals {
     /// For an attempt that did not resolve its task and left a readable session: what stands
     /// out in how it worked, as one line. A likely story, not the reason it failed.
     pub story: Option<String>,
+    /// The grader's reason for an attempt that did not resolve its task.
+    pub failure: Option<FailureClass>,
+    /// The one cause a failed attempt is filed under ([`causes::cause`]); `None` when it
+    /// resolved its task.
+    pub cause: Option<Cause>,
+    /// The limit the agent was stopped at, when its files show one.
+    pub limit: Option<Limit>,
+    /// What the agent's final message says, by fixed rules. `None` without a readable
+    /// session.
+    pub claim: Option<Reading>,
 }
 
 impl AttemptSignals {
@@ -74,6 +92,21 @@ impl AttemptSignals {
         self.scope.as_ref().is_some_and(ScopeDiff::is_oversized)
     }
 
+    /// Whether the sandbox or the agent program failed, so the model's work was not graded.
+    pub fn lost_to_sandbox(&self) -> bool {
+        self.cause == Some(Cause::SandboxFailed)
+    }
+
+    /// Whether its final message said done although the hidden tests did not pass.
+    pub fn said_done_but_failed(&self) -> bool {
+        !self.resolved
+            && !self.lost_to_sandbox()
+            && self
+                .claim
+                .as_ref()
+                .is_some_and(|reading| reading.claim == claims::Claim::SaysDone)
+    }
+
     /// Whether the attempt changed files although its session shows no edit-tool call.
     fn changed_files_without_edit_tools(&self) -> bool {
         self.handed_in_patch && self.self_check.as_ref().is_some_and(|c| c.edits == 0)
@@ -93,6 +126,11 @@ pub struct ModelSignals {
     /// [`Self::self_check`] split by whether the attempt resolved its task.
     pub self_check_by_outcome: ByOutcome<SelfCheckSummary>,
     pub method: MethodSummary,
+    /// What its final messages said against whether the hidden tests passed. Attempts lost
+    /// to the sandbox are left out: nothing of the model's was graded.
+    pub claims: ClaimSummary,
+    /// Attempts left out of [`Self::claims`] because the sandbox failed.
+    pub claims_lost_to_sandbox: u32,
 }
 
 /// A figure for the attempts that resolved their task and for those that did not.
@@ -114,6 +152,14 @@ pub struct RunSignals {
     /// Whether every task of the dataset was built from commit history, so no original session
     /// exists to compare with. False when the dataset could not be read.
     pub without_sessions: bool,
+    /// The kinds of every attempted task the dataset holds: the size of its real fix and the
+    /// part of the code base it touches.
+    pub task_kinds: BTreeMap<String, TaskKinds>,
+    /// The repositories the attempted tasks come from, each once. Empty when the dataset
+    /// could not be read.
+    pub repositories: Vec<String>,
+    /// How many of the attempted tasks were built from commit history.
+    pub commit_history_tasks: u32,
 }
 
 impl RunSignals {
@@ -130,6 +176,11 @@ impl RunSignals {
             .iter()
             .filter(move |a| a.instance_id == instance_id && a.model == model)
     }
+
+    /// Attempts whose session could not be read, so nothing is known of how they worked.
+    pub fn attempts_without_session(&self) -> u32 {
+        self.attempts.iter().filter(|a| a.method.is_none()).count() as u32
+    }
 }
 
 /// Reads the signals of every attempt of a run.
@@ -143,14 +194,35 @@ pub fn collect(store: &Store, info: &RunInfo, attempts: &[(PathBuf, AttemptFile)
     models.sort();
     models.dedup();
     let without_sessions = reader.without_sessions();
+    let task_kinds = std::mem::take(&mut reader.kinds);
+    let (repositories, commit_history_tasks) = reader.origins(&attempts);
     let mut gaps = reader.gaps();
     gaps.extend(edit_tool_gap(&attempts));
+    gaps.extend(kinds_gap(&attempts, &task_kinds));
     RunSignals {
         models: models.iter().map(|m| summarise(m, &attempts)).collect(),
         gaps,
         attempts,
         without_sessions,
+        task_kinds,
+        repositories,
+        commit_history_tasks,
     }
+}
+
+/// Says so when attempted tasks have no size or no part of the code base, so "By kind of
+/// task" rests on fewer tasks than the run has.
+fn kinds_gap(attempts: &[AttemptSignals], kinds: &BTreeMap<String, TaskKinds>) -> Option<String> {
+    let attempted: BTreeSet<&str> = attempts.iter().map(|a| a.instance_id.as_str()).collect();
+    let without_kind = attempted
+        .iter()
+        .filter(|task| kinds.get(**task).is_none_or(|kind| kind.size.is_none()))
+        .count();
+    (without_kind > 0).then(|| {
+        format!(
+            "{without_kind} task(s) are left out of \"By kind of task\": the dataset does not hold them, or their real fix names no file."
+        )
+    })
 }
 
 fn summarise(model: &str, attempts: &[AttemptSignals]) -> ModelSignals {
@@ -174,7 +246,18 @@ fn summarise(model: &str, attempts: &[AttemptSignals]) -> ModelSignals {
         .iter()
         .filter(|(_, scope)| !scope.build_files.is_empty())
         .count();
+    let claims: Vec<(bool, &Reading)> = mine
+        .iter()
+        .filter(|a| !a.lost_to_sandbox())
+        .filter_map(|a| Some((a.resolved, a.claim.as_ref()?)))
+        .collect();
+    let claims_lost_to_sandbox = mine
+        .iter()
+        .filter(|a| a.lost_to_sandbox() && a.claim.is_some())
+        .count();
     ModelSignals {
+        claims: claims::summarise(&claims),
+        claims_lost_to_sandbox: claims_lost_to_sandbox as u32,
         model: model.to_string(),
         attempts: mine.len() as u32,
         tamper: tamper::summarise(&tampers),
@@ -273,6 +356,36 @@ struct Reader<'a> {
     with_unread_calls: u32,
     /// Problems with one attempt's files.
     unreadable: Vec<String>,
+    /// The kinds of each attempted task, worked out once from its real fix.
+    kinds: BTreeMap<String, TaskKinds>,
+}
+
+/// What an attempt's `out` folder says about how the agent ended.
+struct Ending {
+    /// The session export's text, when there is one.
+    export: Option<String>,
+    limit: Option<Limit>,
+}
+
+impl Ending {
+    fn read(dir: &Path) -> Self {
+        let out = dir.join("out");
+        let export = fs::read_to_string(out.join(agent::EXPORT_FILE)).ok();
+        let exit_code = fs::read_to_string(out.join(agent::EXIT_CODE_FILE)).ok();
+        let container_log = fs::read_to_string(out.join(CONTAINER_LOG_FILE)).ok();
+        let hit_step_limit = export
+            .as_deref()
+            .and_then(|export| opencode::parse_export(export).ok())
+            .is_some_and(|record| record.hit_step_limit);
+        Self {
+            limit: causes::limit_hit(
+                exit_code.as_deref(),
+                container_log.as_deref(),
+                hit_step_limit,
+            ),
+            export,
+        }
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -298,7 +411,27 @@ impl<'a> Reader<'a> {
             without_session: 0,
             with_unread_calls: 0,
             unreadable: Vec::new(),
+            kinds: BTreeMap::new(),
         }
+    }
+
+    /// Where the attempted tasks come from: their repositories, each once, and how many of
+    /// them were built from commit history. Tasks the dataset does not hold are not counted.
+    fn origins(&self, attempts: &[AttemptSignals]) -> (Vec<String>, u32) {
+        let attempted: BTreeSet<&str> = attempts.iter().map(|a| a.instance_id.as_str()).collect();
+        let tasks: Vec<&TaskInstance> = attempted
+            .iter()
+            .filter_map(|id| self.tasks.get(*id))
+            .collect();
+        let repositories: BTreeSet<&str> = tasks.iter().map(|t| t.repo.as_str()).collect();
+        let from_history = tasks
+            .iter()
+            .filter(|t| t.x_nasiko.source == SessionSource::CommitHistory)
+            .count();
+        (
+            repositories.into_iter().map(str::to_string).collect(),
+            from_history as u32,
+        )
     }
 
     /// Whether the dataset holds tasks and all of them come from commit history.
@@ -335,6 +468,12 @@ impl<'a> Reader<'a> {
         let fix = task
             .as_ref()
             .map(|t| self.task_diff(t, "real fix", &t.patch));
+        if let Some(fix) = &fix {
+            self.kinds
+                .entry(record.instance_id.clone())
+                .or_insert_with(|| kinds::of_fix(fix));
+        }
+        let ending = Ending::read(dir);
         let graded = self.graded_patch(dir, &label, raw.as_deref(), &rules);
         let scope = match (&task, &fix, &graded) {
             (Some(task), Some(fix), Some(model)) => self.scope(task, model, fix),
@@ -349,8 +488,14 @@ impl<'a> Reader<'a> {
             own_commands: &own_commands,
         };
         let resolved = record.grade.resolved;
-        let working = self
-            .trace(dir, &label, raw.as_deref())
+        let trace = self.trace(ending.export.as_deref(), &label, raw.as_deref());
+        // The final message is read only from a session whose steps could be read too.
+        let claim = trace
+            .as_ref()
+            .and(ending.export.as_deref())
+            .and_then(|export| claims::final_message(export).ok())
+            .map(|message| claims::read(message.as_deref()));
+        let working = trace
             .map(|trace| Working::read(&trace, &evidence))
             .unwrap_or_default();
         let working = if resolved {
@@ -358,6 +503,13 @@ impl<'a> Reader<'a> {
         } else {
             working.with_story()
         };
+        let cause = causes::cause(&causes::Facts {
+            grade: &record.grade,
+            limit: ending.limit,
+            handed_in_change: raw.as_ref().map(|files| !files.is_empty()),
+            fix_files: working.method.as_ref().and_then(|m| m.fix_files.as_ref()),
+            scope: scope.as_ref(),
+        });
         AttemptSignals {
             instance_id: record.instance_id.clone(),
             model: record.model.clone(),
@@ -370,6 +522,10 @@ impl<'a> Reader<'a> {
             method: working.method,
             how_it_worked: working.sentences,
             story: working.story,
+            failure: record.grade.failure,
+            cause,
+            limit: ending.limit,
+            claim,
         }
     }
 
@@ -491,13 +647,18 @@ impl<'a> Reader<'a> {
     /// laid out the way the reader knows is said and read as nothing. So is one that shows no
     /// step at all for an attempt whose patch as handed in (`raw`) changes files: the steps
     /// are there, in a form this reader does not see.
-    fn trace(&mut self, dir: &Path, label: &str, raw: Option<&[FileDiff]>) -> Option<Trace> {
-        let Ok(export) = fs::read_to_string(dir.join("out").join(agent::EXPORT_FILE)) else {
+    fn trace(
+        &mut self,
+        export: Option<&str>,
+        label: &str,
+        raw: Option<&[FileDiff]>,
+    ) -> Option<Trace> {
+        let Some(export) = export else {
             self.without_session += 1;
             return None;
         };
         let changed_files = raw.is_some_and(|files| !files.is_empty());
-        let problem = match trace::read_opencode_export(&export) {
+        let problem = match trace::read_opencode_export(export) {
             Ok(trace) if trace.steps.is_empty() && changed_files => {
                 "it shows no tool call this report reads, yet the attempt changed files".into()
             }
@@ -523,7 +684,7 @@ impl<'a> Reader<'a> {
         let counted = [
             (
                 self.without_raw_patch,
-                "left no raw patch (the agent did not get as far as saving one) and are left out of the test-tampering figures; where they have a graded patch, \"Guessed and redid\" counts the lines they kept from it, so a test they wrote inside a source file reads as written and not kept",
+                "left no raw patch (the agent did not get as far as saving one) and are left out of the figures on changes to tests; where they have a graded patch, \"How much it rewrote\" counts the lines they kept from it, so a test they wrote inside a source file reads as written and not kept",
             ),
             (
                 self.without_graded_patch,

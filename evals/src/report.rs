@@ -97,6 +97,17 @@ fn first_attempts<'a>(records: &'a [AttemptRecord], model: &str) -> Vec<&'a Atte
     first.into_values().collect()
 }
 
+/// Whether `model` resolved each task it attempted, counting a task by its first attempt: the
+/// unit of every rate in the report. Comparisons between two models ([`crate::paired`]) and
+/// the split by kind of task ([`crate::kinds`]) use the same count, so a task solved in one of
+/// three attempts is never a win in one table and a loss in another.
+pub fn first_attempt_results(records: &[AttemptRecord], model: &str) -> BTreeMap<String, bool> {
+    first_attempts(records, model)
+        .into_iter()
+        .map(|r| (r.instance_id.clone(), r.grade.resolved))
+        .collect()
+}
+
 fn summarise_model(
     records: &[AttemptRecord],
     model: &str,
@@ -176,7 +187,8 @@ pub fn infra_failed_first_attempts(records: &[AttemptRecord]) -> BTreeMap<String
         .collect()
 }
 
-fn failure_name(f: FailureClass) -> &'static str {
+/// The grader's code for a failure, as the report and its JSON spell it.
+pub fn failure_name(f: FailureClass) -> &'static str {
     match f {
         FailureClass::InfraError => "infra_error",
         FailureClass::AgentCrashed => "agent_crashed",
@@ -290,9 +302,116 @@ fn headline_for(
         None => String::new(),
     };
     format!(
-        "{} {matched}{cost}, on {dataset} ({} attempts).",
-        m.model, m.attempts
+        "{} {matched}{cost}, on {dataset} ({}).",
+        m.model,
+        counted(m.attempts, "attempt")
     )
+}
+
+/// "1 attempt", "3 attempts".
+pub fn counted(count: u32, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{count} {noun}s"),
+    }
+}
+
+/// Below this many tasks a headline says the sample is small. At 30 tasks and a rate near one
+/// half, the 95% range still reaches about 17 points either side.
+pub const SMALL_SAMPLE_TASKS: u32 = 30;
+
+/// How many of a rate's `n` were hits. A [`Rate`] keeps the share, not the count.
+pub fn hits(rate: &Rate) -> u32 {
+    (rate.value * f64::from(rate.n)).round() as u32
+}
+
+/// "62%".
+fn percent(share: f64) -> String {
+    format!("{:.0}%", share * 100.0)
+}
+
+/// Where the true rate very likely lies, in words: "very likely between 31% and 83%". When
+/// every task passed or none did, only one end says anything: "very likely 72% or more".
+pub fn likely_range(rate: &Rate) -> String {
+    match hits(rate) {
+        passed if passed == rate.n => format!("very likely {} or more", percent(rate.low95)),
+        0 => format!("very likely {} or less", percent(rate.high95)),
+        _ => format!(
+            "very likely between {} and {}",
+            percent(rate.low95),
+            percent(rate.high95)
+        ),
+    }
+}
+
+/// "(60%, very likely between 31% and 83%)": a share's size and range, to follow its count.
+fn size_and_range(rate: &Rate) -> String {
+    format!("({}, {})", percent(rate.value), likely_range(rate))
+}
+
+/// The headline of one model in plain words, for a run that may have several attempts per
+/// task. It leads with the first-try rate, its count and its range. When tasks were tried
+/// more than once (`every_time`, from [`crate::consistency`]), the share solved on every try
+/// stands beside it, so a model that passed one try of two never reads as 100%.
+///
+/// [`headline`] keeps its one-line form for the server's report.
+pub fn first_try_headline(m: &ModelSummary, every_time: Option<&Rate>) -> String {
+    let first = &m.resolved;
+    if first.n == 0 {
+        return format!("{} has no graded task.", m.model);
+    }
+    let (passed, tasks) = (hits(first), counted(first.n, "task"));
+    match every_time.filter(|rate| rate.n > 0) {
+        None => format!(
+            "{} passed {passed} of {tasks} {}.",
+            m.model,
+            size_and_range(first)
+        ),
+        Some(every) => format!(
+            "{} passed {passed} of {tasks} on its first try {}. It passed {} of {} on every try {}.",
+            m.model,
+            size_and_range(first),
+            hits(every),
+            every.n,
+            size_and_range(every)
+        ),
+    }
+}
+
+/// One short line when the sample is small, so nobody reads the single number alone.
+pub fn small_sample_note(tasks: u32) -> Option<String> {
+    (tasks > 0 && tasks < SMALL_SAMPLE_TASKS).then(|| match tasks {
+        1 => "One task is too few to be sure.".to_string(),
+        _ => format!("{tasks} tasks are too few to be sure."),
+    })
+}
+
+/// How a model did next to the control, in short sentences: how many of the control's solved
+/// tasks it also passed, and what it cost. Empty for the control itself and when there is
+/// nothing to compare with. Without a control the cost is set against the original sessions,
+/// unless the tasks have none (`has_sessions` is false for a commit-history dataset).
+pub fn next_to_control(m: &ModelSummary, control: Option<&str>, has_sessions: bool) -> String {
+    let mut sentences = Vec::new();
+    if let (Some(control), Some(matched)) = (control, m.match_rate) {
+        sentences.push(format!(
+            "It passed {} of the {} that {control} passed.",
+            hits(&matched),
+            counted(matched.n, "task")
+        ));
+    }
+    let (saving, than) = match control {
+        Some(control) => (m.saving_vs_control, control),
+        None if has_sessions => (m.saving_vs_original, "the original sessions"),
+        None => (None, ""),
+    };
+    match saving {
+        // Less than half a point either way prints as 0%: say what that means.
+        Some(s) if s.abs() < 0.005 => sentences.push(format!("It cost about the same as {than}.")),
+        Some(s) if s >= 0.0 => sentences.push(format!("It cost {} less than {than}.", percent(s))),
+        Some(s) => sentences.push(format!("It cost {} more than {than}.", percent(-s))),
+        None => {}
+    }
+    sentences.join(" ")
 }
 
 /// Attempt records for this crate's tests.
@@ -389,7 +508,7 @@ mod tests {
         alone.original_cost_usd = Some(0.0);
         let s = summarise(&[alone], "none");
         let h = headline_without_sessions(&s[0], None, "ds@1");
-        assert_eq!(h, "flint resolved 100% of tasks, on ds@1 (1 attempts).");
+        assert_eq!(h, "flint resolved 100% of tasks, on ds@1 (1 attempt).");
 
         let records = [rec("a", "claude", true, 4.0), rec("a", "flint", true, 1.0)];
         let s = summarise(&records, "claude");
@@ -400,6 +519,73 @@ mod tests {
             "{h}"
         );
         assert!(!h.contains("original sessions"), "{h}");
+    }
+
+    #[test]
+    fn one_pass_in_two_tries_never_reads_as_100_percent() {
+        // One task, two tries: the first passed, the second did not.
+        let records = [nth("a", "flint", 1, true), nth("a", "flint", 2, false)];
+        let flint = &summarise(&records, "none")[0];
+        let steady = crate::consistency::per_model(&records);
+        assert_eq!(
+            first_try_headline(flint, Some(&steady[0].every_time)),
+            "flint passed 1 of 1 task on its first try (100%, very likely 21% or more). It passed 0 of 1 on every try (0%, very likely 79% or less)."
+        );
+        // One try per task: nothing to set beside the first-try rate.
+        let once = [
+            rec("a", "flint", true, 1.0),
+            rec("b", "flint", false, 1.0),
+            rec("c", "flint", true, 1.0),
+        ];
+        let flint = &summarise(&once, "none")[0];
+        assert_eq!(
+            first_try_headline(flint, None),
+            "flint passed 2 of 3 tasks (67%, very likely between 21% and 94%)."
+        );
+        assert_eq!(
+            small_sample_note(3).as_deref(),
+            Some("3 tasks are too few to be sure.")
+        );
+        assert_eq!(small_sample_note(SMALL_SAMPLE_TASKS), None);
+        assert_eq!(
+            small_sample_note(0),
+            None,
+            "nothing measured, nothing to say"
+        );
+        assert_eq!(counted(1, "attempt"), "1 attempt");
+        assert_eq!(counted(2, "attempt"), "2 attempts");
+    }
+
+    #[test]
+    fn ten_of_ten_says_how_low_the_true_rate_could_be() {
+        assert_eq!(likely_range(&rate_of(10, 10)), "very likely 72% or more");
+        assert_eq!(likely_range(&rate_of(0, 10)), "very likely 28% or less");
+        assert_eq!(
+            likely_range(&rate_of(6, 10)),
+            "very likely between 31% and 83%"
+        );
+        assert_eq!(hits(&rate_of(7, 9)), 7);
+    }
+
+    #[test]
+    fn the_comparison_with_the_control_is_in_counts() {
+        let records = vec![
+            rec("a", "claude", true, 4.0),
+            rec("b", "claude", true, 4.0),
+            rec("c", "claude", false, 4.0),
+            rec("a", "flint", true, 1.0),
+            rec("b", "flint", false, 1.0),
+            rec("c", "flint", true, 1.0),
+        ];
+        let s = summarise(&records, "claude");
+        assert_eq!(
+            next_to_control(&s[1], Some("claude"), true),
+            "It passed 1 of the 2 tasks that claude passed. It cost 75% less than claude."
+        );
+        assert_eq!(next_to_control(&s[0], Some("claude"), true), "");
+        // No control and no original session: nothing to compare the cost with.
+        let alone = summarise(&records[3..], "");
+        assert_eq!(next_to_control(&alone[0], None, false), "");
     }
 
     #[test]

@@ -1407,6 +1407,19 @@ pub enum EvalLocalCommands {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// Check a model switch against a run: exits 0 if not worse, 2 if worse, 3 if too few tasks
+    CheckSwitch {
+        run: String,
+        /// The model to switch to (a model of the run)
+        #[arg(long)]
+        to: String,
+        /// The current model (default: the run's control)
+        #[arg(long)]
+        from: Option<String>,
+        /// The drop in pass rate the switch may cost, in percentage points
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MAX_DROP_POINTS)]
+        max_drop: f64,
+    },
     /// Re-read a run's costs from the Nasiko router (e.g. after adding a missing price)
     Costs { run: String },
     /// Remove leftover eval containers and networks
@@ -2219,6 +2232,19 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
             };
             eval::report_run(&run, format)
         }
+        EvalLocalCommands::CheckSwitch {
+            run,
+            to,
+            from,
+            max_drop,
+        } => eval::check_switch(
+            &run,
+            &eval::report::SwitchArgs {
+                to,
+                from,
+                max_drop_points: max_drop,
+            },
+        ),
         EvalLocalCommands::Costs { run } => eval::costs(&run),
     }
 }

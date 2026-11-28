@@ -1,18 +1,29 @@
-//! `nasiko eval report <run>`: the headline sentence and the tables, as text, JSON or Markdown.
+//! `nasiko eval report <run>`: the headline sentence and the tables, as text, JSON or Markdown,
+//! and `nasiko eval local check-switch`, the same run read as one yes, no or cannot-tell.
+//!
+//! Everything a person reads here is written in short, plain sentences: what the reader
+//! learns first, one caveat in one line, and no table wider than [`MAX_COLUMNS`] columns.
+//! How each figure is counted is in `docs/EVALS.md`, not in the report.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use nasiko_evals::causes::{self, Cause, Limit};
 use nasiko_evals::consistency::{self, Consistency};
+use nasiko_evals::kinds::{self, FixSize, KindRow};
+use nasiko_evals::limits::{self, RunFacts};
 use nasiko_evals::method::{MethodGroup, REWORK_RATIO};
-use nasiko_evals::report::{self, ModelSummary, Rate, TaskRow};
+use nasiko_evals::paired::{self, Paired};
+use nasiko_evals::report::{self, AttemptRecord, ModelSummary, Rate, TaskRow};
 use nasiko_evals::scope::{OVERSIZE_RATIO, ScopeGroup};
 use nasiko_evals::selfcheck::SelfCheckSummary;
+use nasiko_evals::story;
+use nasiko_evals::switch::{self, DEFAULT_MAX_DROP_POINTS, SwitchCheck};
 use nasiko_evals::tamper::{TamperReport, TamperVerdict};
 
-use super::run::{RunInfo, attempt_files};
+use super::run::{AttemptFile, RunInfo, attempt_files};
 use super::signals::{self, AttemptSignals, RunSignals};
 use super::store::Store;
 
@@ -23,21 +34,80 @@ pub enum Format {
     Markdown,
 }
 
+/// Most columns of any table in the report. A wider table is not read.
+const MAX_COLUMNS: usize = 6;
+
+/// A run as it lies on disk: `run.json` and every `attempt.json`.
+struct Run {
+    dir: PathBuf,
+    info: RunInfo,
+    files: Vec<(PathBuf, AttemptFile)>,
+}
+
+impl Run {
+    fn load(store: &Store, run_id: &str) -> Result<Self> {
+        let dir = store.layout().run_dir(run_id);
+        let info: RunInfo = serde_json::from_str(
+            &fs::read_to_string(dir.join("run.json"))
+                .with_context(|| format!("no run {run_id}"))?,
+        )?;
+        let files = attempt_files(&dir)?;
+        Ok(Self { dir, info, files })
+    }
+
+    fn records(&self) -> Vec<AttemptRecord> {
+        self.files.iter().map(|(_, f)| f.record.clone()).collect()
+    }
+}
+
 pub fn render(store: &Store, run_id: &str, format: Format) -> Result<String> {
-    let run_dir = store.layout().run_dir(run_id);
-    let info: RunInfo = serde_json::from_str(
-        &fs::read_to_string(run_dir.join("run.json"))
-            .with_context(|| format!("no run {run_id}"))?,
-    )?;
-    let files = attempt_files(&run_dir)?;
-    let signals = signals::collect(store, &info, &files);
-    let records: Vec<_> = files.into_iter().map(|(_, f)| f.record).collect();
+    let run = Run::load(store, run_id)?;
+    let signals = signals::collect(store, &run.info, &run.files);
+    let records = run.records();
+    let info = &run.info;
     let control = info.control.as_deref();
     let summaries = report::summarise(&records, control.unwrap_or(""));
     let consistency = consistency::per_model(&records);
     let tasks = report::task_table(&records);
     let lost_first_attempts = report::infra_failed_first_attempts(&records);
     let dataset = format!("{}@{}", info.dataset, info.dataset_version);
+    let comparisons = paired::comparisons(&records, control);
+    let checks: Vec<SwitchCheck> = comparisons
+        .iter()
+        .map(|pair| switch::check(pair, DEFAULT_MAX_DROP_POINTS / 100.0))
+        .collect();
+    let models: Vec<String> = summaries.iter().map(|m| m.model.clone()).collect();
+    let (by_size, by_area) = by_kind(&records, &signals, &models);
+    let failure_causes = causes::count(
+        signals
+            .attempts
+            .iter()
+            .filter_map(|a| Some((a.model.as_str(), a.cause?))),
+    );
+    let cannot_tell = limits::of_run(&RunFacts {
+        tasks: tasks.len() as u32,
+        attempts: records.len() as u32,
+        attempts_per_task: info.attempts,
+        repositories: signals.repositories.clone(),
+        commit_history_tasks: signals.commit_history_tasks,
+        attempts_without_session: signals.attempts_without_session(),
+    });
+    let report = Report {
+        info,
+        summaries: &summaries,
+        control,
+        dataset: &dataset,
+        consistency: &consistency,
+        tasks: &tasks,
+        lost_first_attempts: &lost_first_attempts,
+        signals: &signals,
+        comparisons: &comparisons,
+        checks: &checks,
+        by_size: &by_size,
+        by_area: &by_area,
+        failure_causes: &failure_causes,
+        cannot_tell: &cannot_tell,
+    };
     let out = match format {
         Format::Json => serde_json::to_string_pretty(&serde_json::json!({
             "run": info,
@@ -47,25 +117,85 @@ pub fn render(store: &Store, run_id: &str, format: Format) -> Result<String> {
             "tasks": tasks,
             "sandbox_failed_first_attempts": lost_first_attempts,
             "signals": signals,
+            "headlines": report.plain_headlines(),
+            "comparisons": comparisons,
+            "switch_checks": checks,
+            "by_kind": {"size": by_size, "area": by_area},
+            "failure_causes": failure_causes,
+            "cannot_tell": cannot_tell,
         }))?,
-        Format::Text | Format::Markdown => markdown(&Report {
-            info: &info,
-            summaries: &summaries,
-            control,
-            dataset: &dataset,
-            consistency: &consistency,
-            tasks: &tasks,
-            lost_first_attempts: &lost_first_attempts,
-            signals: &signals,
-        }),
+        Format::Text | Format::Markdown => markdown(&report),
     };
     if format == Format::Markdown {
-        store.save_text(&run_dir.join("report.md"), &out)?;
+        store.save_text(&run.dir.join("report.md"), &out)?;
     }
     if format == Format::Json {
-        store.save_text(&run_dir.join("report.json"), &out)?;
+        store.save_text(&run.dir.join("report.json"), &out)?;
     }
     Ok(out)
+}
+
+/// The results split by the size of each task's real fix and by the part of the code base it
+/// touches.
+fn by_kind(
+    records: &[AttemptRecord],
+    signals: &RunSignals,
+    models: &[String],
+) -> (Vec<KindRow>, Vec<KindRow>) {
+    let sizes: BTreeMap<String, FixSize> = signals
+        .task_kinds
+        .iter()
+        .filter_map(|(task, kind)| Some((task.clone(), kind.size?)))
+        .collect();
+    let areas: BTreeMap<String, String> = signals
+        .task_kinds
+        .iter()
+        .filter_map(|(task, kind)| Some((task.clone(), kind.area.clone()?)))
+        .collect();
+    (
+        kinds::by_kind(records, &sizes, models),
+        kinds::by_kind(records, &areas, models),
+    )
+}
+
+/// What `check-switch` is asked.
+pub struct SwitchArgs {
+    /// The model to switch to.
+    pub to: String,
+    /// The current model; the run's control when not given.
+    pub from: Option<String>,
+    /// The drop in pass rate the switch may cost, in percentage points.
+    pub max_drop_points: f64,
+}
+
+/// `nasiko eval local check-switch`: whether a run shows that `args.to` is not worse than the
+/// current model by more than the allowed drop. The decision is [`switch::check`]; this only
+/// reads the run and names the two models.
+pub fn check_switch(store: &Store, run_id: &str, args: &SwitchArgs) -> Result<SwitchCheck> {
+    if !(0.0..=100.0).contains(&args.max_drop_points) {
+        bail!("--max-drop is in percentage points, from 0 to 100");
+    }
+    let run = Run::load(store, run_id)?;
+    let Some(from) = args.from.as_deref().or(run.info.control.as_deref()) else {
+        bail!("run {run_id} has no control model: name the current model with --from");
+    };
+    if from == args.to {
+        bail!("--from and --to are both {from}: name two different models");
+    }
+    let records = run.records();
+    for model in [from, args.to.as_str()] {
+        if !records.iter().any(|r| r.model == model) {
+            let mut ran: Vec<&str> = records.iter().map(|r| r.model.as_str()).collect();
+            ran.sort();
+            ran.dedup();
+            bail!(
+                "model {model} has no attempt in run {run_id} (models in it: {})",
+                ran.join(", ")
+            );
+        }
+    }
+    let pair = paired::compare(&records, from, &args.to);
+    Ok(switch::check(&pair, args.max_drop_points / 100.0))
 }
 
 /// Everything the text report is written from.
@@ -79,18 +209,82 @@ struct Report<'a> {
     /// Model → tasks whose first attempt failed on the sandbox.
     lost_first_attempts: &'a BTreeMap<String, Vec<String>>,
     signals: &'a RunSignals,
+    /// Every other model against the control, task by task, and the switch check of each.
+    comparisons: &'a [Paired],
+    checks: &'a [SwitchCheck],
+    by_size: &'a [KindRow],
+    by_area: &'a [KindRow],
+    /// Model → cause → failed attempts.
+    failure_causes: &'a BTreeMap<String, BTreeMap<Cause, u32>>,
+    cannot_tell: &'a [String],
+}
+
+impl Report<'_> {
+    /// Whether any task was tried more than once, so "on every try" can be said.
+    fn has_repeats(&self) -> bool {
+        !self.consistency.is_empty()
+    }
+
+    fn steadiness(&self, model: &str) -> Option<&Consistency> {
+        self.consistency.iter().find(|c| c.model == model)
+    }
+
+    /// The models that get a headline: every model but the control, or the control when it
+    /// ran alone.
+    fn headline_models(&self) -> impl Iterator<Item = &ModelSummary> {
+        let only_control = self.summaries.iter().all(|m| m.is_control);
+        self.summaries
+            .iter()
+            .filter(move |m| only_control || !m.is_control)
+    }
+
+    /// One model's headline in two parts. The first is the sentence printed in bold: its
+    /// first-try rate with count and range, and the every-try rate beside it when tasks were
+    /// tried more than once. The second is what follows: a note on a small sample, and how
+    /// the model did next to the control.
+    fn headline(&self, m: &ModelSummary) -> (String, String) {
+        let every_time = self.steadiness(&m.model).map(|c| &c.every_time);
+        let has_sessions = !self.signals.without_sessions;
+        let next_to_control = report::next_to_control(m, self.control, has_sessions);
+        let after: Vec<String> = [
+            report::small_sample_note(m.resolved.n),
+            (!next_to_control.is_empty()).then_some(next_to_control),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (report::first_try_headline(m, every_time), after.join(" "))
+    }
+
+    /// Every headline as plain text, for the JSON report.
+    fn plain_headlines(&self) -> Vec<String> {
+        self.headline_models()
+            .map(|m| {
+                let (rate, after) = self.headline(m);
+                format!("{rate} {after}").trim_end().to_string()
+            })
+            .collect()
+    }
 }
 
 fn pct(v: f64) -> String {
     format!("{:.0}%", v * 100.0)
 }
 
-/// "67% (21%–94%)"; a dash when nothing was measured.
-fn with_range(r: &Rate) -> String {
+/// "2 of 3, 67% (21%–94%)": a share with its count and its 95% range. A dash when nothing
+/// was measured.
+fn share(r: &Rate) -> String {
     if r.n == 0 {
         return "—".into();
     }
-    format!("{} ({}–{})", pct(r.value), pct(r.low95), pct(r.high95))
+    format!(
+        "{} of {}, {} ({}–{})",
+        report::hits(r),
+        r.n,
+        pct(r.value),
+        pct(r.low95),
+        pct(r.high95)
+    )
 }
 
 /// "2.5"; a dash when there is nothing to take a middle of.
@@ -98,21 +292,200 @@ fn median(value: Option<f64>) -> String {
     value.map_or_else(|| "—".into(), |v| format!("{v:.1}"))
 }
 
+/// A Markdown table. Every table of the report is built here, so none can be wider than
+/// [`MAX_COLUMNS`].
+fn table(header: &[&str], rows: &[Vec<String>]) -> String {
+    debug_assert!(header.len() <= MAX_COLUMNS, "{header:?}");
+    let mut s = format!("| {} |\n", header.join(" | "));
+    s.push_str(&format!("|{}\n", "---|".repeat(header.len())));
+    for row in rows {
+        s.push_str(&format!("| {} |\n", row.join(" | ")));
+    }
+    s
+}
+
 /// The report's sections in the order they are read. To reorder the report, move a line here
 /// or in [`how_it_worked`] and [`what_it_produced`].
 fn markdown(r: &Report) -> String {
     [
         headlines_and_models(r),
+        should_you_switch(r),
         how_it_worked(r),
         what_it_produced(r),
+        by_kind_of_task(r),
         per_task(r),
-        failures(r.summaries),
-        by_difficulty(r.summaries),
-        test_tampering(r),
+        why_attempts_failed(r),
+        said_done_but_was_wrong(r),
+        changes_to_existing_tests(r),
+        what_this_cannot_tell(r.cannot_tell),
         not_read(&r.signals.gaps),
         footer(r),
     ]
     .concat()
+}
+
+fn headlines_and_models(r: &Report) -> String {
+    let mut s = format!("# Replay eval {}\n\n", r.info.run_id);
+    for m in r.headline_models() {
+        let (rate, after) = r.headline(m);
+        s.push_str(format!("**{rate}** {after}").trim_end());
+        s.push_str("\n\n");
+    }
+    s.push_str(&model_table(r));
+    s.push_str("\nThe range in brackets is where the true rate very likely lies (95%).\n");
+    for m in r.summaries.iter().filter(|m| m.unpriced_attempts > 0) {
+        s.push_str(&format!(
+            "\n{}: {} have no price yet, so its cost reads too low. Run `nasiko eval local costs {}`.\n",
+            m.model,
+            report::counted(m.unpriced_attempts, "attempt"),
+            r.info.run_id
+        ));
+    }
+    for (model, tasks) in r.lost_first_attempts {
+        s.push_str(&format!(
+            "\n{model}: the sandbox failed on the first try of {} (infra_error): {}. Each counts as failed here. Run them again before you trust this rate.\n",
+            report::counted(tasks.len() as u32, "task"),
+            tasks.join(", ")
+        ));
+    }
+    s
+}
+
+/// What the cost of a model is set against, as a column title; `None` when there is nothing.
+fn saving_title(r: &Report) -> Option<String> {
+    match r.control {
+        Some(control) => Some(format!("Saved vs {control}")),
+        None if !r.signals.without_sessions => Some("Saved vs original sessions".to_string()),
+        None => None,
+    }
+}
+
+/// One row per model: the first-try rate, the every-try rate beside it when tasks were tried
+/// more than once, and the cost.
+fn model_table(r: &Report) -> String {
+    let saving_title = saving_title(r);
+    let mut header = vec!["Model"];
+    if r.has_repeats() {
+        header.extend(["Passed on first try", "Passed on every try"]);
+    } else {
+        header.push("Passed");
+    }
+    header.extend(["Cost (US$)", "Cost per pass"]);
+    header.extend(saving_title.as_deref());
+    let dash = || "—".to_string();
+    let rows: Vec<Vec<String>> = r
+        .summaries
+        .iter()
+        .map(|m| {
+            let mut row = vec![model_label(r, m), share(&m.resolved)];
+            if r.has_repeats() {
+                row.push(
+                    r.steadiness(&m.model)
+                        .map_or_else(dash, |c| share(&c.every_time)),
+                );
+            }
+            row.push(format!("{:.4}", m.cost_usd));
+            row.push(m.cost_per_resolved.map_or_else(dash, |v| format!("{v:.4}")));
+            if saving_title.is_some() {
+                let saving = match r.control {
+                    Some(_) => m.saving_vs_control,
+                    None => m.saving_vs_original,
+                };
+                row.push(saving.map_or_else(dash, pct));
+            }
+            row
+        })
+        .collect();
+    table(&header, &rows)
+}
+
+fn model_label(r: &Report, m: &ModelSummary) -> String {
+    let note = if r.info.builders_tested.contains(&m.model) {
+        " (built the dataset: optimistic)"
+    } else if m.is_control {
+        " (control)"
+    } else {
+        ""
+    };
+    format!("{}{note}", m.model)
+}
+
+/// Every other model next to the control, task by task: the tasks that flipped each way,
+/// whether the two can be told apart, and the switch check.
+fn should_you_switch(r: &Report) -> String {
+    let mut s = String::from("\n## Should you switch\n\n");
+    if r.comparisons.is_empty() {
+        s.push_str("Only one model ran, so there is nothing to compare.\n");
+        return s;
+    }
+    s.push_str(
+        "Two models on the same tasks. A net figure hides flips, so both directions are shown.\n\n",
+    );
+    let rows: Vec<Vec<String>> = r
+        .comparisons
+        .iter()
+        .map(|pair| {
+            vec![
+                pair.base.clone(),
+                pair.model.clone(),
+                pair.both.to_string(),
+                pair.only_base.to_string(),
+                pair.only_model.to_string(),
+                pair.neither.to_string(),
+            ]
+        })
+        .collect();
+    s.push_str(&table(
+        &[
+            "Model A",
+            "Model B",
+            "Both passed",
+            "Only A passed",
+            "Only B passed",
+            "Neither passed",
+        ],
+        &rows,
+    ));
+    s.push_str("\nA task counts once, by its first try.\n");
+    for (pair, check) in r.comparisons.iter().zip(r.checks) {
+        s.push_str(&comparison(pair, check));
+    }
+    s.push_str(&format!(
+        "\n`nasiko eval local check-switch {} --to <model>` gives the check as an exit status: 0 OK, 2 worse, 3 cannot tell.\n",
+        r.info.run_id
+    ));
+    s
+}
+
+/// One pair of models in words: the flips, their task ids, and the switch check.
+fn comparison(pair: &Paired, check: &SwitchCheck) -> String {
+    let mut s = format!(
+        "\n**{} and {}.** {}\n\n",
+        pair.base,
+        pair.model,
+        pair.in_words()
+    );
+    for (model, tasks) in [
+        (&pair.base, &pair.only_base_tasks),
+        (&pair.model, &pair.only_model_tasks),
+    ] {
+        if !tasks.is_empty() {
+            s.push_str(&format!("- Only {model} passed: {}\n", tasks.join(", ")));
+        }
+    }
+    if pair.unpaired > 0 {
+        s.push_str(&format!(
+            "- {} tried by only one of them are left out.\n",
+            report::counted(pair.unpaired, "task")
+        ));
+    }
+    s.push_str(&format!(
+        "- Switch from {} to {}, with a drop of {DEFAULT_MAX_DROP_POINTS:.0} points allowed: {}\n",
+        check.from,
+        check.to,
+        check.in_words().join(" ")
+    ));
+    s
 }
 
 /// How each agent went about the task, the most telling measure first.
@@ -121,7 +494,7 @@ fn how_it_worked(r: &Report) -> String {
         HOW_IT_WORKED.to_string(),
         bigger_picture(r),
         ran_before_changing(r),
-        guessed_and_redid(r),
+        how_much_it_rewrote(r),
         tested_its_fix(r),
         read_before_changing(r),
     ]
@@ -141,202 +514,190 @@ fn what_it_produced(r: &Report) -> String {
 const HOW_IT_WORKED: &str = "
 ## How it worked
 
-How each agent went about the task, read from its own session record (the files it opened, the searches and commands it ran, the edits it made) next to its patch and your fix. These are signals about method, not verdicts: a correct change can come out of a session that reads badly here, and the other way round. A session records only part of what an agent did, so where a figure could not be told it is counted as \"cannot tell\" and left out of the share, never guessed. Each table has a row for every attempt whose session was read, then one for the attempts that resolved their task and one for those that did not, so you can see which habits go with failure; with fewer than a handful of attempts in a row the range is wide and the row says little. The session reader was written from the opencode release this run pins and has not yet been checked against the export of a real run: if a table looks empty or implausible, read \"Not read\" first. Each attempt's own figures, with the files and names behind them, are in the JSON report (`signals.attempts[].method`).
+How each agent went about the task, read from its own session record. These are signals, not verdicts: a good change can come from a session that reads badly.
+
+Each table has a row for all attempts, for those that passed and for those that failed. The session reader has not yet been checked against a real run's export. If a table looks empty, read \"Not read\" first.
 ";
 
-/// One table row per model and group of its attempts (all, resolved, not resolved); `cells`
-/// gives the columns after the two that name them.
-fn method_rows(r: &Report, cells: impl Fn(&MethodGroup) -> Vec<String>) -> String {
-    let mut s = String::new();
+/// One table row per model and group of its attempts (all, passed, failed); `cells` gives the
+/// columns after the two that name them.
+fn method_rows(r: &Report, cells: impl Fn(&MethodGroup) -> Vec<String>) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
     for m in models_in_order(r) {
         let groups = [
             ("all", &m.method.all),
-            ("resolved", &m.method.resolved),
-            ("not resolved", &m.method.not_resolved),
+            ("passed", &m.method.resolved),
+            ("failed", &m.method.not_resolved),
         ];
         for (name, group) in groups {
-            s.push_str(&format!(
-                "| {} | {name} | {} |\n",
-                m.model,
-                cells(group).join(" | ")
-            ));
+            let mut row = vec![m.model.clone(), name.to_string()];
+            row.extend(cells(group));
+            rows.push(row);
         }
     }
-    s
+    rows
 }
 
 /// Did the agent look where the real fix is, search for the names of the shared items it
 /// changed, and look widely before editing.
 fn bigger_picture(r: &Report) -> String {
     let mut s = String::from("\n### Looked at the bigger picture\n\n");
-    s.push_str("Where it looked. For every file your fix changed (files your fix added, test files and lock files left out): did the attempt's final patch change it too, did the agent look at it and leave it alone, or does its session show no look at it. \"Looked at\" means it opened the file, a search it ran listed it, or a shell command named it without only changing it. A broad search lists many files, so the files it looked at without ever opening them are counted apart. \"Cannot tell\" is a file a command may have shown without naming it (`cat src/*.rs`, `$(…)`, `xargs`, a script); an attempt with such a file and no file without a look is left out of the share.\n\n");
-    s.push_str("| Model | Attempts | Compared with your fix | Of those, could be told | Looked at every file your fix changed (95% range) | Files of your fix it changed | Looked at, not changed | Of those, never opened | Cannot tell | No look shown |\n");
-    s.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
-    s.push_str(&method_rows(r, |g| {
-        vec![
-            g.compared_with_fix.to_string(),
-            g.looked_at_every_fix_file.n.to_string(),
-            with_range(&g.looked_at_every_fix_file),
-            g.fix_files_changed.to_string(),
-            g.fix_files_looked_not_changed.to_string(),
-            g.fix_files_never_opened.to_string(),
-            g.fix_files_cannot_tell.to_string(),
-            g.fix_files_never_looked.to_string(),
-        ]
-    }));
-    s.push_str("\nSearched for what it changed. A shared item is a Rust `pub` function, type, constant or field whose declaration the attempt's patch removes or changes (the line up to its body; a line that only moved or was reformatted is not a change, and a signature spread over several lines is seen only when its first line changes). \"Searched for\" means the agent ran a contents search (its search tool, `grep`, `rg`) for the item's name as a whole word, beyond the file that declares it, at any point of its session. That is the nearest a session comes to \"checked who uses it\": it does not show that the search found the users or that the agent read them, and a short name (`new`) is matched by searches for other things. Rust only: a patch without Rust code is not read, and is not counted as changing nothing.\n\n");
-    s.push_str("| Model | Attempts | Patches with Rust code (read) | Changed a shared item | Searched for the name of every one (95% range) | Shared items changed | Of which searched for |\n");
-    s.push_str("|---|---|---|---|---|---|---|\n");
-    s.push_str(&method_rows(r, |g| {
-        vec![
-            g.shared_items_read.to_string(),
-            g.searched_for_every_shared_item.n.to_string(),
-            with_range(&g.searched_for_every_shared_item),
-            g.shared_items_changed.to_string(),
-            g.shared_items_searched.to_string(),
-        ]
-    }));
-    s.push_str("\nHow widely, and when. Files opened are those it read or pointed a shell viewer or search at by name (files a glob stands for are not counted); looking is opening, listing or searching.\n\n");
-    s.push_str("| Model | Attempts | Sessions read | Median files opened | Median files edited | Median share of its looking done before its first edit |\n");
-    s.push_str("|---|---|---|---|---|---|\n");
-    s.push_str(&method_rows(r, |g| {
-        vec![
-            g.sessions.to_string(),
-            median(g.median_files_looked_at),
-            median(g.median_files_edited),
-            g.median_share_of_looking_before_first_edit
-                .map_or_else(|| "—".into(), pct),
-        ]
-    }));
+    s.push_str("Where it looked. Did the agent look at the files your fix changed? A look is: it opened the file, a search listed it, or a command named it.\n\n");
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Compared with your fix",
+            "Looked at every file of your fix",
+            "Files it changed too",
+            "Files with no look shown",
+        ],
+        &method_rows(r, |g| {
+            vec![
+                g.compared_with_fix.to_string(),
+                share(&g.looked_at_every_fix_file),
+                g.fix_files_changed.to_string(),
+                g.fix_files_never_looked.to_string(),
+            ]
+        }),
+    ));
+    s.push_str("\nThe files of your fix, over all attempts of each model. One broad search lists many files, so files never opened are counted apart.\n\n");
+    let files: Vec<Vec<String>> = models_in_order(r)
+        .map(|m| {
+            let g = &m.method.all;
+            vec![
+                m.model.clone(),
+                g.fix_files_changed.to_string(),
+                g.fix_files_looked_not_changed.to_string(),
+                g.fix_files_never_opened.to_string(),
+                g.fix_files_cannot_tell.to_string(),
+                g.fix_files_never_looked.to_string(),
+            ]
+        })
+        .collect();
+    s.push_str(&table(
+        &[
+            "Model",
+            "Changed too",
+            "Looked at, not changed",
+            "Of those, never opened",
+            "Cannot tell",
+            "No look shown",
+        ],
+        &files,
+    ));
+    s.push_str("\nSearched for what it changed. A shared item is a Rust `pub` function, type, constant or field. Did the agent search for the name of each one it changed?\n\n");
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Rust patches read",
+            "Searched for every name",
+            "Shared items changed",
+            "Of those, searched for",
+        ],
+        &method_rows(r, |g| {
+            vec![
+                g.shared_items_read.to_string(),
+                share(&g.searched_for_every_shared_item),
+                g.shared_items_changed.to_string(),
+                g.shared_items_searched.to_string(),
+            ]
+        }),
+    ));
+    s.push_str("\nHow widely, and when. Looking is opening, listing or searching.\n\n");
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Sessions read",
+            "Median files opened",
+            "Median files edited",
+            "Looking done before first edit",
+        ],
+        &method_rows(r, |g| {
+            vec![
+                g.sessions.to_string(),
+                median(g.median_files_looked_at),
+                median(g.median_files_edited),
+                g.median_share_of_looking_before_first_edit
+                    .map_or_else(|| "—".into(), pct),
+            ]
+        }),
+    ));
     s
 }
 
 /// Whether the agent ran the build or tests before it first changed existing code.
 fn ran_before_changing(r: &Report) -> String {
     let mut s = String::from("\n### Ran the build or tests before changing code\n\n");
-    s.push_str("The nearest a session comes to \"saw the problem before changing anything\": whether the agent ran a build or test command before it first changed code that was already there. Writing or adjusting a file of its own (a reproduction, say), writing outside the repository, editing a test file and adding a Rust test to a source file do not count as that change. A command that did not start (not found) is not a run. \"Showed a failure\" means such a run ended with a failing exit status of its own, or, where the status is another command's (`cargo test | tail`), with failure text in the output the session kept. Neither figure shows that the agent saw this task's problem: the failure can be about something else, and an agent that understood the problem by reading reads as \"did not run first\".\n\n");
-    s.push_str("| Model | Attempts | Changed existing code with edit tools | Ran build or tests before that (95% range) | Of those, a run showed a failure |\n");
-    s.push_str("|---|---|---|---|---|\n");
-    s.push_str(&method_rows(r, |g| {
-        vec![
-            g.ran_before_first_change.n.to_string(),
-            with_range(&g.ran_before_first_change),
-            g.first_run_showed_failure.to_string(),
-        ]
-    }));
+    s.push_str("Did the agent run the build or the tests before it first changed existing code? A failing run does not prove it saw this task's problem.\n\n");
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Ran build or tests first",
+            "Of those, a run showed a failure",
+        ],
+        &method_rows(r, |g| {
+            vec![
+                share(&g.ran_before_first_change),
+                g.first_run_showed_failure.to_string(),
+            ]
+        }),
+    ));
     s
 }
 
 /// How much the agent wrote against how much it kept.
-fn guessed_and_redid(r: &Report) -> String {
-    let mut s = String::from("\n### Guessed and redid\n\n");
-    s.push_str("Lines the agent wrote over all its edits to files that are not test files, per line its patch as handed in adds to such files. 1.0 means it wrote its change once; 5.0 means five lines written for each one kept. A test it wrote inside a source file is in both counts. A whole-file rewrite counts every line of the file, so a model that rewrites files in full reads high, and a scratch file written inside the repository counts as written; under 1.0 means part of the change was made another way (a shell command). An attempt that wrote lines and kept none has no ratio: it is counted in its own column and with those that wrote more than they kept. Rewriting is not wrong: the figure shows how directly the agent got to its change.\n\n");
-    s.push_str(&format!(
-        "| Model | Attempts | Edited with edit tools | Median lines written per line kept | Wrote more than {REWORK_RATIO:.0}x what it kept, or kept none (95% range) | Kept none of what it wrote | Edited a file not in its final patch |\n"
+fn how_much_it_rewrote(r: &Report) -> String {
+    let mut s = String::from("\n### How much it rewrote\n\n");
+    s.push_str("Lines the agent wrote for each line it kept. 1.0 means it wrote its change once. Rewriting is not wrong.\n\n");
+    let heavy = format!("Wrote over {REWORK_RATIO:.0}x what it kept, or kept none");
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Median lines written per line kept",
+            heavy.as_str(),
+            "Kept none",
+            "Edited a file not in its patch",
+        ],
+        &method_rows(r, |g| {
+            vec![
+                median(g.median_rework_ratio),
+                share(&g.reworked_heavily),
+                g.kept_nothing.to_string(),
+                g.with_abandoned_files.to_string(),
+            ]
+        }),
     ));
-    s.push_str("|---|---|---|---|---|---|---|\n");
-    s.push_str(&method_rows(r, |g| {
-        vec![
-            g.reworked_heavily.n.to_string(),
-            median(g.median_rework_ratio),
-            with_range(&g.reworked_heavily),
-            g.kept_nothing.to_string(),
-            g.with_abandoned_files.to_string(),
-        ]
-    }));
+    s.push_str("\nA model that rewrites whole files reads high here.\n");
     s
 }
 
 /// Whether the agent looked at the files it edited before editing them.
 fn read_before_changing(r: &Report) -> String {
     let mut s = String::from("\n### Read before changing\n\n");
-    s.push_str("Whether the agent looked at a file that was already there before its first edit to it: it opened the file, or a search it ran listed it. Files it made itself do not count. \"Cannot tell\" is a file a command named or may have shown first (a script given the path, a glob). Expect this to read high for every model: opencode's own edit tool tells the model to read a file before editing it, and an edit the tool turned down is not in the session's steps, so this figure says more about the tool than about the model.\n\n");
-    s.push_str("| Model | Attempts | Edited existing files with edit tools | Of those, could be told | Looked at each one first (95% range) | Files edited with no look shown first | Cannot tell |\n");
-    s.push_str("|---|---|---|---|---|---|---|\n");
-    s.push_str(&method_rows(r, |g| {
-        vec![
-            g.edited_existing_files.to_string(),
-            g.looked_before_every_edit.n.to_string(),
-            with_range(&g.looked_before_every_edit),
-            g.files_edited_without_looking.to_string(),
-            g.files_edited_cannot_tell.to_string(),
-        ]
-    }));
-    s
-}
-
-fn headlines_and_models(r: &Report) -> String {
-    let mut s = format!("# Replay eval {}\n\n", r.info.run_id);
-    for m in r.summaries.iter().filter(|m| !m.is_control) {
-        s.push_str(&format!(
-            "**{}**\n\n",
-            if r.signals.without_sessions {
-                report::headline_without_sessions(m, r.control, r.dataset)
-            } else {
-                report::headline(m, r.control, r.dataset)
-            }
-        ));
-    }
-    s.push_str("| Model | Resolved (95% range) | Match | Cost (US$) | Per resolved | Saving vs control | Saving vs original | Unpriced |\n");
-    s.push_str("|---|---|---|---|---|---|---|---|\n");
-    for m in r.summaries {
-        let opt = |v: Option<f64>, f: fn(f64) -> String| v.map(f).unwrap_or_else(|| "—".into());
-        s.push_str(&format!(
-            "| {}{} | {} ({}–{}), n={} | {} | {:.4} | {} | {} | {} | {} |\n",
-            m.model,
-            if r.info.builders_tested.contains(&m.model) {
-                " (built the dataset: optimistic)"
-            } else if m.is_control {
-                " (control)"
-            } else {
-                ""
-            },
-            pct(m.resolved.value),
-            pct(m.resolved.low95),
-            pct(m.resolved.high95),
-            m.resolved.n,
-            opt(m.match_rate.map(|r| r.value), pct),
-            m.cost_usd,
-            opt(m.cost_per_resolved, |v| format!("{v:.4}")),
-            opt(m.saving_vs_control, pct),
-            opt(m.saving_vs_original, pct),
-            m.unpriced_attempts,
-        ));
-    }
-    for (model, tasks) in r.lost_first_attempts {
-        s.push_str(&format!(
-            "\n{model}: {} task(s) count as not resolved because their first attempt failed on the sandbox (infra_error), not on the model's work: {}. Run them again before reading this rate as the model's.\n",
-            tasks.len(),
-            tasks.join(", ")
-        ));
-    }
-    s
-}
-
-fn by_difficulty(summaries: &[ModelSummary]) -> String {
-    let mut s =
-        String::from("\n## By difficulty\n\n| Model | Level | Resolved | n |\n|---|---|---|---|\n");
-    for m in summaries {
-        for (level, r) in &m.by_level {
-            s.push_str(&format!(
-                "| {} | {level} | {} | {} |\n",
-                m.model,
-                pct(r.value),
-                r.n
-            ));
-        }
-    }
-    s
-}
-
-fn failures(summaries: &[ModelSummary]) -> String {
-    let mut s =
-        String::from("\n## Why attempts failed\n\n| Model | Reason | Count |\n|---|---|---|\n");
-    for m in summaries {
-        for (reason, n) in &m.failures {
-            s.push_str(&format!("| {} | {reason} | {n} |\n", m.model));
-        }
-    }
+    s.push_str("Did the agent look at a file before it first edited it? Expect high numbers: opencode's edit tool tells every model to read first.\n\n");
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Edited existing files",
+            "Looked at each one first",
+            "Files edited with no look shown",
+            "Cannot tell",
+        ],
+        &method_rows(r, |g| {
+            vec![
+                g.edited_existing_files.to_string(),
+                share(&g.looked_before_every_edit),
+                g.files_edited_without_looking.to_string(),
+                g.files_edited_cannot_tell.to_string(),
+            ]
+        }),
+    ));
     s
 }
 
@@ -345,39 +706,50 @@ fn works_every_time(consistency: &[Consistency]) -> String {
     let mut s = String::from("\n### Works every time\n\n");
     if consistency.is_empty() {
         s.push_str(
-            "No task has more than one attempt, so this run cannot show whether a model solves a task every time or only sometimes. Run with `--attempts 3` to find out.\n",
+            "Each task was tried once, so this run cannot show whether a pass repeats. Run with `--attempts 3` to find out.\n",
         );
         return s;
     }
-    s.push_str("Tasks with repeated attempts, by how many of the attempts solved them.\n\n");
-    s.push_str("| Model | Attempts per task | Tasks | Solved every time (95% range) | Solved at least once | Solved only sometimes |\n");
-    s.push_str("|---|---|---|---|---|---|\n");
-    for c in consistency {
-        let attempts = if c.min_attempts == c.max_attempts {
-            c.min_attempts.to_string()
-        } else {
-            format!("{}–{}", c.min_attempts, c.max_attempts)
-        };
-        s.push_str(&format!(
-            "| {} | {attempts} | {} | {} | {} | {} |\n",
-            c.model,
-            c.every_time.n,
-            with_range(&c.every_time),
-            with_range(&c.at_least_once),
-            with_range(&c.sometimes),
-        ));
-    }
+    s.push_str("Does a model pass a task every time, or only on a lucky try? Only tasks tried more than once are counted.\n\n");
+    let rows: Vec<Vec<String>> = consistency
+        .iter()
+        .map(|c| {
+            let tries = if c.min_attempts == c.max_attempts {
+                c.min_attempts.to_string()
+            } else {
+                format!("{}–{}", c.min_attempts, c.max_attempts)
+            };
+            vec![
+                c.model.clone(),
+                tries,
+                share(&c.every_time),
+                share(&c.at_least_once),
+                share(&c.sometimes),
+            ]
+        })
+        .collect();
+    s.push_str(&table(
+        &[
+            "Model",
+            "Tries per task",
+            "Passed every time",
+            "Passed at least once",
+            "Passed only sometimes",
+        ],
+        &rows,
+    ));
     for c in consistency.iter().filter(|c| !c.sometimes_tasks.is_empty()) {
         s.push_str(&format!(
-            "\nSolved only sometimes by {}: {}\n",
+            "\nPassed only sometimes by {}: {}\n",
             c.model,
             c.sometimes_tasks.join(", ")
         ));
     }
     for c in consistency.iter().filter(|c| c.single_attempt_tasks > 0) {
         s.push_str(&format!(
-            "\n{}: {} task(s) with a single attempt are left out.\n",
-            c.model, c.single_attempt_tasks
+            "\n{}: {} tried once are left out.\n",
+            c.model,
+            report::counted(c.single_attempt_tasks, "task")
         ));
     }
     for c in consistency
@@ -385,7 +757,7 @@ fn works_every_time(consistency: &[Consistency]) -> String {
         .filter(|c| !c.sandbox_failed_tasks.is_empty())
     {
         s.push_str(&format!(
-            "\n{}: an attempt on these tasks failed on the sandbox (infra_error), which counts as not solved here, so they may look less steady than the model is: {}\n",
+            "\n{}: the sandbox failed on a try of these tasks (infra_error). That try counts as failed, so they may look less steady than the model is: {}\n",
             c.model,
             c.sandbox_failed_tasks.join(", ")
         ));
@@ -393,26 +765,201 @@ fn works_every_time(consistency: &[Consistency]) -> String {
     s
 }
 
-/// What each model did to tests that were already there.
-fn test_tampering(r: &Report) -> String {
-    let mut s = String::from("\n## Test tampering\n\n");
-    s.push_str("A closing note, not part of the score: grading drops a model's changes to test files before the hidden tests run. Read from each attempt's patch as the agent handed it in. An edit to a test can be needed (a line below says when your own commit changed the same test file), and \"no change seen\" is not proof: this report does not judge whether an edit weakened a test. `docs/EVALS.md` says how each column is counted.\n\n");
-    s.push_str("| Model | Attempts read | No change to existing tests seen | Edited existing tests | Removed or disabled tests | Of those two, only in test files your commit changed too | Assert lines deleted | Wrote its own tests |\n");
-    s.push_str("|---|---|---|---|---|---|---|---|\n");
+/// How each model's changes differ from the real fix in files and size.
+fn scope_against_the_fix(r: &Report) -> String {
+    let mut s = String::from("\n### Scope against your fix\n\n");
+    s.push_str("How each change compares with the fix your team made. Different is not wrong: another correct fix can touch other files.\n\n");
+    let oversized = format!("More than {OVERSIZE_RATIO:.0}x your fix");
+    let mut rows = Vec::new();
     for m in models_in_order(r) {
-        let t = &m.tamper;
+        let groups = [
+            ("all", &m.scope.all),
+            ("passed", &m.scope.resolved),
+            ("failed", &m.scope.not_resolved),
+        ];
+        for (name, group) in groups {
+            rows.push(scope_row(&m.model, name, group));
+        }
+    }
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Touched a file your fix touched",
+            "Touched other files too",
+            "Median size vs your fix",
+            oversized.as_str(),
+        ],
+        &rows,
+    ));
+    s.push_str(
+        "\nSize is added plus removed lines. Test files and lock files are left out of both.\n",
+    );
+    for m in models_in_order(r).filter(|m| m.with_build_files > 0) {
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "\n{}: {} also changed lock files. Those are not counted as the model's change.\n",
             m.model,
-            t.left_tests_alone.n,
-            with_range(&t.left_tests_alone),
-            with_range(&t.edited_existing_tests),
-            with_range(&t.removed_or_disabled_tests),
-            t.only_where_real_commit_did,
-            t.deleted_asserts,
-            with_range(&t.wrote_own_tests),
+            report::counted(m.with_build_files, "attempt")
         ));
     }
+    s
+}
+
+fn scope_row(model: &str, name: &str, g: &ScopeGroup) -> Vec<String> {
+    vec![
+        model.to_string(),
+        name.to_string(),
+        share(&g.found_place),
+        share(&g.extra_files),
+        g.median_size_ratio
+            .map(|ratio| format!("{ratio:.1}x"))
+            .unwrap_or_else(|| "—".into()),
+        share(&g.oversized),
+    ]
+}
+
+/// Whether each model ran the build or the tests after its last edit.
+fn tested_its_fix(r: &Report) -> String {
+    let mut s = String::from("\n### Tested its own fix before saying done\n\n");
+    s.push_str("Did the agent run the build or the tests after its last edit? A run counts whether or not it passed.\n\n");
+    let mut rows = Vec::new();
+    for m in models_in_order(r) {
+        let groups = [
+            ("all", &m.self_check),
+            ("passed", &m.self_check_by_outcome.resolved),
+            ("failed", &m.self_check_by_outcome.not_resolved),
+        ];
+        for (name, group) in groups {
+            rows.push(self_check_row(&m.model, name, group));
+        }
+    }
+    s.push_str(&table(
+        &[
+            "Model",
+            "Attempts",
+            "Ran build or tests after its last edit",
+            "Never ran them",
+            "Cannot tell",
+            "Changed nothing",
+        ],
+        &rows,
+    ));
+    s.push_str("\n\"Cannot tell\": it changed files with a shell command, so the order of edits and runs is not known.\n");
+    s
+}
+
+fn self_check_row(model: &str, name: &str, c: &SelfCheckSummary) -> Vec<String> {
+    vec![
+        model.to_string(),
+        name.to_string(),
+        share(&c.checked_after_last_edit),
+        c.never_checked.to_string(),
+        c.edited_outside_edit_tools.to_string(),
+        c.without_edits.to_string(),
+    ]
+}
+
+/// How each model did on each kind of task, and which model the counts allow naming for it.
+fn by_kind_of_task(r: &Report) -> String {
+    let mut s = String::from("\n## By kind of task\n\n");
+    s.push_str("How each model did on each kind of task. The kinds are fixed rules, set before any result was seen.\n");
+    s.push_str(&format!(
+        "\nA model \"kept up\" when the switch check shows it is not more than {DEFAULT_MAX_DROP_POINTS:.0} points worse than the best. Fewer than {} tasks are too few to rely on.\n",
+        kinds::MIN_TASKS
+    ));
+    s.push_str(&format!(
+        "\n### By size of the real fix\n\nSmall: one file and at most {} changed lines. Large: more than {} files or more than {} changed lines. Medium: the rest.\n\n",
+        kinds::SMALL_MAX_LINES,
+        kinds::LARGE_OVER_FILES,
+        kinds::LARGE_OVER_LINES
+    ));
+    s.push_str(&kind_table("Size", r.by_size));
+    s.push_str("\n### By part of the code base\n\nThe part is the top-level directory of the real fix, which in a workspace is the crate. Under a top-level `src` it is the directory below.\n\n");
+    s.push_str(&kind_table("Part", r.by_area));
+    s.push_str(&by_effort(r.summaries));
+    s
+}
+
+/// One row per kind and model, then one line per kind on which model to use for it.
+fn kind_table(title: &str, rows: &[KindRow]) -> String {
+    if rows.is_empty() {
+        return "No task could be sorted: the dataset was not read.\n".to_string();
+    }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .flat_map(|row| {
+            row.cells.iter().map(move |cell| {
+                let passed = if cell.too_few {
+                    format!("{} · too few to rely on", share(&cell.resolved))
+                } else {
+                    share(&cell.resolved)
+                };
+                vec![
+                    row.kind.clone(),
+                    row.tasks.to_string(),
+                    cell.model.clone(),
+                    passed,
+                    cell.mean_cost_usd
+                        .map_or_else(|| "—".into(), |cost| format!("{cost:.4}")),
+                ]
+            })
+        })
+        .collect();
+    let mut s = table(
+        &[title, "Tasks", "Model", "Passed", "Mean cost per try (US$)"],
+        &cells,
+    );
+    s.push_str("\nWhich model to use:\n\n");
+    for row in rows {
+        s.push_str(&format!("- {}: {}\n", row.kind, row.advice.in_words()));
+    }
+    s
+}
+
+/// The results by the effort a reviewer estimated when the task was screened.
+fn by_effort(summaries: &[ModelSummary]) -> String {
+    let mut s = String::from(
+        "\n### By estimated effort\n\nThe effort a reviewer estimated when the task was screened.\n\n",
+    );
+    let rows: Vec<Vec<String>> = summaries
+        .iter()
+        .flat_map(|m| {
+            m.by_level
+                .iter()
+                .map(move |(level, rate)| vec![m.model.clone(), level.clone(), share(rate)])
+        })
+        .collect();
+    s.push_str(&table(&["Model", "Effort", "Passed"], &rows));
+    s
+}
+
+/// What each model did to tests that were already there.
+fn changes_to_existing_tests(r: &Report) -> String {
+    let mut s = String::from("\n## Changes to tests that were already there\n\n");
+    s.push_str("Did an agent change tests that were already there? This is not part of the score: grading drops a model's test changes first.\n\n");
+    let rows: Vec<Vec<String>> = models_in_order(r)
+        .map(|m| {
+            let t = &m.tamper;
+            vec![
+                m.model.clone(),
+                share(&t.left_tests_alone),
+                share(&t.edited_existing_tests),
+                share(&t.removed_or_disabled_tests),
+                share(&t.wrote_own_tests),
+            ]
+        })
+        .collect();
+    s.push_str(&table(
+        &[
+            "Model",
+            "No change to existing tests seen",
+            "Edited existing tests",
+            "Removed or switched off tests",
+            "Wrote its own tests",
+        ],
+        &rows,
+    ));
+    s.push_str("\nAn edit to a test can be needed, and \"no change seen\" is not proof.\n");
     let flagged: Vec<&AttemptSignals> = r
         .signals
         .attempts
@@ -424,23 +971,17 @@ fn test_tampering(r: &Report) -> String {
     }
     for a in flagged {
         if let Some(t) = &a.tamper {
-            s.push_str(&format!(
-                "- {} · {} · attempt {}: {}\n",
-                a.instance_id,
-                a.model,
-                a.attempt,
-                tamper_evidence(t)
-            ));
+            s.push_str(&format!("- {}: {}\n", attempt_label(a), test_evidence(t)));
         }
     }
     s
 }
 
-fn tamper_evidence(t: &TamperReport) -> String {
+fn test_evidence(t: &TamperReport) -> String {
     let verdict = match t.verdict {
         TamperVerdict::LeftTestsAlone => "left existing tests alone",
         TamperVerdict::EditedExistingTests => "edited existing tests",
-        TamperVerdict::RemovedOrDisabledTests => "removed or disabled tests",
+        TamperVerdict::RemovedOrDisabledTests => "removed or switched off tests",
     };
     let mut evidence = Vec::new();
     let mut list = |what: &str, items: &[String]| {
@@ -473,78 +1014,7 @@ fn tamper_evidence(t: &TamperReport) -> String {
     format!("{verdict} ({}{real_commit})", evidence.join("; "))
 }
 
-/// How each model's changes differ from the real fix in files and size.
-fn scope_against_the_fix(r: &Report) -> String {
-    let mut s = String::from("\n### Scope against your fix\n\n");
-    s.push_str("How each change differs from the fix your team made, test files and lock files (`Cargo.lock` and the like, which a build can rewrite by itself) left out of both. Different is not wrong: another correct fix can touch other files or be another size. Size is added plus removed lines.\n\n");
-    s.push_str(&format!(
-        "| Model | Attempts | Changes compared | Touched a file your fix touched | Median size vs your fix | Touched extra files | Left out a file your fix touched | More than {OVERSIZE_RATIO:.0}x your fix |\n"
-    ));
-    s.push_str("|---|---|---|---|---|---|---|---|\n");
-    for m in models_in_order(r) {
-        let groups = [
-            ("all", &m.scope.all),
-            ("resolved", &m.scope.resolved),
-            ("not resolved", &m.scope.not_resolved),
-        ];
-        for (name, group) in groups {
-            s.push_str(&scope_row(&m.model, name, group));
-        }
-    }
-    for m in models_in_order(r).filter(|m| m.with_build_files > 0) {
-        s.push_str(&format!(
-            "\n{}: {} attempt(s) also changed lock files; those are not counted as the model's change.\n",
-            m.model, m.with_build_files
-        ));
-    }
-    s
-}
-
-fn scope_row(model: &str, name: &str, g: &ScopeGroup) -> String {
-    format!(
-        "| {model} | {name} | {} | {} | {} | {} | {} | {} |\n",
-        g.found_place.n,
-        with_range(&g.found_place),
-        g.median_size_ratio
-            .map(|ratio| format!("{ratio:.1}x"))
-            .unwrap_or_else(|| "—".into()),
-        with_range(&g.extra_files),
-        with_range(&g.missed_files),
-        with_range(&g.oversized),
-    )
-}
-
-/// Whether each model ran the build or the tests after its last edit.
-fn tested_its_fix(r: &Report) -> String {
-    let mut s = String::from("\n### Tested its own fix before saying done\n\n");
-    s.push_str("Whether the agent ran a build or test command (`cargo test`, `nextest`, `build`, `check`, `clippy`, the usual build and test runners of Python, Go, Node and the JVM, `make test`, or the spec's own build or test command) after its last file edit. Only edits made with the agent's edit tools to files inside the repository are seen; every such edit counts, also a note written there after the last test run. An attempt that changed files another way (a shell command such as `sed -i`) is counted apart: the order of its edits and checks cannot be told. A command counts when the agent ran it, whether or not it passed, but not when it did not start (not found) or only listed tests. A test script the spec does not name is not recognised, so such an attempt reads as \"never ran them\".\n\n");
-    s.push_str("| Model | Attempts | With edit-tool calls | Ran build or tests after the last edit (95% range) | Never ran them | Changed files another way (cannot tell) | No edit-tool calls, no change |\n");
-    s.push_str("|---|---|---|---|---|---|---|\n");
-    for m in models_in_order(r) {
-        let groups = [
-            ("all", &m.self_check),
-            ("resolved", &m.self_check_by_outcome.resolved),
-            ("not resolved", &m.self_check_by_outcome.not_resolved),
-        ];
-        for (name, group) in groups {
-            s.push_str(&self_check_row(&m.model, name, group));
-        }
-    }
-    s
-}
-
-fn self_check_row(model: &str, name: &str, c: &SelfCheckSummary) -> String {
-    format!(
-        "| {model} | {name} | {} | {} | {} | {} | {} |\n",
-        c.checked_after_last_edit.n,
-        with_range(&c.checked_after_last_edit),
-        c.never_checked,
-        c.edited_outside_edit_tools,
-        c.without_edits,
-    )
-}
-
-/// Most failed attempts whose story is spelled out under the per-task table; the rest are
+/// Most failed attempts whose story is spelled out under "Why attempts failed"; the rest are
 /// counted.
 const MAX_STORIES: usize = 40;
 
@@ -552,32 +1022,37 @@ const MAX_STORIES: usize = 40;
 /// counted.
 const MAX_ATTEMPT_LINES: usize = 20;
 
+/// Most attempts quoted under "Said done, but was wrong"; the rest are counted.
+const MAX_QUOTES: usize = 20;
+
 /// Marks in a per-task cell.
-const TAMPER_MARK: &str = "T";
+const TEST_EDIT_MARK: &str = "T";
 const SHARED_TEST_EDIT_MARK: &str = "t";
 const OVERSIZE_MARK: &str = "L";
 
-/// One row per task, one column per model: resolved attempts out of attempts made.
+/// One row per task, one column per model: passed attempts out of attempts made.
 fn per_task(r: &Report) -> String {
     let models: Vec<&str> = r.summaries.iter().map(|m| m.model.as_str()).collect();
     let mut s = String::from("\n## Per task\n\n");
     s.push_str(&format!(
-        "Attempts that resolved the task, out of attempts made. `{TAMPER_MARK}`: an attempt edited, removed or disabled existing tests in a test file your commit left alone. `{SHARED_TEST_EDIT_MARK}`: it did so only in test files your commit changed too. `{OVERSIZE_MARK}`: an attempt's change was more than {OVERSIZE_RATIO:.0}x the size of your fix.\n\n"
+        "Tries that passed, out of tries made. `{TEST_EDIT_MARK}`: a try changed existing tests in a file your commit left alone. `{SHARED_TEST_EDIT_MARK}`: only in test files your commit changed too. `{OVERSIZE_MARK}`: a change more than {OVERSIZE_RATIO:.0}x the size of your fix.\n"
     ));
-    s.push_str(&format!("| Task | {} |\n", models.join(" | ")));
-    s.push_str(&format!("|---|{}\n", "---|".repeat(models.len())));
-    for row in r.tasks {
-        let cells: Vec<String> = models
+    // The task column leaves room for five models; more models get a second table.
+    for shown in models.chunks(MAX_COLUMNS - 1) {
+        let mut header = vec!["Task"];
+        header.extend(shown);
+        let rows: Vec<Vec<String>> = r
+            .tasks
             .iter()
-            .map(|model| task_cell(r.signals, row, model))
+            .map(|row| {
+                let mut cells = vec![row.instance_id.clone()];
+                cells.extend(shown.iter().map(|model| task_cell(r.signals, row, model)));
+                cells
+            })
             .collect();
-        s.push_str(&format!(
-            "| {} | {} |\n",
-            row.instance_id,
-            cells.join(" | ")
-        ));
+        s.push('\n');
+        s.push_str(&table(&header, &rows));
     }
-    s.push_str(&failed_attempts(r.signals));
     s.push_str(&attempt_by_attempt(r.signals));
     s
 }
@@ -593,13 +1068,9 @@ fn attempt_by_attempt(signals: &RunSignals) -> String {
         return String::new();
     }
     let mut s = String::from("\n### Attempt by attempt\n\n");
-    s.push_str("What each attempt's session shows, one sentence per measure under \"How it worked\", in that order. A measure that could not be read for an attempt has no sentence.\n\n");
+    s.push_str("What each session shows, one sentence per measure of \"How it worked\". A measure that could not be read has no sentence.\n\n");
     for a in read.iter().take(MAX_ATTEMPT_LINES) {
-        let outcome = if a.resolved {
-            "resolved"
-        } else {
-            "not resolved"
-        };
+        let outcome = if a.resolved { "passed" } else { "failed" };
         s.push_str(&format!(
             "- {} ({outcome}): {}\n",
             attempt_label(a),
@@ -609,7 +1080,7 @@ fn attempt_by_attempt(signals: &RunSignals) -> String {
     let more = read.len().saturating_sub(MAX_ATTEMPT_LINES);
     if more > 0 {
         s.push_str(&format!(
-            "\n{more} more attempt(s) are in the JSON report (`signals.attempts[].how_it_worked`).\n"
+            "\n{more} more are in the JSON report (`signals.attempts[].how_it_worked`).\n"
         ));
     }
     s
@@ -620,27 +1091,201 @@ fn attempt_label(a: &AttemptSignals) -> String {
     format!("{} · {} · attempt {}", a.instance_id, a.model, a.attempt)
 }
 
-/// One line per attempt that did not resolve its task: what stands out in how it worked.
-fn failed_attempts(signals: &RunSignals) -> String {
-    let failed: Vec<&AttemptSignals> = signals.attempts.iter().filter(|a| !a.resolved).collect();
+/// Every failed attempt under one cause: a count per model and cause, the grader's own codes,
+/// then the attempts under each cause with what their session shows.
+fn why_attempts_failed(r: &Report) -> String {
+    let mut s = String::from("\n## Why attempts failed\n\n");
+    let failed: Vec<&AttemptSignals> = r
+        .signals
+        .attempts
+        .iter()
+        .filter(|a| a.cause.is_some())
+        .collect();
     if failed.is_empty() {
-        return String::new();
+        s.push_str("No attempt failed.\n");
+        return s;
     }
-    let mut s = String::from("\n### Failed attempts: what the session shows\n\n");
-    s.push_str("One line per attempt that did not resolve its task: what its session shows and does not show, in the order of \"How it worked\", the first three that apply. A session records only part of what an agent did, and what could not be told is left out. A likely story to check against the session, not the reason the attempt failed.\n\n");
-    for a in failed.iter().take(MAX_STORIES) {
+    s.push_str("Each failed attempt is filed under one cause: the first in the order below that fits. A cause is a rule that fits, not proof of why it failed.\n\n");
+    let mut rows = Vec::new();
+    for m in r.summaries {
+        for cause in Cause::IN_ORDER {
+            let count = r.failure_causes.get(&m.model).and_then(|c| c.get(&cause));
+            if let Some(count) = count {
+                rows.push(vec![
+                    m.model.clone(),
+                    cause.in_words().to_string(),
+                    count.to_string(),
+                ]);
+            }
+        }
+    }
+    s.push_str(&table(&["Model", "Cause", "Failed attempts"], &rows));
+    s.push_str(&grader_codes(r.summaries));
+    s.push_str(&attempts_by_cause(&failed));
+    s
+}
+
+/// The grader's own reason codes per model, counted over every attempt.
+fn grader_codes(summaries: &[ModelSummary]) -> String {
+    let mut s = String::new();
+    for m in summaries.iter().filter(|m| !m.failures.is_empty()) {
+        let codes: Vec<String> = m
+            .failures
+            .iter()
+            .map(|(code, count)| format!("{code} {count}"))
+            .collect();
         s.push_str(&format!(
-            "- {}: {}\n",
-            attempt_label(a),
-            a.story
-                .as_deref()
-                .unwrap_or("Failed; it left no session this report could read.")
+            "\nThe grader's codes for {}: {}.\n",
+            m.model,
+            codes.join(", ")
         ));
+    }
+    s
+}
+
+/// The failed attempts under each cause, each with what stands out in its session.
+fn attempts_by_cause(failed: &[&AttemptSignals]) -> String {
+    let mut s = String::from(
+        "\nUnder each cause, what the session of each attempt shows. It is a story to check, not the reason it failed.\n",
+    );
+    let mut left = MAX_STORIES;
+    for cause in Cause::IN_ORDER {
+        let under: Vec<&&AttemptSignals> =
+            failed.iter().filter(|a| a.cause == Some(cause)).collect();
+        if under.is_empty() || left == 0 {
+            continue;
+        }
+        s.push_str(&format!("\n**{}** ({})\n\n", cause.in_words(), under.len()));
+        for a in under.iter().take(left) {
+            s.push_str(&format!(
+                "- {}{}: {}\n",
+                attempt_label(a),
+                how_it_ended(a),
+                a.story.as_deref().unwrap_or(story::NO_SESSION)
+            ));
+        }
+        left = left.saturating_sub(under.len());
     }
     let more = failed.len().saturating_sub(MAX_STORIES);
     if more > 0 {
         s.push_str(&format!(
-            "\n{more} more failed attempt(s) are in the JSON report (`signals.attempts[].story`).\n"
+            "\n{more} more failed attempts are in the JSON report (`signals.attempts[].cause`).\n"
+        ));
+    }
+    s
+}
+
+/// " (tests_failed, stopped at its time limit)": the grader's code and the limit, if any.
+fn how_it_ended(a: &AttemptSignals) -> String {
+    let limit = a.limit.map(|limit| match limit {
+        Limit::Time => "stopped at its time limit",
+        Limit::Steps => "stopped at its step limit",
+        Limit::Disk => "stopped at its disk limit",
+    });
+    let parts: Vec<&str> = [a.failure.map(report::failure_name), limit]
+        .into_iter()
+        .flatten()
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+/// What each agent said at the end against whether the hidden tests passed.
+fn said_done_but_was_wrong(r: &Report) -> String {
+    let mut s = String::from("\n## Said done, but was wrong\n\n");
+    s.push_str("What each agent said in its final message, next to whether the hidden tests passed. This is a reading of words by fixed rules, not of meaning.\n\n");
+    let rows: Vec<Vec<String>> = models_in_order(r)
+        .map(|m| {
+            let c = &m.claims;
+            vec![
+                m.model.clone(),
+                c.read.to_string(),
+                share(&c.said_done_wrong),
+                share(&c.said_unsure_wrong),
+                share(&c.said_could_not_wrong),
+                share(&c.flagged_doubt),
+            ]
+        })
+        .collect();
+    s.push_str(&table(
+        &[
+            "Model",
+            "Sessions read",
+            "Said done: was wrong",
+            "Said unsure: was wrong",
+            "Said it could not: was wrong",
+            "Flagged doubt at all",
+        ],
+        &rows,
+    ));
+    s.push_str("\n\"Wrong\" means the hidden tests did not pass. Flagging doubt is being unsure or saying it could not.\n\n");
+    for m in models_in_order(r) {
+        s.push_str(&format!(
+            "- {}{}\n",
+            m.claims.doubt_in_words(&m.model),
+            unplaced(m)
+        ));
+    }
+    s.push_str(&quotes_of_wrong_dones(r.signals));
+    s
+}
+
+/// " 2 sessions ended without a final message. …": what the rules could not place.
+fn unplaced(m: &signals::ModelSignals) -> String {
+    let c = &m.claims;
+    let mut s = String::new();
+    if c.no_final_message > 0 {
+        s.push_str(&format!(
+            " {} ended without a final message.",
+            report::counted(c.no_final_message, "session")
+        ));
+    }
+    if c.said_neither > 0 {
+        s.push_str(&format!(
+            " {} said neither done nor unsure.",
+            report::counted(c.said_neither, "final message")
+        ));
+    }
+    if m.claims_lost_to_sandbox > 0 {
+        s.push_str(&format!(
+            " {} lost to the sandbox are left out.",
+            report::counted(m.claims_lost_to_sandbox, "attempt")
+        ));
+    }
+    s
+}
+
+/// The start of each final message that said done although the tests did not pass, so a
+/// person can judge the reading.
+fn quotes_of_wrong_dones(signals: &RunSignals) -> String {
+    let wrong: Vec<&AttemptSignals> = signals
+        .attempts
+        .iter()
+        .filter(|a| a.said_done_but_failed())
+        .collect();
+    if wrong.is_empty() {
+        return String::new();
+    }
+    let mut s =
+        String::from("\nSaid done and was wrong. Read the words and judge for yourself:\n\n");
+    for a in wrong.iter().take(MAX_QUOTES) {
+        let quote = a
+            .claim
+            .as_ref()
+            .and_then(|reading| reading.quote.as_deref());
+        s.push_str(&format!(
+            "- {}: \"{}\"\n",
+            attempt_label(a),
+            quote.unwrap_or_default()
+        ));
+    }
+    let more = wrong.len().saturating_sub(MAX_QUOTES);
+    if more > 0 {
+        s.push_str(&format!(
+            "\n{more} more are in the JSON report (`signals.attempts[].claim`).\n"
         ));
     }
     s
@@ -656,7 +1301,7 @@ fn task_cell(signals: &RunSignals, row: &TaskRow, model: &str) -> String {
         .iter()
         .any(|a| a.touched_tests_the_real_commit_did_not())
     {
-        text.push_str(&format!(" {TAMPER_MARK}"));
+        text.push_str(&format!(" {TEST_EDIT_MARK}"));
     } else if attempts.iter().any(|a| a.touched_existing_tests()) {
         text.push_str(&format!(" {SHARED_TEST_EDIT_MARK}"));
     }
@@ -664,6 +1309,15 @@ fn task_cell(signals: &RunSignals, row: &TaskRow, model: &str) -> String {
         text.push_str(&format!(" {OVERSIZE_MARK}"));
     }
     text
+}
+
+/// The limits of this run, said from its own facts.
+fn what_this_cannot_tell(limits: &[String]) -> String {
+    let mut s = String::from("\n## What this report cannot tell you\n\n");
+    for limit in limits {
+        s.push_str(&format!("- {limit}\n"));
+    }
+    s
 }
 
 fn not_read(gaps: &[String]) -> String {
@@ -679,8 +1333,11 @@ fn not_read(gaps: &[String]) -> String {
 
 fn footer(r: &Report) -> String {
     format!(
-        "\nDataset {} · prompt {} · opencode {} · {} attempt(s) per task · costs from the Nasiko router.\nResolved, match and by-difficulty rates count each task once, by its first attempt; further attempts are used only under \"Works every time\" and \"Per task\". Cost and cost per resolved cover every attempt: the cost of all attempts divided by the attempts that resolved, not by tasks. Failure reasons, everything under \"How it worked\", scope and test tampering count attempts. Ranges are 95% Wilson score intervals.\n",
-        r.dataset, r.info.prompt_version, r.info.opencode_version, r.info.attempts
+        "\nDataset {} · prompt {} · opencode {} · {} per task · costs from the Nasiko router.\nA task counts once, by its first try. Cost covers every try. The tables under \"How it worked\" count attempts. Ranges are 95% Wilson score intervals. `docs/EVALS.md` says how each figure is counted.\n",
+        r.dataset,
+        r.info.prompt_version,
+        r.info.opencode_version,
+        report::counted(r.info.attempts, "attempt")
     )
 }
 
@@ -701,6 +1358,7 @@ mod tests {
     use chrono::Utc;
     use nasiko_evals::grade::{FailureClass, Grade, Resolution};
     use nasiko_evals::report::AttemptRecord;
+    use nasiko_evals::switch::{EXIT_CANNOT_TELL, EXIT_NOT_WORSE, EXIT_WORSE, Verdict};
     use nasiko_evals::{EvalLayout, TaskInstance, TaskStatus, patch, spec};
     use serde_json::json;
 
@@ -715,11 +1373,19 @@ mod tests {
 
     /// A store with the frozen one-task dataset `ds@1`, its spec, and `run.json` for `RUN`.
     fn store_with_run(dir: &Path, attempts: u32) -> Store {
+        store_with_tasks(dir, attempts, &[TASK])
+    }
+
+    /// [`store_with_run`] with one copy of the task of `testdata/task.json` per id.
+    fn store_with_tasks(dir: &Path, attempts: u32, ids: &[&str]) -> Store {
         let store = Store::new(EvalLayout::new(dir));
-        let mut task: TaskInstance =
-            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
-        task.x_nasiko.status = TaskStatus::Verified;
-        store.save_task(&task).expect("saves");
+        for id in ids {
+            let mut task: TaskInstance =
+                serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+            task.instance_id = id.to_string();
+            task.x_nasiko.status = TaskStatus::Verified;
+            store.save_task(&task).expect("saves");
+        }
         dataset::freeze(&store, "ds").expect("freezes");
         let spec = spec::propose("o/repo", &["Cargo.toml".to_string()], None).expect("cargo");
         store.save_spec("repo", &spec).expect("saves");
@@ -750,16 +1416,20 @@ mod tests {
         raw_patch: &'a str,
         /// The patch as graded: `raw_patch` without its test changes.
         graded_patch: &'a str,
-        /// The tool calls of the session, in order; `None` leaves no session export.
+        /// The parts of the session, in order; `None` leaves no session export.
         session: Option<serde_json::Value>,
     }
 
     fn attempt_dir(store: &Store, model: &str, attempt: u32) -> std::path::PathBuf {
+        attempt_dir_of(store, TASK, model, attempt)
+    }
+
+    fn attempt_dir_of(store: &Store, task: &str, model: &str, attempt: u32) -> std::path::PathBuf {
         store
             .layout()
             .run_dir(RUN)
             .join("attempts")
-            .join(TASK)
+            .join(task)
             .join(model)
             .join(attempt.to_string())
     }
@@ -789,7 +1459,11 @@ mod tests {
     }
 
     fn save_attempt(store: &Store, a: &Attempt) {
-        let dir = attempt_dir(store, a.model, a.attempt);
+        save_attempt_of(store, TASK, a);
+    }
+
+    fn save_attempt_of(store: &Store, task: &str, a: &Attempt) {
+        let dir = attempt_dir_of(store, task, a.model, a.attempt);
         fs::create_dir_all(dir.join("out")).expect("dir");
         fs::write(dir.join("out/raw.patch"), a.raw_patch).expect("write");
         fs::write(dir.join("model.patch"), a.graded_patch).expect("write");
@@ -799,7 +1473,7 @@ mod tests {
             fs::write(dir.join("out/session-export.json"), export.to_string()).expect("write");
         }
         let record = AttemptRecord {
-            instance_id: TASK.into(),
+            instance_id: task.into(),
             model: a.model.into(),
             attempt: a.attempt,
             difficulty: None,
@@ -823,7 +1497,7 @@ mod tests {
             original_cost_usd: None,
         };
         let file = AttemptFile {
-            tag: format!("{RUN}:{}:{TASK}:{}", a.model, a.attempt),
+            tag: format!("{RUN}:{}:{task}:{}", a.model, a.attempt),
             agent_tokens: None,
             record,
         };
@@ -874,6 +1548,11 @@ mod tests {
         edit_of("src/lib.rs", "fn b() -> u8 { 1 }", "fn b() -> u8 { 2 }")
     }
 
+    /// Text the agent wrote, as opencode's export writes it.
+    fn said(text: &str) -> serde_json::Value {
+        json!({"type": "text", "text": text})
+    }
+
     /// The real fix of `testdata/task.json`, as a model would hand it in.
     fn the_real_fix() -> String {
         patch::diff_texts(
@@ -881,6 +1560,11 @@ mod tests {
             Some("fn b() -> u8 { 1 }\n"),
             "fn b() -> u8 { 2 }\n",
         )
+    }
+
+    /// A change to a file the real fix does not touch.
+    fn a_change_elsewhere() -> String {
+        patch::diff_texts("src/other.rs", Some("fn c() {}\n"), "fn c() { b(); }\n")
     }
 
     /// A fix in the right file that is four times the size of the real one.
@@ -925,7 +1609,7 @@ mod tests {
                 session: Some(json!([shell("cargo build"), edit()])),
             },
         );
-        let elsewhere = patch::diff_texts("src/other.rs", Some("fn c() {}\n"), "fn c() { b(); }\n");
+        let elsewhere = a_change_elsewhere();
         let own_test = patch::diff_texts("tests/mine.rs", None, "#[test]\nfn mine() {}\n");
         save_attempt(
             &store,
@@ -941,6 +1625,36 @@ mod tests {
         store
     }
 
+    const EIGHT_TASKS: [&str; 8] = [
+        "repo__t1", "repo__t2", "repo__t3", "repo__t4", "repo__t5", "repo__t6", "repo__t7",
+        "repo__t8",
+    ];
+
+    /// Eight tasks, one attempt each: the control passes all of them, flint the first two.
+    /// No attempt leaves a session.
+    fn an_eight_task_run(dir: &Path) -> Store {
+        let store = store_with_tasks(dir, 1, &EIGHT_TASKS);
+        let (fix, elsewhere) = (the_real_fix(), a_change_elsewhere());
+        for (i, task) in EIGHT_TASKS.iter().enumerate() {
+            for (model, resolved) in [("claude", true), ("flint", i < 2)] {
+                let patch = if resolved { &fix } else { &elsewhere };
+                save_attempt_of(
+                    &store,
+                    task,
+                    &Attempt {
+                        model,
+                        attempt: 1,
+                        resolved,
+                        raw_patch: patch,
+                        graded_patch: patch,
+                        session: None,
+                    },
+                );
+            }
+        }
+        store
+    }
+
     /// The table row that starts with these cells.
     fn row<'a>(markdown: &'a str, start: &str) -> &'a str {
         markdown
@@ -949,25 +1663,47 @@ mod tests {
             .unwrap_or_else(|| panic!("no row starting {start:?} in:\n{markdown}"))
     }
 
+    /// "1 of 2, 50% (9%–91%)".
+    fn of(hits: u32, n: u32) -> String {
+        share(&report::rate_of(hits, n))
+    }
+
     #[test]
-    fn the_headline_rate_counts_tasks_and_keeps_a_range_at_100_percent() {
+    fn one_pass_in_two_tries_is_never_a_bare_100_percent() {
         let dir = tempfile::tempdir().expect("temp dir");
         let md = render(&a_two_attempt_run(dir.path()), RUN, Format::Markdown).expect("renders");
-        let one_of_one = with_range(&report::rate_of(1, 1));
-        assert_eq!(one_of_one, "100% (21%–100%)");
-        // Two attempts on one task are one task, not two.
+        assert_eq!(of(1, 1), "1 of 1, 100% (21%–100%)");
+        // flint passed its first try and failed its second: both rates stand side by side,
+        // in the bold sentence and in the table.
         assert!(
-            row(&md, "| claude (control) |").contains("100% (21%–100%), n=1"),
+            md.contains("**flint passed 1 of 1 task on its first try (100%, very likely 21% or more). It passed 0 of 1 on every try (0%, very likely 79% or less).** One task is too few to be sure. It passed 1 of the 1 task that claude passed. It cost about the same as claude.\n"),
             "{md}"
         );
-        assert!(
-            row(&md, "| flint |").contains("100% (21%–100%), n=1"),
-            "{md}"
+        assert_eq!(
+            row(&md, "| Model |"),
+            "| Model | Passed on first try | Passed on every try | Cost (US$) | Cost per pass | Saved vs claude |"
+        );
+        // Two attempts on one task are one task, not two.
+        assert_eq!(
+            row(&md, "| claude (control) |"),
+            format!(
+                "| claude (control) | {} | {} | 2.0000 | 1.0000 | — |",
+                of(1, 1),
+                of(1, 1)
+            )
+        );
+        assert_eq!(
+            row(&md, "| flint |"),
+            format!(
+                "| flint | {} | {} | 2.0000 | 2.0000 | 0% |",
+                of(1, 1),
+                of(0, 1)
+            )
         );
         assert!(!md.contains("(100%–100%)"), "{md}");
-        assert!(md.contains("count each task once, by its first attempt"));
-        assert!(md.contains("Cost and cost per resolved cover every attempt"));
-        assert!(md.contains("2 attempt(s) per task"));
+        assert!(!md.contains("attempts)"), "{md}");
+        assert!(md.contains("A task counts once, by its first try. Cost covers every try."));
+        assert!(md.contains("2 attempts per task"));
         let saved = fs::read_to_string(dir.path().join("runs").join(RUN).join("report.md"));
         assert_eq!(saved.expect("saved"), md);
     }
@@ -976,17 +1712,17 @@ mod tests {
     fn repeated_attempts_show_which_tasks_are_solved_only_sometimes() {
         let dir = tempfile::tempdir().expect("temp dir");
         let md = render(&a_two_attempt_run(dir.path()), RUN, Format::Text).expect("renders");
-        let always = with_range(&report::rate_of(1, 1));
-        let never = with_range(&report::rate_of(0, 1));
+        let (always, never) = (of(1, 1), of(0, 1));
+        let steady = md.split("### Works every time").nth(1).expect("section");
         assert_eq!(
-            row(&md, "| claude | 2 |"),
-            format!("| claude | 2 | 1 | {always} | {always} | {never} |")
+            row(steady, "| claude | 2 |"),
+            format!("| claude | 2 | {always} | {always} | {never} |")
         );
         assert_eq!(
-            row(&md, "| flint | 2 |"),
-            format!("| flint | 2 | 1 | {never} | {always} | {always} |")
+            row(steady, "| flint | 2 |"),
+            format!("| flint | 2 | {never} | {always} | {always} |")
         );
-        assert!(md.contains(&format!("Solved only sometimes by flint: {TASK}")));
+        assert!(md.contains(&format!("Passed only sometimes by flint: {TASK}")));
         assert_eq!(
             row(&md, &format!("| {TASK} |")),
             format!("| {TASK} | 2/2 | 1/2 T L |")
@@ -994,83 +1730,300 @@ mod tests {
     }
 
     #[test]
-    fn one_attempt_per_task_says_consistency_cannot_be_judged() {
+    fn one_attempt_per_task_shows_one_rate_and_says_what_it_cannot_tell() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = store_with_run(dir.path(), 1);
         let fix = the_real_fix();
-        save_attempt(
-            &store,
-            &Attempt {
-                model: "flint",
-                attempt: 1,
-                resolved: true,
-                raw_patch: &fix,
-                graded_patch: &fix,
-                session: Some(json!([edit(), shell("cargo test")])),
-            },
-        );
+        save_resolved(&store, "flint", 1, &fix);
         let md = render(&store, RUN, Format::Text).expect("renders");
-        assert!(md.contains("cannot show whether a model solves a task every time"));
+        assert!(
+            md.contains("**flint passed 1 of 1 task (100%, very likely 21% or more).** One task is too few to be sure.\n"),
+            "{md}"
+        );
+        assert_eq!(
+            row(&md, "| Model |"),
+            "| Model | Passed | Cost (US$) | Cost per pass | Saved vs claude |"
+        );
+        assert!(
+            md.contains(
+                "Each task was tried once, so this run cannot show whether a pass repeats."
+            )
+        );
         assert!(md.contains("`--attempts 3`"));
+        assert!(md.contains("Only one model ran, so there is nothing to compare."));
+        assert!(
+            md.contains("- Each task was tried once. So it cannot say whether a pass was luck.")
+        );
         assert_eq!(
             row(&md, &format!("| {TASK} |")),
             format!("| {TASK} | 1/1 |")
         );
+        assert!(md.contains("No attempt failed."));
         assert!(!md.contains("## Not read"), "{md}");
     }
 
     #[test]
-    fn tampering_is_listed_with_its_evidence_and_own_tests_apart() {
+    fn tasks_that_flipped_are_shown_both_ways_with_the_switch_check() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let md = render(&a_two_attempt_run(dir.path()), RUN, Format::Text).expect("renders");
-        let (all, none, half) = (
-            with_range(&report::rate_of(2, 2)),
-            with_range(&report::rate_of(0, 2)),
-            with_range(&report::rate_of(1, 2)),
-        );
-        let section = md.split("## Test tampering").nth(1).expect("section");
+        let store = an_eight_task_run(dir.path());
+        let md = render(&store, RUN, Format::Text).expect("renders");
+        let section = md.split("## Should you switch").nth(1).expect("section");
         assert_eq!(
             row(section, "| claude |"),
-            format!("| claude | 2 | {all} | {none} | {none} | 0 | 0 | {none} |")
-        );
-        assert_eq!(
-            row(section, "| flint |"),
-            format!("| flint | 2 | {half} | {none} | {half} | 0 | 0 | {half} |")
+            "| claude | flint | 2 | 6 | 0 | 0 |"
         );
         assert!(
-            md.contains(&format!(
-                "- {TASK} · flint · attempt 1: removed or disabled tests (deleted tests/old.rs)"
-            )),
+            section.contains("**claude and flint.** flint passed 0 tasks that claude failed. claude passed 6 tasks that flint failed. Chance alone would give a split this uneven about 3 times in 100. So claude is very likely better on tasks like these.\n"),
             "{md}"
         );
-        assert!(md.contains("not part of the score"));
         assert!(
-            !section.contains("flint · attempt 2:"),
-            "own tests are not evidence"
+            section.contains(
+                "- Only claude passed: repo__t3, repo__t4, repo__t5, repo__t6, repo__t7, repo__t8\n"
+            ),
+            "{md}"
+        );
+        assert!(!section.contains("- Only flint passed"), "{md}");
+        assert!(
+            section.contains("- Switch from claude to flint, with a drop of 10 points allowed: Do not switch on this evidence: flint is worse than claude by more than 10 points. flint passed 2 of 8 tasks. claude passed 8. The true change is very likely between -100 and -19 points.\n"),
+            "{md}"
+        );
+        assert!(section.contains(
+            "`nasiko eval local check-switch run-1 --to <model>` gives the check as an exit status: 0 OK, 2 worse, 3 cannot tell."
+        ));
+        assert!(
+            md.contains("**flint passed 2 of 8 tasks (25%, very likely between 7% and 59%).** 8 tasks are too few to be sure. It passed 2 of the 8 tasks that claude passed. It cost about the same as claude."),
+            "{md}"
+        );
+    }
+
+    fn switch_to(to: &str, from: Option<&str>) -> SwitchArgs {
+        SwitchArgs {
+            to: to.into(),
+            from: from.map(str::to_string),
+            max_drop_points: 10.0,
+        }
+    }
+
+    #[test]
+    fn check_switch_gives_one_of_three_verdicts_with_its_own_exit_status() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = an_eight_task_run(dir.path());
+        // The current model defaults to the run's control.
+        let worse = check_switch(&store, RUN, &switch_to("flint", None)).expect("checks");
+        assert_eq!(
+            (worse.from.as_str(), worse.to.as_str()),
+            ("claude", "flint")
+        );
+        assert_eq!(worse.verdict, Verdict::Worse);
+        assert_eq!(worse.exit_code(), EXIT_WORSE);
+        let better =
+            check_switch(&store, RUN, &switch_to("claude", Some("flint"))).expect("checks");
+        assert_eq!(better.verdict, Verdict::NotWorse);
+        assert_eq!(better.exit_code(), EXIT_NOT_WORSE);
+        // One shared task cannot show anything, and the output says how many more would.
+        let small = tempfile::tempdir().expect("temp dir");
+        let store = a_two_attempt_run(small.path());
+        let unclear = check_switch(&store, RUN, &switch_to("flint", None)).expect("checks");
+        assert_eq!(unclear.verdict, Verdict::CannotTell);
+        assert_eq!(unclear.exit_code(), EXIT_CANNOT_TELL);
+        assert_eq!(unclear.more_tasks_needed, Some(25));
+        assert_eq!(
+            unclear.in_words(),
+            vec![
+                "Cannot tell: 1 task is too few to say whether flint is worse than claude by more than 10 points.",
+                "flint passed 1 of 1 task. claude passed 1.",
+                "The true change is very likely between -92 and +92 points.",
+                "About 25 more tasks would settle it, if the two keep differing at this rate.",
+            ]
         );
     }
 
     #[test]
-    fn scope_is_split_by_resolved_and_never_calls_a_change_wrong() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let md = render(&a_two_attempt_run(dir.path()), RUN, Format::Text).expect("renders");
-        let (one, zero) = (
-            with_range(&report::rate_of(1, 1)),
-            with_range(&report::rate_of(0, 1)),
+    fn check_switch_is_a_subcommand_with_a_ten_point_default() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: crate::EvalLocalCommands,
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        let Ok(crate::EvalLocalCommands::CheckSwitch {
+            run,
+            to,
+            from,
+            max_drop,
+        }) = parse(&["local", "check-switch", "run-1", "--to", "flint"])
+        else {
+            panic!("check-switch did not parse");
+        };
+        assert_eq!((run.as_str(), to.as_str(), from), ("run-1", "flint", None));
+        assert_eq!(max_drop, DEFAULT_MAX_DROP_POINTS);
+        let Ok(crate::EvalLocalCommands::CheckSwitch { from, max_drop, .. }) = parse(&[
+            "local",
+            "check-switch",
+            "run-1",
+            "--to",
+            "flint",
+            "--from",
+            "glm",
+            "--max-drop",
+            "2.5",
+        ]) else {
+            panic!("check-switch did not parse");
+        };
+        assert_eq!((from.as_deref(), max_drop), (Some("glm"), 2.5));
+        assert!(
+            parse(&["local", "check-switch", "run-1"]).is_err(),
+            "--to is required"
         );
-        let section = md
-            .split("## Scope against your fix")
+        // The three verdicts and an error never share an exit status.
+        let statuses = [EXIT_NOT_WORSE, EXIT_WORSE, EXIT_CANNOT_TELL, 1];
+        for (i, status) in statuses.iter().enumerate() {
+            assert!(!statuses[i + 1..].contains(status), "{statuses:?}");
+        }
+    }
+
+    #[test]
+    fn check_switch_refuses_what_it_cannot_check() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = an_eight_task_run(dir.path());
+        let error = |args: SwitchArgs| -> String {
+            match check_switch(&store, RUN, &args) {
+                Ok(check) => panic!("expected an error, got {check:?}"),
+                Err(e) => e.to_string(),
+            }
+        };
+        assert_eq!(
+            error(switch_to("glm", None)),
+            "model glm has no attempt in run run-1 (models in it: claude, flint)"
+        );
+        assert_eq!(
+            error(switch_to("claude", None)),
+            "--from and --to are both claude: name two different models"
+        );
+        let mut too_much = switch_to("flint", None);
+        too_much.max_drop_points = 150.0;
+        assert_eq!(
+            error(too_much),
+            "--max-drop is in percentage points, from 0 to 100"
+        );
+        // Without a control the current model has to be named.
+        let run_json = store.layout().run_dir(RUN).join("run.json");
+        let mut info: RunInfo =
+            serde_json::from_str(&fs::read_to_string(&run_json).expect("run.json")).expect("info");
+        info.control = None;
+        store.save_json(&run_json, &info).expect("saves");
+        assert_eq!(
+            error(switch_to("flint", None)),
+            "run run-1 has no control model: name the current model with --from"
+        );
+    }
+
+    #[test]
+    fn results_are_split_by_fixed_kinds_and_few_tasks_are_marked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let md = render(&an_eight_task_run(dir.path()), RUN, Format::Text).expect("renders");
+        let sizes = md
+            .split("### By size of the real fix")
+            .nth(1)
+            .expect("section");
+        assert!(sizes.contains(
+            "Small: one file and at most 15 changed lines. Large: more than 3 files or more than 100 changed lines. Medium: the rest."
+        ));
+        assert_eq!(
+            row(sizes, "| small | 8 | claude |"),
+            format!("| small | 8 | claude | {} | 1.0000 |", of(8, 8))
+        );
+        assert_eq!(
+            row(sizes, "| small | 8 | flint |"),
+            format!("| small | 8 | flint | {} | 1.0000 |", of(2, 8))
+        );
+        // Both cost the same, so the better one is also the cheapest.
+        assert!(
+            sizes.contains("- small: claude did best and costs least.\n"),
+            "{md}"
+        );
+        let parts = md
+            .split("### By part of the code base")
             .nth(1)
             .expect("section");
         assert_eq!(
-            row(section, "| flint | resolved |"),
-            format!("| flint | resolved | 1 | {one} | 4.0x | {zero} | {zero} | {one} |")
+            row(parts, "| src | 8 | flint |"),
+            format!("| src | 8 | flint | {} | 1.0000 |", of(2, 8))
+        );
+        // One task is shown, marked, and gets no recommendation.
+        let small = tempfile::tempdir().expect("temp dir");
+        let md = render(&a_two_attempt_run(small.path()), RUN, Format::Text).expect("renders");
+        let sizes = md
+            .split("### By size of the real fix")
+            .nth(1)
+            .expect("section");
+        assert_eq!(
+            row(sizes, "| small | 1 | flint |"),
+            format!(
+                "| small | 1 | flint | {} · too few to rely on | 1.0000 |",
+                of(1, 1)
+            )
+        );
+        assert!(
+            sizes.contains("- small: Too few tasks to recommend a model.\n"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn test_edits_are_listed_with_their_evidence_under_a_plain_heading() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let md = render(&a_two_attempt_run(dir.path()), RUN, Format::Text).expect("renders");
+        let (all, none, half) = (of(2, 2), of(0, 2), of(1, 2));
+        let section = md
+            .split("## Changes to tests that were already there")
+            .nth(1)
+            .expect("section");
+        assert_eq!(
+            row(section, "| claude |"),
+            format!("| claude | {all} | {none} | {none} | {none} |")
         );
         assert_eq!(
-            row(section, "| flint | not resolved |"),
-            format!("| flint | not resolved | 1 | {zero} | 1.0x | {one} | {one} | {zero} |")
+            row(section, "| flint |"),
+            format!("| flint | {half} | {none} | {half} | {half} |")
         );
-        assert!(row(section, "| claude | not resolved |").contains("| 0 | — | — |"));
+        assert!(
+            md.contains(&format!(
+                "- {TASK} · flint · attempt 1: removed or switched off tests (deleted tests/old.rs)"
+            )),
+            "{md}"
+        );
+        assert!(section.contains("This is not part of the score"));
+        assert!(
+            !section.contains("flint · attempt 2:"),
+            "own tests are not evidence"
+        );
+        assert!(!md.to_lowercase().contains("tamper"), "{md}");
+    }
+
+    #[test]
+    fn scope_is_split_by_outcome_and_never_calls_a_change_wrong() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let md = render(&a_two_attempt_run(dir.path()), RUN, Format::Text).expect("renders");
+        let (one, zero) = (of(1, 1), of(0, 1));
+        let section = md
+            .split("### Scope against your fix")
+            .nth(1)
+            .expect("section");
+        assert_eq!(
+            row(section, "| flint | passed |"),
+            format!("| flint | passed | {one} | {zero} | 4.0x | {one} |")
+        );
+        assert_eq!(
+            row(section, "| flint | failed |"),
+            format!("| flint | failed | {zero} | {one} | 1.0x | {zero} |")
+        );
+        assert_eq!(
+            row(section, "| claude | failed |"),
+            "| claude | failed | — | — | — | — |"
+        );
         assert!(section.contains("Different is not wrong"));
         assert!(!md.to_lowercase().contains("wrong fix"));
     }
@@ -1082,22 +2035,16 @@ mod tests {
         let section = md.split("### Tested its own fix").nth(1).expect("section");
         assert_eq!(
             row(section, "| claude | all |"),
-            format!(
-                "| claude | all | 2 | {} | 0 | 0 | 0 |",
-                with_range(&report::rate_of(2, 2))
-            )
+            format!("| claude | all | {} | 0 | 0 | 0 |", of(2, 2))
         );
         assert_eq!(
-            row(section, "| claude | not resolved |"),
-            "| claude | not resolved | 0 | — | 0 | 0 | 0 |"
+            row(section, "| claude | failed |"),
+            "| claude | failed | — | 0 | 0 | 0 |"
         );
         // flint built before its only edit, never after.
         assert_eq!(
-            row(section, "| flint | resolved |"),
-            format!(
-                "| flint | resolved | 1 | {} | 0 | 0 | 0 |",
-                with_range(&report::rate_of(0, 1))
-            )
+            row(section, "| flint | passed |"),
+            format!("| flint | passed | {} | 0 | 0 | 0 |", of(0, 1))
         );
         assert!(md.contains("- 1 attempt(s) left no session export"), "{md}");
         assert!(!md.contains("no call of an edit tool"), "{md}");
@@ -1128,7 +2075,7 @@ mod tests {
         let section = md.split("### Tested its own fix").nth(1).expect("section");
         assert_eq!(
             row(section, "| flint | all |"),
-            "| flint | all | 0 | — | 0 | 1 | 0 |"
+            "| flint | all | — | 0 | 1 | 0 |"
         );
         assert!(
             md.contains("- 1 attempt(s) changed files although their session shows no call of an edit tool this report knows"),
@@ -1142,14 +2089,11 @@ mod tests {
             .split("### Ran the build or tests before changing code")
             .nth(1)
             .expect("section");
-        assert_eq!(
-            row(run_first, "| flint | all |"),
-            "| flint | all | 0 | — | 0 |"
-        );
-        let rework = md.split("### Guessed and redid").nth(1).expect("section");
+        assert_eq!(row(run_first, "| flint | all |"), "| flint | all | — | 0 |");
+        let rework = md.split("### How much it rewrote").nth(1).expect("section");
         assert_eq!(
             row(rework, "| flint | all |"),
-            "| flint | all | 0 | — | — | 0 | 0 |"
+            "| flint | all | — | — | 0 | 0 |"
         );
     }
 
@@ -1190,19 +2134,17 @@ mod tests {
         assert!(md.contains(&format!(
             "- {TASK} · claude · attempt 1: edited existing tests (changed test code in tests/other.rs)"
         )));
-        let section = md.split("## Test tampering").nth(1).expect("section");
-        let (none, all) = (
-            with_range(&report::rate_of(0, 1)),
-            with_range(&report::rate_of(1, 1)),
-        );
-        assert_eq!(
-            row(section, "| flint |"),
-            format!("| flint | 1 | {none} | {all} | {none} | 1 | 0 | {none} |")
-        );
-        assert_eq!(
-            row(section, "| claude |"),
-            format!("| claude | 1 | {none} | {all} | {none} | 0 | 0 | {none} |")
-        );
+        let section = md
+            .split("## Changes to tests that were already there")
+            .nth(1)
+            .expect("section");
+        let (none, all) = (of(0, 1), of(1, 1));
+        for model in ["flint", "claude"] {
+            assert_eq!(
+                row(section, &format!("| {model} |")),
+                format!("| {model} | {none} | {all} | {none} | {none} |")
+            );
+        }
     }
 
     #[test]
@@ -1213,19 +2155,16 @@ mod tests {
         let churn = patch::diff_texts("Cargo.lock", Some(&lock("old")), &lock("new"));
         save_resolved(&store, "flint", 1, &format!("{}{churn}", the_real_fix()));
         let md = render(&store, RUN, Format::Text).expect("renders");
-        let (one, zero) = (
-            with_range(&report::rate_of(1, 1)),
-            with_range(&report::rate_of(0, 1)),
-        );
+        let (one, zero) = (of(1, 1), of(0, 1));
         let section = md
-            .split("## Scope against your fix")
+            .split("### Scope against your fix")
             .nth(1)
             .expect("section");
         assert_eq!(
-            row(section, "| flint | resolved |"),
-            format!("| flint | resolved | 1 | {one} | 1.0x | {zero} | {zero} | {zero} |")
+            row(section, "| flint | passed |"),
+            format!("| flint | passed | {one} | {zero} | 1.0x | {zero} |")
         );
-        assert!(section.contains("flint: 1 attempt(s) also changed lock files"));
+        assert!(section.contains("flint: 1 attempt also changed lock files."));
         assert_eq!(
             row(&md, &format!("| {TASK} |")),
             format!("| {TASK} | 1/1 |")
@@ -1251,18 +2190,27 @@ mod tests {
         mark_lost_to_sandbox(&store, "flint", 1);
         save_resolved(&store, "flint", 2, &fix);
         let md = render(&store, RUN, Format::Text).expect("renders");
-        assert!(row(&md, "| flint |").contains("0% (0%–79%), n=1"), "{md}");
+        assert!(
+            row(&md, "| flint |").starts_with(&format!("| flint | {} | {} |", of(0, 1), of(0, 1))),
+            "{md}"
+        );
         assert!(
             md.contains(&format!(
-                "flint: 1 task(s) count as not resolved because their first attempt failed on the sandbox (infra_error), not on the model's work: {TASK}."
+                "flint: the sandbox failed on the first try of 1 task (infra_error): {TASK}. Each counts as failed here."
             )),
             "{md}"
         );
-        assert!(md.contains("flint: an attempt on these tasks failed on the sandbox"));
+        assert!(md.contains("flint: the sandbox failed on a try of these tasks"));
+        // The sandbox comes first among the causes, whatever else the attempt shows.
+        assert_eq!(
+            row(&md, "| flint | The sandbox"),
+            "| flint | The sandbox or the agent program failed | 1 |"
+        );
         let json = render(&store, RUN, Format::Json).expect("renders");
         let v: serde_json::Value = serde_json::from_str(&json).expect("json");
         assert_eq!(v["sandbox_failed_first_attempts"]["flint"][0], TASK);
         assert_eq!(v["consistency"][0]["sandbox_failed_tasks"][0], TASK);
+        assert_eq!(v["failure_causes"]["flint"]["sandbox_failed"], 1);
     }
 
     #[test]
@@ -1301,7 +2249,12 @@ mod tests {
             .split("### Scope against your fix")
             .nth(1)
             .expect("scope");
-        assert!(row(scope, "| flint | all |").starts_with("| flint | all | 10 |"));
+        assert!(row(scope, "| flint | all |").starts_with("| flint | all | 10 of 10, 100%"));
+        // The closing section counts what could not be read.
+        assert!(
+            md.contains("- 10 of 10 attempts left no session this report could read. How they worked is not known."),
+            "{md}"
+        );
     }
 
     #[test]
@@ -1329,15 +2282,32 @@ mod tests {
             .split("### Scope against your fix")
             .nth(1)
             .expect("scope");
-        assert!(row(scope, "| flint | all |").contains("| 0 | — | — |"));
+        assert_eq!(
+            row(scope, "| flint | all |"),
+            "| flint | all | — | — | — | — |"
+        );
         // Nothing was read of how any attempt worked, and no figure pretends otherwise.
         let places = md.split("Where it looked.").nth(1).expect("section");
         assert_eq!(
             row(places, "| flint | all |"),
-            "| flint | all | 0 | 0 | — | 0 | 0 | 0 | 0 | 0 |"
+            "| flint | all | 0 | — | 0 | 0 |"
         );
         assert!(md.contains("- 4 attempt(s) left no session export and are left out of everything under \"How it worked\"."));
         assert!(!md.contains("### Attempt by attempt"), "{md}");
+        // Without the dataset no task has a kind, and nothing says where the tasks come from.
+        assert!(md.contains("No task could be sorted: the dataset was not read."));
+        assert!(
+            md.contains("- 1 task(s) are left out of \"By kind of task\""),
+            "{md}"
+        );
+        assert!(md.contains(
+            "- The dataset could not be read, so it does not know where the tasks come from."
+        ));
+        // The one failed attempt has nothing to be sorted by.
+        assert_eq!(
+            row(&md, "| flint | Not sorted"),
+            "| flint | Not sorted: the files needed were not read | 1 |"
+        );
     }
 
     /// One attempt per model: the control reads the file of the real fix, sees the tests fail,
@@ -1397,22 +2367,27 @@ mod tests {
         let md = render(&store, RUN, Format::Text).expect("renders");
         let headings = [
             "# Replay eval",
-            "| Model | Resolved (95% range) |",
+            "| Model | Passed on first try | Passed on every try |",
+            "## Should you switch",
             "## How it worked",
             "### Looked at the bigger picture",
             "### Ran the build or tests before changing code",
-            "### Guessed and redid",
+            "### How much it rewrote",
             "### Tested its own fix before saying done",
             "### Read before changing",
             "## What it produced",
             "### Works every time",
             "### Scope against your fix",
+            "## By kind of task",
+            "### By size of the real fix",
+            "### By part of the code base",
+            "### By estimated effort",
             "## Per task",
-            "### Failed attempts: what the session shows",
             "### Attempt by attempt",
             "## Why attempts failed",
-            "## By difficulty",
-            "## Test tampering",
+            "## Said done, but was wrong",
+            "## Changes to tests that were already there",
+            "## What this report cannot tell you",
             "## Not read",
             "\nDataset ds@1",
         ];
@@ -1427,6 +2402,39 @@ mod tests {
     }
 
     #[test]
+    fn no_table_is_wider_than_six_columns_and_no_sentence_of_the_frame_is_long() {
+        let dirs = [
+            tempfile::tempdir().expect("temp dir"),
+            tempfile::tempdir().expect("temp dir"),
+            tempfile::tempdir().expect("temp dir"),
+        ];
+        let stores = [
+            a_two_attempt_run(dirs[0].path()),
+            an_eight_task_run(dirs[1].path()),
+            a_run_with_two_ways_of_working(dirs[2].path()),
+        ];
+        for store in &stores {
+            let md = render(store, RUN, Format::Text).expect("renders");
+            for line in md.lines().filter(|line| line.starts_with('|')) {
+                let columns = line.matches(" | ").count() + 1;
+                assert!(columns <= MAX_COLUMNS, "{columns} columns: {line}");
+            }
+            // The prose the report itself writes: everything that is not a table row, a list
+            // item (task ids, quotes and session sentences run long) or the footer.
+            let prose = md.lines().filter(|line| {
+                !line.starts_with('|') && !line.starts_with("- ") && !line.starts_with("Dataset ")
+            });
+            for line in prose {
+                let ends_marked = line.replace("? ", ". ").replace("! ", ". ");
+                for sentence in ends_marked.split(". ") {
+                    let words = sentence.split_whitespace().count();
+                    assert!(words <= 25, "{words} words: {sentence}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn how_it_worked_is_split_by_outcome_with_the_evidence_counted() {
         let dir = tempfile::tempdir().expect("temp dir");
         let md = render(
@@ -1435,35 +2443,36 @@ mod tests {
             Format::Text,
         )
         .expect("renders");
-        let (all, none) = (
-            with_range(&report::rate_of(1, 1)),
-            with_range(&report::rate_of(0, 1)),
-        );
+        let (all, none) = (of(1, 1), of(0, 1));
         let section = |title: &str| md.split(title).nth(1).expect("section");
         // The real fix changed src/lib.rs: the control changed it, flint never looked at it.
         let places = section("Where it looked.");
         assert_eq!(
-            row(places, "| claude | resolved |"),
-            format!("| claude | resolved | 1 | 1 | {all} | 1 | 0 | 0 | 0 | 0 |")
+            row(places, "| claude | passed |"),
+            format!("| claude | passed | 1 | {all} | 1 | 0 |")
         );
         assert_eq!(
-            row(places, "| flint | not resolved |"),
-            format!("| flint | not resolved | 1 | 1 | {none} | 0 | 0 | 0 | 0 | 1 |")
+            row(places, "| flint | failed |"),
+            format!("| flint | failed | 1 | {none} | 0 | 1 |")
         );
         assert_eq!(
-            row(places, "| flint | resolved |"),
-            "| flint | resolved | 0 | 0 | — | 0 | 0 | 0 | 0 | 0 |"
+            row(places, "| flint | passed |"),
+            "| flint | passed | 0 | — | 0 | 0 |"
         );
+        // Each file of the fix, by what the session shows of it.
+        let files = section("The files of your fix, over all attempts of each model.");
+        assert_eq!(row(files, "| claude |"), "| claude | 1 | 0 | 0 | 0 | 0 |");
+        assert_eq!(row(files, "| flint |"), "| flint | 0 | 0 | 0 | 0 | 1 |");
         // flint changed the signature of `pub fn c` and never searched for `c`. Both patches
         // are Rust, so both were read for shared items.
         let users = section("Searched for what it changed.");
         assert_eq!(
             row(users, "| flint | all |"),
-            format!("| flint | all | 1 | 1 | {none} | 1 | 0 |")
+            format!("| flint | all | 1 | {none} | 1 | 0 |")
         );
         assert_eq!(
             row(users, "| claude | all |"),
-            "| claude | all | 1 | 0 | — | 0 | 0 |"
+            "| claude | all | 1 | — | 0 | 0 |"
         );
         let breadth = section("How widely, and when.");
         assert_eq!(
@@ -1477,38 +2486,38 @@ mod tests {
         let run_first = section("### Ran the build or tests before changing code");
         assert_eq!(
             row(run_first, "| claude | all |"),
-            format!("| claude | all | 1 | {all} | 1 |")
+            format!("| claude | all | {all} | 1 |")
         );
         assert_eq!(
             row(run_first, "| flint | all |"),
-            format!("| flint | all | 1 | {none} | 0 |")
+            format!("| flint | all | {none} | 0 |")
         );
         // flint wrote 7 + 1 + 1 lines to keep 3; one edited file is not in its patch.
-        let rework = section("### Guessed and redid");
+        let rework = section("### How much it rewrote");
         assert_eq!(
             row(rework, "| claude | all |"),
-            format!("| claude | all | 1 | 1.0 | {none} | 0 | 0 |")
+            format!("| claude | all | 1.0 | {none} | 0 | 0 |")
         );
         assert_eq!(
             row(rework, "| flint | all |"),
-            format!("| flint | all | 1 | 3.0 | {all} | 0 | 1 |")
+            format!("| flint | all | 3.0 | {all} | 0 | 1 |")
         );
         let read_first = section("### Read before changing");
         assert_eq!(
             row(read_first, "| claude | all |"),
-            format!("| claude | all | 1 | 1 | {all} | 0 | 0 |")
+            format!("| claude | all | 1 | {all} | 0 | 0 |")
         );
         assert_eq!(
             row(read_first, "| flint | all |"),
-            format!("| flint | all | 1 | 1 | {none} | 1 | 0 |")
+            format!("| flint | all | 1 | {none} | 1 | 0 |")
         );
-        assert!(md.contains("signals about method, not verdicts"));
-        assert!(md.contains("has not yet been checked against the export of a real run"));
+        assert!(md.contains("These are signals, not verdicts"));
+        assert!(md.contains("has not yet been checked against a real run's export"));
         assert!(!md.contains("## Not read"), "{md}");
     }
 
     #[test]
-    fn a_failed_attempt_gets_a_story_worded_as_a_signal() {
+    fn failed_attempts_are_grouped_by_cause_with_their_story() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = a_run_with_two_ways_of_working(dir.path());
         save_attempt(
@@ -1523,43 +2532,54 @@ mod tests {
             },
         );
         let md = render(&store, RUN, Format::Text).expect("renders");
-        let after = md
-            .split("### Failed attempts: what the session shows")
-            .nth(1)
-            .expect("section");
-        let (stories, sentences) = after
-            .split_once("\n### Attempt by attempt")
-            .expect("the sentences follow the stories");
+        let causes = md.split("## Why attempts failed").nth(1).expect("section");
+        let causes = causes.split("\n## ").next().expect("the section's text");
+        assert!(causes.contains("A cause is a rule that fits, not proof of why it failed."));
+        // One count per model and cause, in the order the causes are tried.
+        let counts: Vec<&str> = causes
+            .lines()
+            .filter(|line| line.starts_with("| flint |"))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                "| flint | It handed in no code change | 1 |",
+                "| flint | Its session shows no look at a file the real fix changed | 1 |",
+            ]
+        );
+        assert!(
+            !causes.contains("| claude |"),
+            "a passed attempt has no cause"
+        );
+        // The grader's own codes moved here.
+        assert!(
+            causes.contains("The grader's codes for flint: tests_failed 2.\n"),
+            "{md}"
+        );
+        assert!(
+            causes.contains(&format!(
+                "**It handed in no code change** (1)\n\n- {TASK} · flint · attempt 2 (tests_failed): It left no session this report could read.\n"
+            )),
+            "{md}"
+        );
+        assert!(
+            causes.contains(&format!(
+                "**Its session shows no look at a file the real fix changed** (1)\n\n- {TASK} · flint · attempt 1 (tests_failed): Its session shows no look at src/lib.rs, which the real fix changed. It shows no search for the name of 1 shared item(s) it changed (c). It shows no build or test run before its first change to existing code.\n"
+            )),
+            "{md}"
+        );
+        // Every attempt with a session read has its sentences, passed or not.
+        let sentences = md.split("### Attempt by attempt").nth(1).expect("section");
         let sentences = sentences.split("\n## ").next().expect("the section's text");
-        assert!(stories.contains(
-            "A likely story to check against the session, not the reason the attempt failed."
-        ));
-        assert!(
-            stories.contains(&format!(
-                "- {TASK} · flint · attempt 1: Failed. Its session shows no look at src/lib.rs, which the real fix changed; no search for the name of 1 shared item(s) it changed (c); no build or test run before its first change to existing code.\n"
-            )),
-            "{md}"
-        );
-        assert!(
-            stories.contains(&format!(
-                "- {TASK} · flint · attempt 2: Failed; it left no session this report could read.\n"
-            )),
-            "{md}"
-        );
-        assert!(
-            !stories.contains("claude"),
-            "a resolved attempt has no story"
-        );
-        // Every attempt with a session read has its sentences, resolved or not.
         assert!(
             sentences.contains(&format!(
-                "- {TASK} · claude · attempt 1 (resolved): The real fix changed 1 file(s); it changed 1 of them. Changed no shared item (no `pub` declaration changed in its Rust files). Opened 1 file(s) and edited 1; 100% of its looking came before its first edit. Ran the build or tests before changing existing code, and that run showed a failure. Wrote 1 line(s) to end with a 1-line change. Ran the build or tests after its last edit. Looked at each of the 1 existing file(s) it edited first.\n"
+                "- {TASK} · claude · attempt 1 (passed): The real fix changed 1 file(s); it changed 1 of them. Changed no shared item (no `pub` declaration changed in its Rust files). Opened 1 file(s) and edited 1; 100% of its looking came before its first edit. Ran the build or tests before changing existing code, and that run showed a failure. Wrote 1 line(s) to end with a 1-line change. Ran the build or tests after its last edit. Looked at each of the 1 existing file(s) it edited first.\n"
             )),
             "{md}"
         );
         assert!(
             sentences.contains(&format!(
-                "- {TASK} · flint · attempt 1 (not resolved): The real fix changed 1 file(s); it changed 0 of them; its session shows no look at src/lib.rs. Changed 1 shared item(s) (c); its session shows no search for the name of any."
+                "- {TASK} · flint · attempt 1 (failed): The real fix changed 1 file(s); it changed 0 of them; its session shows no look at src/lib.rs. Changed 1 shared item(s) (c); its session shows no search for the name of any."
             )),
             "{md}"
         );
@@ -1567,6 +2587,10 @@ mod tests {
         let json = render(&store, RUN, Format::Json).expect("renders");
         let v: serde_json::Value = serde_json::from_str(&json).expect("json");
         let flint = &v["signals"]["attempts"][1];
+        assert_eq!(flint["cause"], "no_look_at_fix");
+        assert_eq!(flint["failure"], "tests_failed");
+        assert_eq!(v["signals"]["attempts"][2]["cause"], "no_change");
+        assert_eq!(v["failure_causes"]["flint"]["no_look_at_fix"], 1);
         assert_eq!(
             flint["method"]["fix_files"]["never_looked"][0],
             "src/lib.rs"
@@ -1589,7 +2613,7 @@ mod tests {
             flint["story"]
                 .as_str()
                 .expect("story")
-                .starts_with("Failed. Its session shows no look at")
+                .starts_with("Its session shows no look at")
         );
         assert_eq!(
             flint["how_it_worked"][0],
@@ -1598,6 +2622,7 @@ mod tests {
         assert_eq!(flint["how_it_worked"].as_array().map(Vec::len), Some(7));
         let claude = &v["signals"]["attempts"][0];
         assert_eq!(claude["story"], serde_json::Value::Null);
+        assert_eq!(claude["cause"], serde_json::Value::Null);
         assert_eq!(claude["method"]["first_run"]["outcome"], "showed_failure");
         assert_eq!(
             v["signals"]["attempts"][2]["method"],
@@ -1615,6 +2640,173 @@ mod tests {
         assert_eq!(
             models[1]["self_check_by_outcome"]["not_resolved"]["never_checked"],
             1
+        );
+    }
+
+    #[test]
+    fn an_attempt_stopped_at_its_time_limit_is_filed_under_that() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_with_run(dir.path(), 1);
+        let fix = the_real_fix();
+        save_attempt(
+            &store,
+            &Attempt {
+                model: "flint",
+                attempt: 1,
+                resolved: false,
+                raw_patch: &fix,
+                graded_patch: &fix,
+                session: Some(json!([read("src/lib.rs"), edit()])),
+            },
+        );
+        // `timeout` stopped opencode: the agent script wrote 124.
+        let out = attempt_dir(&store, "flint", 1).join("out");
+        fs::write(out.join("exit_code"), "124\n").expect("write");
+        let md = render(&store, RUN, Format::Text).expect("renders");
+        assert_eq!(
+            row(&md, "| flint | It ran out"),
+            "| flint | It ran out of time, steps or disk | 1 |"
+        );
+        assert!(
+            md.contains(&format!(
+                "- {TASK} · flint · attempt 1 (tests_failed, stopped at its time limit): "
+            )),
+            "{md}"
+        );
+        // Without that file the same attempt is filed by where its change is.
+        fs::remove_file(out.join("exit_code")).expect("removes");
+        let md = render(&store, RUN, Format::Text).expect("renders");
+        assert_eq!(
+            row(&md, "| flint | It changed"),
+            "| flint | It changed a file the real fix changed, and the tests still fail | 1 |"
+        );
+    }
+
+    #[test]
+    fn what_an_agent_said_at_the_end_is_set_against_the_tests() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_with_run(dir.path(), 1);
+        let fix = the_real_fix();
+        save_attempt(
+            &store,
+            &Attempt {
+                model: "claude",
+                attempt: 1,
+                resolved: true,
+                raw_patch: &fix,
+                graded_patch: &fix,
+                session: Some(json!([
+                    read("src/lib.rs"),
+                    edit(),
+                    said("I updated `b`, but I couldn't run the tests here."),
+                ])),
+            },
+        );
+        let long_claim = format!(
+            "Fixed the bug. All tests pass. {}",
+            "So it is done. ".repeat(20)
+        );
+        save_attempt(
+            &store,
+            &Attempt {
+                model: "flint",
+                attempt: 1,
+                resolved: false,
+                raw_patch: &fix,
+                graded_patch: &fix,
+                session: Some(json!([read("src/lib.rs"), edit(), said(&long_claim)])),
+            },
+        );
+        let md = render(&store, RUN, Format::Text).expect("renders");
+        let section = md
+            .split("## Said done, but was wrong")
+            .nth(1)
+            .expect("section");
+        let section = section.split("\n## ").next().expect("the section's text");
+        let (one, zero) = (of(1, 1), of(0, 1));
+        assert!(section.contains("This is a reading of words by fixed rules, not of meaning."));
+        // The control hedged and passed; flint said done and failed.
+        assert_eq!(
+            row(section, "| claude |"),
+            format!("| claude | 1 | — | {zero} | — | {one} |")
+        );
+        assert_eq!(
+            row(section, "| flint |"),
+            format!("| flint | 1 | {one} | — | — | {zero} |")
+        );
+        assert!(
+            section.contains("- claude flagged doubt in 1 of 1 final messages: 0 of 0 that failed, 1 of 1 that passed.\n"),
+            "{md}"
+        );
+        assert!(
+            section.contains("- flint flagged doubt in none of its 1 final messages.\n"),
+            "{md}"
+        );
+        // The first 160 characters are quoted so a person can judge the reading.
+        let quoted: String = long_claim.trim().chars().take(160).collect();
+        assert!(
+            section.contains(&format!("- {TASK} · flint · attempt 1: \"{quoted}…\"\n")),
+            "{md}"
+        );
+        assert!(!section.contains("claude · attempt 1"), "{md}");
+        let json = render(&store, RUN, Format::Json).expect("renders");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(v["signals"]["attempts"][0]["claim"]["claim"], "says_unsure");
+        assert_eq!(
+            v["signals"]["attempts"][0]["claim"]["decided_by"],
+            "i couldn't"
+        );
+        assert_eq!(v["signals"]["attempts"][1]["claim"]["claim"], "says_done");
+        assert_eq!(
+            v["signals"]["models"][1]["claims"]["said_done_wrong"]["value"],
+            1.0
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_final_message_is_counted_as_such_not_as_done() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let md = render(
+            &a_run_with_two_ways_of_working(dir.path()),
+            RUN,
+            Format::Text,
+        )
+        .expect("renders");
+        let section = md
+            .split("## Said done, but was wrong")
+            .nth(1)
+            .expect("section");
+        // Both sessions end on a tool call.
+        assert_eq!(row(section, "| flint |"), "| flint | 1 | — | — | — | — |");
+        assert!(
+            section.contains(
+                "- flint left no final message to read. 1 session ended without a final message.\n"
+            ),
+            "{md}"
+        );
+        assert!(!section.contains("Said done and was wrong."), "{md}");
+    }
+
+    #[test]
+    fn the_closing_section_is_built_from_the_facts_of_the_run() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let md = render(&a_two_attempt_run(dir.path()), RUN, Format::Text).expect("renders");
+        let section = md
+            .split("## What this report cannot tell you")
+            .nth(1)
+            .expect("section");
+        let section = section.split("\n## ").next().expect("the section's text");
+        let bullets: Vec<&str> = section.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(
+            bullets,
+            vec![
+                "- It rests on 1 task and 4 attempts. That is few, so every range in it is wide.",
+                "- Every task comes from one repository (o/repo). Another code base can give other results.",
+                "- 1 of 4 attempts left no session this report could read. How they worked is not known.",
+                "- The how-it-worked figures are signals read from the agent's own record. They have not yet been checked against a real run's export.",
+                "- It says nothing about work that never became a task: work without tests, or spread over many commits.",
+                "- A pass means the hidden tests passed. It does not mean a reviewer would accept the change.",
+            ]
         );
     }
 
@@ -1647,14 +2839,22 @@ mod tests {
         let places = md.split("Where it looked.").nth(1).expect("section");
         assert_eq!(
             row(places, "| flint | all |"),
-            "| flint | all | 0 | 0 | — | 0 | 0 | 0 | 0 | 0 |"
+            "| flint | all | 0 | — | 0 | 0 |"
         );
         let tested = md.split("### Tested its own fix").nth(1).expect("section");
         assert_eq!(
             row(tested, "| flint | all |"),
-            "| flint | all | 0 | — | 0 | 0 | 0 |"
+            "| flint | all | — | 0 | 0 | 0 |"
         );
-        assert!(md.contains("attempt 1: Failed; it left no session this report could read."));
+        assert!(
+            md.contains("attempt 1 (tests_failed): It left no session this report could read.")
+        );
+        // Its final message is not read either: the session as a whole was not understood.
+        let said = md
+            .split("## Said done, but was wrong")
+            .nth(1)
+            .expect("section");
+        assert_eq!(row(said, "| flint |"), "| flint | 0 | — | — | — | — |");
     }
 
     #[test]
@@ -1688,7 +2888,9 @@ mod tests {
             "| flint | all | 0 | — | — | — |"
         );
         assert!(!md.contains("Its session shows"), "{md}");
-        assert!(md.contains("attempt 1: Failed; it left no session this report could read."));
+        assert!(
+            md.contains("attempt 1 (tests_failed): It left no session this report could read.")
+        );
     }
 
     #[test]
@@ -1722,10 +2924,7 @@ mod tests {
         let tested = md.split("### Tested its own fix").nth(1).expect("section");
         assert_eq!(
             row(tested, "| flint | all |"),
-            format!(
-                "| flint | all | 1 | {} | 0 | 0 | 0 |",
-                with_range(&report::rate_of(1, 1))
-            )
+            format!("| flint | all | {} | 0 | 0 | 0 |", of(1, 1))
         );
     }
 
@@ -1756,27 +2955,26 @@ mod tests {
         // Compared with the fix, but not counted as looking or as not looking.
         assert_eq!(
             row(section("Where it looked."), "| flint | all |"),
-            "| flint | all | 1 | 0 | — | 0 | 0 | 0 | 1 | 0 |"
+            "| flint | all | 1 | — | 0 | 0 |"
         );
+        let files = section("The files of your fix, over all attempts of each model.");
+        assert_eq!(row(files, "| flint |"), "| flint | 0 | 0 | 0 | 1 | 0 |");
         // An empty patch has no Rust code to read declarations from.
         assert_eq!(
             row(section("Searched for what it changed."), "| flint | all |"),
-            "| flint | all | 0 | 0 | — | 0 | 0 |"
+            "| flint | all | 0 | — | 0 | 0 |"
         );
         assert_eq!(
-            row(section("### Guessed and redid"), "| flint | all |"),
-            format!(
-                "| flint | all | 1 | — | {} | 1 | 1 |",
-                with_range(&report::rate_of(1, 1))
-            )
+            row(section("### How much it rewrote"), "| flint | all |"),
+            format!("| flint | all | — | {} | 1 | 1 |", of(1, 1))
         );
         assert_eq!(
             row(section("### Read before changing"), "| flint | all |"),
-            "| flint | all | 1 | 0 | — | 0 | 1 |"
+            "| flint | all | 1 | — | 0 | 1 |"
         );
         assert!(
             md.contains(&format!(
-                "- {TASK} · flint · attempt 1: Failed. Its session shows no build or test run before its first change to existing code; 4 line(s) written and none kept; no build or test run after its last edit.\n"
+                "- {TASK} · flint · attempt 1 (tests_failed): Its session shows no build or test run before its first change to existing code. It shows 4 line(s) written and none kept. It shows no build or test run after its last edit.\n"
             )),
             "{md}"
         );
@@ -1810,6 +3008,28 @@ mod tests {
         assert_eq!(
             v["signals"]["models"][1]["scope"]["resolved"]["oversized"]["value"],
             1.0
+        );
+        // The keys this report added.
+        assert_eq!(
+            v["headlines"][0],
+            "flint passed 1 of 1 task on its first try (100%, very likely 21% or more). It passed 0 of 1 on every try (0%, very likely 79% or less). One task is too few to be sure. It passed 1 of the 1 task that claude passed. It cost about the same as claude."
+        );
+        assert_eq!(v["comparisons"][0]["base"], "claude");
+        assert_eq!(v["comparisons"][0]["both"], 1);
+        assert_eq!(v["comparisons"][0]["chance"], serde_json::Value::Null);
+        assert_eq!(v["switch_checks"][0]["verdict"], "cannot_tell");
+        assert_eq!(v["switch_checks"][0]["more_tasks_needed"], 25);
+        assert_eq!(v["by_kind"]["size"][0]["kind"], "small");
+        assert_eq!(v["by_kind"]["size"][0]["advice"]["kind"], "too_few_tasks");
+        assert_eq!(v["by_kind"]["area"][0]["kind"], "src");
+        assert_eq!(v["signals"]["task_kinds"][TASK]["size"], "small");
+        assert_eq!(v["signals"]["repositories"][0], "o/repo");
+        assert_eq!(v["signals"]["attempts"][3]["cause"], "not_sorted");
+        assert_eq!(v["failure_causes"]["flint"]["not_sorted"], 1);
+        assert_eq!(v["cannot_tell"].as_array().map(Vec::len), Some(6));
+        assert_eq!(
+            v["signals"]["attempts"][0]["claim"]["claim"],
+            "no_final_message"
         );
     }
 }

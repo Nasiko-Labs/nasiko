@@ -385,6 +385,25 @@ pub fn report_run(run_id: &str, format: report::Format) -> Result<()> {
     Ok(())
 }
 
+/// `nasiko eval local check-switch`: says in plain words whether a run shows that a model is
+/// not worse than the current one by more than the allowed drop, and ends the process with
+/// the verdict's status (`nasiko_evals::switch::EXIT_*`) so a script or CI job can act on it.
+/// An error (no such run, no such model) exits with 1, as every command does.
+pub fn check_switch(run_id: &str, args: &report::SwitchArgs) -> Result<()> {
+    let store = open_store();
+    if !report::run_exists(&store, run_id) {
+        anyhow::bail!("no run {run_id} under {}", store.layout().root().display());
+    }
+    let check = report::check_switch(&store, run_id, args)?;
+    for sentence in check.in_words() {
+        println!("{sentence}");
+    }
+    match check.exit_code() {
+        nasiko_evals::switch::EXIT_NOT_WORSE => Ok(()),
+        status => std::process::exit(status),
+    }
+}
+
 /// `nasiko eval costs`: re-reads the router's costs for a run (e.g. after adding a price).
 pub fn costs(run_id: &str) -> Result<()> {
     let store = open_store();
