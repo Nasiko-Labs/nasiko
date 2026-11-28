@@ -14,6 +14,7 @@ pub use nasiko_evals::harvest::Outcome;
 use nasiko_evals::harvest::{self, FileVersions};
 use nasiko_evals::link::{self, LinkDecision};
 use nasiko_evals::session::claude_code::parse_claude_code_log;
+use nasiko_evals::spec::Language;
 use serde::Serialize;
 
 use super::git::{Repo, TimeWindow};
@@ -60,6 +61,10 @@ pub fn harvest(store: &Store, args: &HarvestArgs) -> Result<HarvestSummary> {
         None => default_log_root()?,
     };
     let logs = find_logs(&log_root)?;
+    let target = HarvestRepo {
+        repo: &repo,
+        language: repo_language(store, &repo)?,
+    };
     let mut ledger = store.load_ledger(&slug)?;
     let mut summary = HarvestSummary {
         repo: slug.clone(),
@@ -79,7 +84,7 @@ pub fn harvest(store: &Store, args: &HarvestArgs) -> Result<HarvestSummary> {
             summary.skipped_seen += 1;
             continue;
         }
-        let outcome = match harvest_one(store, &repo, &roots, log, args.since) {
+        let outcome = match harvest_one(store, &target, &roots, log, args.since) {
             Ok(Some((outcome, task_ids))) => {
                 summary.new_tasks.extend(task_ids);
                 outcome
@@ -126,11 +131,12 @@ fn find_logs(log_root: &Path) -> Result<Vec<PathBuf>> {
 /// `Ok(None)` when the session is outside the `--since` window (not recorded in the ledger).
 fn harvest_one(
     store: &Store,
-    repo: &Repo,
+    target: &HarvestRepo,
     roots: &[String],
     log: &Path,
     since: Option<DateTime<Utc>>,
 ) -> Result<Option<(Outcome, Vec<String>)>> {
+    let repo = target.repo;
     let text =
         fs::read_to_string(log).with_context(|| format!("failed to read {}", log.display()))?;
     let session = parse_claude_code_log(&text)?;
@@ -156,30 +162,33 @@ fn harvest_one(
         Err(outcome) => return Ok(Some((outcome, Vec::new()))),
     };
     let mut ids = Vec::new();
+    let mut skips = Vec::new();
     for linked in tasks {
-        if let Some(id) = save_task(store, repo, &session, linked)? {
-            ids.push(id);
+        match save_task(store, target, &session, linked)? {
+            Ok(id) => ids.push(id),
+            Err(skip) => skips.push(skip),
         }
     }
-    let outcome = if ids.is_empty() {
-        Outcome::NoTests
-    } else {
-        Outcome::Task
+    let outcome = match skips.first() {
+        Some(skip) if ids.is_empty() => *skip,
+        _ => Outcome::Task,
     };
     Ok(Some((outcome, ids)))
 }
 
-/// Writes one linked piece of work's task; `None` when its commit changes no test.
+/// Writes one linked piece of work's task; or why its commits cannot be one
+/// ([`harvest::check`]).
 fn save_task(
     store: &Store,
-    repo: &Repo,
+    target: &HarvestRepo,
     session: &nasiko_evals::SessionRecord,
     linked: harvest::Linked,
-) -> Result<Option<String>> {
+) -> Result<std::result::Result<String, Outcome>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
+    let (repo, language) = (target.repo, target.language);
+    let mut split = harvest::split(&repo.diff(&base, &gold)?, language)?;
     let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
+    for path in harvest::inline_test_paths(&split, language) {
         versions.insert(
             path.clone(),
             FileVersions {
@@ -189,8 +198,8 @@ fn save_task(
         );
     }
     harvest::split_inline_rust_tests(&mut split, &versions)?;
-    if !harvest::has_tests(&split) {
-        return Ok(None);
+    if let Err(skip) = harvest::check(&split, language) {
+        return Ok(Err(skip));
     }
     let task = harvest::draft_task(&repo.full_name(), &linked, split);
     let id = task.instance_id.clone();
@@ -208,7 +217,22 @@ fn save_task(
             candidates: linked.candidates,
         },
     )?;
-    Ok(Some(id))
+    Ok(Ok(id))
+}
+
+/// The repository being harvested, with the language its commits are split by.
+struct HarvestRepo<'a> {
+    repo: &'a Repo,
+    language: Language,
+}
+
+/// The repo's language: its saved spec's, else what `spec detect` would propose, else Rust (as
+/// before Python was supported).
+fn repo_language(store: &Store, repo: &Repo) -> Result<Language> {
+    if let Some(spec) = store.load_spec(&repo.slug())? {
+        return Ok(spec.language);
+    }
+    Ok(super::build::detect_spec(repo)?.map_or(Language::Rust, |s| s.language))
 }
 
 #[derive(Serialize)]

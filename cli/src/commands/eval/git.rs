@@ -149,10 +149,10 @@ impl Repo {
         self.git(&["diff", "--no-color", "--binary", from, to])
     }
 
-    /// Names of the files and folders at the repo root at a commit.
-    pub fn root_files(&self, sha: &str) -> Result<Vec<String>> {
+    /// Every tracked file at a commit, from the repo root.
+    pub fn tracked_files(&self, sha: &str) -> Result<Vec<String>> {
         Ok(self
-            .git(&["ls-tree", "--name-only", sha])?
+            .git(&["ls-tree", "-r", "--name-only", sha])?
             .lines()
             .map(str::to_string)
             .collect())

@@ -5,6 +5,7 @@
 use regex::Regex;
 use toml_edit::DocumentMut;
 
+use crate::diff::SplitPatch;
 use crate::lang::RepoFiles;
 use crate::spec::{DEFAULT_MEMORY_MIB, EnvSpec, Language};
 use crate::testlog::LogParserKind;
@@ -108,6 +109,30 @@ pub fn detect(repo: &str, files: &RepoFiles) -> Option<EnvSpec> {
         local_path: None,
         project_dir: (!dir.is_empty()).then_some(dir),
     })
+}
+
+/// Whether a commit's test changes include a real test: a test module (`test_*.py`,
+/// `*_test.py`) it adds or changes. `conftest.py`, helpers and data alone cannot hold a test that
+/// fails before the fix, and a deleted test module cannot either.
+pub fn has_tests(split: &SplitPatch) -> bool {
+    split
+        .test
+        .iter()
+        .filter_map(|f| f.new_path.as_deref())
+        .any(is_test_module)
+}
+
+/// A file pytest collects tests from by default: `test_*.py` or `*_test.py`.
+pub fn is_test_module(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some(stem) = name.strip_suffix(".py") else {
+        return false;
+    };
+    stem.strip_prefix("test_")
+        .is_some_and(|rest| !rest.is_empty())
+        || stem
+            .strip_suffix("_test")
+            .is_some_and(|rest| !rest.is_empty())
 }
 
 /// The project files among `paths` whose text [`detect`] reads.
@@ -720,5 +745,51 @@ addopts = "-ra"
         let files = repo(&["setup.py"], &[("setup.py", py)]);
         let spec = detect("o/p", &files).expect("python");
         assert_eq!(spec.setup[1], "uv pip install --system -e \".[tests]\"");
+    }
+
+    #[test]
+    fn test_files_fixtures_and_data_are_tests_everything_else_is_the_fix() {
+        let rules = Language::Python.test_path_rules();
+        for test in [
+            "test_mod.py",
+            "pkg/test_core.py",
+            "pkg/core_test.py",
+            "conftest.py",
+            "src/pkg/conftest.py",
+            "tests/helpers.py",
+            "tests/data/case.json",
+            "tests/fixtures/big.bin",
+            "pkg/tests/__init__.py",
+            "test/unit/x.py",
+        ] {
+            assert!(rules.is_test(test), "{test} is a test");
+        }
+        for fix in [
+            "src/pkg/core.py",
+            "src/pkg/testing/util.py",
+            "pkg/contest.py",
+            "pkg/latest.py",
+            "CHANGELOG.md",
+            "docs/usage.rst",
+            "setup.py",
+        ] {
+            assert!(!rules.is_test(fix), "{fix} is part of the fix");
+        }
+    }
+
+    #[test]
+    fn only_test_modules_count_as_tests_not_conftest_or_data() {
+        for module in ["test_a.py", "tests/test_a.py", "pkg/a_test.py"] {
+            assert!(is_test_module(module), "{module}");
+        }
+        for other in [
+            "conftest.py",
+            "tests/data/test_case.json",
+            "tests/helpers.py",
+            "pkg/test.py",
+            "pkg/a_test.pyc",
+        ] {
+            assert!(!is_test_module(other), "{other}");
+        }
     }
 }

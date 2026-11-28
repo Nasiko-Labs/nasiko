@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::diff::TestPathRules;
+use crate::TaskInstance;
+use crate::diff::{SplitPatch, TestPathRules};
 use crate::spec::{EnvSpec, Language};
 
 pub mod python;
@@ -71,6 +72,26 @@ impl Language {
     pub fn test_path_rules(self) -> TestPathRules {
         let globs: Vec<String> = self.test_globs().iter().map(|g| g.to_string()).collect();
         TestPathRules::from_globs(&globs)
+    }
+
+    /// Whether a commit's test changes hold a test that could fail before its fix, rather than
+    /// only helpers or data.
+    pub fn has_tests(self, split: &SplitPatch) -> bool {
+        match self {
+            Language::Rust => crate::harvest::has_tests(split),
+            Language::Python => python::has_tests(split),
+        }
+    }
+}
+
+/// The test scope shown to the replayed agent, which must never name a hidden test. Rust keeps
+/// the task's own scope (Cargo packages and integration targets, as before). Python's scope is
+/// the hidden test files themselves, so the agent gets the project folder instead and runs the
+/// project's existing tests.
+pub fn agent_scope(spec: &EnvSpec, task: &TaskInstance) -> Vec<String> {
+    match spec.language {
+        Language::Rust => task.x_nasiko.test_scope.clone(),
+        Language::Python => spec.project_dir.iter().cloned().collect(),
     }
 }
 

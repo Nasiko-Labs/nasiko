@@ -72,17 +72,16 @@ pub fn task_dockerfile(env_image: &str, spec: &EnvSpec, scope: &[String]) -> Str
         let _ = writeln!(df, "RUN {cmd}");
     }
     // Warm the build of the affected crates at the base commit; a failure here is fine (the
-    // gate will report it), it only means the cache is colder.
-    let jobs = if is_cargo(spec) {
-        format!("CARGO_BUILD_JOBS={WARM_BUILD_JOBS} ")
-    } else {
-        String::new()
-    };
-    let _ = writeln!(
-        df,
-        "RUN {jobs}{} || true",
-        spec::with_scope(&spec.build_cmd, scope)
-    );
+    // gate will report it), it only means the cache is colder. Only Cargo has a build worth
+    // warming. Python's would only collect the task's tests, and its scope names the hidden
+    // test files, which must not end up in the recipe of the image the agent runs in.
+    if is_cargo(spec) {
+        let _ = writeln!(
+            df,
+            "RUN CARGO_BUILD_JOBS={WARM_BUILD_JOBS} {} || true",
+            spec::with_scope(&spec.build_cmd, scope)
+        );
+    }
     // No `CARGO_NET_OFFLINE` here: the containers that use this image already have no network,
     // and changing that variable after the warm build makes build scripts that watch it (such as
     // `ort-sys`, which downloads ONNX Runtime) run again offline and fail to link.

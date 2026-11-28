@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
+use nasiko_evals::lang::{self, RepoFiles};
 use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
@@ -18,16 +19,26 @@ use super::store::Store;
 /// `nasiko eval spec detect`: proposes and saves the build/test spec of a repo.
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
-    let slug = repo.slug();
-    let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
-        .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
-    let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+    let mut spec = detect_spec(&repo)?
+        .context("only Cargo (Rust) and Python repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
-    store.save_spec(&slug, &spec)?;
+    store.save_spec(&repo.slug(), &spec)?;
     Ok(spec)
+}
+
+/// The spec proposed for the repository at `HEAD` ([`lang::detect`]), from every tracked path
+/// (so a Python project in a subfolder is found) and the few files detection reads.
+pub(super) fn detect_spec(repo: &Repo) -> Result<Option<EnvSpec>> {
+    let mut files = RepoFiles {
+        paths: repo.tracked_files("HEAD")?,
+        ..RepoFiles::default()
+    };
+    for path in lang::files_to_read(&files.paths) {
+        if let Some(text) = repo.file_at("HEAD", &path)? {
+            files.texts.insert(path, text);
+        }
+    }
+    Ok(lang::detect(&repo.full_name(), &files))
 }
 
 /// Inputs of `nasiko eval build`.
