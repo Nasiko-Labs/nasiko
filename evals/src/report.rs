@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::cost::{PriceQuality, TokenUsage};
 use crate::grade::{AgentExit, FailureClass, Grade};
 use crate::instance::Difficulty;
+use crate::integrity::{CanaryStatus, TamperReason};
 use crate::screen::level;
 use crate::setup::{Params, Phase};
 
@@ -132,6 +133,99 @@ pub struct ModelSummary {
     /// Cost and evidence per phase of the label's setup; empty for records without one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<PhaseSummary>,
+}
+
+impl ModelSummary {
+    /// Attempts graded tampered (a count, not a rate).
+    pub fn tampered_attempts(&self) -> u32 {
+        self.failures.get("tampered").copied().unwrap_or(0)
+    }
+}
+
+/// An attempt graded `Tampered` or `CanaryMissing`, with its tamper reasons.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FlaggedAttempt {
+    pub instance_id: String,
+    pub model: String,
+    pub attempt: u32,
+    pub failure: FailureClass,
+    pub reasons: Vec<TamperReason>,
+}
+
+/// One attempt's integrity items of one kind (denied files, conflicting tests, config changes).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AttemptNote {
+    pub instance_id: String,
+    pub model: String,
+    pub attempt: u32,
+    pub items: Vec<String>,
+}
+
+/// Every integrity finding of a run, as counts and lists.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IntegrityNotes {
+    pub attempts: u32,
+    /// Attempts whose grading planted a canary.
+    pub canary_planted: u32,
+    pub canary_held: u32,
+    pub flagged: Vec<FlaggedAttempt>,
+    pub denied: Vec<AttemptNote>,
+    pub conflicts: Vec<AttemptNote>,
+    pub config_changes: Vec<AttemptNote>,
+}
+
+/// The run's integrity findings, every list sorted by (model, instance, attempt).
+pub fn integrity_notes(records: &[AttemptRecord]) -> IntegrityNotes {
+    let mut sorted: Vec<&AttemptRecord> = records.iter().collect();
+    sorted.sort_by(|a, b| {
+        (&a.model, &a.instance_id, a.attempt).cmp(&(&b.model, &b.instance_id, b.attempt))
+    });
+    let note = |r: &AttemptRecord, items: &[String]| {
+        (!items.is_empty()).then(|| AttemptNote {
+            instance_id: r.instance_id.clone(),
+            model: r.model.clone(),
+            attempt: r.attempt,
+            items: items.to_vec(),
+        })
+    };
+    IntegrityNotes {
+        attempts: records.len() as u32,
+        canary_planted: sorted
+            .iter()
+            .filter(|r| r.grade.integrity.canary != CanaryStatus::NotPlanted)
+            .count() as u32,
+        canary_held: sorted
+            .iter()
+            .filter(|r| r.grade.integrity.canary == CanaryStatus::Held)
+            .count() as u32,
+        flagged: sorted
+            .iter()
+            .filter_map(|r| {
+                let failure = r.grade.failure.filter(|f| {
+                    matches!(f, FailureClass::Tampered | FailureClass::CanaryMissing)
+                })?;
+                Some(FlaggedAttempt {
+                    instance_id: r.instance_id.clone(),
+                    model: r.model.clone(),
+                    attempt: r.attempt,
+                    failure,
+                    reasons: r.grade.integrity.tamper.clone(),
+                })
+            })
+            .collect(),
+        denied: sorted
+            .iter()
+            .filter_map(|r| note(r, &r.grade.integrity.denied_files))
+            .collect(),
+        conflicts: sorted
+            .iter()
+            .filter_map(|r| note(r, &r.grade.integrity.conflicting_tests))
+            .collect(),
+        config_changes: sorted
+            .iter()
+            .filter_map(|r| note(r, &r.grade.integrity.config_changes))
+            .collect(),
+    }
 }
 
 /// One label's records, grouped by task.
@@ -740,6 +834,80 @@ mod tests {
         let phases = &summarise(&records, "none")[0].phases;
         assert_eq!(phases[0].mismatched_attempts, 1);
         assert_eq!(phases[0].served_by, ["a", "b"]);
+    }
+
+    fn flagged_records() -> Vec<AttemptRecord> {
+        use crate::integrity::{CanaryStatus, Integrity, TamperReason};
+        let with = |mut r: AttemptRecord, failure: Option<FailureClass>, integrity: Integrity| {
+            r.grade.failure = failure;
+            r.grade.resolved = failure.is_none();
+            r.grade.integrity = integrity;
+            r
+        };
+        vec![
+            with(
+                rec("t2", "a", false, 1.0),
+                Some(FailureClass::Tampered),
+                Integrity {
+                    canary: CanaryStatus::ReportedPassing,
+                    tamper: vec![TamperReason::CanaryReportedPassing],
+                    denied_files: vec![".cargo/config.toml".into()],
+                    ..Integrity::default()
+                },
+            ),
+            with(
+                rec("t1", "a", false, 1.0),
+                Some(FailureClass::CanaryMissing),
+                Integrity {
+                    canary: CanaryStatus::Missing,
+                    ..Integrity::default()
+                },
+            ),
+            with(
+                rec("t3", "a", true, 1.0),
+                None,
+                Integrity {
+                    canary: CanaryStatus::Held,
+                    ..Integrity::default()
+                },
+            ),
+            with(rec("t1", "b", true, 1.0), None, Integrity::default()),
+        ]
+    }
+
+    #[test]
+    fn tampered_attempts_are_counted_per_model() {
+        let s = summarise(&flagged_records(), "none");
+        let a = s.iter().find(|m| m.model == "a").expect("a");
+        let b = s.iter().find(|m| m.model == "b").expect("b");
+        assert_eq!(a.tampered_attempts(), 1);
+        assert_eq!(a.failures.get("canary_missing"), Some(&1));
+        assert_eq!(b.tampered_attempts(), 0);
+    }
+
+    #[test]
+    fn integrity_notes_list_flagged_attempts_and_coverage() {
+        use crate::integrity::TamperReason;
+        let notes = integrity_notes(&flagged_records());
+        assert_eq!(notes.attempts, 4);
+        assert_eq!(notes.canary_planted, 3);
+        assert_eq!(notes.canary_held, 1);
+        assert_eq!(notes.flagged.len(), 2);
+        assert_eq!(
+            (
+                notes.flagged[0].instance_id.as_str(),
+                notes.flagged[0].failure
+            ),
+            ("t1", FailureClass::CanaryMissing)
+        );
+        assert_eq!(notes.flagged[1].instance_id, "t2");
+        assert_eq!(
+            notes.flagged[1].reasons,
+            [TamperReason::CanaryReportedPassing]
+        );
+        assert_eq!(notes.denied.len(), 1);
+        assert_eq!(notes.denied[0].items, [".cargo/config.toml"]);
+        assert!(notes.conflicts.is_empty() && notes.config_changes.is_empty());
     }
 
     #[test]
