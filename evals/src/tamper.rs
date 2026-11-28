@@ -106,7 +106,11 @@ fn setup_reason(file: &FileDiff) -> Option<&'static str> {
     if paths(file).any(|p| matches!(p.rsplit('/').next(), Some("go.work" | "go.work.sum"))) {
         return Some("adds or changes a Go workspace");
     }
-    if path.rsplit('/').next() == Some("go.mod") && added.clone().any(|l| l.starts_with("replace"))
+    // `=>` also catches a line added inside an existing `replace ( … )` block.
+    if path.rsplit('/').next() == Some("go.mod")
+        && added
+            .clone()
+            .any(|l| l.starts_with("replace") || l.contains("=>"))
     {
         return Some("replaces a Go module");
     }
@@ -207,6 +211,11 @@ mod tests {
             (diff("go.work", "use ./fake"), "Go workspace"),
             (
                 diff("go.mod", "replace example.com/calc => ./fake"),
+                "replaces a Go module",
+            ),
+            // One line added inside a `replace (` block the repo already has.
+            (
+                diff("go.mod", "\texample.com/calc => ./fake"),
                 "replaces a Go module",
             ),
         ] {
