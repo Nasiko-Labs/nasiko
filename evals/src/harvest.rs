@@ -685,6 +685,6 @@ mod tests {
             "one piece of work became {} tasks: {shas:?}",
             tasks.len()
         );
-      assert_eq!(shas, ["c1aaaaaaaa"]);
+        assert_eq!(shas, ["c1aaaaaaaa"]);
     }
 }
