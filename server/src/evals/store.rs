@@ -266,6 +266,10 @@ pub struct RunModel {
     pub name: String,
     pub provider: String,
     pub model: Option<String>,
+    /// The config's reasoning effort; `None` is the model's default. Absent on runs started
+    /// before efforts existed.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// It also rewrote or screened the dataset's tasks, so its scores are optimistic.
     pub builder: bool,
 }

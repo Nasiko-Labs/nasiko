@@ -111,7 +111,9 @@ fn typed_message(line: &LogLine) -> Option<UserMessage> {
 }
 
 /// The plain text parts of a message, without tag-wrapped context the editor or harness added
-/// (`<ide_selection>`, `<system-reminder>`, `<command-name>` …).
+/// (`<ide_selection>`, `<system-reminder>`, `<command-name>` …). Text the person pasted is the
+/// exception: Claude Code wraps it in `<pasted_content …>`, but it is their request, so it is
+/// unwrapped rather than dropped.
 fn typed_text(content: &Value) -> Option<String> {
     let parts: Vec<&str> = match content {
         Value::String(s) => vec![s.as_str()],
@@ -124,11 +126,32 @@ fn typed_text(content: &Value) -> Option<String> {
     };
     let text = parts
         .into_iter()
-        .map(str::trim)
+        .map(unwrap_pasted)
         .filter(|p| !p.is_empty() && !p.starts_with('<'))
         .collect::<Vec<_>>()
         .join("\n\n");
     (!text.is_empty()).then_some(text)
+}
+
+const PASTED_OPEN: &str = "<pasted_content";
+const PASTED_CLOSE: &str = "</pasted_content>";
+
+/// `part`, trimmed, with each `<pasted_content …>` block replaced by the text inside it.
+pub(super) fn unwrap_pasted(part: &str) -> String {
+    let mut out = String::new();
+    let mut rest = part;
+    while let Some(start) = rest.find(PASTED_OPEN) {
+        let Some(open_end) = rest[start..].find('>').map(|i| start + i + 1) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let inner = &rest[open_end..];
+        let (pasted, after) = inner.split_once(PASTED_CLOSE).unwrap_or((inner, ""));
+        out.push_str(pasted.trim());
+        rest = after;
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 /// An Edit/Write/MultiEdit result: the file path and the lines its patch added.
@@ -187,6 +210,7 @@ fn dedupe_usage(lines: &[LogLine]) -> Vec<ModelUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const LOG: &str = r#"{"type":"permission-mode","sessionId":"s1"}
 {"type":"user","sessionId":"s1","cwd":"/repo","gitBranch":"main","timestamp":"2026-11-20T10:00:00Z","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"<ide_selection>x</ide_selection>"},{"type":"text","text":"Fix the retry bug"}]}}
@@ -198,6 +222,26 @@ mod tests {
 not json at all
 {"type":"user","sessionId":"s1","timestamp":"2026-11-20T10:05:00Z","origin":{"kind":"human"},"message":{"role":"user","content":"also add a test"}}
 "#;
+
+    #[test]
+    fn pasted_text_is_the_persons_request_and_other_tags_are_not() {
+        let pasted = json!(
+            "\n\n<pasted_content id=\"193d\">\n **Median.** Add `median`.\n</pasted_content>"
+        );
+        let mixed =
+            json!("Do this:\n<pasted_content id=\"a1\">fix the bug</pasted_content>\nthanks");
+        let reminder = json!("<system-reminder>context</system-reminder>");
+
+        assert_eq!(
+            typed_text(&pasted).as_deref(),
+            Some("**Median.** Add `median`.")
+        );
+        assert_eq!(
+            typed_text(&mixed).as_deref(),
+            Some("Do this:\nfix the bug\nthanks")
+        );
+        assert_eq!(typed_text(&reminder), None);
+    }
 
     #[test]
     fn reads_typed_messages_edits_and_deduped_usage() {

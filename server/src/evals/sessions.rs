@@ -108,6 +108,12 @@ pub struct SessionSummary {
     pub turns: i64,
     pub cost_usd: f64,
     pub models: Vec<String>,
+    /// The model the session spent most on (Claude Code also calls a small model for side jobs),
+    /// when it was priced.
+    pub main_model: Option<String>,
+    /// The reasoning effort most of the session's model calls ran at (Claude Code's `/effort`),
+    /// when the harness reported one.
+    pub effort: Option<String>,
     /// `owner/name`, when the session's repository is known.
     pub repo: Option<String>,
     pub git_branch: Option<String>,
@@ -149,7 +155,15 @@ pub async fn sessions(
                   COALESCE((SELECT sum(u.cost_usd) FROM trace_usage u
                     WHERE u.session_id = cs.session_id), 0)::float8 AS cost_usd,
                   COALESCE((SELECT array_agg(DISTINCT u.model) FROM trace_usage u
-                    WHERE u.session_id = cs.session_id AND u.model IS NOT NULL), '{}') AS models
+                    WHERE u.session_id = cs.session_id AND u.model IS NOT NULL), '{}') AS models,
+                  (SELECT u.model FROM trace_usage u
+                    WHERE u.session_id = cs.session_id AND u.model IS NOT NULL
+                    GROUP BY u.model ORDER BY sum(u.cost_usd) DESC, u.model LIMIT 1) AS main_model,
+                  (SELECT mode() WITHIN GROUP (ORDER BY c->'accounting'->>'effort')
+                     FROM coding_agent_telemetry_events e,
+                          jsonb_array_elements(e.payload->'turn'->'llm_calls') c
+                    WHERE e.user_id = cs.user_id AND e.session_id = cs.session_id
+                      AND c->'accounting'->>'effort' IS NOT NULL) AS effort
            FROM chat_sessions cs
            JOIN agents a ON a.id = cs.agent_id
            WHERE cs.user_id = $1 AND a.coding_agent_integration_id = $2
@@ -303,6 +317,8 @@ mod tests {
             turns: 3,
             cost_usd: 0.1,
             models: vec![],
+            main_model: None,
+            effort: None,
             repo: Some("o/r".into()),
             git_branch: None,
             repo_host: Some("github.com".into()),

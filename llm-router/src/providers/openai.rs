@@ -24,6 +24,7 @@ use super::dialect::ProviderDialect;
 use super::media::{self, DocumentKind, document_kind};
 use super::sse::sse_data_stream;
 use super::{ProviderClient, ProviderError};
+use crate::effort::ReasoningEffort;
 use crate::ir::{
     CACHE_CONTROL, ChatChunk, ChatRequest, ChatResponse, ContentPart, EmbeddingsRequest,
     EmbeddingsResponse, Message, ToolDef, UnsupportedPart,
@@ -100,6 +101,9 @@ impl OpenAiProvider {
         let mut extra = req.extra.clone();
         if let Some(max_tokens) = cfg.max_tokens.or(req.max_tokens) {
             extra.insert("max_completion_tokens".to_string(), json!(max_tokens));
+        }
+        if let Some(effort) = cfg.reasoning_effort {
+            add_reasoning_effort(&mut extra, effort);
         }
         if stream {
             extra.insert(
@@ -342,6 +346,14 @@ fn move_tool_media(messages: &mut Vec<Cow<'_, Message>>) {
         );
         i += 1;
     }
+}
+
+/// Set the config's reasoning effort as the Chat Completions `reasoning_effort` field, which
+/// OpenAI and the OpenAI-compatible endpoints (Groq, OpenRouter) read. The config wins over a
+/// value the agent sent, as `max_tokens` does: the config is what an eval compares. A model that
+/// refuses the value is repaired by [`openai_repairable_param`].
+fn add_reasoning_effort(extra: &mut Map<String, Value>, effort: ReasoningEffort) {
+    extra.insert("reasoning_effort".to_string(), json!(effort.as_str()));
 }
 
 /// The field an OpenAI request keys its prompt cache with.
@@ -807,6 +819,7 @@ mod tests {
             fallback_models: vec![],
             temperature,
             max_tokens: None,
+            reasoning_effort: None,
             has_llm_config: false,
             pinned_model: None,
             tier1_model: None,
@@ -2184,6 +2197,35 @@ mod tests {
 
         assert!(!newer.extra.contains_key(PROMPT_CACHE_KEY));
         assert!(!no_agent.extra.contains_key(PROMPT_CACHE_KEY));
+    }
+
+    #[test]
+    fn the_configs_reasoning_effort_is_sent_and_beats_the_agents_own() {
+        let provider = OpenAiProvider::new(reqwest::Client::new(), "http://unused".into());
+        let mut req = plain_request();
+        req.extra.insert("reasoning_effort".into(), json!("high"));
+        let cfg = ResolvedConfig {
+            reasoning_effort: Some(ReasoningEffort::Low),
+            ..resolved("openai/gpt-oss-120b", None)
+        };
+
+        let out = provider.outbound(&req, &cfg, false).unwrap();
+
+        assert_eq!(out.extra["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn without_a_configured_effort_the_agents_own_is_kept() {
+        let provider = OpenAiProvider::new(reqwest::Client::new(), "http://unused".into());
+        let mut req = plain_request();
+        req.extra.insert("reasoning_effort".into(), json!("medium"));
+
+        let (cfg, plain) = (resolved("gpt-5.5", None), plain_request());
+        let out = provider.outbound(&req, &cfg, false).unwrap();
+        let none = provider.outbound(&plain, &cfg, false).unwrap();
+
+        assert_eq!(out.extra["reasoning_effort"], "medium");
+        assert!(!none.extra.contains_key("reasoning_effort"));
     }
 
     #[tokio::test]

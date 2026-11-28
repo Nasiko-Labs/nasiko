@@ -46,6 +46,10 @@ export interface EvalSession {
   models: string[]
   /** `owner/name`, when the session's repository is known. */
   repo: string | null
+  /** The model it spent most on, when priced. */
+  main_model?: string | null | undefined
+  /** The reasoning effort most of its model calls ran at (Claude Code's `/effort`), when reported. */
+  effort?: string | null | undefined
   eligible: boolean
   ineligible_reason: Ineligible | null
 }
@@ -180,6 +184,8 @@ export const sessionsSchema = z.looseObject({
       cost_usd: z.number(),
       models: z.array(z.string()),
       repo: nullable(z.string()),
+      main_model: nullable(z.string()),
+      effort: nullable(z.string()),
       eligible: z.boolean(),
       ineligible_reason: nullable(ineligibleSchema),
     }),

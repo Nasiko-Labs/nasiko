@@ -56,6 +56,11 @@ pub struct AttemptUsage {
     /// Calls whose cost is an estimate: priced at an inferred rate, with no price record, or failed
     /// with an unreported prompt (its cost may be understated).
     pub estimated_calls: i64,
+    /// Of `failed_calls`, those the provider refused with HTTP 429 (a rate limit).
+    pub rate_limited_calls: i64,
+    /// Whether the attempt's last call was refused with HTTP 429: the limit, not the model,
+    /// stopped the agent.
+    pub ended_on_rate_limit: bool,
 }
 
 /// A validated query: the run's tag range and the page.
@@ -162,6 +167,8 @@ struct AttemptRow {
     cost_usd: f64,
     price_sources: Vec<String>,
     estimated_calls: i64,
+    rate_limited_calls: i64,
+    ended_on_rate_limit: bool,
 }
 
 /// The caller's attempts of the run, in byte order of their tags, one page at a time.
@@ -190,7 +197,15 @@ pub(super) async fn attempts(
                   count(*) FILTER (
                       WHERE COALESCE((metadata->'pricing'->>'estimated')::boolean, true)
                          OR router_estimated_input_tokens > 0
-                  ) AS estimated_calls
+                  ) AS estimated_calls,
+                  count(*) FILTER (
+                      WHERE metadata->'failure'->>'http_status' = '429'
+                  ) AS rate_limited_calls,
+                  COALESCE(
+                      (array_agg(metadata->'failure'->>'http_status'
+                                 ORDER BY started_at DESC))[1] = '429',
+                      false
+                  ) AS ended_on_rate_limit
            FROM trace_usage
            WHERE user_id = $1
              AND eval_attempt ~>=~ $2 AND eval_attempt ~<~ $3
@@ -234,6 +249,8 @@ impl AttemptRow {
             cost_usd: self.cost_usd,
             worst_price_source: format!("{:?}", worst_source(&self.price_sources)),
             estimated_calls: self.estimated_calls,
+            rate_limited_calls: self.rate_limited_calls,
+            ended_on_rate_limit: self.ended_on_rate_limit,
         }
     }
 }

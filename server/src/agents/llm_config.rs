@@ -27,7 +27,8 @@ const LOCAL_ROUTING_TOKEN_TTL_SECONDS: u64 = 10 * 60;
 const CONFIG_JSON: &str = "json_build_object(\
      'id', id, 'name', name, 'provider', provider, 'model', model, \
      'fallback_models', fallback_models, 'temperature', temperature, \
-     'max_tokens', max_tokens, 'api_key_secret_name', api_key_secret_name, \
+     'max_tokens', max_tokens, 'reasoning_effort', reasoning_effort, \
+     'api_key_secret_name', api_key_secret_name, \
      'pinned', pinned, 'pinned_model', pinned_model, \
      'tier1_model', tier1_model, 'tier2_model', tier2_model, 'tier3_model', tier3_model, \
      'embedding_provider', embedding_provider, 'embedding_model', embedding_model, \

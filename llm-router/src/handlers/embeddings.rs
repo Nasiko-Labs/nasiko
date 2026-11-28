@@ -214,6 +214,7 @@ mod tests {
             fallback_models: vec!["anthropic/claude-haiku-4-5".into()],
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
             api_key_secret_name: None,
             pinned: false,
             pinned_model: None,

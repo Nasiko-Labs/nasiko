@@ -87,6 +87,44 @@ Models, rewriters and reviewers are named by LLM config name (or id). The rewrit
 reviewers default to the config of the model the sessions mostly used: a model that rewrote or
 screened the tasks still runs, and its scores are marked optimistic.
 
+### Is a cheaper reasoning effort good enough?
+
+An LLM config can set `reasoning_effort` (`low`, `medium`, `high`, `xhigh`, `max`). The router
+sends it in each provider's form: `reasoning_effort` for OpenAI-compatible endpoints (OpenAI,
+Groq, OpenRouter), `output_config.effort` for Anthropic. A model that refuses the value is
+repaired by the router (for example to the cheapest value it lists), and the repair is logged.
+One config per effort is one run model each:
+
+```sh
+for e in low medium high; do
+  nasiko llm-config create --name gptoss-$e --provider groq --model openai/gpt-oss-120b \
+    --reasoning-effort $e
+done
+nasiko eval runs create --dataset <dataset> --model gptoss-low --model gptoss-medium \
+  --model gptoss-high --wait
+nasiko eval report <run>
+nasiko eval gate <run> --baseline gptoss-high --candidate gptoss-low --max-drop 10
+```
+
+The report leads with one line per model run at several efforts: its lowest effort against its
+highest, tasks resolved and cost per task. `nasiko eval gate` exits 1 when the candidate's
+resolved rate is below the baseline's minus the allowed drop even at the top of its 95% range,
+so a switch is blocked only when the drop is more than noise; a drop noise could explain passes
+with a warning.
+
+To block a switch in CI, see the example workflow `docs/examples/effort-gate.yml`.
+
+For Claude Code itself, the session reporter records each call's `/effort`, and
+`nasiko eval sessions` shows it per session. `nasiko eval effort-advice --repo owner/name
+[--dataset <id>]` compares your own sessions by effort: cost per session, whether each effort's
+work passed its tests (with a dataset built from those sessions), the cheapest effort that
+passed as often as the highest, and what the last 30 days of sessions above it would have saved.
+It flags a small sample.
+
+An attempt whose last router call was refused with HTTP 429 (a provider rate limit) is
+`provider_limit`: it says nothing about the model, so the report leaves it out of every rate and
+cost and counts it under "not run".
+
 ## API
 
 | Route | What it does |

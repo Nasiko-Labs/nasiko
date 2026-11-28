@@ -469,6 +469,9 @@ pub struct EmbeddingArgs {
     pub embedding_model_override: bool,
 }
 
+/// The `--reasoning-effort` values the server accepts (`llm_configs.reasoning_effort`).
+const REASONING_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 #[derive(Subcommand)]
 pub enum LlmConfigCommands {
     /// Create a reusable LLM config in your library
@@ -486,6 +489,9 @@ pub enum LlmConfigCommands {
         temperature: Option<f64>,
         #[arg(long = "max-tokens")]
         max_tokens: Option<i64>,
+        /// How hard a reasoning model thinks; unset leaves the model's default
+        #[arg(long = "reasoning-effort", value_parser = REASONING_EFFORTS)]
+        reasoning_effort: Option<String>,
         /// Name of your user-secret holding the provider API key
         #[arg(long = "api-key-secret")]
         api_key_secret: Option<String>,
@@ -534,6 +540,9 @@ pub enum LlmConfigCommands {
         temperature: Option<f64>,
         #[arg(long = "max-tokens")]
         max_tokens: Option<i64>,
+        /// How hard a reasoning model thinks; unset leaves the model's default
+        #[arg(long = "reasoning-effort", value_parser = REASONING_EFFORTS)]
+        reasoning_effort: Option<String>,
         /// Name of your user-secret holding the provider API key
         #[arg(long = "api-key-secret")]
         api_key_secret: Option<String>,
@@ -1231,6 +1240,37 @@ pub enum EvalSubCommands {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// Which Claude Code settings (model and /effort) are enough for your work, and what switching
+    /// to them would save, from your own sessions
+    #[command(name = "settings-advice", alias = "effort-advice")]
+    SettingsAdvice {
+        #[arg(long, default_value = "claude")]
+        harness: String,
+        /// Only the sessions in this repository (`owner/name`), so like is compared with like
+        #[arg(long)]
+        repo: Option<String>,
+        /// A dataset built from these sessions: also check whether each effort's work passed its
+        /// tests
+        #[arg(long)]
+        dataset: Option<String>,
+        /// The window the saving is projected over
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+    },
+    /// Exit 1 when a candidate model or effort resolves fewer tasks than the baseline, beyond the
+    /// allowed drop and beyond noise. For CI, before a switch.
+    Gate {
+        run: String,
+        /// The run model in use now, e.g. an LLM config at high effort
+        #[arg(long)]
+        baseline: String,
+        /// The run model to switch to
+        #[arg(long)]
+        candidate: String,
+        /// Largest drop in resolved rate allowed, in percentage points
+        #[arg(long = "max-drop", default_value_t = 10.0)]
+        max_drop: f64,
+    },
     /// The pipeline on this machine: local Claude Code logs, local git and Docker
     Local {
         #[command(subcommand)]
@@ -1888,6 +1928,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 fallback,
                 temperature,
                 max_tokens,
+                reasoning_effort,
                 api_key_secret,
                 secret_value,
                 pin,
@@ -1904,6 +1945,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 fallback,
                 temperature,
                 max_tokens,
+                reasoning_effort,
                 api_key_secret,
                 secret_value,
                 pin,
@@ -1921,6 +1963,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 clear_fallbacks,
                 temperature,
                 max_tokens,
+                reasoning_effort,
                 api_key_secret,
                 secret_value,
                 pin,
@@ -1942,6 +1985,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 clear_fallbacks,
                 temperature,
                 max_tokens,
+                reasoning_effort,
                 api_key_secret,
                 secret_value,
                 pin,
@@ -2116,6 +2160,18 @@ pub fn dispatch_eval(cmd: EvalSubCommands) -> Result<()> {
             EvalRunCommands::Rm { id } => remote::delete_run(&id),
         },
         EvalSubCommands::Report { run, format } => remote::report(&run, &format),
+        EvalSubCommands::SettingsAdvice {
+            harness,
+            repo,
+            dataset,
+            days,
+        } => remote::settings_advice(&harness, repo.as_deref(), dataset.as_deref(), days),
+        EvalSubCommands::Gate {
+            run,
+            baseline,
+            candidate,
+            max_drop,
+        } => remote::gate(&run, &baseline, &candidate, max_drop),
         EvalSubCommands::Local { command } => dispatch_eval_local(command),
     }
 }

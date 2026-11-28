@@ -24,6 +24,7 @@ use tokio::time::Instant;
 use super::attempts::AttemptLog;
 use super::{KeyOwner, ProviderClient, ProviderError, provider_for};
 use crate::config::GatewayConfig;
+use crate::effort::ReasoningEffort;
 use crate::error::GatewayError;
 use crate::ir::{ChatChunk, ChatRequest, ChatResponse};
 use crate::resolver::ResolvedConfig;
@@ -507,6 +508,13 @@ fn strip_param(req: &mut ChatRequest, cfg: &mut ResolvedConfig, param: &str) -> 
             cfg.agent_id.clear();
             had
         }
+        // The provider adds the config's effort itself, so clearing only `extra` would let the
+        // retry send the rejected value again.
+        "reasoning_effort" => {
+            let had = req.extra.remove(param).is_some() || cfg.reasoning_effort.is_some();
+            cfg.reasoning_effort = None;
+            had
+        }
         other => req.extra.remove(other).is_some(),
     }
 }
@@ -537,6 +545,27 @@ fn apply_param(req: &mut ChatRequest, cfg: &mut ResolvedConfig, param: &str, val
             req.max_tokens = Some(n);
             cfg.max_tokens = Some(n);
             changed
+        }
+        // When the config set the effort, the provider writes it over `extra`, so the repair
+        // must land on the config: a value the config can hold replaces it; one it can't
+        // (`none`, `minimal`) clears it and rides in `extra`. Without a config effort, the
+        // request's own field is repaired below like any other.
+        "reasoning_effort" if cfg.reasoning_effort.is_some() => {
+            let before = (cfg.reasoning_effort, req.extra.get(param).cloned());
+            match value
+                .as_str()
+                .and_then(|v| v.parse::<ReasoningEffort>().ok())
+            {
+                Some(effort) => {
+                    cfg.reasoning_effort = Some(effort);
+                    req.extra.remove(param);
+                }
+                None => {
+                    cfg.reasoning_effort = None;
+                    req.extra.insert(param.to_string(), value);
+                }
+            }
+            before != (cfg.reasoning_effort, req.extra.get(param).cloned())
         }
         other => {
             if req.extra.get(other) == Some(&value) {
@@ -602,6 +631,7 @@ pub(crate) fn build_attempts(primary: &ResolvedConfig, cfg: &GatewayConfig) -> V
             fallback_models: Vec::new(),
             temperature: primary.temperature,
             max_tokens: primary.max_tokens,
+            reasoning_effort: None,
             has_llm_config: primary.has_llm_config,
             // Fallback attempts are never pinned — pinning disables fallbacks upstream.
             pinned_model: None,
@@ -651,6 +681,7 @@ mod tests {
             fallback_models: fallbacks.into_iter().map(String::from).collect(),
             temperature: Some(0.3),
             max_tokens: Some(100),
+            reasoning_effort: None,
             has_llm_config: false,
             pinned_model: None,
             tier1_model: None,
@@ -729,6 +760,79 @@ mod tests {
             &mut applied
         ));
         assert_eq!(applied.len(), 1);
+    }
+
+    #[test]
+    fn a_repair_replaces_the_configs_effort_so_the_retry_does_not_resend_it() {
+        let provider =
+            crate::providers::OpenAiProvider::new(reqwest::Client::new(), "http://x".into());
+        let mut req = chat_req();
+        let mut cfg = ResolvedConfig {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..primary("openai", vec![])
+        };
+        let mut applied: Vec<ParamFix> = Vec::new();
+
+        assert!(try_fix_param(
+            &provider,
+            &reasoning_effort_rejection(),
+            &mut req,
+            &mut cfg,
+            &mut applied
+        ));
+
+        // `none` is not a config effort, so it rides in `extra` and the config's is cleared.
+        assert_eq!(cfg.reasoning_effort, None);
+        assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("none")));
+    }
+
+    #[test]
+    fn a_repair_to_a_listed_effort_sets_the_config_effort() {
+        let provider =
+            crate::providers::OpenAiProvider::new(reqwest::Client::new(), "http://x".into());
+        let err = ProviderError::Status {
+            status: 400,
+            message: json!({
+                "error": {
+                    "message": "Unsupported value: 'reasoning_effort' does not support 'max' with this model. Supported values are: 'low', 'medium', 'high'.",
+                    "type": "invalid_request_error",
+                    "param": "reasoning_effort",
+                    "code": "unsupported_value"
+                }
+            })
+            .to_string(),
+            retryable: false,
+        };
+        let mut req = chat_req();
+        let mut cfg = ResolvedConfig {
+            reasoning_effort: Some(ReasoningEffort::Max),
+            ..primary("openai", vec![])
+        };
+        let mut applied: Vec<ParamFix> = Vec::new();
+
+        assert!(try_fix_param(
+            &provider,
+            &err,
+            &mut req,
+            &mut cfg,
+            &mut applied
+        ));
+
+        assert_eq!(cfg.reasoning_effort, Some(ReasoningEffort::Low));
+        assert!(!req.extra.contains_key("reasoning_effort"));
+    }
+
+    #[test]
+    fn dropping_reasoning_effort_clears_the_configs_effort() {
+        let mut req = chat_req();
+        let mut cfg = ResolvedConfig {
+            reasoning_effort: Some(ReasoningEffort::Low),
+            ..primary("openai", vec![])
+        };
+
+        assert!(strip_param(&mut req, &mut cfg, "reasoning_effort"));
+        assert_eq!(cfg.reasoning_effort, None);
+        assert!(!strip_param(&mut req, &mut cfg, "reasoning_effort"));
     }
 
     #[test]
@@ -962,6 +1066,7 @@ mod tests {
             fallback_models: vec!["openai/gpt-4o-mini".into()],
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
             has_llm_config: false,
             pinned_model: None,
             tier1_model: None,
@@ -1044,6 +1149,7 @@ mod tests {
             fallback_models: vec![],
             temperature: Some(0.1),
             max_tokens: None,
+            reasoning_effort: None,
             has_llm_config: false,
             pinned_model: None,
             tier1_model: None,
@@ -1437,6 +1543,7 @@ mod tests {
             fallback_models: vec![], // pinned → no fallbacks
             temperature: None,       // config sets none; the request carries it
             max_tokens: None,
+            reasoning_effort: None,
             has_llm_config: true,
             pinned_model: Some("claude-opus-4-8".into()),
             tier1_model: None,
@@ -1490,6 +1597,7 @@ mod tests {
             fallback_models: vec!["openai/gpt-4o-mini".into()],
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
             has_llm_config: false,
             pinned_model: None,
             tier1_model: None,

@@ -168,6 +168,10 @@ pub struct CodingAgentCallAccounting {
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_geo: Option<String>,
+    /// The reasoning effort the call was made at, as the harness records it (Claude Code's
+    /// `/effort`: `low` … `max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub conflicting_observations: bool,
 }
@@ -497,6 +501,7 @@ impl CodingAgentEventV1 {
                     &accounting.speed,
                     &accounting.service_tier,
                     &accounting.inference_geo,
+                    &accounting.effort,
                 ]
                 .into_iter()
                 .flatten()

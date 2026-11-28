@@ -1,0 +1,36 @@
+# Example GitHub Actions workflow: block a change to the team's default model or reasoning effort
+# when a Nasiko eval run shows the new setting resolves fewer tasks, beyond the allowed drop and
+# beyond noise. Copy it to .github/workflows/ in the repository that holds the setting.
+#
+# Secrets:
+#   NASIKO_CONFIG  the contents of ~/.nasiko/config.json from a machine signed in to your Nasiko
+#                  server (`nasiko connect <url>`, `nasiko auth login`); its session expires, so
+#                  refresh it when the job reports "not logged in".
+# Variables:
+#   NASIKO_EVAL_RUN  the run that compares the two settings (`nasiko eval runs create …`)
+name: effort-gate
+
+on:
+  pull_request:
+    paths:
+      - ".nasiko/default-effort" # or wherever your team records its default
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install the Nasiko CLI
+        run: |
+          curl -fsSL https://registry.nasiko.com/r/nasiko/install | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Sign in
+        env:
+          NASIKO_CONFIG: ${{ secrets.NASIKO_CONFIG }}
+        run: |
+          mkdir -p ~/.nasiko
+          printf '%s' "$NASIKO_CONFIG" > ~/.nasiko/config.json
+          chmod 600 ~/.nasiko/config.json
+      - name: Gate the switch
+        run: |
+          nasiko eval gate "${{ vars.NASIKO_EVAL_RUN }}" \
+            --baseline gptoss-high --candidate gptoss-low --max-drop 10

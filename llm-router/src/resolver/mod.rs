@@ -39,6 +39,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::GatewayConfig;
+use crate::effort::ReasoningEffort;
 use crate::error::GatewayError;
 use crate::providers::ProviderDialect;
 
@@ -57,6 +58,9 @@ pub struct LLMConfig {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
+    /// How hard a reasoning model thinks; `None` leaves the model's default.
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub api_key_secret_name: Option<String>,
     /// Compliance lock (Level 1): when `true`, the model router never re-selects — the
@@ -108,6 +112,8 @@ pub struct ResolvedConfig {
     pub fallback_models: Vec<String>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<i64>,
+    /// The config's reasoning effort, sent in the provider's own form; `None` sends nothing.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Whether `model`/`provider` came from an explicit `llm_config` row (vs. the platform
     /// defaults). Used by the model router only to tag Level 4 (config) vs Level 5 (default).
     pub has_llm_config: bool,
@@ -488,6 +494,7 @@ type ConfigRow = (
     sqlx::types::Json<Vec<String>>, // fallback_models (JSONB)
     Option<f64>,                    // temperature
     Option<i64>,                    // max_tokens
+    Option<String>,                 // reasoning_effort
     Option<String>,                 // api_key_secret_name
     bool,                           // pinned
     Option<String>,                 // pinned_model
@@ -502,7 +509,7 @@ type ConfigRow = (
 
 /// The `llm_configs` columns the resolver reads, in [`ConfigRow`] order.
 const CONFIG_COLS: &str = "provider, model, fallback_models, temperature, max_tokens, \
-     api_key_secret_name, pinned, pinned_model, tier1_model, tier2_model, tier3_model, \
+     reasoning_effort, api_key_secret_name, pinned, pinned_model, tier1_model, tier2_model, tier3_model, \
      embedding_provider, embedding_model, embedding_api_key_secret_name, \
      embedding_model_override";
 
@@ -513,16 +520,18 @@ fn row_to_config(r: ConfigRow) -> LLMConfig {
         fallback_models: r.2.0,
         temperature: r.3,
         max_tokens: r.4,
-        api_key_secret_name: r.5,
-        pinned: r.6,
-        pinned_model: r.7,
-        tier1_model: r.8,
-        tier2_model: r.9,
-        tier3_model: r.10,
-        embedding_provider: r.11,
-        embedding_model: r.12,
-        embedding_api_key_secret_name: r.13,
-        embedding_model_override: r.14,
+        // The column's CHECK admits only known names, so a parse failure cannot happen.
+        reasoning_effort: r.5.and_then(|e| e.parse().ok()),
+        api_key_secret_name: r.6,
+        pinned: r.7,
+        pinned_model: r.8,
+        tier1_model: r.9,
+        tier2_model: r.10,
+        tier3_model: r.11,
+        embedding_provider: r.12,
+        embedding_model: r.13,
+        embedding_api_key_secret_name: r.14,
+        embedding_model_override: r.15,
     }
 }
 
@@ -1092,6 +1101,7 @@ async fn resolve_loaded(
         fallback_models: plan.fallback_models,
         temperature: plan.temperature,
         max_tokens: plan.max_tokens,
+        reasoning_effort: plan.reasoning_effort,
         has_llm_config,
         pinned_model: plan.pinned_model,
         tier1_model: plan.tier1_model,
@@ -1122,6 +1132,7 @@ async fn resolve_loaded(
         pinned_model = ?resolved.pinned_model,
         temperature = ?resolved.temperature,
         max_tokens = ?resolved.max_tokens,
+        reasoning_effort = ?resolved.reasoning_effort,
         fallback_models = ?resolved.fallback_models,
         api_key_secret_name = ?secret_name,
         api_key_source = if secret_name.is_some() && !owner_id.is_empty() { "per-user-secret" } else { "platform-key" },
@@ -1549,6 +1560,7 @@ struct ConfigPlan {
     fallback_models: Vec<String>,
     temperature: Option<f64>,
     max_tokens: Option<i64>,
+    reasoning_effort: Option<ReasoningEffort>,
     api_key_secret_name: Option<String>,
     pinned_model: Option<String>,
     tier1_model: Option<String>,
@@ -1707,6 +1719,7 @@ fn plan_config(
                 fallback_models: c.fallback_models,
                 temperature: c.temperature,
                 max_tokens: c.max_tokens,
+                reasoning_effort: c.reasoning_effort,
                 api_key_secret_name: c.api_key_secret_name,
                 pinned_model,
                 tier1_model: c.tier1_model,
@@ -1730,6 +1743,7 @@ fn plan_config(
             fallback_models: Vec::new(),
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
             api_key_secret_name: None,
             pinned_model: agent_pinned_model.map(str::to_string),
             tier1_model: None,
@@ -1894,6 +1908,7 @@ mod tests {
             fallback_models: vec!["openai/gpt-4o-mini".into()],
             temperature: Some(0.5),
             max_tokens: Some(1024),
+            reasoning_effort: None,
             api_key_secret_name: secret_name.map(str::to_string),
             pinned: false,
             pinned_model: None,
@@ -3119,6 +3134,7 @@ mod shared_user_tests {
             fallback_models: vec![],
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
             api_key_secret_name: secret_name.map(str::to_string),
             pinned: false,
             pinned_model: None,

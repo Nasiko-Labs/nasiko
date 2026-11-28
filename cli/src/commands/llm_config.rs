@@ -140,6 +140,7 @@ pub fn create(
     fallback: Vec<String>,
     temperature: Option<f64>,
     max_tokens: Option<i64>,
+    reasoning_effort: Option<String>,
     api_key_secret: Option<String>,
     secret_value: Option<String>,
     pin: bool,
@@ -156,6 +157,7 @@ pub fn create(
         "fallback_models": fallback,
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "reasoning_effort": reasoning_effort,
         "api_key_secret_name": api_key_secret,
         "secret_value": secret_value,
         "pinned": pin,
@@ -258,6 +260,7 @@ pub fn update(
     clear_fallbacks: bool,
     temperature: Option<f64>,
     max_tokens: Option<i64>,
+    reasoning_effort: Option<String>,
     api_key_secret: Option<String>,
     secret_value: Option<String>,
     pin: bool,
@@ -318,6 +321,8 @@ pub fn update(
         body[key] = value;
     }
     body["clear_embedding_model"] = json!(embedding.clear);
+    // The server COALESCEs it, so an omitted flag (null) keeps the current effort.
+    body["reasoning_effort"] = json!(reasoning_effort);
     if embedding.args.embedding_model_override {
         body["embedding_model_override"] = json!(true);
     }
@@ -551,6 +556,7 @@ pub fn get(agent: &str, json_out: bool) -> Result<()> {
             }
             print_field("temperature", cfg.get("temperature"));
             print_field("max_tokens", cfg.get("max_tokens"));
+            print_field("reasoning_effort", cfg.get("reasoning_effort"));
             print_field("api_key_secret_name", cfg.get("api_key_secret_name"));
             print_field("pinned", cfg.get("pinned"));
             print_field("pinned_model", cfg.get("pinned_model"));
