@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use nasiko_evals::grade::{self, FailureClass, Grade, GradeInput, Resolution};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::report::{self, AttemptRecord};
+use nasiko_evals::spec::{EnvSpec, Language};
 use nasiko_evals::{PriceQuality, RouterUsage, TestPathRules, TokenUsage, agent, diff, harvest};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner, BatchStop};
 use serde_json::json;
@@ -134,15 +135,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
             name: format!("eval-agent-{}", attempt.id),
             image: task.image.clone(),
             command: vec!["bash".into(), format!("/eval/in/{}", agent::SCRIPT_FILE)],
-            env: vec![
-                (
-                    "OPENCODE_CONFIG".into(),
-                    format!("/eval/in/{}", agent::CONFIG_FILE),
-                ),
-                (opencode::ROUTER_TOKEN_ENV.into(), token),
-                ("HOME".into(), "/tmp/home".into()),
-                ("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()),
-            ],
+            env: agent_env(&spec, token),
             inputs: vec![
                 text(
                     agent::CONFIG_FILE,
@@ -240,20 +233,40 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     store::finish_attempt(&state.db, attempt.id, &record, &model_patch, &artifacts).await
 }
 
+fn agent_env(spec: &EnvSpec, token: String) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            "OPENCODE_CONFIG".into(),
+            format!("/eval/in/{}", agent::CONFIG_FILE),
+        ),
+        (opencode::ROUTER_TOKEN_ENV.into(), token),
+        ("HOME".into(), "/tmp/home".into()),
+    ];
+    if spec.language == Language::Rust {
+        env.push(("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()));
+    }
+    env
+}
+
+fn strip_tests_for_grading(spec: &EnvSpec, raw: &str) -> Result<Vec<diff::FileDiff>> {
+    let parsed = diff::parse_unified(raw).context("the agent's diff is unreadable")?;
+    Ok(diff::for_grading(
+        parsed,
+        &TestPathRules::for_spec(spec),
+        spec.language,
+    ))
+}
+
 /// The model's raw diff as graded: test files dropped, and its edits to inline Rust test
 /// modules undone (`nasiko_evals::harvest::graded_files`).
 async fn graded_patch(
     state: &AppState,
     user_id: Uuid,
     task: &nasiko_evals::TaskInstance,
-    spec: &nasiko_evals::spec::EnvSpec,
+    spec: &EnvSpec,
     raw: &str,
 ) -> Result<String> {
-    let files = diff::for_grading(
-        diff::parse_unified(raw).context("the agent's diff is unreadable")?,
-        &TestPathRules::from_globs(&spec.test_paths),
-        spec.language,
-    );
+    let files = strip_tests_for_grading(spec, raw)?;
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {
         BTreeMap::new()
@@ -512,5 +525,65 @@ mod tests {
             ..u
         };
         assert_eq!(router_usage(&unknown).worst_price, PriceQuality::Default);
+    }
+
+    #[test]
+    fn node_agent_env_omits_cargo_build_jobs_and_strips_dunder_tests() {
+        let rust = nasiko_evals::spec::propose("o/rs", &["Cargo.toml".into()], None).expect("rust");
+        let py =
+            nasiko_evals::spec::propose("o/py", &["pyproject.toml".into()], None).expect("python");
+        let node =
+            nasiko_evals::spec::propose("o/node", &["package.json".into()], None).expect("node");
+
+        assert!(
+            agent_env(&rust, "tok".into())
+                .iter()
+                .any(|(k, v)| k == "CARGO_BUILD_JOBS" && v == agent::CARGO_JOBS)
+        );
+        assert!(
+            !agent_env(&py, "tok".into())
+                .iter()
+                .any(|(k, _)| k == "CARGO_BUILD_JOBS")
+        );
+        let node_env = agent_env(&node, "tok".into());
+        assert!(!node_env.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS"));
+        assert!(
+            node_env
+                .iter()
+                .any(|(k, v)| k == opencode::ROUTER_TOKEN_ENV && v == "tok")
+        );
+
+        let raw = "\
+diff --git a/src/index.js b/src/index.js
+--- a/src/index.js
++++ b/src/index.js
+@@ -1 +1 @@
+-module.exports = 1;
++module.exports = 2;
+diff --git a/__tests__/unit.js b/__tests__/unit.js
+new file mode 100644
+--- /dev/null
++++ b/__tests__/unit.js
+@@ -0,0 +1 @@
++require('node:test');
+diff --git a/test/helper.js b/test/helper.js
+new file mode 100644
+--- /dev/null
++++ b/test/helper.js
+@@ -0,0 +1 @@
++exports.v = 1;
+diff --git a/test/unit.spec.ts b/test/unit.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/test/unit.spec.ts
+@@ -0,0 +1 @@
++export {};
+";
+        let kept: Vec<String> = strip_tests_for_grading(&node, raw)
+            .expect("strip")
+            .into_iter()
+            .map(|f| f.path().to_string())
+            .collect();
+        assert_eq!(kept, vec!["src/index.js", "test/helper.js"]);
     }
 }

@@ -272,7 +272,8 @@ pub fn has_tests(split: &SplitPatch) -> bool {
 }
 
 /// Whether the test patch for `language` changes a real test, not just shared test helpers
-/// (`tests/common/mod.rs` in Rust, `tests/conftest.py` or helper modules in Python).
+/// (`tests/common/mod.rs` in Rust, `tests/conftest.py` or helper modules in Python, or
+/// helpers/fixtures/mocks in Node).
 pub fn has_tests_for(split: &SplitPatch, language: Language) -> bool {
     match language {
         Language::Rust => split
@@ -283,6 +284,10 @@ pub fn has_tests_for(split: &SplitPatch, language: Language) -> bool {
             .test
             .iter()
             .any(|f| diff::is_python_test_filename(f.path()) || adds_python_test(f)),
+        Language::Node => split
+            .test
+            .iter()
+            .any(|f| f.new_path.is_some() && diff::is_node_test_path(f.path())),
     }
 }
 
@@ -724,5 +729,114 @@ mod tests {
             Language::Python
         ));
         assert!(!has_tests_for(&SplitPatch::default(), Language::Python));
+    }
+
+    #[test]
+    fn node_splits_and_never_runs_rust_inline_test_restoration() {
+        let js_src = "export function add(a, b) { return a + b; }\n";
+        let js_src_new = "export function add(a, b) { return Number(a) + Number(b); }\n";
+        let diff = format!(
+            "{}{}{}",
+            patch::diff_texts("src/add.js", Some(js_src), js_src_new),
+            patch::diff_texts(
+                "package.json",
+                Some("{\"name\":\"a\"}\n"),
+                "{\"name\":\"a\",\"version\":\"1.0.1\"}\n"
+            ),
+            patch::diff_texts(
+                "test/add.test.js",
+                None,
+                "import test from 'node:test';\ntest('add', () => {});\n"
+            ),
+        );
+        let mut parts = split_for(&diff, Language::Node).expect("splits");
+        assert_eq!(parts.gold.len(), 2);
+        assert_eq!(parts.test.len(), 1);
+        assert_eq!(parts.test[0].path(), "test/add.test.js");
+        assert!(inline_test_paths(&parts).is_empty());
+        split_inline_rust_tests(&mut parts, &BTreeMap::new()).expect("no-op for node");
+        assert_eq!(parts.gold.len(), 2);
+        assert!(has_tests_for(&parts, Language::Node));
+
+        let files = diff::parse_unified(&patch::diff_texts("src/add.ts", Some(js_src), js_src_new))
+            .expect("parses");
+        assert!(graded_paths(&files).is_empty());
+        let graded = graded_files(files.clone(), &BTreeMap::new()).expect("unchanged");
+        assert_eq!(graded, files);
+    }
+
+    #[test]
+    fn node_has_tests_classifies_real_tests_and_rejects_metadata_helpers_fixtures_mocks() {
+        let node_only = |path: &str, old: Option<&str>, new: &str| {
+            split_for(&patch::diff_texts(path, old, new), Language::Node).expect("splits")
+        };
+
+        // Real tests count.
+        assert!(has_tests_for(
+            &node_only("test/calc.test.js", Some("x\n"), "y\n"),
+            Language::Node
+        ));
+        assert!(has_tests_for(
+            &node_only("src/api.spec.ts", None, "test('api', () => {});\n"),
+            Language::Node
+        ));
+        assert!(has_tests_for(
+            &node_only("src/__tests__/calc.mjs", None, "test('m', () => {});\n"),
+            Language::Node
+        ));
+        assert!(has_tests_for(
+            &node_only(
+                "src/__mocks__/client.test.js",
+                None,
+                "test('mock', () => {});\n"
+            ),
+            Language::Node
+        ));
+
+        // Metadata, source-only, fixture-only, helper-only, and non-test mock changes do not count.
+        for (path, content) in [
+            ("package.json", "{\"name\":\"demo\"}\n"),
+            ("package-lock.json", "{\"lockfileVersion\":3}\n"),
+            ("src/calc.js", "export const a = 1;\n"),
+            ("src/calc.ts", "export const a: number = 1;\n"),
+            ("test/fixtures/user.json", "{}\n"),
+            ("__tests__/fixtures/seed.js", "export const u = {};\n"),
+            ("test/helpers.js", "export const h = () => {};\n"),
+            ("__tests__/helpers.ts", "export const h = () => {};\n"),
+            ("__tests__/testUtils.js", "export const h = () => {};\n"),
+            ("__mocks__/db.js", "export const db = {};\n"),
+            ("__tests__/__mocks__/db.js", "export const db = {};\n"),
+            ("__tests__/api.mock.ts", "export const m = {};\n"),
+        ] {
+            assert!(
+                !has_tests_for(&node_only(path, None, content), Language::Node),
+                "should not count as test: {path}"
+            );
+        }
+
+        // Deleted-only test file splits into `test` but does not qualify as proving tests.
+        let deleted = "\
+diff --git a/test/removed.test.js b/test/removed.test.js
+deleted file mode 100644
+--- a/test/removed.test.js
++++ /dev/null
+@@ -1 +0,0 @@
+-test('removed', () => {});
+";
+        let deleted_split = split_for(deleted, Language::Node).expect("splits deleted");
+        assert_eq!(deleted_split.test.len(), 1);
+        assert!(deleted_split.gold.is_empty());
+        assert!(!has_tests_for(&deleted_split, Language::Node));
+
+        // Renamed test file counts because destination exists and is a test path.
+        let renamed = "\
+diff --git a/test/old.test.js b/test/new.test.js
+similarity index 100%
+rename from test/old.test.js
+rename to test/new.test.js
+";
+        let renamed_split = split_for(renamed, Language::Node).expect("splits renamed");
+        assert!(has_tests_for(&renamed_split, Language::Node));
+        assert!(!has_tests_for(&SplitPatch::default(), Language::Node));
     }
 }

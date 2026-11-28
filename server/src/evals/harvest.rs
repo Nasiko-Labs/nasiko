@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use nasiko_evals::harvest::{self, FileVersions, Linked, Outcome};
 use nasiko_evals::link;
-use nasiko_evals::spec::{self, Language};
+use nasiko_evals::spec::{self, EnvSpec, Language, NodeProjectMetadata};
 use nasiko_evals::{TaskSource, TaskStatus};
 use serde_json::json;
 
@@ -102,12 +102,22 @@ async fn harvest_session(
         .get(&repo)
         .and_then(Option::as_ref)
         .ok_or_else(|| skipped("repo_not_accessible"))?;
-    ensure_spec(state, user, forge).await?;
+    let detected_language = ensure_spec(state, user, forge).await?;
 
     let mut ids = Vec::new();
     let mut skips = Vec::new();
     for linked in link_session(forge, &session, &placed, &roots, &edited).await? {
-        match draft_and_insert(state, dataset, forge, &session, session_id, &linked).await {
+        match draft_and_insert(
+            state,
+            dataset,
+            forge,
+            &session,
+            session_id,
+            &linked,
+            detected_language,
+        )
+        .await
+        {
             Ok(id) => ids.push(id),
             Err(SessionOutcome::Skipped(code)) => skips.push(code),
             Err(SessionOutcome::Failed(e)) => {
@@ -130,6 +140,7 @@ async fn draft_and_insert(
     session: &nasiko_evals::SessionRecord,
     session_id: &str,
     linked: &Linked,
+    detected_language: Option<Language>,
 ) -> std::result::Result<uuid::Uuid, SessionOutcome> {
     let (db, user) = (&state.db, dataset.user_id);
     let base = linked.first().parent.clone();
@@ -138,7 +149,7 @@ async fn draft_and_insert(
     }
     let gold = linked.last().sha.clone();
     let spec = store::spec(db, user, &forge.repo).await?;
-    let language = spec.as_ref().map_or(Language::Rust, |s| s.language);
+    let language = resolve_harvest_language(spec.as_ref(), detected_language);
     let mut split = harvest::split_for(&forge.diff(&base, &gold).await?, language)
         .context("unreadable diff")?;
     if language == Language::Rust {
@@ -165,10 +176,7 @@ async fn draft_and_insert(
     let source = TaskSource::new(session, &linked.slice, &commits);
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason = Some(
-            "unsupported: only Cargo (Rust) and Python (pytest) repositories can be built so far"
-                .into(),
-        );
+        task.x_nasiko.reject_reason = Some(UNSUPPORTED_REPO_REASON.into());
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"
@@ -215,38 +223,98 @@ async fn link_session(
     harvest::link_tasks(session, roots, candidates).map_err(|o| skipped(o.label()))
 }
 
+const UNSUPPORTED_REPO_REASON: &str = "unsupported: only Cargo (Rust), Python (pytest), and npm/node --test (Node.js) repositories can be built so far";
+
+fn resolve_harvest_language(spec: Option<&EnvSpec>, detected: Option<Language>) -> Language {
+    spec.map(|s| s.language)
+        .or(detected)
+        .unwrap_or(Language::Rust)
+}
+
+async fn forge_file_if_present(
+    forge: &Forge,
+    head: &str,
+    root: &[String],
+    name: &str,
+) -> Result<Option<String>> {
+    if root.iter().any(|f| f == name) {
+        forge.file_at(head, name).await
+    } else {
+        Ok(None)
+    }
+}
+
+async fn first_nonempty_file(
+    forge: &Forge,
+    head: &str,
+    root: &[String],
+    names: &[&str],
+) -> Result<Option<String>> {
+    for name in names {
+        if let Some(contents) = forge_file_if_present(forge, head, root, name).await?
+            && !contents.trim().is_empty()
+        {
+            return Ok(Some(contents));
+        }
+    }
+    Ok(None)
+}
+
 /// Proposes the repository's build and test settings the first time one of its sessions is
-/// harvested; a person may edit them (`PUT /api/evals/specs/...`).
-async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Result<()> {
-    if store::spec(&state.db, user, &forge.repo).await?.is_some() {
-        return Ok(());
+/// harvested; a person may edit them (`PUT /api/evals/specs/...`). Returns the detected or
+/// saved language so unsupported repos still classify patches using the right language rules.
+async fn ensure_spec(
+    state: &AppState,
+    user: uuid::Uuid,
+    forge: &Forge,
+) -> Result<Option<Language>> {
+    if let Some(existing) = store::spec(&state.db, user, &forge.repo).await? {
+        return Ok(Some(existing.language));
     }
     let head = forge.default_branch.as_str();
     let root = forge.root_files(head).await?;
-    let toolchain = match spec::detect_language(&root) {
+    let detected = spec::detect_language(&root);
+    let proposed = match detected {
         Some(Language::Rust) => {
             let mut found = None;
             for name in ["rust-toolchain.toml", "rust-toolchain"] {
-                if root.iter().any(|f| f == name) {
-                    found = forge.file_at(head, name).await?;
+                if let Some(contents) = forge_file_if_present(forge, head, &root, name).await? {
+                    found = Some(contents);
                     break;
                 }
             }
-            found
+            spec::propose(&forge.repo, &root, found.as_deref())
         }
         Some(Language::Python) => {
-            if root.iter().any(|f| f == ".python-version") {
-                forge.file_at(head, ".python-version").await?
-            } else {
-                None
-            }
+            let toolchain = forge_file_if_present(forge, head, &root, ".python-version").await?;
+            spec::propose(&forge.repo, &root, toolchain.as_deref())
+        }
+        Some(Language::Node) => {
+            let package_json = forge_file_if_present(forge, head, &root, "package.json").await?;
+            let package_lock_json =
+                forge_file_if_present(forge, head, &root, "package-lock.json").await?;
+            let tsconfig_json = forge_file_if_present(forge, head, &root, "tsconfig.json").await?;
+            let node_version =
+                first_nonempty_file(forge, head, &root, &[".node-version", ".nvmrc"]).await?;
+            spec::propose_node(
+                &forge.repo,
+                &root,
+                &NodeProjectMetadata {
+                    package_json: package_json.as_deref(),
+                    package_lock_json: package_lock_json.as_deref(),
+                    tsconfig_json: tsconfig_json.as_deref(),
+                    node_version: node_version.as_deref(),
+                },
+            )
         }
         None => None,
     };
-    if let Some(spec) = spec::propose(&forge.repo, &root, toolchain.as_deref()) {
+    if let Some(spec) = proposed {
+        let language = spec.language;
         store::save_spec(&state.db, user, &forge.repo, &spec).await?;
+        return Ok(Some(language));
     }
-    Ok(())
+    Ok(detected)
 }
 
 async fn enqueue_first_step(
@@ -268,4 +336,48 @@ async fn enqueue_first_step(
     enqueue(&state.db, &job).await?;
     notify(state);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_node_repo_falls_back_to_detected_language_instead_of_rust() {
+        let root = vec!["package.json".to_string(), "package-lock.json".to_string()];
+        let detected = spec::detect_language(&root);
+        assert_eq!(detected, Some(Language::Node));
+
+        let unsupported_spec = spec::propose_node(
+            "o/jest-app",
+            &root,
+            &NodeProjectMetadata {
+                package_json: Some(r#"{"name":"jest-app","scripts":{"test":"jest"}}"#),
+                package_lock_json: Some(r#"{"lockfileVersion":3}"#),
+                ..Default::default()
+            },
+        );
+        assert!(unsupported_spec.is_none());
+
+        let language = resolve_harvest_language(unsupported_spec.as_ref(), detected);
+        assert_eq!(language, Language::Node);
+
+        let diff = "\
+diff --git a/src/sum.js b/src/sum.js
+--- a/src/sum.js
++++ b/src/sum.js
+@@ -1 +1 @@
+-exports.sum = (a, b) => a - b;
++exports.sum = (a, b) => a + b;
+diff --git a/__tests__/sum.js b/__tests__/sum.js
+new file mode 100644
+--- /dev/null
++++ b/__tests__/sum.js
+@@ -0,0 +1 @@
++test('sum', () => {});
+";
+        let split = harvest::split_for(diff, language).expect("splits");
+        assert!(harvest::has_tests_for(&split, language));
+        assert!(UNSUPPORTED_REPO_REASON.contains("Node.js"));
+    }
 }

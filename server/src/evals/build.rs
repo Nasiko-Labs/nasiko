@@ -130,7 +130,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
 }
 
 /// The task's test scope: Cargo package/target scope for Rust (`None` when no package owns
-/// the task's files), or pytest test scope for Python.
+/// the task's files), pytest test scope for Python, or Node.js test file scope.
 async fn test_scope(
     forge: &Forge,
     spec: &EnvSpec,
@@ -142,6 +142,7 @@ async fn test_scope(
             let scope = spec::python_test_scope(&task.test_patch)?;
             Ok((!scope.is_empty()).then_some(scope))
         }
+        Language::Node => Ok(Some(spec::node_test_scope_for(spec, &task.test_patch)?)),
     }
 }
 
@@ -222,10 +223,7 @@ pub async fn test_run(
                 "cp /eval/in/model.patch /eval/in/test.patch /eval/ && exec bash /eval/in/run.sh"
                     .into(),
             ],
-            env: vec![(
-                "CARGO_BUILD_JOBS".into(),
-                nasiko_evals::agent::CARGO_JOBS.into(),
-            )],
+            env: test_run_env(spec),
             inputs: vec![
                 file("model.patch", model_patch),
                 file("test.patch", test_patch),
@@ -238,6 +236,17 @@ pub async fn test_run(
             before_stop: None,
         })
         .await?)
+}
+
+fn test_run_env(spec: &EnvSpec) -> Vec<(String, String)> {
+    if spec.language == Language::Rust {
+        vec![(
+            "CARGO_BUILD_JOBS".into(),
+            nasiko_evals::agent::CARGO_JOBS.into(),
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn test_limits(spec: &EnvSpec) -> BatchLimits {
@@ -367,5 +376,102 @@ mod tests {
 
         let before = spec::gate_eval_script(&spec, false, test_patch, &scope, &default).unwrap();
         assert!(before.contains("pytest --collect-only -q tests/test_new.py || exit 12"));
+    }
+
+    #[test]
+    fn node_test_run_omits_cargo_build_jobs_and_parses_tap() {
+        let rust = spec::propose("o/rs", &["Cargo.toml".into()], None).expect("rust");
+        let py = spec::propose("o/py", &["pyproject.toml".into()], None).expect("python");
+        let node = spec::propose_node(
+            "o/node",
+            &["package.json".into(), "tsconfig.json".into()],
+            &spec::NodeProjectMetadata {
+                package_json: Some(r#"{"name":"app","scripts":{"test":"node --test"}}"#),
+                tsconfig_json: Some(r#"{"compilerOptions":{"strict":true}}"#),
+                ..Default::default()
+            },
+        )
+        .expect("node ts");
+
+        assert!(
+            test_run_env(&rust)
+                .iter()
+                .any(|(k, v)| k == "CARGO_BUILD_JOBS" && v == nasiko_evals::agent::CARGO_JOBS)
+        );
+        assert!(test_run_env(&py).is_empty());
+        assert!(test_run_env(&node).is_empty());
+
+        let test_patch = "\
+diff --git a/test/existing.test.ts b/test/existing.test.ts
+--- a/test/existing.test.ts
++++ b/test/existing.test.ts
+@@ -1 +1 @@
++test('old', () => {});
+diff --git a/__tests__/new.test.ts b/__tests__/new.test.ts
+new file mode 100644
+--- /dev/null
++++ b/__tests__/new.test.ts
+@@ -0,0 +1 @@
++test('new', () => {});
+diff --git a/test/helper.ts b/test/helper.ts
+new file mode 100644
+--- /dev/null
++++ b/test/helper.ts
+@@ -0,0 +1 @@
++export const helper = true;
+";
+        let scope = spec::node_test_scope_for(&node, test_patch).expect("scope");
+        assert_eq!(
+            scope,
+            vec!["__tests__/new.test.ts", "test/existing.test.ts"]
+        );
+
+        let dunder_only_patch = "\
+diff --git a/__tests__/sole.ts b/__tests__/sole.ts
+new file mode 100644
+--- /dev/null
++++ b/__tests__/sole.ts
+@@ -0,0 +1 @@
++test('sole', () => {});
+";
+        assert_eq!(
+            spec::node_test_scope_for(&node, dunder_only_patch).expect("dunder sole"),
+            vec!["__tests__/sole.ts"]
+        );
+
+        let default = spec::eval_script(&node, &scope);
+        assert!(default.contains(
+            "node --experimental-strip-types --test --test-reporter=tap __tests__/new.test.ts test/existing.test.ts\n"
+        ));
+        let pristine =
+            spec::gate_eval_script(&node, true, test_patch, &scope, &default).expect("pristine");
+        assert!(pristine.contains(
+            "node --experimental-strip-types --test --test-reporter=tap test/existing.test.ts\n"
+        ));
+        assert!(!pristine.contains("__tests__/new.test.ts"));
+
+        let tap_outcome = BatchOutcome {
+            exit_code: Some(1),
+            stopped: None,
+            logs:
+                "TAP version 13\nok 1 - old works\nnot ok 2 - new fails\nok 3 - todo # SKIP\n1..3\n"
+                    .into(),
+            outputs: Default::default(),
+            wall: Duration::from_secs(1),
+        };
+        let parsed = read_gate_run(Setup::Before, &tap_outcome, &node).expect("read tap");
+        assert!(parsed.built);
+        assert_eq!(
+            parsed.results.get("old works"),
+            Some(&testlog::TestStatus::Passed)
+        );
+        assert_eq!(
+            parsed.results.get("new fails"),
+            Some(&testlog::TestStatus::Failed)
+        );
+        assert_eq!(
+            parsed.results.get("todo"),
+            Some(&testlog::TestStatus::Ignored)
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use regex::Regex;
 
-use crate::spec::{Language, PYTHON_TEST_PATHS, RUST_TEST_PATHS};
+use crate::spec::{Language, NODE_TEST_PATHS, PYTHON_TEST_PATHS, RUST_TEST_PATHS};
 
 /// One file's part of a unified diff.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +114,7 @@ pub fn join(files: &[FileDiff]) -> String {
 #[derive(Debug, Clone)]
 pub struct TestPathRules {
     patterns: Vec<Regex>,
+    node_rules: bool,
 }
 
 impl TestPathRules {
@@ -121,7 +122,10 @@ impl TestPathRules {
     /// one path part.
     pub fn from_globs(globs: &[String]) -> Self {
         let patterns = globs.iter().map(|g| glob_to_regex(g)).collect();
-        Self { patterns }
+        Self {
+            patterns,
+            node_rules: false,
+        }
     }
 
     /// Default test-path rules for a Rust workspace.
@@ -136,17 +140,257 @@ impl TestPathRules {
         Self::from_globs(&globs)
     }
 
+    /// Default test-path rules for a Node.js (JS/TS) repository.
+    ///
+    /// Matches explicit `*.test.*` / `*.spec.*` test files as well as JS/TS test files inside
+    /// `__tests__/` while excluding helpers, fixtures, mocks, snapshots, `.d.ts`, and
+    /// vendored/build output directories.
+    pub fn node_default() -> Self {
+        let globs: Vec<String> = NODE_TEST_PATHS.iter().map(|&s| s.to_string()).collect();
+        let mut rules = Self::from_globs(&globs);
+        rules.node_rules = true;
+        rules
+    }
+
     /// Default test-path rules for `language`.
     pub fn for_language(language: Language) -> Self {
         match language {
             Language::Rust => Self::rust_default(),
             Language::Python => Self::python_default(),
+            Language::Node => Self::node_default(),
         }
     }
 
+    /// Test-path rules for `spec`. Uses [`Self::node_default`] for unmodified default Node specs
+    /// so `__tests__/` files and support exclusions are honored consistently with harvest, while
+    /// preserving custom `test_paths` overrides for all languages.
+    pub fn for_spec(spec: &crate::spec::EnvSpec) -> Self {
+        if spec.language == Language::Node
+            && spec.test_paths.len() == NODE_TEST_PATHS.len()
+            && spec
+                .test_paths
+                .iter()
+                .zip(NODE_TEST_PATHS)
+                .all(|(a, b)| a == b)
+        {
+            return Self::node_default();
+        }
+        Self::from_globs(&spec.test_paths)
+    }
+
     pub fn is_test(&self, path: &str) -> bool {
+        if self.node_rules {
+            return is_node_test_path(path);
+        }
         self.patterns.iter().any(|p| p.is_match(path))
     }
+}
+
+/// Whether `path` is a safe repo-relative path for classification (not empty, not absolute,
+/// no leading `-`, no backslashes/control chars, no `.` or `..` segments).
+pub fn is_safe_repo_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('-')
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Returns the supported JS/TS extension (`js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts`, `cts`),
+/// excluding TypeScript declaration files (`.d.ts`, `.d.mts`, `.d.cts`).
+pub fn node_extension(path: &str) -> Option<&'static str> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts") {
+        return None;
+    }
+    ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]
+        .into_iter()
+        .find(|&ext| {
+            name.strip_suffix(ext)
+                .is_some_and(|rest| rest.ends_with('.'))
+        })
+}
+
+/// Whether `path` sits inside vendored dependencies or compiled/generated output folders rather
+/// than repository source/test files.
+fn in_ignored_node_dir(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    let dirs = &segments[..segments.len().saturating_sub(1)];
+    if dirs.iter().any(|&d| matches!(d, "node_modules" | ".git")) {
+        return true;
+    }
+    let under_tests = dirs
+        .iter()
+        .any(|&d| matches!(d, "__tests__" | "tests" | "test"));
+    if under_tests {
+        return false;
+    }
+    dirs.iter().any(|&d| {
+        matches!(
+            d,
+            "dist" | "build" | "out" | "coverage" | ".next" | ".nuxt" | ".turbo" | ".cache"
+        )
+    })
+}
+
+/// Whether `path`'s filename matches an explicit JS/TS test suffix (`*.test.<ext>` or
+/// `*.spec.<ext>`).
+pub fn is_node_test_filename(path: &str) -> bool {
+    if !is_safe_repo_path(path) || in_ignored_node_dir(path) {
+        return false;
+    }
+    let Some(ext) = node_extension(path) else {
+        return false;
+    };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = &name[..name.len() - ext.len() - 1];
+    stem.strip_suffix(".test")
+        .or_else(|| stem.strip_suffix(".spec"))
+        .is_some_and(|prefix| !prefix.is_empty())
+}
+
+/// Whether `path` lives inside a `__tests__/` directory (not as the folder name itself).
+pub fn in_node_dunder_tests_dir(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    segments.len() >= 2 && segments[..segments.len() - 1].contains(&"__tests__")
+}
+
+const NODE_SUPPORT_DIRS: [&str; 22] = [
+    "__mocks__",
+    "mocks",
+    "mock",
+    "__fixtures__",
+    "fixtures",
+    "fixture",
+    "__snapshots__",
+    "snapshots",
+    "helpers",
+    "helper",
+    "support",
+    "utils",
+    "util",
+    "shared",
+    "common",
+    "setup",
+    "stubs",
+    "stub",
+    "fakes",
+    "fake",
+    "testdata",
+    "data",
+];
+
+const NODE_SUPPORT_STEMS: [&str; 42] = [
+    "helper",
+    "helpers",
+    "testhelper",
+    "testhelpers",
+    "test_helper",
+    "test-helper",
+    "test_helpers",
+    "test-helpers",
+    "testutil",
+    "testutils",
+    "test_util",
+    "test-util",
+    "test_utils",
+    "test-utils",
+    "utils",
+    "util",
+    "fixture",
+    "fixtures",
+    "mock",
+    "mocks",
+    "stub",
+    "stubs",
+    "fake",
+    "fakes",
+    "support",
+    "setup",
+    "teardown",
+    "setuptests",
+    "setup_tests",
+    "setup-tests",
+    "globalsetup",
+    "global_setup",
+    "global-setup",
+    "globalteardown",
+    "global_teardown",
+    "global-teardown",
+    "common",
+    "shared",
+    "index",
+    "types",
+    "constants",
+    "config",
+];
+
+const NODE_SUPPORT_AFFIXES: [&str; 10] = [
+    "helper", "helpers", "fixture", "fixtures", "mock", "mocks", "stub", "fake", "support", "setup",
+];
+
+fn is_node_support_file_in_tests_dir(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    let dirs = &segments[..segments.len().saturating_sub(1)];
+    if dirs
+        .iter()
+        .any(|d| NODE_SUPPORT_DIRS.contains(&d.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    let Some(ext) = node_extension(path) else {
+        return true;
+    };
+    let name = segments.last().copied().unwrap_or(path);
+    let stem = &name[..name.len() - ext.len() - 1];
+    let lower = stem.to_ascii_lowercase();
+    if NODE_SUPPORT_STEMS.contains(&lower.as_str()) {
+        return true;
+    }
+    for kw in NODE_SUPPORT_AFFIXES {
+        if lower.starts_with(&format!("{kw}_"))
+            || lower.starts_with(&format!("{kw}-"))
+            || lower.starts_with(&format!("{kw}."))
+            || lower.ends_with(&format!("_{kw}"))
+            || lower.ends_with(&format!("-{kw}"))
+            || lower.ends_with(&format!(".{kw}"))
+        {
+            return true;
+        }
+    }
+    for prefix in [
+        "mock",
+        "helper",
+        "fixture",
+        "testHelper",
+        "testUtil",
+        "setup",
+    ] {
+        if let Some(rest) = stem.strip_prefix(prefix)
+            && rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path` classifies as an actual Node.js (JS/TS) test file.
+///
+/// Explicit `*.test.<ext>` / `*.spec.<ext>` files always qualify (unless inside vendored/build
+/// directories or malformed). Files inside `__tests__/` qualify only when they have a valid
+/// JS/TS extension and are not helper, fixture, mock, snapshot, or support files.
+pub fn is_node_test_path(path: &str) -> bool {
+    if !is_safe_repo_path(path) || in_ignored_node_dir(path) || node_extension(path).is_none() {
+        return false;
+    }
+    if is_node_test_filename(path) {
+        return true;
+    }
+    in_node_dunder_tests_dir(path) && !is_node_support_file_in_tests_dir(path)
 }
 
 /// Whether `path`'s filename follows Python test file naming (`test_*.py`, `*_test.py`,
@@ -431,5 +675,141 @@ diff --git a/sub/pyproject.toml b/sub/pyproject.toml
             Language::Rust,
         );
         assert_eq!(rust_kept.len(), 1);
+    }
+
+    #[test]
+    fn node_rules_classify_js_and_ts_tests_and_exclude_support_files() {
+        let rules = TestPathRules::for_language(Language::Node);
+
+        for ext in ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"] {
+            assert!(
+                rules.is_test(&format!("math.test.{ext}")),
+                "root test.{ext}"
+            );
+            assert!(
+                rules.is_test(&format!("src/utils/math.spec.{ext}")),
+                "nested spec.{ext}"
+            );
+            assert!(
+                rules.is_test(&format!("packages/core/__tests__/api.test.{ext}")),
+                "__tests__/api.test.{ext}"
+            );
+            assert!(
+                rules.is_test(&format!("src/__tests__/router.{ext}")),
+                "__tests__/router.{ext}"
+            );
+        }
+
+        // Source files and non-test files must not classify as tests.
+        for non_test in [
+            "src/index.js",
+            "src/testing.ts",
+            "src/contest.mts",
+            "package.json",
+            "package-lock.json",
+            "tsconfig.json",
+            "test/helpers.js",
+            "tests/fixtures/user.json",
+            "src/__mocks__/fs.js",
+            "src/types.test.d.ts",
+            "src/__tests__/types.d.ts",
+            "src/__tests__/snap.snap",
+            "src/__tests__/helpers.js",
+            "src/__tests__/helpers/setup.ts",
+            "src/__tests__/testUtils.ts",
+            "src/__tests__/setupTests.js",
+            "src/__tests__/fixtures/payload.js",
+            "src/__tests__/fixtureUser.ts",
+            "src/__tests__/__mocks__/db.js",
+            "src/__tests__/mocks/api.ts",
+            "src/__tests__/api.mock.js",
+            "src/__tests__/support/render.tsx",
+            "src/__tests__/index.ts",
+            "node_modules/pkg/math.test.js",
+            "dist/math.test.js",
+            "coverage/report.test.js",
+            "../escape.test.js",
+            "a/../b.test.js",
+            "/abs/math.test.js",
+            "-flag.test.js",
+            "src//math.test.js",
+            ".test.js",
+            "src\\.test.js",
+            "",
+        ] {
+            assert!(!rules.is_test(non_test), "should not be test: {non_test}");
+        }
+
+        // Mock-named or mock-dir file explicitly ending in .test.* / .spec.* IS a test.
+        assert!(rules.is_test("src/__mocks__/client.test.js"));
+        assert!(rules.is_test("src/api.mock.spec.ts"));
+
+        // `for_spec` honors Node `__tests__/` on default Node specs while preserving custom overrides.
+        let default_node = crate::spec::propose("o/n", &["package.json".into()], None).unwrap();
+        let default_rules = TestPathRules::for_spec(&default_node);
+        assert!(default_rules.is_test("src/__tests__/router.js"));
+        assert!(!default_rules.is_test("src/__tests__/helpers.js"));
+
+        let mut custom_node = default_node;
+        custom_node.test_paths = vec!["custom_tests/*.js".into()];
+        let custom_rules = TestPathRules::for_spec(&custom_node);
+        assert!(custom_rules.is_test("custom_tests/a.js"));
+        assert!(!custom_rules.is_test("src/__tests__/router.js"));
+    }
+
+    #[test]
+    fn node_patch_splitting_handles_add_modify_rename_delete_and_without_tests() {
+        let diff = "\
+diff --git a/src/math.ts b/src/math.ts
+--- a/src/math.ts
++++ b/src/math.ts
+@@ -1 +1 @@
+-export const a = 1;
++export const a = 2;
+diff --git a/__tests__/helpers.ts b/__tests__/helpers.ts
+--- a/__tests__/helpers.ts
++++ b/__tests__/helpers.ts
+@@ -1 +1 @@
+-export const h = 1;
++export const h = 2;
+diff --git a/src/__tests__/math.test.ts b/src/__tests__/math.test.ts
+new file mode 100644
+--- /dev/null
++++ b/src/__tests__/math.test.ts
+@@ -0,0 +1 @@
++// #[test] marker does not trigger Rust inline flagging
+diff --git a/test/old.test.js b/test/old.test.js
+deleted file mode 100644
+--- a/test/old.test.js
++++ /dev/null
+@@ -1 +0,0 @@
+-test('old', () => {});
+diff --git a/test/before.spec.mjs b/test/after.spec.mjs
+similarity index 100%
+rename from test/before.spec.mjs
+rename to test/after.spec.mjs
+";
+        let files = parse_unified(diff).expect("parses");
+        let rules = TestPathRules::node_default();
+        let split = split_tests(files.clone(), &rules);
+        assert_eq!(
+            split.gold.iter().map(FileDiff::path).collect::<Vec<_>>(),
+            vec!["src/math.ts", "__tests__/helpers.ts"]
+        );
+        assert_eq!(
+            split.test.iter().map(FileDiff::path).collect::<Vec<_>>(),
+            vec![
+                "src/__tests__/math.test.ts",
+                "test/old.test.js",
+                "test/after.spec.mjs"
+            ]
+        );
+        assert!(split.mixed.is_empty());
+
+        let stripped = without_tests(files, &rules);
+        assert_eq!(
+            stripped.iter().map(FileDiff::path).collect::<Vec<_>>(),
+            vec!["src/math.ts", "__tests__/helpers.ts"]
+        );
     }
 }

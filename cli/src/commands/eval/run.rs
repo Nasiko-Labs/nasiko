@@ -19,7 +19,7 @@ use nasiko_evals::grade::{self, AgentExit, Grade, GradeInput};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::prompt::{self, ChatPrompt};
 use nasiko_evals::report::AttemptRecord;
-use nasiko_evals::spec::EnvSpec;
+use nasiko_evals::spec::{EnvSpec, Language};
 use nasiko_evals::{TaskInstance, TestPathRules, agent, cost, diff, harvest, testlog};
 use serde::{Deserialize, Serialize};
 
@@ -378,14 +378,7 @@ impl ModelRun<'_> {
                     read_only: false,
                 },
             ],
-            env: vec![
-                ("OPENCODE_CONFIG".into(), "/eval/in/opencode.json".into()),
-                ("OPENAI_BASE_URL".into(), base_url.to_string()),
-                ("EVAL_GATEWAY_SECRET".into(), key.secret.clone()),
-                ("HOME".into(), "/tmp/home".into()),
-                // Fewer parallel rustc jobs: lower peak memory, so builds are not OOM-killed.
-                ("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()),
-            ],
+            env: agent_env(&spec, base_url, &key.secret),
             limits: JobLimits {
                 wall: Duration::from_secs(wall),
                 cpus: 4.0,
@@ -410,7 +403,7 @@ impl ModelRun<'_> {
             .and_then(|e| opencode::parse_export(e).ok());
         let exit = agent_exit(&outcome, &out_dir, agent_record.as_ref());
         let raw = fs::read_to_string(out_dir.join("raw.patch")).unwrap_or_default();
-        let rules = TestPathRules::from_globs(&spec.test_paths);
+        let rules = TestPathRules::for_spec(&spec);
         let files = diff::for_grading(diff::parse_unified(&raw)?, &rules, spec.language);
         let repo = spec
             .local_path
@@ -514,6 +507,28 @@ fn agent_exit(
     )
 }
 
+fn agent_env(spec: &EnvSpec, base_url: &str, secret: &str) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("OPENCODE_CONFIG".into(), "/eval/in/opencode.json".into()),
+        ("OPENAI_BASE_URL".into(), base_url.to_string()),
+        ("EVAL_GATEWAY_SECRET".into(), secret.to_string()),
+        ("HOME".into(), "/tmp/home".into()),
+    ];
+    if spec.language == Language::Rust {
+        // Fewer parallel rustc jobs: lower peak memory, so builds are not OOM-killed.
+        env.push(("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()));
+    }
+    env
+}
+
+fn grade_env(spec: &EnvSpec) -> Vec<(String, String)> {
+    if spec.language == Language::Rust {
+        vec![("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into())]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Applies `<dir>/model.patch` and the task's test patch in a fresh container with no network,
 /// and runs the tests. Returns the script's exit code and the parsed results.
 pub fn grade_patch(
@@ -548,7 +563,7 @@ pub fn grade_patch(
             container: "/eval".into(),
             read_only: true,
         }],
-        env: vec![("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into())],
+        env: grade_env(spec),
         limits,
         label: label.to_string(),
         before_stop: None,
@@ -858,5 +873,88 @@ mod tests {
         let patch = fs::read_to_string(&out).expect("saved");
         assert!(patch.contains("+fn b() {}"), "{patch}");
         assert!(patch.contains("+fn c() {}"), "{patch}");
+    }
+
+    #[test]
+    fn node_execution_gates_cargo_env_strips_dunder_tests_and_grades_tap() {
+        let rust = nasiko_evals::spec::propose("o/rs", &["Cargo.toml".into()], None).unwrap();
+        let py = nasiko_evals::spec::propose("o/py", &["pyproject.toml".into()], None).unwrap();
+        let node = nasiko_evals::spec::propose("o/node", &["package.json".into()], None).unwrap();
+
+        assert!(
+            agent_env(&rust, "http://gw", "sec")
+                .iter()
+                .any(|(k, _)| k == "CARGO_BUILD_JOBS")
+        );
+        assert!(
+            !agent_env(&py, "http://gw", "sec")
+                .iter()
+                .any(|(k, _)| k == "CARGO_BUILD_JOBS")
+        );
+        assert!(
+            !agent_env(&node, "http://gw", "sec")
+                .iter()
+                .any(|(k, _)| k == "CARGO_BUILD_JOBS")
+        );
+        assert_eq!(grade_env(&rust).len(), 1);
+        assert!(grade_env(&node).is_empty());
+
+        // `TestPathRules::for_spec` strips both `*.test.*` and `__tests__/` files, keeping helpers.
+        let raw = "\
+diff --git a/src/math.js b/src/math.js
+--- a/src/math.js
++++ b/src/math.js
+@@ -1 +1 @@
++exports.add = (a, b) => a + b;
+diff --git a/src/__tests__/math.js b/src/__tests__/math.js
+--- a/src/__tests__/math.js
++++ b/src/__tests__/math.js
+@@ -1 +1 @@
++test('cheat', () => {});
+diff --git a/src/__tests__/helpers.js b/src/__tests__/helpers.js
+--- a/src/__tests__/helpers.js
++++ b/src/__tests__/helpers.js
+@@ -1 +1 @@
++exports.h = 1;
+";
+        let kept = diff::without_tests(
+            diff::parse_unified(raw).expect("parses"),
+            &TestPathRules::for_spec(&node),
+        );
+        assert_eq!(
+            kept.iter().map(|f| f.path()).collect::<Vec<_>>(),
+            vec!["src/math.js", "src/__tests__/helpers.js"]
+        );
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("model.patch"), diff::join(&kept)).expect("write");
+        let fake = crate::commands::eval::containers::tests::FakeContainers::default();
+        *fake.outcomes.lock().expect("lock") = vec![JobOutcome {
+            exit_code: Some(0),
+            stopped: None,
+            stdout: "TAP version 13\n# Subtest: adds\nok 1 - adds\n1..1\n".into(),
+            stderr: String::new(),
+            wall: Duration::from_secs(1),
+        }];
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.fail_to_pass = vec!["adds".into()];
+        task.eval_script = nasiko_evals::spec::eval_script(&node, &[]);
+        let (code, results) = grade_patch(
+            &fake,
+            &task,
+            &node,
+            dir.path(),
+            test_limits(&node, 2048),
+            "run-node",
+        )
+        .expect("grades");
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            results.get("adds"),
+            Some(&nasiko_evals::testlog::TestStatus::Passed)
+        );
+        let jobs = fake.jobs.lock().expect("lock");
+        assert!(jobs[0].env.is_empty());
     }
 }
