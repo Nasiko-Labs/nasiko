@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::build::{sanitize, test_limits};
 use super::containers::{Containers, JobLimits, JobOutcome, JobSpec, Mount, Network, StopReason};
 use super::dataset;
-use super::gateway::{self, GatewayPlan};
+use super::gateway::{self, GatewayAttempt, GatewayPlan};
 use super::git::Repo;
 use super::images::opencode_version;
 use super::llm::LlmClient;
@@ -274,7 +274,11 @@ impl ModelRun<'_> {
                 ),
                 attempts: keys
                     .iter()
-                    .map(|k| (k.secret.clone(), k.tag.clone()))
+                    .map(|k| GatewayAttempt {
+                        secret: k.secret.clone(),
+                        tag: k.tag.clone(),
+                        params: None,
+                    })
                     .collect(),
                 container: format!("nasiko-eval-gw-{}", sanitize(self.run_id)),
                 networks: vec![self.network.to_string()],
