@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::lang::{self, RepoFiles};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec};
+use nasiko_evals::lang::{self, RepoFiles, python};
+use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec, Language};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
 use super::containers::{Containers, ImageBuild, JobLimits, JobSpec, Mount, Network};
@@ -127,7 +127,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, &spec, task)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -176,9 +176,14 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
+/// The task's test scope: for Python, the test modules its hidden tests add or change
+/// ([`python::test_scope`]); for Rust, the Cargo packages owning the files the fix and its tests
+/// change ([`spec::task_test_scope`]).
+fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
+    if spec.language == Language::Python {
+        return python::test_scope(&task.test_patch)?
+            .context("the task's tests change no test module, so it has none to run");
+    }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {

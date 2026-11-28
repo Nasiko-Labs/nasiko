@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::TaskInstance;
-use crate::diff::{SplitPatch, TestPathRules};
+use crate::diff::{FileDiff, SplitPatch, TestPathRules};
 use crate::spec::{EnvSpec, Language};
 
 pub mod python;
@@ -80,6 +80,31 @@ impl Language {
         match self {
             Language::Rust => crate::harvest::has_tests(split),
             Language::Python => python::has_tests(split),
+        }
+    }
+}
+
+/// The model's changes as graded. Its edits to test files (by the spec's rules, either side of a
+/// rename, deletions included) are dropped, so the hidden test patch applied over them is what
+/// runs; so are, for languages with them, its edits to the files that configure how tests run.
+pub fn graded_changes(files: Vec<FileDiff>, spec: &EnvSpec) -> Vec<FileDiff> {
+    let tests = TestPathRules::from_globs(&spec.test_paths);
+    files
+        .into_iter()
+        .filter(|f| !tests.touches(f) && !spec.language.configures_tests(f))
+        .collect()
+}
+
+impl Language {
+    /// Whether a change touches, on either side, a file that changes how tests are run or
+    /// judged ([`python::configures_tests`]). Cargo's are the code itself, so none for Rust.
+    pub fn configures_tests(self, file: &FileDiff) -> bool {
+        match self {
+            Language::Rust => false,
+            Language::Python => [&file.old_path, &file.new_path]
+                .into_iter()
+                .flatten()
+                .any(|p| python::configures_tests(p)),
         }
     }
 }
@@ -170,5 +195,54 @@ mod tests {
         assert_eq!(json["log_parser"], "pytest");
         let back: spec::EnvSpec = serde_json::from_value(json).expect("deserialises");
         assert_eq!(back, spec);
+    }
+
+    fn python_spec() -> EnvSpec {
+        let mut repo = files(&["pyproject.toml"]);
+        repo.texts
+            .insert("pyproject.toml".into(), "[project]\nname = \"p\"\n".into());
+        detect("o/p", &repo).expect("python")
+    }
+
+    fn graded_paths(raw: &str, spec: &EnvSpec) -> Vec<String> {
+        let files = crate::diff::parse_unified(raw).expect("parses");
+        graded_changes(files, spec)
+            .iter()
+            .map(|f| f.path().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn an_agent_cannot_edit_delete_or_reconfigure_the_tests_it_is_graded_by() {
+        let edit = |path: &str| crate::patch::diff_texts(path, Some("a = 1\n"), "a = 2\n");
+        let raw = [
+            edit("src/pkg/core.py"),
+            edit("tests/test_core.py"),
+            edit("tests/conftest.py"),
+            "diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n".to_string(),
+            edit("pytest.ini"),
+            edit("pyproject.toml"),
+            edit("setup.cfg"),
+            edit("tox.ini"),
+            edit("src/sitecustomize.py"),
+            edit("src/pkg/evil.pth"),
+            edit("src/pkg/__pycache__/core.cpython-312.pyc"),
+            edit(".pytest_cache/v/cache/lastfailed"),
+        ]
+        .concat();
+        assert_eq!(graded_paths(&raw, &python_spec()), ["src/pkg/core.py"]);
+    }
+
+    #[test]
+    fn rust_grading_still_drops_only_test_files() {
+        let rust = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let edit = |path: &str| crate::patch::diff_texts(path, Some("a\n"), "b\n");
+        let raw = [
+            edit("src/lib.rs"),
+            edit("tests/it.rs"),
+            edit("pyproject.toml"),
+        ]
+        .concat();
+        assert_eq!(graded_paths(&raw, &rust), ["src/lib.rs", "pyproject.toml"]);
     }
 }

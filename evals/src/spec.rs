@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::testlog::LogParserKind;
+use crate::testlog::{LogParserKind, PYTEST_JUNIT_PATH, PYTEST_REPORT_BEGIN, PYTEST_REPORT_END};
 
 /// Build and test settings for one repository.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,18 +167,31 @@ pub const EXIT_TEST_PATCH: i32 = 11;
 pub const EXIT_BUILD: i32 = 12;
 
 /// The grading script run in a fresh container. It applies `/eval/model.patch` (when present),
-/// then `/eval/test.patch`, compiles, and runs the tests. SWE-bench keeps the same script per
-/// row as `eval_script`.
+/// then `/eval/test.patch` over it, so the hidden tests are the ones that run whatever the model
+/// did, compiles, and runs the tests. SWE-bench keeps the same script per row as `eval_script`.
 pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
     format!(
         "#!/bin/bash\nset -uo pipefail\ncd /testbed\n\
          if [ -s /eval/model.patch ]; then git apply --whitespace=nowarn /eval/model.patch || exit {EXIT_MODEL_PATCH}; fi\n\
          if [ -s /eval/test.patch ]; then git apply --whitespace=nowarn /eval/test.patch || exit {EXIT_TEST_PATCH}; fi\n\
          {build} || exit {EXIT_BUILD}\n\
-         {test}\n",
+         {test}\n{report}",
         build = with_scope(&spec.build_cmd, scope),
         test = with_scope(&spec.test_cmd, scope),
+        report = report_dump(spec.log_parser),
     )
+}
+
+/// After a pytest run, its JUnit report printed between markers (see `testlog`), keeping
+/// pytest's exit code. Nothing for Cargo, whose output is the report.
+fn report_dump(parser: LogParserKind) -> String {
+    match parser {
+        LogParserKind::Cargo => String::new(),
+        LogParserKind::Pytest => format!(
+            "status=$?\necho '{PYTEST_REPORT_BEGIN}'\ncat {PYTEST_JUNIT_PATH} 2>/dev/null\n\
+             echo\necho '{PYTEST_REPORT_END}'\nexit $status\n"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -297,5 +310,24 @@ mod tests {
         assert!(apply < build && build < test);
         assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast"));
         assert_eq!(cargo_scope(&[]), vec!["--workspace"]);
+        assert!(
+            !script.contains(PYTEST_REPORT_BEGIN),
+            "Rust's script is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_pytest_script_prints_its_junit_report_and_keeps_the_test_exit_code() {
+        let files = crate::lang::RepoFiles {
+            paths: vec!["pyproject.toml".into()],
+            texts: [("pyproject.toml".into(), "[project]\nname = \"p\"\n".into())].into(),
+        };
+        let spec = crate::lang::detect("o/p", &files).expect("python");
+        let script = eval_script(&spec, &["tests/test_a.py".into()]);
+        let test = script.find("python -m pytest -rA").expect("tests");
+        let report = script.find(PYTEST_REPORT_BEGIN).expect("prints the report");
+        assert!(test < report);
+        assert!(script.contains(&format!("cat {PYTEST_JUNIT_PATH}")));
+        assert!(script.trim_end().ends_with("exit $status"), "{script}");
     }
 }

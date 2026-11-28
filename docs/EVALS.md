@@ -44,7 +44,31 @@ heartbeat, and a job whose server stopped is taken over.
   with a price in the router's price book: a model the router cannot price stops at the
   preflight rather than producing a guessed cost. The attempt runs on the config's own model,
   pinned, so neither tier routing nor a fallback stands in for it.
-* Only Claude Code sessions and Cargo (Rust) repositories, so far.
+* Only Claude Code sessions, and Cargo (Rust) or Python (pytest) repositories, so far.
+
+### Python repositories
+
+A repository with no root `Cargo.toml` and a `pyproject.toml`, `setup.py`, `setup.cfg`,
+`requirements*.txt`, `tox.ini` or `pytest.ini` is a Python one. The project may also sit in a
+subfolder (a monorepo). Its spec, which you can edit like a Rust one, is proposed this way:
+
+* **Image:** `python:<version>-trixie`, the version taken from `.python-version`, else the
+  newest supported one `requires-python` allows (3.12 first). The project is installed while the
+  image is built, with network: `uv pip install --system -e ".[test]"` (the first of the `test`,
+  `tests`, `testing` and `dev` extras it declares), its requirement files and `tox.ini` deps,
+  then `pytest` and `pytest-timeout`. The gate, the agent's tests and the grader need no network.
+* **Tests:** the test modules the task's hidden tests add or change, run with
+  `pytest -rA --junitxml=… -o junit_family=xunit1` with random order and reruns switched off and
+  a per-test timeout. Results are read from the JUnit report (the `-rA` summary if there is
+  none), by pytest node id: `tests/test_a.py::TestX::test_y[param]`.
+* **How outcomes count:** passed, xfail and non-strict xpass count as passed (pytest's own run
+  stays green); failed and setup/teardown errors as failed; skipped as neither, so a skipped test
+  (one that needs the network, say) is in neither list. A test module that fails to import
+  counts as failed for its tests: new tests that cannot import the old code are exactly the ones
+  that fail before the fix.
+* **Test files:** `test_*.py`, `*_test.py`, `conftest.py` and everything under `tests/` or
+  `test/`, fixtures and data included. A model's edits to them, and to `pytest.ini`, `tox.ini`,
+  `setup.cfg`, `pyproject.toml`, `sitecustomize.py` or `.pth` files, are not graded.
 
 ### A local model served by llama-server
 
@@ -113,8 +137,8 @@ Every object is its owner's: another user's id reads as `404`.
   the attempt the router files the calls under and the LLM config they run on, so the agent
   cannot tag its calls as another attempt or pick another model.
 * **Grading and gate containers**: the same task image with no network: apply the model's patch
-  (test files and its edits to inline Rust tests removed), apply the hidden test patch, build and
-  run the tests.
+  (test files, its edits to inline Rust tests and, for Python, to test configuration removed),
+  apply the hidden test patch over it, build and run the tests.
 * Every container runs with all Linux capabilities dropped, `no-new-privileges`, CPU, memory,
   process and disk limits and a wall-clock limit (45 minutes per attempt). When an attempt is
   stopped for a limit, its changes are saved first and graded.
@@ -137,10 +161,12 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 
 ## Limits and known gaps
 
-* Claude Code sessions and Cargo repositories only.
+* Claude Code sessions, and Cargo or Python (pytest) repositories only.
 * A session is usable only if it was synced with chat history, and after its repository was
   recorded (re-sync older sessions to backfill it).
-* Tests run per affected Cargo package; integration tests that need a database or network fail
-  in the sandbox and drop out of the lists.
+* Tests run per affected Cargo package, or per changed Python test module; tests that need a
+  database or network fail in the sandbox and drop out of the lists.
+* A Python fix that adds or changes dependencies cannot pass the gate: the image is installed at
+  the commit before the fix, and the gate has no network.
 * Few sessions end in a single clean commit, so a meaningful score needs many sessions.
 * Attempt tags live with the router's hot usage rows (90 days).

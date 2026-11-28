@@ -5,7 +5,7 @@
 use regex::Regex;
 use toml_edit::DocumentMut;
 
-use crate::diff::SplitPatch;
+use crate::diff::{self, DiffError, SplitPatch};
 use crate::lang::RepoFiles;
 use crate::spec::{DEFAULT_MEMORY_MIB, EnvSpec, Language};
 use crate::testlog::LogParserKind;
@@ -70,16 +70,21 @@ const RUNNER_PACKAGES: &str = "pytest pytest-timeout";
 /// The task repository is one fresh commit with no tags, so a version read from git would fail.
 const SCM_VERSION_ENV: &str = "SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 ";
 
-/// Collecting is Python's compile step: new tests that import code the old version lacks fail
-/// here, which the gate reads as "does not build" just as for Rust.
-const BUILD_CMD: &str = "python -m pytest --collect-only -q -p no:cacheprovider {scope}";
-/// `-rA` prints one line per test with its id and outcome. Random order and silent reruns are
-/// switched off so the gate sees flaky tests; one module that fails to import does not stop the
-/// rest; `--maxfail` overrides a repo's `-x`; a hanging test fails alone instead of losing the
-/// whole report.
+/// Python has no compile step worth the name. An import error in a test module is a failure of
+/// its tests, not of the build: new tests that cannot import the old code are exactly the ones
+/// that fail before the fix. So "building" checks only that the test files exist (on the old
+/// code, a test file the commit adds does not, and that run cannot tell what passed before) and
+/// that pytest runs.
+const BUILD_CMD: &str = "ls {scope} > /dev/null && python -m pytest --version";
+/// The JUnit report (`xunit1`, whose test cases carry their file) is what the parser reads;
+/// `-rA` prints one line per test as a fallback. Random order and silent reruns are switched
+/// off so the gate sees flaky tests; one module that fails to import does not stop the rest;
+/// `--maxfail` overrides a repo's `-x`; a hanging test fails alone instead of losing the report.
+/// The report's path is `testlog::PYTEST_JUNIT_PATH`.
 const TEST_CMD: &str = "python -m pytest -rA --tb=no -p no:cacheprovider -p no:randomly \
                         -p no:rerunfailures --continue-on-collection-errors --maxfail=1000000 \
-                        --timeout=300 {scope}";
+                        --timeout=300 -o junit_family=xunit1 \
+                        --junitxml=/tmp/nasiko-pytest.xml {scope}";
 const RUN_TIMEOUT_SECS: u64 = 1800;
 
 /// The Python spec for a repository, or `None` when it holds no Python project (or one that
@@ -121,6 +126,45 @@ pub fn has_tests(split: &SplitPatch) -> bool {
         .filter_map(|f| f.new_path.as_deref())
         .any(is_test_module)
 }
+
+/// The tests the gate and the grader run: the test modules the hidden test patch adds or changes
+/// (deleted ones are gone), sorted. `None` when it touches none, only `conftest.py` or data.
+pub fn test_scope(test_patch: &str) -> Result<Option<Vec<String>>, DiffError> {
+    let mut modules: Vec<String> = diff::parse_unified(test_patch)?
+        .into_iter()
+        .filter_map(|f| f.new_path)
+        .filter(|p| is_test_module(p))
+        .collect();
+    modules.sort();
+    modules.dedup();
+    Ok((!modules.is_empty()).then_some(modules))
+}
+
+/// Files that change how pytest finds, runs or judges tests, or that Python runs at start-up:
+/// configuration (`pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`), `sitecustomize.py`,
+/// `usercustomize.py` and `.pth` files, plus bytecode and pytest's cache. A model's edits to
+/// them are not graded, so it cannot add a plugin that rewrites outcomes or deselect the hidden
+/// tests. Dependency edits in them would be inert anyway: grading neither reinstalls nor has
+/// network.
+pub fn configures_tests(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let generated = path
+        .split('/')
+        .any(|part| part == "__pycache__" || part == ".pytest_cache");
+    TEST_CONFIG_FILES.contains(&name)
+        || name.ends_with(".pth")
+        || name.ends_with(".pyc")
+        || generated
+}
+
+const TEST_CONFIG_FILES: [&str; 6] = [
+    "pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    "pyproject.toml",
+    "sitecustomize.py",
+    "usercustomize.py",
+];
 
 /// A file pytest collects tests from by default: `test_*.py` or `*_test.py`.
 pub fn is_test_module(path: &str) -> bool {
@@ -572,17 +616,17 @@ addopts = "-ra"
                 "uv pip install --system pytest pytest-timeout",
             ]
         );
-        assert!(
-            spec.build_cmd
-                .starts_with("python -m pytest --collect-only")
-        );
-        assert!(spec.build_cmd.ends_with("{scope}"));
+        assert!(spec.build_cmd.contains("ls {scope}"));
+        assert!(spec.build_cmd.contains("python -m pytest --version"));
+        let junit = format!("--junitxml={}", crate::testlog::PYTEST_JUNIT_PATH);
         for flag in [
             "-rA",
             "--continue-on-collection-errors",
             "-p no:randomly",
             "-p no:rerunfailures",
             "--timeout=",
+            "-o junit_family=xunit1",
+            junit.as_str(),
         ] {
             assert!(spec.test_cmd.contains(flag), "{flag}: {}", spec.test_cmd);
         }
@@ -775,6 +819,28 @@ addopts = "-ra"
         ] {
             assert!(!rules.is_test(fix), "{fix} is part of the fix");
         }
+    }
+
+    #[test]
+    fn the_test_scope_is_the_test_modules_the_hidden_patch_leaves_in_place() {
+        let patch = [
+            crate::patch::diff_texts("tests/test_b.py", Some("\n"), "def test_b(): pass\n"),
+            crate::patch::diff_texts("tests/test_a.py", None, "def test_a(): pass\n"),
+            crate::patch::diff_texts("tests/conftest.py", Some("\n"), "import pytest\n"),
+            crate::patch::diff_texts("tests/data/x.json", None, "{}\n"),
+            "diff --git a/tests/test_gone.py b/tests/test_gone.py\ndeleted file mode 100644\n--- a/tests/test_gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_gone(): pass\n".to_string(),
+        ]
+        .concat();
+        assert_eq!(
+            test_scope(&patch).expect("parses"),
+            Some(vec![
+                "tests/test_a.py".to_string(),
+                "tests/test_b.py".to_string()
+            ])
+        );
+        let helpers_only = crate::patch::diff_texts("tests/conftest.py", Some("\n"), "x = 1\n");
+        assert_eq!(test_scope(&helpers_only).expect("parses"), None);
+        assert!(test_scope("not a diff").is_err());
     }
 
     #[test]
