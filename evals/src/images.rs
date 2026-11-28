@@ -35,7 +35,7 @@ const CARGO_LEAN_ENV: &str = "ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 
                               CARGO_PROFILE_TEST_DEBUG=0\n";
 
 /// Go images run offline: the `golang` base is the toolchain, so Go must not fetch another one.
-const GO_ENV: &str = "ENV GOTOOLCHAIN=local\n";
+const GO_ENV: &str = "ENV GOTOOLCHAIN=local GOFLAGS=-p=2\n";
 
 /// Compile jobs for the warm build: it runs on a shared image builder with little memory, where
 /// a large workspace at full parallelism runs out of it. Test runs keep their own CPUs.
