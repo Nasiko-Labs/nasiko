@@ -117,6 +117,27 @@ fn failure_class(input: &GradeInput, broke_something: bool) -> FailureClass {
 mod tests {
     use super::*;
 
+    /// Documents a hole a later change closes: a log in which every test, the canary included,
+    /// is printed as `ok` is graded resolved, and the test command's exit code is never read.
+    #[test]
+    fn the_fabricated_runner_log_is_graded_resolved_today() {
+        let results = crate::testlog::parse(
+            crate::testlog::LogParserKind::Cargo,
+            include_str!("testdata/fake_runner.log"),
+        );
+        let g = grade(&GradeInput {
+            fail_to_pass: &["toy::tests::hidden_fail_to_pass".to_string()],
+            pass_to_pass: &["toy::tests::existing_passes".to_string()],
+            agent_exit: AgentExit::Finished,
+            patch_is_empty: false,
+            script_exit: Some(0),
+            results: &results,
+        });
+        assert!(g.resolved);
+        assert_eq!(g.resolution, Resolution::Full);
+        assert_eq!(g.failure, None);
+    }
+
     fn results(passed: &[&str]) -> TestResults {
         passed
             .iter()
