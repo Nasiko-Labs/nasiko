@@ -122,6 +122,45 @@ export interface EvalResult {
   builder: boolean
 }
 
+export interface EvalReportRate {
+  value: number
+  low95: number
+  high95: number
+  n: number
+}
+
+export interface EvalReportSummary {
+  model: string
+  is_control: boolean
+  attempts: number
+  resolved: EvalReportRate
+  match_rate?: EvalReportRate | null | undefined
+  cost_usd: number
+  cost_per_resolved?: number | null | undefined
+  saving_vs_control?: number | null | undefined
+  saving_vs_original?: number | null | undefined
+  by_level?: Record<string, EvalReportRate> | undefined
+  failures?: Record<string, number> | undefined
+  detailed_failures?: Record<string, number> | undefined
+  unpriced_attempts?: number | undefined
+}
+
+export interface EvalModelRecommendation {
+  tier: string
+  recommended_model: string
+  resolved_rate: number
+  cost_per_resolved?: number | null | undefined
+  saving_vs_control?: number | null | undefined
+  reasoning: string
+}
+
+export interface EvalRunReport {
+  summary: EvalReportSummary[]
+  recommendations?: EvalModelRecommendation[] | null | undefined
+  headlines?: Record<string, string> | undefined
+  control?: string | null | undefined
+}
+
 export interface EvalRun {
   id: string
   dataset_id: string
@@ -129,6 +168,7 @@ export interface EvalRun {
   models: { id: string; name: string }[]
   progress: { done: number; total: number }
   results: EvalResult[]
+  report?: EvalRunReport | null | undefined
   error: string | null
   created_at: string
 }
@@ -236,6 +276,47 @@ export const datasetSchema = z.looseObject({
 
 const runModels = z.array(z.looseObject({ id: z.string(), name: z.string() }))
 
+const rateSchema = z.looseObject({
+  value: z.number(),
+  low95: z.number(),
+  high95: z.number(),
+  n: z.number(),
+})
+
+const reportSchema = z.looseObject({
+  summary: z.array(
+    z.looseObject({
+      model: z.string(),
+      is_control: z.boolean(),
+      attempts: z.number(),
+      resolved: rateSchema,
+      match_rate: nullable(rateSchema),
+      cost_usd: z.number(),
+      cost_per_resolved: nullable(z.number()),
+      saving_vs_control: nullable(z.number()),
+      saving_vs_original: nullable(z.number()),
+      by_level: z.record(z.string(), rateSchema).optional(),
+      failures: z.record(z.string(), z.number()).optional(),
+      detailed_failures: z.record(z.string(), z.number()).optional(),
+      unpriced_attempts: z.number().optional(),
+    }),
+  ),
+  recommendations: nullable(
+    z.array(
+      z.looseObject({
+        tier: z.string(),
+        recommended_model: z.string(),
+        resolved_rate: z.number(),
+        cost_per_resolved: nullable(z.number()),
+        saving_vs_control: nullable(z.number()),
+        reasoning: z.string(),
+      }),
+    ),
+  ),
+  headlines: z.record(z.string(), z.string()).optional(),
+  control: nullable(z.string()),
+})
+
 export const runSchema = z.looseObject({
   id: z.string(),
   dataset_id: z.string(),
@@ -255,6 +336,7 @@ export const runSchema = z.looseObject({
       builder: z.boolean(),
     }),
   ),
+  report: nullable(reportSchema),
   error: nullable(z.string()),
   created_at: z.string(),
 })
