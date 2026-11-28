@@ -1386,7 +1386,11 @@ pub enum EvalLocalCommands {
         /// Dataset (NAME or NAME@VERSION)
         #[arg(long)]
         dataset: String,
-        /// Model short names from config.json (repeatable); the configured control runs first
+        /// What to test (repeatable); the configured control runs first. A model short name
+        /// from config.json (`sonnet`), a named setup from its "setups" (`fast`), a model
+        /// with request parameters (`sonnet@effort=low,temperature=0.2`; keys effort,
+        /// temperature, max_tokens, top_p), or a planner then an executor
+        /// (`plan=opus@effort=high+build=haiku`)
         #[arg(long = "model")]
         models: Vec<String>,
         /// Attempts per task

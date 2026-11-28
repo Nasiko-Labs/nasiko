@@ -5,7 +5,7 @@
 //! from `/api/evals/usage` with a real price, start the gateway, run the attempts on N workers,
 //! then stop the gateway. After all models, read the router's totals per attempt tag.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +20,7 @@ use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::prompt::{self, ChatPrompt};
 use nasiko_evals::report::AttemptRecord;
 use nasiko_evals::spec::EnvSpec;
-use nasiko_evals::{TaskInstance, TestPathRules, agent, cost, diff, harvest, testlog};
+use nasiko_evals::{TaskInstance, TestPathRules, agent, cost, diff, harvest, setup, testlog};
 use serde::{Deserialize, Serialize};
 
 use super::build::{sanitize, test_limits};
@@ -154,6 +154,44 @@ pub fn run(
     info.finished_at = Some(Utc::now());
     store.save_json(&run_dir.join("run.json"), &info)?;
     Ok(info)
+}
+
+/// The run's entries, the control first: each `--model` value is a `setups` name in
+/// config.json, else a model short name or an inline spec (`sonnet@effort=low`,
+/// `plan=opus+build=haiku`). The control is resolved the same way and always runs first.
+pub fn resolve_entries(config: &EvalConfig, wanted: &[String]) -> Result<Vec<setup::Entry>> {
+    let models: BTreeSet<String> = config.models.keys().cloned().collect();
+    if let Some(name) = config.setups.keys().find(|n| models.contains(*n)) {
+        bail!("{name:?} is both a model and a setup in config.json; rename the setup");
+    }
+    let resolve = |value: &str| -> Result<setup::Entry> {
+        let entry = match config.setups.get(value) {
+            Some(spec) => setup::parse_entry(spec, Some(value), &models),
+            None => setup::parse_entry(value, None, &models),
+        };
+        entry.with_context(|| format!("--model {value:?}"))
+    };
+    let mut entries: Vec<setup::Entry> = Vec::new();
+    for value in config.control.iter().chain(wanted) {
+        let entry = resolve(value)?;
+        if !entries.iter().any(|e| e.label == entry.label) {
+            entries.push(entry);
+        }
+    }
+    if entries.is_empty() {
+        bail!("name at least one model with --model (short names from config.json)");
+    }
+    let planned = entries
+        .iter()
+        .any(|e| matches!(e.setup, setup::Setup::Planned { .. }));
+    if planned && config.plan_minutes >= config.attempt_minutes {
+        bail!("plan_minutes must be less than attempt_minutes in config.json");
+    }
+    if planned && config.plan_max_steps >= config.max_steps {
+        bail!("plan_max_steps must be less than max_steps in config.json");
+    }
+    setup::check_slugs(&entries)?;
+    Ok(entries)
 }
 
 /// The dataset must be built by stronger models than the ones tested: a model that rewrote a
@@ -696,6 +734,46 @@ fn write_predictions(store: &Store, run_dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    fn setup_config() -> EvalConfig {
+        serde_json::from_value(serde_json::json!({
+            "models": {
+                "sonnet": {"provider": "openrouter", "model": "s"},
+                "opus": {"provider": "openrouter", "model": "o"},
+                "haiku": {"provider": "openrouter", "model": "h"}
+            },
+            "setups": {"fast": "sonnet@effort=low"},
+            "control": "sonnet"
+        }))
+        .expect("config")
+    }
+
+    fn wanted(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn entries_resolve_and_put_the_control_first() {
+        let config = setup_config();
+        let entries = resolve_entries(
+            &config,
+            &wanted(&["fast", "opus", "sonnet", "sonnet@effort=high"]),
+        )
+        .expect("resolves");
+        let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["sonnet", "fast", "opus", "sonnet@effort=high"]);
+        assert_eq!(entries[1].slug, "fast");
+
+        let mut shadowing = setup_config();
+        shadowing.setups.insert("sonnet".into(), "opus".into());
+        assert!(resolve_entries(&shadowing, &wanted(&["opus"])).is_err());
+        assert!(resolve_entries(&config, &wanted(&["nope"])).is_err());
+
+        let mut tight = setup_config();
+        tight.plan_max_steps = tight.max_steps;
+        assert!(resolve_entries(&tight, &wanted(&["plan=opus+build=haiku"])).is_err());
+        assert!(resolve_entries(&tight, &wanted(&["opus"])).is_ok());
+    }
     use super::*;
 
     #[test]
