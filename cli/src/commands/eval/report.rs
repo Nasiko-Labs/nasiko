@@ -6,9 +6,15 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use nasiko_evals::TaskInstance;
+use nasiko_evals::recommend::{
+    Backtest, BacktestInput, CascadeResult, Settings, WARM_UP_TASKS, backtest, simulate_cascade,
+};
 use nasiko_evals::report::{self, AttemptRecord, ModelSummary};
 use nasiko_evals::stats::{self, Interval, SwitchDecision, SwitchVerdict};
 
+use super::dataset;
+use super::recommend::{History, load_history};
 use super::run::{RunInfo, attempt_files};
 use super::store::Store;
 
@@ -38,10 +44,14 @@ pub struct ReportArgs {
     pub candidate: Option<String>,
 }
 
-/// Everything a report is built from, read once from the run folder.
+/// Everything a report is built from, read once from the run folder and the eval root.
 pub struct RunData {
     pub info: RunInfo,
     pub records: Vec<AttemptRecord>,
+    /// Every finished run, for the recommender's backtest; the error when it cannot be read.
+    pub history: std::result::Result<History, String>,
+    /// This run's frozen tasks, for its cascade simulation.
+    pub run_tasks: std::result::Result<Vec<TaskInstance>, String>,
 }
 
 pub struct ReportOptions {
@@ -73,7 +83,21 @@ pub fn load(store: &Store, run_id: &str) -> Result<RunData> {
         .into_iter()
         .map(|(_, f)| f.record)
         .collect();
-    Ok(RunData { info, records })
+    let reference = format!("{}@{}", info.dataset, info.dataset_version);
+    let run_tasks = dataset::load(store, &reference)
+        .map(|(_, tasks)| tasks)
+        .map_err(|e| format!("{e:#}"));
+    Ok(RunData {
+        info,
+        records,
+        history: read_history(store),
+        run_tasks,
+    })
+}
+
+/// Every finished run's history, or why it could not be read; never fails the report.
+pub fn read_history(store: &Store) -> std::result::Result<History, String> {
+    load_history(store).map_err(|e| format!("{e:#}"))
 }
 
 /// Saves the Markdown or JSON report next to `run.json`; text is not saved.
@@ -91,11 +115,17 @@ pub fn document(data: &RunData, options: &ReportOptions) -> Rendered {
     let control = control_with_records(data);
     let summaries = report::summarise(&data.records, control.unwrap_or(""));
     let decisions = decisions(&summaries, options.margin);
+    let which = which_model(data, &summaries, control);
     let text = match options.format {
-        Format::Json => json(data, &summaries, &decisions, options.margin),
-        Format::Text | Format::Markdown => {
-            markdown(data, &summaries, &decisions, control, options.margin)
-        }
+        Format::Json => json(data, &summaries, &decisions, &which, options.margin),
+        Format::Text | Format::Markdown => markdown(
+            data,
+            &summaries,
+            &decisions,
+            &which,
+            control,
+            options.margin,
+        ),
     };
     Rendered { text, decisions }
 }
@@ -123,6 +153,7 @@ fn json(
     data: &RunData,
     summaries: &[ModelSummary],
     decisions: &[(String, SwitchDecision)],
+    which: &WhichModel,
     margin: f64,
 ) -> String {
     let decisions: Vec<_> = decisions
@@ -135,6 +166,10 @@ fn json(
         "attempts": data.records,
         "margin": margin,
         "decisions": decisions,
+        "recommendation": {
+            "backtest": which.backtest,
+            "cascades": which.cascades,
+        },
     });
     format!("{value:#}")
 }
@@ -143,6 +178,7 @@ fn markdown(
     data: &RunData,
     summaries: &[ModelSummary],
     decisions: &[(String, SwitchDecision)],
+    which: &WhichModel,
     control: Option<&str>,
     margin: f64,
 ) -> String {
@@ -159,6 +195,7 @@ fn markdown(
     s.push_str(&results_table(info, summaries));
     s.push_str(&by_difficulty(summaries));
     s.push_str(&failures(summaries));
+    s.push_str(&which.text);
     s.push_str(&footer(info, &dataset));
     s
 }
@@ -467,6 +504,175 @@ fn footer(info: &RunInfo, dataset: &str) -> String {
     )
 }
 
+/// The "Which model for which task" section: the recommender's backtest over every finished
+/// run, and cheap-first cascades simulated on this run's records.
+struct WhichModel {
+    backtest: Option<Backtest>,
+    cascades: Vec<CascadeResult>,
+    text: String,
+}
+
+/// Fewer scored tasks than this, and no gain is expected from the recommender.
+const TASKS_FOR_A_GAIN: u32 = 50;
+
+fn which_model(data: &RunData, summaries: &[ModelSummary], control: Option<&str>) -> WhichModel {
+    let mut which = WhichModel {
+        backtest: None,
+        cascades: Vec::new(),
+        text: String::from("\n## Which model for which task\n\n"),
+    };
+    let history = match &data.history {
+        Ok(history) => history,
+        Err(e) => {
+            which
+                .text
+                .push_str(&format!("History could not be read: {e}.\n"));
+            return which;
+        }
+    };
+    let labels: Vec<String> = summaries.iter().map(|m| m.model.clone()).collect();
+    let settings = Settings::default();
+    let result = backtest(&BacktestInput {
+        past: &history.past,
+        models: &labels,
+        control,
+        settings: &settings,
+    });
+    let eligible = result.scored + result.trained_only;
+    if eligible as usize <= WARM_UP_TASKS {
+        which.text.push_str(&format!(
+            "Not enough history for a backtest: {eligible} tasks every model ran, {} needed.\n",
+            WARM_UP_TASKS + 1
+        ));
+        return which;
+    }
+    which.text.push_str(&backtest_text(&result, history.runs));
+    match &data.run_tasks {
+        Ok(tasks) => {
+            let run_past = nasiko_evals::recommend::history(tasks, &data.records);
+            which.cascades = cascades(&run_past, summaries, control);
+            for c in &which.cascades {
+                which.text.push_str(&cascade_line(c));
+            }
+        }
+        Err(e) => which
+            .text
+            .push_str(&format!("Cascades could not be simulated: {e}.\n")),
+    }
+    which.backtest = Some(result);
+    which
+}
+
+fn backtest_text(result: &Backtest, runs: u32) -> String {
+    let mut s = format!(
+        "Backtest over {} tasks from {runs} finished runs, oldest first; each is predicted from earlier tasks only (the first {WARM_UP_TASKS} only train). First attempts.",
+        result.scored
+    );
+    if result.skipped > 0 {
+        s.push_str(&format!(
+            " {} tasks skipped: not every model ran them.",
+            result.skipped
+        ));
+    }
+    s.push_str(
+        "\n\n| Policy | Resolved (95% range) | Cost per task (95% range) |\n|---|---|---|\n",
+    );
+    for p in &result.policies {
+        s.push_str(&format!(
+            "| {} | {} ({}), n={} | {} |\n",
+            p.name,
+            pct(p.resolved.value),
+            pct_range(p.resolved.low95, p.resolved.high95),
+            p.resolved.n,
+            cost_cell(p.cost_per_task, p.cost_range),
+        ));
+    }
+    s.push('\n');
+    if let Some(p) = result.recommender_vs_best {
+        let verdict = if p.low95 > 0.0 {
+            "The recommender did better."
+        } else if result.scored < TASKS_FOR_A_GAIN {
+            "No gain shown; below about 50 tasks none is expected."
+        } else {
+            "No gain shown."
+        };
+        s.push_str(&format!(
+            "Recommender vs best single model: {} pts ({} to {}). {verdict}\n",
+            signed_points(p.mean_diff),
+            signed_points(p.low95),
+            signed_points(p.high95)
+        ));
+    }
+    s.push_str(&format!(
+        "The recommender fell back to the best overall model on {} of {} tasks.\n\n",
+        result.fallbacks, result.scored
+    ));
+    s
+}
+
+/// Each model cheaper per task than the target, cascading to it. The target is the control,
+/// or without one the model with the best resolved rate (ties: cheaper).
+fn cascades(
+    run_past: &[nasiko_evals::recommend::PastTask],
+    summaries: &[ModelSummary],
+    control: Option<&str>,
+) -> Vec<CascadeResult> {
+    let target = match control {
+        Some(c) => summaries.iter().find(|m| m.model == c),
+        None => summaries.iter().min_by(|a, b| {
+            b.resolved.value.total_cmp(&a.resolved.value).then(
+                a.cost_per_task
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.cost_per_task.unwrap_or(f64::INFINITY)),
+            )
+        }),
+    };
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    let Some(target_cost) = target.cost_per_task else {
+        return Vec::new();
+    };
+    summaries
+        .iter()
+        .filter(|m| m.model != target.model)
+        .filter(|m| m.cost_per_task.is_some_and(|c| c < target_cost))
+        .map(|m| simulate_cascade(run_past, &m.model, &target.model))
+        .collect()
+}
+
+/// `Cascade small → big (this run, no new attempts): resolved …; $… per task (…). …`
+fn cascade_line(c: &CascadeResult) -> String {
+    let cost = match (c.cost_per_task, c.cost_range) {
+        (Some(v), Some(r)) => format!("${v:.2} per task (${:.2}–{:.2})", r.low95, r.high95),
+        (Some(v), None) => format!("${v:.2} per task"),
+        (None, _) => "no priced tasks".into(),
+    };
+    let signals: Vec<String> = [
+        ("empty_patch", "empty patch"),
+        ("limit_reached", "limit reached"),
+        ("crashed", "crashed"),
+    ]
+    .iter()
+    .filter_map(|(key, words)| Some(format!("{} {words}", c.by_signal.get(*key)?)))
+    .collect();
+    let escalated = if signals.is_empty() {
+        format!("Escalated on {}.", c.escalated)
+    } else {
+        format!("Escalated on {} ({}).", c.escalated, signals.join(", "))
+    };
+    format!(
+        "Cascade {} → {} (this run, no new attempts): resolved {} ({}), n={}; {cost}. {escalated} {} {} failures gave no signal an agent could see.\n",
+        c.first,
+        c.then,
+        pct(c.resolved.value),
+        pct_range(c.resolved.low95, c.resolved.high95),
+        c.tasks,
+        c.silent_failures,
+        c.first,
+    )
+}
+
 /// The verdict the gate acts on: the chosen candidate's, or the only candidate's.
 pub fn gate_outcome(
     decisions: &[(String, SwitchDecision)],
@@ -596,6 +802,8 @@ mod tests {
         RunData {
             info: info(control),
             records,
+            history: Ok(History::default()),
+            run_tasks: Ok(Vec::new()),
         }
     }
 
@@ -681,6 +889,8 @@ mod tests {
         RunData {
             info: info(Some("claude")),
             records,
+            history: Ok(History::default()),
+            run_tasks: Ok(Vec::new()),
         }
     }
 
@@ -761,6 +971,115 @@ mod tests {
         );
         let unknown = gate(&two, Some("claude"));
         assert!(unknown.is_err() && exit_status_of(unknown).is_none());
+    }
+
+    mod which_model {
+        use super::super::*;
+        use crate::commands::eval::recommend::testkit::{RunSpec, freeze, record, task, write_run};
+        use nasiko_evals::EvalLayout;
+        use nasiko_evals::grade::FailureClass;
+
+        /// One finished run of `n` tasks: `big` (control, $1.00) solves all, `small` ($0.10)
+        /// all but the last, which it leaves with no patch.
+        fn root(n: usize) -> (tempfile::TempDir, Store) {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let store = Store::new(EvalLayout::new(dir.path()));
+            let tasks: Vec<_> = (0..n)
+                .map(|i| task(&format!("t{i}"), "o/r", "retry the upload", i as i64))
+                .collect();
+            let version = freeze(&store, "ds", &tasks);
+            let mut records = Vec::new();
+            for i in 0..n {
+                let id = format!("t{i}");
+                records.push(record(&id, "big", None, Some(1.0)));
+                let failure = (i + 1 == n).then_some(FailureClass::NoPatch);
+                records.push(record(&id, "small", failure, Some(0.1)));
+            }
+            let run = RunSpec {
+                id: "r1",
+                dataset: "ds",
+                version,
+                control: Some("big"),
+                finished: true,
+            };
+            write_run(&store, &run, &records);
+            (dir, store)
+        }
+
+        fn markdown_of(data: &RunData) -> String {
+            document(
+                data,
+                &ReportOptions {
+                    format: Format::Markdown,
+                    margin: DEFAULT_MARGIN,
+                },
+            )
+            .text
+        }
+
+        #[test]
+        fn report_shows_the_backtest_and_cascade() {
+            let (_dir, store) = root(7);
+            let data = load(&store, "r1").expect("loads");
+            let text = markdown_of(&data);
+            for expected in [
+                "## Which model for which task",
+                "Backtest over 2 tasks from 1 finished runs",
+                "Always big (control)",
+                "Always small (cheapest)",
+                "Always big (best single model)",
+                "| Recommender |",
+                "Oracle (cheapest model that solved it)",
+                "Recommender vs best single model:",
+                "No gain shown; below about 50 tasks none is expected.",
+                "The recommender fell back to the best overall model on",
+                "Cascade small → big (this run, no new attempts): resolved 100%",
+                "Escalated on 1 (1 empty patch).",
+            ] {
+                assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+            }
+            let failed = text
+                .find("## Why attempts failed")
+                .expect("failures section");
+            let which = text.find("## Which model for which task").expect("section");
+            assert!(failed < which);
+            let json = document(
+                &data,
+                &ReportOptions {
+                    format: Format::Json,
+                    margin: DEFAULT_MARGIN,
+                },
+            )
+            .text;
+            let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+            assert_eq!(value["recommendation"]["backtest"]["scored"], 2);
+            assert_eq!(value["recommendation"]["cascades"][0]["first"], "small");
+        }
+
+        #[test]
+        fn report_with_little_history_says_so() {
+            let (_dir, store) = root(3);
+            let text = markdown_of(&load(&store, "r1").expect("loads"));
+            assert!(
+                text.contains(
+                    "Not enough history for a backtest: 3 tasks every model ran, 6 needed."
+                ),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_history_failure_does_not_fail_the_report() {
+            let (_dir, store) = root(7);
+            let mut data = load(&store, "r1").expect("loads");
+            let broken = tempfile::tempdir().expect("temp dir");
+            std::fs::write(broken.path().join("runs"), "not a folder").expect("writes");
+            data.history = read_history(&Store::new(EvalLayout::new(broken.path())));
+            assert!(data.history.is_err());
+            let text = markdown_of(&data);
+            assert!(text.contains("History could not be read: "), "{text}");
+            assert!(text.contains("## By difficulty"));
+        }
     }
 
     #[test]

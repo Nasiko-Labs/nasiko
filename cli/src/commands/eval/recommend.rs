@@ -9,6 +9,7 @@ use super::run::{self, attempt_files};
 use super::store::Store;
 
 /// What every finished local run learned, for the recommender.
+#[derive(Default)]
 pub struct History {
     pub past: Vec<PastTask>,
     /// Finished runs that were read.
