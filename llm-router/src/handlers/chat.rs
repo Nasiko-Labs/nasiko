@@ -56,6 +56,8 @@ pub(crate) struct RoutedRequest {
     pub sticky_conv_id: Option<String>,
     /// The replay-eval attempt every row of this request is filed under (`crate::eval_tag`).
     pub eval_attempt: Option<String>,
+    /// The replay-eval request parameters to apply to this request (`crate::eval_params`).
+    pub eval_params: Option<crate::eval_params::EvalParams>,
 }
 
 /// Prompt-derived signals `resolve_routed_request` needs beyond the resolved config,
@@ -505,14 +507,27 @@ async fn chat_core_as(
     let RoutedRequest {
         agent_id,
         owner_id,
-        resolved,
+        mut resolved,
         flow_id,
         attribution_source,
         compression: _,
         routing_metadata,
         sticky_conv_id,
         eval_attempt,
+        eval_params,
     } = routed;
+    // A replay eval's request parameters, after routing (the provider is known) and before
+    // compression; refused rather than dropped when the provider cannot take them.
+    let eval_applied = match &eval_params {
+        Some(params) => {
+            let provider = resolved.provider.clone();
+            Some(
+                crate::eval_params::apply(params, &provider, &mut req, &mut resolved)
+                    .map_err(|e| GatewayError::BadRequest(e.to_string()))?,
+            )
+        }
+        None => None,
+    };
     // A discovered agent's call is also a turn of its conversation (see `crate::turns`). Read
     // the user message before compression can rewrite the request.
     // In a tool loop the latest user message is the question every call of the loop repeats,
@@ -725,6 +740,9 @@ async fn chat_core_as(
         eval_attempt: eval_attempt.clone(),
     };
     let mut attempts = crate::providers::attempts::AttemptLog::default();
+    if let Some(applied) = &eval_applied {
+        attempts.lock_params(applied.locked.clone());
+    }
 
     if req.is_streaming() {
         let established =
@@ -749,7 +767,7 @@ async fn chat_core_as(
         .await;
         llm_span.record("gen_ai.response.model", model.as_str());
         let renderer = inbound.chat_stream_renderer();
-        return stream_chat(StreamChatArgs {
+        let mut response = stream_chat(StreamChatArgs {
             ctx,
             renderer,
             provider_stream: stream,
@@ -770,7 +788,9 @@ async fn chat_core_as(
             span: llm_span.clone(),
             turn,
             eval_attempt,
-        });
+        })?;
+        stamp_eval_params(&mut response, eval_applied.as_ref());
+        return Ok(response);
     }
 
     // Non-streaming: run with ordered fallbacks; usage records the effective provider/model.
@@ -929,7 +949,16 @@ async fn chat_core_as(
         },
     );
 
-    Ok(Json(inbound.render_chat_response(resp)).into_response())
+    let mut response = Json(inbound.render_chat_response(resp)).into_response();
+    stamp_eval_params(&mut response, eval_applied.as_ref());
+    Ok(response)
+}
+
+/// Tells the caller which eval parameters the router set (`crate::eval_params`).
+fn stamp_eval_params(response: &mut Response, applied: Option<&crate::eval_params::Applied>) {
+    if let Some(applied) = applied {
+        crate::eval_params::stamp(response.headers_mut(), applied);
+    }
 }
 
 /// [`resolve_routed_request_scoped`] for a caller with no eval scope (the tests' entry point).
@@ -1145,8 +1174,15 @@ pub(crate) async fn resolve_routed_request_scoped(
         resolved.coding_integration.as_deref(),
         eval.map(|e| e.attempt.as_str()),
     );
+    let eval_params = crate::eval_params::eval_params(
+        headers,
+        resolved.coding_integration.as_deref(),
+        eval.is_some(),
+    )
+    .map_err(|e| GatewayError::BadRequest(e.to_string()))?;
     Ok(RoutedRequest {
         eval_attempt,
+        eval_params,
         agent_id,
         owner_id: billed_user_id,
         resolved,
@@ -3617,6 +3653,55 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// One OpenAI-shaped chat call from a coding agent of `integration` carrying `params` in
+    /// the eval parameter header, answered by a provider that wants `temperature: 0.2`.
+    async fn chat_with_params(
+        integration: &'static str,
+        params: &str,
+    ) -> Result<Response, GatewayError> {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "id": "chatcmpl-e", "object": "chat.completion", "model": "gpt-5.5",
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let (ctx, _) = tiered_ctx(server.url());
+        let store = IntegrationStore(tiered_store(Vec::new(), None), integration);
+        let mut headers = auth_headers(&token());
+        headers.insert(
+            crate::eval_params::EVAL_PARAMS_HEADER,
+            params.parse().unwrap(),
+        );
+        chat_core(&ctx, &store, &headers, hello(), InboundFormat::OpenAi, None).await
+    }
+
+    #[tokio::test]
+    async fn the_params_header_is_applied_and_echoed() {
+        let applied = crate::eval_params::EVAL_PARAMS_APPLIED_HEADER;
+        let resp = chat_with_params("eval", r#"{"temperature":0.2}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers().get(applied).and_then(|v| v.to_str().ok()),
+            Some(r#"{"temperature":0.2}"#)
+        );
+        let refused = chat_with_params("eval", r#"{"foo":1}"#).await.unwrap_err();
+        assert_eq!(refused.into_response().status(), StatusCode::BAD_REQUEST);
+        let ignored = chat_with_params("opencode", r#"{"temperature":0.2}"#)
+            .await
+            .unwrap();
+        assert!(ignored.headers().get(applied).is_none());
     }
 
     #[tokio::test]
