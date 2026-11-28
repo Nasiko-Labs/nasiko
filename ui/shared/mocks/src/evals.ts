@@ -15,8 +15,12 @@ import type {
   EvalBenchmark,
   EvalDataset,
   EvalModel,
+  EvalModelRecommendation,
+  EvalReportRate,
+  EvalReportSummary,
   EvalResult,
   EvalRun,
+  EvalRunReport,
   EvalSession,
   EvalTask,
 } from '@nasiko/features/evals/types'
@@ -324,6 +328,83 @@ function datasetView(ctx: EvalsCtx, d: DatasetState): EvalDataset {
   }
 }
 
+function wilsonRate(k: number, n: number): EvalReportRate {
+  if (n === 0) return { value: 0, low95: 0, high95: 0, n: 0 }
+  const z = 1.959964
+  const z2 = z * z
+  const p = k / n
+  const denom = 1 + z2 / n
+  const center = (p + z2 / (2 * n)) / denom
+  const margin = (z / denom) * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n))
+  return {
+    value: p,
+    low95: k === 0 ? 0 : Math.max(0, center - margin),
+    high95: k === n ? 1 : Math.min(1, center + margin),
+    n,
+  }
+}
+
+function buildReport(r: RunState, results: EvalResult[]): EvalRunReport {
+  const controlId = r.modelIds[0] ?? ''
+  const summary: EvalReportSummary[] = r.modelIds.map((modelId) => {
+    const name = CATALOG[modelId]?.name ?? modelId
+    const mine = results.filter((res) => res.model_id === modelId && res.status === 'done')
+    const resolvedCount = mine.filter((res) => res.resolved).length
+    const costUsd = mine.reduce((acc, res) => acc + (res.cost_usd ?? 0), 0)
+    const detailedFailures: Record<string, number> = {}
+    for (const res of mine) {
+      if (res.resolved === false) {
+        const key = (res.score ?? 0) > 0 ? 'tests_failed_partial' : 'tests_failed_zero'
+        detailedFailures[key] = (detailedFailures[key] ?? 0) + 1
+      }
+    }
+    const controlMine = results.filter((res) => res.model_id === controlId && res.status === 'done')
+    const controlCost = controlMine.reduce((acc, res) => acc + (res.cost_usd ?? 0), 0)
+    const isControl = modelId === controlId
+    return {
+      model: name,
+      is_control: isControl,
+      attempts: mine.length,
+      resolved: wilsonRate(resolvedCount, mine.length),
+      cost_usd: costUsd,
+      cost_per_resolved: resolvedCount > 0 ? costUsd / resolvedCount : null,
+      saving_vs_control: !isControl && controlCost > 0 ? 1 - costUsd / controlCost : null,
+      failures: detailedFailures,
+      detailed_failures: detailedFailures,
+    }
+  })
+
+  const maxRate = Math.max(...summary.map((s) => s.resolved.value), 0)
+  const floor = Math.max(maxRate * 0.6, 0.5)
+  const eligible = summary.filter((s) => s.resolved.value >= floor && s.resolved.value > 0)
+  const best =
+    [...eligible].sort(
+      (a, b) => (a.cost_per_resolved ?? Infinity) - (b.cost_per_resolved ?? Infinity),
+    )[0] ?? summary[0]
+
+  const recommendations: EvalModelRecommendation[] = best
+    ? [
+        {
+          tier: 'overall',
+          recommended_model: best.model,
+          resolved_rate: best.resolved.value,
+          cost_per_resolved: best.cost_per_resolved ?? null,
+          saving_vs_control: best.is_control ? null : (best.saving_vs_control ?? null),
+          reasoning:
+            !best.is_control && (best.saving_vs_control ?? 0) > 0
+              ? `Cost efficient (${Math.round(best.resolved.value * 100)}% resolved at ${Math.round((best.saving_vs_control ?? 0) * 100)}% lower cost than control).`
+              : `Highest capability (${Math.round(best.resolved.value * 100)}% resolved).`,
+        },
+      ]
+    : []
+
+  return {
+    summary,
+    recommendations,
+    control: CATALOG[controlId]?.name ?? controlId,
+  }
+}
+
 function runView(r: RunState): EvalRun {
   const done = r.reads > 0
   const results = r.taskIds.flatMap((t) => r.modelIds.map((m) => result(t, m, done)))
@@ -334,6 +415,7 @@ function runView(r: RunState): EvalRun {
     models: r.modelIds.map((m) => ({ id: m, name: CATALOG[m]?.name ?? m })),
     progress: { done: done ? results.length : 0, total: results.length },
     results,
+    report: done ? buildReport(r, results) : null,
     error: null,
     created_at: r.createdAt,
   }

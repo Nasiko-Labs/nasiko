@@ -335,6 +335,7 @@ pub async fn finalize(state: &AppState, job: &Job) -> Result<()> {
     }
     let control = control_model(state, &run).await?;
     let summary = report::summarise(&records, control.as_deref().unwrap_or(""));
+    let recommendations = report::recommend_models(&summary);
     let label = format!("{} tasks", dataset_tasks.len());
     let headlines: BTreeMap<String, String> = summary
         .iter()
@@ -347,6 +348,7 @@ pub async fn finalize(state: &AppState, job: &Job) -> Result<()> {
         .collect();
     let report = json!({
         "summary": summary,
+        "recommendations": recommendations,
         "headlines": headlines,
         "control": control,
         "prompt_version": nasiko_evals::prompt::PROMPT_VERSION,

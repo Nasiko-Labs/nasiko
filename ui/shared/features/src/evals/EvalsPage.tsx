@@ -67,7 +67,14 @@ import {
 } from './logic'
 import type { EvalsSearch } from './search'
 import { evalSteps, STEP, type Source, type Step } from './steps'
-import type { EvalBenchmark, EvalDataset, EvalRun, EvalSession } from './types'
+import type {
+  EvalBenchmark,
+  EvalDataset,
+  EvalModelRecommendation,
+  EvalReportSummary,
+  EvalRun,
+  EvalSession,
+} from './types'
 
 /** ponytail: Claude Code is the one harness evals support; a harness step comes back with a second one. */
 const HARNESS = 'claude'
@@ -812,7 +819,13 @@ function CellView({ cell }: { cell: Cell | null }) {
  * ponytail: native scroll-snap, not shadcn's Carousel, which needs embla-carousel-react (a new dependency). Swap it in
  * if this wants drag-to-scroll with a mouse, looping or autoplay.
  */
-function Scoreboard({ models }: { models: { name: string; totals: ModelTotals | null }[] }) {
+function Scoreboard({
+  models,
+  summaryByModel,
+}: {
+  models: { name: string; totals: ModelTotals | null }[]
+  summaryByModel: Map<string, EvalReportSummary>
+}) {
   const top = Math.max(...models.map((m) => m.totals?.score ?? -Infinity))
   const {
     ref: track,
@@ -863,6 +876,8 @@ function Scoreboard({ models }: { models: { name: string; totals: ModelTotals | 
       >
         {models.map(({ name, totals }) => {
           const best = !!totals && totals.score === top
+          const summary = summaryByModel.get(name)
+          const ci = summary?.resolved
           return (
             <li
               key={name}
@@ -886,6 +901,29 @@ function Scoreboard({ models }: { models: { name: string; totals: ModelTotals | 
                     {copy.results.score(totals.score)}
                   </span>
                   <Progress value={totals.score} aria-label={copy.results.scoreOf(name)} />
+                  {ci && ci.n > 0 ? (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {copy.results.resolvedRange(ci.value, ci.low95, ci.high95, ci.n)}
+                      </span>
+                      <div
+                        className="relative h-2 w-full rounded-full bg-muted"
+                        aria-label={copy.results.confidenceBarLabel(name, ci.low95, ci.high95)}
+                      >
+                        <div
+                          className="absolute top-0 h-2 rounded-full bg-primary/35"
+                          style={{
+                            left: `${Math.round(ci.low95 * 100)}%`,
+                            width: `${Math.max(2, Math.round((ci.high95 - ci.low95) * 100))}%`,
+                          }}
+                        />
+                        <div
+                          className="absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary"
+                          style={{ left: `${Math.round(ci.value * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
                   <span className="text-xs text-muted-foreground tabular-nums">
                     {money(totals.cost)} · {time(totals.latency)}
                   </span>
@@ -897,6 +935,104 @@ function Scoreboard({ models }: { models: { name: string; totals: ModelTotals | 
           )
         })}
       </ul>
+    </section>
+  )
+}
+
+function RecommendationsPanel({ recommendations }: { recommendations: EvalModelRecommendation[] }) {
+  if (recommendations.length === 0) return null
+  const pct = (v: number) => `${Math.round(v * 100)}%`
+  return (
+    <section aria-label={copy.results.recommendations.title} className="mb-4">
+      <div className="mb-2">
+        <h3 className="text-sm font-medium">{copy.results.recommendations.title}</h3>
+        <p className="text-xs text-muted-foreground">{copy.results.recommendations.hint}</p>
+      </div>
+      <ScrollTable>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{copy.results.recommendations.cols.tier}</TableHead>
+              <TableHead>{copy.results.recommendations.cols.model}</TableHead>
+              <TableHead className="text-right">
+                {copy.results.recommendations.cols.resolved}
+              </TableHead>
+              <TableHead className="text-right">
+                {copy.results.recommendations.cols.costPerResolved}
+              </TableHead>
+              <TableHead className="text-right">
+                {copy.results.recommendations.cols.saving}
+              </TableHead>
+              <TableHead>{copy.results.recommendations.cols.reasoning}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {recommendations.map((rec) => (
+              <TableRow key={rec.tier}>
+                <TableCell className="font-medium capitalize">{rec.tier}</TableCell>
+                <TableCell>
+                  <Badge variant="secondary">{rec.recommended_model}</Badge>
+                </TableCell>
+                <TableCell className="text-right tabular-nums">{pct(rec.resolved_rate)}</TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {rec.cost_per_resolved != null ? fmtMoneyFine(rec.cost_per_resolved) : '—'}
+                </TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {rec.saving_vs_control != null ? pct(rec.saving_vs_control) : '—'}
+                </TableCell>
+                <TableCell className="text-xs text-muted-foreground">{rec.reasoning}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </ScrollTable>
+    </section>
+  )
+}
+
+function FailuresBreakdown({ summaries }: { summaries: EvalReportSummary[] }) {
+  const rows = summaries.flatMap((s) => {
+    const map =
+      s.detailed_failures && Object.keys(s.detailed_failures).length > 0
+        ? s.detailed_failures
+        : (s.failures ?? {})
+    return Object.entries(map).map(([cause, count]) => ({
+      model: s.model,
+      cause,
+      count,
+    }))
+  })
+  if (rows.length === 0) return null
+  return (
+    <section aria-label={copy.results.failures.title} className="mt-6">
+      <div className="mb-2">
+        <h3 className="text-sm font-medium">{copy.results.failures.title}</h3>
+        <p className="text-xs text-muted-foreground">{copy.results.failures.hint}</p>
+      </div>
+      <ScrollTable>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{copy.results.failures.cols.model}</TableHead>
+              <TableHead>{copy.results.failures.cols.cause}</TableHead>
+              <TableHead className="text-right">{copy.results.failures.cols.count}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((r) => (
+              <TableRow key={`${r.model}-${r.cause}`}>
+                <TableCell className="font-medium">{r.model}</TableCell>
+                <TableCell>
+                  <Badge variant="outline">
+                    {copy.results.failures.labels[r.cause] ?? r.cause}
+                  </Badge>
+                </TableCell>
+                <TableCell className="text-right tabular-nums">{fmtInt(r.count)}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </ScrollTable>
     </section>
   )
 }
@@ -921,6 +1057,8 @@ function Results({
   const stale =
     !!picks && (key(taskIds) !== key(picks.tasks) || key(modelIds) !== key(picks.models))
   const going = run.status === 'queued' || run.status === 'running' || run.status === 'finalizing'
+  const summaryByModel = new Map((run.report?.summary ?? []).map((s) => [s.model, s]))
+  const recommendations = run.report?.recommendations ?? []
   return (
     <>
       {going ? (
@@ -931,11 +1069,13 @@ function Results({
         </p>
       ) : null}
       {stale ? <Status>{copy.results.stale}</Status> : null}
+      <RecommendationsPanel recommendations={recommendations} />
       <Scoreboard
         models={run.models.map((m, i) => ({ name: m.name, totals: footer[i] ?? null }))}
+        summaryByModel={summaryByModel}
       />
       <ScrollTable>
-        <Table>
+        <Table aria-label={copy.results.title}>
           <TableCaption className="sr-only">{copy.results.caption}</TableCaption>
           <TableHeader className={STICKY_HEAD}>
             <TableRow>
@@ -997,6 +1137,7 @@ function Results({
         </Table>
       </ScrollTable>
       <p className="mt-2 text-xs text-muted-foreground">{copy.results.caption}</p>
+      <FailuresBreakdown summaries={run.report?.summary ?? []} />
     </>
   )
 }
