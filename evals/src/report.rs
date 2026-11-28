@@ -27,14 +27,7 @@ pub struct AttemptRecord {
     pub original_cost_usd: Option<f64>,
 }
 
-/// A rate with its 95% range.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Rate {
-    pub value: f64,
-    pub low95: f64,
-    pub high95: f64,
-    pub n: u32,
-}
+pub use crate::stats::Rate;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSummary {
