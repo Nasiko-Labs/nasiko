@@ -161,7 +161,7 @@ async fn draft_and_insert(
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust), Go and Python repositories can be built so far".into());
+            Some("unsupported: only Cargo (Rust), Go, Python and Node (jest or vitest) repositories can be built so far".into());
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"

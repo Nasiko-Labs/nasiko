@@ -27,7 +27,7 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
         .filter_map(|f| Some((f.to_string(), repo.file_at("HEAD", f).ok().flatten()?)))
         .collect();
     let mut spec = spec::propose(&repo.full_name(), &root, &files)
-        .context("only Cargo (Rust), Go and Python repositories are supported so far")?;
+        .context("only Cargo (Rust), Go, Python and Node (jest or vitest, no Plug'n'Play) repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -169,7 +169,8 @@ fn build_task(
 }
 
 /// The task's test scope: the Cargo packages ([`spec::task_test_scope`]) or Go package directories
-/// ([`spec::go_task_scope`]) owning the files the fix and its tests change.
+/// ([`spec::go_task_scope`]) owning the files the fix and its tests change, or the changed Node
+/// test files ([`spec::js_task_scope`]; empty means the whole suite).
 fn test_scope(repo: &Repo, task: &TaskInstance, spec: &EnvSpec) -> Result<Vec<String>> {
     let sha = &task.x_nasiko.gold_commit;
     match spec.language {
@@ -205,8 +206,16 @@ fn test_scope(repo: &Repo, task: &TaskInstance, spec: &EnvSpec) -> Result<Vec<St
             &task.patch,
             &task.test_patch,
         )?)),
-        // Task 7 replaces this; the whole suite until then.
-        spec::Language::TypeScript => Ok(Vec::new()),
+        spec::Language::TypeScript => {
+            let files: Vec<spec::ScopeFile> = spec::changed_files(&task.patch, &task.test_patch)?
+                .into_iter()
+                .map(|f| spec::ScopeFile {
+                    deleted: f.change == spec::ChangeKind::Deleted,
+                    path: f.path,
+                })
+                .collect();
+            Ok(spec::js_task_scope(spec::js_runner_of(spec), &files))
+        }
     }
 }
 
@@ -396,10 +405,9 @@ mod tests {
             spec::js_runner_of(&spec),
             &[spec::ScopeFile { path: "src/a.test.ts".into(), deleted: false }],
         );
-        assert!(
-            spec::with_scope(&spec.test_cmd, &scope)
-                .contains("--runTestsByPath 'src/a.test.ts'")
-        );
+        assert!(spec::test_command(&spec, &scope).contains(
+            "--json --outputFile=/tmp/nasiko-results.json --runTestsByPath 'src/a.test.ts'; rc=$?;"
+        ));
     }
 
     fn outcome(code: i32, out: &str) -> JobOutcome {

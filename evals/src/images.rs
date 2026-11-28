@@ -105,7 +105,8 @@ pub fn task_dockerfile(env_image: &str, spec: &EnvSpec, scope: &[String]) -> Str
         "RUN {jobs}{} || true",
         spec::with_scope(&spec.build_cmd, scope)
     );
-    // No `CARGO_NET_OFFLINE` here: the containers that use this image already have no network,
+    // No `CARGO_NET_OFFLINE` here: `setup` above ran with network while the image was built, but
+    // the build and test containers that use this image have none,
     // and changing that variable after the warm build makes build scripts that watch it (such as
     // `ort-sys`, which downloads ONNX Runtime) run again offline and fail to link.
     df.push_str("ENV HOME=/root\n");

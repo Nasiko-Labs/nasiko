@@ -123,7 +123,8 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
 
 /// The task's test scope: the Cargo packages ([`spec::task_test_scope`]), Go package directories
 /// ([`spec::go_task_scope`]) or Python test directories owning the files the fix and its tests
-/// change; `None` when none does.
+/// change, or the changed Node test files ([`spec::js_task_scope`]; empty means the whole suite);
+/// `None` when none does.
 async fn test_scope(
     forge: &Forge,
     task: &TaskInstance,
@@ -163,8 +164,16 @@ async fn test_scope(
             &task.patch,
             &task.test_patch,
         )?))),
-        // Task 7 replaces this; the whole suite until then.
-        spec::Language::TypeScript => Ok(Some(Vec::new())),
+        spec::Language::TypeScript => {
+            let files: Vec<spec::ScopeFile> = spec::changed_files(&task.patch, &task.test_patch)?
+                .into_iter()
+                .map(|f| spec::ScopeFile {
+                    deleted: f.change == spec::ChangeKind::Deleted,
+                    path: f.path,
+                })
+                .collect();
+            Ok(Some(spec::js_task_scope(spec::js_runner_of(spec), &files)))
+        }
     }
 }
 
