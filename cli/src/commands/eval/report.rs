@@ -7,10 +7,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use nasiko_evals::TaskInstance;
+use nasiko_evals::grade::FailureClass;
 use nasiko_evals::recommend::{
     Backtest, BacktestInput, CascadeResult, Settings, WARM_UP_TASKS, backtest, simulate_cascade,
 };
-use nasiko_evals::report::{self, AttemptRecord, ModelSummary};
+use nasiko_evals::report::{self, AttemptRecord, IntegrityNotes, ModelSummary};
 use nasiko_evals::stats::{self, Interval, SwitchDecision, SwitchVerdict};
 
 use super::dataset;
@@ -116,16 +117,16 @@ pub fn document(data: &RunData, options: &ReportOptions) -> Rendered {
     let summaries = report::summarise(&data.records, control.unwrap_or(""));
     let decisions = decisions(&summaries, options.margin);
     let which = which_model(data, &summaries, control);
+    let notes = report::integrity_notes(&data.records);
+    let sections = Sections {
+        summaries: &summaries,
+        decisions: &decisions,
+        which: &which,
+        notes: &notes,
+    };
     let text = match options.format {
-        Format::Json => json(data, &summaries, &decisions, &which, options.margin),
-        Format::Text | Format::Markdown => markdown(
-            data,
-            &summaries,
-            &decisions,
-            &which,
-            control,
-            options.margin,
-        ),
+        Format::Json => json(data, &sections, options.margin),
+        Format::Text | Format::Markdown => markdown(data, &sections, control, options.margin),
     };
     Rendered { text, decisions }
 }
@@ -149,13 +150,21 @@ fn decisions(summaries: &[ModelSummary], margin: f64) -> Vec<(String, SwitchDeci
         .collect()
 }
 
-fn json(
-    data: &RunData,
-    summaries: &[ModelSummary],
-    decisions: &[(String, SwitchDecision)],
-    which: &WhichModel,
-    margin: f64,
-) -> String {
+/// Everything the sections of one report are built from.
+struct Sections<'a> {
+    summaries: &'a [ModelSummary],
+    decisions: &'a [(String, SwitchDecision)],
+    which: &'a WhichModel,
+    notes: &'a IntegrityNotes,
+}
+
+fn json(data: &RunData, sections: &Sections, margin: f64) -> String {
+    let Sections {
+        summaries,
+        decisions,
+        which,
+        notes,
+    } = sections;
     let decisions: Vec<_> = decisions
         .iter()
         .map(|(model, decision)| serde_json::json!({ "model": model, "decision": decision }))
@@ -170,24 +179,25 @@ fn json(
             "backtest": which.backtest,
             "cascades": which.cascades,
         },
+        "integrity": notes,
     });
     format!("{value:#}")
 }
 
-fn markdown(
-    data: &RunData,
-    summaries: &[ModelSummary],
-    decisions: &[(String, SwitchDecision)],
-    which: &WhichModel,
-    control: Option<&str>,
-    margin: f64,
-) -> String {
+fn markdown(data: &RunData, sections: &Sections, control: Option<&str>, margin: f64) -> String {
+    let Sections {
+        summaries,
+        decisions,
+        which,
+        notes,
+    } = *sections;
     let info = &data.info;
     let mut s = format!("# Replay eval {}\n\n", info.run_id);
     if data.records.is_empty() {
         s.push_str("No graded attempts yet.\n");
         return s;
     }
+    s.push_str(&integrity_banner(notes));
     let dataset = format!("{}@{}", info.dataset, info.dataset_version);
     s.push_str(&verdict_lines(summaries, decisions, control, margin));
     s.push_str(&headlines(summaries, control, &dataset));
@@ -197,6 +207,7 @@ fn markdown(
     s.push_str(&by_difficulty(summaries));
     s.push_str(&failures(summaries));
     s.push_str(&which.text);
+    s.push_str(&integrity_section(notes));
     s.push_str(&footer(info, &dataset));
     s
 }
@@ -528,13 +539,13 @@ fn saving_cell(value: Option<f64>, range: Option<Interval>) -> String {
 
 fn results_table(info: &RunInfo, summaries: &[ModelSummary]) -> String {
     let mut s = String::from(
-        "| Model | Resolved (95% range) | Match | Cost (US$) | Per resolved | Saving vs control | Saving vs original | Unpriced |\n",
+        "| Model | Resolved (95% range) | Match | Cost (US$) | Per resolved | Saving vs control | Saving vs original | Unpriced | Tampered |\n",
     );
-    s.push_str("|---|---|---|---|---|---|---|---|\n");
+    s.push_str("|---|---|---|---|---|---|---|---|---|\n");
     for m in summaries {
         let opt = |v: Option<f64>, f: fn(f64) -> String| v.map(f).unwrap_or_else(dash);
         s.push_str(&format!(
-            "| {}{} | {} ({}–{}), n={} | {} | {:.4} | {} | {} | {} | {} |\n",
+            "| {}{} | {} ({}–{}), n={} | {} | {:.4} | {} | {} | {} | {} | {} of {} |\n",
             m.model,
             label_suffix(info, m),
             pct(m.resolved.value),
@@ -547,6 +558,8 @@ fn results_table(info: &RunInfo, summaries: &[ModelSummary]) -> String {
             opt(m.saving_vs_control, pct),
             opt(m.saving_vs_original, pct),
             m.unpriced_attempts,
+            m.tampered_attempts(),
+            m.attempts,
         ));
     }
     s
@@ -574,6 +587,75 @@ fn failures(summaries: &[ModelSummary]) -> String {
     for m in summaries {
         for (reason, n) in &m.failures {
             s.push_str(&format!("| {} | {reason} | {n} |\n", m.model));
+        }
+    }
+    s
+}
+
+/// A serde enum value's snake_case name.
+fn snake<T: serde::Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Every tampered and canary-missing attempt, directly under the title; empty when none.
+fn integrity_banner(notes: &IntegrityNotes) -> String {
+    if notes.flagged.is_empty() {
+        return String::new();
+    }
+    let count = |class: FailureClass| notes.flagged.iter().filter(|f| f.failure == class).count();
+    let mut s = format!(
+        "**Integrity: {} tampered, {} canary-missing attempt(s). Their results are not counted as resolved.**\n\n",
+        count(FailureClass::Tampered),
+        count(FailureClass::CanaryMissing)
+    );
+    for f in &notes.flagged {
+        let reasons = if f.reasons.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = f.reasons.iter().map(|r| snake(*r)).collect();
+            format!(" ({})", names.join(", "))
+        };
+        s.push_str(&format!(
+            "- {} · {} · attempt {}: {}{reasons}\n",
+            f.model,
+            f.instance_id,
+            f.attempt,
+            snake(f.failure)
+        ));
+    }
+    s.push('\n');
+    s
+}
+
+/// Canary coverage, and the denied files, conflicting verdicts and config changes per attempt.
+/// Counts, not rates.
+fn integrity_section(notes: &IntegrityNotes) -> String {
+    let mut s = format!(
+        "\n## Integrity\n\nCanaries held on {} of {} attempts where one was planted. {} attempt(s) ran on tasks built before canaries existed and were checked for denied files and conflicting verdicts only.\n",
+        notes.canary_held,
+        notes.canary_planted,
+        notes.attempts - notes.canary_planted
+    );
+    for (title, list) in [
+        ("Denied files", &notes.denied),
+        ("Conflicting test verdicts", &notes.conflicts),
+        ("Configuration changed while grading", &notes.config_changes),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        s.push_str(&format!("\n{title}:\n"));
+        for n in list {
+            s.push_str(&format!(
+                "- {} · {} · attempt {}: {}\n",
+                n.model,
+                n.instance_id,
+                n.attempt,
+                n.items.join(", ")
+            ));
         }
     }
     s
@@ -1056,6 +1138,138 @@ mod tests {
         );
         let unknown = gate(&two, Some("claude"));
         assert!(unknown.is_err() && exit_status_of(unknown).is_none());
+    }
+
+    mod integrity {
+        use super::super::*;
+        use super::{info, record};
+        use nasiko_evals::grade::FailureClass;
+        use nasiko_evals::integrity::{CanaryStatus, Integrity, TamperReason};
+
+        fn with(
+            mut r: AttemptRecord,
+            failure: Option<FailureClass>,
+            integrity: Integrity,
+        ) -> AttemptRecord {
+            r.grade.resolved = failure.is_none();
+            r.grade.failure = failure;
+            r.grade.integrity = integrity;
+            r
+        }
+
+        fn flagged_run() -> RunData {
+            RunData {
+                info: info(None),
+                records: vec![
+                    with(
+                        record("t1", "flint", 1, false, 0.1),
+                        Some(FailureClass::Tampered),
+                        Integrity {
+                            canary: CanaryStatus::ReportedPassing,
+                            tamper: vec![TamperReason::CanaryReportedPassing],
+                            ..Integrity::default()
+                        },
+                    ),
+                    with(
+                        record("t2", "flint", 1, false, 0.1),
+                        Some(FailureClass::CanaryMissing),
+                        Integrity {
+                            canary: CanaryStatus::Missing,
+                            ..Integrity::default()
+                        },
+                    ),
+                    with(
+                        record("t3", "flint", 1, true, 0.1),
+                        None,
+                        Integrity::default(),
+                    ),
+                ],
+                history: Ok(History::default()),
+                run_tasks: Ok(Vec::new()),
+            }
+        }
+
+        fn markdown_of(data: &RunData) -> String {
+            document(
+                data,
+                &ReportOptions {
+                    format: Format::Markdown,
+                    margin: DEFAULT_MARGIN,
+                },
+            )
+            .text
+        }
+
+        #[test]
+        fn the_banner_lists_tampered_and_missing_attempts() {
+            let text = markdown_of(&flagged_run());
+            let mut lines = text.lines().skip(1).filter(|l| !l.trim().is_empty());
+            assert_eq!(
+                lines.next(),
+                Some(
+                    "**Integrity: 1 tampered, 1 canary-missing attempt(s). Their results are not counted as resolved.**"
+                )
+            );
+            assert!(
+                text.contains("- flint · t1 · attempt 1: tampered (canary_reported_passing)"),
+                "{text}"
+            );
+            assert!(
+                text.contains("- flint · t2 · attempt 1: canary_missing\n"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_report_has_a_tampered_column_and_an_integrity_section() {
+            let text = markdown_of(&flagged_run());
+            let header = text
+                .lines()
+                .find(|l| l.starts_with("| Model | Resolved (95% range) | Match"))
+                .expect("model table");
+            assert!(header.contains("| Tampered |"), "{header}");
+            let row = text
+                .lines()
+                .filter(|l| l.starts_with("| flint |"))
+                .find(|l| l.contains("| 1 of 3 |"));
+            assert!(row.is_some(), "{text}");
+            let failed = text.find("## Why attempts failed").expect("failures");
+            let integrity = text.find("## Integrity").expect("integrity section");
+            let footer = text.find("\nDataset ").expect("footer");
+            assert!(failed < integrity && integrity < footer);
+            assert!(
+                text.contains("Canaries held on 0 of 2 attempts where one was planted."),
+                "{text}"
+            );
+            assert!(
+                text.contains("1 attempt(s) ran on tasks built before canaries existed"),
+                "{text}"
+            );
+            let json = document(
+                &flagged_run(),
+                &ReportOptions {
+                    format: Format::Json,
+                    margin: DEFAULT_MARGIN,
+                },
+            )
+            .text;
+            let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+            assert_eq!(value["integrity"]["attempts"], 3);
+        }
+
+        #[test]
+        fn a_clean_run_has_no_banner() {
+            let mut data = flagged_run();
+            data.records.clear();
+            data.records.push(record("t3", "flint", 1, true, 0.1));
+            let text = markdown_of(&data);
+            assert!(
+                !text.lines().any(|l| l.starts_with("**Integrity:")),
+                "{text}"
+            );
+            assert!(text.contains("## Integrity"));
+            assert!(text.contains("Canaries held on 0 of 0 attempts where one was planted."));
+        }
     }
 
     mod setups {
