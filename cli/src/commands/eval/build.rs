@@ -247,9 +247,16 @@ impl GateCtx<'_> {
             Setup::Before => ("", task.test_patch.as_str()),
             Setup::After => (task.patch.as_str(), task.test_patch.as_str()),
         };
+        let script = spec::gate_eval_script(
+            spec,
+            matches!(setup, Setup::Pristine),
+            &task.test_patch,
+            &task.x_nasiko.test_scope,
+            &task.eval_script,
+        )?;
         fs::write(dir.join("model.patch"), model)?;
         fs::write(dir.join("test.patch"), tests)?;
-        fs::write(dir.join("run.sh"), &task.eval_script)?;
+        fs::write(dir.join("run.sh"), &script)?;
         let outcome = containers.run_to_end(&JobSpec {
             name: format!(
                 "nasiko-eval-gate-{}-{}-{n}",
@@ -455,8 +462,11 @@ mod tests {
             outcome(0, "1 passed in 0.01s\n"),
         ];
         let spec = spec::propose("o/py", &["pyproject.toml".into()], None).expect("python");
-        let task: TaskInstance =
+        let mut task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.test_patch = "diff --git a/tests/test_new.py b/tests/test_new.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+def test_n(): pass\n".into();
+        task.x_nasiko.test_scope = vec!["tests/test_new.py".into()];
+        task.eval_script = spec::eval_script(&spec, &task.x_nasiko.test_scope);
         let ctx = GateCtx {
             store: &store,
             containers: &fake,
@@ -470,5 +480,21 @@ mod tests {
         assert!(pristine.built);
         assert!(!before.built);
         assert!(after.built);
+        let pristine_script = fs::read_to_string(
+            store
+                .layout()
+                .task_dir(&task.instance_id)
+                .join("gate/pristine-1/run.sh"),
+        )
+        .expect("pristine script");
+        assert!(pristine_script.contains("pytest --collect-only -q . || exit 12"));
+        let before_script = fs::read_to_string(
+            store
+                .layout()
+                .task_dir(&task.instance_id)
+                .join("gate/before-1/run.sh"),
+        )
+        .expect("before script");
+        assert!(before_script.contains("pytest --collect-only -q tests/test_new.py || exit 12"));
     }
 }

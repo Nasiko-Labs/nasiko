@@ -59,17 +59,25 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     let label = format!("eval-gate-{}", row.id);
     let mut logs = Vec::new();
     let gate_run = |setup: Setup, n: u32| {
-        let (state, task, spec, label) = (state, &task, &spec, label.clone());
+        let (state, spec, label) = (state, &spec, label.clone());
+        let mut run_task = task.clone();
         async move {
+            run_task.eval_script = spec::gate_eval_script(
+                spec,
+                matches!(setup, Setup::Pristine),
+                &run_task.test_patch,
+                &run_task.x_nasiko.test_scope,
+                &run_task.eval_script,
+            )?;
             let (model, tests) = match setup {
                 Setup::Pristine => ("", ""),
-                Setup::Before => ("", task.test_patch.as_str()),
-                Setup::After => (task.patch.as_str(), task.test_patch.as_str()),
+                Setup::Before => ("", run_task.test_patch.as_str()),
+                Setup::After => (run_task.patch.as_str(), run_task.test_patch.as_str()),
             };
             let name = format!("{label}-{}-{n}", setup.name());
             let outcome = test_run(
                 state.batch_runner.as_ref(),
-                task,
+                &run_task,
                 spec,
                 &name,
                 &label,
@@ -326,5 +334,19 @@ mod tests {
             .unwrap(),
             vec!["tests/test_app.py"]
         );
+    }
+
+    #[test]
+    fn python_pristine_gate_excludes_newly_added_tests() {
+        let spec = spec::propose("o/py", &["pyproject.toml".into()], None).expect("python");
+        let test_patch = "diff --git a/tests/test_new.py b/tests/test_new.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+def test_n(): pass\n";
+        let scope = spec::python_test_scope(test_patch).unwrap();
+        let default = spec::eval_script(&spec, &scope);
+
+        let pristine = spec::gate_eval_script(&spec, true, test_patch, &scope, &default).unwrap();
+        assert!(pristine.contains("pytest --collect-only -q . || exit 12"));
+
+        let before = spec::gate_eval_script(&spec, false, test_patch, &scope, &default).unwrap();
+        assert!(before.contains("pytest --collect-only -q tests/test_new.py || exit 12"));
     }
 }

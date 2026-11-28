@@ -162,31 +162,44 @@ fn python_setup(root_files: &[String]) -> Vec<String> {
     if root_files.iter().any(|f| f == "requirements.txt") {
         cmds.push("pip install --no-cache-dir -r requirements.txt".to_string());
     }
-    if root_files
+    let has_setup_py_or_cfg = root_files
         .iter()
-        .any(|f| matches!(f.as_str(), "pyproject.toml" | "setup.py" | "setup.cfg"))
-    {
+        .any(|f| matches!(f.as_str(), "setup.py" | "setup.cfg"));
+    if has_setup_py_or_cfg {
         cmds.push("pip install --no-cache-dir -e .".to_string());
+    } else if root_files.iter().any(|f| f == "pyproject.toml") {
+        // Some repos keep a pyproject.toml only for tool config ([tool.pytest.*], [tool.ruff]);
+        // only run editable install when it actually defines package/build metadata.
+        cmds.push(
+            "if grep -qE '^[[:space:]]*\\[(project|build-system)\\]' pyproject.toml; then pip install --no-cache-dir -e .; fi"
+                .to_string(),
+        );
     }
     cmds
 }
 
-/// A pinned CPython version from `.python-version`, e.g. `3.11` or `3.12.4`.
+/// A pinned CPython `major.minor` version from `.python-version`, e.g. `3.11` or `3.12.4` → `3.12`.
+///
+/// Official Debian Trixie Python images tag `major.minor-trixie` (`3.9` and newer) rather than
+/// historical patch versions, so patch digits are normalized to `major.minor`.
 pub fn python_version(text: &str) -> Option<String> {
-    let value = text.lines().next()?.trim();
+    let value = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))?;
     let mut parts = value.split('.');
     let major = parts.next()?;
     let minor = parts.next()?;
-    let rest_ok = parts
+    let patch_ok = parts
         .next()
         .is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
         && parts.next().is_none();
-    (major.chars().all(|c| c.is_ascii_digit())
-        && !major.is_empty()
-        && minor.chars().all(|c| c.is_ascii_digit())
-        && !minor.is_empty()
-        && rest_ok)
-        .then(|| value.to_string())
+    if !patch_ok {
+        return None;
+    }
+    let major_num: u32 = major.parse().ok()?;
+    let minor_num: u32 = minor.parse().ok()?;
+    (major_num == 3 && minor_num >= 9).then(|| format!("{major_num}.{minor_num}"))
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -260,6 +273,49 @@ pub fn python_test_scope(test_patch: &str) -> Result<Vec<String>, diff::DiffErro
         return Ok(vec![".".to_string()]);
     }
     Ok(scope)
+}
+
+/// Scope for the Python `Setup::Pristine` gate run (where `test.patch` is not applied).
+///
+/// Filters `scope` down to test files that already existed at the base commit (`old_path.is_some()`)
+/// so a commit that adds a brand-new test file does not make pytest exit 4 (`file not found`) in
+/// `Pristine`. Falls back to `["."]` when none of `scope` existed before `test_patch`.
+pub fn python_pristine_scope(
+    test_patch: &str,
+    scope: &[String],
+) -> Result<Vec<String>, diff::DiffError> {
+    let files = diff::parse_unified(test_patch)?;
+    let newly_created: Vec<&str> = files
+        .iter()
+        .filter(|f| f.old_path.is_none())
+        .map(diff::FileDiff::path)
+        .collect();
+    let existing: Vec<String> = scope
+        .iter()
+        .filter(|p| !newly_created.contains(&p.as_str()))
+        .cloned()
+        .collect();
+    if existing.is_empty() {
+        return Ok(vec![".".to_string()]);
+    }
+    Ok(existing)
+}
+
+/// Grading script for one gate run: for Python's `Pristine` check (where `test.patch` is empty),
+/// scopes `spec` to pre-existing tests so newly added test files do not fail pytest collection.
+pub fn gate_eval_script(
+    spec: &EnvSpec,
+    is_pristine: bool,
+    test_patch: &str,
+    scope: &[String],
+    default_script: &str,
+) -> Result<String, diff::DiffError> {
+    if is_pristine && spec.language == Language::Python {
+        let pristine_scope = python_pristine_scope(test_patch, scope)?;
+        Ok(eval_script(spec, &pristine_scope))
+    } else {
+        Ok(default_script.to_string())
+    }
 }
 
 fn is_python_test_helper(path: &str) -> bool {
@@ -482,14 +538,35 @@ mod tests {
 
     #[test]
     fn detects_python_and_preserves_rust_precedence() {
-        let py_project = propose("o/r", &["pyproject.toml".into()], Some("3.11\n")).expect("py");
+        let py_project = propose(
+            "o/r",
+            &["pyproject.toml".into()],
+            Some("# comment\n3.11.9\n"),
+        )
+        .expect("py");
         assert_eq!(py_project.language, Language::Python);
         assert_eq!(py_project.log_parser, LogParserKind::Pytest);
         assert_eq!(py_project.toolchain_image, "python:3.11-trixie");
         assert_eq!(py_project.build_cmd, "pytest --collect-only -q {scope}");
         assert_eq!(py_project.test_cmd, "pytest -rA {scope}");
+        assert_eq!(py_project.setup[0], "pip install --no-cache-dir pytest");
+        assert!(py_project.setup[1].contains("pip install --no-cache-dir -e ."));
+
+        let py_setup = propose("o/r", &["setup.py".into()], Some("2.7.18\n")).expect("setup.py");
+        assert_eq!(py_setup.toolchain_image, DEFAULT_PYTHON_IMAGE);
         assert_eq!(
-            py_project.setup,
+            py_setup.setup,
+            vec![
+                "pip install --no-cache-dir pytest",
+                "pip install --no-cache-dir -e ."
+            ]
+        );
+
+        let py_cfg = propose("o/r", &["setup.cfg".into()], Some("3.12\n")).expect("setup.cfg");
+        assert_eq!(py_cfg.language, Language::Python);
+        assert_eq!(py_cfg.toolchain_image, "python:3.12-trixie");
+        assert_eq!(
+            py_cfg.setup,
             vec![
                 "pip install --no-cache-dir pytest",
                 "pip install --no-cache-dir -e ."
@@ -540,15 +617,27 @@ mod tests {
             python_test_scope(single).unwrap(),
             vec!["tests/test_math.py"]
         );
+        assert_eq!(
+            python_pristine_scope(single, &["tests/test_math.py".into()]).unwrap(),
+            vec!["tests/test_math.py"]
+        );
 
         let multi_with_conftest = "\
 diff --git a/tests/conftest.py b/tests/conftest.py\n--- a/tests/conftest.py\n+++ b/tests/conftest.py\n@@ -1 +1 @@\n+# cfg\n\
 diff --git a/pkg/b_test.py b/pkg/b_test.py\n--- /dev/null\n+++ b/pkg/b_test.py\n@@ -0,0 +1 @@\n+def test_b(): pass\n\
 diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1 @@\n+def test_a(): pass\n\
 diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -2 +2 @@\n+def test_a2(): pass\n";
+        let scope = python_test_scope(multi_with_conftest).unwrap();
+        assert_eq!(scope, vec!["pkg/b_test.py", "tests/test_a.py"]);
         assert_eq!(
-            python_test_scope(multi_with_conftest).unwrap(),
-            vec!["pkg/b_test.py", "tests/test_a.py"]
+            python_pristine_scope(multi_with_conftest, &scope).unwrap(),
+            vec!["tests/test_a.py"]
+        );
+
+        let only_new = "diff --git a/tests/test_new.py b/tests/test_new.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+def test_n(): pass\n";
+        assert_eq!(
+            python_pristine_scope(only_new, &["tests/test_new.py".into()]).unwrap(),
+            vec!["."]
         );
 
         let deleted_only = "diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n";
@@ -561,6 +650,50 @@ diff --git a/has space/test_a.py b/has space/test_a.py\n--- a/has space/test_a.p
 diff --git a/tests/bad;rm.py b/tests/bad;rm.py\n--- a/tests/bad;rm.py\n+++ b/tests/bad;rm.py\n@@ -0,0 +1 @@\n+#\n";
         assert_eq!(python_test_scope(malformed).unwrap(), vec!["."]);
         assert_eq!(python_test_scope("").unwrap(), vec!["."]);
+
+        let nested_helper = "\
+diff --git a/tests/conftest.py b/tests/conftest.py\n--- a/tests/conftest.py\n+++ b/tests/conftest.py\n@@ -1 +1 @@\n+# c\n\
+diff --git a/tests/unit/__init__.py b/tests/unit/__init__.py\n--- a/tests/unit/__init__.py\n+++ b/tests/unit/__init__.py\n@@ -1 +1 @@\n+# i\n\
+diff --git a/tests/unit/sub/helper.py b/tests/unit/sub/helper.py\n--- a/tests/unit/sub/helper.py\n+++ b/tests/unit/sub/helper.py\n@@ -1 +1 @@\n+def check(): assert True\n";
+        assert_eq!(
+            python_test_scope(nested_helper).unwrap(),
+            vec!["tests/unit/sub/helper.py"]
+        );
+
+        let only_helpers = "\
+diff --git a/tests/conftest.py b/tests/conftest.py\n--- a/tests/conftest.py\n+++ b/tests/conftest.py\n@@ -1 +1 @@\n+# c\n\
+diff --git a/tests/unit/__init__.py b/tests/unit/__init__.py\n--- a/tests/unit/__init__.py\n+++ b/tests/unit/__init__.py\n@@ -1 +1 @@\n+# i\n";
+        assert_eq!(python_test_scope(only_helpers).unwrap(), vec!["."]);
+    }
+
+    #[test]
+    fn parses_and_normalizes_python_versions() {
+        assert_eq!(python_version("3.11\n"), Some("3.11".into()));
+        assert_eq!(python_version("3.11.9\n"), Some("3.11".into()));
+        assert_eq!(python_version("# pin\n  3.12.0  \n"), Some("3.12".into()));
+        assert_eq!(python_version("3.9.18\n"), Some("3.9".into()));
+        assert_eq!(python_version("3.8.18\n"), None);
+        assert_eq!(python_version("2.7.18\n"), None);
+        assert_eq!(python_version("pypy3.10-7.3.12\n"), None);
+        assert_eq!(python_version("3.11.9-rc1\n"), None);
+        assert_eq!(python_version("\n# empty\n"), None);
+    }
+
+    #[test]
+    fn gate_eval_script_scopes_python_pristine_runs() {
+        let spec = propose("o/py", &["pyproject.toml".into()], None).expect("python");
+        let patch = "diff --git a/tests/test_new.py b/tests/test_new.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+def test_n(): pass\n\
+diff --git a/tests/test_old.py b/tests/test_old.py\n--- a/tests/test_old.py\n+++ b/tests/test_old.py\n@@ -1 +1 @@\n+def test_o(): pass\n";
+        let scope = python_test_scope(patch).unwrap();
+        assert_eq!(scope, vec!["tests/test_new.py", "tests/test_old.py"]);
+        let default = eval_script(&spec, &scope);
+
+        let pristine = gate_eval_script(&spec, true, patch, &scope, &default).unwrap();
+        assert!(pristine.contains("pytest --collect-only -q tests/test_old.py || exit 12"));
+        assert!(!pristine.contains("tests/test_new.py"));
+
+        let before = gate_eval_script(&spec, false, patch, &scope, &default).unwrap();
+        assert_eq!(before, default);
     }
 
     #[test]
