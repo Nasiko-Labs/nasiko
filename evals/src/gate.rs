@@ -3,8 +3,12 @@
 //!
 //! Three set-ups are run in the task image: `pristine` (old code, old tests) once, `before`
 //! (old code + the new tests) and `after` (the real fix + the new tests) several times each.
-//! In Rust the new tests often call new functions, so `before` may not compile at all; then
-//! `pristine` tells which tests already passed before the change.
+//!
+//! The set-ups do not depend on the language. In Rust the new tests often call new functions,
+//! so `before` may not compile at all; then `pristine` tells which tests already passed before
+//! the change. In Python there is no compile step to fail: a new test that imports a symbol the
+//! old code lacks errors at collection and so has no result in `before`, which likewise counts
+//! as not passed before the fix.
 
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +174,31 @@ mod tests {
                 reason: GateRejection::BaseDoesNotBuild
             }
         );
+    }
+
+    #[test]
+    fn a_python_test_with_no_before_result_is_fail_to_pass() {
+        // Python's "before" build succeeds even when a new test cannot import the new symbol:
+        // pytest records that test as an error, so it has no result to compare.
+        let runs = GateRuns {
+            pristine: run(true, &[("tests/test_math.py::test_old", Passed)]),
+            before: vec![run(true, &[("tests/test_math.py::test_old", Passed)]); 3],
+            after: vec![
+                run(
+                    true,
+                    &[
+                        ("tests/test_math.py::test_old", Passed),
+                        ("tests/test_math.py::test_new", Passed),
+                    ],
+                );
+                3
+            ],
+        };
+        let GateVerdict::Reproducible(l) = judge(&runs) else {
+            panic!("reproducible")
+        };
+        assert_eq!(l.fail_to_pass, vec!["tests/test_math.py::test_new"]);
+        assert_eq!(l.pass_to_pass, vec!["tests/test_math.py::test_old"]);
     }
 
     #[test]
