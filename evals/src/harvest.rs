@@ -268,7 +268,7 @@ pub fn has_tests(split: &SplitPatch) -> bool {
     split
         .test
         .iter()
-        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f))
+        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || f.path().ends_with("_test.go") || adds_test_attr(f))
 }
 
 fn in_tests_folder(path: &str) -> bool {
@@ -615,6 +615,20 @@ mod tests {
             ["pkg/a/a_test.go"]
         );
         assert!(has_tests(&split));
+    }
+
+    #[test]
+    fn go_tests_nested_under_a_tests_folder_still_count() {
+        let diff = patch::diff_texts(
+            "tests/api/users_test.go",
+            Some("package api
+"),
+            "package api
+
+func TestUsers(t *testing.T) {}
+",
+        );
+        assert!(has_tests(&split(&diff).unwrap()));
     }
 
     #[test]
