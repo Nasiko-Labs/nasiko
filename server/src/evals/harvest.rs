@@ -161,7 +161,7 @@ async fn draft_and_insert(
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+            Some("unsupported: only Cargo (Rust) and Go repositories can be built so far".into());
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"
@@ -217,7 +217,7 @@ async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Resul
     let head = forge.default_branch.as_str();
     let root = forge.root_files(head).await?;
     let mut toolchain = None;
-    for name in ["rust-toolchain.toml", "rust-toolchain"] {
+    for name in ["rust-toolchain.toml", "rust-toolchain", "go.mod"] {
         if root.iter().any(|f| f == name) {
             toolchain = forge.file_at(head, name).await?;
             break;

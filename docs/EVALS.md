@@ -137,10 +137,10 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 
 ## Limits and known gaps
 
-* Claude Code sessions and Cargo repositories only.
+* Claude Code sessions, and Cargo or Go (root go.mod) repositories only.
 * A session is usable only if it was synced with chat history, and after its repository was
   recorded (re-sync older sessions to backfill it).
-* Tests run per affected Cargo package; integration tests that need a database or network fail
+* Tests run per affected Cargo package or Go package directory; integration tests that need a database or network fail
   in the sandbox and drop out of the lists.
 * Few sessions end in a single clean commit, so a meaningful score needs many sessions.
 * Attempt tags live with the router's hot usage rows (90 days).

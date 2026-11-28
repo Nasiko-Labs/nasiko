@@ -203,4 +203,14 @@ impl Forge {
         }
         Ok(None)
     }
+
+    /// The nearest existing `go.mod` above `path` at `git_ref`.
+    pub async fn go_module_of(&self, git_ref: &str, path: &str) -> Result<Option<String>> {
+        for manifest in nasiko_evals::spec::manifests_named_above(path, "go.mod") {
+            if self.file_at(git_ref, &manifest).await?.is_some() {
+                return Ok(Some(manifest));
+            }
+        }
+        Ok(None)
+    }
 }

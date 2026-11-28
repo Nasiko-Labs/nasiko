@@ -20,11 +20,11 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
+    let toolchain = ["rust-toolchain.toml", "rust-toolchain", "go.mod"]
         .iter()
         .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
     let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+        .context("only Cargo (Rust) and Go repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -116,7 +116,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, task, &spec)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -165,26 +165,44 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
-        for file in diff::parse_unified(text)? {
-            if let Some((package, manifest)) =
-                repo.cargo_package_of(&task.x_nasiko.gold_commit, file.path())?
-            {
-                files.push(spec::OwnedFile {
-                    path: file.path().to_string(),
-                    package,
-                    manifest,
-                    in_tests,
-                });
+/// The task's test scope: the Cargo packages ([`spec::task_test_scope`]) or Go package directories
+/// ([`spec::go_task_scope`]) owning the files the fix and its tests change.
+fn test_scope(repo: &Repo, task: &TaskInstance, spec: &EnvSpec) -> Result<Vec<String>> {
+    let sha = &task.x_nasiko.gold_commit;
+    match spec.language {
+        spec::Language::Rust => {
+            let mut files = Vec::new();
+            for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
+                for file in diff::parse_unified(text)? {
+                    if let Some((package, manifest)) = repo.cargo_package_of(sha, file.path())? {
+                        files.push(spec::OwnedFile {
+                            path: file.path().to_string(),
+                            package,
+                            manifest,
+                            in_tests,
+                        });
+                    }
+                }
             }
+            spec::task_test_scope(&files)
+                .context("no Cargo package owns the task's files, so it has no tests to run")
+        }
+        spec::Language::Go => {
+            let mut files = Vec::new();
+            for text in [&task.patch, &task.test_patch] {
+                for file in diff::parse_unified(text)? {
+                    if let Some(module) = repo.go_module_of(sha, file.path())? {
+                        files.push(spec::ModuleFile {
+                            path: file.path().to_string(),
+                            module,
+                        });
+                    }
+                }
+            }
+            spec::go_task_scope(&files)
+                .context("no file of the task is in the repository's root Go module")
         }
     }
-    spec::task_test_scope(&files)
-        .context("no Cargo package owns the task's files, so it has no tests to run")
 }
 
 /// The three gate set-ups.
@@ -326,6 +344,21 @@ mod tests {
     use crate::commands::eval::containers::JobOutcome;
     use crate::commands::eval::containers::tests::FakeContainers;
     use nasiko_evals::EvalLayout;
+
+    #[test]
+    fn go_repos_get_a_go_spec_from_their_go_mod() {
+        let spec = spec::propose(
+            "o/r",
+            &["go.mod".into(), "main.go".into()],
+            Some("module x\ngo 1.22\n"),
+        )
+        .unwrap();
+        assert_eq!(spec.language, spec::Language::Go);
+        assert_eq!(
+            spec::with_scope(&spec.test_cmd, &["./pkg/a".into()]),
+            "go test -v -count=1 ./pkg/a"
+        );
+    }
 
     fn outcome(code: i32, out: &str) -> JobOutcome {
         JobOutcome {
