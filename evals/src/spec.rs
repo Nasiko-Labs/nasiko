@@ -71,8 +71,8 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
             toolchain_image: image,
             system_packages: vec![],
             setup: vec!["go mod download".into()],
-            build_cmd: "go test -count=1 -run '^$' {scope}".into(),
-            test_cmd: "go test -v -count=1 {scope}".into(),
+            build_cmd: "go test -count=1 -exec /bin/true {scope}".into(),
+            test_cmd: "go test -v -count=1 -timeout 25m {scope}".into(),
             test_paths: vec!["**/*_test.go".into(), "**/testdata/**".into()],
             log_parser: LogParserKind::GoTest,
             timeout_secs: 1800,
@@ -427,7 +427,8 @@ mod tests {
         let spec = propose("o/r", &["go.mod".into()], Some("module x\n\ngo 1.22.3\n")).expect("go");
         assert_eq!(spec.language, Language::Go);
         assert_eq!(spec.toolchain_image, "golang:1.22");
-        assert_eq!(spec.test_cmd, "go test -v -count=1 {scope}");
+        assert_eq!(spec.build_cmd, "go test -count=1 -exec /bin/true {scope}");
+        assert_eq!(spec.test_cmd, "go test -v -count=1 -timeout 25m {scope}");
         assert_eq!(spec.log_parser, LogParserKind::GoTest);
         assert_eq!(
             propose("o/r", &["go.mod".into()], None)

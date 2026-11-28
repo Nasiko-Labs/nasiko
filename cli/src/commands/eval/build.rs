@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(spec.language, spec::Language::Go);
         assert_eq!(
             spec::with_scope(&spec.test_cmd, &["./pkg/a".into()]),
-            "go test -v -count=1 ./pkg/a"
+            "go test -v -count=1 -timeout 25m ./pkg/a"
         );
     }
 
