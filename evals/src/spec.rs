@@ -281,7 +281,10 @@ pub fn go_task_scope(files: &[ModuleFile]) -> Option<Vec<String>> {
     if root.is_empty() {
         return None;
     }
-    if root.iter().any(|f| f.adds_or_removes_source) {
+    if root
+        .iter()
+        .any(|f| f.adds_or_removes_source && f.path.ends_with(".go"))
+    {
         return Some(vec!["./...".into()]);
     }
     let mut dirs: Vec<String> = root
@@ -449,6 +452,16 @@ mod tests {
         assert_eq!(
             go_task_scope(&[added, mf("a/a.go", "go.mod")]),
             Some(vec!["./...".into()])
+        );
+    }
+
+    #[test]
+    fn adding_a_non_go_file_does_not_widen_the_go_scope() {
+        let mut doc = mf("doc.md", "go.mod");
+        doc.adds_or_removes_source = true;
+        assert_eq!(
+            go_task_scope(&[doc, mf("internal/parse/lexer.go", "go.mod")]),
+            Some(vec!["./internal/parse".into()])
         );
     }
 
