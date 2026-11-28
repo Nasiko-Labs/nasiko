@@ -135,6 +135,7 @@ fn language_env(spec: &EnvSpec) -> &'static str {
         spec::Language::Rust => CARGO_LEAN_ENV,
         spec::Language::Go => GO_ENV,
         spec::Language::Python => PY_ENV,
+        spec::Language::TypeScript => "",
     }
 }
 

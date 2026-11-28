@@ -205,6 +205,8 @@ fn test_scope(repo: &Repo, task: &TaskInstance, spec: &EnvSpec) -> Result<Vec<St
             &task.patch,
             &task.test_patch,
         )?)),
+        // Task 7 replaces this; the whole suite until then.
+        spec::Language::TypeScript => Ok(Vec::new()),
     }
 }
 

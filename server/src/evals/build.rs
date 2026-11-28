@@ -163,6 +163,8 @@ async fn test_scope(
             &task.patch,
             &task.test_patch,
         )?))),
+        // Task 7 replaces this; the whole suite until then.
+        spec::Language::TypeScript => Ok(Some(Vec::new())),
     }
 }
 

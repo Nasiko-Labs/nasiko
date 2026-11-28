@@ -45,6 +45,110 @@ pub enum Language {
     Rust,
     Go,
     Python,
+    /// Node projects, TypeScript and plain JavaScript alike: jest and vitest run both.
+    TypeScript,
+}
+
+/// Default Node image when no version file or `engines.node` gives a usable major.
+pub const DEFAULT_NODE_IMAGE: &str = "node:22-bookworm";
+/// Node 18 is end of life, and the agent installed into the image runs on the repo's Node.
+pub const MIN_NODE_MAJOR: u32 = 20;
+/// Node 25+ images ship without corepack, so pnpm and yarn installs would fail.
+pub const MAX_NODE_MAJOR: u32 = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsRunner {
+    Jest,
+    Vitest,
+}
+
+/// The runner a Node spec's test command uses.
+pub fn js_runner_of(spec: &EnvSpec) -> JsRunner {
+    if spec.test_cmd.contains("/vitest ") {
+        JsRunner::Vitest
+    } else {
+        JsRunner::Jest
+    }
+}
+
+/// `node:{major}-bookworm` from the `.nvmrc`/`.node-version` text, else `engines.node`: the first
+/// run of digits, clamped to [`MIN_NODE_MAJOR`]..=[`MAX_NODE_MAJOR`].
+pub fn node_image(nvmrc: Option<&str>, package_json: &serde_json::Value) -> String {
+    let text = nvmrc.or_else(|| package_json["engines"]["node"].as_str()).unwrap_or("");
+    let digits: String = text
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    match digits.parse::<u32>() {
+        Ok(major) => format!("node:{}-bookworm", major.clamp(MIN_NODE_MAJOR, MAX_NODE_MAJOR)),
+        Err(_) => DEFAULT_NODE_IMAGE.to_string(),
+    }
+}
+
+/// `None` for repos v1 does not run: bun, zero-install PnP, no jest or vitest in the root.
+fn node_spec(repo: &str, root_files: &[String], files: &BTreeMap<String, String>) -> Option<EnvSpec> {
+    use crate::testlog::{JS_JSON_BEGIN, JS_JSON_END};
+    let pkg: serde_json::Value = serde_json::from_str(files.get("package.json")?).ok()?;
+    let has = |name: &str| root_files.iter().any(|f| f == name);
+    let dep = |name: &str| ["dependencies", "devDependencies"].iter().any(|k| pkg[k].get(name).is_some());
+    let test_script = pkg["scripts"]["test"].as_str().unwrap_or("");
+    // Both present: vitest, unless the test script runs jest only.
+    let vitest = dep("vitest") && !(dep("jest") && test_script.contains("jest") && !test_script.contains("vitest"));
+    if !vitest && !dep("jest") || has(".pnp.cjs") {
+        return None;
+    }
+    let berry = "corepack enable && YARN_NODE_LINKER=node-modules yarn install --immutable";
+    let pm = pkg["packageManager"].as_str().unwrap_or("");
+    let install = if pm.starts_with("bun@") {
+        return None;
+    } else if pm.starts_with("pnpm@") {
+        "corepack enable && pnpm install --frozen-lockfile"
+    } else if pm.starts_with("yarn@") {
+        if pm.starts_with("yarn@1") { "corepack enable && yarn install --frozen-lockfile" } else { berry }
+    } else if pm.starts_with("npm@") {
+        if has("package-lock.json") || has("npm-shrinkwrap.json") { "npm ci" } else { "npm install" }
+    } else if has("bun.lock") || has("bun.lockb") {
+        return None;
+    } else if has("pnpm-lock.yaml") {
+        "corepack enable && pnpm install --frozen-lockfile"
+    } else if has("yarn.lock") {
+        if has(".yarnrc.yml") { berry } else { "corepack enable && yarn install --frozen-lockfile" }
+    } else if has("package-lock.json") || has("npm-shrinkwrap.json") {
+        "npm ci"
+    } else {
+        "npm install"
+    };
+    let (bin, args) = if vitest {
+        ("vitest", "run --reporter=default --reporter=json --outputFile.json=/tmp/nasiko-results.json")
+    } else {
+        ("jest", "--ci --maxWorkers=2 --json --outputFile=/tmp/nasiko-results.json")
+    };
+    let test_cmd = format!(
+        "timeout {{timeout}} ./node_modules/.bin/{bin} {args} {{scope}}; rc=$?; echo '{JS_JSON_BEGIN}'; cat /tmp/nasiko-results.json 2>/dev/null; echo; echo '{JS_JSON_END}'; exit $rc"
+    );
+    let version_file = files.get(".nvmrc").or_else(|| files.get(".node-version"));
+    let mut test_paths: Vec<String> = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"]
+        .iter()
+        .flat_map(|e| [format!("**/*.test.{e}"), format!("**/*.spec.{e}")])
+        .collect();
+    test_paths.extend(
+        ["**/__tests__/**", "**/__snapshots__/**", "**/__fixtures__/**", "**/tests/**"].map(String::from),
+    );
+    Some(EnvSpec {
+        repo: repo.to_string(),
+        language: Language::TypeScript,
+        toolchain_image: node_image(version_file.map(String::as_str), &pkg),
+        system_packages: vec![],
+        setup: vec!["echo node_modules >> .git/info/exclude".into(), install.into()],
+        build_cmd: format!("./node_modules/.bin/{bin} --version"),
+        test_cmd,
+        test_paths,
+        log_parser: LogParserKind::JsJson,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    })
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
@@ -71,7 +175,10 @@ pub fn propose(repo: &str, root_files: &[String], files: &BTreeMap<String, Strin
     let has = |name: &str| root_files.iter().any(|f| f == name);
     if !has("Cargo.toml") {
         if !has("go.mod") {
-            return has_python_markers(root_files).then(|| python_spec(repo, toolchain));
+            if has_python_markers(root_files) {
+                return Some(python_spec(repo, toolchain));
+            }
+            return has("package.json").then(|| node_spec(repo, root_files, files)).flatten();
         }
         let image = toolchain
             .and_then(go_version)
@@ -181,6 +288,8 @@ pub fn toolchain_files(root_files: &[String]) -> &'static [&'static str] {
         &["go.mod"]
     } else if has_python_markers(root_files) {
         &[".python-version", "pyproject.toml", "setup.cfg", "setup.py"]
+    } else if has("package.json") {
+        &[".nvmrc", ".node-version", "package.json"]
     } else {
         &[]
     }
@@ -636,6 +745,89 @@ mod tests {
         .expect("rust");
         assert_eq!(spec.toolchain_image, "rust:1.92-trixie");
         assert!(propose("o/r", &["package.json".into()], &files(&[])).is_none());
+    }
+
+    fn pkg(dev: &str, extra: &str) -> String {
+        format!(r#"{{"name":"x","devDependencies":{{{dev}}}{extra}}}"#)
+    }
+    fn node(pairs: &[(&str, &str)], roots: &[&str]) -> Option<EnvSpec> {
+        let r: Vec<String> = roots.iter().map(|s| s.to_string()).collect();
+        propose("o/r", &r, &files(pairs))
+    }
+
+    #[test]
+    fn proposes_a_jest_spec_for_npm_repos() {
+        let p = pkg(r#""jest":"^29""#, "");
+        let s = node(&[("package.json", &p)], &["package.json", "package-lock.json"]).unwrap();
+        assert_eq!(s.language, Language::TypeScript);
+        assert_eq!(s.toolchain_image, "node:22-bookworm");
+        assert_eq!(s.setup, ["echo node_modules >> .git/info/exclude", "npm ci"]);
+        assert_eq!(s.build_cmd, "./node_modules/.bin/jest --version");
+        assert!(s.test_cmd.starts_with("timeout {timeout} ./node_modules/.bin/jest --ci --maxWorkers=2 --json --outputFile=/tmp/nasiko-results.json {scope}; rc=$?;"));
+        assert!(s.test_cmd.ends_with("echo '---NASIKO-JSON-END---'; exit $rc"));
+        assert_eq!(s.log_parser, LogParserKind::JsJson);
+        assert_eq!(js_runner_of(&s), JsRunner::Jest);
+        assert!(s.test_paths.contains(&"**/*.test.tsx".to_string()));
+    }
+    #[test]
+    fn vitest_wins_over_jest_unless_the_test_script_says_otherwise() {
+        let both = pkg(r#""jest":"1","vitest":"2""#, "");
+        let v = node(&[("package.json", &both)], &["package.json"]).unwrap();
+        assert!(v.test_cmd.contains("vitest run"));
+        assert_eq!(js_runner_of(&v), JsRunner::Vitest);
+        let jest_script = pkg(r#""jest":"1","vitest":"2""#, r#","scripts":{"test":"jest"}"#);
+        assert!(node(&[("package.json", &jest_script)], &["package.json"]).unwrap().test_cmd.contains("bin/jest"));
+    }
+    #[test]
+    fn package_manager_decides_the_install_line() {
+        let p = pkg(r#""jest":"1""#, "");
+        let setup = |roots: &[&str], extra: &str| {
+            let p2 = pkg(r#""jest":"1""#, extra);
+            node(&[("package.json", if extra.is_empty() { &p } else { &p2 })], roots).unwrap().setup[1].clone()
+        };
+        assert_eq!(setup(&["package.json"], ""), "npm install");
+        assert_eq!(setup(&["package.json", "pnpm-lock.yaml"], ""), "corepack enable && pnpm install --frozen-lockfile");
+        assert_eq!(setup(&["package.json", "yarn.lock"], ""), "corepack enable && yarn install --frozen-lockfile");
+        let berry = "corepack enable && YARN_NODE_LINKER=node-modules yarn install --immutable";
+        assert_eq!(setup(&["package.json", "yarn.lock", ".yarnrc.yml"], ""), berry);
+        assert_eq!(setup(&["package.json", "package-lock.json"], r#","packageManager":"yarn@4.1.0""#), berry);
+    }
+    #[test]
+    fn unsupported_node_repos_get_no_spec() {
+        let jest = pkg(r#""jest":"1""#, "");
+        assert!(node(&[("package.json", &jest)], &["package.json", "bun.lockb"]).is_none());
+        assert!(node(&[("package.json", &jest)], &["package.json", ".pnp.cjs"]).is_none());
+        assert!(node(&[("package.json", &pkg(r#""mocha":"10""#, ""))], &["package.json"]).is_none());
+        assert!(node(&[("package.json", &pkg("", ""))], &["package.json"]).is_none());
+        let ws = pkg("", r#","workspaces":["packages/*"]"#);
+        assert!(node(&[("package.json", &ws)], &["package.json", "package-lock.json"]).is_none());
+    }
+    #[test]
+    fn a_package_json_never_beats_a_cargo_or_go_manifest() {
+        let p = pkg(r#""jest":"1""#, "");
+        assert_eq!(node(&[("package.json", &p)], &["Cargo.toml", "package.json"]).unwrap().language, Language::Rust);
+        assert_eq!(node(&[("package.json", &p), ("go.mod", "module x\n")], &["go.mod", "package.json"]).unwrap().language, Language::Go);
+    }
+    #[test]
+    fn node_image_follows_nvmrc_then_engines_and_stays_within_20_to_24() {
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(node_image(Some("v18.19.0\n"), &v("{}")), "node:20-bookworm");
+        assert_eq!(node_image(Some("22"), &v(r#"{"engines":{"node":">=18"}}"#)), "node:22-bookworm");
+        assert_eq!(node_image(None, &v(r#"{"engines":{"node":"^20.11 || ^22"}}"#)), "node:20-bookworm");
+        assert_eq!(node_image(None, &v(r#"{"engines":{"node":">=24"}}"#)), "node:24-bookworm");
+        assert_eq!(node_image(Some("25"), &v("{}")), "node:24-bookworm");
+        assert_eq!(node_image(Some("lts/*"), &v("{}")), "node:22-bookworm");
+        assert_eq!(node_image(None, &v("{}")), "node:22-bookworm");
+    }
+    #[test]
+    fn nvmrc_beats_node_version_file() {
+        let p = pkg(r#""jest":"1""#, "");
+        let s = node(&[("package.json", &p), (".nvmrc", "21"), (".node-version", "23")], &["package.json"]).unwrap();
+        assert_eq!(s.toolchain_image, "node:21-bookworm");
+    }
+    #[test]
+    fn typescript_specs_round_trip_as_lowercase() {
+        assert_eq!(serde_json::to_string(&Language::TypeScript).unwrap(), "\"typescript\"");
     }
 
     fn mf(path: &str, module: &str) -> ChangedFile {
