@@ -272,12 +272,14 @@ pub fn go_task_scope(files: &[ModuleFile]) -> Option<Vec<String>> {
         .iter()
         .filter_map(|f| {
             let p = f.path.as_str();
-            let dir = if p.ends_with(".go") {
+            // A `testdata` folder (leading or inner) wins over the extension: the package is the
+            // folder above it, even for `.go` fixtures.
+            let dir = if let Some(i) = format!("/{p}").find("/testdata/") {
+                &p[..i.saturating_sub(1)]
+            } else if p.ends_with(".go") {
                 p.rsplit_once('/').map_or("", |(d, _)| d)
             } else {
-                // `testdata` as a leading or inner folder; the package is the folder above it.
-                let i = format!("/{p}").find("/testdata/")?;
-                &p[..i.saturating_sub(1)]
+                return None;
             };
             Some(if dir.is_empty() {
                 ".".into()
@@ -471,6 +473,14 @@ mod tests {
             mf("README.md", "go.mod"),
         ];
         assert_eq!(go_task_scope(&files), Some(vec!["./pkg/b".into()]));
+    }
+
+    #[test]
+    fn a_go_file_inside_testdata_maps_to_the_package_above_it() {
+        assert_eq!(
+            go_task_scope(&[mf("pkg/b/testdata/fixture.go", "go.mod")]),
+            Some(vec!["./pkg/b".into()])
+        );
     }
 
     #[test]
