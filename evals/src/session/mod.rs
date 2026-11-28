@@ -96,15 +96,19 @@ impl SessionRecord {
         files: &[String],
         after: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
+        // Same path comparison as `edited_paths_in`, so Windows edits match a git-style root.
+        let roots: Vec<String> = repo_roots
+            .iter()
+            .map(|r| format!("{}/", portable_path(r).trim_end_matches('/')))
+            .collect();
         let first_edit = self
             .edits
             .iter()
             .filter(|e| after.is_none_or(|a| e.at > a))
             .filter(|e| {
-                repo_roots.iter().any(|r| {
-                    let root = format!("{}/", r.trim_end_matches('/'));
-                    e.path
-                        .strip_prefix(&root)
+                let path = portable_path(&e.path);
+                roots.iter().any(|root| {
+                    path.strip_prefix(root.as_str())
                         .is_some_and(|rel| files.iter().any(|f| f == rel))
                 })
             })

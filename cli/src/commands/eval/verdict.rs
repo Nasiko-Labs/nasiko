@@ -41,17 +41,28 @@ pub fn local(run_id: &str, opts: &Options) -> Result<()> {
         .iter()
         .map(|(_, f)| Outcome::from(&f.record))
         .collect();
-    finish(&outcomes, &info.models, info.control.as_deref(), opts)
+    let unfinished = info.finished_at.is_none().then_some("still running");
+    finish(
+        &outcomes,
+        &info.models,
+        info.control.as_deref(),
+        unfinished,
+        opts,
+    )
 }
 
 /// The verdict for a run on the cluster.
 pub fn remote(run: &Value, opts: &Options) -> Result<()> {
     let status = run["status"].as_str().unwrap_or("-");
-    if status != "done" {
-        eprintln!("run is {status}: the verdict uses only the attempts that have ended");
-    }
+    let unfinished = (status != "done").then_some(status);
     let (outcomes, models) = outcomes_of_run(run);
-    finish(&outcomes, &models, run["report"]["control"].as_str(), opts)
+    finish(
+        &outcomes,
+        &models,
+        run["report"]["control"].as_str(),
+        unfinished,
+        opts,
+    )
 }
 
 /// The ended attempts of a cluster run (`GET /evals/runs/{id}`), and its model names.
@@ -96,10 +107,16 @@ fn finish(
     outcomes: &[Outcome],
     models: &[String],
     run_control: Option<&str>,
+    unfinished: Option<&str>,
     opts: &Options,
 ) -> Result<()> {
     let verdicts = verdicts(outcomes, models, run_control, opts)?;
-    let code = exit_code(&verdicts, opts.allow_inconclusive);
+    let code = gate(exit_code(&verdicts, opts.allow_inconclusive), unfinished);
+    if let Some(status) = unfinished {
+        eprintln!(
+            "run is {status}: the verdict uses only the attempts that have ended, and it cannot pass until the run is done"
+        );
+    }
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&verdicts)?);
     } else {
@@ -140,10 +157,27 @@ fn verdicts(
     if candidates.is_empty() {
         bail!("no model to compare with {control}: name one with --candidate");
     }
+    // A misspelled name would otherwise compare nothing and only say NOT ENOUGH DATA.
+    for name in std::iter::once(control).chain(candidates.iter().copied()) {
+        if !models.iter().any(|m| m == name) {
+            bail!(
+                "no model {name} in this run (models: {})",
+                models.join(", ")
+            );
+        }
+    }
     Ok(candidates
         .into_iter()
         .map(|c| verdict::verdict(outcomes, control, c, opts.margin_points / 100.0))
         .collect())
+}
+
+/// A run that has not ended cannot pass: later attempts could still change the verdict.
+fn gate(code: i32, unfinished: Option<&str>) -> i32 {
+    match (code, unfinished) {
+        (0, Some(_)) => Decision::NotEnoughData.exit_code(),
+        _ => code,
+    }
 }
 
 /// The strictest verdict's code: one unsafe candidate blocks the switch.
@@ -226,5 +260,26 @@ mod tests {
         assert!(err.to_string().contains("--control"));
         let err = verdicts(&[], &["a".into()], Some("a"), &opts()).unwrap_err();
         assert!(err.to_string().contains("--candidate"));
+    }
+
+    #[test]
+    fn misspelled_models_are_errors() {
+        let models: Vec<String> = vec!["big".into(), "small".into()];
+        let err = verdicts(&[], &models, Some("bgi"), &opts()).unwrap_err();
+        assert!(err.to_string().contains("no model bgi"));
+        let typo = Options {
+            candidate: Some("smal".into()),
+            ..opts()
+        };
+        let err = verdicts(&[], &models, Some("big"), &typo).unwrap_err();
+        assert!(err.to_string().contains("no model smal"));
+    }
+
+    #[test]
+    fn an_unfinished_run_cannot_pass() {
+        assert_eq!(gate(0, Some("running")), 3);
+        assert_eq!(gate(2, Some("running")), 2);
+        assert_eq!(gate(3, Some("running")), 3);
+        assert_eq!(gate(0, None), 0);
     }
 }

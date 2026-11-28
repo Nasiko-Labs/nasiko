@@ -212,6 +212,14 @@ not json at all
             vec!["src/a.rs"]
         );
         assert!(s.edited_paths_in(&["K:/other".into()]).is_empty());
+        // The task start must use the same comparison, or harvest takes the whole session.
+        let unix = parse_claude_code_log(LOG).expect("valid log");
+        let expected = unix.task_start(&["/repo".into()], &["src/a.rs".into()]);
+        assert!(expected.is_some());
+        assert_eq!(
+            s.task_start(&["K:/work/repo".into()], &["src/a.rs".into()]),
+            expected
+        );
     }
 
     #[test]

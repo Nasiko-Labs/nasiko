@@ -121,7 +121,7 @@ pub struct Verdict {
     pub high95: f64,
     pub decision: Decision,
     /// For NOT ENOUGH DATA: how many more paired tasks would settle it if the rates held.
-    /// `None` when no dataset up to [`MAX_TASKS`] would (the difference sits on the margin).
+    /// `None` when no dataset up to [`MAX_TASKS`] would.
     pub more_tasks: Option<u32>,
     /// Tasks left out because either side's first attempt was an infrastructure error.
     pub excluded_infra: u32,
@@ -350,7 +350,7 @@ pub fn sentence(v: &Verdict) -> String {
         Decision::NotEnoughData => {
             let more = match v.more_tasks {
                 Some(m) => format!("about {m} more paired tasks would settle it if the rates hold"),
-                None => format!("the difference sits on the {allowed} margin"),
+                None => format!("no size up to {MAX_TASKS} paired tasks would settle it"),
             };
             format!("NOT ENOUGH DATA: {range}; {more}.")
         }
