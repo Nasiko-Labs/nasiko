@@ -157,6 +157,10 @@ fn verdicts(
     if candidates.is_empty() {
         bail!("no model to compare with {control}: name one with --candidate");
     }
+    // Comparing the control with itself always looks safe, which would let a CI gate pass.
+    if candidates.contains(&control) {
+        bail!("{control} is the control: name a different model with --candidate");
+    }
     // A misspelled name would otherwise compare nothing and only say NOT ENOUGH DATA.
     for name in std::iter::once(control).chain(candidates.iter().copied()) {
         if !models.iter().any(|m| m == name) {
@@ -260,6 +264,12 @@ mod tests {
         assert!(err.to_string().contains("--control"));
         let err = verdicts(&[], &["a".into()], Some("a"), &opts()).unwrap_err();
         assert!(err.to_string().contains("--candidate"));
+        let itself = Options {
+            candidate: Some("a".into()),
+            ..opts()
+        };
+        let err = verdicts(&[], &["a".into()], Some("a"), &itself).unwrap_err();
+        assert!(err.to_string().contains("a is the control"), "{err}");
     }
 
     #[test]

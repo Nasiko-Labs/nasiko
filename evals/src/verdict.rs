@@ -314,8 +314,14 @@ pub fn verdict(outcomes: &[Outcome], control: &str, candidate: &str, margin: f64
     v
 }
 
-fn points(share: f64) -> String {
+/// A share in whole percentage points; a value that rounds to zero is 0, never -0.
+fn whole_points(share: f64) -> f64 {
     let p = (share * 100.0).round();
+    if p == 0.0 { 0.0 } else { p }
+}
+
+fn points(share: f64) -> String {
+    let p = whole_points(share);
     if p > 0.0 {
         format!("+{p:.0}")
     } else {
@@ -356,7 +362,7 @@ pub fn sentence(v: &Verdict) -> String {
         }
     };
     if let Some(saving) = v.saving() {
-        let pct = (saving * 100.0).round();
+        let pct = whole_points(saving);
         s.push_str(&if pct >= 0.0 {
             format!(" Switching saves {pct:.0}% of the cost.")
         } else {
@@ -416,7 +422,21 @@ mod tests {
     }
 
     #[test]
-    fn the_range_contains_the_difference_and_flips_with_the_models() {
+    fn the_range_matches_a_published_example_and_flips_with_the_models() {
+        // StatsDirect's worked example for paired proportions (20, 12, 2, 16 of 50 pairs):
+        // Newcombe's score range for the difference is 0.056156 to 0.329207.
+        let (d, low, high) = paired_difference(Pairs {
+            both: 20,
+            candidate_only: 12,
+            control_only: 2,
+            neither: 16,
+        });
+        assert!(
+            (d - 0.2).abs() < 1e-12
+                && (low - 0.056_156).abs() < 1e-6
+                && (high - 0.329_207).abs() < 1e-6,
+            "{d} {low} {high}"
+        );
         for pairs in [
             Pairs {
                 both: 3,
@@ -551,7 +571,15 @@ mod tests {
             "{}",
             sentence(&v)
         );
-        let v = verdict(&run(3, 3, 3), "big", "small", DEFAULT_MARGIN);
+        let mut v = verdict(&run(3, 3, 3), "big", "small", DEFAULT_MARGIN);
         assert!(sentence(&v).contains("Switching saves 75% of the cost."));
+        // 0.3% dearer rounds to 0: it must not print as "-0%".
+        v.candidate_cost_usd = Some(3.009);
+        let s = sentence(&v);
+        assert!(
+            s.contains("Switching saves 0% of the cost.") && !s.contains("-0"),
+            "{s}"
+        );
+        assert_eq!(points(-0.003), "0");
     }
 }

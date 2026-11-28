@@ -119,7 +119,8 @@ nasiko eval local verdict <run>                            # a run of `nasiko ev
   unpriced, the saving is left out rather than guessed.
 
 It exits 0 when every candidate is SAFE, 2 when any is NOT SAFE and 3 on NOT ENOUGH DATA
-(1 stays for tool errors, such as a `--control` or `--candidate` name that is not in the run),
+(1 stays for tool errors, such as a `--control` or `--candidate` name that is not in the run,
+or a `--candidate` that is the control itself),
 so a CI job can block a model switch until the evidence supports it. A run that has not ended
 cannot pass: a SAFE verdict on it exits 3, because later attempts could still change it.
 
