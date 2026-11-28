@@ -1,8 +1,8 @@
 //! `nasiko eval local recommend`: which model to use for a request, learned from every finished
 //! local eval run. File reads only: no router call, no network, no Docker.
 
-use anyhow::Result;
-use nasiko_evals::recommend::{self, PastTask};
+use anyhow::{Result, bail};
+use nasiko_evals::recommend::{self, PastTask, Request, Settings, WorkType};
 
 use super::dataset;
 use super::run::{self, attempt_files};
@@ -41,6 +41,50 @@ pub fn load_history(store: &Store) -> Result<History> {
         runs,
         skipped_runs,
     })
+}
+
+/// `nasiko eval local recommend --repo --text [--work-type] [--target] [--human-cost]`.
+pub struct RecommendArgs {
+    pub repo: String,
+    pub text: String,
+    pub work_type: Option<WorkType>,
+    pub target: Option<f64>,
+    pub human_cost: Option<f64>,
+}
+
+/// The recommendation for one request as pretty JSON. Skipped runs are warned about on stderr.
+pub fn recommend(store: &Store, args: &RecommendArgs) -> Result<String> {
+    let history = load_history(store)?;
+    for skipped in &history.skipped_runs {
+        eprintln!("warning: skipped run {skipped}");
+    }
+    if history.runs == 0 {
+        bail!(
+            "no finished runs under {}",
+            store.layout().runs_dir().display()
+        );
+    }
+    let request = Request {
+        repo: stored_repo(&history.past, &args.repo),
+        statement: args.text.clone(),
+        work_type: args.work_type,
+    };
+    let settings = Settings {
+        target_success: args.target,
+        human_cost_usd: args.human_cost,
+        ..Settings::default()
+    };
+    let recommendation = recommend::recommend(&request, &history.past, &settings)?;
+    Ok(serde_json::to_string_pretty(&recommendation)?)
+}
+
+/// The stored repository `typed` names, by full name or by its last `/` segment; else `typed`.
+fn stored_repo(past: &[PastTask], typed: &str) -> String {
+    past.iter()
+        .map(|p| p.request.repo.as_str())
+        .find(|repo| *repo == typed || repo.rsplit('/').next() == Some(typed))
+        .unwrap_or(typed)
+        .to_string()
 }
 
 /// Builds eval roots for tests: frozen datasets and stored runs.
@@ -169,6 +213,48 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Store::new(EvalLayout::new(dir.path()));
         (dir, store)
+    }
+
+    fn args(repo: &str) -> RecommendArgs {
+        RecommendArgs {
+            repo: repo.into(),
+            text: "fix the retry loop".into(),
+            work_type: None,
+            target: None,
+            human_cost: None,
+        }
+    }
+
+    #[test]
+    fn recommend_prints_json_for_a_stored_history() {
+        let (_dir, store) = store();
+        let v = freeze(
+            &store,
+            "ds",
+            &[task("a", "Nasiko-Labs/nasiko", "fix the retry loop", 1)],
+        );
+        let run = RunSpec {
+            id: "r1",
+            dataset: "ds",
+            version: v,
+            control: None,
+            finished: true,
+        };
+        write_run(&store, &run, &[record("a", "m", None, Some(0.1))]);
+        let json = recommend(&store, &args("nasiko")).expect("recommends");
+        let rec: recommend::Recommendation = serde_json::from_str(&json).expect("parses");
+        assert_eq!(rec.features.repo, "Nasiko-Labs/nasiko");
+        assert_eq!(rec.history_tasks, 1);
+    }
+
+    #[test]
+    fn recommend_without_runs_says_so() {
+        let (_dir, store) = store();
+        let err = recommend(&store, &args("nasiko")).expect_err("no history");
+        assert!(
+            format!("{err:#}").contains("no finished runs under"),
+            "{err:#}"
+        );
     }
 
     #[test]

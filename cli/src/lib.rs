@@ -1415,6 +1415,24 @@ pub enum EvalLocalCommands {
         #[arg(long, requires = "gate")]
         candidate: Option<String>,
     },
+    /// Recommend a model (or cheap-first cascade) for a request, from finished runs
+    Recommend {
+        /// The repository (owner/name, or just its name)
+        #[arg(long)]
+        repo: String,
+        /// The request, as you would type it to the agent
+        #[arg(long)]
+        text: String,
+        /// bug, feature or refactor
+        #[arg(long, value_parser = parse_work_type)]
+        work_type: Option<nasiko_evals::recommend::WorkType>,
+        /// The success rate to aim for, between 0 and 1 (default: the best model's minus 0.10)
+        #[arg(long, value_parser = parse_share)]
+        target: Option<f64>,
+        /// What a failed attempt costs a person, in US dollars (default: from history)
+        #[arg(long, value_parser = parse_human_cost)]
+        human_cost: Option<f64>,
+    },
     /// Re-read a run's costs from the Nasiko router (e.g. after adding a missing price)
     Costs { run: String },
     /// Remove leftover eval containers and networks
@@ -1453,6 +1471,25 @@ fn parse_margin(s: &str) -> std::result::Result<f64, String> {
         Ok(margin)
     } else {
         Err(format!("margin {s} must be between 0 and 1 (e.g. 0.10)"))
+    }
+}
+
+fn parse_work_type(s: &str) -> std::result::Result<nasiko_evals::recommend::WorkType, String> {
+    serde_json::from_value(serde_json::Value::String(s.to_lowercase()))
+        .map_err(|_| format!("unknown work type {s:?}: use bug, feature or refactor"))
+}
+
+fn parse_share(s: &str) -> std::result::Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v > 0.0 && v < 1.0 => Ok(v),
+        _ => Err(format!("{s:?} must be a number between 0 and 1 (e.g. 0.8)")),
+    }
+}
+
+fn parse_human_cost(s: &str) -> std::result::Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v >= 0.0 => Ok(v),
+        _ => Err(format!("{s:?} must be a number of US dollars, 0 or more")),
     }
 }
 
@@ -2231,6 +2268,19 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
                 candidate,
             })
         }
+        EvalLocalCommands::Recommend {
+            repo,
+            text,
+            work_type,
+            target,
+            human_cost,
+        } => eval::recommend_request(&eval::recommend::RecommendArgs {
+            repo,
+            text,
+            work_type,
+            target,
+            human_cost,
+        }),
         EvalLocalCommands::Costs { run } => eval::costs(&run),
     }
 }

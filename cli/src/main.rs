@@ -635,6 +635,65 @@ mod tests {
     }
 
     #[test]
+    fn parses_local_eval_recommend() {
+        let cli = Cli::try_parse_from([
+            "nasiko",
+            "eval",
+            "local",
+            "recommend",
+            "--repo",
+            "nasiko",
+            "--text",
+            "fix x",
+            "--work-type",
+            "bug",
+            "--target",
+            "0.8",
+            "--human-cost",
+            "1.5",
+        ])
+        .unwrap();
+        let Commands::Eval(EvalCommands::Eval {
+            command:
+                EvalSubCommands::Local {
+                    command:
+                        EvalLocalCommands::Recommend {
+                            repo,
+                            text,
+                            work_type,
+                            target,
+                            human_cost,
+                        },
+                },
+        }) = cli.command
+        else {
+            panic!("expected eval local recommend");
+        };
+        assert_eq!((repo.as_str(), text.as_str()), ("nasiko", "fix x"));
+        assert_eq!(work_type, Some(nasiko_evals::recommend::WorkType::Bug));
+        assert_eq!((target, human_cost), (Some(0.8), Some(1.5)));
+        let base = [
+            "nasiko",
+            "eval",
+            "local",
+            "recommend",
+            "--repo",
+            "r",
+            "--text",
+            "t",
+        ];
+        for bad in [
+            ["--target", "0"],
+            ["--target", "1"],
+            ["--human-cost", "-1"],
+            ["--work-type", "chore"],
+        ] {
+            let args: Vec<&str> = base.iter().chain(bad.iter()).copied().collect();
+            assert!(Cli::try_parse_from(args).is_err(), "{bad:?} is refused");
+        }
+    }
+
+    #[test]
     fn exit_status_is_found_through_anyhow() {
         assert_eq!(exit_code_of(&anyhow::Error::from(nasiko::ExitStatus(3))), 3);
         assert_eq!(exit_code_of(&anyhow::anyhow!("boom")), 1);

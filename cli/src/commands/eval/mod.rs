@@ -290,6 +290,12 @@ pub fn run(args: &run::RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// `nasiko eval local recommend`: prints the recommendation as JSON.
+pub fn recommend_request(args: &recommend::RecommendArgs) -> Result<()> {
+    println!("{}", recommend::recommend(&open_store(), args)?);
+    Ok(())
+}
+
 /// The plain-text report at the default margin, printed after `run` and `costs`.
 fn text_report() -> report::ReportOptions {
     report::ReportOptions {
