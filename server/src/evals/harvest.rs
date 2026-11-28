@@ -136,19 +136,35 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
-    let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
-        versions.insert(
-            path.clone(),
-            FileVersions {
-                base: forge.file_at(&base, &path).await?,
-                gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
-            },
-        );
-    }
-    harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
-    if !harvest::has_tests(&split) {
+    let spec = store::spec(db, user, &forge.repo).await?;
+    let is_python = matches!(
+        spec.as_ref().map(|s| &s.language),
+        Some(nasiko_evals::spec::Language::Python)
+    );
+    let full_diff = forge.diff(&base, &gold).await?;
+    let mut split = if is_python {
+        harvest::split_python(&full_diff).context("unreadable diff")?
+    } else {
+        let mut split = harvest::split(&full_diff).context("unreadable diff")?;
+        let mut versions = BTreeMap::new();
+        for path in harvest::inline_test_paths(&split) {
+            versions.insert(
+                path.clone(),
+                FileVersions {
+                    base: forge.file_at(&base, &path).await?,
+                    gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
+                },
+            );
+        }
+        harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
+        split
+    };
+    let has_tests = if is_python {
+        harvest::has_python_tests(&split)
+    } else {
+        harvest::has_tests(&split)
+    };
+    if !has_tests {
         return Err(skipped(Outcome::NoTests.label()));
     }
     let mut task = harvest::draft_task(&forge.repo, linked, split);
@@ -157,11 +173,10 @@ async fn draft_and_insert(
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
-    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+            Some("unsupported: repository language is not supported by the eval harness".into());
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"

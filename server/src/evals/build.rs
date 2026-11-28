@@ -42,10 +42,10 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         Ok(forge) => forge,
         Err(refusal) => bail!("the repository cannot be read: {}", refusal.code()),
     };
-    let Some(scope) = test_scope(&forge, &task).await? else {
+    let Some(scope) = test_scope(&forge, &task, &spec).await? else {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
+            Some("build: no supported test files found for the task".into());
         store::save_task(&state.db, row.id, &task, "done").await?;
         return Ok(());
     };
@@ -121,26 +121,51 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
 
 /// The task's test scope, from the Cargo packages owning the files the fix and its tests change
 /// ([`spec::task_test_scope`]); `None` when no package owns them.
-async fn test_scope(forge: &Forge, task: &TaskInstance) -> Result<Option<Vec<String>>> {
-    let mut files = Vec::new();
-    for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
-        for file in diff::parse_unified(text)? {
-            if let Some((package, manifest)) = forge
-                .cargo_package_of(&task.x_nasiko.gold_commit, file.path())
-                .await?
-            {
-                files.push(spec::OwnedFile {
-                    path: file.path().to_string(),
-                    package,
-                    manifest,
-                    in_tests,
-                });
+async fn test_scope(
+    forge: &Forge,
+    task: &TaskInstance,
+    spec: &EnvSpec,
+) -> Result<Option<Vec<String>>> {
+    match spec.language {
+        spec::Language::Rust => {
+            let mut files = Vec::new();
+            for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
+                for file in diff::parse_unified(text)? {
+                    if let Some((package, manifest)) = forge
+                        .cargo_package_of(&task.x_nasiko.gold_commit, file.path())
+                        .await?
+                    {
+                        files.push(spec::OwnedFile {
+                            path: file.path().to_string(),
+                            package,
+                            manifest,
+                            in_tests,
+                        });
+                    }
+                }
             }
+            Ok(spec::task_test_scope(&files))
+        }
+        spec::Language::Python => {
+            let mut paths = Vec::new();
+            for file in diff::parse_unified(&task.test_patch)? {
+                let path = file.path();
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let is_test = path.ends_with(".py")
+                    && (path.split('/').any(|part| part == "tests")
+                        || name.starts_with("test_")
+                        || name.ends_with("_test.py"));
+
+                if is_test {
+                    paths.push(path.to_string());
+                }
+            }
+            paths.sort();
+            paths.dedup();
+            Ok((!paths.is_empty()).then_some(paths))
         }
     }
-    Ok(spec::task_test_scope(&files))
 }
-
 /// The task image: the env and task recipes in one Dockerfile, with the repository at
 /// `base_commit` next to it. Skipped when an image with the tag exists (tags name contents).
 async fn build_image(
@@ -198,10 +223,14 @@ pub async fn test_run(
                 "cp /eval/in/model.patch /eval/in/test.patch /eval/ && exec bash /eval/in/run.sh"
                     .into(),
             ],
-            env: vec![(
-                "CARGO_BUILD_JOBS".into(),
-                nasiko_evals::agent::CARGO_JOBS.into(),
-            )],
+            env: if matches!(spec.language, spec::Language::Rust) {
+                vec![(
+                    "CARGO_BUILD_JOBS".into(),
+                    nasiko_evals::agent::CARGO_JOBS.into(),
+                )]
+            } else {
+                Vec::new()
+            },
             inputs: vec![
                 file("model.patch", model_patch),
                 file("test.patch", test_patch),

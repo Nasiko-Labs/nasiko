@@ -189,6 +189,25 @@ pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
     ))
 }
 
+/// Splits a Python repository diff into implementation and pytest files.
+pub fn split_python(full_diff: &str) -> Result<SplitPatch, DiffError> {
+    Ok(diff::split_tests(
+        diff::parse_unified(full_diff)?,
+        &TestPathRules::python_default(),
+    ))
+}
+
+/// Whether a Python split adds actual pytest test functions or test classes.
+pub fn has_python_tests(split: &SplitPatch) -> bool {
+    split.test.iter().any(|file| {
+        file.added.iter().any(|line| {
+            let line = line.trim();
+            line.starts_with("def test_")
+                || line.starts_with("async def test_")
+                || line.starts_with("class Test")
+        })
+    })
+}
 /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
 pub fn inline_test_paths(split: &SplitPatch) -> Vec<String> {
     split

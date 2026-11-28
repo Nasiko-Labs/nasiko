@@ -132,6 +132,16 @@ impl TestPathRules {
         ])
     }
 
+    /// Default test-path rules for Python pytest repositories.
+    pub fn python_default() -> Self {
+        Self::from_globs(&[
+            "**/tests/**".to_string(),
+            "**/test_*.py".to_string(),
+            "**/*_test.py".to_string(),
+            "test_*.py".to_string(),
+            "*_test.py".to_string(),
+        ])
+    }
     pub fn is_test(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.is_match(path))
     }
@@ -250,6 +260,14 @@ new file mode 100644
         assert!(!rules.is_test("oss/x/src/testing.rs"));
     }
 
+    #[test]
+    fn python_rules_match_pytest_files() {
+        let rules = TestPathRules::python_default();
+        assert!(rules.is_test("tests/test_api.py"));
+        assert!(rules.is_test("app/test_users.py"));
+        assert!(rules.is_test("test_main.py"));
+        assert!(!rules.is_test("app/main.py"));
+    }
     #[test]
     fn rejects_non_diff_text() {
         assert!(parse_unified("hello\n").is_err());
