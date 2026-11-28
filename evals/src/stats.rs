@@ -177,6 +177,54 @@ pub fn mcnemar_exact(candidate_only: u32, control_only: u32) -> f64 {
     (2.0 * tail).min(1.0)
 }
 
+/// Bootstrap rounds for the 95% ranges.
+pub const BOOTSTRAP_ROUNDS: u32 = 1000;
+/// Fixed seed, so the same records always give the same report.
+pub const BOOTSTRAP_SEED: u64 = 0x5eed_2026;
+
+/// The 95% range of `Σnumerator ÷ Σdenominator`, one `(numerator, denominator)` pair per task,
+/// from a seeded bootstrap over whole tasks. `None` below two tasks or when the upper end is not
+/// finite (for example every denominator is 0).
+pub fn ratio_of_sums_range(pairs: &[(f64, f64)]) -> Option<Interval> {
+    if pairs.len() < 2 {
+        return None;
+    }
+    let mut rng = SplitMix64(BOOTSTRAP_SEED);
+    let mut samples: Vec<f64> = (0..BOOTSTRAP_ROUNDS)
+        .map(|_| {
+            let (num, den) = (0..pairs.len()).fold((0.0, 0.0), |(num, den), _| {
+                let (n, d) = pairs[rng.below(pairs.len())];
+                (num + n, den + d)
+            });
+            num / den
+        })
+        .collect();
+    samples.sort_by(f64::total_cmp);
+    let at = |q: f64| samples[((samples.len() - 1) as f64 * q).round() as usize];
+    let range = Interval {
+        low95: at(0.025),
+        high95: at(0.975),
+    };
+    range.high95.is_finite().then_some(range)
+}
+
+/// A tiny seeded generator, so reports need no `rand` crate and are repeatable.
+pub(crate) struct SplitMix64(pub(crate) u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub(crate) fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
 fn mean(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -326,6 +374,24 @@ mod tests {
         assert_eq!(mcnemar_exact(3, 3), 1.0);
         let large = mcnemar_exact(300, 400);
         assert!(large.is_finite() && large > 0.0 && large < 0.01, "{large}");
+    }
+
+    #[test]
+    fn ratio_range_is_repeatable_and_contains_the_value() {
+        let pairs = [(1.0, 1.0), (2.0, 1.0), (0.5, 1.0), (4.0, 2.0), (1.5, 1.0)];
+        let first = ratio_of_sums_range(&pairs).expect("five tasks give a range");
+        let second = ratio_of_sums_range(&pairs).expect("five tasks give a range");
+        assert_eq!(first, second);
+        assert!(
+            first.low95 <= 9.0 / 6.0 && 9.0 / 6.0 <= first.high95,
+            "{first:?}"
+        );
+        assert!(first.low95 < first.high95, "{first:?}");
+        assert_eq!(ratio_of_sums_range(&[(1.0, 1.0)]), None);
+        assert_eq!(
+            ratio_of_sums_range(&[(1.0, 0.0), (2.0, 0.0), (3.0, 0.0)]),
+            None
+        );
     }
 
     #[test]

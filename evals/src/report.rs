@@ -27,7 +27,8 @@ pub struct AttemptRecord {
     pub original_cost_usd: Option<f64>,
 }
 
-pub use crate::stats::Rate;
+use crate::stats::SplitMix64;
+pub use crate::stats::{BOOTSTRAP_ROUNDS, BOOTSTRAP_SEED, Rate};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSummary {
@@ -47,11 +48,6 @@ pub struct ModelSummary {
     pub failures: BTreeMap<String, u32>,
     pub unpriced_attempts: u32,
 }
-
-/// Bootstrap rounds for the 95% ranges.
-pub const BOOTSTRAP_ROUNDS: u32 = 1000;
-/// Fixed seed, so the same records always give the same report.
-pub const BOOTSTRAP_SEED: u64 = 0x5eed_2026;
 
 /// One summary per model, the control first.
 pub fn summarise(records: &[AttemptRecord], control: &str) -> Vec<ModelSummary> {
@@ -175,23 +171,6 @@ pub fn rate(hits: &[bool]) -> Rate {
         low95: at(0.025),
         high95: at(0.975),
         n: n as u32,
-    }
-}
-
-/// A tiny seeded generator, so reports need no `rand` crate and are repeatable.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
     }
 }
 
