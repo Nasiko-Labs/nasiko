@@ -1,0 +1,9 @@
+     Running tests/it.rs (target/debug/deps/it-0a1b2c3d)
+
+running 2 tests
+test b_returns_two ... ok
+test @CANARY@ ... FAILED
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+
+@NONCE@ scanned

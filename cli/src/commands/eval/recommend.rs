@@ -201,6 +201,7 @@ pub(crate) mod testkit {
                 tag: format!("{}:{}:{}:{}", spec.id, r.model, r.instance_id, r.attempt),
                 agent_tokens: None,
                 record: r.clone(),
+                canary: None,
             };
             store.save_json(&path, &file).expect("saves attempt");
         }

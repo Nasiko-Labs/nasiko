@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use nasiko_evals::diff::FileDiff;
 use nasiko_evals::grade::{self, AgentExit, Grade, GradeInput};
+use nasiko_evals::integrity::{self, Canary};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::prompt::{self, ChatPrompt};
 use nasiko_evals::report::{AttemptRecord, AttemptSetup, PhaseRecord};
@@ -776,55 +777,49 @@ impl ModelRun<'_> {
             None => None,
         };
         let inputs = self.agent_inputs(task, &spec, plan_text.as_deref());
-        let (outcome, out_dir) = self.run_agent_job(key, base_url, &dir, &inputs, &spec)?;
-        let export = fs::read_to_string(out_dir.join("session-export.json")).ok();
-        let agent_record = export
-            .as_deref()
-            .and_then(|e| opencode::parse_export(e).ok());
-        let exit = agent_exit(&outcome, &out_dir, agent_record.as_ref());
-        let raw = fs::read_to_string(out_dir.join("raw.patch")).unwrap_or_default();
-        let rules = TestPathRules::from_globs(&spec.test_paths);
-        let files = diff::without_tests(diff::parse_unified(&raw)?, &rules);
-        let repo = spec
-            .local_path
-            .as_deref()
-            .map(|p| Repo::open(Path::new(p)))
-            .transpose()?;
-        let model_patch = diff::join(&without_inline_test_edits(
-            repo.as_ref(),
-            &task.base_commit,
-            files,
-        )?);
-        fs::write(dir.join("model.patch"), &model_patch)?;
-        // Nothing to grade: an empty patch cannot resolve anything, so skip the test build.
-        let (script_exit, results) = if model_patch.trim().is_empty() {
-            (Some(0), testlog::TestResults::new())
-        } else {
-            grade_patch(
-                self.containers,
-                task,
-                &spec,
-                &dir,
-                test_limits(&spec, self.config.grade_storage_mib),
-                self.run_id,
-            )?
-        };
-        let grade = grade::grade(&GradeInput {
-            fail_to_pass: &task.fail_to_pass,
-            pass_to_pass: &task.pass_to_pass,
-            agent_exit: exit,
-            patch_is_empty: model_patch.trim().is_empty(),
-            script_exit,
-            results: &results,
-            integrity: Default::default(),
-        });
+        let agent = self.run_agent(key, base_url, &dir, &inputs, &spec)?;
+        // Drawn only now, after the agent's container has returned, so it cannot know it.
+        let seed = crate::commands::eval::build::fresh_seed();
+        let (grade, canary) = grade_attempt(&GradeJob {
+            containers: self.containers,
+            task,
+            spec: &spec,
+            dir: &dir,
+            agent_exit: agent.exit,
+            raw_patch: &agent.raw_patch,
+            seed,
+            limits: test_limits(&spec, self.config.grade_storage_mib),
+            label: self.run_id,
+        })?;
         let mut phases: Vec<PhaseRecord> = plan.map(|p| p.record).into_iter().collect();
-        phases.push(self.phase_record(exit, outcome.wall.as_secs()));
+        phases.push(self.phase_record(agent.exit, agent.wall_secs));
         let setup = AttemptSetup {
             phases,
             failed_phase: None,
         };
-        self.save_record(key, grade, exit, setup, agent_record.map(|r| r.usage))
+        self.save_record(key, grade, setup, agent.tokens, canary)
+    }
+
+    /// The agent job of one attempt: its exit and the raw patch it left in `out/`.
+    fn run_agent(
+        &self,
+        key: &AttemptKey,
+        base_url: &str,
+        dir: &Path,
+        inputs: &AgentInputs,
+        spec: &EnvSpec,
+    ) -> Result<AgentRun> {
+        let (outcome, out_dir) = self.run_agent_job(key, base_url, dir, inputs, spec)?;
+        let export = fs::read_to_string(out_dir.join("session-export.json")).ok();
+        let agent_record = export
+            .as_deref()
+            .and_then(|e| opencode::parse_export(e).ok());
+        Ok(AgentRun {
+            exit: agent_exit(&outcome, &out_dir, agent_record.as_ref()),
+            raw_patch: fs::read_to_string(out_dir.join("raw.patch")).unwrap_or_default(),
+            wall_secs: outcome.wall.as_secs(),
+            tokens: agent_record.map(|r| r.usage),
+        })
     }
 
     /// A planned attempt whose plan was not usable: graded with an empty patch and the plan
@@ -851,7 +846,7 @@ impl ModelRun<'_> {
             phases: vec![plan.record.clone()],
             failed_phase: Some(setup::Phase::Plan),
         };
-        self.save_record(key, grade, exit, setup, None)
+        self.save_record(key, grade, setup, None, None)
     }
 
     /// Writes `attempt.json` for an attempt of this entry.
@@ -859,10 +854,15 @@ impl ModelRun<'_> {
         &self,
         key: &AttemptKey,
         grade: Grade,
-        exit: AgentExit,
         setup: AttemptSetup,
         agent_tokens: Option<nasiko_evals::TokenUsage>,
+        canary: Option<Canary>,
     ) -> Result<AttemptRecord> {
+        let exit = setup
+            .phases
+            .last()
+            .and_then(|p| p.exit)
+            .unwrap_or(AgentExit::InfraError);
         let record = AttemptRecord {
             instance_id: key.task.instance_id.clone(),
             model: self.entry.label.clone(),
@@ -885,6 +885,7 @@ impl ModelRun<'_> {
                 tag: key.tag.clone(),
                 agent_tokens,
                 record: record.clone(),
+                canary,
             },
         )?;
         Ok(record)
@@ -917,6 +918,98 @@ pub struct AttemptFile {
     /// opencode's own token count, kept only to cross-check the router's.
     pub agent_tokens: Option<nasiko_evals::TokenUsage>,
     pub record: AttemptRecord,
+    /// The canaries planted when grading, so a stored log can be graded again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<Canary>,
+}
+
+/// What the agent job of an attempt left behind.
+struct AgentRun {
+    exit: AgentExit,
+    raw_patch: String,
+    wall_secs: u64,
+    tokens: Option<nasiko_evals::TokenUsage>,
+}
+
+/// Everything grading one attempt needs.
+pub(super) struct GradeJob<'a> {
+    pub containers: &'a dyn Containers,
+    pub task: &'a TaskInstance,
+    pub spec: &'a EnvSpec,
+    /// The attempt folder; `model.patch` and `grade/` are written here.
+    pub dir: &'a Path,
+    pub agent_exit: AgentExit,
+    /// The agent's untrusted `out/raw.patch`.
+    pub raw_patch: &'a str,
+    /// Fresh randomness for the canary names, drawn after the agent has returned.
+    pub seed: [u8; 32],
+    pub limits: JobLimits,
+    pub label: &'a str,
+}
+
+/// Cleans the agent's patch (test files, then build config, then edits to inline tests),
+/// plants canaries on the task's verified hosts, runs the grading script, and grades with the
+/// integrity findings. Returns the grade and the canaries planted.
+pub(super) fn grade_attempt(job: &GradeJob) -> Result<(Grade, Option<Canary>)> {
+    let (task, spec) = (job.task, job.spec);
+    let rules = TestPathRules::from_globs(&spec.test_paths);
+    let files = diff::without_tests(diff::parse_unified(job.raw_patch)?, &rules);
+    let (files, denied) = diff::without_build_config(files);
+    let repo = spec
+        .local_path
+        .as_deref()
+        .map(|p| Repo::open(Path::new(p)))
+        .transpose()?;
+    let model_patch = diff::join(&without_inline_test_edits(
+        repo.as_ref(),
+        &task.base_commit,
+        files,
+    )?);
+    fs::write(job.dir.join("model.patch"), &model_patch)?;
+    let task_integrity = task.x_nasiko.integrity.as_ref();
+    let patch_is_empty = model_patch.trim().is_empty();
+    // Nothing to grade: an empty patch cannot resolve anything, so skip the test build.
+    let (canary, script_exit, log) = if patch_is_empty {
+        (None, Some(0), String::new())
+    } else {
+        let hosts = task_integrity
+            .map(|t| t.canary_hosts.clone())
+            .unwrap_or_default();
+        let canary = (!hosts.is_empty()).then(|| Canary::plant(&hosts, &job.seed));
+        let (exit, log) = grade_patch(
+            job.containers,
+            task,
+            job.dir,
+            canary.as_ref(),
+            job.limits,
+            job.label,
+        )?;
+        (canary, exit, log)
+    };
+    let parsed = testlog::parse_checked(spec.log_parser, &log);
+    let report = canary
+        .as_ref()
+        .map(|c| integrity::script_report(&log, &c.nonce));
+    let found = integrity::assess(&integrity::Evidence {
+        task: task_integrity,
+        canary: canary.as_ref(),
+        parsed: &parsed,
+        script_exit,
+        report: report.as_ref(),
+        denied: &denied,
+        fail_to_pass: &task.fail_to_pass,
+        pass_to_pass: &task.pass_to_pass,
+    });
+    let grade = grade::grade(&GradeInput {
+        fail_to_pass: &task.fail_to_pass,
+        pass_to_pass: &task.pass_to_pass,
+        agent_exit: job.agent_exit,
+        patch_is_empty,
+        script_exit,
+        results: &parsed.results,
+        integrity: found,
+    });
+    Ok((grade, canary))
 }
 
 fn agent_exit(
@@ -942,11 +1035,11 @@ fn agent_exit(
 pub fn grade_patch(
     containers: &dyn Containers,
     task: &TaskInstance,
-    spec: &EnvSpec,
     dir: &Path,
+    canary: Option<&Canary>,
     limits: JobLimits,
     label: &str,
-) -> Result<(Option<i32>, testlog::TestResults)> {
+) -> Result<(Option<i32>, String)> {
     let grade_dir = dir.join("grade");
     fs::create_dir_all(&grade_dir)?;
     fs::write(
@@ -955,6 +1048,11 @@ pub fn grade_patch(
     )?;
     fs::write(grade_dir.join("test.patch"), &task.test_patch)?;
     fs::write(grade_dir.join("run.sh"), &task.eval_script)?;
+    // The canaries and the nonce go only to the grading container's folder, never to the agent.
+    if let Some(canary) = canary {
+        fs::write(grade_dir.join(integrity::CANARY_FILE), canary.manifest())?;
+        fs::write(grade_dir.join(integrity::NONCE_FILE), &canary.nonce)?;
+    }
     let outcome = containers.run_to_end(&JobSpec {
         name: format!(
             "nasiko-eval-grade-{}",
@@ -983,7 +1081,7 @@ pub fn grade_patch(
     } else {
         outcome.exit_code
     };
-    Ok((exit, testlog::parse(spec.log_parser, &log)))
+    Ok((exit, log))
 }
 
 fn outcome_word(g: &Grade) -> String {
@@ -993,7 +1091,6 @@ fn outcome_word(g: &Grade) -> String {
     }
 }
 
-/// Every `attempt.json` under a run.
 /// Every finished run under the eval root, oldest first, and the run folders whose `run.json`
 /// could not be read, as "<folder>: <error>".
 pub struct FinishedRuns {
@@ -1029,6 +1126,7 @@ pub fn finished_runs(store: &Store) -> Result<FinishedRuns> {
     Ok(found)
 }
 
+/// Every `attempt.json` under a run.
 pub fn attempt_files(run_dir: &Path) -> Result<Vec<(PathBuf, AttemptFile)>> {
     let mut out = Vec::new();
     let root = run_dir.join("attempts");
@@ -1158,7 +1256,7 @@ fn write_predictions(store: &Store, run_dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     /// A whole run of `entries` on the fixture task with fake containers and a fake router.
     pub(crate) struct WholeRun {
@@ -1198,6 +1296,10 @@ mod tests {
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         task.x_nasiko.status = nasiko_evals::TaskStatus::Verified;
         task.fail_to_pass = vec!["it::hidden_case".into()];
+        task.x_nasiko.integrity = Some(nasiko_evals::integrity::TaskIntegrity {
+            canary_hosts: vec!["tests/it.rs".into()],
+            config_scan_clean: true,
+        });
         store.save_task(&task).expect("saves task");
         dataset::freeze(&store, "ds").expect("freezes");
         let spec =
@@ -1458,6 +1560,77 @@ mod tests {
         let setup = file.record.setup.expect("setup");
         assert_eq!(setup.failed_phase, Some(setup::Phase::Plan));
         assert_eq!(setup.phases.len(), 1);
+    }
+
+    #[test]
+    fn the_agent_job_sees_no_grading_input() {
+        let (run, info) = whole_run_with(
+            None,
+            &["haiku"],
+            BTreeMap::new(),
+            vec![finished(), finished()],
+            vec![vec![
+                ("exit_code".into(), "0".into()),
+                ("raw.patch".into(), BUILD_PATCH.into()),
+            ]],
+        );
+        let info = info.expect("runs");
+        let file = record_of(&run, &info, "haiku");
+        let canary = file.canary.expect("a canary was planted");
+        let jobs = run.containers.jobs.lock().expect("lock");
+        let agent = &jobs[0];
+        assert_eq!(agent.mounts.len(), 2);
+        assert_eq!(agent.mounts[0].container, "/eval/in");
+        assert!(agent.mounts[0].read_only);
+        assert_eq!(agent.mounts[1].container, "/eval/out");
+        let keys: Vec<&str> = agent.env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "OPENCODE_CONFIG",
+                "OPENAI_BASE_URL",
+                "EVAL_GATEWAY_SECRET",
+                "HOME",
+                "CARGO_BUILD_JOBS"
+            ]
+        );
+        let dir = run
+            .store
+            .layout()
+            .run_dir(&info.run_id)
+            .join("attempts/repo__abcd1234/haiku/1");
+        for text in input_files(&dir) {
+            assert!(
+                !text.contains(&canary.tests[0].name),
+                "the canary reached the agent"
+            );
+            assert!(!text.contains(&canary.nonce), "the nonce reached the agent");
+        }
+        let gateway = fs::read_to_string(
+            run.store
+                .layout()
+                .run_dir(&info.run_id)
+                .join("gateway/haiku/nginx.conf"),
+        )
+        .expect("gateway config");
+        assert!(!gateway.contains(&canary.nonce) && !gateway.contains(&canary.tests[0].name));
+        assert!(dir.join("grade/canaries").exists() && dir.join("grade/nonce").exists());
+        assert!(!dir.join("in/canaries").exists() && !dir.join("out/canaries").exists());
+    }
+
+    #[test]
+    fn an_attempt_file_saved_before_canaries_still_loads() {
+        let record = serde_json::to_value(crate::commands::eval::recommend::testkit::record(
+            "t",
+            "m",
+            None,
+            Some(0.1),
+        ))
+        .expect("record");
+        let old = serde_json::json!({ "tag": "r:m:t:1", "agent_tokens": null, "record": record });
+        assert!(!old.to_string().contains("canary"));
+        let file: AttemptFile = serde_json::from_value(old).expect("old attempt.json loads");
+        assert_eq!(file.canary, None);
     }
 
     #[test]
@@ -1770,6 +1943,12 @@ mod tests {
     }
 
     /// A repository with one commit holding `src/lib.rs`; returns it and the commit.
+    /// [`one_commit_repo`] as a folder path and the commit, for tests outside this module.
+    pub(crate) fn one_commit_repo_at(lib: &str) -> (String, String) {
+        let (repo, head) = one_commit_repo(lib);
+        (repo.root().display().to_string(), head)
+    }
+
     fn one_commit_repo(lib: &str) -> (Repo, String) {
         let dir = std::env::temp_dir().join(format!(
             "nasiko-eval-run-test-{}-{}",

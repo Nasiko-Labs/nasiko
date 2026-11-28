@@ -3,6 +3,8 @@
 //! I/O (files, git, Docker, the Nasiko router) and the printing.
 
 pub mod build;
+#[cfg(test)]
+mod cheat_tests;
 pub mod containers;
 pub mod dataset;
 #[cfg(test)]
