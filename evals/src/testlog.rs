@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum LogParserKind {
     Cargo,
     GoTest,
+    Pytest,
 }
 
 impl LogParserKind {
@@ -19,6 +20,7 @@ impl LogParserKind {
         match self {
             LogParserKind::Cargo => "parse_log_cargo",
             LogParserKind::GoTest => "parse_log_gotest",
+            LogParserKind::Pytest => "parse_log_pytest",
         }
     }
 }
@@ -39,6 +41,7 @@ pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
     match kind {
         LogParserKind::Cargo => parse_cargo(output),
         LogParserKind::GoTest => parse_gotest(output),
+        LogParserKind::Pytest => parse_pytest(output),
     }
 }
 
@@ -73,6 +76,53 @@ fn parse_gotest(output: &str) -> TestResults {
     }
     results.extend(pending);
     results
+}
+
+/// Reads `pytest -v` output. A column-0 `<node id> STATUS` line is one result; a column-0
+/// `FAILED|ERROR <node id or path>` summary line is the only record of a collection error.
+/// Keys are bare node ids. Failure is sticky (a teardown ERROR after PASSED stays Failed).
+fn parse_pytest(output: &str) -> TestResults {
+    let mut results = TestResults::new();
+    let mut record = |key: &str, status: TestStatus| {
+        let slot = results.entry(key.to_string()).or_insert(status);
+        if *slot != TestStatus::Failed {
+            *slot = status;
+        }
+    };
+    for line in output.lines() {
+        if line.is_empty() || line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("FAILED ").or_else(|| line.strip_prefix("ERROR ")) {
+            record(node_id(rest).0, TestStatus::Failed);
+            continue;
+        }
+        let (id, rest) = node_id(line);
+        if !id.contains("::") {
+            continue;
+        }
+        match rest.split_whitespace().next() {
+            Some("PASSED") => record(id, TestStatus::Passed),
+            Some("FAILED" | "ERROR") => record(id, TestStatus::Failed),
+            Some("SKIPPED" | "XFAIL" | "XPASS") => record(id, TestStatus::Ignored),
+            _ => {}
+        }
+    }
+    results
+}
+
+/// Splits off a pytest node id: it ends at the first whitespace outside `[...]`.
+fn node_id(s: &str) -> (&str, &str) {
+    let mut depth = 0u32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            c if c.is_whitespace() && depth == 0 => return (&s[..i], &s[i..]),
+            _ => {}
+        }
+    }
+    (s, "")
 }
 
 /// Reads `cargo test` output: `Running … (target/debug/deps/<bin>-<hash>)` or
@@ -209,5 +259,69 @@ ok  \texample.com/m/e\t0.01s
     fn go_parser_serialises_as_gotest() {
         assert_eq!(serde_json::to_string(&LogParserKind::GoTest).unwrap(), "\"gotest\"");
         assert_eq!(LogParserKind::GoTest.swebench_name(), "parse_log_gotest");
+    }
+
+    const PY_OUT: &str = "\
+============================= test session starts ==============================
+rootdir: /testbed
+collecting ... collected 9 items
+
+tests/test_a.py::test_ok PASSED                                          [ 11%]
+tests/test_a.py::TestK::test_m PASSED                                    [ 22%]
+tests/test_a.py::test_p[1-a b] PASSED                                    [ 33%]
+tests/test_a.py::test_p[2-c] FAILED                                      [ 44%]
+tests/test_a.py::test_skip SKIPPED (FAILED earlier)                      [ 55%]
+tests/test_a.py::test_xf XFAIL (known bug)                               [ 66%]
+tests/test_a.py::test_xp XPASS                                           [ 77%]
+tests/test_b.py::test_fix ERROR                                          [ 88%]
+tests/test_b.py::test_td PASSED                                          [100%]
+tests/test_b.py::test_td ERROR                                           [100%]
+    tests/test_x.py::test_fake PASSED
+tests/test_a.py::test_hung
+
+_______________ ERROR collecting tests/test_c.py _______________
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_p[2-c] - assert 2 == 3
+ERROR tests/test_b.py::test_fix - fixture 'x' not found
+ERROR tests/test_c.py - ImportError: cannot import name 'y'
+";
+
+    #[test]
+    fn pytest_keys_are_node_ids_and_params_with_spaces_stay_whole() {
+        let r = parse(LogParserKind::Pytest, PY_OUT);
+        assert_eq!(r.get("tests/test_a.py::test_ok"), Some(&TestStatus::Passed));
+        assert_eq!(r.get("tests/test_a.py::TestK::test_m"), Some(&TestStatus::Passed));
+        assert_eq!(r.get("tests/test_a.py::test_p[1-a b]"), Some(&TestStatus::Passed));
+        assert_eq!(r.get("tests/test_a.py::test_p[2-c]"), Some(&TestStatus::Failed));
+    }
+
+    #[test]
+    fn pytest_skip_xfail_xpass_are_ignored_even_when_the_reason_names_a_status() {
+        let r = parse(LogParserKind::Pytest, PY_OUT);
+        for k in ["test_skip", "test_xf", "test_xp"] {
+            assert_eq!(r.get(&format!("tests/test_a.py::{k}")), Some(&TestStatus::Ignored));
+        }
+    }
+
+    #[test]
+    fn pytest_setup_and_teardown_errors_and_collection_errors_are_failures() {
+        let r = parse(LogParserKind::Pytest, PY_OUT);
+        assert_eq!(r.get("tests/test_b.py::test_fix"), Some(&TestStatus::Failed));
+        assert_eq!(r.get("tests/test_b.py::test_td"), Some(&TestStatus::Failed)); // PASSED then ERROR
+        assert_eq!(r.get("tests/test_c.py"), Some(&TestStatus::Failed));
+    }
+
+    #[test]
+    fn pytest_ignores_indented_lines_unfinished_tests_and_headers() {
+        let r = parse(LogParserKind::Pytest, PY_OUT);
+        assert!(!r.contains_key("tests/test_x.py::test_fake"));
+        assert!(!r.contains_key("tests/test_a.py::test_hung"));
+        assert_eq!(r.len(), 10);
+    }
+
+    #[test]
+    fn pytest_parser_serialises_as_pytest() {
+        assert_eq!(serde_json::to_string(&LogParserKind::Pytest).unwrap(), "\"pytest\"");
+        assert_eq!(LogParserKind::Pytest.swebench_name(), "parse_log_pytest");
     }
 }
