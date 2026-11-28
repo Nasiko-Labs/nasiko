@@ -105,7 +105,14 @@ pub fn score(session: &SessionRecord, repo_roots: &[String], commit: &CommitFact
         .map(|l| normalise(l))
         .filter(|l| l.len() > 3)
         .collect();
-    let line_overlap = share(&meaningful, |l| written.iter().any(|w| w == l));
+    // cargo fmt may wrap one written line over several committed ones: a long enough
+    // committed line also counts when, spaces removed, it appears in what the session wrote.
+    let written_compact: String = written.iter().map(String::as_str).map(compact).collect();
+    let line_overlap = share(&meaningful, |l| {
+        let c = compact(l);
+        written.iter().any(|w| w == l)
+            || (c.len() >= MIN_WRAPPED_LEN && written_compact.contains(c.as_str()))
+    });
     let has_ai_trailer = commit
         .trailers
         .iter()
@@ -138,6 +145,14 @@ fn share<T>(items: &[T], hit: impl Fn(&T) -> bool) -> f64 {
 
 fn normalise(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Shortest committed line (spaces removed) that may be matched inside a wrapped one;
+/// shorter lines such as `Ok(())` are too common to prove anything.
+const MIN_WRAPPED_LEN: usize = 10;
+
+fn compact(line: &str) -> String {
+    line.split_whitespace().collect()
 }
 
 /// Whether a commit can be a task at all.
@@ -333,6 +348,35 @@ mod tests {
         assert!(
             matches!(&decision, LinkDecision::Single { link } if link.sha == "real"),
             "only one commit passed, yet the decision was {decision:?}"
+        );
+    }
+    // ===================== PART 1: THE TEST =====================
+    // Paste inside `mod tests { ... }` at the end of evals/src/link.rs,
+    // just before the file's last closing `}`.
+
+    // The session wrote one long line; cargo fmt wrapped it over five lines
+    // before the commit. It is the session's own code, so it should still link.
+    #[test]
+    fn code_reformatted_by_cargo_fmt_still_matches() {
+        let mut s = session();
+        s.edits[0].added_lines =
+            vec!["let result = compute(first_argument, second_argument, third_argument);".into()];
+        let mut c = commit(
+            "fmt",
+            &["src/a.rs"],
+            &[
+                "let result = compute(",
+                "    first_argument,",
+                "    second_argument,",
+                "    third_argument,",
+                ");",
+            ],
+        );
+        c.trailers.clear();
+        let scored = score(&s, &["/r".to_string()], &c);
+        assert!(
+            scored.total >= ACCEPT_AT,
+            "the session's own code, reformatted, scored {scored:?}"
         );
     }
 }
