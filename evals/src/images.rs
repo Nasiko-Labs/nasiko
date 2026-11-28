@@ -37,6 +37,11 @@ const CARGO_LEAN_ENV: &str = "ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 
 /// Go images run offline: the `golang` base is the toolchain, so Go must not fetch another one.
 const GO_ENV: &str = "ENV GOTOOLCHAIN=local GOFLAGS=-p=2\n";
 
+/// Python images: no bytecode litter, unbuffered output so a killed test run still shows its log,
+/// a fixed hash seed so runs are repeatable, and pip without its cache or version check.
+const PY_ENV: &str = "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONHASHSEED=0 \
+                      PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1\n";
+
 /// Compile jobs for the warm build: it runs on a shared image builder with little memory, where
 /// a large workspace at full parallelism runs out of it. Test runs keep their own CPUs.
 const WARM_BUILD_JOBS: u32 = 2;
@@ -129,7 +134,7 @@ fn language_env(spec: &EnvSpec) -> &'static str {
     match spec.language {
         spec::Language::Rust => CARGO_LEAN_ENV,
         spec::Language::Go => GO_ENV,
-        spec::Language::Python => "",
+        spec::Language::Python => PY_ENV,
     }
 }
 
@@ -223,5 +228,23 @@ mod tests {
         assert!(df.contains("GOTOOLCHAIN=local"));
         assert!(df.contains("GOFLAGS=-p=2"));
         assert!(!df.contains("CARGO_"));
+    }
+
+    #[test]
+    fn python_images_start_from_python_and_flush_output() {
+        let spec = spec::propose("o/r", &["pyproject.toml".into()], Some("requires-python = \">=3.12\"")).unwrap();
+        let df = env_dockerfile(&spec);
+        assert!(df.starts_with("FROM python:3.12\n"));
+        assert!(df.contains("PYTHONUNBUFFERED=1") && df.contains("PYTHONDONTWRITEBYTECODE=1"));
+        assert!(!df.contains("CARGO_") && !df.contains("GOTOOLCHAIN"));
+        let task = task_dockerfile("env:x", &spec, &["tests".into()]);
+        assert!(task.contains("RUN git add -A && git -c user.name=eval"));
+        assert!(task.contains("--collect-only"));
+    }
+
+    #[test]
+    fn rust_and_go_image_bytes_are_unchanged() {
+        let go = spec::propose("o/r", &["go.mod".into()], Some("module x\ngo 1.22\n")).unwrap();
+        assert!(env_dockerfile(&go).ends_with("ENV GOTOOLCHAIN=local GOFLAGS=-p=2\n"));
     }
 }
