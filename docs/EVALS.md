@@ -24,7 +24,7 @@ own machine, for repositories that are not on GitHub (see the end of this page).
 | Build and gate | The server builds an image per task (the repository at the commit before the fix, as a fresh one-commit repository, with opencode at the OpenCode harness image's version) and runs the tests several times: old code, old code + new tests, fix + new tests. This fills `FAIL_TO_PASS` and `PASS_TO_PASS` and drops flaky tests. Only the packages the task changes are built, and only the integration tests it changes when they are all one package's; a task no Cargo package owns is rejected rather than built as the whole workspace. |
 | Screen (P3) | Reviewer models judge each task the way SWE-bench Verified did: is the request clear, would the tests accept any correct fix, how long would it take. A task is kept only if every score is 0 or 1 and nothing is flagged; a task no reviewer could judge waits for a person (Approve or Reject beside it on the Evals page, or `nasiko eval review`). A person's verdict overrides the models', so a task the reviewers rejected after the gate kept it can still be approved (Approve beside it). |
 | Run | You pick verified tasks and models. Each model is one of your LLM configs. A preflight call per model must come back priced. Then opencode replays every task per model in the task image, and each attempt is graded in a fresh container with no network: resolved only if every `FAIL_TO_PASS` and `PASS_TO_PASS` test passes (SWE-bench's rule). |
-| Report | Resolved rate, match rate, cost, saving against the original sessions (and against the original model re-run, when you picked it), results by difficulty, and why attempts failed, each rate with a 95% range. Saved with the run. |
+| Report | Resolved rate, match rate, cost, saving against the original sessions (and against the original model re-run, when you picked it), results by difficulty, and why attempts failed, each rate with a 95% range. Rates are computed per task first, so retries do not count as extra tasks; the summary also carries the paired difference against the control and ranges for cost and saving. Saved with the run. `nasiko eval local report` also prints a SWITCH / KEEP / INCONCLUSIVE verdict (see below). |
 
 Building a dataset and running one take minutes to hours. Both are a durable job queue
 (`eval_jobs`): any server with evals on claims the jobs, a long build or attempt keeps a
@@ -135,6 +135,76 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 `report`, `costs`, `export`, `clean`. Its model calls still go through the router, as your
 `eval` identity, one model at a time.
 
+### The local report and the switch gate
+
+```sh
+nasiko eval local report <run> [--format text|json|md] [--margin 0.10] [--gate [--candidate LABEL]]
+```
+
+The report is rebuilt from the run's stored `attempt.json` files every time; nothing is rerun and
+no model is called. It leads with one verdict line per model compared with the control, for
+example *"Verdict for haiku at a 10-point margin: INCONCLUSIVE. About 59 tasks needed (39
+more)."*, then a "How sure are we?" section: tasks and attempts, and per model the resolved rate,
+the paired difference against the control, tasks won and lost against it, cost per task and
+saving, each with its n or 95% range; then how many tasks would pin each rate down to ±10 points,
+and, when tasks were retried, whether more retries or more sessions would help. The tables
+follow. `--margin` (between 0 and 1, default 0.10) is how much worse a candidate may be and still
+be worth switching to. `--format json` adds `margin` and `decisions` to `run`, `summaries` and
+`attempts`.
+
+With `--gate` the report is printed first, then one line such as `gate: KEEP (exit 3)` on stderr,
+and the exit code carries the verdict. `--candidate` picks the model when the run compared
+several with the control.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | SWITCH, or no `--gate` |
+| 3 | KEEP the control |
+| 4 | INCONCLUSIVE: not enough evidence either way |
+| 1 | An error: no control with graded attempts, nothing compared with it, several candidates and no `--candidate`, an unknown `--candidate` |
+
+A CI step that fails unless the evidence supports the switch:
+
+```sh
+nasiko eval local run --dataset ds --model sonnet --model haiku --attempts 1
+run=$(ls -t ~/.nasiko/eval/runs | head -1)
+nasiko eval local report "$run" --gate --candidate haiku   # non-zero unless SWITCH
+```
+
+### How the report's numbers are computed
+
+* **Resolved rate.** Each task's success is its resolved attempts ÷ its attempts; the rate is the
+  mean over tasks, and `n` counts tasks. The 95% range is a Wilson score interval at an
+  effective sample size: the number of tasks with one attempt per task, rising towards the
+  number of attempts only when retries of the same task really disagree. Ten solved tasks give
+  72–100%, not 100–100%, and repeating identical attempts does not narrow the range. Rates by
+  difficulty work the same way. The match rate (first attempts, on the tasks the control's first
+  attempt solved) gets a plain Wilson range.
+* **Paired difference.** Over the tasks both the candidate and the control ran, the mean of
+  (candidate success − control success) with a normal 95% range, mean ± 1.96 · sd ÷ √n. Tasks only
+  one of the two ran are left out, and the report says how many. Tasks won and lost are counted
+  on first attempts, with an exact McNemar p-value.
+* **Cost ranges.** Cost per task, cost per resolved attempt and saving against the control are
+  ratios of sums over tasks. Their 95% ranges come from 1000 bootstrap resamples of whole tasks
+  with a fixed seed, so the same records always give the same range.
+* **Verdict.** A non-inferiority test on the paired difference with one-sided 95% bounds
+  L and U (mean ∓ 1.645 · sd ÷ √n): SWITCH when L is above −margin, KEEP when U is below
+  −margin, otherwise INCONCLUSIVE. SWITCH also needs at least ⌈ln 0.05 ÷ ln(1 − margin)⌉ shared
+  tasks (29 at a 10-point margin) and KEEP at least ⌈ln 0.05 ÷ ln((1 + margin) ÷ 2)⌉ (6): if the
+  candidate really lost one task in ten, it would show no loss on fewer than 29 tasks more than
+  5% of the time, so agreement on a handful of tasks proves little. "Tasks needed" is the larger
+  of that floor and the count a test with 80% power would need at the spread seen so far.
+* **Sample size and variance split.** "To know … within ±10 points" is ⌈1.96² · p(1 − p) ÷ 0.1²⌉
+  tasks. With retries, the uncertainty is split into differences between tasks (fixed only by
+  more tasks) and run-to-run noise on the same task (fixed by more retries).
+
+Where this departs from a textbook recipe: the paired range is a normal interval rather than a
+paired bootstrap, because with a few disagreeing tasks a bootstrap's percentiles move in
+whole-task steps (on 20 tasks with two losses it gives −25 to 0 points instead of −23 to +3); the
+headline range is Wilson at an effective sample size rather than a bootstrap over tasks, which
+would report 100–100% for ten solved tasks; and a verdict needs the minimum task counts above.
+The paired range uses z rather than t, so at 20 tasks it is about 5% narrower than a t interval.
+
 ## Limits and known gaps
 
 * Claude Code sessions and Cargo repositories only.
@@ -144,3 +214,9 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
   in the sandbox and drop out of the lists.
 * Few sessions end in a single clean commit, so a meaningful score needs many sessions.
 * Attempt tags live with the router's hot usage rows (90 days).
+* The verdict, the "How sure are we?" section and `--gate` exist only in
+  `nasiko eval local report`. A server run stores the new numbers in its report JSON, but
+  `nasiko eval report` and the UI do not show them.
+* With several candidates, each is compared with the control on its own; nothing adjusts for
+  making several comparisons. Attempts that failed for infrastructure reasons count as
+  unresolved.
