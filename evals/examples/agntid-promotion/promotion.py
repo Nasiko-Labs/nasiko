@@ -11,6 +11,7 @@ from uuid import UUID
 
 
 TOOL = "propose_model_switch"
+INTERVAL_METHOD = "paired_chernoff_bonferroni_v1"
 
 
 class Refused(ValueError):
@@ -20,6 +21,11 @@ class Refused(ValueError):
 def digest(value):
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def require_current_gate(decision):
+    if not isinstance(decision, dict) or decision.get("interval_method") != INTERVAL_METHOD:
+        raise Refused("recompute and prepare the action with the current Nasiko gate")
 
 
 def validate(config):
@@ -57,7 +63,8 @@ def prepare(db, config):
     if result.returncode:
         raise Refused(f"native gate did not pass (exit {result.returncode})")
     decision = json.loads(result.stdout)
-    if not isinstance(decision, dict) or decision.get("verdict") != "pass" or decision.get("reasons") != []:
+    require_current_gate(decision)
+    if decision.get("verdict") != "pass" or decision.get("reasons") != []:
         raise Refused("native decision did not pass")
     if type(decision.get("paired")) is not int or decision["paired"] < config["min_tasks"]:
         raise Refused("native decision has too few paired tasks")
@@ -102,13 +109,15 @@ def commit(db, pinned_action, action_id):
         if row is None:
             raise Refused("unknown action")
         binding = json.loads(row[0])
-        if digest(binding) != action_id or digest(json.loads(row[1])) != binding["gate_digest"]:
+        decision = json.loads(row[1])
+        if digest(binding) != action_id or digest(decision) != binding["gate_digest"]:
             raise Refused("stored action or evidence changed")
         config = binding["config"]
         revision = config["expected_revision"] + 1
         receipt = {"action_id": action_id, "candidate": config["candidate"], "revision": revision}
         if conn.execute("SELECT 1 FROM promotion WHERE action_id=?", (action_id,)).fetchone():
             return receipt
+        require_current_gate(decision)
         current = pointer(conn, config["connector_id"])
         if current["revision"] != config["expected_revision"]:
             raise Refused("revision conflict")

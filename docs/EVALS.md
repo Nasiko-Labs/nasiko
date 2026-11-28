@@ -92,6 +92,14 @@ screened the tasks still runs, and its scores are marked optimistic.
 
 The gate uses the first attempt on each task for both models. By default it requires at least ten pairs, a lower bound on the paired 95% interval within five percentage points of the reference, and candidate spending no higher than reference spending. Both models need settled Router costs. Use the exit code in automation and retain the JSON verdict and reasons with the run.
 
+### Reading a small paired comparison
+
+For each paired task, count a win when only the candidate solves it and a loss when only the reference solves it. The estimated change in resolved rate is `(wins − losses) / paired_tasks`. The gate builds conservative 95% bounds for this difference, including when every observed pair agrees. Ten pairs with eight successes for each model and identical outcomes give an observed change of zero and an interval of approximately −35.5 to +35.5 percentage points. Even if the candidate costs half as much, the default five-point margin remains inconclusive (exit 2). With 100 matching pairs the interval shrinks to about ±4.3 points.
+
+The gate applies one-sided binomial Chernoff bounds to the two paired event probabilities. Each of the four tails gets an error budget of `0.05 / 4`. Subtract the upper loss bound from the lower win bound for the lower endpoint, and reverse the bounds for the upper endpoint. The union bound covers all four tails together. The method treats tasks as independent draws from the target workload and the two model outcomes on a task as paired. Many closely related tasks from one session can make the interval optimistic. A single model’s Decision rate uses the same binomial bound with two tails. [Hoeffding, Probability Inequalities for Sums of Bounded Random Variables](https://doi.org/10.1080/01621459.1963.10500830).
+
+The decision JSON identifies these bounds with `interval_method: "paired_chernoff_bonferroni_v1"`. A priced comparison meeting the minimum task count passes when the entire difference interval meets the quality threshold and measured savings meet the cost threshold. It blocks when the entire interval is below the quality threshold or savings fall short. An interval spanning the threshold returns `quality_inconclusive` and preserves measured savings in the response.
+
 For an opt-in promotion step, the [AgntID MCP example](../evals/examples/agntid-promotion/README.md) binds a passing verdict to a named run, model pair, thresholds and pointer revision. A protected tool applies the prepared action to a staging SQLite pointer and returns a receipt. The example documents the required runtime setup and how to inspect an approval pause or retry.
 
 ## API

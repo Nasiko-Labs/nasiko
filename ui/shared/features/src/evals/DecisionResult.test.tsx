@@ -38,6 +38,24 @@ describe('model switch decision', () => {
     expect(screen.getByText(copy.decision.verdict.block!)).toBeVisible()
     expect(screen.getByText(copy.decision.reasons.savings_below_minimum!)).toBeVisible()
   })
+  it('explains why measured savings cannot settle an uncertain quality comparison', () => {
+    render(
+      <DecisionResult
+        d={{
+          ...pass,
+          paired: 10,
+          verdict: 'insufficient_evidence',
+          reasons: ['quality_inconclusive'],
+          difference: { value: 0, low95: -0.355, high95: 0.355 },
+          savings: 0.5,
+        }}
+        models={models}
+      />,
+    )
+    expect(screen.getByText(copy.decision.verdict.insufficient_evidence!)).toBeVisible()
+    expect(screen.getByText(copy.decision.reasons.quality_inconclusive!)).toBeVisible()
+    expect(screen.getByText(copy.decision.savings('50.0%'))).toBeVisible()
+  })
   it('withholds savings and cost shares when the model has no settled price', () => {
     render(
       <DecisionResult

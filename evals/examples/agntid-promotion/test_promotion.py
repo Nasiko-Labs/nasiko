@@ -15,7 +15,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ErrorData, Tool
 
 import gateway
-from promotion import TOOL, Refused, build_server, commit, pointer, prepare
+from promotion import INTERVAL_METHOD, TOOL, Refused, build_server, commit, digest, pointer, prepare
 
 
 def config():
@@ -28,7 +28,7 @@ def config():
 
 
 def native_pass(config):
-    return {"verdict": "pass", "reasons": [], "paired": 10,
+    return {"interval_method": INTERVAL_METHOD, "verdict": "pass", "reasons": [], "paired": 100,
             "models": [{"model": config["reference"]}, {"model": config["candidate"]}]}
 
 
@@ -107,6 +107,20 @@ class PromotionTests(unittest.TestCase):
         for code in (1, 2, 127):
             with self.assertRaises(Refused):
                 capture(self.db, self.config, self.decision, exit_code=code)
+        self.assertEqual(self.current()["revision"], 0)
+
+    def test_an_older_prepared_gate_cannot_commit_a_new_switch(self):
+        old = {key: value for key, value in self.decision.items() if key != "interval_method"}
+        with self.assertRaisesRegex(Refused, "recompute"):
+            capture(self.db, self.config, old)
+        capture(self.db, self.config, self.decision)
+        binding = {"tool": TOOL, "config": self.config, "gate_digest": digest(old)}
+        old_id = digest(binding)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO prepared VALUES (?, ?, ?)",
+                         (old_id, json.dumps(binding), json.dumps(old)))
+        with self.assertRaisesRegex(Refused, "recompute"):
+            commit(self.db, old_id, old_id)
         self.assertEqual(self.current()["revision"], 0)
 
     def test_compare_and_set_pinned_action_reference_and_idempotency(self):

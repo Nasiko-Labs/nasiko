@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::report::{Rate, mean_with_range, rate};
+use crate::report::Rate;
 
 /// One first attempt of a run, as the run API reports it.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +25,8 @@ pub struct Cell {
 pub const DEFAULT_MAX_QUALITY_LOSS: f64 = 0.05;
 pub const DEFAULT_MIN_SAVINGS: f64 = 0.0;
 pub const DEFAULT_MIN_TASKS: u32 = 10;
+
+const INTERVAL_METHOD: &str = "paired_chernoff_bonferroni_v1";
 
 /// What a switch must keep.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +71,8 @@ pub struct PairedModel {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Decision {
+    /// Identifies the quality bounds used to authorize this decision.
+    pub interval_method: &'static str,
     pub models: Vec<PairedModel>,
     pub verdict: Verdict,
     pub reasons: Vec<&'static str>,
@@ -84,6 +88,7 @@ pub struct Decision {
 
 pub fn insufficient(reason: &'static str) -> Decision {
     Decision {
+        interval_method: INTERVAL_METHOD,
         models: Vec::new(),
         verdict: Verdict::InsufficientEvidence,
         reasons: vec![reason],
@@ -149,6 +154,53 @@ pub fn decide_run(run: &serde_json::Value, policy: &Policy) -> Decision {
     decide(&cells, &policy)
 }
 
+/// Upper endpoint obtained by inverting the one-sided binomial Chernoff bound.
+/// The lower endpoint follows from treating failures as successes.
+fn upper_rate(hits: u32, n: u32, tail: f64) -> f64 {
+    let observed = f64::from(hits) / f64::from(n);
+    let limit = -tail.ln() / f64::from(n);
+    if hits == n {
+        return 1.0;
+    }
+    if hits == 0 {
+        return -(-limit).exp_m1();
+    }
+    let (mut inside, mut outside) = (observed, 1.0);
+    for _ in 0..52 {
+        let q = (inside + outside) / 2.0;
+        let divergence =
+            observed * (observed / q).ln() + (1.0 - observed) * ((1.0 - observed) / (1.0 - q)).ln();
+        if divergence <= limit {
+            inside = q;
+        } else {
+            outside = q;
+        }
+    }
+    outside
+}
+
+fn rate_range(hits: u32, n: u32, tail: f64) -> Rate {
+    Rate {
+        value: f64::from(hits) / f64::from(n),
+        low95: 1.0 - upper_rate(n - hits, n, tail),
+        high95: upper_rate(hits, n, tail),
+        n,
+    }
+}
+
+/// The paired difference is P(candidate alone solves) - P(reference alone solves).
+/// Four one-sided error bounds of 0.05 / 4 cover both probabilities simultaneously.
+fn paired_range(wins: u32, losses: u32, n: u32) -> Rate {
+    let wins = rate_range(wins, n, 0.05 / 4.0);
+    let losses = rate_range(losses, n, 0.05 / 4.0);
+    Rate {
+        value: wins.value - losses.value,
+        low95: wins.low95 - losses.high95,
+        high95: wins.high95 - losses.low95,
+        n,
+    }
+}
+
 pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
     if policy.candidate.trim().is_empty()
         || policy.reference.trim().is_empty()
@@ -179,8 +231,8 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
         }
     }
     let mut reasons = Vec::new();
-    let (mut differences, mut candidate_usd, mut reference_usd) = (Vec::new(), 0.0, 0.0);
-    let (mut candidate_hits, mut reference_hits) = (Vec::new(), Vec::new());
+    let (mut candidate_usd, mut reference_usd) = (0.0, 0.0);
+    let (mut wins, mut losses, mut both_solved, mut paired) = (0, 0, 0, 0);
     for pair in by_task.into_values() {
         let [Some(cand), Some(refr)] = pair else {
             reasons.push("unpaired_task");
@@ -197,14 +249,14 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
             }
             _ => reasons.push("unpriced_attempt"),
         }
-        candidate_hits.push(c);
-        reference_hits.push(r);
-        differences.push(f64::from(u8::from(c)) - f64::from(u8::from(r)));
+        paired += 1;
+        wins += u32::from(c && !r);
+        losses += u32::from(r && !c);
+        both_solved += u32::from(c && r);
     }
     if !candidate_usd.is_finite() || !reference_usd.is_finite() {
         return insufficient("invalid_price_total");
     }
-    let paired = differences.len() as u32;
     if paired < policy.min_tasks.max(1) {
         reasons.push("too_few_tasks");
     }
@@ -213,7 +265,7 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
     }
     reasons.sort_unstable();
     reasons.dedup();
-    let difference = (!differences.is_empty()).then(|| mean_with_range(&differences));
+    let difference = (paired > 0).then(|| paired_range(wins, losses, paired));
     let savings =
         (reasons.is_empty() && reference_usd > 0.0).then(|| 1.0 - candidate_usd / reference_usd);
     if savings.is_some_and(|v| !v.is_finite()) {
@@ -223,9 +275,9 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
         && reasons
             .iter()
             .all(|r| matches!(*r, "too_few_tasks" | "zero_reference_cost"));
-    let model = |id: &str, hits: &[bool], total: f64| PairedModel {
+    let model = |id: &str, hits: u32, total: f64| PairedModel {
         model: id.to_owned(),
-        resolved: rate(hits),
+        resolved: rate_range(hits, paired, 0.05 / 2.0),
         cost_per_task_usd: complete.then(|| total / f64::from(paired)),
         share_of_reference: (complete && reference_usd > 0.0)
             .then(|| total / reference_usd)
@@ -233,13 +285,14 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
     };
     let models = if paired > 0 {
         vec![
-            model(&policy.reference, &reference_hits, reference_usd),
-            model(&policy.candidate, &candidate_hits, candidate_usd),
+            model(&policy.reference, both_solved + losses, reference_usd),
+            model(&policy.candidate, both_solved + wins, candidate_usd),
         ]
     } else {
         vec![]
     };
     let decision = |verdict, reasons| Decision {
+        interval_method: INTERVAL_METHOD,
         models,
         verdict,
         reasons,
@@ -253,17 +306,19 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
         return decision(Verdict::InsufficientEvidence, reasons);
     }
     let mut block = Vec::new();
-    if difference.is_some_and(|d| d.low95 < -policy.max_quality_loss) {
+    if difference.is_some_and(|d| d.high95 < -policy.max_quality_loss) {
         block.push("quality_loss");
     }
     if savings.is_some_and(|s| s < policy.min_savings) {
         block.push("savings_below_minimum");
     }
-    if block.is_empty() {
-        decision(Verdict::Pass, block)
-    } else {
-        decision(Verdict::Block, block)
+    if !block.is_empty() {
+        return decision(Verdict::Block, block);
     }
+    if difference.is_some_and(|d| d.low95 < -policy.max_quality_loss) {
+        return decision(Verdict::InsufficientEvidence, vec!["quality_inconclusive"]);
+    }
+    decision(Verdict::Pass, vec![])
 }
 
 #[cfg(test)]
@@ -283,7 +338,7 @@ mod tests {
         let mut run = json!({"status":"done","report":{},"models":[{"id":"left","name":"a"},{"id":"right","name":"b"}],
             "results":[{"model_id":"left","task_id":"one","attempt":1,"status":"done","resolved":true,"cost_usd":1.0},
                        {"model_id":"right","task_id":"one","attempt":1,"status":"done","resolved":true,"cost_usd":2.0}]});
-        assert_eq!(decide_run(&run, &policy).verdict, Verdict::Pass);
+        assert_eq!(decide_run(&run, &policy).reasons, ["quality_inconclusive"]);
         run["status"] = json!("running");
         assert_eq!(decide_run(&run, &policy).reasons, ["run_not_finalized"]);
         run["status"] = json!("done");
@@ -326,12 +381,12 @@ mod tests {
         }
     }
 
-    /// Ten tasks: both solve eight, the small model costs a tenth.
-    fn run() -> Vec<Cell> {
-        (0..10)
+    /// The two models solve the same four tasks in every five.
+    fn matching_tasks(n: usize) -> Vec<Cell> {
+        (0..n)
             .flat_map(|i| {
                 let task = format!("t{i}");
-                let solved = i < 8;
+                let solved = i % 5 != 4;
                 [
                     cell(&task, "big", solved, 1.0),
                     cell(&task, "small", solved, 0.1),
@@ -342,17 +397,61 @@ mod tests {
 
     #[test]
     fn an_equal_and_cheaper_candidate_passes() {
-        let d = decide(&run(), &policy());
+        let d = decide(&matching_tasks(100), &policy());
         assert_eq!(d.verdict, Verdict::Pass, "{d:?}");
-        assert_eq!(d.paired, 10);
+        assert_eq!(d.paired, 100);
         assert!((d.savings.unwrap() - 0.9).abs() < 1e-9);
         assert_eq!(d.difference.unwrap().value, 0.0);
         assert_eq!(Verdict::Pass.exit_code(), 0);
     }
 
     #[test]
+    fn small_matching_cohort_cannot_prove_a_five_point_margin() {
+        let p = Policy {
+            max_quality_loss: DEFAULT_MAX_QUALITY_LOSS,
+            min_tasks: DEFAULT_MIN_TASKS,
+            min_savings: DEFAULT_MIN_SAVINGS,
+            ..policy()
+        };
+        let mut cells = matching_tasks(10);
+        for cell in cells.iter_mut().filter(|c| c.model == p.candidate) {
+            cell.cost_usd = Some(0.5);
+        }
+        let d = decide(&cells, &p);
+        assert_eq!(d.verdict, Verdict::InsufficientEvidence);
+        assert_eq!(d.reasons, ["quality_inconclusive"]);
+        assert_eq!(d.verdict.exit_code(), 2);
+        assert_eq!(d.savings, Some(0.5));
+        let range = d.difference.unwrap();
+        let unseen = 1.0 - 0.0125_f64.powf(1.0 / 10.0);
+        assert!((range.low95 + unseen).abs() < 1e-12);
+        assert!((range.high95 - unseen).abs() < 1e-12);
+        assert_eq!(range.value, 0.0);
+        assert_eq!(decide(&matching_tasks(100), &p).verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn paired_range_is_symmetric_and_retains_uncertainty_at_the_boundaries() {
+        for n in 1..=12 {
+            for wins in 0..=n {
+                for losses in 0..=n - wins {
+                    let d = paired_range(wins, losses, n);
+                    let reverse = paired_range(losses, wins, n);
+                    assert!(-1.0 <= d.low95 && d.low95 <= d.value);
+                    assert!(d.value <= d.high95 && d.high95 <= 1.0);
+                    assert_eq!(d.low95, -reverse.high95);
+                    assert!(d.low95 < d.high95);
+                }
+            }
+        }
+        let perfect = rate_range(10, 10, 0.025);
+        assert!((perfect.low95 - 0.025_f64.powf(0.1)).abs() < 1e-12);
+        assert_eq!(perfect.high95, 1.0);
+    }
+
+    #[test]
     fn a_worse_candidate_is_blocked_even_when_cheaper() {
-        let mut cells = run();
+        let mut cells = matching_tasks(100);
         for c in cells.iter_mut().filter(|c| c.model == "small") {
             c.resolved = Some(c.task == "t0");
         }
@@ -364,7 +463,7 @@ mod tests {
 
     #[test]
     fn a_saving_below_the_minimum_is_blocked() {
-        let mut cells = run();
+        let mut cells = matching_tasks(100);
         for c in cells.iter_mut().filter(|c| c.model == "small") {
             c.cost_usd = Some(0.9);
         }
@@ -374,7 +473,7 @@ mod tests {
     #[test]
     fn incomplete_runs_are_no_evidence() {
         let check = |change: &dyn Fn(&mut Vec<Cell>), reason: &str| {
-            let mut cells = run();
+            let mut cells = matching_tasks(100);
             change(&mut cells);
             let d = decide(&cells, &policy());
             assert_eq!(d.verdict, Verdict::InsufficientEvidence, "{reason}");
@@ -400,11 +499,14 @@ mod tests {
     fn refuses_invalid_thresholds_identity_duplicates_and_negative_charges() {
         let mut p = policy();
         p.min_savings = f64::NAN;
-        assert_eq!(decide(&run(), &p).verdict, Verdict::InsufficientEvidence);
+        assert_eq!(
+            decide(&matching_tasks(100), &p).verdict,
+            Verdict::InsufficientEvidence
+        );
         p = policy();
         p.candidate = p.reference.clone();
-        assert_eq!(decide(&run(), &p).reasons, ["invalid_policy"]);
-        let mut cells = run();
+        assert_eq!(decide(&matching_tasks(100), &p).reasons, ["invalid_policy"]);
+        let mut cells = matching_tasks(100);
         cells.push(cells[0].clone());
         assert_eq!(
             decide(&cells, &policy()).reasons,
@@ -418,7 +520,7 @@ mod tests {
     }
     #[test]
     fn other_models_in_the_run_do_not_count() {
-        let mut cells = run();
+        let mut cells = matching_tasks(100);
         cells.push(cell("t0", "third", false, 5.0));
         cells.push(cell("extra", "third", false, 5.0));
         assert_eq!(decide(&cells, &policy()).verdict, Verdict::Pass);

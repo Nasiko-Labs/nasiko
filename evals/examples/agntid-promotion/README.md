@@ -47,7 +47,7 @@ The tests exercise the real SDK parser, FastMCP client/server and SQLite transac
    }
    ```
 
-4. From this example directory, prepare the order and start the MCP listener pinned to that single action. `prepare` invokes `nasiko eval gate RUN --json` with both configuration IDs and all three thresholds. The decision JSON alone omits the run ID and thresholds. The stored binding covers this invocation, the native decision digest, connector, actor, intent and expected revision. A failed CLI call, nonpassing verdict or mismatched model pair stops preparation.
+4. From this example directory, prepare the order and start the MCP listener pinned to that single action. `prepare` invokes `nasiko eval gate RUN --json` with both configuration IDs and all three thresholds. The decision JSON alone omits the run ID and thresholds. The stored binding covers this invocation, the native decision digest, connector, actor, intent and expected revision. The example checks the gate’s `interval_method` at preparation and before a new pointer change. After upgrading from the earlier bootstrap gate, rerun the decision and prepare a new order. A failed CLI call, nonpassing verdict or mismatched model pair stops preparation.
 
    ```sh
    .venv/bin/python promotion.py --db "$STATE/promotion.db" prepare "$STATE/config.json" > "$STATE/order.json"

@@ -138,7 +138,9 @@ export const copy = {
       run_not_finalized: 'The run has no finalized report.',
       duplicate_first_attempt: 'A model has two first attempts for one task.',
       invalid_price_total: 'The router cost total is invalid.',
-      quality_loss: 'The resolved rate could drop more than allowed.',
+      quality_loss: 'The entire range falls below the allowed quality threshold.',
+      quality_inconclusive:
+        'The range crosses the allowed quality threshold. More paired tasks are needed.',
       savings_below_minimum: 'It does not save enough.',
       unpriced_attempt: 'An attempt has no router price yet.',
       ungraded_attempt: 'An attempt is not graded yet.',
