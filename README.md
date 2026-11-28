@@ -227,6 +227,26 @@ To see coding-agent tokens and cost on a native server, set
 `CODING_AGENT_OTLP_ENDPOINT=http://localhost:4318` in `server/.env` (Compose sets it for you).
 Toolchain setup, tests and code layout are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+### Replay evals on a Python repository
+
+Replay evals turn finished coding work into a private benchmark and replay it on cheaper models
+([docs/EVALS.md](docs/EVALS.md)). Cargo and Python (pytest) repositories are supported. To build
+tasks from a public Python repository's commit history and compare two of your LLM configs, with
+a server running and `nasiko connect` done:
+
+```sh
+nasiko eval local init                     # then add your models to ~/.nasiko/eval/config.json
+nasiko eval local harvest-commits --repo path/to/repo --since 2024-01-01
+nasiko eval local spec detect --repo path/to/repo
+nasiko eval local build                    # gate: old code, new tests, fix; 3 runs each; no network
+nasiko eval local rewrite && nasiko eval local screen
+nasiko eval local freeze --name my-dataset
+nasiko eval local run --dataset my-dataset@1 --model <cheap> --model <strong>
+nasiko eval local report <run-id> --format md
+```
+
+A run on tomlkit and boltons is in [results/](results/README.md).
+
 ## Coding agents
 
 Reporting and routing are separate opt-ins. Use either or both.
