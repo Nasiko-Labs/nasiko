@@ -294,7 +294,44 @@ fn how_sure(data: &RunData, summaries: &[ModelSummary], control: Option<&str>) -
             ));
         }
     }
+    for m in summaries.iter().filter(|m| !m.is_control) {
+        s.push_str(&advice(m));
+    }
     s.push('\n');
+    s
+}
+
+/// The rate a sample size is worked out for at ±10 points.
+const ADVICE_MARGIN: f64 = 0.10;
+
+/// How many tasks would pin the rate down, and whether retries or sessions would help more.
+fn advice(m: &ModelSummary) -> String {
+    let r = m.resolved;
+    let p = if r.value == 0.0 || r.value == 1.0 {
+        (r.low95 + r.high95) / 2.0
+    } else {
+        r.value
+    };
+    let mut s = format!(
+        "To know {}'s resolved rate within ±{} points: about {} tasks (you have {}).\n",
+        m.model,
+        margin_points(ADVICE_MARGIN),
+        stats::tasks_for_rate(p, ADVICE_MARGIN),
+        r.n
+    );
+    if let Some(v) = m.variance {
+        let help = if v.noise_share >= 0.5 {
+            "More retries will help."
+        } else {
+            "Collect more sessions; more retries will not help."
+        };
+        s.push_str(&format!(
+            "Uncertainty for {}: {:.0}% from too few tasks, {:.0}% from run-to-run noise. {help}\n",
+            m.model,
+            v.task_share * 100.0,
+            v.noise_share * 100.0
+        ));
+    }
     s
 }
 
@@ -624,6 +661,40 @@ mod tests {
         let mut data = paired_example(Some("claude"));
         data.records.clear();
         assert!(text_of(&data).text.contains("No graded attempts yet."));
+    }
+
+    /// 4 tasks with `attempts` each; flint solves 2/2, 0/2, 1/2, 1/2 (scaled to `attempts`).
+    fn retried_run(attempts: u32) -> RunData {
+        let mut records = Vec::new();
+        for (id, flint_wins) in [("a", 2), ("b", 0), ("c", 1), ("d", 1)] {
+            for n in 1..=attempts {
+                records.push(record(id, "claude", n, true, 1.0));
+                let won = if attempts == 2 {
+                    n <= flint_wins
+                } else {
+                    flint_wins > 0
+                };
+                records.push(record(id, "flint", n, won, 0.25));
+            }
+        }
+        RunData {
+            info: info(Some("claude")),
+            records,
+        }
+    }
+
+    #[test]
+    fn report_gives_sample_size_and_variance_advice() {
+        let text = text_of(&retried_run(2)).text;
+        for expected in [
+            "To know flint's resolved rate within ±10 points: about 97 tasks (you have 4).",
+            "Uncertainty for flint: 25% from too few tasks, 75% from run-to-run noise. More retries will help.",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+        let once = text_of(&retried_run(1)).text;
+        assert!(once.contains("To know flint's resolved rate"), "{once}");
+        assert!(!once.contains("Uncertainty for"), "{once}");
     }
 
     #[test]

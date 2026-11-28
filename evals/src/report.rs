@@ -29,8 +29,8 @@ pub struct AttemptRecord {
 
 pub use crate::stats::{BOOTSTRAP_ROUNDS, BOOTSTRAP_SEED, Rate};
 use crate::stats::{
-    Interval, PairedComparison, PairedTask, TaskTally, clustered_rate, paired, ratio_of_sums_range,
-    wilson,
+    Interval, PairedComparison, PairedTask, TaskTally, VarianceSplit, clustered_rate, paired,
+    ratio_of_sums_range, variance_split, wilson,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +55,9 @@ pub struct ModelSummary {
     /// without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired: Option<PairedComparison>,
+    /// Between-task versus run-to-run noise, when tasks were retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance: Option<VarianceSplit>,
     /// Summed cost of priced attempts ÷ priced attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_task: Option<f64>,
@@ -114,6 +117,7 @@ fn summarise_model(
 ) -> ModelSummary {
     let mine = tasks_of(records, model);
     let all: Vec<&AttemptRecord> = mine.values().flatten().copied().collect();
+    let tallies: Vec<TaskTally> = mine.values().map(|a| tally(a)).collect();
     let compared = (!is_control && !control.is_empty()).then_some(control);
     let costs = task_costs(&mine);
     let cost_usd: f64 = all.iter().filter_map(|r| r.cost_usd).sum();
@@ -126,7 +130,7 @@ fn summarise_model(
         model: model.to_string(),
         is_control,
         attempts: all.len() as u32,
-        resolved: clustered_rate(&mine.values().map(|a| tally(a)).collect::<Vec<_>>()),
+        resolved: clustered_rate(&tallies),
         match_rate: compared.and_then(|control| match_rate(&mine, control)),
         cost_usd,
         cost_per_resolved: (resolved > 0).then(|| cost_usd / resolved as f64),
@@ -136,6 +140,7 @@ fn summarise_model(
         failures: failure_counts(&all),
         unpriced_attempts: all.iter().filter(|r| r.cost_usd.is_none()).count() as u32,
         paired: compared.map(|control| paired_with(&mine, control)),
+        variance: variance_split(&tallies),
         cost_per_task: cost_per_task(&costs),
         cost_per_task_range: ratio_of_sums_range(
             &costs.iter().map(|c| (c.cost, c.priced)).collect::<Vec<_>>(),
@@ -445,6 +450,17 @@ mod tests {
     }
 
     #[test]
+    fn summary_carries_the_variance_split() {
+        let records: Vec<AttemptRecord> = [("a", 2), ("b", 0), ("c", 1), ("d", 1)]
+            .iter()
+            .flat_map(|&(id, wins)| (1..=2).map(move |n| attempt(id, "flint", n, n <= wins, 1.0)))
+            .collect();
+        let s = summarise(&records, "none");
+        let split = s[0].variance.expect("two attempts per task");
+        assert!(close(split.task_share, 0.25), "{split:?}");
+    }
+
+    #[test]
     fn summary_carries_cost_ranges() {
         let records = vec![
             attempt("a", "claude", 1, true, 2.0),
@@ -494,6 +510,7 @@ mod tests {
         assert_eq!(s.cost_per_task_range, None);
         assert_eq!(s.cost_per_resolved_range, None);
         assert_eq!(s.saving_vs_control_range, None);
+        assert_eq!(s.variance, None);
         let record = r#"{
             "instance_id": "t1", "model": "flint", "attempt": 1, "difficulty": "<15 min fix",
             "grade": {"resolution": "full", "resolved": true, "f2p_passed": 1, "f2p_total": 1,

@@ -245,6 +245,60 @@ fn tasks_to_rule_out(p: f64) -> u32 {
     (ERROR_LEVEL.ln() / p.ln()).ceil() as u32
 }
 
+/// Tasks needed to know a rate near `p` within `±margin` at 95%.
+pub fn tasks_for_rate(p: f64, margin: f64) -> u32 {
+    (Z_95 * Z_95 * p * (1.0 - p) / (margin * margin)).ceil() as u32
+}
+
+/// How much of a rate's uncertainty comes from which tasks are in the dataset (between tasks)
+/// and how much from run-to-run noise on the same task (within tasks).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VarianceSplit {
+    pub tasks: u32,
+    pub between_task: f64,
+    pub within_task: f64,
+    pub task_share: f64,
+    pub noise_share: f64,
+}
+
+/// The split over tasks with at least two attempts; `None` with fewer than two such tasks or
+/// when there is no variance at all.
+pub fn variance_split(tasks: &[TaskTally]) -> Option<VarianceSplit> {
+    let retried: Vec<&TaskTally> = tasks.iter().filter(|t| t.attempts >= 2).collect();
+    if retried.len() < 2 {
+        return None;
+    }
+    let attempts: Vec<f64> = retried.iter().map(|t| f64::from(t.attempts)).collect();
+    let successes: Vec<f64> = retried
+        .iter()
+        .map(|t| f64::from(t.resolved) / f64::from(t.attempts))
+        .collect();
+    let within_terms: Vec<f64> = successes
+        .iter()
+        .zip(&attempts)
+        .map(|(s, k)| s * (1.0 - s) * k / (k - 1.0))
+        .collect();
+    let within_task = mean(&within_terms);
+    let noise_of_means: Vec<f64> = within_terms
+        .iter()
+        .zip(&attempts)
+        .map(|(w, k)| w / k)
+        .collect();
+    let between_task = (sample_variance(&successes) - mean(&noise_of_means)).max(0.0);
+    let total = between_task + within_task / mean(&attempts);
+    if total == 0.0 {
+        return None;
+    }
+    let task_share = between_task / total;
+    Some(VarianceSplit {
+        tasks: retried.len() as u32,
+        between_task,
+        within_task,
+        task_share,
+        noise_share: 1.0 - task_share,
+    })
+}
+
 /// Bootstrap rounds for the 95% ranges.
 pub const BOOTSTRAP_ROUNDS: u32 = 1000;
 /// Fixed seed, so the same records always give the same report.
@@ -511,6 +565,33 @@ mod tests {
         assert_eq!(decide(29, 0, 0, 0).verdict, SwitchVerdict::Switch);
         assert_eq!(decide(0, 0, 5, 0).verdict, SwitchVerdict::Inconclusive);
         assert_eq!(decide(0, 0, 6, 0).verdict, SwitchVerdict::Keep);
+    }
+
+    #[test]
+    fn sample_sizes() {
+        assert_eq!(tasks_for_rate(0.6, 0.10), 93);
+        assert_eq!(tasks_for_rate(0.5, 0.10), 97);
+        assert_eq!(tasks_for_rate(0.0, 0.10), 0);
+    }
+
+    #[test]
+    fn variance_split_known_answer() {
+        let split = variance_split(&tallies(&[(2, 2), (0, 2), (1, 2), (1, 2)]))
+            .expect("retried tasks give a split");
+        assert_eq!(split.tasks, 4);
+        assert!(
+            close(split.within_task, 0.25) && close(split.between_task, 0.0417),
+            "{split:?}"
+        );
+        assert!(
+            close(split.task_share, 0.25) && close(split.noise_share, 0.75),
+            "{split:?}"
+        );
+        assert_eq!(
+            variance_split(&tallies(&[(1, 1), (0, 1), (1, 1), (0, 1)])),
+            None
+        );
+        assert_eq!(variance_split(&tallies(&[(2, 2); 4])), None);
     }
 
     #[test]
