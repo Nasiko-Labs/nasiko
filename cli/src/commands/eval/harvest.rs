@@ -14,6 +14,7 @@ pub use nasiko_evals::harvest::Outcome;
 use nasiko_evals::harvest::{self, FileVersions};
 use nasiko_evals::link::{self, LinkDecision};
 use nasiko_evals::session::claude_code::parse_claude_code_log;
+use nasiko_evals::spec::{self, Language};
 use serde::Serialize;
 
 use super::git::{Repo, TimeWindow};
@@ -177,19 +178,22 @@ fn save_task(
     linked: harvest::Linked,
 ) -> Result<Option<String>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
-    let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
-        versions.insert(
-            path.clone(),
-            FileVersions {
-                base: repo.file_at(&base, &path)?,
-                gold: repo.file_at(&gold, &path)?.unwrap_or_default(),
-            },
-        );
+    let language = repo_language(store, repo, &gold);
+    let mut split = harvest::split_for(&repo.diff(&base, &gold)?, language)?;
+    if language == Language::Rust {
+        let mut versions = BTreeMap::new();
+        for path in harvest::inline_test_paths(&split) {
+            versions.insert(
+                path.clone(),
+                FileVersions {
+                    base: repo.file_at(&base, &path)?,
+                    gold: repo.file_at(&gold, &path)?.unwrap_or_default(),
+                },
+            );
+        }
+        harvest::split_inline_rust_tests(&mut split, &versions)?;
     }
-    harvest::split_inline_rust_tests(&mut split, &versions)?;
-    if !harvest::has_tests(&split) {
+    if !harvest::has_tests_for(&split, language) {
         return Ok(None);
     }
     let task = harvest::draft_task(&repo.full_name(), &linked, split);
@@ -209,6 +213,16 @@ fn save_task(
         },
     )?;
     Ok(Some(id))
+}
+
+fn repo_language(store: &Store, repo: &Repo, git_ref: &str) -> Language {
+    if let Ok(Some(spec)) = store.load_spec(&repo.slug()) {
+        return spec.language;
+    }
+    repo.root_files(git_ref)
+        .ok()
+        .and_then(|files| spec::detect_language(&files))
+        .unwrap_or(Language::Rust)
 }
 
 #[derive(Serialize)]
@@ -231,5 +245,98 @@ mod tests {
         let logs = find_logs(dir.path()).expect("lists");
         let names: Vec<_> = logs.iter().filter_map(|p| p.file_name()).collect();
         assert_eq!(names, vec!["s1.jsonl", "s2.jsonl"]);
+    }
+
+    #[test]
+    fn node_repo_harvest_splits_tests_and_rejects_helper_only_commits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo_dir = dir.path().join("node-harvest");
+        fs::create_dir_all(repo_dir.join("src/__tests__")).expect("mkdir");
+        fs::write(repo_dir.join("package.json"), r#"{"name":"nh"}"#).expect("pkg");
+        fs::write(repo_dir.join("src/add.js"), "exports.add = (a, b) => a;\n").expect("src");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let base_sha = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        // Helper-only commit has no tests.
+        fs::write(
+            repo_dir.join("src/__tests__/helpers.js"),
+            "exports.h = 1;\n",
+        )
+        .expect("helper");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "helper only"]);
+        let helper_sha = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        let store = Store::new(nasiko_evals::EvalLayout::new(dir.path().join("evals")));
+        let repo = Repo::open(&repo_dir).expect("open");
+        assert_eq!(repo_language(&store, &repo, &helper_sha), Language::Node);
+        let helper_split = harvest::split_for(
+            &repo.diff(&base_sha, &helper_sha).expect("diff"),
+            Language::Node,
+        )
+        .expect("split");
+        assert!(!harvest::has_tests_for(&helper_split, Language::Node));
+
+        // Adding a real test counts for Node harvest.
+        fs::write(
+            repo_dir.join("src/add.js"),
+            "exports.add = (a, b) => a + b;\n",
+        )
+        .expect("fix");
+        fs::write(
+            repo_dir.join("src/__tests__/add.test.js"),
+            "test('adds', () => {});\n",
+        )
+        .expect("test");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "fix and test"]);
+        let gold_sha = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let full_split = harvest::split_for(
+            &repo.diff(&helper_sha, &gold_sha).expect("diff"),
+            Language::Node,
+        )
+        .expect("split");
+        assert!(harvest::has_tests_for(&full_split, Language::Node));
+        assert_eq!(full_split.gold.len(), 1);
+        assert_eq!(full_split.test.len(), 1);
     }
 }

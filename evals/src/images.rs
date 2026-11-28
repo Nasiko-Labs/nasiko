@@ -25,7 +25,7 @@ pub fn opencode_version() -> &'static str {
 }
 
 /// Node image opencode's npm package is installed from (the harness image's base).
-const NODE_IMAGE: &str = "node:22-bookworm-slim";
+const NODE_IMAGE: &str = spec::DEFAULT_NODE_IMAGE;
 
 /// Cargo without debug info or incremental state: most of a `target/` directory is both, and
 /// the warm build is baked into the task image, so this is what keeps the image, the builder's
@@ -42,18 +42,30 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
     let mut packages = vec!["git", "ca-certificates", "curl", "ripgrep"];
     packages.extend(spec.system_packages.iter().map(String::as_str));
     let cargo = if is_cargo(spec) { CARGO_LEAN_ENV } else { "" };
+    let node_install = if has_node_runtime(spec) {
+        // Node base images (e.g. `node:22-bookworm-slim` or custom `node:*` overrides) already
+        // ship Node and `npm`; avoid overwriting them or redundantly symlinking npm.
+        format!(
+            "RUN npm install -g opencode-ai@{version} && npm cache clean --force\n",
+            version = opencode_version(),
+        )
+    } else {
+        format!(
+            "# Node and opencode, as in the platform's OpenCode harness image.\n\
+             COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
+             COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
+             RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n",
+            version = opencode_version(),
+        )
+    };
     format!(
         "FROM {toolchain}\n\
          RUN apt-get update \\\n    && apt-get install -y --no-install-recommends {packages} \\\n    && rm -rf /var/lib/apt/lists/*\n\
-         # Node and opencode, as in the platform's OpenCode harness image.\n\
-         COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
-         COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
-         RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n\
+         {node_install}\
          ENV OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 \\\n    OPENCODE_DISABLE_DEFAULT_PLUGINS=1 OPENCODE_DISABLE_LSP_DOWNLOAD=1 \\\n    OPENCODE_DISABLE_PROJECT_CONFIG=1\n\
          {cargo}",
         toolchain = spec.toolchain_image,
         packages = packages.join(" "),
-        version = opencode_version(),
     )
 }
 
@@ -119,6 +131,23 @@ pub fn task_image_tag(spec: &EnvSpec, base_commit: &str, scope: &[String]) -> St
 
 fn is_cargo(spec: &EnvSpec) -> bool {
     matches!(spec.language, spec::Language::Rust)
+}
+
+fn has_node_runtime(spec: &EnvSpec) -> bool {
+    if spec.toolchain_image == NODE_IMAGE {
+        return true;
+    }
+    if spec.language != spec::Language::Node {
+        return false;
+    }
+    let without_digest = spec
+        .toolchain_image
+        .split('@')
+        .next()
+        .unwrap_or(&spec.toolchain_image);
+    let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    let repo = last_segment.split(':').next().unwrap_or(last_segment);
+    repo == "node"
 }
 
 fn slug(repo: &str) -> String {
@@ -201,5 +230,53 @@ mod tests {
         let mut t = rust_spec();
         t.setup.push("cargo build".into());
         assert_ne!(a, task_image_tag(&t, "0123456789abcdef", &["-p a".into()]));
+    }
+
+    fn node_spec() -> EnvSpec {
+        spec::propose("Nasiko-Labs/node-demo", &["package.json".into()], None).expect("node")
+    }
+
+    #[test]
+    fn node_default_image_skips_duplicate_node_copy_npm_symlink_and_cargo_env() {
+        let s = node_spec();
+        let env = env_dockerfile(&s);
+        assert!(env.starts_with("FROM node:22-bookworm-slim\n"));
+        assert!(env.contains(
+            "apt-get install -y --no-install-recommends git ca-certificates curl ripgrep"
+        ));
+        assert!(env.contains(&format!(
+            "RUN npm install -g opencode-ai@{} && npm cache clean --force\n",
+            opencode_version()
+        )));
+        assert!(env.contains("OPENCODE_DISABLE_AUTOUPDATE=1"));
+        assert!(!env.contains("COPY --from="));
+        assert!(!env.contains("npm-cli.js"));
+        assert!(!env.contains("CARGO_INCREMENTAL"));
+
+        let task = task_dockerfile("env:node", &s, &["test/a.test.js".into()]);
+        assert!(task.contains("RUN npm install\n"));
+        assert!(task.contains("RUN true || true\n"));
+        assert!(!task.contains("CARGO_BUILD_JOBS"));
+    }
+
+    #[test]
+    fn node_respects_custom_node_and_non_node_image_overrides() {
+        let mut custom_node = node_spec();
+        custom_node.toolchain_image = "node:24-bookworm-slim".into();
+        custom_node.system_packages = vec!["jq".into()];
+        let custom_node_env = env_dockerfile(&custom_node);
+        assert!(custom_node_env.starts_with("FROM node:24-bookworm-slim\n"));
+        assert!(custom_node_env.contains("ripgrep jq \\"));
+        assert!(!custom_node_env.contains("COPY --from="));
+        assert!(!custom_node_env.contains("npm-cli.js"));
+
+        let mut custom_debian = node_spec();
+        custom_debian.toolchain_image = "debian:bookworm-slim".into();
+        let custom_debian_env = env_dockerfile(&custom_debian);
+        assert!(custom_debian_env.starts_with("FROM debian:bookworm-slim\n"));
+        assert!(
+            custom_debian_env.contains("COPY --from=node:22-bookworm-slim /usr/local/bin/node")
+        );
+        assert!(custom_debian_env.contains("npm-cli.js /usr/local/bin/npm"));
     }
 }
