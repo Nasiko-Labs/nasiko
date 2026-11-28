@@ -20,11 +20,11 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
+    let toolchain = spec::toolchain_files(&root)
         .iter()
         .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
     let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+        .context("only Cargo (Rust) and Go module repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -116,7 +116,11 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = match spec.language {
+        spec::Language::Rust => test_scope(&repo, task)?,
+        spec::Language::Go => spec::go_task_scope(&task.patch, &task.test_patch)?
+            .context("no Go package owns the task's files, so it has no tests to run")?,
+    };
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -343,10 +347,14 @@ mod tests {
         let store = Store::new(EvalLayout::new(dir.path()));
         let fake = FakeContainers::default();
         let running = "     Running unittests src/lib.rs (target/debug/deps/c-0a1b)\n";
+        let done = "test result: ok.\n";
         *fake.outcomes.lock().expect("lock") = vec![
-            outcome(0, &format!("{running}test old ... ok\n")),
+            outcome(0, &format!("{running}test old ... ok\n{done}")),
             outcome(EXIT_BUILD, "error: could not compile"),
-            outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
+            outcome(
+                0,
+                &format!("{running}test old ... ok\ntest new ... ok\n{done}"),
+            ),
         ];
         let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
         let task: TaskInstance =

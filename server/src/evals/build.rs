@@ -42,10 +42,14 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         Ok(forge) => forge,
         Err(refusal) => bail!("the repository cannot be read: {}", refusal.code()),
     };
-    let Some(scope) = test_scope(&forge, &task).await? else {
+    let scope = match spec.language {
+        spec::Language::Rust => test_scope(&forge, &task).await?,
+        spec::Language::Go => spec::go_task_scope(&task.patch, &task.test_patch)?,
+    };
+    let Some(scope) = scope else {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
+            Some("build: no package owns the task's files, so it has no tests to run".into());
         store::save_task(&state.db, row.id, &task, "done").await?;
         return Ok(());
     };

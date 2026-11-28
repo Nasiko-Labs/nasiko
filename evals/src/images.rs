@@ -34,6 +34,8 @@ const NODE_IMAGE: &str = "node:22-bookworm-slim";
 const CARGO_LEAN_ENV: &str = "ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
                               CARGO_PROFILE_TEST_DEBUG=0\n";
 
+const GO_LOCAL_TOOLCHAIN_ENV: &str = "ENV GOTOOLCHAIN=local\n";
+
 /// Compile jobs for the warm build: it runs on a shared image builder with little memory, where
 /// a large workspace at full parallelism runs out of it. Test runs keep their own CPUs.
 const WARM_BUILD_JOBS: u32 = 2;
@@ -41,7 +43,12 @@ const WARM_BUILD_JOBS: u32 = 2;
 pub fn env_dockerfile(spec: &EnvSpec) -> String {
     let mut packages = vec!["git", "ca-certificates", "curl", "ripgrep"];
     packages.extend(spec.system_packages.iter().map(String::as_str));
-    let cargo = if is_cargo(spec) { CARGO_LEAN_ENV } else { "" };
+    let cargo = match spec.language {
+        spec::Language::Rust => CARGO_LEAN_ENV,
+        // Grading has no network: a `toolchain` line newer than the image must fail loudly, not
+        // hang on a download.
+        spec::Language::Go => GO_LOCAL_TOOLCHAIN_ENV,
+    };
     format!(
         "FROM {toolchain}\n\
          RUN apt-get update \\\n    && apt-get install -y --no-install-recommends {packages} \\\n    && rm -rf /var/lib/apt/lists/*\n\
@@ -175,6 +182,19 @@ mod tests {
         let env = env_dockerfile(&rust_spec());
         assert!(env.contains("CARGO_INCREMENTAL=0"));
         assert!(env.contains("CARGO_PROFILE_TEST_DEBUG=0"));
+    }
+
+    #[test]
+    fn go_images_pin_the_local_toolchain_and_warm_the_package_build() {
+        let go = spec::propose("o/svc", &["go.mod".into()], Some("go 1.23\n")).expect("go");
+        let env = env_dockerfile(&go);
+        assert!(env.starts_with("FROM golang:1.23\n"));
+        assert!(env.ends_with("ENV GOTOOLCHAIN=local\n"));
+        assert!(!env.contains("CARGO_"));
+        let df = task_dockerfile("env:1", &go, &["./cache".into()]);
+        assert!(df.contains("RUN go mod download\n"));
+        assert!(df.contains("RUN go test -count=1 -run '^$' ./cache || true\n"));
+        assert!(!env_dockerfile(&rust_spec()).contains("GOTOOLCHAIN"));
     }
 
     #[test]

@@ -177,7 +177,13 @@ fn save_task(
     linked: harvest::Linked,
 ) -> Result<Option<String>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
+    // `spec detect` usually runs after harvest: without a saved spec, the one it would propose
+    // still names the repo's test paths (only its image depends on the toolchain file).
+    let spec = match store.load_spec(&repo.slug())? {
+        Some(spec) => Some(spec),
+        None => nasiko_evals::spec::propose(&repo.full_name(), &repo.root_files(&base)?, None),
+    };
+    let mut split = harvest::split(&repo.diff(&base, &gold)?, spec.as_ref())?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(

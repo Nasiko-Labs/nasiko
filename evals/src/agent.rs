@@ -52,6 +52,7 @@ pub fn exit(
     container_exit: Option<i32>,
     exit_code_file: Option<&str>,
     hit_step_limit: bool,
+    provider_failed: bool,
 ) -> AgentExit {
     match stopped {
         Some(Stopped::DiskLimit) => return AgentExit::DiskLimit,
@@ -61,6 +62,8 @@ pub fn exit(
     let code: Option<i32> = exit_code_file.and_then(|c| c.trim().parse().ok());
     match code {
         Some(124) => AgentExit::TimeLimit,
+        // A rate limit or outage is not the model's failure: kept out of its rate.
+        _ if provider_failed => AgentExit::InfraError,
         _ if hit_step_limit => AgentExit::StepLimit,
         Some(0) => AgentExit::Finished,
         Some(_) => AgentExit::Crashed,
@@ -87,17 +90,34 @@ mod tests {
     #[test]
     fn exits_are_classified() {
         assert_eq!(
-            exit(Some(Stopped::DiskLimit), None, None, false),
+            exit(Some(Stopped::DiskLimit), None, None, false, false),
             AgentExit::DiskLimit
         );
         assert_eq!(
-            exit(None, Some(0), Some("124\n"), false),
+            exit(None, Some(0), Some("124\n"), false, false),
             AgentExit::TimeLimit
         );
-        assert_eq!(exit(None, Some(0), Some("0"), true), AgentExit::StepLimit);
-        assert_eq!(exit(None, Some(0), Some("0"), false), AgentExit::Finished);
-        assert_eq!(exit(None, Some(0), Some("1"), false), AgentExit::Crashed);
-        assert_eq!(exit(None, Some(137), None, false), AgentExit::Crashed);
-        assert_eq!(exit(None, None, None, false), AgentExit::InfraError);
+        assert_eq!(
+            exit(None, Some(0), Some("0"), true, false),
+            AgentExit::StepLimit
+        );
+        assert_eq!(
+            exit(None, Some(0), Some("0"), false, false),
+            AgentExit::Finished
+        );
+        assert_eq!(
+            exit(None, Some(0), Some("1"), false, false),
+            AgentExit::Crashed
+        );
+        // opencode exits 1 when the provider rate-limits it: not the model's crash.
+        assert_eq!(
+            exit(None, Some(0), Some("1"), false, true),
+            AgentExit::InfraError
+        );
+        assert_eq!(
+            exit(None, Some(137), None, false, false),
+            AgentExit::Crashed
+        );
+        assert_eq!(exit(None, None, None, false, false), AgentExit::InfraError);
     }
 }

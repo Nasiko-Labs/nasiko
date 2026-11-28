@@ -136,7 +136,9 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
+    let spec = store::spec(db, user, &forge.repo).await?;
+    let mut split = harvest::split(&forge.diff(&base, &gold).await?, spec.as_ref())
+        .context("unreadable diff")?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(
@@ -157,11 +159,11 @@ async fn draft_and_insert(
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
-    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+        task.x_nasiko.reject_reason = Some(
+            "unsupported: only Cargo (Rust) and Go module repositories can be built so far".into(),
+        );
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"
@@ -217,7 +219,7 @@ async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Resul
     let head = forge.default_branch.as_str();
     let root = forge.root_files(head).await?;
     let mut toolchain = None;
-    for name in ["rust-toolchain.toml", "rust-toolchain"] {
+    for &name in nasiko_evals::spec::toolchain_files(&root) {
         if root.iter().any(|f| f == name) {
             toolchain = forge.file_at(head, name).await?;
             break;
