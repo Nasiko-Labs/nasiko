@@ -26,6 +26,7 @@ pub mod session;
 pub mod spec;
 pub mod stats;
 pub mod testlog;
+pub mod text;
 
 pub use cost::{PriceQuality, RouterUsage, TokenUsage};
 pub use diff::{FileDiff, SplitPatch, TestPathRules};
