@@ -471,10 +471,6 @@ pub fn draft_commit_task(
 
 /// A commit seen as a session of one typed message (its message), no edits and no usage.
 fn commit_as_session(commit: &CommitFacts, message: &str) -> SessionRecord {
-    let request: Vec<&str> = message
-        .lines()
-        .filter(|line| !commit.trailers.iter().any(|t| t.trim() == line.trim()))
-        .collect();
     SessionRecord {
         session_id: commit.sha.clone(),
         source: SessionSource::GitHistory,
@@ -485,10 +481,22 @@ fn commit_as_session(commit: &CommitFacts, message: &str) -> SessionRecord {
         ended_at: commit.committed_at,
         user_messages: vec![UserMessage {
             at: commit.committed_at,
-            text: request.join("\n").trim().to_string(),
+            text: without_trailers(message, &commit.trailers),
         }],
         edits: Vec::new(),
         usage: Vec::new(),
+    }
+}
+
+/// A commit message without its trailer block: the last paragraph, when it is not the only one
+/// and all its lines are trailers (`Signed-off-by: …`). Only there can git trailers sit, so a
+/// subject shaped like one (`fileutils: keep …`) is kept.
+fn without_trailers(message: &str, trailers: &[String]) -> String {
+    let message = message.trim();
+    let is_trailer = |line: &str| trailers.iter().any(|t| t.trim() == line.trim());
+    match message.rsplit_once("\n\n") {
+        Some((body, last)) if last.lines().all(is_trailer) => body.trim().to_string(),
+        _ => message.to_string(),
     }
 }
 
@@ -1013,6 +1021,27 @@ mod tests {
         assert_eq!(source.task_messages.len(), 1);
         assert!(source.usage_by_model.is_empty());
         assert_eq!(source.commit_subjects, ["Fix parsing of empty tables"]);
+    }
+
+    /// Real boltons subjects look like trailers (`fileutils: keep …`); only the message's last
+    /// paragraph can hold trailers, so the request must keep them.
+    #[test]
+    fn a_subject_shaped_like_a_trailer_stays_in_the_request() {
+        let mut commit = fix_commit("c0ffee1234567890");
+        commit.trailers = vec![
+            "fileutils: keep the requested number of rotate_file generations (#483)".into(),
+            "Co-authored-by: B <b@example.com>".into(),
+        ];
+        let message = "fileutils: keep the requested number of rotate_file generations (#483)\n\nCo-authored-by: B <b@example.com>\n";
+        let (task, source) = draft_commit_task("o/boltons", &commit, message, fix_and_test());
+        assert_eq!(
+            task.problem_statement,
+            "fileutils: keep the requested number of rotate_file generations (#483)"
+        );
+        assert_eq!(source.task_messages[0].text, task.problem_statement);
+        let subject_only = "fileutils: keep it (#1)\n";
+        let (task, _) = draft_commit_task("o/boltons", &commit, subject_only, fix_and_test());
+        assert_eq!(task.problem_statement, "fileutils: keep it (#1)");
     }
 
     #[test]
