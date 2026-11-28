@@ -3,6 +3,8 @@
 pub mod claude_code;
 pub mod coding_events;
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -101,11 +103,11 @@ impl SessionRecord {
             .iter()
             .filter(|e| after.is_none_or(|a| e.at > a))
             .filter(|e| {
+                let path = normalized(&e.path);
                 repo_roots.iter().any(|r| {
-                    let root = format!("{}/", r.trim_end_matches('/'));
-                    e.path
-                        .strip_prefix(&root)
-                        .is_some_and(|rel| files.iter().any(|f| f == rel))
+                    let root = format!("{}/", normalized(r).trim_end_matches('/'));
+                    path.strip_prefix(&root)
+                        .is_some_and(|rel| files.iter().any(|f| normalized(f).as_ref() == rel))
                 })
             })
             .map(|e| e.at)
@@ -162,17 +164,32 @@ impl SessionRecord {
     pub fn edited_paths_in(&self, repo_roots: &[String]) -> Vec<String> {
         let roots: Vec<String> = repo_roots
             .iter()
-            .map(|r| format!("{}/", r.trim_end_matches('/')))
+            .map(|r| format!("{}/", normalized(r).trim_end_matches('/')))
             .collect();
         let mut paths: Vec<String> = self
             .edits
             .iter()
-            .filter_map(|e| roots.iter().find_map(|r| e.path.strip_prefix(r.as_str())))
-            .map(str::to_string)
+            .filter_map(|e| {
+                let path = normalized(&e.path);
+                roots
+                    .iter()
+                    .find_map(|r| path.strip_prefix(r.as_str()).map(str::to_string))
+            })
             .collect();
         paths.sort();
         paths.dedup();
         paths
+    }
+}
+
+/// A path with `/` separators, for comparing a session's edits with its repository. Harnesses
+/// disagree on Windows: OpenCode's session folder uses `/` while its tool inputs use `\`, and
+/// Claude Code records both as `\`.
+fn normalized(path: &str) -> Cow<'_, str> {
+    if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
     }
 }
 

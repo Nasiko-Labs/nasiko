@@ -14,6 +14,7 @@ pub use nasiko_evals::harvest::Outcome;
 use nasiko_evals::harvest::{self, FileVersions};
 use nasiko_evals::link::{self, LinkDecision};
 use nasiko_evals::session::claude_code::parse_claude_code_log;
+use nasiko_evals::spec::Language;
 use serde::Serialize;
 
 use super::git::{Repo, TimeWindow};
@@ -177,7 +178,9 @@ fn save_task(
     linked: harvest::Linked,
 ) -> Result<Option<String>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
+    let language =
+        nasiko_evals::spec::language_of(&repo.root_files(&gold)?).unwrap_or(Language::Rust);
+    let mut split = harvest::split_for(&repo.diff(&base, &gold)?, language)?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(
@@ -189,7 +192,7 @@ fn save_task(
         );
     }
     harvest::split_inline_rust_tests(&mut split, &versions)?;
-    if !harvest::has_tests(&split) {
+    if !harvest::has_tests_for(&split, language) {
         return Ok(None);
     }
     let task = harvest::draft_task(&repo.full_name(), &linked, split);

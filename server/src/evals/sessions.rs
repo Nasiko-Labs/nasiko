@@ -9,7 +9,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 /// The integrations replay evals can read sessions of today.
-pub const SUPPORTED_HARNESSES: [&str; 1] = ["claude"];
+pub const SUPPORTED_HARNESSES: [&str; 2] = ["claude", "opencode"];
 /// The eval runner's own identity is never a harness to evaluate.
 const EVAL_INTEGRATION: &str = "eval";
 
@@ -20,7 +20,7 @@ pub struct Harness {
     pub id: String,
     pub sessions: i64,
     pub last_active_at: Option<DateTime<Utc>>,
-    /// Whether evals can be built from its sessions yet (Claude Code only, for now).
+    /// Whether evals can be built from its sessions yet (Claude Code and OpenCode, for now).
     #[sqlx(skip)]
     pub supported: bool,
 }
@@ -145,7 +145,7 @@ pub async fn sessions(
                   EXISTS (SELECT 1 FROM coding_agent_telemetry_events e,
                                  jsonb_array_elements(e.payload->'turn'->'tool_calls') t
                           WHERE e.user_id = cs.user_id AND e.session_id = cs.session_id
-                            AND t->>'name' IN ('Edit', 'Write', 'MultiEdit')) AS has_edits,
+                            AND lower(t->>'name') IN ('edit', 'write', 'multiedit')) AS has_edits,
                   COALESCE((SELECT sum(u.cost_usd) FROM trace_usage u
                     WHERE u.session_id = cs.session_id), 0)::float8 AS cost_usd,
                   COALESCE((SELECT array_agg(DISTINCT u.model) FROM trace_usage u
@@ -317,6 +317,10 @@ mod tests {
     fn a_session_is_eligible_only_when_everything_is_there() {
         let mut s = summary();
         judge("claude", &mut s, |_| Some(true));
+        assert!(s.eligible);
+
+        let mut s = summary();
+        judge("opencode", &mut s, |_| Some(true));
         assert!(s.eligible);
 
         type Case = (

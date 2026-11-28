@@ -41,6 +41,7 @@ pub struct EnvSpec {
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Python,
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
@@ -48,17 +49,50 @@ pub enum Language {
 /// need glibc 2.38+ and GCC 14's C++ runtime.
 pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
 
-/// Proposes a spec from the files at the repo root; `toolchain` is the content of
-/// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
-pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
-    if !root_files.iter().any(|f| f == "Cargo.toml") {
-        return None;
+/// Default Python toolchain image when the repo pins none. The full (not `-slim`) image already
+/// carries the compiler and headers that native wheels build against, and Debian 13 (trixie)
+/// matches the Rust default.
+pub const DEFAULT_PYTHON_IMAGE: &str = "python:3.12-trixie";
+
+/// Root files that mark a repository as a Python project.
+const PYTHON_MANIFESTS: [&str; 4] = [
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+];
+
+/// The language of a repository, from the files at its root. `Cargo.toml` wins when a repo has
+/// both Rust and Python markers, matching [`propose`]. `None` for unsupported repos.
+pub fn language_of(root_files: &[String]) -> Option<Language> {
+    if root_files.iter().any(|f| f == "Cargo.toml") {
+        return Some(Language::Rust);
     }
+    if root_files
+        .iter()
+        .any(|f| PYTHON_MANIFESTS.contains(&f.as_str()))
+    {
+        return Some(Language::Python);
+    }
+    None
+}
+
+/// Proposes a spec from the files at the repo root; `toolchain` is the content of
+/// `rust-toolchain.toml` / `rust-toolchain` when present, and is ignored for Python. `None` for
+/// unsupported repos.
+pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
+    match language_of(root_files)? {
+        Language::Rust => Some(rust_spec(repo, toolchain)),
+        Language::Python => Some(python_spec(repo, root_files)),
+    }
+}
+
+fn rust_spec(repo: &str, toolchain: Option<&str>) -> EnvSpec {
     let image = toolchain
         .and_then(rust_channel)
         .map(|v| format!("rust:{v}-trixie"))
         .unwrap_or_else(|| DEFAULT_RUST_IMAGE.to_string());
-    Some(EnvSpec {
+    EnvSpec {
         repo: repo.to_string(),
         language: Language::Rust,
         toolchain_image: image,
@@ -83,7 +117,43 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
         timeout_secs: 1800,
         memory_mib: DEFAULT_MEMORY_MIB,
         local_path: None,
-    })
+    }
+}
+
+fn python_spec(repo: &str, root_files: &[String]) -> EnvSpec {
+    let has = |name: &str| root_files.iter().any(|f| f == name);
+    let mut setup = vec!["python -m pip install --upgrade pip".to_string()];
+    if has("requirements.txt") {
+        setup.push("python -m pip install -r requirements.txt".into());
+    }
+    if has("pyproject.toml") || has("setup.py") || has("setup.cfg") {
+        // Editable, so the tests import the checkout rather than an installed copy.
+        setup.push("python -m pip install -e .".into());
+    }
+    setup.push("python -m pip install pytest".into());
+    EnvSpec {
+        repo: repo.to_string(),
+        language: Language::Python,
+        toolchain_image: DEFAULT_PYTHON_IMAGE.to_string(),
+        // The full Python image has the compilers native wheels need; the eval image adds git,
+        // curl and ripgrep itself.
+        system_packages: Vec::new(),
+        setup,
+        // Python has no separate test build: compile every module so a syntax error fails the
+        // build step (and the gate) instead of surfacing as a collection error.
+        build_cmd: "python -m compileall -q .".into(),
+        // `-rA` prints a summary line for every outcome, which is what the pytest parser reads.
+        test_cmd: "python -m pytest -rA {scope}".into(),
+        test_paths: vec![
+            "**/test_*.py".into(),
+            "**/*_test.py".into(),
+            "**/tests/**".into(),
+        ],
+        log_parser: LogParserKind::Pytest,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    }
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -123,6 +193,16 @@ pub fn cargo_scope(packages: &[String]) -> Vec<String> {
         return vec!["--workspace".into()];
     }
     packages.iter().map(|p| format!("-p {p}")).collect()
+}
+
+/// The pytest scope of a task: the test files its test patch changes, sorted and deduplicated;
+/// `None` when it changes none. Unlike Cargo, pytest takes test files (and `path::test` node
+/// ids) directly, so the changed test files are the whole scope.
+pub fn python_test_scope(test_files: &[String]) -> Option<Vec<String>> {
+    let mut scope: Vec<String> = test_files.to_vec();
+    scope.sort();
+    scope.dedup();
+    (!scope.is_empty()).then_some(scope)
 }
 
 /// A file a task's fix or tests change, with the Cargo package that owns it.
@@ -323,6 +403,88 @@ mod tests {
             propose("o/r", &["Cargo.toml".into()], Some("channel = \"1.92\"")).expect("rust");
         assert_eq!(spec.toolchain_image, "rust:1.92-trixie");
         assert!(propose("o/r", &["package.json".into()], None).is_none());
+    }
+
+    #[test]
+    fn proposes_python_for_python_repos() {
+        for manifest in [
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "requirements.txt",
+        ] {
+            let spec = propose("o/r", &[manifest.into()], None).expect("python");
+            assert_eq!(spec.language, Language::Python);
+            assert_eq!(spec.toolchain_image, DEFAULT_PYTHON_IMAGE);
+            assert_eq!(spec.log_parser, LogParserKind::Pytest);
+            assert_eq!(spec.build_cmd, "python -m compileall -q .");
+            assert_eq!(spec.test_cmd, "python -m pytest -rA {scope}");
+            assert_eq!(
+                spec.test_paths,
+                ["**/test_*.py", "**/*_test.py", "**/tests/**"]
+            );
+        }
+    }
+
+    #[test]
+    fn language_comes_from_the_root_manifests() {
+        assert_eq!(language_of(&["Cargo.toml".into()]), Some(Language::Rust));
+        assert_eq!(
+            language_of(&["pyproject.toml".into()]),
+            Some(Language::Python)
+        );
+        assert_eq!(
+            language_of(&["Cargo.toml".into(), "pyproject.toml".into()]),
+            Some(Language::Rust)
+        );
+        assert_eq!(language_of(&["package.json".into()]), None);
+    }
+
+    #[test]
+    fn python_setup_installs_the_project_and_pytest() {
+        let pyproject = propose(
+            "o/r",
+            &["pyproject.toml".into(), "requirements.txt".into()],
+            None,
+        )
+        .expect("python");
+        assert_eq!(
+            pyproject.setup,
+            [
+                "python -m pip install --upgrade pip",
+                "python -m pip install -r requirements.txt",
+                "python -m pip install -e .",
+                "python -m pip install pytest",
+            ]
+        );
+        // A bare requirements.txt repo is not an installable package.
+        let reqs = propose("o/r", &["requirements.txt".into()], None).expect("python");
+        assert!(!reqs.setup.iter().any(|c| c.contains("-e .")));
+    }
+
+    #[test]
+    fn python_scope_is_the_changed_test_files() {
+        assert_eq!(
+            python_test_scope(&[
+                "tests/test_b.py".into(),
+                "tests/test_a.py".into(),
+                "tests/test_a.py".into(),
+            ])
+            .unwrap(),
+            ["tests/test_a.py", "tests/test_b.py"]
+        );
+        assert_eq!(python_test_scope(&[]), None);
+    }
+
+    #[test]
+    fn a_python_spec_runs_compileall_then_pytest() {
+        let spec = propose("o/r", &["pyproject.toml".into()], None).expect("python");
+        let scope = python_test_scope(&["tests/test_a.py".into()]).unwrap();
+        let script = eval_script(&spec, &scope);
+        let apply = script.find("model.patch").expect("applies model patch");
+        let build = script.find("compileall").expect("builds");
+        let test = script.find("pytest -rA tests/test_a.py").expect("tests");
+        assert!(apply < build && build < test);
     }
 
     #[test]

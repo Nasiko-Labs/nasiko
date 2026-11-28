@@ -18,15 +18,32 @@ use serde::Deserialize;
 /// (first seen first), plus the repository holding that folder. `None` when the transcript names
 /// no folder.
 pub fn from_claude_transcript(content: &str) -> Option<CodingAgentSessionPlace> {
-    let (cwd, mut git_branches) = claude_folder_and_branches(content);
-    let cwd = cwd?;
+    let (cwd, git_branches) = claude_folder_and_branches(content);
+    Some(place_of(cwd?, git_branches))
+}
+
+/// The session's place from the folder it ran in: the repository holding it and its current
+/// branch. For harnesses whose own log records the folder but not the branch (OpenCode).
+pub fn from_cwd(cwd: &str) -> CodingAgentSessionPlace {
+    let branch = current_branch(cwd);
+    place_of(cwd.to_string(), branch.into_iter().collect())
+}
+
+fn place_of(cwd: String, mut git_branches: Vec<String>) -> CodingAgentSessionPlace {
     git_branches.truncate(nasiko_types::CODING_AGENT_PLACE_MAX_BRANCHES);
-    Some(CodingAgentSessionPlace {
+    CodingAgentSessionPlace {
         repo: repo_of(&cwd),
         git_branch: git_branches.first().cloned(),
         git_branches,
         cwd: Some(cwd),
-    })
+    }
+}
+
+/// The branch `cwd` is on now, when it is a git worktree. `None` when the folder is gone, is not
+/// a repository, or is on a detached HEAD.
+fn current_branch(cwd: &str) -> Option<String> {
+    let branch = git_in(Path::new(cwd), &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    (branch != "HEAD").then_some(branch)
 }
 
 #[derive(Deserialize)]
@@ -70,25 +87,27 @@ fn read_repo(cwd: &Path) -> Option<CodingAgentRepo> {
     if !cwd.is_dir() {
         return None;
     }
-    let git = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    let remote = RepoRef::parse(&git(&["remote", "get-url", "origin"])?)?;
+    let remote = RepoRef::parse(&git_in(cwd, &["remote", "get-url", "origin"])?)?;
     Some(CodingAgentRepo {
         host: remote.host,
         owner: remote.owner,
         name: remote.name,
-        root: git(&["rev-parse", "--show-toplevel"]),
+        root: git_in(cwd, &["rev-parse", "--show-toplevel"]),
     })
+}
+
+/// Runs `git -C cwd` and returns its trimmed stdout; `None` when it fails or prints nothing.
+fn git_in(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]
@@ -143,5 +162,42 @@ mod tests {
         let root = std::fs::canonicalize(repo.root.expect("root")).expect("exists");
         assert_eq!(root, std::fs::canonicalize(dir.path()).expect("exists"));
         assert!(read_repo(Path::new("/definitely/not/here")).is_none());
+    }
+
+    #[test]
+    fn the_place_from_a_folder_names_its_repository_and_branch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .expect("git runs")
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["remote", "add", "origin", "git@github.com:Acme/widgets.git"]);
+        run(&[
+            "-c",
+            "user.name=eval",
+            "-c",
+            "user.email=eval@local",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ]);
+        run(&["checkout", "-q", "-b", "feat/x"]);
+
+        let place = from_cwd(&dir.path().to_string_lossy());
+
+        assert_eq!(place.git_branch.as_deref(), Some("feat/x"));
+        assert_eq!(place.git_branches, vec!["feat/x".to_string()]);
+        let repo = place.repo.expect("a repo");
+        assert_eq!(
+            (repo.host.as_str(), repo.owner.as_str(), repo.name.as_str()),
+            ("github.com", "Acme", "widgets")
+        );
     }
 }
