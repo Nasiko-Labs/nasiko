@@ -42,6 +42,9 @@ const GO_ENV: &str = "ENV GOTOOLCHAIN=local GOFLAGS=-p=2\n";
 const PY_ENV: &str = "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONHASHSEED=0 \
                       PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1\n";
 
+/// Node images: CI-mode tooling, and no git hooks installed by `prepare` scripts.
+const TS_ENV: &str = "ENV CI=true HUSKY=0\n";
+
 /// Compile jobs for the warm build: it runs on a shared image builder with little memory, where
 /// a large workspace at full parallelism runs out of it. Test runs keep their own CPUs.
 const WARM_BUILD_JOBS: u32 = 2;
@@ -50,13 +53,24 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
     let mut packages = vec!["git", "ca-certificates", "curl", "ripgrep"];
     packages.extend(spec.system_packages.iter().map(String::as_str));
     let lang_env = language_env(spec);
+    // A Node toolchain image already has Node; copying Node 22 over it would change the repo's version.
+    let (node_copy, npm_link) = if matches!(spec.language, spec::Language::TypeScript) {
+        (String::new(), "")
+    } else {
+        (
+            format!(
+                "COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
+                 COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n"
+            ),
+            "ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && ",
+        )
+    };
     format!(
         "FROM {toolchain}\n\
          RUN apt-get update \\\n    && apt-get install -y --no-install-recommends {packages} \\\n    && rm -rf /var/lib/apt/lists/*\n\
          # Node and opencode, as in the platform's OpenCode harness image.\n\
-         COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
-         COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
-         RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n\
+         {node_copy}\
+         RUN {npm_link}npm install -g opencode-ai@{version} && npm cache clean --force\n\
          ENV OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 \\\n    OPENCODE_DISABLE_DEFAULT_PLUGINS=1 OPENCODE_DISABLE_LSP_DOWNLOAD=1 \\\n    OPENCODE_DISABLE_PROJECT_CONFIG=1\n\
          {lang_env}",
         toolchain = spec.toolchain_image,
@@ -135,7 +149,7 @@ fn language_env(spec: &EnvSpec) -> &'static str {
         spec::Language::Rust => CARGO_LEAN_ENV,
         spec::Language::Go => GO_ENV,
         spec::Language::Python => PY_ENV,
-        spec::Language::TypeScript => "",
+        spec::Language::TypeScript => TS_ENV,
     }
 }
 
@@ -245,6 +259,34 @@ mod tests {
         let task = task_dockerfile("env:x", &spec, &["tests".into()]);
         assert!(task.contains("RUN git add -A && git -c user.name=eval"));
         assert!(task.contains("--collect-only"));
+    }
+
+    fn node_spec() -> EnvSpec {
+        let f = files("package.json", r#"{"devDependencies":{"vitest":"2"},"engines":{"node":">=20"}}"#);
+        spec::propose("o/r", &["package.json".into(), "pnpm-lock.yaml".into()], &f).unwrap()
+    }
+
+    #[test]
+    fn node_images_keep_the_repos_node_and_install_the_agent_with_its_npm() {
+        let df = env_dockerfile(&node_spec());
+        assert!(df.starts_with("FROM node:20-bookworm\n"));
+        assert!(!df.contains("COPY --from=node:22"));
+        assert!(!df.contains("ln -sf"));
+        assert!(df.contains("npm install -g opencode-ai@"));
+        assert!(df.contains("ENV CI=true HUSKY=0"));
+    }
+
+    #[test]
+    fn go_images_still_copy_node_for_the_agent() {
+        let go = spec::propose("o/r", &["go.mod".into()], &Default::default()).unwrap();
+        assert!(env_dockerfile(&go).contains("COPY --from=node:22-bookworm-slim"));
+    }
+
+    #[test]
+    fn the_node_task_image_excludes_node_modules_before_installing() {
+        let df = task_dockerfile("env:tag", &node_spec(), &[]);
+        let exclude = df.find("RUN echo node_modules >> .git/info/exclude").unwrap();
+        assert!(exclude < df.find("RUN corepack enable && pnpm install").unwrap());
     }
 
     #[test]
