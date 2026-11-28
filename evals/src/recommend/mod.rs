@@ -8,7 +8,10 @@ mod predict;
 #[cfg(test)]
 mod test_support;
 
-pub use cascade::{EscalationSignal, ProductionView, escalation_signal};
+pub use cascade::{
+    CascadeResult, CascadeStep, EscalationSignal, ProductionView, cascade_step, escalation_signal,
+    simulate_cascade,
+};
 pub use features::{Features, Request, WorkType, features};
 pub use history::{FirstAttempt, ModelOutcome, PastTask, history};
 pub use predict::{
