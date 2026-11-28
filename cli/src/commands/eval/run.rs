@@ -1057,13 +1057,7 @@ pub fn grade_patch(
         fs::write(grade_dir.join(integrity::NONCE_FILE), &canary.nonce)?;
     }
     let outcome = containers.run_to_end(&JobSpec {
-        name: format!(
-            "nasiko-eval-grade-{}",
-            sanitize(&format!("{label}-{}", dir.display()))
-        )
-        .chars()
-        .take(120)
-        .collect(),
+        name: grade_job_name(label, dir),
         image: task.image.clone(),
         cmd: vec!["bash".into(), "/eval/run.sh".into()],
         network: Network::None,
@@ -1085,6 +1079,23 @@ pub fn grade_patch(
         outcome.exit_code
     };
     Ok((exit, log))
+}
+
+/// Longest container name the grading job gets.
+const MAX_JOB_NAME: usize = 120;
+
+/// A grading container's name, unique per attempt folder: when the label and path are too long
+/// it keeps their end (the setup, task and attempt), not their start, so two attempts never
+/// share a name and read each other's logs.
+fn grade_job_name(label: &str, dir: &Path) -> String {
+    const PREFIX: &str = "nasiko-eval-grade-";
+    let full = sanitize(&format!("{label}-{}", dir.display()));
+    let keep = MAX_JOB_NAME - PREFIX.len();
+    let tail: String = full
+        .chars()
+        .skip(full.chars().count().saturating_sub(keep))
+        .collect();
+    format!("{PREFIX}{}", tail.trim_start_matches(['-', '.', '_']))
 }
 
 fn outcome_word(g: &Grade) -> String {
@@ -1563,6 +1574,19 @@ pub(crate) mod tests {
         let setup = file.record.setup.expect("setup");
         assert_eq!(setup.failed_phase, Some(setup::Phase::Plan));
         assert_eq!(setup.phases.len(), 1);
+    }
+
+    #[test]
+    fn grade_job_names_differ_per_attempt_however_long_the_path() {
+        let base = "/Users/someone/.nasiko/eval/runs/20261128T121520-bb79f8/attempts/nasiko__1efd2cac/sonnet-effort-low-temperature-0.2";
+        let one = grade_job_name("20261128T121520-bb79f8", Path::new(&format!("{base}/1")));
+        let two = grade_job_name("20261128T121520-bb79f8", Path::new(&format!("{base}/2")));
+        assert_ne!(one, two);
+        assert!(one.len() <= MAX_JOB_NAME && two.len() <= MAX_JOB_NAME);
+        assert!(
+            one.starts_with("nasiko-eval-grade-") && one.ends_with("-1"),
+            "{one}"
+        );
     }
 
     #[test]
