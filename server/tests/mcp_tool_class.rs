@@ -184,14 +184,12 @@ async fn only_a_superuser_sets_trust_or_a_class() {
     server.cleanup().await;
 }
 
-/// A harness session's sandbox token names its session, so the gateway can hold its calls to the
-/// session's mode; a call made with it after the session was deleted must not run with no mode at
-/// all.
-#[tokio::test]
-#[serial]
-async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
-    const SECRET: &str = "mcp-tool-class-session-secret";
-    let server = common::TestServer::start_with(|c| c.agent_jwt_secret = SECRET.into()).await;
+const SESSION_SECRET: &str = "mcp-tool-class-session-secret";
+
+/// A server that mints sandbox tokens, its admin, and the admin's own opencode harness agent.
+async fn harness_world() -> (common::TestServer, Uuid, Uuid) {
+    let server =
+        common::TestServer::start_with(|c| c.agent_jwt_secret = SESSION_SECRET.into()).await;
     let admin: Uuid = init_admin(&server).await.parse().unwrap();
     let opencode = nasiko_server::sessions::HarnessCatalog::new(server.db.clone())
         .get("opencode")
@@ -206,47 +204,66 @@ async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
     )
     .await
     .unwrap();
+    (server, admin, agent)
+}
 
-    let list = |session_id: &'static str| {
-        let server = &server;
-        async move {
-            let (flow, _) = common::open_flow(&server.db, admin, agent).await;
-            sqlx::query("UPDATE flows SET session_id = $1 WHERE flow_id = $2")
-                .bind(session_id)
-                .bind(&flow)
-                .execute(&server.db)
-                .await
-                .unwrap();
-            // The sandbox token, the credential a harness's MCP client carries on every turn.
-            let token = nasiko_server::sessions::identity::mint_sandbox_token(
-                &server.state.config,
-                agent,
-                admin,
-                session_id,
-                &flow,
-            )
-            .unwrap()
-            .token;
-            server
-                .client
-                .post(server.url("/api/mcp"))
-                .bearer_auth(token)
-                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
-                .send()
-                .await
-                .unwrap()
-                .status()
-        }
-    };
+/// `tools/list` on the gateway with the sandbox token of `session_id`, the credential a harness's
+/// MCP client carries on every turn.
+async fn list_as_session(
+    server: &common::TestServer,
+    admin: Uuid,
+    agent: Uuid,
+    session_id: &str,
+) -> reqwest::StatusCode {
+    let (flow, _) = common::open_flow(&server.db, admin, agent).await;
+    sqlx::query("UPDATE flows SET session_id = $1 WHERE flow_id = $2")
+        .bind(session_id)
+        .bind(&flow)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let token = nasiko_server::sessions::identity::mint_sandbox_token(
+        &server.state.config,
+        agent,
+        admin,
+        session_id,
+        &flow,
+    )
+    .unwrap()
+    .token;
+    server
+        .client
+        .post(server.url("/api/mcp"))
+        .bearer_auth(token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// A harness session's sandbox token names its session, so the gateway can hold its calls to the
+/// session's mode; a call made with it after the session was deleted must not run with no mode at
+/// all.
+#[tokio::test]
+#[serial]
+async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
+    let (server, admin, agent) = harness_world().await;
 
     // A live session: its mode is read and the call goes ahead.
     nasiko_server::sessions::SessionStore::new(server.db.clone())
         .find_or_create_for_harness(agent, admin, "ses-live")
         .await
         .unwrap();
-    assert_eq!(list("ses-live").await, 200);
+    assert_eq!(
+        list_as_session(&server, admin, agent, "ses-live").await,
+        200
+    );
     // The same agent's token for a session that no longer exists: refused.
-    assert_eq!(list("ses-deleted").await, 403);
+    assert_eq!(
+        list_as_session(&server, admin, agent, "ses-deleted").await,
+        403
+    );
 
     // The session still exists but its harness agent was deleted: its mode cannot be worked out,
     // so the call is refused rather than run with no mode.
@@ -255,6 +272,62 @@ async fn a_harness_token_whose_session_is_gone_is_refused_not_run_unheld() {
         .execute(&server.db)
         .await
         .unwrap();
-    assert_eq!(list("ses-live").await, 403);
+    assert_eq!(
+        list_as_session(&server, admin, agent, "ses-live").await,
+        403
+    );
+    server.cleanup().await;
+}
+
+/// The gateway holds a harness session's MCP calls to the mode its turn recorded, the same mode
+/// the turn's own tools run in, instead of working the pick out again at every call; only a
+/// session no turn has recorded a mode for has its pick worked out.
+#[tokio::test]
+#[serial]
+async fn the_gateway_holds_a_session_to_the_mode_its_turn_recorded() {
+    let (server, admin, agent) = harness_world().await;
+    nasiko_server::sessions::SessionStore::new(server.db.clone())
+        .find_or_create_for_harness(agent, admin, "ses-turn")
+        .await
+        .unwrap();
+    let record = |mode: Option<&'static str>| {
+        let db = server.db.clone();
+        async move {
+            sqlx::query(
+                "UPDATE chat_sessions SET turn_mode = $2, turn_mode_at = now() \
+                 WHERE session_id = $1",
+            )
+            .bind("ses-turn")
+            .bind(mode)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+
+    // An agent row whose harness is unset: the pick can no longer be worked out from it.
+    sqlx::query("UPDATE agents SET harness_id = NULL WHERE id = $1")
+        .bind(agent)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    // No turn has recorded a mode, so the gateway works the pick out, cannot, and refuses.
+    assert_eq!(
+        list_as_session(&server, admin, agent, "ses-turn").await,
+        403
+    );
+
+    // A turn recorded the mode it runs in: the gateway holds the call to it, without the pick.
+    record(Some("plan")).await;
+    assert_eq!(
+        list_as_session(&server, admin, agent, "ses-turn").await,
+        200
+    );
+    // A turn recorded that it holds the session to no mode: the same.
+    record(None).await;
+    assert_eq!(
+        list_as_session(&server, admin, agent, "ses-turn").await,
+        200
+    );
     server.cleanup().await;
 }

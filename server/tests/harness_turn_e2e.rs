@@ -2659,6 +2659,108 @@ async fn a_sandbox_made_before_the_mode_is_recreated_so_the_agent_is_forced_to_a
     w.server.cleanup().await;
 }
 
+/// `chat_sessions.turn_mode`: whether a turn recorded a mode, and which (`None`: held to none).
+async fn recorded_turn_mode(server: &common::TestServer, sid: &str) -> (bool, Option<String>) {
+    settled_session(&server.db, sid).await;
+    sqlx::query_as(
+        "SELECT turn_mode_at IS NOT NULL, turn_mode FROM chat_sessions WHERE session_id = $1",
+    )
+    .bind(sid)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+/// Each turn records the mode it runs in, which the MCP gateway holds the turn's MCP calls to: a
+/// pick made between turns (or during one) is recorded only when the next turn starts.
+#[tokio::test]
+#[serial]
+async fn each_turn_records_the_mode_it_runs_in_for_the_mcp_gateway() {
+    let w = world().await;
+    let (_dir, script) = modes_agent();
+    let (_key, sid) = session_in_mode(&w, w.alice, &script, None).await;
+
+    // Never picked: the turn holds the session to no mode, and says so.
+    completed_text(turn_over_proxy(&w.server, w.alice_agent, (w.alice, "alice"), &sid).await).await;
+    assert_eq!(recorded_turn_mode(&w.server, &sid).await, (true, None));
+
+    pick_mode(&w.server, &sid, "plan").await;
+    completed_text(turn_over_proxy(&w.server, w.alice_agent, (w.alice, "alice"), &sid).await).await;
+    assert_eq!(
+        recorded_turn_mode(&w.server, &sid).await,
+        (true, Some("plan".into()))
+    );
+
+    // A new pick is not the turn's mode until a turn starts on it.
+    pick_mode(&w.server, &sid, "auto_edit").await;
+    assert_eq!(
+        recorded_turn_mode(&w.server, &sid).await,
+        (true, Some("plan".into()))
+    );
+    completed_text(turn_over_proxy(&w.server, w.alice_agent, (w.alice, "alice"), &sid).await).await;
+    assert_eq!(
+        recorded_turn_mode(&w.server, &sid).await,
+        (true, Some("auto_edit".into()))
+    );
+    w.server.cleanup().await;
+}
+
+/// On a shim configured over the handshake (the harness-agent provider's), the same change keeps
+/// the sandbox: the configure step sends the posture's env and restarts only the harness on it.
+#[tokio::test]
+#[serial]
+async fn a_handshake_shim_takes_the_ask_posture_by_restarting_only_the_harness() {
+    let env_dump = std::env::temp_dir().join(format!("harness-env-{}", Uuid::new_v4()));
+    let (_dir, script) = modes_agent();
+    let _stub = StubHarness::install(&format!("env > {}\n{script}", env_dump.display()));
+    let w = world().await;
+    let context_id = Uuid::new_v4();
+    let key = SandboxKey::Session {
+        session_id: context_id,
+    };
+    let sid = context_id.to_string();
+    let shim = start_handshake_shim().await;
+    w.server
+        .sandbox
+        .set_transport_url(&key, format!("ws://{shim}/acp"));
+    nasiko_server::sessions::SessionStore::new(w.server.db.clone())
+        .find_or_create_for_harness(w.alice_agent, w.alice, &sid)
+        .await
+        .unwrap()
+        .expect("a fresh contextId is the caller's own");
+
+    // The first turn runs the legacy way: the harness is not forced to ask.
+    completed_text(turn_over_proxy(&w.server, w.alice_agent, (w.alice, "alice"), &sid).await).await;
+    assert!(!ask_posture(&w.server, &sid).await);
+    let first = child_generation(shim, &key).await;
+    let child_env = std::fs::read_to_string(&env_dump).expect("the stub harness dumped its env");
+    assert!(!child_env.contains(r#""permission""#), "{child_env}");
+
+    // The user picks plan: the next turn brings the harness up forced to ask, on the same sandbox.
+    pick_mode(&w.server, &sid, "plan").await;
+    completed_text(turn_over_proxy(&w.server, w.alice_agent, (w.alice, "alice"), &sid).await).await;
+    assert!(ask_posture(&w.server, &sid).await);
+    assert_eq!(
+        w.server.sandbox.creations(&key),
+        1,
+        "the sandbox was neither stopped nor rebuilt"
+    );
+    assert_eq!(
+        child_generation(shim, &key).await,
+        first + 1,
+        "the harness alone was restarted"
+    );
+    let child_env =
+        std::fs::read_to_string(&env_dump).expect("the restarted harness dumped its env");
+    assert!(child_env.contains(r#""permission""#), "{child_env}");
+
+    // A further turn in a managed mode finds the posture in place and restarts nothing.
+    completed_text(turn_over_proxy(&w.server, w.alice_agent, (w.alice, "alice"), &sid).await).await;
+    assert_eq!(child_generation(shim, &key).await, first + 1);
+    let _ = std::fs::remove_file(&env_dump);
+    w.server.cleanup().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Approval enforcement per harness. Each world runs on that harness's own catalog entry (its
 // posture, its mode map, the client methods it is offered), and the fake agent sends the exact
@@ -3130,6 +3232,15 @@ async fn client_methods_session(
     w: &World,
     mode: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    let (dir, workspace, sid, _shim) = client_methods_shim(w, mode).await;
+    (dir, workspace, sid)
+}
+
+/// As [`client_methods_session`], with the shim's address too.
+async fn client_methods_shim(
+    w: &World,
+    mode: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, String, SocketAddr) {
     let dir = std::env::temp_dir().join(format!("harness-r5-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
     let workspace = dir.join("workspace");
@@ -3155,7 +3266,7 @@ async fn client_methods_session(
         .unwrap()
         .expect("a fresh contextId is the caller's own");
     pick_mode(&w.server, &sid, mode).await;
-    (dir, workspace, sid)
+    (dir, workspace, sid, shim)
 }
 
 fn step(dir: &std::path::Path, n: usize, lines: &[Value]) {
@@ -3254,6 +3365,51 @@ async fn r5_a_command_through_the_terminal_methods_fills_a_terminal_block_with_o
     assert!(text.contains(r#""type":"terminal""#), "{text}");
     assert!(text.contains("proof-of-run"), "{text}");
     assert!(text.contains(r#""exit_code":3"#), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+    w.server.cleanup().await;
+}
+
+/// A terminal the agent opens and never releases is released when the turn ends, stopping the
+/// command still running in it: left open, it would count against the shim's terminal limit for
+/// every later turn of the session.
+#[tokio::test]
+#[serial]
+async fn a_terminal_the_agent_leaves_open_is_released_when_the_turn_ends() {
+    let w = world_on("claude-code", |_| {}).await;
+    let (dir, _workspace, sid, shim) = client_methods_shim(&w, "auto").await;
+    // The agent starts a command that outlives the turn, then ends its prompt without a release.
+    step(
+        &dir,
+        1,
+        &[
+            json!({ "jsonrpc": "2.0", "id": "s-1", "method": "terminal/create",
+                  "params": { "sessionId": "sh-session", "command": "sleep 60" } }),
+        ],
+    );
+
+    let resp = turn_over_proxy(&w.server, w.alice_agent, (w.alice, "alice"), &sid).await;
+    completed_text(resp).await;
+    settled_session(&w.server.db, &sid).await;
+
+    let terminal = recorded(&dir, 1)["result"]["terminalId"]
+        .as_str()
+        .expect("the terminal was created")
+        .to_owned();
+    let key = SandboxKey::Session {
+        session_id: sid.parse().unwrap(),
+    };
+    let status = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{shim}/control/terminal/output"))
+        .bearer_auth(shim_token(SECRET, &key).unwrap())
+        .json(&json!({ "terminal_id": terminal }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 404, "the shim no longer holds the terminal");
     let _ = std::fs::remove_dir_all(&dir);
     w.server.cleanup().await;
 }

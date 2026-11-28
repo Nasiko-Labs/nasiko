@@ -479,11 +479,14 @@ Content-Type: application/json
 
 The pick is stored and takes effect at the session's next turn; a turn already running keeps the
 mode it started in. Picking never touches the session's lease, so it is allowed at any time.
-The one exception is the session's MCP tool calls: the MCP gateway reads the mode at every call,
-so a pick holds them at once, mid-turn included. A pick can never go above the agent's cap, so
-this never lets a tool past what the session may be picked into. When the gateway cannot work out
-a harness session's mode (its session, harness agent or harness is gone, or the database cannot be
-read) it refuses the call rather than run it with no mode.
+This holds for the session's MCP tool calls too: each turn records the mode it runs in
+(`chat_sessions.turn_mode`, migration `0122_session_turn_mode.sql`) after taking its lease, and the
+MCP gateway holds the agent's MCP calls to that recorded mode, so the agent's own tools and its MCP
+tools are always held to the same mode, and a pick reaches both at the next turn. A session no turn
+has recorded a mode for yet (one from before the record existed) is held to what its pick resolves
+to. When the gateway cannot work out a harness session's mode (its session or harness agent is
+gone, the agent was deleted, or the database cannot be read) it refuses the call rather than run it
+with no mode.
 `mode` is one of the four names, or `agent:<id>` (below).
 
 ```http
@@ -542,12 +545,24 @@ together:
 
 1. *The agent is forced to ask.* A session held to a mode below `auto` (or by HITL) has its
    sandbox created with the agent in its ask-everything posture (the profile's OpenCode
-   `permission` rules, Codex's approval flags, Claude Code's default). The posture does not depend on
-   the mode, so switching modes never restarts the harness. Opening a session starts its sandbox,
-   so a session opened with `mode` (`POST /api/sessions`) has the posture from the outset; a sandbox
-   made before the session needed it (a mode picked after opening, say) is stopped and created again
-   on the first turn that needs it; its files stay (`chat_sessions.ask_posture` records which
-   sandboxes have it).
+   `permission` rules, Codex's approval flags, Claude Code's default). The posture is the same for
+   every mode below `auto`, so switching between them (`ask` to `auto_edit`, say) never restarts the
+   harness. Opening a session starts its sandbox, so a session opened with `mode`
+   (`POST /api/sessions`) has the posture from the outset. A sandbox made before the session needed
+   it (an unpicked session, or one in `auto`, that is then held below `auto`) gets it on the first
+   turn that needs it, without losing its files (`chat_sessions.ask_posture` records which sandboxes
+   have it):
+   - a running shim configured over the handshake (the `harness-agent` provider) is sent the
+     posture's settings and restarts only the harness on them; the sandbox stays up;
+   - a stopped sandbox on a provider that applies a new env on resume (`pod`, `harness-agent`) is
+     resumed on them;
+   - anything else (a Docker container, a running bare pod, a shim whose mode cannot be read) is
+     stopped and created again with them.
+
+   Leaving the posture (back to `auto`) stops nothing: a handshake shim restarts the harness without
+   it at the next turn, a stopped sandbox resumes without it where the provider applies a new env,
+   and anywhere else the agent keeps asking until its sandbox is next created, while the gate allows
+   whatever `auto` allows.
 2. *Nasiko's gate decides.* Each permission request the agent sends is answered by the table above.
 3. *The agent is put in its own matching mode*, so it behaves accordingly (Claude's plan mode, say).
    This is done at the start of every turn and is checked: below `auto`, a switch that fails (or an

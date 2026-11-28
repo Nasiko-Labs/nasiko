@@ -13,8 +13,10 @@
 //! tool call that embeds the terminal; the decision that let a write or a command through goes on
 //! that tool call too, as `authorization` with `enforced: true`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nasiko_acp_client::sdk::Error;
@@ -64,6 +66,59 @@ struct Judged {
     authorization: Authorization,
 }
 
+/// How long a turn's end may spend releasing the terminals its agent left open: the sandbox's
+/// terminal limit is per sandbox, so a turn that leaves them open eventually stops every later
+/// turn of the session from running a command.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The terminals a turn's agent has opened and not released. Shared by the turn's client methods,
+/// which record them, and its driver, which releases what is left when the turn ends: nothing
+/// answers the agent's requests after that, so no one else would.
+#[derive(Clone, Default)]
+pub struct TurnTerminals(Arc<Mutex<HashSet<String>>>);
+
+impl TurnTerminals {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn opened(&self, id: &str) {
+        self.lock().insert(id.to_owned());
+    }
+
+    fn released(&self, id: &str) {
+        self.lock().remove(id);
+    }
+
+    /// Release every terminal still open through `commands`, stopping any command still running,
+    /// within [`RELEASE_TIMEOUT`]. Best effort: the turn is over either way. Returns how many were
+    /// released.
+    pub async fn release_all(&self, commands: &dyn SessionCommands) -> usize {
+        let open: Vec<String> = self.lock().drain().collect();
+        if open.is_empty() {
+            return 0;
+        }
+        let releases = open.iter().map(|id| commands.release_terminal(id));
+        match tokio::time::timeout(RELEASE_TIMEOUT, futures::future::join_all(releases)).await {
+            Ok(results) => {
+                for (id, result) in open.iter().zip(&results) {
+                    if let Err(e) = result {
+                        tracing::warn!(terminal_id = %id, error = %e, "could not release a terminal the turn left open");
+                    }
+                }
+                results.iter().filter(|r| r.is_ok()).count()
+            }
+            Err(_) => {
+                tracing::warn!(
+                    open = open.len(),
+                    "releasing the terminals the turn left open timed out"
+                );
+                0
+            }
+        }
+    }
+}
+
 /// Answers an agent's file and terminal requests in its session's sandbox, held to the session's
 /// mode when there is one.
 pub struct NasikoClientMethods {
@@ -72,6 +127,8 @@ pub struct NasikoClientMethods {
     /// The session's mode; `None` for a session that picked none, which is not held to one.
     gate: Option<GateSpec>,
     events: mpsc::UnboundedSender<CodingTurnEvent>,
+    /// The terminals opened and not yet released, for the turn to release when it ends.
+    terminals: TurnTerminals,
 }
 
 impl NasikoClientMethods {
@@ -86,7 +143,15 @@ impl NasikoClientMethods {
             commands,
             gate,
             events,
+            terminals: TurnTerminals::default(),
         }
+    }
+
+    /// Record the terminals the agent opens in `terminals`, which the turn releases when it ends.
+    #[must_use]
+    pub fn with_terminals(mut self, terminals: TurnTerminals) -> Self {
+        self.terminals = terminals;
+        self
     }
 
     /// The mode's answer for `action` on `paths`, and the authorization to show for it; `None`
@@ -264,6 +329,7 @@ impl ClientMethods for NasikoClientMethods {
             output_byte_limit: req.output_byte_limit,
         };
         let terminal_id = self.commands.create_terminal(&spec).await.map_err(failed)?;
+        self.terminals.opened(&terminal_id);
         let mut block = TerminalBlock::new(terminal_id.clone());
         block.command = Some(command_line(&spec.command, &spec.args));
         block.cwd.clone_from(&spec.cwd);
@@ -315,6 +381,7 @@ impl ClientMethods for NasikoClientMethods {
         // What it wrote last is kept on the block before the sandbox forgets the terminal.
         let _ = self.output(id).await;
         self.commands.release_terminal(id).await.map_err(failed)?;
+        self.terminals.released(id);
         Ok(ReleaseTerminalResponse::new())
     }
 }
@@ -363,6 +430,7 @@ mod tests {
     struct Sandbox {
         written: Mutex<Vec<(String, String)>>,
         started: Mutex<Vec<TerminalSpec>>,
+        released: Mutex<Vec<String>>,
     }
 
     impl SessionFiles for Sandbox {
@@ -395,8 +463,10 @@ mod tests {
             &'a self,
             spec: &'a TerminalSpec,
         ) -> BoxFuture<'a, Result<String, String>> {
-            self.started.lock().unwrap().push(spec.clone());
-            Box::pin(async { Ok("term_1".to_owned()) })
+            let mut started = self.started.lock().unwrap();
+            started.push(spec.clone());
+            let id = format!("term_{}", started.len());
+            Box::pin(async move { Ok(id) })
         }
         fn terminal_output<'a>(
             &'a self,
@@ -428,9 +498,48 @@ mod tests {
         fn kill_terminal<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        fn release_terminal<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        fn release_terminal<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            self.released.lock().unwrap().push(id.to_owned());
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// The terminals the agent leaves open are released when the turn ends; one it released
+    /// itself is not released again.
+    #[tokio::test]
+    async fn a_turn_releases_the_terminals_its_agent_left_open() {
+        let (m, sandbox, _rx) = methods(None);
+        let terminals = TurnTerminals::default();
+        let m = m.with_terminals(terminals.clone());
+        for _ in 0..3 {
+            m.create_terminal(cargo_test()).await.unwrap();
+        }
+        m.release_terminal(ReleaseTerminalRequest::new(
+            SessionId::new("s"),
+            TerminalId::new("term_2"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(*sandbox.released.lock().unwrap(), ["term_2"]);
+
+        // The turn ends: the two still open are released, each once.
+        assert_eq!(terminals.release_all(sandbox.as_ref()).await, 2);
+        let mut released = sandbox.released.lock().unwrap().clone();
+        released.sort();
+        assert_eq!(released, ["term_1", "term_2", "term_3"]);
+        // Nothing is left to release a second time.
+        assert_eq!(terminals.release_all(sandbox.as_ref()).await, 0);
+    }
+
+    /// A command the mode refused never started, so there is nothing to release for it.
+    #[tokio::test]
+    async fn a_refused_command_leaves_no_terminal_to_release() {
+        let (m, sandbox, _rx) = methods(Some(SessionMode::Plan));
+        let terminals = TurnTerminals::default();
+        let m = m.with_terminals(terminals.clone());
+        m.create_terminal(cargo_test()).await.unwrap_err();
+        assert_eq!(terminals.release_all(sandbox.as_ref()).await, 0);
+        assert!(sandbox.released.lock().unwrap().is_empty());
     }
 
     fn methods(

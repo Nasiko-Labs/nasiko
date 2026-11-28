@@ -826,9 +826,11 @@ the post-build sync of an uploaded server); a tool with no catalog row is `destr
 
 A call made with a harness session's sandbox token (the ACP MCP header, the same on every turn of the
 session) names its chat session; the server resolves the
-session's enforced mode (`sessions::routes::enforced_mode`; a session that picked none is not held
-to one; an unreadable mode, or a harness agent's token whose session was deleted, fails the request
-closed with `403`) and passes it to `handle_request`, which loads the classes of the agent's enabled
+session's enforced mode (`sessions::routes::enforced_mode`: the mode the session's current or last
+turn runs in, as the turn recorded it in `chat_sessions.turn_mode`, so a pick made mid-turn holds MCP
+calls from the next turn, like the agent's own tools; a session that picked none is not held to one;
+an unreadable mode, a deleted harness agent, or a harness agent's token whose session was deleted,
+fails the request closed with `403`) and passes it to `handle_request`, which loads the classes of the agent's enabled
 connectors once. `EffectiveAccess::decide` then joins
 `decide(mode, class)` to the agent's stance, and the stricter wins: in `plan` a `write` or
 `destructive` tool is denied (`-32000` "plan mode does not allow the tool '…'") and hidden from

@@ -21,13 +21,16 @@ use uuid::Uuid;
 
 use super::admission::refuse_session;
 use super::catalog::{Harness, HarnessCatalog};
-use super::model::{ListedSession, SessionFilter, SessionRow, SessionRuntimeState, SessionStore};
+use super::model::{
+    ListedSession, RecordedTurnMode, SessionFilter, SessionRow, SessionRuntimeState, SessionStore,
+};
 use super::modes::{self, ModeContext, ModeError, ViewInputs};
 use super::own_agent;
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
 use crate::auth::Claims;
 use crate::coding::proxy::{AgentTarget, load_agent_target};
 use crate::state::AppState;
+use nasiko_types::session_mode::SessionMode;
 
 const MAX_REPO_LEN: usize = 2048;
 const DEFAULT_LIST_LIMIT: i64 = 50;
@@ -393,30 +396,58 @@ async fn harness_target(
     }
 }
 
-/// The mode a harness session's MCP calls are held to (TECH-2026-019 §6): the session's effective
-/// mode when Nasiko holds the session to one, `None` when it holds it to none or the token's agent
-/// is an exec-based coding agent, which has no modes. Read at every call, so a pick reaches the
-/// session's MCP calls at once (a turn's own permission gate waits for the next turn).
+/// The mode a harness session's MCP calls are held to (TECH-2026-019 §6): the mode the session's
+/// turn runs in, as the turn recorded it after taking its lease, so the agent's MCP calls and its
+/// own tools are held to the same mode and a pick reaches both at the next turn (§10). `None` when
+/// that turn holds the session to no mode, or the token's agent is an exec-based coding agent,
+/// which has no modes. A session no turn has recorded a mode for yet (one older than the record)
+/// is held to the mode its pick resolves to now.
 ///
 /// An error, so the gateway refuses rather than run unheld, whenever a harness session's mode
-/// cannot be worked out: the store cannot be read, the token's agent does not exist, or a harness
-/// agent's session, the agent itself or its harness is gone while its token is still valid.
+/// cannot be worked out: the store cannot be read, the token's agent does not exist or was
+/// deleted, its session is gone, the recorded mode is not one Nasiko knows, or (with nothing
+/// recorded) its harness is gone.
 pub(crate) async fn enforced_mode(
     state: &AppState,
     session_id: &str,
     agent_id: Uuid,
-) -> Result<Option<nasiko_types::session_mode::SessionMode>, String> {
-    match is_harness_agent(&state.db, agent_id)
+) -> Result<Option<SessionMode>, String> {
+    match agent_kind(&state.db, agent_id)
         .await
         .map_err(|e| e.to_string())?
     {
         None => return Err("the session token's agent does not exist".to_owned()),
         // The exec-based coding agents mint session tokens too, with or without a session row;
         // they have no session modes.
-        Some(false) => return Ok(None),
-        Some(true) => {}
+        Some(AgentKind { harness: false, .. }) => return Ok(None),
+        Some(AgentKind { deleted: true, .. }) => {
+            return Err("the session's harness agent was deleted".to_owned());
+        }
+        Some(_) => {}
     }
-    let row = SessionStore::new(state.db.clone())
+    let store = SessionStore::new(state.db.clone());
+    match store
+        .turn_mode(session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the harness session no longer exists")?
+    {
+        RecordedTurnMode::Unheld => Ok(None),
+        RecordedTurnMode::Held(mode) => mode
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("the session's turn mode {mode:?} is unknown")),
+        RecordedTurnMode::NotYet => picked_mode(state, &store, session_id).await,
+    }
+}
+
+/// The mode a session's pick resolves to now, for a session no turn has recorded a mode for.
+async fn picked_mode(
+    state: &AppState,
+    store: &SessionStore,
+    session_id: &str,
+) -> Result<Option<SessionMode>, String> {
+    let row = store
         .get(session_id)
         .await
         .map_err(|e| e.to_string())?
@@ -428,13 +459,22 @@ pub(crate) async fn enforced_mode(
     Ok(resolved.managed.then_some(resolved.effective))
 }
 
-/// Whether `agent_id` is a harness agent, deleted or not: a deleted harness agent's token must
-/// still be held, not taken for an agent with no modes. `None` when there is no such agent.
-async fn is_harness_agent(db: &sqlx::PgPool, agent_id: Uuid) -> sqlx::Result<Option<bool>> {
-    sqlx::query_scalar("SELECT workload_kind = 'harness' FROM agents WHERE id = $1")
-        .bind(agent_id)
-        .fetch_optional(db)
-        .await
+/// What [`enforced_mode`] needs to know of a session token's agent.
+struct AgentKind {
+    harness: bool,
+    deleted: bool,
+}
+
+/// Whether `agent_id` is a harness agent and whether it was deleted: a deleted harness agent's
+/// token must be refused, not taken for an agent with no modes. `None` when there is no such agent.
+async fn agent_kind(db: &sqlx::PgPool, agent_id: Uuid) -> sqlx::Result<Option<AgentKind>> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT workload_kind = 'harness', deleted_at IS NOT NULL FROM agents WHERE id = $1",
+    )
+    .bind(agent_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(harness, deleted)| AgentKind { harness, deleted }))
 }
 
 /// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko
