@@ -94,7 +94,7 @@ pub fn from_payloads(
     edits.sort_by_key(|e: &FileEdit| e.at);
     Ok(SessionRecord {
         session_id: place.source_session_id.clone(),
-        source: SessionSource::ClaudeCode,
+        source: detect_source(payloads),
         cwd: place.cwd.clone().unwrap_or_default(),
         git_branch: place.git_branch.clone().filter(|b| !b.is_empty()),
         git_branches: super::branches_in_order(place.git_branches.iter().cloned()),
@@ -104,6 +104,18 @@ pub fn from_payloads(
         edits,
         usage,
     })
+}
+
+fn detect_source(payloads: &[Value]) -> SessionSource {
+    payloads
+        .iter()
+        .find_map(|p| p.pointer("/source/agent_name").and_then(Value::as_str))
+        .map(|name| match name {
+            "opencode" => SessionSource::OpenCode,
+            "codex" => SessionSource::Codex,
+            _ => SessionSource::ClaudeCode,
+        })
+        .unwrap_or(SessionSource::ClaudeCode)
 }
 
 /// Whether a turn payload carries content (prompts and tool arguments), i.e. it was synced
@@ -116,26 +128,61 @@ fn file_edits(tool: &ToolCall, turn_start: DateTime<Utc>) -> Vec<FileEdit> {
     let Some(args) = tool.arguments.as_ref() else {
         return Vec::new();
     };
-    let Some(path) = args.get("file_path").and_then(Value::as_str) else {
+    let at = tool.started_at.unwrap_or(turn_start);
+    if matches!(tool.name.as_str(), "patch" | "apply_patch") {
+        let patch_text = args
+            .get("patchText")
+            .or_else(|| args.get("patch"))
+            .or_else(|| args.get("input"))
+            .and_then(Value::as_str);
+        return patch_text
+            .map(|text| parse_patch_edits(text, at))
+            .unwrap_or_default();
+    }
+    let Some(path) = args
+        .get("file_path")
+        .or_else(|| args.get("filePath"))
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+    else {
         return Vec::new();
     };
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let str_field = |v: &Value, a: &str, b: &str| {
+        v.get(a)
+            .or_else(|| v.get(b))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
     let pairs: Vec<(String, String)> = match tool.name.as_str() {
-        "Edit" => vec![(text(args, "old_string"), text(args, "new_string"))],
-        "Write" => vec![(String::new(), text(args, "content"))],
-        "MultiEdit" => args
+        "Edit" | "edit" => vec![(
+            str_field(args, "old_string", "oldString"),
+            str_field(args, "new_string", "newString"),
+        )],
+        "Write" | "write" => vec![(
+            String::new(),
+            args.get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )],
+        "MultiEdit" | "multiedit" | "multi_edit" => args
             .get("edits")
             .and_then(Value::as_array)
             .map(|edits| {
                 edits
                     .iter()
-                    .map(|e| (text(e, "old_string"), text(e, "new_string")))
+                    .map(|e| {
+                        (
+                            str_field(e, "old_string", "oldString"),
+                            str_field(e, "new_string", "newString"),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default(),
         _ => return Vec::new(),
     };
-    let at = tool.started_at.unwrap_or(turn_start);
     pairs
         .into_iter()
         .map(|(old, new)| {
@@ -151,6 +198,55 @@ fn file_edits(tool: &ToolCall, turn_start: DateTime<Utc>) -> Vec<FileEdit> {
             }
         })
         .collect()
+}
+
+fn parse_patch_edits(patch: &str, at: DateTime<Utc>) -> Vec<FileEdit> {
+    let mut edits = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut added_lines: Vec<String> = Vec::new();
+
+    let flush = |edits: &mut Vec<FileEdit>, path: &mut Option<String>, lines: &mut Vec<String>| {
+        if let Some(p) = path.take() {
+            edits.push(FileEdit {
+                at,
+                path: p,
+                added_lines: std::mem::take(lines),
+            });
+        } else {
+            lines.clear();
+        }
+    };
+
+    for line in patch.lines() {
+        if let Some(rest) = line
+            .strip_prefix("*** Update File:")
+            .or_else(|| line.strip_prefix("*** Add File:"))
+        {
+            flush(&mut edits, &mut current_path, &mut added_lines);
+            let path = rest.trim();
+            if !path.is_empty() {
+                current_path = Some(path.to_string());
+            }
+        } else if line.starts_with("*** Delete File:") || line.starts_with("*** End Patch") {
+            flush(&mut edits, &mut current_path, &mut added_lines);
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let raw = rest.trim();
+            if raw != "/dev/null" {
+                let path = raw.strip_prefix("b/").unwrap_or(raw);
+                if !path.is_empty() && current_path.as_deref() != Some(path) {
+                    flush(&mut edits, &mut current_path, &mut added_lines);
+                    current_path = Some(path.to_string());
+                }
+            }
+        } else if current_path.is_some()
+            && let Some(added) = line.strip_prefix('+')
+            && !line.starts_with("+++")
+        {
+            added_lines.push(added.to_string());
+        }
+    }
+    flush(&mut edits, &mut current_path, &mut added_lines);
+    edits
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,5 +400,107 @@ mod tests {
             from_payloads(&SessionPlace::default(), &[]),
             Err(SessionError::NoSessionId)
         );
+    }
+
+    #[test]
+    fn rebuilds_opencode_session_edits_and_source() {
+        let patch = "\
+*** Begin Patch
+*** Update File: /r/src/lib.rs
+@@
+-fn old() {}
++fn updated() {}
+*** Add File: /r/tests/new_test.rs
++fn added_test() {}
+*** End Patch";
+        let payloads = vec![json!({
+            "version": 1,
+            "event_id": "e1",
+            "captured_at": "2026-11-01T10:00:00Z",
+            "capture_policy": "content",
+            "source": {"agent_id": "a", "agent_name": "opencode"},
+            "session": {"id": "s", "source_id": "ses_oc_1"},
+            "turn": {
+                "id": "t1",
+                "prompt": "fix lib and add tests",
+                "started_at": "2026-11-01T10:00:00Z",
+                "ended_at": "2026-11-01T10:02:00Z",
+                "llm_calls": [call("c1", "msg-1", "2026-11-01T10:00:10Z", 5)],
+                "tool_calls": [
+                    {
+                        "id": "tc1", "name": "edit", "kind": "tool", "status": "succeeded",
+                        "association": "exact", "timestamp_quality": "exact",
+                        "started_at": "2026-11-01T10:00:20Z",
+                        "arguments": {"filePath": "/r/src/a.rs", "oldString": "x\ny", "newString": "x\nz"}
+                    },
+                    {
+                        "id": "tc2", "name": "write", "kind": "tool", "status": "succeeded",
+                        "association": "exact", "timestamp_quality": "exact",
+                        "started_at": "2026-11-01T10:00:30Z",
+                        "arguments": {"filePath": "/r/src/b.rs", "content": "pub fn b() {}\n"}
+                    },
+                    {
+                        "id": "tc3", "name": "apply_patch", "kind": "tool", "status": "succeeded",
+                        "association": "exact", "timestamp_quality": "exact",
+                        "started_at": "2026-11-01T10:00:40Z",
+                        "arguments": {"patchText": patch}
+                    }
+                ]
+            }
+        })];
+        let place = SessionPlace {
+            source_session_id: "ses_oc_1".into(),
+            cwd: Some("/r".into()),
+            git_branch: Some("main".into()),
+            git_branches: vec!["main".into()],
+        };
+        let s = from_payloads(&place, &payloads).expect("rebuilds opencode");
+        assert_eq!(s.source, SessionSource::OpenCode);
+        let paths: Vec<_> = s.edits.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/r/src/a.rs",
+                "/r/src/b.rs",
+                "/r/src/lib.rs",
+                "/r/tests/new_test.rs"
+            ]
+        );
+        assert_eq!(s.edits[0].added_lines, vec!["z"]);
+        assert_eq!(s.edits[1].added_lines, vec!["pub fn b() {}"]);
+        assert_eq!(s.edits[2].added_lines, vec!["fn updated() {}"]);
+        assert_eq!(s.edits[3].added_lines, vec!["fn added_test() {}"]);
+    }
+
+    #[test]
+    fn patch_tool_falls_back_to_unified_diff_headers() {
+        let unified = "\
+--- a/src/foo.rs
++++ b/src/foo.rs
+@@ -1 +1,2 @@
+ fn a() {}
++fn b() {}
+";
+        let payloads = vec![turn(
+            "t1",
+            "2026-11-01T10:00:00Z",
+            Some("patch it"),
+            json!([{
+                "id": "p1", "name": "patch", "kind": "tool", "status": "succeeded",
+                "association": "exact", "timestamp_quality": "exact",
+                "arguments": {"patch": unified}
+            }]),
+            json!([]),
+        )];
+        let place = SessionPlace {
+            source_session_id: "s-patch".into(),
+            cwd: Some("/r".into()),
+            ..SessionPlace::default()
+        };
+        let s = from_payloads(&place, &payloads).expect("rebuilds patch");
+        assert_eq!(s.source, SessionSource::ClaudeCode);
+        assert_eq!(s.edits.len(), 1);
+        assert_eq!(s.edits[0].path, "src/foo.rs");
+        assert_eq!(s.edits[0].added_lines, vec!["fn b() {}"]);
     }
 }

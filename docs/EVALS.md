@@ -1,6 +1,6 @@
 # Replay evals
 
-Replay evals turn coding tasks your team already finished with Claude Code into a private,
+Replay evals turn coding tasks your team already finished with Claude Code or OpenCode into a private,
 SWE-bench-Verified-style benchmark, replay them on other models through the opencode agent,
 and report which tasks those models solve just as well and what they cost.
 
@@ -18,7 +18,7 @@ own machine, for repositories that are not on GitHub (see the end of this page).
 
 | Step | What happens |
 |---|---|
-| Sessions | Your Claude Code sessions, synced with chat history (`nasiko integration sync`). Each carries where it ran: its folder, branch and repository (read from local git when syncing; only the host and `owner/name` leave your machine). |
+| Sessions | Your Claude Code and OpenCode sessions, synced with chat history (`nasiko integration sync`). Each carries where it ran: its folder, branch and repository (read from local git when syncing; only the host and `owner/name` leave your machine). |
 | Dataset | You pick sessions. For each, the server lists the commits made during it (and up to two hours after) on every branch it worked on and the default branch, through your connected GitHub account, and links the session to the commit (or unbroken run of commits) that is its work. A long session whose matching commits are not one short run gives one task per commit, each from the request that led to it. The commit is split into the fix (gold patch) and its tests (test patch), Rust inline `#[cfg(test)]` modules included. A commit that changes no test, or only shared test helpers (`tests/common/mod.rs`), gives no task (`no_tests`): nothing could show the work was done. |
 | Rewrite (P1) | A model rewrites the session's request as an issue. |
 | Build and gate | The server builds an image per task (the repository at the commit before the fix, as a fresh one-commit repository, with opencode at the OpenCode harness image's version) and runs the tests several times: old code, old code + new tests, fix + new tests. This fills `FAIL_TO_PASS` and `PASS_TO_PASS` and drops flaky tests. Only the packages the task changes are built, and only the integration tests it changes when they are all one package's; a task no Cargo package owns is rejected rather than built as the whole workspace. |
@@ -44,7 +44,7 @@ heartbeat, and a job whose server stopped is taken over.
   with a price in the router's price book: a model the router cannot price stops at the
   preflight rather than producing a guessed cost. The attempt runs on the config's own model,
   pinned, so neither tier routing nor a fallback stands in for it.
-* Only Claude Code sessions and Cargo (Rust) or TypeScript (Vitest) repositories, so far.
+* Only Claude Code and OpenCode sessions and Cargo (Rust), TypeScript (Vitest), or Python (pytest) repositories, so far.
 
 ### A local model served by llama-server
 
@@ -63,7 +63,7 @@ heartbeat, and a job whose server stopped is taken over.
 
 ## In the UI
 
-Evals is a three-step stepper over Claude Code's sessions: tick sessions (the ones that can't
+Evals is a three-step stepper over your Claude Code or OpenCode sessions: tick sessions (the ones that can't
 become a task say why) → Generate evals dataset → wait while it is built → tick tasks and
 models (the sessions' own model is ticked: the fair comparison) → Run evals → the task × model
 table, with the original session as a column. The dataset and run are in the URL, and saved
@@ -137,7 +137,7 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 
 ## Limits and known gaps
 
-* Claude Code sessions and Cargo (Rust) / TypeScript (Vitest) repositories only.
+* Claude Code and OpenCode sessions and Cargo (Rust), TypeScript (Vitest), or Python (pytest) repositories only.
 * A session is usable only if it was synced with chat history, and after its repository was
   recorded (re-sync older sessions to backfill it).
 * Tests run per affected Cargo package; integration tests that need a database or network fail
