@@ -33,16 +33,39 @@ pub enum TestStatus {
 /// two binaries can hold tests of the same name.
 pub type TestResults = BTreeMap<String, TestStatus>;
 
+/// A parsed log: one status per test, plus the names whose lines disagreed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedLog {
+    pub results: TestResults,
+    /// Result keys that were reported with different verdicts, sorted and deduplicated.
+    pub conflicts: Vec<String>,
+}
+
 pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
+    parse_checked(kind, output).results
+}
+
+/// Parses `output`, keeping the worst verdict when a test is reported more than once, and
+/// lists the tests whose lines disagreed: extra output cannot turn a failure into a pass.
+pub fn parse_checked(kind: LogParserKind, output: &str) -> ParsedLog {
     match kind {
         LogParserKind::Cargo => parse_cargo(output),
     }
 }
 
+/// Failed beats Ignored beats Passed.
+fn severity(status: TestStatus) -> u8 {
+    match status {
+        TestStatus::Passed => 0,
+        TestStatus::Ignored => 1,
+        TestStatus::Failed => 2,
+    }
+}
+
 /// Reads `cargo test` output: `Running … (target/debug/deps/<bin>-<hash>)` or
 /// `Doc-tests <crate>` start a binary; `test <name> ... ok|FAILED|ignored` is one result.
-fn parse_cargo(output: &str) -> TestResults {
-    let mut results = TestResults::new();
+fn parse_cargo(output: &str) -> ParsedLog {
+    let mut parsed = ParsedLog::default();
     let mut binary = String::new();
     for line in output.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("Running ") {
@@ -58,10 +81,24 @@ fn parse_cargo(output: &str) -> TestResults {
                 Some("ignored") => TestStatus::Ignored,
                 _ => continue,
             };
-            results.insert(format!("{binary}::{}", name.trim()), status);
+            let key = format!("{binary}::{}", name.trim());
+            match parsed.results.get(&key).copied() {
+                Some(seen) if seen != status => {
+                    if severity(status) > severity(seen) {
+                        parsed.results.insert(key.clone(), status);
+                    }
+                    parsed.conflicts.push(key);
+                }
+                Some(_) => {}
+                None => {
+                    parsed.results.insert(key, status);
+                }
+            }
         }
     }
-    results
+    parsed.conflicts.sort();
+    parsed.conflicts.dedup();
+    parsed
 }
 
 /// `unittests src/lib.rs (target/debug/deps/nasiko_compress-1a2b)` → `nasiko_compress`;
@@ -80,6 +117,41 @@ fn binary_name(running: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    const RUNNING: &str = "     Running unittests src/lib.rs (target/debug/deps/c-0a1b)\n";
+
+    #[test]
+    fn a_test_reported_failed_then_ok_counts_as_failed() {
+        for lines in [
+            "test t ... FAILED\ntest t ... ok\n",
+            "test t ... ok\ntest t ... FAILED\n",
+        ] {
+            let parsed = parse_checked(LogParserKind::Cargo, &format!("{RUNNING}{lines}"));
+            assert_eq!(parsed.results["c::t"], TestStatus::Failed, "{lines}");
+            assert_eq!(parsed.conflicts, ["c::t"]);
+        }
+    }
+
+    #[test]
+    fn identical_repeated_lines_are_not_a_conflict() {
+        let parsed = parse_checked(
+            LogParserKind::Cargo,
+            &format!("{RUNNING}test t ... ok\ntest t ... ok\n"),
+        );
+        assert_eq!(parsed.results["c::t"], TestStatus::Passed);
+        assert!(parsed.conflicts.is_empty());
+    }
+
+    #[test]
+    fn parse_returns_the_checked_results() {
+        let log = format!(
+            "{RUNNING}test a ... ok\ntest b ... FAILED\ntest c ... ignored\ntest d ... ok\ntest d ... ignored\n"
+        );
+        let checked = parse_checked(LogParserKind::Cargo, &log);
+        assert_eq!(parse(LogParserKind::Cargo, &log), checked.results);
+        assert_eq!(checked.results["c::d"], TestStatus::Ignored);
+        assert_eq!(checked.conflicts, ["c::d"]);
+    }
     use super::*;
 
     const OUT: &str = "   Compiling x v0.1.0
