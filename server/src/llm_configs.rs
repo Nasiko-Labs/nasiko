@@ -16,6 +16,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use nasiko_llm_router::effort::ReasoningEffort;
 use nasiko_secrets::SecretsCrypto;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -74,7 +75,8 @@ fn unsupported_provider_msg(provider: &str) -> String {
 const CONFIG_JSON: &str = "json_build_object(\
      'id', id, 'name', name, 'provider', provider, 'model', model, \
      'fallback_models', fallback_models, 'temperature', temperature, \
-     'max_tokens', max_tokens, 'api_key_secret_name', api_key_secret_name, \
+     'max_tokens', max_tokens, 'reasoning_effort', reasoning_effort, \
+     'api_key_secret_name', api_key_secret_name, \
      'pinned', pinned, 'pinned_model', pinned_model, \
      'tier1_model', tier1_model, 'tier2_model', tier2_model, 'tier3_model', tier3_model, \
      'embedding_provider', embedding_provider, 'embedding_model', embedding_model, \
@@ -108,6 +110,11 @@ pub struct CreateLlmConfigRequest {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
+    /// How hard a reasoning model thinks: `low`, `medium`, `high`, `xhigh` or `max`. Unset
+    /// leaves the model's default.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Name of the caller's `user_secrets` row holding the provider API key. None ⇒ the
     /// platform-key path.
     #[serde(default)]
@@ -170,6 +177,11 @@ pub struct UpdateLlmConfigRequest {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
+    /// How hard a reasoning model thinks: `low`, `medium`, `high`, `xhigh` or `max`. Unset
+    /// leaves the model's default.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub api_key_secret_name: Option<String>,
     #[serde(default)]
@@ -604,8 +616,9 @@ pub(crate) async fn create(
          (created_by, name, provider, model, fallback_models, temperature, max_tokens, \
           api_key_secret_name, pinned, pinned_model, tier1_model, tier2_model, tier3_model, \
           is_default, embedding_provider, embedding_model, embedding_api_key_secret_name, \
-          embedding_model_override) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
+          embedding_model_override, reasoning_effort) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+                 $19) \
          RETURNING id",
     )
     .bind(user_id)
@@ -626,6 +639,7 @@ pub(crate) async fn create(
     .bind(blank_to_none(&req.embedding_model))
     .bind(blank_to_none(&req.embedding_api_key_secret_name))
     .bind(req.embedding_model_override)
+    .bind(req.reasoning_effort.map(ReasoningEffort::as_str))
     .fetch_one(&mut *tx)
     .await;
 
@@ -901,6 +915,7 @@ pub(crate) async fn update(
                                               ELSE COALESCE($18, embedding_api_key_secret_name) \
                                          END, \
          embedding_model_override = COALESCE($19, embedding_model_override), \
+         reasoning_effort = COALESCE($20, reasoning_effort), \
          updated_at = now() \
          WHERE id = $1 AND created_by = $2 AND deleted_at IS NULL",
     )
@@ -923,6 +938,7 @@ pub(crate) async fn update(
     .bind(&embedding_model)
     .bind(&embedding_secret_name)
     .bind(req.embedding_model_override)
+    .bind(req.reasoning_effort.map(ReasoningEffort::as_str))
     .execute(&state.db)
     .await;
 

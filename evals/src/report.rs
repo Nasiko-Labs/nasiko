@@ -53,6 +53,10 @@ pub struct ModelSummary {
     pub by_level: BTreeMap<String, Rate>,
     pub failures: BTreeMap<String, u32>,
     pub unpriced_attempts: u32,
+    /// Attempts a provider rate limit stopped. Left out of every rate and cost above: they say
+    /// nothing about the model.
+    #[serde(default)]
+    pub not_run: u32,
 }
 
 /// Bootstrap rounds for the 95% ranges.
@@ -65,6 +69,11 @@ pub fn summarise(records: &[AttemptRecord], control: &str) -> Vec<ModelSummary> 
     let mut models: Vec<String> = records.iter().map(|r| r.model.clone()).collect();
     models.sort();
     models.dedup();
+    let (stopped, records): (Vec<AttemptRecord>, Vec<AttemptRecord>) = records
+        .iter()
+        .cloned()
+        .partition(|r| r.grade.failure == Some(FailureClass::ProviderLimit));
+    let records = records.as_slice();
     models.sort_by_key(|m| m != control);
     let control_wins: BTreeMap<&str, bool> = first_attempts(records, control)
         .into_iter()
@@ -76,7 +85,10 @@ pub fn summarise(records: &[AttemptRecord], control: &str) -> Vec<ModelSummary> 
         .collect();
     models
         .iter()
-        .map(|m| summarise_model(records, m, m == control, &control_wins, &control_cost))
+        .map(|m| ModelSummary {
+            not_run: stopped.iter().filter(|r| &r.model == m).count() as u32,
+            ..summarise_model(records, m, m == control, &control_wins, &control_cost)
+        })
         .collect()
 }
 
@@ -140,6 +152,7 @@ fn summarise_model(
         by_level: by_level.iter().map(|(k, v)| (k.clone(), rate(v))).collect(),
         failures,
         unpriced_attempts: mine.iter().filter(|r| r.cost_usd.is_none()).count() as u32,
+        not_run: 0,
     }
 }
 
@@ -153,6 +166,7 @@ fn failure_name(f: FailureClass) -> &'static str {
         FailureClass::BuildFailed => "build_failed",
         FailureClass::Regression => "regression",
         FailureClass::TestsFailed => "tests_failed",
+        FailureClass::ProviderLimit => "provider_limit",
     }
 }
 
@@ -230,10 +244,243 @@ pub fn headline(m: &ModelSummary, control: Option<&str>, dataset: &str) -> Strin
     )
 }
 
+/// One run model that is a reasoning-effort setting of an underlying model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffortArm {
+    /// The run model's name, as in [`ModelSummary::model`].
+    pub run_model: String,
+    /// The underlying model, the same for every effort of it.
+    pub model: String,
+    pub effort: String,
+}
+
+/// Efforts from least to most thinking; an unknown one sorts last.
+const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn effort_rank(effort: &str) -> usize {
+    EFFORT_ORDER
+        .iter()
+        .position(|e| *e == effort)
+        .unwrap_or(EFFORT_ORDER.len())
+}
+
+/// "gpt-oss-120b at low effort resolved 7 of 10 tasks, against 8 of 10 at high effort, at 62%
+/// lower cost per task." One line per underlying model run at two or more efforts: its lowest
+/// effort against its highest, the decision "is the cheaper setting good enough?".
+pub fn effort_headlines(summary: &[ModelSummary], arms: &[EffortArm]) -> Vec<String> {
+    let mut by_model: BTreeMap<&str, Vec<&EffortArm>> = BTreeMap::new();
+    for arm in arms {
+        by_model.entry(arm.model.as_str()).or_default().push(arm);
+    }
+    let find = |arm: &EffortArm| summary.iter().find(|m| m.model == arm.run_model);
+    by_model
+        .into_iter()
+        .filter_map(|(model, mut efforts)| {
+            efforts.sort_by_key(|a| effort_rank(&a.effort));
+            let (low, high) = (efforts.first()?, efforts.last()?);
+            if effort_rank(&low.effort) == effort_rank(&high.effort) {
+                return None;
+            }
+            Some(effort_line(
+                model,
+                (find(low)?, &low.effort),
+                (find(high)?, &high.effort),
+            ))
+        })
+        .collect()
+}
+
+fn effort_line(model: &str, low: (&ModelSummary, &str), high: (&ModelSummary, &str)) -> String {
+    let solved = |m: &ModelSummary| (m.resolved.value * m.resolved.n as f64).round() as u32;
+    let per_task = |m: &ModelSummary| (m.attempts > 0).then(|| m.cost_usd / m.attempts as f64);
+    let (l, h) = (low.0, high.0);
+    let cost = match (per_task(l), per_task(h)) {
+        (Some(lc), Some(hc)) if hc > 0.0 => {
+            let saving = 1.0 - lc / hc;
+            if saving >= 0.0 {
+                format!(", at {:.0}% lower cost per task", saving * 100.0)
+            } else {
+                format!(", at {:.0}% higher cost per task", -saving * 100.0)
+            }
+        }
+        _ => String::new(),
+    };
+    let not_run = l.not_run + h.not_run;
+    let stopped = match not_run {
+        0 => String::new(),
+        1 => " 1 attempt not run: provider limit.".to_string(),
+        n => format!(" {n} attempts not run: provider limit."),
+    };
+    format!(
+        "{model} at {} effort resolved {} of {} tasks, against {} of {} at {} effort{cost}.{stopped}",
+        low.1,
+        solved(l),
+        l.resolved.n,
+        solved(h),
+        h.resolved.n,
+        high.1,
+    )
+}
+
+/// Whether `candidate` may replace `baseline`: `Err` when its resolved rate is lower by more than
+/// `max_drop` (a share, `0.10` for 10 points) beyond doubt, i.e. even the top of its 95% range is
+/// below the baseline's rate minus the drop. A drop that noise could explain passes, with a
+/// warning, so a small run never blocks a switch on luck alone. The message says why either way.
+pub fn gate(
+    baseline: &ModelSummary,
+    candidate: &ModelSummary,
+    max_drop: f64,
+) -> Result<String, String> {
+    let pct = |x: f64| format!("{:.0}%", x * 100.0);
+    let (b, c) = (&baseline.resolved, &candidate.resolved);
+    if c.n == 0 {
+        return Err(format!(
+            "{} has no graded attempts ({} not run): nothing to judge",
+            candidate.model, candidate.not_run
+        ));
+    }
+    let floor = b.value - max_drop;
+    let facts = format!(
+        "{} resolved {} (95% range {}–{}), {} resolved {}; allowed drop {} points",
+        candidate.model,
+        pct(c.value),
+        pct(c.low95),
+        pct(c.high95),
+        baseline.model,
+        pct(b.value),
+        pct(max_drop).trim_end_matches('%'),
+    );
+    if c.high95 < floor {
+        Err(format!("worse beyond noise: {facts}"))
+    } else if c.value < floor {
+        Ok(format!(
+            "passes, but only within noise; run more tasks to be sure: {facts}"
+        ))
+    } else {
+        Ok(format!("passes: {facts}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::grade::Resolution;
+
+    fn summary_with(model: &str, value: f64, low95: f64, high95: f64, n: u32) -> ModelSummary {
+        let mut m = summarise(&[rec("t1", model, true, 1.0)], "").remove(0);
+        m.resolved = Rate {
+            value,
+            low95,
+            high95,
+            n,
+        };
+        m
+    }
+
+    #[test]
+    fn the_gate_fails_a_candidate_worse_beyond_noise() {
+        let baseline = summary_with("oss-high", 0.9, 0.8, 1.0, 20);
+        let candidate = summary_with("oss-low", 0.5, 0.3, 0.7, 20);
+
+        let err = gate(&baseline, &candidate, 0.10).unwrap_err();
+
+        assert!(err.starts_with("worse beyond noise"), "{err}");
+    }
+
+    #[test]
+    fn the_gate_passes_a_drop_that_noise_could_explain_with_a_warning() {
+        let baseline = summary_with("oss-high", 0.9, 0.6, 1.0, 5);
+        let candidate = summary_with("oss-low", 0.6, 0.2, 1.0, 5);
+
+        let ok = gate(&baseline, &candidate, 0.10).unwrap();
+
+        assert!(ok.contains("only within noise"), "{ok}");
+    }
+
+    #[test]
+    fn the_gate_passes_a_candidate_within_the_allowed_drop() {
+        let baseline = summary_with("oss-high", 0.9, 0.8, 1.0, 20);
+        let candidate = summary_with("oss-low", 0.85, 0.7, 0.95, 20);
+
+        assert!(
+            gate(&baseline, &candidate, 0.10)
+                .unwrap()
+                .starts_with("passes:")
+        );
+    }
+
+    #[test]
+    fn the_gate_refuses_a_candidate_with_no_graded_attempts() {
+        let baseline = summary_with("oss-high", 0.9, 0.8, 1.0, 20);
+        let candidate = summary_with("oss-low", 0.0, 0.0, 0.0, 0);
+
+        assert!(gate(&baseline, &candidate, 0.10).is_err());
+    }
+
+    fn arm(run_model: &str, model: &str, effort: &str) -> EffortArm {
+        EffortArm {
+            run_model: run_model.into(),
+            model: model.into(),
+            effort: effort.into(),
+        }
+    }
+
+    #[test]
+    fn the_effort_headline_compares_the_lowest_effort_with_the_highest() {
+        let records = vec![
+            rec("t1", "oss-low", true, 1.0),
+            rec("t2", "oss-low", false, 1.0),
+            rec("t1", "oss-medium", true, 2.0),
+            rec("t2", "oss-medium", true, 2.0),
+            rec("t1", "oss-high", true, 4.0),
+            rec("t2", "oss-high", true, 4.0),
+        ];
+        let summary = summarise(&records, "");
+        let arms = [
+            arm("oss-high", "gpt-oss-120b", "high"),
+            arm("oss-low", "gpt-oss-120b", "low"),
+            arm("oss-medium", "gpt-oss-120b", "medium"),
+        ];
+
+        assert_eq!(
+            effort_headlines(&summary, &arms),
+            vec![
+                "gpt-oss-120b at low effort resolved 1 of 2 tasks, against 2 of 2 at high \
+                 effort, at 75% lower cost per task."
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_model_at_one_effort_gets_no_effort_headline() {
+        let summary = summarise(&[rec("t1", "oss-low", true, 1.0)], "");
+
+        assert!(effort_headlines(&summary, &[arm("oss-low", "gpt-oss-120b", "low")]).is_empty());
+    }
+
+    #[test]
+    fn the_effort_headline_counts_attempts_not_run() {
+        let mut limited = rec("t2", "oss-low", false, 0.0);
+        limited.grade.failure = Some(FailureClass::ProviderLimit);
+        let records = vec![
+            rec("t1", "oss-low", true, 1.0),
+            limited,
+            rec("t1", "oss-high", true, 2.0),
+            rec("t2", "oss-high", true, 2.0),
+        ];
+        let summary = summarise(&records, "");
+        let arms = [arm("oss-low", "m", "low"), arm("oss-high", "m", "high")];
+
+        assert_eq!(
+            effort_headlines(&summary, &arms),
+            vec![
+                "m at low effort resolved 1 of 1 tasks, against 2 of 2 at high effort, at 50% \
+                 lower cost per task. 1 attempt not run: provider limit."
+                    .to_string()
+            ]
+        );
+    }
 
     fn rec(id: &str, model: &str, resolved: bool, cost: f64) -> AttemptRecord {
         AttemptRecord {
@@ -260,6 +507,34 @@ mod tests {
             wall_secs: 1,
             original_cost_usd: None,
         }
+    }
+
+    #[test]
+    fn a_provider_limit_is_not_run_and_stays_out_of_the_rates() {
+        let mut limited = rec("t2", "gpt-oss-low", false, 0.5);
+        limited.grade.failure = Some(FailureClass::ProviderLimit);
+        let records = vec![rec("t1", "gpt-oss-low", true, 1.0), limited];
+
+        let summary = summarise(&records, "");
+
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].not_run, 1);
+        assert_eq!(summary[0].attempts, 1);
+        assert_eq!(summary[0].resolved.value, 1.0);
+        assert_eq!(summary[0].cost_usd, 1.0);
+        assert!(summary[0].failures.is_empty());
+    }
+
+    #[test]
+    fn a_model_stopped_on_every_attempt_still_gets_a_row() {
+        let mut limited = rec("t1", "gpt-oss-low", false, 0.5);
+        limited.grade.failure = Some(FailureClass::ProviderLimit);
+
+        let summary = summarise(&[limited], "");
+
+        assert_eq!(summary[0].not_run, 1);
+        assert_eq!(summary[0].attempts, 0);
+        assert_eq!(summary[0].resolved.n, 0);
     }
 
     #[test]

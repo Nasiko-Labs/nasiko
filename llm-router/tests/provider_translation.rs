@@ -455,6 +455,7 @@ async fn translated_call(
         fallback_models: Vec::new(),
         temperature: Some(TEMPERATURE),
         max_tokens: Some(MAX_TOKENS),
+        reasoning_effort: None,
         has_llm_config: false,
         pinned_model: None,
         tier1_model: None,

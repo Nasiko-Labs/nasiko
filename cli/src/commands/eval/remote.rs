@@ -135,6 +135,8 @@ pub fn sessions(harness: &str, limit: i64, json_out: bool) -> Result<()> {
         turns: String,
         #[tabled(rename = "COST")]
         cost: String,
+        #[tabled(rename = "EFFORT")]
+        effort: String,
         #[tabled(rename = "REPO")]
         repo: String,
         #[tabled(rename = "USABLE")]
@@ -149,6 +151,7 @@ pub fn sessions(harness: &str, limit: i64, json_out: bool) -> Result<()> {
                 started: text(&s["started_at"]),
                 turns: text(&s["turns"]),
                 cost: money(&s["cost_usd"]),
+                effort: text(&s["effort"]),
                 repo: text(&s["repo"]),
                 usable: if s["eligible"] == true {
                     "yes".into()
@@ -159,7 +162,255 @@ pub fn sessions(harness: &str, limit: i64, json_out: bool) -> Result<()> {
             })
             .collect(),
     );
+    if let Some(line) = effort_summary(&list) {
+        println!("\n{line}");
+    }
     Ok(())
+}
+
+/// Efforts from least to most thinking.
+const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// `nasiko eval settings-advice`: which Claude Code settings (model and `/effort`) are enough for
+/// your work, and what a switch would save, from your own sessions (and, with `dataset`, whether
+/// their work passed its tests).
+pub fn settings_advice(
+    harness: &str,
+    repo: Option<&str>,
+    dataset: Option<&str>,
+    days: i64,
+) -> Result<()> {
+    let sessions: Vec<Value> = fetch_sessions(harness, 200)?
+        .into_iter()
+        .filter(|s| repo.is_none_or(|r| s["repo"].as_str() == Some(r)))
+        .collect();
+    let tasks = match dataset {
+        Some(id) => get(&format!("/evals/datasets/{}", encode(id)))?["tasks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    for line in advise(&sessions, &tasks, chrono::Utc::now(), days) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// A session's settings: the model it spent most on and its `/effort`, when both are known.
+fn setting_of(session: &Value) -> Option<String> {
+    let model = session["main_model"].as_str()?;
+    let effort = session["effort"].as_str()?;
+    Some(format!("{model} · {effort}"))
+}
+
+/// One setting's measured sessions.
+struct SettingStats {
+    setting: String,
+    sessions: u32,
+    cost_each: f64,
+    /// Of this setting's sessions that became dataset tasks: (verified, tasks).
+    passed: (u32, u32),
+}
+
+impl SettingStats {
+    fn pass_rate(&self) -> Option<f64> {
+        (self.passed.1 > 0).then(|| self.passed.0 as f64 / self.passed.1 as f64)
+    }
+}
+
+/// The advice, line by line: the measured cost and test pass rate per setting (model and effort),
+/// the cheapest setting that passed as often as the most expensive one, and what moving the last
+/// `days` of sessions on costlier settings to it would have saved. Says so when the sample is too
+/// small to act on.
+fn advise(
+    sessions: &[Value],
+    tasks: &[Value],
+    now: chrono::DateTime<chrono::Utc>,
+    days: i64,
+) -> Vec<String> {
+    let mut settings: Vec<String> = sessions.iter().filter_map(setting_of).collect();
+    settings.sort();
+    settings.dedup();
+    let mut stats: Vec<SettingStats> = settings
+        .into_iter()
+        .filter_map(|setting| {
+            let mine: Vec<&Value> = sessions
+                .iter()
+                .filter(|s| setting_of(s).as_deref() == Some(setting.as_str()))
+                .collect();
+            let costs: Vec<f64> = mine.iter().filter_map(|s| s["cost_usd"].as_f64()).collect();
+            if costs.is_empty() {
+                return None;
+            }
+            let ids: Vec<&str> = mine
+                .iter()
+                .filter_map(|s| s["session_id"].as_str())
+                .collect();
+            let theirs: Vec<&Value> = tasks
+                .iter()
+                .filter(|t| t["session_id"].as_str().is_some_and(|id| ids.contains(&id)))
+                .collect();
+            let verified = theirs.iter().filter(|t| t["status"] == "verified").count();
+            Some(SettingStats {
+                setting,
+                sessions: costs.len() as u32,
+                cost_each: costs.iter().sum::<f64>() / costs.len() as f64,
+                passed: (verified as u32, theirs.len() as u32),
+            })
+        })
+        .collect();
+    if stats.len() < 2 {
+        return vec![
+            "Not enough to compare: run sessions at another model or effort (Claude Code: \
+             /model, /effort)."
+                .into(),
+        ];
+    }
+    stats.sort_by(|a, b| a.cost_each.total_cmp(&b.cost_each));
+    let width = stats
+        .iter()
+        .map(|s| s.setting.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = vec!["Measured on your sessions (model · effort), cheapest first:".to_string()];
+    for s in &stats {
+        let tests = match s.passed {
+            (_, 0) => String::new(),
+            (v, n) => format!(", {v} of {n} passed their tests"),
+        };
+        out.push(format!(
+            "  {:<width$}  {} sessions, ${:.4} each{tests}",
+            s.setting, s.sessions, s.cost_each
+        ));
+    }
+    let top = stats.last().expect("two or more");
+    // The cheapest setting whose work passed as often as the costliest one's (cost alone, without
+    // a dataset to say whether it passed).
+    let pick = stats
+        .iter()
+        .filter(|s| s.cost_each < top.cost_each)
+        .find(|s| match (s.pass_rate(), top.pass_rate()) {
+            (Some(mine), Some(theirs)) => mine >= theirs,
+            (None, _) => tasks.is_empty(),
+            (Some(_), None) => true,
+        });
+    let Some(pick) = pick else {
+        out.push(format!(
+            "Advice: keep {}: no cheaper setting passed its tests as often.",
+            top.setting
+        ));
+        return out;
+    };
+    let quality = if tasks.is_empty() {
+        " (cost only: pass --dataset to check its work passed its tests)"
+    } else {
+        ", and its work passed its tests as often"
+    };
+    out.push(format!(
+        "Advice: {} is enough: {:.0}% cheaper per session than {}{quality}.",
+        pick.setting,
+        (1.0 - pick.cost_each / top.cost_each) * 100.0,
+        top.setting
+    ));
+    for s in stats.iter().filter(|s| s.cost_each < pick.cost_each) {
+        let rate = |r: Option<f64>| r.map_or("-".to_string(), |r| format!("{:.0}%", r * 100.0));
+        out.push(format!(
+            "  Cheaper, but passed less often: {} ({} against {}).",
+            s.setting,
+            rate(s.pass_rate()),
+            rate(pick.pass_rate())
+        ));
+    }
+    // Each recent session on a costlier setting, at the cost ratio measured between its setting
+    // and the pick.
+    let since = now - chrono::Duration::days(days);
+    let (recent, spent, at_pick) = sessions
+        .iter()
+        .filter(|s| {
+            s["started_at"]
+                .as_str()
+                .and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                .is_some_and(|t| t >= since)
+        })
+        .filter_map(|s| {
+            let setting = setting_of(s)?;
+            let group = stats.iter().find(|g| g.setting == setting)?;
+            let cost = s["cost_usd"].as_f64()?;
+            (group.cost_each > pick.cost_each)
+                .then(|| (cost, cost * pick.cost_each / group.cost_each))
+        })
+        .fold((0u32, 0.0, 0.0), |(n, a, b), (cost, cheaper)| {
+            (n + 1, a + cost, b + cheaper)
+        });
+    if recent > 0 {
+        out.push(format!(
+            "Last {days} days: {recent} sessions on costlier settings cost ${spent:.2}; on {} \
+             about ${at_pick:.2}: about ${:.2} saved.",
+            pick.setting,
+            spent - at_pick
+        ));
+    }
+    let fewest = stats.iter().map(|s| s.sessions).min().unwrap_or(0);
+    if fewest < 10 {
+        out.push(format!(
+            "Small sample ({fewest} sessions at the least-used setting): a lead, not proof. \
+             Confirm with `nasiko eval gate` before changing your team's default."
+        ));
+    }
+    out
+}
+
+/// "By effort: low 3 sessions, $0.1200 each · high 3 sessions, $0.4000 each (low costs 70% less
+/// than high)." The average cost of the sessions run at each effort; `None` unless at least two
+/// efforts appear.
+fn effort_summary(sessions: &[Value]) -> Option<String> {
+    let mut by_effort: Vec<(&str, u32, f64)> = Vec::new();
+    for effort in EFFORT_ORDER {
+        let costs: Vec<f64> = sessions
+            .iter()
+            .filter(|s| s["effort"].as_str() == Some(effort))
+            .filter_map(|s| s["cost_usd"].as_f64())
+            .collect();
+        if !costs.is_empty() {
+            let n = costs.len() as u32;
+            by_effort.push((effort, n, costs.iter().sum::<f64>() / n as f64));
+        }
+    }
+    let (low, high) = (by_effort.first()?, by_effort.last()?);
+    if by_effort.len() < 2 {
+        return None;
+    }
+    let parts: Vec<String> = by_effort
+        .iter()
+        .map(|(e, n, avg)| {
+            let unit = if *n == 1 { "session" } else { "sessions" };
+            format!("{e} {n} {unit}, ${avg:.4} each")
+        })
+        .collect();
+    let versus = (high.2 > 0.0).then(|| {
+        let less = 1.0 - low.2 / high.2;
+        if less >= 0.0 {
+            format!(
+                " ({} costs {:.0}% less than {})",
+                low.0,
+                less * 100.0,
+                high.0
+            )
+        } else {
+            format!(
+                " ({} costs {:.0}% more than {})",
+                low.0,
+                -less * 100.0,
+                high.0
+            )
+        }
+    });
+    Some(format!(
+        "By effort: {}{}.",
+        parts.join(" · "),
+        versus.unwrap_or_default()
+    ))
 }
 
 /// What `nasiko eval datasets create` asks for.
@@ -638,6 +889,36 @@ pub fn report(id: &str, format: &str) -> Result<()> {
     Ok(())
 }
 
+/// `nasiko eval gate`: fails (exit 1) when the candidate is worse than the baseline beyond the
+/// allowed drop and beyond noise; see [`nasiko_evals::report::gate`].
+pub fn gate(id: &str, baseline: &str, candidate: &str, max_drop_points: f64) -> Result<()> {
+    let run = get(&format!("/evals/runs/{}", encode(id)))?;
+    let Some(report) = run.get("report").filter(|r| !r.is_null()) else {
+        bail!(
+            "run {id} has no report yet ({}): wait for it to end",
+            text(&run["status"])
+        );
+    };
+    let summary: Vec<nasiko_evals::report::ModelSummary> =
+        serde_json::from_value(report["summary"].clone())?;
+    let find = |name: &str| {
+        summary.iter().find(|m| m.model == name).ok_or_else(|| {
+            let names: Vec<&str> = summary.iter().map(|m| m.model.as_str()).collect();
+            anyhow::anyhow!(
+                "run {id} has no model {name:?} (it has: {})",
+                names.join(", ")
+            )
+        })
+    };
+    match nasiko_evals::report::gate(find(baseline)?, find(candidate)?, max_drop_points / 100.0) {
+        Ok(why) => {
+            nasiko_utils::term::print_success(&why);
+            Ok(())
+        }
+        Err(why) => bail!("{why}"),
+    }
+}
+
 /// The report's summary as a table, then each model's headline.
 fn render(report: &Value, markdown: bool) -> String {
     let pct = |v: &Value| {
@@ -664,6 +945,7 @@ fn render(report: &Value, markdown: bool) -> String {
         "saving vs original".into(),
         "saving vs control".into(),
         "attempts".into(),
+        "not run".into(),
     ]];
     for m in report["summary"].as_array().cloned().unwrap_or_default() {
         let control = if m["is_control"] == true {
@@ -679,6 +961,8 @@ fn render(report: &Value, markdown: bool) -> String {
             pct(&m["saving_vs_original"]),
             pct(&m["saving_vs_control"]),
             text(&m["attempts"]),
+            // Attempts a provider rate limit stopped; reports before this column have none.
+            m["not_run"].as_u64().unwrap_or(0).to_string(),
         ]);
     }
     let mut out = String::new();
@@ -690,12 +974,21 @@ fn render(report: &Value, markdown: bool) -> String {
             }
         } else {
             out.push_str(&format!(
-                "{:<28} {:<20} {:<20} {:<10} {:<19} {:<18} {}\n",
-                row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+                "{:<28} {:<20} {:<20} {:<10} {:<19} {:<18} {:<9} {}\n",
+                row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]
             ));
         }
     }
     out.push('\n');
+    let bullet = if markdown { "- " } else { "" };
+    for line in report["effort_headlines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        out.push_str(&format!("{bullet}{line}\n"));
+    }
     if let Some(headlines) = report["headlines"].as_object() {
         for line in headlines.values().filter_map(Value::as_str) {
             out.push_str(&format!("{}{line}\n", if markdown { "- " } else { "" }));
@@ -748,11 +1041,125 @@ mod tests {
         });
         let md = render(&report, true);
         assert!(
-            md.contains("| haiku | 50% (25%–75%) | - | $0.1200 | 40% | - | 4 |"),
+            md.contains("| haiku | 50% (25%–75%) | - | $0.1200 | 40% | - | 4 | 0 |"),
             "{md}"
         );
         assert!(md.contains("- haiku matched"));
         assert!(render(&report, false).contains("haiku"));
+    }
+
+    #[test]
+    fn reports_render_not_run_attempts_and_effort_headlines_first() {
+        let report = json!({
+            "summary": [{
+                "model": "oss-low", "is_control": false, "attempts": 3, "not_run": 2,
+                "resolved": {"value": 1.0, "low95": 1.0, "high95": 1.0, "n": 3},
+                "match_rate": null, "cost_usd": 0.03, "saving_vs_original": null,
+                "saving_vs_control": null
+            }],
+            "effort_headlines": ["gpt-oss-120b at low effort resolved 3 of 3 tasks."],
+            "headlines": {"oss-low": "oss-low matched the original sessions on 100% of tasks."}
+        });
+        let md = render(&report, true);
+
+        assert!(md.contains("| 3 | 2 |"), "{md}");
+        let effort = md
+            .find("- gpt-oss-120b at low effort")
+            .expect("effort headline");
+        assert!(effort < md.find("- oss-low matched").unwrap(), "{md}");
+    }
+
+    #[test]
+    fn sessions_are_summarised_by_effort_lowest_against_highest() {
+        let sessions = vec![
+            json!({"effort": "high", "cost_usd": 0.4}),
+            json!({"effort": "low", "cost_usd": 0.1}),
+            json!({"effort": "low", "cost_usd": 0.14}),
+            json!({"effort": null, "cost_usd": 9.0}),
+            json!({"effort": "high", "cost_usd": 0.4}),
+        ];
+
+        assert_eq!(
+            effort_summary(&sessions).as_deref(),
+            Some(
+                "By effort: low 2 sessions, $0.1200 each · high 2 sessions, $0.4000 each \
+                 (low costs 70% less than high)."
+            )
+        );
+        assert_eq!(effort_summary(&sessions[..1]), None);
+    }
+
+    fn session(id: &str, model: &str, effort: &str, cost: f64, at: &str) -> Value {
+        json!({"session_id": id, "main_model": model, "effort": effort, "cost_usd": cost,
+               "started_at": at})
+    }
+
+    #[test]
+    fn advice_picks_the_cheapest_setting_that_passed_as_often_and_prices_the_switch() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-11-28T12:00:00Z".parse().unwrap();
+        let today = "2026-11-28T10:00:00Z";
+        let sessions = vec![
+            session("o1", "opus", "high", 0.4, today),
+            session("o2", "opus", "high", 0.4, "2026-10-01T10:00:00Z"),
+            session("s1", "sonnet", "low", 0.1, today),
+            session("s2", "sonnet", "low", 0.1, today),
+            session("h1", "haiku", "low", 0.02, today),
+            session("h2", "haiku", "low", 0.02, today),
+        ];
+        let tasks = vec![
+            json!({"session_id": "o1", "status": "verified"}),
+            json!({"session_id": "o2", "status": "verified"}),
+            json!({"session_id": "s1", "status": "verified"}),
+            json!({"session_id": "s2", "status": "verified"}),
+            json!({"session_id": "h1", "status": "verified"}),
+            json!({"session_id": "h2", "status": "rejected"}),
+        ];
+
+        let advice = advise(&sessions, &tasks, now, 30).join("\n");
+
+        assert!(
+            advice.contains("haiku · low   2 sessions, $0.0200 each, 1 of 2 passed"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("Advice: sonnet · low is enough: 75% cheaper per session than opus · high, and its work passed"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("Cheaper, but passed less often: haiku · low (50% against 100%)"),
+            "{advice}"
+        );
+        // Only o1 is in the window: $0.40 on opus · high is $0.10 on sonnet · low.
+        assert!(
+            advice.contains("Last 30 days: 1 sessions on costlier settings cost $0.40; on sonnet · low about $0.10: about $0.30 saved."),
+            "{advice}"
+        );
+        assert!(advice.contains("Small sample"), "{advice}");
+    }
+
+    #[test]
+    fn advice_keeps_the_costliest_setting_when_no_cheaper_one_passed_as_often() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-11-28T12:00:00Z".parse().unwrap();
+        let sessions = vec![
+            session("l1", "opus", "low", 0.1, "2026-11-28T10:00:00Z"),
+            session("h1", "opus", "high", 0.4, "2026-11-28T10:00:00Z"),
+        ];
+        let tasks = vec![
+            json!({"session_id": "l1", "status": "rejected"}),
+            json!({"session_id": "h1", "status": "verified"}),
+        ];
+
+        let advice = advise(&sessions, &tasks, now, 30).join("\n");
+
+        assert!(advice.contains("Advice: keep opus · high"), "{advice}");
+    }
+
+    #[test]
+    fn advice_needs_two_settings() {
+        let now = chrono::Utc::now();
+        let one = vec![session("l1", "opus", "low", 0.1, "2026-11-28T10:00:00Z")];
+
+        assert!(advise(&one, &[], now, 30)[0].starts_with("Not enough to compare"));
     }
 
     #[test]

@@ -39,6 +39,9 @@ pub enum FailureClass {
     BuildFailed,
     Regression,
     TestsFailed,
+    /// The provider's rate limit stopped the agent: the attempt says nothing about the model, so
+    /// the report leaves it out of the rates. Set after grading, from the router's usage rows.
+    ProviderLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { comparison, defaultPicks } from './logic'
-import type { EvalDataset, EvalResult } from './types'
+import { comparison, defaultPicks, settingsAdvice } from './logic'
+import type { EvalDataset, EvalResult, EvalSession } from './types'
 
 const r = (
   task_id: string,
@@ -98,5 +98,56 @@ describe('defaultPicks', () => {
       ],
     } as EvalDataset
     expect(defaultPicks(dataset)).toEqual({ tasks: ['t1'], models: ['m1'] })
+  })
+})
+
+const session = (
+  id: string,
+  repo: string | null,
+  main_model: string | null,
+  effort: string | null,
+  cost_usd: number,
+): EvalSession => ({
+  session_id: id,
+  title: id,
+  started_at: '2026-11-28T10:00:00Z',
+  turns: 1,
+  cost_usd,
+  models: [],
+  repo,
+  main_model,
+  effort,
+  eligible: true,
+  ineligible_reason: null,
+})
+
+describe('settingsAdvice', () => {
+  it('groups by model and effort within the repository with most tagged sessions, cheapest first', () => {
+    const advice = settingsAdvice([
+      session('o1', 'o/r', 'opus', 'high', 0.4),
+      session('o2', 'o/r', 'opus', 'high', 0.4),
+      session('s1', 'o/r', 'sonnet', 'low', 0.1),
+      session('s2', 'o/r', 'sonnet', 'low', 0.14),
+      session('x1', 'o/other', 'opus', 'medium', 20),
+      session('x2', 'o/other', 'haiku', 'low', 1),
+      session('n1', 'o/r', null, 'low', 9),
+    ])
+
+    expect(advice?.repo).toBe('o/r')
+    expect(advice?.groups.map((g) => [g.setting, g.sessions])).toEqual([
+      ['sonnet · low', 2],
+      ['opus · high', 2],
+    ])
+    expect(advice?.groups[0]?.costEach).toBeCloseTo(0.12)
+    expect(advice?.saving).toBeCloseTo(0.7)
+  })
+
+  it('is null without two settings in one repository', () => {
+    expect(
+      settingsAdvice([
+        session('l1', 'o/r', 'opus', 'low', 0.1),
+        session('h1', 'o/x', 'opus', 'high', 0.4),
+      ]),
+    ).toBeNull()
   })
 })

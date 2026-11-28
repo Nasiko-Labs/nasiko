@@ -62,6 +62,7 @@ import {
   comparison,
   defaultPicks,
   needsReview,
+  settingsAdvice,
   type Cell,
   type ModelTotals,
 } from './logic'
@@ -425,6 +426,7 @@ export function EvalsPage({
             ) : setup.data && !setup.data.chat_history ? (
               <Status>{copy.noChatHistory}</Status>
             ) : null}
+            <SettingsCard rows={sessions.data} />
             <SessionsTable rows={sessions.data} ticked={ticked} setTicked={setTicked} />
             {generate.isError ? <Failed>{copy.generateFailed}</Failed> : null}
             <SavedEvals />
@@ -484,6 +486,38 @@ export function EvalsPage({
   )
 }
 
+/** The sessions' cost by Claude Code setting (model and `/effort`), for the repository with the most sessions that report both. */
+function SettingsCard({ rows }: { rows: EvalSession[] }) {
+  const advice = settingsAdvice(rows)
+  if (!advice) return null
+  const cheapest = advice.groups[0]
+  const costliest = advice.groups[advice.groups.length - 1]
+  if (!cheapest || !costliest) return null
+  return (
+    <Alert className="mb-4">
+      <AlertTitle>{copy.settings.title}</AlertTitle>
+      <AlertDescription className="flex flex-col items-start gap-1">
+        <span>{copy.settings.body(advice.repo)}</span>
+        <ul className="tabular-nums">
+          {advice.groups.map((g) => (
+            <li key={g.setting}>
+              {copy.settings.group(g.setting, g.sessions, fmtMoneyFine(g.costEach))}
+            </li>
+          ))}
+        </ul>
+        <span className="font-medium">
+          {copy.settings.cheaper(
+            cheapest.setting,
+            costliest.setting,
+            Math.round(advice.saving * 100),
+          )}
+        </span>
+        <span className="text-muted-foreground">{copy.settings.check}</span>
+      </AlertDescription>
+    </Alert>
+  )
+}
+
 function SessionsTable({
   rows,
   ticked,
@@ -513,6 +547,8 @@ function SessionsTable({
             <TableHead>{copy.sessions.cols.started}</TableHead>
             <TableHead className="text-right">{copy.sessions.cols.turns}</TableHead>
             <TableHead className="text-right">{copy.sessions.cols.cost}</TableHead>
+            <TableHead>{copy.sessions.cols.model}</TableHead>
+            <TableHead>{copy.sessions.cols.effort}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -545,6 +581,12 @@ function SessionsTable({
                 <TableCell className="text-right tabular-nums">{fmtInt(s.turns)}</TableCell>
                 <TableCell className="text-right tabular-nums">
                   {fmtMoneyFine(s.cost_usd)}
+                </TableCell>
+                <TableCell className="whitespace-nowrap text-muted-foreground">
+                  {s.main_model ?? '–'}
+                </TableCell>
+                <TableCell className="whitespace-nowrap">
+                  {s.effort ? <Badge variant="outline">{s.effort}</Badge> : '–'}
                 </TableCell>
               </TableRow>
             )

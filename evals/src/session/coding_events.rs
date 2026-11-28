@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::claude_code::unwrap_pasted;
 use super::{FileEdit, ModelUsage, SessionError, SessionRecord, UserMessage};
 use crate::cost::TokenUsage;
 use crate::instance::SessionSource;
@@ -52,12 +53,13 @@ pub fn from_payloads(
     let mut seen = BTreeSet::new();
     for turn in &turns {
         // A prompt that opens with a tag is one the harness wrote (a background task's
-        // `<task-notification>`, a `<system-reminder>`, a slash command's echo), not the person:
-        // the same rule as the Claude Code log reader's.
+        // `<task-notification>`, a `<system-reminder>`, a slash command's echo), not the person;
+        // pasted text is unwrapped first, as it is the person's. The same rule as the Claude
+        // Code log reader's.
         if let Some(text) = turn
             .prompt
             .as_deref()
-            .map(str::trim)
+            .map(unwrap_pasted)
             .filter(|t| !t.is_empty() && !t.starts_with('<'))
         {
             user_messages.push(UserMessage {
@@ -291,6 +293,28 @@ mod tests {
             vec!["src/lib.rs", "src/m.rs", "tests/t.rs"]
         );
         assert!(has_content(&payloads[0]));
+    }
+
+    #[test]
+    fn a_pasted_prompt_is_the_persons_message() {
+        let payloads = vec![turn(
+            "t1",
+            "2026-11-01T10:00:00Z",
+            Some("\n\n<pasted_content id=\"9f\">\nAdd `median`.\n</pasted_content>"),
+            json!([]),
+            json!([]),
+        )];
+        let place = SessionPlace {
+            source_session_id: "sess-1".into(),
+            cwd: Some("/r".into()),
+            git_branch: None,
+            git_branches: vec![],
+        };
+
+        let s = from_payloads(&place, &payloads).expect("rebuilds");
+
+        let texts: Vec<_> = s.user_messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["Add `median`."]);
     }
 
     #[test]

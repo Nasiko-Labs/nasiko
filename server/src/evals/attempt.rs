@@ -326,6 +326,9 @@ pub async fn finalize(state: &AppState, job: &Job) -> Result<()> {
             record.cost_usd = nasiko_evals::cost::check_priced(&routed)
                 .ok()
                 .map(|_| routed.cost_usd);
+            if stopped_by_rate_limit(&record.grade, u) {
+                record.grade.failure = Some(FailureClass::ProviderLimit);
+            }
         }
         record.original_cost_usd = original_costs.get(&attempt.task_id).copied().flatten();
         if attempt.record.is_some() {
@@ -345,9 +348,22 @@ pub async fn finalize(state: &AppState, job: &Job) -> Result<()> {
             )
         })
         .collect();
+    let arms: Vec<report::EffortArm> = run
+        .models
+        .0
+        .iter()
+        .filter_map(|m| {
+            Some(report::EffortArm {
+                run_model: m.name.clone(),
+                model: m.model.clone()?,
+                effort: m.reasoning_effort.clone()?,
+            })
+        })
+        .collect();
     let report = json!({
         "summary": summary,
         "headlines": headlines,
+        "effort_headlines": report::effort_headlines(&summary, &arms),
         "control": control,
         "prompt_version": nasiko_evals::prompt::PROMPT_VERSION,
         "opencode_version": nasiko_evals::images::opencode_version(),
@@ -358,6 +374,12 @@ pub async fn finalize(state: &AppState, job: &Job) -> Result<()> {
         .cleanup(Some(&format!("eval-run-{run_id}")))
         .await;
     Ok(())
+}
+
+/// Whether a provider rate limit, not the model, ended an unresolved attempt: its last router
+/// call was refused with HTTP 429. A 429 the agent recovered from does not count.
+fn stopped_by_rate_limit(grade: &Grade, usage: &AttemptUsage) -> bool {
+    !grade.resolved && usage.ended_on_rate_limit
 }
 
 /// The run model that is the dataset's original model, re-run in the same harness: the fair
@@ -502,6 +524,8 @@ mod tests {
             cost_usd: 0.5,
             worst_price_source: "Family".into(),
             estimated_calls: 0,
+            rate_limited_calls: 0,
+            ended_on_rate_limit: false,
         };
         let r = router_usage(&u);
         assert_eq!(r.usage.cache_write, 1);
@@ -511,5 +535,28 @@ mod tests {
             ..u
         };
         assert_eq!(router_usage(&unknown).worst_price, PriceQuality::Default);
+
+        // Only an unresolved attempt whose last call hit a 429 was stopped by the limit.
+        let limited = AttemptUsage {
+            rate_limited_calls: 2,
+            ended_on_rate_limit: true,
+            ..unknown.clone()
+        };
+        let recovered = AttemptUsage {
+            ended_on_rate_limit: false,
+            ..limited.clone()
+        };
+        assert!(stopped_by_rate_limit(
+            &grade((0, 1), (0, 0), false),
+            &limited
+        ));
+        assert!(!stopped_by_rate_limit(
+            &grade((0, 1), (0, 0), false),
+            &recovered
+        ));
+        assert!(!stopped_by_rate_limit(
+            &grade((1, 1), (0, 0), true),
+            &limited
+        ));
     }
 }

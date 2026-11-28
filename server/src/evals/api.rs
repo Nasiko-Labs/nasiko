@@ -324,6 +324,8 @@ pub struct ModelView {
     pub name: String,
     pub provider: String,
     pub model: Option<String>,
+    /// The config's reasoning effort; `None` is the model's default.
+    pub reasoning_effort: Option<String>,
     /// An original session used this model: ticked by default, as the fair comparison.
     #[sqlx(skip)]
     pub used: bool,
@@ -331,7 +333,7 @@ pub struct ModelView {
 
 async fn user_configs(state: &AppState, user_id: Uuid) -> ApiResult<Vec<ModelView>> {
     sqlx::query_as(
-        "SELECT id, name, provider, model FROM llm_configs \
+        "SELECT id, name, provider, model, reasoning_effort FROM llm_configs \
          WHERE created_by = $1 AND deleted_at IS NULL ORDER BY name",
     )
     .bind(user_id)
@@ -873,6 +875,7 @@ pub async fn create_run(
                     name: c.name.clone(),
                     provider: c.provider.clone(),
                     model: c.model.clone(),
+                    reasoning_effort: c.reasoning_effort.clone(),
                     builder: builders.contains(&c.id),
                 })
             })

@@ -347,6 +347,7 @@ mod tests {
             fallback_models: vec![],
             temperature,
             max_tokens: None,
+            reasoning_effort: None,
             has_llm_config: false,
             pinned_model: None,
             tier1_model: None,

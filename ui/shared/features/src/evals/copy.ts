@@ -33,6 +33,8 @@ export const copy = {
       started: 'Started',
       turns: 'Turns',
       cost: 'Est. cost',
+      model: 'Model',
+      effort: 'Effort',
     },
     /** Why a session can't be ticked. */
     ineligible: {
@@ -44,6 +46,17 @@ export const copy = {
       repo_not_accessible: "Your GitHub account can't read its repository",
       unsupported_harness: 'Not supported for this harness yet',
     } as Record<string, string>,
+  },
+  settings: {
+    title: 'Which Claude Code settings should you use?',
+    body: (repo: string) =>
+      `Your Claude Code sessions in ${repo}, by model and /effort: mean cost per session, cheapest first.`,
+    group: (setting: string, sessions: number, cost: string) =>
+      `${setting}: ${sessions} ${sessions === 1 ? 'session' : 'sessions'}, ${cost} each`,
+    cheaper: (cheap: string, costly: string, pct: number) =>
+      `${cheap} costs ${pct}% less per session than ${costly}.`,
+    check:
+      'Tick these sessions and generate a dataset to check whose work passes its tests, or run `nasiko eval settings-advice --dataset <id>` for the advice. Few sessions are a lead, not proof.',
   },
   benchmarks: {
     title: 'Pick benchmarks',

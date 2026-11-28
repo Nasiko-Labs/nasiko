@@ -876,6 +876,8 @@ struct Entry {
     request_id: Option<String>,
     #[serde(rename = "lastPrompt")]
     last_prompt: Option<String>,
+    /// The `/effort` the call was made at; Claude Code writes it on each assistant line.
+    effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1017,6 +1019,7 @@ impl Entry {
                 speed: usage.speed.clone(),
                 service_tier: usage.service_tier.clone(),
                 inference_geo: usage.inference_geo.clone(),
+                effort: self.effort.clone(),
                 conflicting_observations: false,
             }),
             started_at,

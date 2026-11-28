@@ -610,6 +610,10 @@ fn to_anthropic_request(req: &ChatRequest, cfg: &ResolvedConfig) -> Result<Value
     if let Some(stop) = stop_sequences(req) {
         body["stop_sequences"] = json!(stop);
     }
+    if let Some(effort) = cfg.reasoning_effort {
+        // Anthropic reads effort from `output_config`, not a top-level field.
+        body["output_config"] = json!({ "effort": effort.as_str() });
+    }
     if let Some(system) = system_field(&system_messages) {
         body["system"] = system;
     }
@@ -992,6 +996,7 @@ mod tests {
             fallback_models: vec![],
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
             has_llm_config: false,
             pinned_model: None,
             tier1_model: None,
@@ -1150,6 +1155,24 @@ mod tests {
         assert!(body.get("top_p").is_none());
         assert!(body.get("frequency_penalty").is_none());
         assert!(body.get("logit_bias").is_none());
+    }
+
+    #[test]
+    fn the_configs_reasoning_effort_goes_in_output_config() {
+        let req: ChatRequest =
+            serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+                .unwrap();
+        let cfg = ResolvedConfig {
+            reasoning_effort: Some(crate::effort::ReasoningEffort::Medium),
+            ..resolved()
+        };
+
+        let body = to_anthropic_request(&req, &cfg).unwrap();
+        let unset = to_anthropic_request(&req, &resolved()).unwrap();
+
+        assert_eq!(body["output_config"], json!({ "effort": "medium" }));
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(unset.get("output_config").is_none());
     }
 
     #[test]
