@@ -105,7 +105,14 @@ pub fn score(session: &SessionRecord, repo_roots: &[String], commit: &CommitFact
         .map(|l| normalise(l))
         .filter(|l| l.len() > 3)
         .collect();
-    let line_overlap = share(&meaningful, |l| written.iter().any(|w| w == l));
+    // cargo fmt may wrap one written line over several committed ones: a long enough
+    // committed line also counts when, spaces removed, it appears in what the session wrote.
+    let written_compact: String = written.iter().map(String::as_str).map(compact).collect();
+    let line_overlap = share(&meaningful, |l| {
+        let c = compact(l);
+        written.iter().any(|w| w == l)
+            || (c.len() >= MIN_WRAPPED_LEN && written_compact.contains(c.as_str()))
+    });
     let has_ai_trailer = commit
         .trailers
         .iter()
@@ -140,6 +147,14 @@ fn normalise(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Shortest committed line (spaces removed) that may be matched inside a wrapped one;
+/// shorter lines such as `Ok(())` are too common to prove anything.
+const MIN_WRAPPED_LEN: usize = 10;
+
+fn compact(line: &str) -> String {
+    line.split_whitespace().collect()
+}
+
 /// Whether a commit can be a task at all.
 pub fn is_eligible(commit: &CommitFacts) -> bool {
     !commit.is_merge && !commit.files.is_empty() && commit.files.len() <= MAX_FILES
@@ -165,10 +180,12 @@ pub fn decide(scored: &[LinkScore]) -> LinkDecision {
     match ranked.as_slice() {
         [] => LinkDecision::NoMatch,
         [best, ..] if best.total < ACCEPT_AT => LinkDecision::NoMatch,
-        [best, next, ..] if best.total - next.total < MIN_LEAD => LinkDecision::Ambiguous {
-            best: (*best).clone(),
-            runner_up: (*next).clone(),
-        },
+        [best, next, ..] if next.total >= ACCEPT_AT && best.total - next.total < MIN_LEAD => {
+            LinkDecision::Ambiguous {
+                best: (*best).clone(),
+                runner_up: (*next).clone(),
+            }
+        }
         [best, ..] => LinkDecision::Single {
             link: (*best).clone(),
         },
@@ -303,5 +320,63 @@ mod tests {
         assert!(in_window(&session(), &c));
         c.committed_at = at(30 + 121);
         assert!(!in_window(&session(), &c));
+    }
+
+    // Priya's example: her real commit passes the 0.60 mark; a teammate's typo fix
+    // to the same file fails it. Only one commit qualifies, so the session should link.
+    // Today's code returns Ambiguous instead and the session is thrown away.
+    #[test]
+    fn a_failing_rival_does_not_make_a_link_ambiguous() {
+        let roots = ["/r".to_string()];
+        // The session's real work, committed with Cargo.lock, no AI trailer.
+        let mut real = commit(
+            "real",
+            &["src/a.rs", "Cargo.lock"],
+            &["let retry = 3;", "fn go() {}"],
+        );
+        real.trailers.clear();
+        // A teammate's typo fix to the same file: none of the session's code.
+        let mut typo = commit("typo", &["src/a.rs"], &["// fix a typo in a comment"]);
+        typo.trailers.clear();
+
+        let real_score = score(&session(), &roots, &real); // 0.225 + 0.35 + 0 + 0.10 = 0.675
+        let typo_score = score(&session(), &roots, &typo); // 0.45 + 0 + 0 + 0.10 = 0.55
+        assert!(real_score.total >= ACCEPT_AT, "{real_score:?}");
+        assert!(typo_score.total < ACCEPT_AT, "{typo_score:?}");
+
+        let decision = decide(&[real_score, typo_score]);
+        assert!(
+            matches!(&decision, LinkDecision::Single { link } if link.sha == "real"),
+            "only one commit passed, yet the decision was {decision:?}"
+        );
+    }
+    // ===================== PART 1: THE TEST =====================
+    // Paste inside `mod tests { ... }` at the end of evals/src/link.rs,
+    // just before the file's last closing `}`.
+
+    // The session wrote one long line; cargo fmt wrapped it over five lines
+    // before the commit. It is the session's own code, so it should still link.
+    #[test]
+    fn code_reformatted_by_cargo_fmt_still_matches() {
+        let mut s = session();
+        s.edits[0].added_lines =
+            vec!["let result = compute(first_argument, second_argument, third_argument);".into()];
+        let mut c = commit(
+            "fmt",
+            &["src/a.rs"],
+            &[
+                "let result = compute(",
+                "    first_argument,",
+                "    second_argument,",
+                "    third_argument,",
+                ");",
+            ],
+        );
+        c.trailers.clear();
+        let scored = score(&s, &["/r".to_string()], &c);
+        assert!(
+            scored.total >= ACCEPT_AT,
+            "the session's own code, reformatted, scored {scored:?}"
+        );
     }
 }

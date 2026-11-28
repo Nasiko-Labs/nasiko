@@ -106,6 +106,17 @@ pub fn link_tasks(
         .filter(|c| link::in_window(session, c) && link::is_eligible(c))
         .collect();
     commits.sort_by_key(|c| c.committed_at);
+    // A rebased or cherry-picked copy carries the same change under a new sha; keep the
+    // earliest, so one piece of work gives one task.
+    let mut seen: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    commits.retain(|c| {
+        let change = (c.files.clone(), c.added_lines.clone());
+        let new = !seen.contains(&change);
+        if new {
+            seen.push(change);
+        }
+        new
+    });
     let scores: Vec<LinkScore> = commits
         .iter()
         .map(|c| link::score(session, roots, c))
@@ -636,5 +647,44 @@ mod tests {
         let files = diff::parse_unified(&patch::diff_texts("src/lib.rs", Some(base), &tests_only))
             .expect("parses");
         assert!(graded_files(files, &texts).expect("grades").is_empty());
+    }
+    // Paste this inside `mod tests { ... }` at the end of evals/src/harvest.rs,
+    // just before the file's last closing `}`.
+    //
+    // The session works on fix/x and commits there. Its pull request is then
+    // rebase-merged onto main within the two-hour window, so main gets a copy of
+    // the same change under a new sha. A teammate's README commit lands between.
+    // One piece of work should give one task. Today it gives two.
+    #[test]
+    fn a_commit_and_its_rebased_copy_are_one_task_not_two() {
+        let mut s = session();
+        s.git_branch = Some("fix/x".into());
+        s.git_branches = vec!["fix/x".into()];
+        let original = CommitFacts {
+            branches: vec!["fix/x".into()],
+            ..commit("c1aaaaaaaa", "2026-11-01T10:30:00Z")
+        };
+        let teammate = CommitFacts {
+            files: vec!["README.md".into()],
+            added_lines: vec!["someone else's words".into()],
+            trailers: vec![],
+            branches: vec!["main".into()],
+            ..commit("u1", "2026-11-01T10:40:00Z")
+        };
+        let rebased_copy = CommitFacts {
+            parent: "u1".into(),
+            branches: vec!["main".into()],
+            ..commit("c2bbbbbbbb", "2026-11-01T10:50:00Z")
+        };
+        let roots = vec!["/r".to_string()];
+        let tasks = link_tasks(&s, &roots, vec![original, teammate, rebased_copy]).expect("links");
+        let shas: Vec<&str> = tasks.iter().map(|t| t.first().sha.as_str()).collect();
+        assert_eq!(
+            tasks.len(),
+            1,
+            "one piece of work became {} tasks: {shas:?}",
+            tasks.len()
+        );
+        assert_eq!(shas, ["c1aaaaaaaa"]);
     }
 }
