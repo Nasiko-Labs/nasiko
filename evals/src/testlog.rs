@@ -11,6 +11,7 @@ pub enum LogParserKind {
     Cargo,
     GoTest,
     Pytest,
+    JsJson,
 }
 
 impl LogParserKind {
@@ -21,6 +22,7 @@ impl LogParserKind {
             LogParserKind::Cargo => "parse_log_cargo",
             LogParserKind::GoTest => "parse_log_gotest",
             LogParserKind::Pytest => "parse_log_pytest",
+            LogParserKind::JsJson => "parse_log_jsjson",
         }
     }
 }
@@ -42,6 +44,60 @@ pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
         LogParserKind::Cargo => parse_cargo(output),
         LogParserKind::GoTest => parse_gotest(output),
         LogParserKind::Pytest => parse_pytest(output),
+        LogParserKind::JsJson => parse_js_json(output),
+    }
+}
+
+/// Markers the jest/vitest command prints around its `--json` report (Task 3 builds the command).
+pub const JS_JSON_BEGIN: &str = "---NASIKO-JSON-BEGIN---";
+pub const JS_JSON_END: &str = "---NASIKO-JSON-END---";
+
+/// Reads jest/vitest JSON reports found between column-0 BEGIN/END marker lines. Keys are
+/// `<file>::<ancestors > title>`; a repeated key in one file gets ` #2`, ` #3`. A block that is
+/// not valid JSON, an unterminated one, and a suite with no assertions add nothing.
+fn parse_js_json(output: &str) -> TestResults {
+    let mut results = TestResults::new();
+    let mut block: Option<String> = None;
+    for line in output.lines() {
+        if line.starts_with(JS_JSON_END) {
+            let Some(json) = block.take() else { continue };
+            if let Ok(report) = serde_json::from_str::<serde_json::Value>(&json) {
+                add_js_report(&report, &mut results);
+            }
+        } else if let Some(b) = block.as_mut() {
+            b.push_str(line);
+            b.push('\n');
+        } else if line.starts_with(JS_JSON_BEGIN) {
+            block = Some(String::new());
+        }
+    }
+    results
+}
+
+fn add_js_report(report: &serde_json::Value, results: &mut TestResults) {
+    let str_of = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    for file in report["testResults"].as_array().into_iter().flatten() {
+        let name = str_of(&file["name"]);
+        let name = name.strip_prefix("/testbed/").unwrap_or(&name);
+        let mut seen: BTreeMap<String, u32> = BTreeMap::new();
+        for t in file["assertionResults"].as_array().into_iter().flatten() {
+            let status = match t["status"].as_str() {
+                Some("passed") => TestStatus::Passed,
+                Some("failed") => TestStatus::Failed,
+                Some("pending" | "skipped" | "todo" | "disabled") => TestStatus::Ignored,
+                _ => continue,
+            };
+            let mut parts: Vec<String> =
+                t["ancestorTitles"].as_array().into_iter().flatten().map(str_of).collect();
+            parts.push(str_of(&t["title"]));
+            let mut key = format!("{name}::{}", parts.join(" > "));
+            let n = seen.entry(key.clone()).or_insert(0);
+            *n += 1;
+            if *n > 1 {
+                key = format!("{key} #{n}");
+            }
+            results.insert(key, status);
+        }
     }
 }
 
@@ -339,5 +395,62 @@ ERROR tests/test_c.py - x
     fn pytest_parser_serialises_as_pytest() {
         assert_eq!(serde_json::to_string(&LogParserKind::Pytest).unwrap(), "\"pytest\"");
         assert_eq!(LogParserKind::Pytest.swebench_name(), "parse_log_pytest");
+    }
+
+    fn js_log(json: &str) -> String {
+        format!("noise\n---NASIKO-JSON-BEGIN---\n{json}\n---NASIKO-JSON-END---\n")
+    }
+    const JS_OK: &str = r#"{"testResults":[
+ {"name":"/testbed/src/a.test.ts","status":"failed","assertionResults":[
+   {"ancestorTitles":["Parser"],"title":"reads","status":"passed"},
+   {"ancestorTitles":["Parser","nested"],"title":"fails","status":"failed"},
+   {"ancestorTitles":[],"title":"later","status":"pending"},
+   {"ancestorTitles":[],"title":"someday","status":"todo"},
+   {"ancestorTitles":[],"title":"dup","status":"passed"},
+   {"ancestorTitles":[],"title":"dup","status":"failed"}]},
+ {"name":"/testbed/src/b.test.ts","status":"passed","assertionResults":[
+   {"ancestorTitles":["Parser"],"title":"reads","status":"passed"}]},
+ {"name":"/testbed/src/broken.test.ts","status":"failed","assertionResults":[]}]}"#;
+
+    #[test]
+    fn js_results_are_keyed_by_file_so_same_names_do_not_collide() {
+        let r = parse(LogParserKind::JsJson, &js_log(JS_OK));
+        assert_eq!(r.get("src/a.test.ts::Parser > reads"), Some(&TestStatus::Passed));
+        assert_eq!(r.get("src/b.test.ts::Parser > reads"), Some(&TestStatus::Passed));
+    }
+    #[test]
+    fn js_nested_skipped_todo_and_failed_statuses() {
+        let r = parse(LogParserKind::JsJson, &js_log(JS_OK));
+        assert_eq!(r.get("src/a.test.ts::Parser > nested > fails"), Some(&TestStatus::Failed));
+        assert_eq!(r.get("src/a.test.ts::later"), Some(&TestStatus::Ignored));
+        assert_eq!(r.get("src/a.test.ts::someday"), Some(&TestStatus::Ignored));
+    }
+    #[test]
+    fn js_duplicate_names_in_one_file_get_a_counter() {
+        let r = parse(LogParserKind::JsJson, &js_log(JS_OK));
+        assert_eq!(r.get("src/a.test.ts::dup"), Some(&TestStatus::Passed));
+        assert_eq!(r.get("src/a.test.ts::dup #2"), Some(&TestStatus::Failed));
+    }
+    #[test]
+    fn a_js_suite_that_fails_to_load_adds_nothing_and_parsing_continues() {
+        let r = parse(LogParserKind::JsJson, &js_log(JS_OK));
+        assert!(!r.keys().any(|k| k.starts_with("src/broken.test.ts")));
+        assert_eq!(r.len(), 7);
+    }
+    #[test]
+    fn js_without_a_json_block_or_with_a_bad_one_is_empty() {
+        assert!(parse(LogParserKind::JsJson, "PASS src/a.test.ts\n").is_empty());
+        assert!(parse(LogParserKind::JsJson, &js_log("{not json")).is_empty());
+        assert!(parse(LogParserKind::JsJson, "---NASIKO-JSON-BEGIN---\n").is_empty()); // killed mid-run
+    }
+    #[test]
+    fn an_indented_marker_inside_test_output_is_not_a_block() {
+        let log = "  ---NASIKO-JSON-BEGIN---\n{\"testResults\":[]}\n  ---NASIKO-JSON-END---\n";
+        assert!(parse(LogParserKind::JsJson, log).is_empty());
+    }
+    #[test]
+    fn js_parser_serialises_as_jsjson() {
+        assert_eq!(serde_json::to_string(&LogParserKind::JsJson).unwrap(), "\"jsjson\"");
+        assert_eq!(LogParserKind::JsJson.swebench_name(), "parse_log_jsjson");
     }
 }
