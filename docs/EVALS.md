@@ -159,6 +159,21 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 `report`, `costs`, `export`, `clean`. Its model calls still go through the router, as your
 `eval` identity, one model at a time.
 
+### Tasks from commit history: `harvest-commits`
+
+`nasiko eval local harvest-commits --repo <path> [--since YYYY-MM-DD] [--limit N]` builds tasks
+from a repository's commit history alone, with no coding sessions, so any public repository can
+become a dataset. Every commit that changes code together with a test module becomes a
+candidate task; the rest are counted with their reason (`no_tests`, `no_fix`,
+`binary_without_content`, `not_eligible` for merges, root commits and commits of more than 40
+files). Rerunning skips commits already looked at.
+
+Be clear about what these tasks are: **the request is the commit's message, not a person's
+prompt**, rewritten into an issue by the rewriter, and a commit whose message only names the
+change (no problem stated) is rejected there. There is no original session, so there is no
+original cost and no "saving vs original": models are compared with each other (`control`).
+Tasks are marked `source: "git-history"`.
+
 ## Limits and known gaps
 
 * Claude Code sessions, and Cargo or Python (pytest) repositories only.
