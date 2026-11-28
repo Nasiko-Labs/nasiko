@@ -14,6 +14,7 @@ pub use nasiko_evals::harvest::Outcome;
 use nasiko_evals::harvest::{self, FileVersions};
 use nasiko_evals::link::{self, LinkDecision};
 use nasiko_evals::session::claude_code::parse_claude_code_log;
+use nasiko_evals::spec::{self, Language};
 use serde::Serialize;
 
 use super::git::{Repo, TimeWindow};
@@ -177,19 +178,22 @@ fn save_task(
     linked: harvest::Linked,
 ) -> Result<Option<String>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
-    let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
-        versions.insert(
-            path.clone(),
-            FileVersions {
-                base: repo.file_at(&base, &path)?,
-                gold: repo.file_at(&gold, &path)?.unwrap_or_default(),
-            },
-        );
+    let language = repo_language(store, repo, &gold);
+    let mut split = harvest::split_for(&repo.diff(&base, &gold)?, language)?;
+    if language == Language::Rust {
+        let mut versions = BTreeMap::new();
+        for path in harvest::inline_test_paths(&split) {
+            versions.insert(
+                path.clone(),
+                FileVersions {
+                    base: repo.file_at(&base, &path)?,
+                    gold: repo.file_at(&gold, &path)?.unwrap_or_default(),
+                },
+            );
+        }
+        harvest::split_inline_rust_tests(&mut split, &versions)?;
     }
-    harvest::split_inline_rust_tests(&mut split, &versions)?;
-    if !harvest::has_tests(&split) {
+    if !harvest::has_tests_for(&split, language) {
         return Ok(None);
     }
     let task = harvest::draft_task(&repo.full_name(), &linked, split);
@@ -209,6 +213,16 @@ fn save_task(
         },
     )?;
     Ok(Some(id))
+}
+
+fn repo_language(store: &Store, repo: &Repo, git_ref: &str) -> Language {
+    if let Ok(Some(spec)) = store.load_spec(&repo.slug()) {
+        return spec.language;
+    }
+    repo.root_files(git_ref)
+        .ok()
+        .and_then(|files| spec::detect_language(&files))
+        .unwrap_or(Language::Rust)
 }
 
 #[derive(Serialize)]

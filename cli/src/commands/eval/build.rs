@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec};
+use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec, Language};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
 use super::containers::{Containers, ImageBuild, JobLimits, JobSpec, Mount, Network};
@@ -20,11 +20,15 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
-        .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
+    let toolchain = match spec::detect_language(&root) {
+        Some(Language::Rust) => ["rust-toolchain.toml", "rust-toolchain"]
+            .iter()
+            .find_map(|f| repo.file_at("HEAD", f).ok().flatten()),
+        Some(Language::Python) => repo.file_at("HEAD", ".python-version").ok().flatten(),
+        None => None,
+    };
     let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+        .context("only Cargo (Rust) and Python (pytest) repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -116,7 +120,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, &spec, task)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -165,9 +169,15 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
+/// The task's test scope: Cargo package/target scope for Rust, or pytest paths for Python.
+fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
+    match spec.language {
+        Language::Rust => rust_test_scope(repo, task),
+        Language::Python => Ok(spec::python_test_scope(&task.test_patch)?),
+    }
+}
+
+fn rust_test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {
@@ -380,5 +390,85 @@ mod tests {
     #[test]
     fn names_are_safe_for_docker() {
         assert_eq!(sanitize("repo__a1/b c"), "repo__a1-b-c");
+    }
+
+    #[test]
+    fn python_spec_detect_and_scope_do_not_need_cargo() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo_dir = dir.path().join("pyrepo");
+        fs::create_dir_all(repo_dir.join("tests")).expect("mkdir");
+        fs::write(
+            repo_dir.join("pyproject.toml"),
+            "[project]\nname = \"pyrepo\"\n",
+        )
+        .expect("write");
+        fs::write(repo_dir.join(".python-version"), "3.11\n").expect("write");
+        fs::write(repo_dir.join("tests/test_app.py"), "def test_ok(): pass\n").expect("write");
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        let store = Store::new(EvalLayout::new(dir.path().join("evals")));
+        let spec = spec_detect(&store, &repo_dir).expect("detects python");
+        assert_eq!(spec.language, Language::Python);
+        assert_eq!(spec.toolchain_image, "python:3.11-trixie");
+
+        let repo = Repo::open(&repo_dir).expect("open");
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.test_patch = "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1 @@\n-def test_ok(): pass\n+def test_ok(): assert True\n".into();
+        let scope = test_scope(&repo, &spec, &task).expect("python scope");
+        assert_eq!(scope, vec!["tests/test_app.py"]);
+
+        task.test_patch.clear();
+        assert_eq!(
+            test_scope(&repo, &spec, &task).expect("fallback"),
+            vec!["."]
+        );
+    }
+
+    #[test]
+    fn python_collection_failure_marks_run_as_not_built() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(EvalLayout::new(dir.path()));
+        let fake = FakeContainers::default();
+        *fake.outcomes.lock().expect("lock") = vec![
+            outcome(0, "1 passed in 0.01s\n"),
+            outcome(EXIT_BUILD, "ImportError while importing test module\n"),
+            outcome(0, "1 passed in 0.01s\n"),
+        ];
+        let spec = spec::propose("o/py", &["pyproject.toml".into()], None).expect("python");
+        let task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        let ctx = GateCtx {
+            store: &store,
+            containers: &fake,
+            task: &task,
+            spec: &spec,
+            limits: test_limits(&spec, 2048),
+        };
+        let pristine = ctx.run(Setup::Pristine, 1).expect("pristine");
+        let before = ctx.run(Setup::Before, 1).expect("before");
+        let after = ctx.run(Setup::After, 1).expect("after");
+        assert!(pristine.built);
+        assert!(!before.built);
+        assert!(after.built);
     }
 }

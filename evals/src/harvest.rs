@@ -20,6 +20,7 @@ use crate::diff::{self, DiffError, FileDiff, SplitPatch, TestPathRules};
 use crate::instance::{self, NasikoExtras, OriginalRun, TaskInstance, TaskStatus, TestSource};
 use crate::link::{self, CommitFacts, LinkDecision, LinkScore};
 use crate::session::SessionRecord;
+use crate::spec::Language;
 use crate::{patch, rust_tests};
 
 /// What happened to one session.
@@ -181,11 +182,17 @@ fn one_task(
     })
 }
 
-/// The linked commits' full diff (`first.parent..last`), split into fix and test files.
+/// The linked commits' full diff (`first.parent..last`), split into fix and Rust test files.
 pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
+    split_for(full_diff, Language::Rust)
+}
+
+/// The linked commits' full diff (`first.parent..last`), split into fix and test files for
+/// `language`.
+pub fn split_for(full_diff: &str, language: Language) -> Result<SplitPatch, DiffError> {
     Ok(diff::split_tests(
         diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
+        &TestPathRules::for_language(language),
     ))
 }
 
@@ -259,16 +266,37 @@ pub fn split_inline_rust_tests(
     Ok(())
 }
 
-/// Whether the test patch changes a test, not just test helpers: a commit whose only test
-/// changes are in shared helpers (`tests/common/mod.rs`) or that has none cannot yield a test
-/// that fails before the fix and passes after it. A test file counts when it is an integration
-/// test target (`tests/<name>.rs`, `tests/<name>/main.rs`), lies outside a `tests/` folder (an
-/// inline test module moved here, a `*_test.rs`), or adds a `#[…test…]` attribute.
+/// Whether the Rust test patch changes a test, not just test helpers.
 pub fn has_tests(split: &SplitPatch) -> bool {
-    split
-        .test
-        .iter()
-        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f))
+    has_tests_for(split, Language::Rust)
+}
+
+/// Whether the test patch for `language` changes a real test, not just shared test helpers
+/// (`tests/common/mod.rs` in Rust, `tests/conftest.py` or helper modules in Python).
+pub fn has_tests_for(split: &SplitPatch, language: Language) -> bool {
+    match language {
+        Language::Rust => split
+            .test
+            .iter()
+            .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || adds_test_attr(f)),
+        Language::Python => split
+            .test
+            .iter()
+            .any(|f| diff::is_python_test_filename(f.path()) || adds_python_test(f)),
+    }
+}
+
+fn adds_python_test(file: &FileDiff) -> bool {
+    file.added.iter().any(|line| {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("async ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        rest.strip_prefix("def ")
+            .map(str::trim_start)
+            .is_some_and(|sig| sig.starts_with("test_"))
+    })
 }
 
 fn in_tests_folder(path: &str) -> bool {
@@ -636,5 +664,65 @@ mod tests {
         let files = diff::parse_unified(&patch::diff_texts("src/lib.rs", Some(base), &tests_only))
             .expect("parses");
         assert!(graded_files(files, &texts).expect("grades").is_empty());
+    }
+
+    #[test]
+    fn python_splits_and_never_runs_rust_inline_test_restoration() {
+        let py_src = "def f():\n    return 1\n";
+        let py_src_new = "def f():\n    return 2\n";
+        let diff = format!(
+            "{}{}",
+            patch::diff_texts("src/app.py", Some(py_src), py_src_new),
+            patch::diff_texts(
+                "tests/nested/test_app.py",
+                None,
+                "def test_f():\n    assert True\n"
+            ),
+        );
+        let mut parts = split_for(&diff, Language::Python).expect("splits");
+        assert_eq!(parts.gold.len(), 1);
+        assert_eq!(parts.test.len(), 1);
+        assert!(inline_test_paths(&parts).is_empty());
+        split_inline_rust_tests(&mut parts, &BTreeMap::new()).expect("no-op for py");
+        assert_eq!(parts.gold.len(), 1);
+        assert!(has_tests_for(&parts, Language::Python));
+
+        let files = diff::parse_unified(&patch::diff_texts("src/app.py", Some(py_src), py_src_new))
+            .expect("parses");
+        assert!(graded_paths(&files).is_empty());
+        let graded = graded_files(files.clone(), &BTreeMap::new()).expect("unchanged");
+        assert_eq!(graded, files);
+    }
+
+    #[test]
+    fn python_has_tests_handles_helpers_and_test_files() {
+        let py_only = |path: &str, old: &str, new: &str| {
+            split_for(&patch::diff_texts(path, Some(old), new), Language::Python).expect("splits")
+        };
+        assert!(!has_tests_for(
+            &py_only("src/app.py", "def a(): pass\n", "def a(): return 1\n"),
+            Language::Python
+        ));
+        assert!(!has_tests_for(
+            &py_only(
+                "tests/conftest.py",
+                "def fx(): pass\n",
+                "def fx(): return 1\n"
+            ),
+            Language::Python
+        ));
+        assert!(has_tests_for(
+            &py_only(
+                "tests/helpers.py",
+                "\n",
+                "async def test_async():\n    pass\n"
+            ),
+            Language::Python
+        ));
+        assert!(has_tests_for(
+            &py_only("pkg/calc_test.py", "x = 1\n", "x = 2\n"),
+            Language::Python
+        ));
+        assert!(!has_tests_for(&SplitPatch::default(), Language::Python));
     }
 }

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::diff;
 use crate::testlog::LogParserKind;
 
 /// Build and test settings for one repository.
@@ -41,6 +42,7 @@ pub struct EnvSpec {
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Python,
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
@@ -48,17 +50,70 @@ pub enum Language {
 /// need glibc 2.38+ and GCC 14's C++ runtime.
 pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
 
-/// Proposes a spec from the files at the repo root; `toolchain` is the content of
-/// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
-pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
-    if !root_files.iter().any(|f| f == "Cargo.toml") {
-        return None;
+/// Default Python toolchain image when the repo pins none. Debian 13 (trixie), matching
+/// [`DEFAULT_RUST_IMAGE`], so C extensions and system tools are available.
+pub const DEFAULT_PYTHON_IMAGE: &str = "python:3.12-trixie";
+
+/// Test-file globs for a Rust workspace.
+pub const RUST_TEST_PATHS: [&str; 4] = [
+    "**/tests/**",
+    "**/*_test.rs",
+    "**/*_tests.rs",
+    "**/tests.rs",
+];
+
+/// Test-file globs matching pytest discovery and common Python repository layouts.
+pub const PYTHON_TEST_PATHS: [&str; 7] = [
+    "**/tests/**",
+    "**/test/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/*_tests.py",
+    "**/tests.py",
+    "**/conftest.py",
+];
+
+const PYTHON_METADATA_FILES: [&str; 4] = [
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+];
+
+/// Detects the primary evaluation language from repository root entries.
+///
+/// Rust (`Cargo.toml`) takes precedence so mixed Rust/Python repositories or Rust workspaces
+/// with helper Python scripts stay on Cargo. Bare `.py` files without clear Python project
+/// metadata return `None`.
+pub fn detect_language(root_files: &[String]) -> Option<Language> {
+    if root_files.iter().any(|f| f == "Cargo.toml") {
+        return Some(Language::Rust);
     }
+    if root_files
+        .iter()
+        .any(|f| PYTHON_METADATA_FILES.contains(&f.as_str()))
+    {
+        return Some(Language::Python);
+    }
+    None
+}
+
+/// Proposes a spec from the files at the repo root; `toolchain` is the content of
+/// `rust-toolchain.toml` / `rust-toolchain` (for Rust) or `.python-version` (for Python) when
+/// present. `None` for unsupported repos.
+pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
+    match detect_language(root_files)? {
+        Language::Rust => Some(propose_rust(repo, toolchain)),
+        Language::Python => Some(propose_python(repo, root_files, toolchain)),
+    }
+}
+
+fn propose_rust(repo: &str, toolchain: Option<&str>) -> EnvSpec {
     let image = toolchain
         .and_then(rust_channel)
         .map(|v| format!("rust:{v}-trixie"))
         .unwrap_or_else(|| DEFAULT_RUST_IMAGE.to_string());
-    Some(EnvSpec {
+    EnvSpec {
         repo: repo.to_string(),
         language: Language::Rust,
         toolchain_image: image,
@@ -73,17 +128,65 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
         setup: vec!["cargo fetch".into()],
         build_cmd: "cargo test {scope} --no-run".into(),
         test_cmd: "cargo test {scope} --no-fail-fast".into(),
-        test_paths: vec![
-            "**/tests/**".into(),
-            "**/*_test.rs".into(),
-            "**/*_tests.rs".into(),
-            "**/tests.rs".into(),
-        ],
+        test_paths: RUST_TEST_PATHS.iter().map(|&s| s.to_string()).collect(),
         log_parser: LogParserKind::Cargo,
         timeout_secs: 1800,
         memory_mib: DEFAULT_MEMORY_MIB,
         local_path: None,
-    })
+    }
+}
+
+fn propose_python(repo: &str, root_files: &[String], toolchain: Option<&str>) -> EnvSpec {
+    let image = toolchain
+        .and_then(python_version)
+        .map(|v| format!("python:{v}-trixie"))
+        .unwrap_or_else(|| DEFAULT_PYTHON_IMAGE.to_string());
+    EnvSpec {
+        repo: repo.to_string(),
+        language: Language::Python,
+        toolchain_image: image,
+        system_packages: Vec::new(),
+        setup: python_setup(root_files),
+        build_cmd: "pytest --collect-only -q {scope}".into(),
+        test_cmd: "pytest -rA {scope}".into(),
+        test_paths: PYTHON_TEST_PATHS.iter().map(|&s| s.to_string()).collect(),
+        log_parser: LogParserKind::Pytest,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    }
+}
+
+fn python_setup(root_files: &[String]) -> Vec<String> {
+    let mut cmds = vec!["pip install --no-cache-dir pytest".to_string()];
+    if root_files.iter().any(|f| f == "requirements.txt") {
+        cmds.push("pip install --no-cache-dir -r requirements.txt".to_string());
+    }
+    if root_files
+        .iter()
+        .any(|f| matches!(f.as_str(), "pyproject.toml" | "setup.py" | "setup.cfg"))
+    {
+        cmds.push("pip install --no-cache-dir -e .".to_string());
+    }
+    cmds
+}
+
+/// A pinned CPython version from `.python-version`, e.g. `3.11` or `3.12.4`.
+pub fn python_version(text: &str) -> Option<String> {
+    let value = text.lines().next()?.trim();
+    let mut parts = value.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let rest_ok = parts
+        .next()
+        .is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        && parts.next().is_none();
+    (major.chars().all(|c| c.is_ascii_digit())
+        && !major.is_empty()
+        && minor.chars().all(|c| c.is_ascii_digit())
+        && !minor.is_empty()
+        && rest_ok)
+        .then(|| value.to_string())
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -123,6 +226,57 @@ pub fn cargo_scope(packages: &[String]) -> Vec<String> {
         return vec!["--workspace".into()];
     }
     packages.iter().map(|p| format!("-p {p}")).collect()
+}
+
+/// Resolves a pytest scope from the task's `test_patch`, falling back safely to `["."]`.
+///
+/// Deleted files, `conftest.py` / `__init__.py` helpers, non-`.py` files, and malformed or
+/// shell-unsafe paths are excluded. Explicit Python test filenames (`test_*.py`, `*_test.py`,
+/// `*_tests.py`, `tests.py`) take precedence over custom `.py` files inside `tests/` / `test/`.
+pub fn python_test_scope(test_patch: &str) -> Result<Vec<String>, diff::DiffError> {
+    let files = diff::parse_unified(test_patch)?;
+    let candidates: Vec<&str> = files
+        .iter()
+        .filter(|f| f.new_path.is_some())
+        .map(diff::FileDiff::path)
+        .filter(|p| is_safe_pytest_path(p) && p.ends_with(".py"))
+        .collect();
+    let mut scope: Vec<String> = candidates
+        .iter()
+        .copied()
+        .filter(|p| diff::is_python_test_filename(p))
+        .map(str::to_string)
+        .collect();
+    if scope.is_empty() {
+        scope = candidates
+            .into_iter()
+            .filter(|p| diff::in_python_test_dir(p) && !is_python_test_helper(p))
+            .map(str::to_string)
+            .collect();
+    }
+    scope.sort();
+    scope.dedup();
+    if scope.is_empty() {
+        return Ok(vec![".".to_string()]);
+    }
+    Ok(scope)
+}
+
+fn is_python_test_helper(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(name, "conftest.py" | "__init__.py")
+}
+
+fn is_safe_pytest_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('-')
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_.-".contains(c))
 }
 
 /// A file a task's fix or tests change, with the Cargo package that owns it.
@@ -321,8 +475,92 @@ mod tests {
     fn proposes_rust_for_cargo_repos() {
         let spec =
             propose("o/r", &["Cargo.toml".into()], Some("channel = \"1.92\"")).expect("rust");
+        assert_eq!(spec.language, Language::Rust);
         assert_eq!(spec.toolchain_image, "rust:1.92-trixie");
         assert!(propose("o/r", &["package.json".into()], None).is_none());
+    }
+
+    #[test]
+    fn detects_python_and_preserves_rust_precedence() {
+        let py_project = propose("o/r", &["pyproject.toml".into()], Some("3.11\n")).expect("py");
+        assert_eq!(py_project.language, Language::Python);
+        assert_eq!(py_project.log_parser, LogParserKind::Pytest);
+        assert_eq!(py_project.toolchain_image, "python:3.11-trixie");
+        assert_eq!(py_project.build_cmd, "pytest --collect-only -q {scope}");
+        assert_eq!(py_project.test_cmd, "pytest -rA {scope}");
+        assert_eq!(
+            py_project.setup,
+            vec![
+                "pip install --no-cache-dir pytest",
+                "pip install --no-cache-dir -e ."
+            ]
+        );
+
+        let py_reqs = propose("o/r", &["requirements.txt".into()], None).expect("py reqs");
+        assert_eq!(py_reqs.language, Language::Python);
+        assert_eq!(py_reqs.toolchain_image, DEFAULT_PYTHON_IMAGE);
+        assert_eq!(
+            py_reqs.setup,
+            vec![
+                "pip install --no-cache-dir pytest",
+                "pip install --no-cache-dir -r requirements.txt"
+            ]
+        );
+
+        let rust_only = propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        assert_eq!(rust_only.language, Language::Rust);
+
+        let mixed = propose(
+            "o/r",
+            &[
+                "Cargo.toml".into(),
+                "pyproject.toml".into(),
+                "requirements.txt".into(),
+                "helper.py".into(),
+            ],
+            None,
+        )
+        .expect("mixed stays rust");
+        assert_eq!(mixed.language, Language::Rust);
+
+        assert!(
+            propose(
+                "o/r",
+                &["README.md".into(), "main.py".into(), "test_main.py".into()],
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn resolves_python_test_scope_and_falls_back_safely() {
+        let single = "diff --git a/tests/test_math.py b/tests/test_math.py\n--- a/tests/test_math.py\n+++ b/tests/test_math.py\n@@ -1 +1 @@\n-assert False\n+assert True\n";
+        assert_eq!(
+            python_test_scope(single).unwrap(),
+            vec!["tests/test_math.py"]
+        );
+
+        let multi_with_conftest = "\
+diff --git a/tests/conftest.py b/tests/conftest.py\n--- a/tests/conftest.py\n+++ b/tests/conftest.py\n@@ -1 +1 @@\n+# cfg\n\
+diff --git a/pkg/b_test.py b/pkg/b_test.py\n--- /dev/null\n+++ b/pkg/b_test.py\n@@ -0,0 +1 @@\n+def test_b(): pass\n\
+diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1 @@\n+def test_a(): pass\n\
+diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -2 +2 @@\n+def test_a2(): pass\n";
+        assert_eq!(
+            python_test_scope(multi_with_conftest).unwrap(),
+            vec!["pkg/b_test.py", "tests/test_a.py"]
+        );
+
+        let deleted_only = "diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n";
+        assert_eq!(python_test_scope(deleted_only).unwrap(), vec!["."]);
+
+        let malformed = "\
+diff --git a/-bad.py b/-bad.py\n--- a/-bad.py\n+++ b/-bad.py\n@@ -0,0 +1 @@\n+#\n\
+diff --git a/../escape_test.py b/../escape_test.py\n--- a/../escape_test.py\n+++ b/../escape_test.py\n@@ -0,0 +1 @@\n+#\n\
+diff --git a/has space/test_a.py b/has space/test_a.py\n--- a/has space/test_a.py\n+++ b/has space/test_a.py\n@@ -0,0 +1 @@\n+#\n\
+diff --git a/tests/bad;rm.py b/tests/bad;rm.py\n--- a/tests/bad;rm.py\n+++ b/tests/bad;rm.py\n@@ -0,0 +1 @@\n+#\n";
+        assert_eq!(python_test_scope(malformed).unwrap(), vec!["."]);
+        assert_eq!(python_test_scope("").unwrap(), vec!["."]);
     }
 
     #[test]
@@ -343,5 +581,10 @@ mod tests {
         assert!(apply < build && build < test);
         assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast"));
         assert_eq!(cargo_scope(&[]), vec!["--workspace"]);
+
+        let py = propose("o/r", &["pyproject.toml".into()], None).expect("python");
+        let py_script = eval_script(&py, &["tests/test_a.py".into()]);
+        assert!(py_script.contains("pytest --collect-only -q tests/test_a.py || exit 12"));
+        assert!(py_script.contains("pytest -rA tests/test_a.py"));
     }
 }

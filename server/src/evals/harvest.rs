@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use nasiko_evals::harvest::{self, FileVersions, Linked, Outcome};
 use nasiko_evals::link;
+use nasiko_evals::spec::{self, Language};
 use nasiko_evals::{TaskSource, TaskStatus};
 use serde_json::json;
 
@@ -136,19 +137,24 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
-    let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
-        versions.insert(
-            path.clone(),
-            FileVersions {
-                base: forge.file_at(&base, &path).await?,
-                gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
-            },
-        );
+    let spec = store::spec(db, user, &forge.repo).await?;
+    let language = spec.as_ref().map_or(Language::Rust, |s| s.language);
+    let mut split = harvest::split_for(&forge.diff(&base, &gold).await?, language)
+        .context("unreadable diff")?;
+    if language == Language::Rust {
+        let mut versions = BTreeMap::new();
+        for path in harvest::inline_test_paths(&split) {
+            versions.insert(
+                path.clone(),
+                FileVersions {
+                    base: forge.file_at(&base, &path).await?,
+                    gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
+                },
+            );
+        }
+        harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
     }
-    harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
-    if !harvest::has_tests(&split) {
+    if !harvest::has_tests_for(&split, language) {
         return Err(skipped(Outcome::NoTests.label()));
     }
     let mut task = harvest::draft_task(&forge.repo, linked, split);
@@ -157,11 +163,12 @@ async fn draft_and_insert(
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
-    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+        task.x_nasiko.reject_reason = Some(
+            "unsupported: only Cargo (Rust) and Python (pytest) repositories can be built so far"
+                .into(),
+        );
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"
@@ -216,14 +223,27 @@ async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Resul
     }
     let head = forge.default_branch.as_str();
     let root = forge.root_files(head).await?;
-    let mut toolchain = None;
-    for name in ["rust-toolchain.toml", "rust-toolchain"] {
-        if root.iter().any(|f| f == name) {
-            toolchain = forge.file_at(head, name).await?;
-            break;
+    let toolchain = match spec::detect_language(&root) {
+        Some(Language::Rust) => {
+            let mut found = None;
+            for name in ["rust-toolchain.toml", "rust-toolchain"] {
+                if root.iter().any(|f| f == name) {
+                    found = forge.file_at(head, name).await?;
+                    break;
+                }
+            }
+            found
         }
-    }
-    if let Some(spec) = nasiko_evals::spec::propose(&forge.repo, &root, toolchain.as_deref()) {
+        Some(Language::Python) => {
+            if root.iter().any(|f| f == ".python-version") {
+                forge.file_at(head, ".python-version").await?
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    if let Some(spec) = spec::propose(&forge.repo, &root, toolchain.as_deref()) {
         store::save_spec(&state.db, user, &forge.repo, &spec).await?;
     }
     Ok(())

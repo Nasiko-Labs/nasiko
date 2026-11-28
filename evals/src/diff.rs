@@ -2,6 +2,8 @@
 
 use regex::Regex;
 
+use crate::spec::{Language, PYTHON_TEST_PATHS, RUST_TEST_PATHS};
+
 /// One file's part of a unified diff.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileDiff {
@@ -124,17 +126,45 @@ impl TestPathRules {
 
     /// Default test-path rules for a Rust workspace.
     pub fn rust_default() -> Self {
-        Self::from_globs(&[
-            "**/tests/**".to_string(),
-            "**/*_test.rs".to_string(),
-            "**/*_tests.rs".to_string(),
-            "**/tests.rs".to_string(),
-        ])
+        let globs: Vec<String> = RUST_TEST_PATHS.iter().map(|&s| s.to_string()).collect();
+        Self::from_globs(&globs)
+    }
+
+    /// Default test-path rules for a Python (pytest) repository.
+    pub fn python_default() -> Self {
+        let globs: Vec<String> = PYTHON_TEST_PATHS.iter().map(|&s| s.to_string()).collect();
+        Self::from_globs(&globs)
+    }
+
+    /// Default test-path rules for `language`.
+    pub fn for_language(language: Language) -> Self {
+        match language {
+            Language::Rust => Self::rust_default(),
+            Language::Python => Self::python_default(),
+        }
     }
 
     pub fn is_test(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.is_match(path))
     }
+}
+
+/// Whether `path`'s filename follows Python test file naming (`test_*.py`, `*_test.py`,
+/// `*_tests.py`, or `tests.py`).
+pub fn is_python_test_filename(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    (name.starts_with("test_") && name.ends_with(".py"))
+        || name.ends_with("_test.py")
+        || name.ends_with("_tests.py")
+        || name == "tests.py"
+}
+
+/// Whether `path` lives inside a Python test folder (`tests/` or `test/`).
+pub fn in_python_test_dir(path: &str) -> bool {
+    path.starts_with("tests/")
+        || path.contains("/tests/")
+        || path.starts_with("test/")
+        || path.contains("/test/")
 }
 
 fn glob_to_regex(glob: &str) -> Regex {
@@ -169,10 +199,10 @@ pub struct SplitPatch {
     pub mixed: Vec<String>,
 }
 
-/// Lines that mark inline test code inside a normal source file.
+/// Lines that mark inline test code inside a normal Rust source file.
 const INLINE_TEST_MARKERS: [&str; 2] = ["#[cfg(test)]", "#[test]"];
 
-/// Splits files into test files and the rest, and flags inline test code.
+/// Splits files into test files and the rest, and flags Rust inline test code.
 pub fn split_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> SplitPatch {
     let mut split = SplitPatch::default();
     for file in files {
@@ -180,16 +210,20 @@ pub fn split_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> SplitPatch {
             split.test.push(file);
             continue;
         }
-        if file.added.iter().any(|l| {
-            INLINE_TEST_MARKERS
-                .iter()
-                .any(|m| l.trim_start().starts_with(m))
-        }) {
+        if file.path().ends_with(".rs") && has_inline_rust_test(&file) {
             split.mixed.push(file.path().to_string());
         }
         split.gold.push(file);
     }
     split
+}
+
+fn has_inline_rust_test(file: &FileDiff) -> bool {
+    file.added.iter().any(|l| {
+        INLINE_TEST_MARKERS
+            .iter()
+            .any(|m| l.trim_start().starts_with(m))
+    })
 }
 
 /// Drops test files, e.g. to clean a model's patch before grading.
@@ -248,6 +282,58 @@ new file mode 100644
         assert!(rules.is_test("tests/a.rs"));
         assert!(rules.is_test("oss/x/src/foo_test.rs"));
         assert!(!rules.is_test("oss/x/src/testing.rs"));
+    }
+
+    #[test]
+    fn python_rules_classify_test_paths_and_leave_sources() {
+        let rules = TestPathRules::python_default();
+        assert!(rules.is_test("tests/test_math.py"));
+        assert!(rules.is_test("tests/unit/api/test_routes.py"));
+        assert!(rules.is_test("pkg/tests/sub/helper.py"));
+        assert!(rules.is_test("test/unit/test_core.py"));
+        assert!(rules.is_test("test_root.py"));
+        assert!(rules.is_test("pkg/sub/mod_test.py"));
+        assert!(rules.is_test("pkg/sub/mod_tests.py"));
+        assert!(rules.is_test("app/tests.py"));
+        assert!(rules.is_test("tests/conftest.py"));
+
+        assert!(!rules.is_test("src/app.py"));
+        assert!(!rules.is_test("pkg/testing.py"));
+        assert!(!rules.is_test("pkg/contest.py"));
+        assert!(!rules.is_test("src/test_runner/core.py"));
+    }
+
+    #[test]
+    fn python_mixed_patch_splits_cleanly_without_rust_inline_flagging() {
+        let py_diff = "\
+diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1 +1,2 @@
+ def run():
++    marker = \"#[test]\"
++    return 2
+diff --git a/tests/unit/test_app.py b/tests/unit/test_app.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/test_app.py
+@@ -0,0 +1,2 @@
++def test_run():
++    assert True
+";
+        let files = parse_unified(py_diff).expect("valid diff");
+        let split = split_tests(files, &TestPathRules::python_default());
+        assert_eq!(split.gold.len(), 1);
+        assert_eq!(split.gold[0].path(), "src/app.py");
+        assert_eq!(split.test.len(), 1);
+        assert_eq!(split.test[0].path(), "tests/unit/test_app.py");
+        assert!(split.mixed.is_empty());
+
+        let empty = split_tests(
+            parse_unified("").expect("empty"),
+            &TestPathRules::python_default(),
+        );
+        assert!(empty.gold.is_empty() && empty.test.is_empty() && empty.mixed.is_empty());
     }
 
     #[test]
