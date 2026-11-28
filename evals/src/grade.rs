@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::spec::{EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH};
+use crate::spec::{EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_OOM, EXIT_TEST_PATCH};
 use crate::testlog::{TestResults, TestStatus};
 
 /// How the agent's run ended.
@@ -82,7 +82,9 @@ pub fn grade(input: &GradeInput) -> Grade {
     } else {
         Resolution::No
     };
-    let resolved = resolution == Resolution::Full && !input.patch_is_empty;
+    let resolved = resolution == Resolution::Full
+        && !input.patch_is_empty
+        && input.script_exit != Some(EXIT_OOM);
     let failure = (!resolved).then(|| failure_class(input, p2p_passed < p2p_total));
     Grade {
         resolution,
@@ -97,7 +99,7 @@ pub fn grade(input: &GradeInput) -> Grade {
 
 fn failure_class(input: &GradeInput, broke_something: bool) -> FailureClass {
     match (input.agent_exit, input.script_exit) {
-        (AgentExit::InfraError, _) | (_, None) => FailureClass::InfraError,
+        (AgentExit::InfraError, _) | (_, None) | (_, Some(EXIT_OOM)) => FailureClass::InfraError,
         _ if input.patch_is_empty => match input.agent_exit {
             AgentExit::StepLimit | AgentExit::TimeLimit | AgentExit::DiskLimit => {
                 FailureClass::Budget
@@ -180,5 +182,24 @@ mod tests {
         let g = grade(&input(&r, &f2p, &p2p));
         assert_eq!((g.resolution, g.resolved), (Resolution::Partial, false));
         assert_eq!(g.failure, Some(FailureClass::TestsFailed));
+    }
+
+    #[test]
+    fn oom_exit_is_infra_error_not_regression() {
+        let (f2p, p2p) = (vec!["new".to_string()], vec!["old".to_string()]);
+        let r = TestResults::new();
+        let mut i = input(&r, &f2p, &p2p);
+        i.script_exit = Some(EXIT_OOM);
+        let g = grade(&i);
+        assert!(!g.resolved);
+        assert_eq!(g.failure, Some(FailureClass::InfraError));
+
+        // Even if tests printed passing lines before a teardown OOM crash, SIGKILL is infra.
+        let passed = results(&["new", "old"]);
+        let mut i_passed = input(&passed, &f2p, &p2p);
+        i_passed.script_exit = Some(EXIT_OOM);
+        let g_passed = grade(&i_passed);
+        assert!(!g_passed.resolved);
+        assert_eq!(g_passed.failure, Some(FailureClass::InfraError));
     }
 }

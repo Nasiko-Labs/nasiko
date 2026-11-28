@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec, Language};
+use nasiko_evals::spec::{
+    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_OOM, EXIT_TEST_PATCH, EnvSpec, Language,
+};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, images, testlog};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchOutcome, BatchRunner};
 use serde_json::json;
@@ -45,7 +47,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     let Some(scope) = test_scope(&forge, &spec, &task).await? else {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
+            Some("build: no tests match the task's files, so it has no tests to run".into());
         store::save_task(&state.db, row.id, &task, "done").await?;
         return Ok(());
     };
@@ -136,7 +138,10 @@ async fn test_scope(
 ) -> Result<Option<Vec<String>>> {
     match spec.language {
         Language::Rust => rust_test_scope(forge, task).await,
-        Language::Python => Ok(Some(spec::python_test_scope(&task.test_patch)?)),
+        Language::Python => {
+            let scope = spec::python_test_scope(&task.test_patch)?;
+            Ok((!scope.is_empty()).then_some(scope))
+        }
     }
 }
 
@@ -279,7 +284,8 @@ fn read_gate_run(setup: Setup, outcome: &BatchOutcome, spec: &EnvSpec) -> Result
         bail!("the {} patch did not apply in the task image", setup.name());
     }
     Ok(RunOutcome {
-        built: outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD),
+        built: outcome.stopped.is_none()
+            && !matches!(outcome.exit_code, Some(EXIT_BUILD | EXIT_OOM)),
         results: testlog::parse(spec.log_parser, &outcome.logs),
     })
 }
@@ -327,6 +333,18 @@ mod tests {
         };
         let run = read_gate_run(Setup::Before, &outcome, &spec).expect("reads");
         assert!(!run.built);
+        let oom = BatchOutcome {
+            exit_code: Some(EXIT_OOM),
+            stopped: None,
+            logs: String::new(),
+            outputs: Default::default(),
+            wall: Duration::from_secs(1),
+        };
+        assert!(
+            !read_gate_run(Setup::After, &oom, &spec)
+                .expect("reads")
+                .built
+        );
         assert_eq!(
             spec::python_test_scope(
                 "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1 @@\n+pass\n"
@@ -344,7 +362,8 @@ mod tests {
         let default = spec::eval_script(&spec, &scope);
 
         let pristine = spec::gate_eval_script(&spec, true, test_patch, &scope, &default).unwrap();
-        assert!(pristine.contains("pytest --collect-only -q . || exit 12"));
+        assert!(pristine.contains("pytest --version"));
+        assert!(!pristine.contains("pytest --collect-only -q ."));
 
         let before = spec::gate_eval_script(&spec, false, test_patch, &scope, &default).unwrap();
         assert!(before.contains("pytest --collect-only -q tests/test_new.py || exit 12"));

@@ -411,7 +411,7 @@ impl ModelRun<'_> {
         let exit = agent_exit(&outcome, &out_dir, agent_record.as_ref());
         let raw = fs::read_to_string(out_dir.join("raw.patch")).unwrap_or_default();
         let rules = TestPathRules::from_globs(&spec.test_paths);
-        let files = diff::without_tests(diff::parse_unified(&raw)?, &rules);
+        let files = diff::for_grading(diff::parse_unified(&raw)?, &rules, spec.language);
         let repo = spec
             .local_path
             .as_deref()

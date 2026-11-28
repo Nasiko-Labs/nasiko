@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec, Language};
+use nasiko_evals::spec::{
+    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_OOM, EXIT_TEST_PATCH, EnvSpec, Language,
+};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
 use super::containers::{Containers, ImageBuild, JobLimits, JobSpec, Mount, Network};
@@ -173,7 +175,14 @@ fn build_task(
 fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
     match spec.language {
         Language::Rust => rust_test_scope(repo, task),
-        Language::Python => Ok(spec::python_test_scope(&task.test_patch)?),
+        Language::Python => {
+            let scope = spec::python_test_scope(&task.test_patch)?;
+            anyhow::ensure!(
+                !scope.is_empty(),
+                "no runnable Python test files match the task's patch, so it has no tests to run"
+            );
+            Ok(scope)
+        }
     }
 }
 
@@ -293,7 +302,8 @@ impl GateCtx<'_> {
                 dir.join("output.log").display()
             );
         }
-        let built = outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD);
+        let built =
+            outcome.stopped.is_none() && !matches!(outcome.exit_code, Some(EXIT_BUILD | EXIT_OOM));
         Ok(RunOutcome {
             built,
             results: testlog::parse(spec.log_parser, &log),
@@ -445,10 +455,7 @@ mod tests {
         assert_eq!(scope, vec!["tests/test_app.py"]);
 
         task.test_patch.clear();
-        assert_eq!(
-            test_scope(&repo, &spec, &task).expect("fallback"),
-            vec!["."]
-        );
+        assert!(test_scope(&repo, &spec, &task).is_err());
     }
 
     #[test]
@@ -457,7 +464,7 @@ mod tests {
         let store = Store::new(EvalLayout::new(dir.path()));
         let fake = FakeContainers::default();
         *fake.outcomes.lock().expect("lock") = vec![
-            outcome(0, "1 passed in 0.01s\n"),
+            outcome(0, ""),
             outcome(EXIT_BUILD, "ImportError while importing test module\n"),
             outcome(0, "1 passed in 0.01s\n"),
         ];
@@ -487,7 +494,8 @@ mod tests {
                 .join("gate/pristine-1/run.sh"),
         )
         .expect("pristine script");
-        assert!(pristine_script.contains("pytest --collect-only -q . || exit 12"));
+        assert!(pristine_script.contains("pytest --version"));
+        assert!(!pristine_script.contains("pytest --collect-only -q ."));
         let before_script = fs::read_to_string(
             store
                 .layout()

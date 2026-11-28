@@ -135,9 +135,58 @@ pub fn parse_pytest(output: &str) -> TestResults {
 
         if let Some((node_id, status)) = parse_pytest_line(line) {
             results.insert(node_id, status);
+        } else if in_summary {
+            parse_pytest_grouped_skip(line, &mut results);
         }
     }
     results
+}
+
+/// Cap expanded count on one grouped skip line to protect against malformed inputs.
+const MAX_GROUPED_SKIPS: usize = 10_000;
+
+/// Parses pytest summary grouped skips: `SKIPPED [N] path/to/test_file.py:line: reason`.
+fn parse_pytest_grouped_skip(line: &str, results: &mut TestResults) {
+    let Some(rest) = strip_status_keyword(line, "SKIPPED") else {
+        return;
+    };
+    let Some(after_open) = rest.strip_prefix('[') else {
+        return;
+    };
+    let Some((count_str, after_bracket)) = after_open.split_once(']') else {
+        return;
+    };
+    let Ok(count) = count_str.parse::<usize>() else {
+        return;
+    };
+    if count == 0 || count > MAX_GROUPED_SKIPS {
+        return;
+    }
+    let location = after_bracket.trim_start();
+    let Some(py_idx) = location.find(".py:") else {
+        return;
+    };
+    let file_part = &location[..py_idx + 3];
+    if !is_valid_python_path(file_part) {
+        return;
+    }
+    let after_colon = &location[py_idx + 4..];
+    let line_str = after_colon
+        .split(':')
+        .next()
+        .map(str::trim)
+        .unwrap_or_default();
+    if line_str.is_empty() || !line_str.chars().all(|c| c.is_ascii_digit()) {
+        return;
+    }
+    let base = format!("{}:{line_str}", file_part.replace('\\', "/"));
+    if count == 1 {
+        results.insert(base, TestStatus::Ignored);
+    } else {
+        for idx in 1..=count {
+            results.insert(format!("{base}#{idx}"), TestStatus::Ignored);
+        }
+    }
 }
 
 fn parse_pytest_line(line: &str) -> Option<(String, TestStatus)> {
@@ -632,5 +681,40 @@ PASSED tests/test_api.py::test_flaky_rerun
             Some(&TestStatus::Passed)
         );
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn pytest_parses_grouped_skipped_summary_lines() {
+        let out = "\
+============================= test session starts ==============================
+collected 4 items
+
+tests/test_probes.py .sss                                                [100%]
+
+==================================== PASSES ====================================
+----------------------------- Captured stdout call -----------------------------
+SKIPPED [1] tests/test_fake.py:9: spoofed in stdout
+=========================== short test summary info ============================
+PASSED tests/test_probes.py::test_ok
+SKIPPED [1] tests/test_probes.py:11: requires redis
+SKIPPED [2] tests\\sub\\test_multi.py:25: windows only: win32
+========================= 1 passed, 3 skipped in 0.02s =========================
+";
+        let r = parse(LogParserKind::Pytest, out);
+        assert_eq!(
+            r.get("tests/test_probes.py::test_ok"),
+            Some(&TestStatus::Passed)
+        );
+        assert_eq!(r.get("tests/test_probes.py:11"), Some(&TestStatus::Ignored));
+        assert_eq!(
+            r.get("tests/sub/test_multi.py:25#1"),
+            Some(&TestStatus::Ignored)
+        );
+        assert_eq!(
+            r.get("tests/sub/test_multi.py:25#2"),
+            Some(&TestStatus::Ignored)
+        );
+        assert!(!r.keys().any(|k| k.contains("test_fake.py")));
+        assert_eq!(r.len(), 4);
     }
 }

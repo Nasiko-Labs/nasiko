@@ -249,9 +249,10 @@ async fn graded_patch(
     spec: &nasiko_evals::spec::EnvSpec,
     raw: &str,
 ) -> Result<String> {
-    let files = diff::without_tests(
+    let files = diff::for_grading(
         diff::parse_unified(raw).context("the agent's diff is unreadable")?,
         &TestPathRules::from_globs(&spec.test_paths),
+        spec.language,
     );
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {

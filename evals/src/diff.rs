@@ -226,11 +226,43 @@ fn has_inline_rust_test(file: &FileDiff) -> bool {
     })
 }
 
+/// Python test-runner configuration files stripped from model patches during grading so a patch
+/// cannot disable or alter pytest discovery, filters, or options (`addopts`, `testpaths`, etc.).
+/// Kept separate from [`PYTHON_TEST_PATHS`] so harvesting preserves legitimate packaging changes.
+pub const PYTHON_GRADING_EXCLUDED_PATHS: [&str; 4] =
+    ["pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"];
+
+fn is_python_grading_excluded_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    PYTHON_GRADING_EXCLUDED_PATHS.contains(&name)
+}
+
 /// Drops test files, e.g. to clean a model's patch before grading.
 pub fn without_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> Vec<FileDiff> {
     files
         .into_iter()
         .filter(|f| !rules.is_test(f.path()))
+        .collect()
+}
+
+/// Drops test files (and, for Python, runner configuration files) from a model's patch before grading.
+pub fn for_grading(
+    files: Vec<FileDiff>,
+    rules: &TestPathRules,
+    language: Language,
+) -> Vec<FileDiff> {
+    files
+        .into_iter()
+        .filter(|f| {
+            let is_test =
+                rules.is_test(f.path()) || f.old_path.as_deref().is_some_and(|p| rules.is_test(p));
+            let is_excluded_cfg = language == Language::Python
+                && (is_python_grading_excluded_path(f.path())
+                    || f.old_path
+                        .as_deref()
+                        .is_some_and(is_python_grading_excluded_path));
+            !is_test && !is_excluded_cfg
+        })
         .collect()
 }
 
@@ -340,5 +372,64 @@ new file mode 100644
     fn rejects_non_diff_text() {
         assert!(parse_unified("hello\n").is_err());
         assert_eq!(parse_unified("").expect("empty is fine"), vec![]);
+    }
+
+    #[test]
+    fn python_grading_strips_test_and_config_files_only() {
+        let model_diff = "\
+diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -1 +1 @@
+-return 1
++return 2
+diff --git a/tests/conftest.py b/tests/conftest.py
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -1 +1 @@
++# tamper
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1 +1 @@
++[tool.pytest.ini_options]
+diff --git a/pytest.ini b/pytest.ini
+new file mode 100644
+--- /dev/null
++++ b/pytest.ini
+@@ -0,0 +1 @@
++[pytest]
+diff --git a/setup.cfg b/setup.cfg
+--- a/setup.cfg
++++ b/setup.cfg
+@@ -1 +1 @@
++[tool:pytest]
+diff --git a/tox.ini b/tox.ini
+--- a/tox.ini
++++ b/tox.ini
+@@ -1 +1 @@
++[pytest]
+diff --git a/sub/pyproject.toml b/sub/pyproject.toml
+--- a/sub/pyproject.toml
++++ b/sub/pyproject.toml
+@@ -1 +1 @@
++# nested
+";
+        let files = parse_unified(model_diff).expect("parses");
+        // Harvesting keeps packaging configs in gold, while grading strips all 4 tamper configs.
+        let harvested = split_tests(files.clone(), &TestPathRules::python_default());
+        assert!(harvested.gold.iter().any(|f| f.path() == "pyproject.toml"));
+        let graded = for_grading(files, &TestPathRules::python_default(), Language::Python);
+        let paths: Vec<&str> = graded.iter().map(FileDiff::path).collect();
+        assert_eq!(paths, vec!["src/app.py"]);
+
+        // Non-Python grading preserves pyproject.toml / setup.cfg and still drops test paths.
+        let rust_diff = "diff --git a/pyproject.toml b/pyproject.toml\n--- a/pyproject.toml\n+++ b/pyproject.toml\n@@ -1 +1 @@\n+x\n";
+        let rust_kept = for_grading(
+            parse_unified(rust_diff).expect("parses"),
+            &TestPathRules::rust_default(),
+            Language::Rust,
+        );
+        assert_eq!(rust_kept.len(), 1);
     }
 }
