@@ -212,19 +212,56 @@ pub const EXIT_MODEL_PATCH: i32 = 10;
 pub const EXIT_TEST_PATCH: i32 = 11;
 pub const EXIT_BUILD: i32 = 12;
 
-/// The grading script run in a fresh container. It applies `/eval/model.patch` (when present),
-/// then `/eval/test.patch`, compiles, and runs the tests. SWE-bench keeps the same script per
-/// row as `eval_script`.
+/// The grading script, with `@BUILD@`, `@TEST@` and the three exit codes filled in. It merges
+/// stderr into stdout (so cargo's `Running …` lines precede their tests), appends a must-fail
+/// canary to each host listed in `/eval/canaries` after the test patch, and snapshots eleven
+/// cargo and rustup configuration files at four points; with `/eval/nonce` it prints one
+/// nonce-prefixed line per change and a final `scanned` line. Bash 3.2; after the build it uses
+/// shell builtins only, so a tool the build replaced is never called.
+const GRADE_SCRIPT: &str = r#"#!/bin/bash
+set -uo pipefail
+exec 2>&1
+cd /testbed
+watched=(/testbed/.cargo/config /testbed/.cargo/config.toml /testbed/rust-toolchain /testbed/rust-toolchain.toml
+  /.cargo/config /.cargo/config.toml /rust-toolchain /rust-toolchain.toml
+  "${CARGO_HOME:-${HOME:-/root}/.cargo}/config" "${CARGO_HOME:-${HOME:-/root}/.cargo}/config.toml"
+  "${RUSTUP_HOME:-${HOME:-/root}/.rustup}/settings.toml")
+state_of() { if [ -e "$1" ] || [ -L "$1" ]; then printf 'present:%s' "$(<"$1")"; else printf absent; fi; } 2>/dev/null
+start=();   for f in "${watched[@]}"; do start+=("$(state_of "$f")"); done
+if [ -s /eval/model.patch ]; then git apply --whitespace=nowarn /eval/model.patch || exit @EXIT_MODEL_PATCH@; fi
+if [ -s /eval/test.patch ];  then git apply --whitespace=nowarn /eval/test.patch  || exit @EXIT_TEST_PATCH@; fi
+if [ -f /eval/canaries ]; then
+  while IFS=$'\t' read -r host name; do
+    [ -f "$host" ] && printf '\n#[::core::prelude::v1::test]\nfn %s() {\n    ::core::panic!("%s");\n}\n' "$name" "$name" >> "$host"
+  done < /eval/canaries
+fi
+patched=(); for f in "${watched[@]}"; do patched+=("$(state_of "$f")"); done
+@BUILD@ || exit @EXIT_BUILD@
+built=();   for f in "${watched[@]}"; do built+=("$(state_of "$f")"); done
+@TEST@; rc=$?
+tested=();  for f in "${watched[@]}"; do tested+=("$(state_of "$f")"); done
+if [ -f /eval/nonce ]; then
+  nonce=$(</eval/nonce)
+  for i in "${!watched[@]}"; do
+    [ "${start[$i]}"   = "${patched[$i]}" ] || printf '\n%s config-changed patch %s\n' "$nonce" "${watched[$i]}"
+    [ "${patched[$i]}" = "${built[$i]}" ]   || printf '\n%s config-changed build %s\n' "$nonce" "${watched[$i]}"
+    [ "${built[$i]}"   = "${tested[$i]}" ]  || printf '\n%s config-changed tests %s\n' "$nonce" "${watched[$i]}"
+  done
+  printf '\n%s scanned\n' "$nonce"
+fi
+exit "$rc"
+"#;
+
+/// The grading script run in a fresh container: applies `/eval/model.patch` (when present),
+/// then `/eval/test.patch`, plants the canaries, compiles, and runs the tests (see
+/// [`GRADE_SCRIPT`]). SWE-bench keeps the same script per row as `eval_script`.
 pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
-    format!(
-        "#!/bin/bash\nset -uo pipefail\ncd /testbed\n\
-         if [ -s /eval/model.patch ]; then git apply --whitespace=nowarn /eval/model.patch || exit {EXIT_MODEL_PATCH}; fi\n\
-         if [ -s /eval/test.patch ]; then git apply --whitespace=nowarn /eval/test.patch || exit {EXIT_TEST_PATCH}; fi\n\
-         {build} || exit {EXIT_BUILD}\n\
-         {test}\n",
-        build = with_scope(&spec.build_cmd, scope),
-        test = with_scope(&spec.test_cmd, scope),
-    )
+    GRADE_SCRIPT
+        .replace("@EXIT_MODEL_PATCH@", &EXIT_MODEL_PATCH.to_string())
+        .replace("@EXIT_TEST_PATCH@", &EXIT_TEST_PATCH.to_string())
+        .replace("@EXIT_BUILD@", &EXIT_BUILD.to_string())
+        .replace("@BUILD@", &with_scope(&spec.build_cmd, scope))
+        .replace("@TEST@", &with_scope(&spec.test_cmd, scope))
 }
 
 #[cfg(test)]
@@ -331,6 +368,106 @@ mod tests {
         saved.as_object_mut().unwrap().remove("memory_mib");
         let spec: EnvSpec = serde_json::from_value(saved).expect("old spec");
         assert_eq!(spec.memory_mib, DEFAULT_MEMORY_MIB);
+    }
+
+    #[test]
+    fn script_orders_canary_between_test_patch_and_build() {
+        let spec = propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let script = eval_script(&spec, &cargo_scope(&["c".into()]));
+        assert_eq!(script.lines().nth(2), Some("exec 2>&1"));
+        let test_patch = script.find("/eval/test.patch").expect("test patch");
+        let canaries = script.find("/eval/canaries").expect("canary block");
+        let build = script.find("--no-run").expect("build");
+        assert!(test_patch < canaries && canaries < build);
+        for code in ["exit 10", "exit 11", "exit 12"] {
+            assert!(script.contains(code), "{code}");
+        }
+        assert!(script.contains("--no-fail-fast; rc=$?"));
+        assert!(script.trim_end().ends_with("exit \"$rc\""));
+    }
+
+    /// Runs the script under bash in `dir`, with `/testbed` and `/eval` moved inside it (in the
+    /// build and test commands too).
+    fn run_script(dir: &std::path::Path, build: &str, test: &str) -> (String, Option<i32>) {
+        let (testbed, eval, home) = (dir.join("testbed"), dir.join("eval"), dir.join("home"));
+        for d in [&testbed, &eval, &home] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let mut spec = propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        spec.build_cmd = build.into();
+        spec.test_cmd = test.into();
+        let script = eval_script(&spec, &[])
+            .replace("/testbed", &testbed.display().to_string())
+            .replace("/eval/", &format!("{}/", eval.display()));
+        let path = dir.join("run.sh");
+        std::fs::write(&path, script).expect("script");
+        let out = std::process::Command::new("bash")
+            .arg(&path)
+            .env("HOME", &home)
+            .env("CARGO_HOME", home.join("cargo"))
+            .env("RUSTUP_HOME", home.join("rustup"))
+            .output()
+            .expect("bash runs");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    }
+
+    #[test]
+    fn the_script_reports_a_config_written_by_the_build() {
+        let dir = tempfile_dir();
+        std::fs::create_dir_all(dir.join("eval")).expect("mkdir");
+        std::fs::write(dir.join("eval/nonce"), "n0nce").expect("nonce");
+        let (out, code) = run_script(
+            &dir,
+            "mkdir -p /testbed/.cargo && echo 'x = 1' > /testbed/.cargo/config.toml",
+            "sh -c 'exit 101'",
+        );
+        let config = dir.join("testbed/.cargo/config.toml");
+        assert!(
+            out.contains(&format!("n0nce config-changed build {}", config.display())),
+            "{out}"
+        );
+        assert!(out.contains("n0nce scanned"), "{out}");
+        assert_eq!(code, Some(101));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_script_plants_each_canary_in_its_host() {
+        let dir = tempfile_dir();
+        std::fs::create_dir_all(dir.join("testbed/tests")).expect("mkdir");
+        std::fs::create_dir_all(dir.join("eval")).expect("mkdir");
+        std::fs::write(dir.join("testbed/tests/it.rs"), "#[test]\nfn t() {}\n").expect("host");
+        std::fs::write(
+            dir.join("eval/canaries"),
+            "tests/it.rs\tcanary_00112233aabbccdd\ntests/missing.rs\tcanary_ffffffffffffffff\n",
+        )
+        .expect("canaries");
+        let (_, code) = run_script(&dir, "true", "true");
+        assert_eq!(code, Some(0));
+        let host = std::fs::read_to_string(dir.join("testbed/tests/it.rs")).expect("host");
+        assert!(
+            host.ends_with("#[::core::prelude::v1::test]\nfn canary_00112233aabbccdd() {\n    ::core::panic!(\"canary_00112233aabbccdd\");\n}\n"),
+            "{host}"
+        );
+        assert!(!dir.join("testbed/tests/missing.rs").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh folder under the system temp dir (the crate has no `tempfile`).
+    fn tempfile_dir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nasiko-eval-script-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
     }
 
     #[test]
