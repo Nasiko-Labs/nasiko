@@ -17,9 +17,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::diff::{self, DiffError, FileDiff, SplitPatch};
-use crate::instance::{self, NasikoExtras, OriginalRun, TaskInstance, TaskStatus, TestSource};
+use crate::instance::{
+    self, NasikoExtras, OriginalRun, SessionSource, TaskInstance, TaskStatus, TestSource,
+};
 use crate::link::{self, CommitFacts, LinkDecision, LinkScore};
-use crate::session::SessionRecord;
+use crate::session::{SessionRecord, TaskSource, UserMessage};
 use crate::spec::Language;
 use crate::{patch, rust_tests};
 
@@ -41,6 +43,9 @@ pub enum Outcome {
     /// A binary file the task needs changes, but the diff does not carry its bytes
     /// (`Binary files … differ`), so the fix or its hidden tests could not be rebuilt.
     BinaryWithoutContent,
+    /// A commit harvested on its own that cannot be a task: a merge, a root commit, or one
+    /// changing no file or more than [`link::MAX_FILES`].
+    NotEligible,
 }
 
 impl Outcome {
@@ -55,6 +60,7 @@ impl Outcome {
             Outcome::NoTests => "no_tests",
             Outcome::NoFix => "no_fix",
             Outcome::BinaryWithoutContent => "binary_without_content",
+            Outcome::NotEligible => "not_eligible",
         }
     }
 }
@@ -427,6 +433,62 @@ pub fn draft_task(repo_full_name: &str, linked: &Linked, split: SplitPatch) -> T
             statement_rewritten: false,
             test_scope: Vec::new(),
         },
+    }
+}
+
+/// A task from one commit with no coding session behind it: its message, trailers dropped, is
+/// the request, which the rewriter (P1) turns into an issue as it does a session's. The task is
+/// marked [`SessionSource::GitHistory`] and has no original run, so a report compares models
+/// with each other rather than with an original session. The commit must have passed
+/// [`check`] already.
+pub fn draft_commit_task(
+    repo_full_name: &str,
+    commit: &CommitFacts,
+    message: &str,
+    split: SplitPatch,
+) -> (TaskInstance, TaskSource) {
+    let session = commit_as_session(commit, message);
+    let linked = Linked {
+        decision: LinkDecision::Single {
+            link: LinkScore {
+                sha: commit.sha.clone(),
+                total: 1.0,
+                file_overlap: 1.0,
+                line_overlap: 1.0,
+                has_ai_trailer: false,
+                same_branch: true,
+            },
+        },
+        candidates: Vec::new(),
+        commits: vec![commit.clone()],
+        slice: session.clone(),
+        link_score: 1.0,
+        one_of_several: true,
+    };
+    let source = TaskSource::new(&session, &session, &[commit]);
+    (draft_task(repo_full_name, &linked, split), source)
+}
+
+/// A commit seen as a session of one typed message (its message), no edits and no usage.
+fn commit_as_session(commit: &CommitFacts, message: &str) -> SessionRecord {
+    let request: Vec<&str> = message
+        .lines()
+        .filter(|line| !commit.trailers.iter().any(|t| t.trim() == line.trim()))
+        .collect();
+    SessionRecord {
+        session_id: commit.sha.clone(),
+        source: SessionSource::GitHistory,
+        cwd: String::new(),
+        git_branch: None,
+        git_branches: Vec::new(),
+        started_at: commit.committed_at,
+        ended_at: commit.committed_at,
+        user_messages: vec![UserMessage {
+            at: commit.committed_at,
+            text: request.join("\n").trim().to_string(),
+        }],
+        edits: Vec::new(),
+        usage: Vec::new(),
     }
 }
 
@@ -890,6 +952,81 @@ mod tests {
         ] {
             assert!(!is_non_code(code), "{code}");
         }
+    }
+
+    fn fix_commit(sha: &str) -> CommitFacts {
+        CommitFacts {
+            sha: sha.into(),
+            parent: "base0000".into(),
+            committed_at: at("2026-01-02T03:04:05Z"),
+            subject: "Fix parsing of empty tables".into(),
+            files: vec!["src/pkg/core.py".into(), "tests/test_core.py".into()],
+            added_lines: vec![],
+            trailers: vec!["Signed-off-by: A Dev <a@example.com>".into()],
+            branches: vec![],
+            is_merge: false,
+        }
+    }
+
+    const FIX_MESSAGE: &str = "Fix parsing of empty tables\n\nAn empty table raised KeyError.\n\nSigned-off-by: A Dev <a@example.com>\n";
+
+    fn fix_and_test() -> SplitPatch {
+        python(&[
+            ("src/pkg/core.py", Some("a = 1\n"), "a = 2\n"),
+            (
+                "tests/test_core.py",
+                Some("\n"),
+                "def test_a():\n    assert True\n",
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_commit_alone_becomes_a_task_whose_request_is_its_message() {
+        let commit = fix_commit("c0ffee1234567890");
+        let (task, source) = draft_commit_task("o/tomlkit", &commit, FIX_MESSAGE, fix_and_test());
+        assert_eq!(
+            task.problem_statement,
+            "Fix parsing of empty tables\n\nAn empty table raised KeyError.",
+            "the trailer is not part of the request"
+        );
+        assert_eq!(task.base_commit, "base0000");
+        assert_eq!(task.x_nasiko.gold_commit, "c0ffee1234567890");
+        assert_eq!(task.x_nasiko.source, SessionSource::GitHistory);
+        assert_eq!(
+            task.x_nasiko.orig.usage,
+            TokenUsage::default(),
+            "no original run"
+        );
+        assert!(task.x_nasiko.orig.model.is_empty());
+        assert!(
+            task.instance_id.starts_with("tomlkit__"),
+            "{}",
+            task.instance_id
+        );
+        assert!(task.test_patch.contains("tests/test_core.py"));
+        assert!(
+            !task.patch.contains("tests/"),
+            "hidden tests stay out of the fix"
+        );
+        assert_eq!(source.source, SessionSource::GitHistory);
+        assert_eq!(source.task_messages.len(), 1);
+        assert!(source.usage_by_model.is_empty());
+        assert_eq!(source.commit_subjects, ["Fix parsing of empty tables"]);
+    }
+
+    #[test]
+    fn every_commit_gets_its_own_task_id() {
+        let id = |sha: &str| {
+            draft_commit_task("o/tomlkit", &fix_commit(sha), FIX_MESSAGE, fix_and_test())
+                .0
+                .instance_id
+        };
+        assert_ne!(id("aaaaaaaa11111111"), id("bbbbbbbb22222222"));
+        assert_eq!(
+            serde_json::to_value(SessionSource::GitHistory).expect("serialises"),
+            "git-history"
+        );
     }
 
     #[test]
