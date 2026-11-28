@@ -95,6 +95,88 @@ fn effective_sample_size(successes: &[f64], value: f64, attempts: f64) -> f64 {
     (value * (1.0 - value) / (variance / tasks)).clamp(tasks, attempts.max(tasks))
 }
 
+/// One task both models ran: each model's per-task success, and its first attempt's outcome when
+/// it has one.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PairedTask {
+    pub candidate: f64,
+    pub control: f64,
+    pub candidate_first: Option<bool>,
+    pub control_first: Option<bool>,
+}
+
+/// The candidate minus the control over shared tasks, with a normal 95% range, and the
+/// first-attempt disagreements with their exact McNemar p-value.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PairedComparison {
+    pub tasks: u32,
+    pub mean_diff: f64,
+    pub sd_diff: f64,
+    pub low95: f64,
+    pub high95: f64,
+    pub both: u32,
+    pub candidate_only: u32,
+    pub control_only: u32,
+    pub neither: u32,
+    pub mcnemar_p: f64,
+}
+
+/// Compares the candidate with the control task by task. A normal interval, not a bootstrap:
+/// with few disagreeing tasks a bootstrap's percentiles jump in whole-task steps.
+pub fn paired(tasks: &[PairedTask]) -> PairedComparison {
+    let diffs: Vec<f64> = tasks.iter().map(|t| t.candidate - t.control).collect();
+    let mean_diff = mean(&diffs);
+    let sd_diff = sample_variance(&diffs).sqrt();
+    let half = if diffs.is_empty() {
+        0.0
+    } else {
+        Z_95 * sd_diff / (diffs.len() as f64).sqrt()
+    };
+    let mut comparison = PairedComparison {
+        tasks: diffs.len() as u32,
+        mean_diff,
+        sd_diff,
+        low95: mean_diff - half,
+        high95: mean_diff + half,
+        both: 0,
+        candidate_only: 0,
+        control_only: 0,
+        neither: 0,
+        mcnemar_p: 1.0,
+    };
+    for task in tasks {
+        match (task.candidate_first, task.control_first) {
+            (Some(true), Some(true)) => comparison.both += 1,
+            (Some(true), Some(false)) => comparison.candidate_only += 1,
+            (Some(false), Some(true)) => comparison.control_only += 1,
+            (Some(false), Some(false)) => comparison.neither += 1,
+            _ => {}
+        }
+    }
+    comparison.mcnemar_p = mcnemar_exact(comparison.candidate_only, comparison.control_only);
+    comparison
+}
+
+/// Exact two-sided McNemar p-value: `min(1, 2·P(X ≤ min(b, c)))`, `X ~ Binomial(b + c, ½)`.
+/// Summed in log space so counts in the hundreds neither overflow nor underflow.
+pub fn mcnemar_exact(candidate_only: u32, control_only: u32) -> f64 {
+    let trials = candidate_only + control_only;
+    if trials == 0 {
+        return 1.0;
+    }
+    let smaller = candidate_only.min(control_only);
+    let m = f64::from(trials);
+    let mut log_choose = 0.0;
+    let mut tail = 0.0;
+    for i in 0..=smaller {
+        if i > 0 {
+            log_choose += (m - f64::from(i) + 1.0).ln() - f64::from(i).ln();
+        }
+        tail += (log_choose - m * std::f64::consts::LN_2).exp();
+    }
+    (2.0 * tail).min(1.0)
+}
+
 fn mean(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -191,6 +273,59 @@ mod tests {
             close(rate.low95, 0.1876) && close(rate.high95, 0.8124),
             "{rate:?}"
         );
+    }
+
+    /// One-attempt tasks: `both` solved by both, `candidate_only`, `control_only`, `neither`.
+    pub(super) fn one_attempt_pairs(
+        both: usize,
+        candidate_only: usize,
+        control_only: usize,
+        neither: usize,
+    ) -> Vec<PairedTask> {
+        let task = |candidate: bool, control: bool| PairedTask {
+            candidate: f64::from(u8::from(candidate)),
+            control: f64::from(u8::from(control)),
+            candidate_first: Some(candidate),
+            control_first: Some(control),
+        };
+        std::iter::repeat_n(task(true, true), both)
+            .chain(std::iter::repeat_n(task(true, false), candidate_only))
+            .chain(std::iter::repeat_n(task(false, true), control_only))
+            .chain(std::iter::repeat_n(task(false, false), neither))
+            .collect()
+    }
+
+    #[test]
+    fn paired_known_answer() {
+        let p = paired(&one_attempt_pairs(10, 0, 2, 8));
+        assert_eq!(p.tasks, 20);
+        assert!(
+            close(p.mean_diff, -0.10) && close(p.sd_diff, 0.3078),
+            "{p:?}"
+        );
+        assert!(close(p.low95, -0.2349) && close(p.high95, 0.0349), "{p:?}");
+        assert_eq!(
+            (p.both, p.candidate_only, p.control_only, p.neither),
+            (10, 0, 2, 8)
+        );
+        assert!(close(p.mcnemar_p, 0.5), "{p:?}");
+    }
+
+    #[test]
+    fn paired_of_nothing_is_zero() {
+        let p = paired(&[]);
+        assert_eq!((p.tasks, p.mean_diff, p.sd_diff), (0, 0.0, 0.0));
+        assert_eq!(p.mcnemar_p, 1.0);
+    }
+
+    #[test]
+    fn mcnemar_known_answers() {
+        assert!((mcnemar_exact(0, 2) - 0.5).abs() < 1e-12);
+        assert!((mcnemar_exact(1, 9) - 0.021484375).abs() < 1e-12);
+        assert_eq!(mcnemar_exact(0, 0), 1.0);
+        assert_eq!(mcnemar_exact(3, 3), 1.0);
+        let large = mcnemar_exact(300, 400);
+        assert!(large.is_finite() && large > 0.0 && large < 0.01, "{large}");
     }
 
     #[test]
