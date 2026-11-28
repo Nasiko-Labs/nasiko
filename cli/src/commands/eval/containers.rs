@@ -395,6 +395,8 @@ pub mod tests {
         pub jobs: Mutex<Vec<JobSpec>>,
         pub outcomes: Mutex<Vec<JobOutcome>>,
         pub built: Mutex<Vec<String>>,
+        /// Files each job writes into its writable `/eval/out` mount, in job order.
+        pub writes: Mutex<Vec<Vec<(String, String)>>>,
     }
 
     impl Containers for FakeContainers {
@@ -407,6 +409,16 @@ pub mod tests {
         }
         fn run_to_end(&self, job: &JobSpec) -> Result<JobOutcome> {
             self.jobs.lock().expect("lock").push(job.clone());
+            let mut writes = self.writes.lock().expect("lock");
+            if !writes.is_empty() {
+                let files = writes.remove(0);
+                let out = job.mounts.iter().find(|m| m.container == "/eval/out");
+                for (name, text) in files {
+                    if let Some(out) = out {
+                        std::fs::write(out.host.join(name), text)?;
+                    }
+                }
+            }
             let mut outcomes = self.outcomes.lock().expect("lock");
             if outcomes.is_empty() {
                 bail!("no canned outcome left");

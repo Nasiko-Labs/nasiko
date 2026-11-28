@@ -107,12 +107,6 @@ pub fn run(
     let config = store.config()?;
     let (manifest, tasks) = dataset::load(store, &args.dataset)?;
     let entries = resolve_entries(&config, &args.models)?;
-    if let Some(e) = entries
-        .iter()
-        .find(|e| matches!(e.setup, setup::Setup::Planned { .. }))
-    {
-        bail!("{}: planned setups cannot run yet", e.label);
-    }
     let builders_tested = builders_among(store, &tasks, &config, &entries)?;
     if !builders_tested.is_empty() && args.builders == BuilderPolicy::Refuse {
         bail!(
@@ -152,37 +146,42 @@ pub fn run(
     let agent_id = router.ensure_eval_agent()?;
     let network = format!("nasiko-eval-{}", sanitize(&run_id));
     containers.ensure_internal_network(&network, &run_id)?;
+    let workers = args.workers.unwrap_or(config.workers).max(1);
     for (i, entry) in entries.iter().enumerate() {
-        let setup::Setup::Single(phase) = &entry.setup else {
-            bail!("{}: planned setups cannot run yet", entry.label);
-        };
         eprintln!(
             "{}: {} tasks × {} attempts",
             entry.label,
             tasks.len(),
             info.attempts
         );
-        let ctx = ModelRun {
-            store,
-            containers,
-            router,
-            config: &config,
-            run_id: &run_id,
-            run_dir: &run_dir,
-            agent_id: &agent_id,
-            entry,
-            phase,
-            params_sent: None,
-            network: &network,
+        // A planned entry runs as two batches over all its attempts: every plan, then every
+        // build. The shared `eval` identity serves one model at a time.
+        let batches: Vec<(Batch, &setup::PhaseSetup)> = match &entry.setup {
+            setup::Setup::Single(phase) => vec![(Batch::Single, phase)],
+            setup::Setup::Planned { plan, build } => {
+                vec![(Batch::Plan, plan), (Batch::BuildAfterPlan, build)]
+            }
         };
-        let params_sent = ctx.prepare()?;
-        info.entries[i].phases[0].params_sent = params_sent.clone();
-        store.save_json(&run_dir.join("run.json"), &info)?;
-        ModelRun { params_sent, ..ctx }.run_model(
-            &tasks,
-            info.attempts,
-            args.workers.unwrap_or(config.workers).max(1),
-        )?;
+        for (j, (batch, phase)) in batches.into_iter().enumerate() {
+            let ctx = ModelRun {
+                store,
+                containers,
+                router,
+                config: &config,
+                run_id: &run_id,
+                run_dir: &run_dir,
+                agent_id: &agent_id,
+                entry,
+                phase,
+                batch,
+                params_sent: None,
+                network: &network,
+            };
+            let params_sent = ctx.prepare()?;
+            info.entries[i].phases[j].params_sent = params_sent.clone();
+            store.save_json(&run_dir.join("run.json"), &info)?;
+            ModelRun { params_sent, ..ctx }.run_model(&tasks, info.attempts, workers)?;
+        }
     }
     let _ = containers.remove_labelled(Some(&run_id));
     attach_costs(store, router, &run_dir, &run_id)?;
@@ -343,9 +342,30 @@ struct ModelRun<'a> {
     entry: &'a setup::Entry,
     /// The phase this batch runs: its model short name and parameters.
     phase: &'a setup::PhaseSetup,
+    batch: Batch,
     /// The router's echo of the parameters, from the preflight call.
     params_sent: Option<serde_json::Value>,
     network: &'a str,
+}
+
+/// Which jobs a batch runs for each attempt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Batch {
+    /// One agent job, graded.
+    Single,
+    /// A planned entry's plan job: no edits, its patch discarded, its plan kept.
+    Plan,
+    /// A planned entry's build job, from the plan, graded.
+    BuildAfterPlan,
+}
+
+impl Batch {
+    fn phase(self) -> setup::Phase {
+        match self {
+            Batch::Plan => setup::Phase::Plan,
+            Batch::Single | Batch::BuildAfterPlan => setup::Phase::Build,
+        }
+    }
 }
 
 /// One attempt to run.
@@ -354,7 +374,25 @@ struct AttemptKey {
     task: TaskInstance,
     attempt: u32,
     secret: String,
+    /// The attempt's tag, `<run>:<slug>:<instance>:<n>`.
     tag: String,
+    /// The tag this batch's calls carry: the attempt's, plus `:plan` / `:build` when planned.
+    router_tag: String,
+}
+
+/// The plan job's result, kept in the attempt's `plan/` folder for the build batch.
+#[derive(Serialize, Deserialize)]
+struct PlanResult {
+    record: PhaseRecord,
+    usable: bool,
+}
+
+/// What one agent job gets: its config, prompt, script and wall-clock limit.
+struct AgentInputs {
+    config: serde_json::Value,
+    prompt: String,
+    script: String,
+    wall_secs: u64,
 }
 
 impl ModelRun<'_> {
@@ -371,18 +409,21 @@ impl ModelRun<'_> {
         let keys: Vec<AttemptKey> = tasks
             .iter()
             .flat_map(|t| (1..=attempts).map(move |a| (t, a)))
-            .filter(|(t, a)| {
-                !self
-                    .attempt_dir(&t.instance_id, *a)
-                    .join("attempt.json")
-                    .exists()
-            })
+            .filter(|(t, a)| !self.batch_done(&t.instance_id, *a))
             .map(|(t, a)| {
+                let tag = setup::attempt_tag(self.run_id, &self.entry.slug, &t.instance_id, a)?;
+                let router_tag = match self.batch {
+                    Batch::Single => tag.clone(),
+                    Batch::Plan | Batch::BuildAfterPlan => {
+                        setup::phase_tag(&tag, self.batch.phase())?
+                    }
+                };
                 Ok(AttemptKey {
                     task: t.clone(),
                     attempt: a,
                     secret: uuid::Uuid::new_v4().simple().to_string(),
-                    tag: setup::attempt_tag(self.run_id, &self.entry.slug, &t.instance_id, a)?,
+                    tag,
+                    router_tag,
                 })
             })
             .collect::<Result<_>>()?;
@@ -399,13 +440,13 @@ impl ModelRun<'_> {
                     .iter()
                     .map(|k| GatewayAttempt {
                         secret: k.secret.clone(),
-                        tag: k.tag.clone(),
+                        tag: k.router_tag.clone(),
                         params: self.phase.params.header_json(),
                     })
                     .collect(),
                 container: format!("nasiko-eval-gw-{}", sanitize(self.run_id)),
                 networks: vec![self.network.to_string()],
-                config_dir: self.run_dir.join("gateway").join(&self.entry.slug),
+                config_dir: self.run_dir.join("gateway").join(self.batch_name()),
                 label: self.run_id.to_string(),
             },
             &self.router.mint_token(self.agent_id)?.token,
@@ -436,8 +477,18 @@ impl ModelRun<'_> {
                         while let Some(key) = queue.lock().map(|mut q| q.pop_front()).ok().flatten()
                         {
                             let id = format!("{} #{}", key.task.instance_id, key.attempt);
-                            match self.run_attempt(&key, &gw.base_url()) {
-                                Ok(r) => eprintln!("  {id}: {}", outcome_word(&r.grade)),
+                            let done = match self.batch {
+                                Batch::Plan => {
+                                    self.run_plan_job(&key, &gw.base_url()).map(|usable| {
+                                        if usable { "planned" } else { "plan failed" }.to_string()
+                                    })
+                                }
+                                Batch::Single | Batch::BuildAfterPlan => self
+                                    .run_attempt(&key, &gw.base_url())
+                                    .map(|r| outcome_word(&r.grade)),
+                            };
+                            match done {
+                                Ok(word) => eprintln!("  {id}: {word}"),
                                 Err(e) => eprintln!("  {id}: error: {e:#}"),
                             }
                         }
@@ -462,7 +513,7 @@ impl ModelRun<'_> {
         let params = self.phase.params.header_json();
         let llm =
             LlmClient::pinned(self.router, &self.phase.model, entry)?.with_params(params.clone());
-        let tag = setup::preflight_tag(self.run_id, &self.entry.slug, setup::Phase::Build)?;
+        let tag = setup::preflight_tag(self.run_id, &self.entry.slug, self.batch.phase())?;
         let reply = llm
             .call(
                 &ChatPrompt {
@@ -495,7 +546,7 @@ impl ModelRun<'_> {
     /// This batch's phase as an attempt records it; costs are attached after the run.
     fn phase_record(&self, exit: AgentExit, wall_secs: u64) -> PhaseRecord {
         PhaseRecord {
-            phase: setup::Phase::Build,
+            phase: self.batch.phase(),
             model: self.phase.model.clone(),
             model_id: self
                 .config
@@ -514,50 +565,130 @@ impl ModelRun<'_> {
         }
     }
 
-    fn attempt_dir(&self, instance_id: &str, attempt: u32) -> PathBuf {
-        self.run_dir
-            .join("attempts")
-            .join(instance_id)
-            .join(&self.entry.slug)
-            .join(attempt.to_string())
+    /// The gateway's config folder for this batch: the slug, plus `.plan` / `.build` when planned.
+    fn batch_name(&self) -> String {
+        match self.batch {
+            Batch::Single => self.entry.slug.clone(),
+            Batch::Plan | Batch::BuildAfterPlan => {
+                format!("{}.{}", self.entry.slug, self.batch.phase().name())
+            }
+        }
     }
 
-    fn spec_for(&self, task: &TaskInstance) -> Result<EnvSpec> {
-        let slug = task.repo.rsplit('/').next().unwrap_or(&task.repo);
-        self.store
-            .load_spec(slug)?
-            .with_context(|| format!("no spec for {slug}"))
+    /// Whether this batch's work for an attempt is already on disk (a resumed run).
+    fn batch_done(&self, instance_id: &str, attempt: u32) -> bool {
+        let dir = self.attempt_dir(instance_id, attempt);
+        dir.join("attempt.json").exists()
+            || (self.batch == Batch::Plan && dir.join("plan").join("phase.json").exists())
     }
 
-    fn run_attempt(&self, key: &AttemptKey, base_url: &str) -> Result<AttemptRecord> {
+    /// The agent job's inputs for this batch. A planned attempt's two jobs share the single-phase
+    /// step and time budget, so it never gets more than one attempt.
+    fn agent_inputs(&self, task: &TaskInstance, spec: &EnvSpec, plan: Option<&str>) -> AgentInputs {
+        let minutes = |m: u32| u64::from(m) * 60;
+        let agent = |max_steps| AgentConfig {
+            context_tokens: self.config.context_tokens,
+            output_tokens: self.config.output_tokens,
+            max_steps,
+        };
+        let (config, prompt, wall_secs) = match self.batch {
+            Batch::Single => (
+                opencode::config_json(&agent(self.config.max_steps)),
+                prompt::agent_task_prompt(task, spec),
+                minutes(self.config.attempt_minutes),
+            ),
+            Batch::Plan => (
+                opencode::plan_config_json(&agent(self.config.plan_max_steps)),
+                prompt::plan_task_prompt(task, spec),
+                minutes(self.config.plan_minutes),
+            ),
+            Batch::BuildAfterPlan => (
+                opencode::config_json(&agent(
+                    self.config
+                        .max_steps
+                        .saturating_sub(self.config.plan_max_steps),
+                )),
+                prompt::build_with_plan_prompt(task, spec, plan.unwrap_or_default()),
+                minutes(
+                    self.config
+                        .attempt_minutes
+                        .saturating_sub(self.config.plan_minutes),
+                ),
+            ),
+        };
+        let timeout = wall_secs.saturating_sub(agent::TIMEOUT_MARGIN_SECS);
+        let script = match self.batch {
+            Batch::Plan => agent::plan_script(timeout),
+            Batch::Single | Batch::BuildAfterPlan => agent::script(timeout),
+        };
+        AgentInputs {
+            config,
+            prompt,
+            script,
+            wall_secs,
+        }
+    }
+
+    /// The plan job of a planned attempt: runs opencode's plan agent in a container that is
+    /// thrown away (its patch is never read), and keeps the plan text when it is usable.
+    /// Returns whether it is.
+    fn run_plan_job(&self, key: &AttemptKey, base_url: &str) -> Result<bool> {
         let task = &key.task;
         let spec = self.spec_for(task)?;
-        let dir = self.attempt_dir(&task.instance_id, key.attempt);
+        let plan_dir = self
+            .attempt_dir(&task.instance_id, key.attempt)
+            .join("plan");
+        let inputs = self.agent_inputs(task, &spec, None);
+        let (outcome, out_dir) = self.run_agent_job(key, base_url, &plan_dir, &inputs, &spec)?;
+        let export = fs::read_to_string(out_dir.join("session-export.json")).ok();
+        let agent_record = export
+            .as_deref()
+            .and_then(|e| opencode::parse_export(e).ok());
+        let exit = agent_exit(&outcome, &out_dir, agent_record.as_ref());
+        let reply = export.as_deref().and_then(opencode::final_reply);
+        let usable = match setup::plan_outcome(exit, reply.as_deref()) {
+            setup::PlanOutcome::Usable { plan, truncated } => {
+                if truncated {
+                    eprintln!("  {}: the plan was cut to 32 KiB", key.tag);
+                }
+                fs::write(plan_dir.join("plan.md"), plan)?;
+                true
+            }
+            setup::PlanOutcome::Failed(_) => false,
+        };
+        self.store.save_json(
+            &plan_dir.join("phase.json"),
+            &PlanResult {
+                record: self.phase_record(exit, outcome.wall.as_secs()),
+                usable,
+            },
+        )?;
+        Ok(usable)
+    }
+
+    /// Writes an agent job's inputs under `dir/in`, runs it with `dir/out` as its only writable
+    /// mount, and returns its outcome and that output folder.
+    fn run_agent_job(
+        &self,
+        key: &AttemptKey,
+        base_url: &str,
+        dir: &Path,
+        inputs: &AgentInputs,
+        spec: &EnvSpec,
+    ) -> Result<(JobOutcome, PathBuf)> {
         let (in_dir, out_dir) = (dir.join("in"), dir.join("out"));
         fs::create_dir_all(&in_dir)?;
         let _ = fs::remove_dir_all(&out_dir);
         fs::create_dir_all(&out_dir)?;
-        let agent_cfg = opencode::config_json(&AgentConfig {
-            context_tokens: self.config.context_tokens,
-            output_tokens: self.config.output_tokens,
-            max_steps: self.config.max_steps,
-        });
         fs::write(
             in_dir.join("opencode.json"),
-            serde_json::to_string_pretty(&agent_cfg)?,
+            serde_json::to_string_pretty(&inputs.config)?,
         )?;
-        fs::write(
-            in_dir.join("prompt.md"),
-            prompt::agent_task_prompt(task, &spec),
-        )?;
-        let wall = u64::from(self.config.attempt_minutes) * 60;
-        fs::write(
-            in_dir.join("agent.sh"),
-            agent::script(wall.saturating_sub(agent::TIMEOUT_MARGIN_SECS)),
-        )?;
+        fs::write(in_dir.join("prompt.md"), &inputs.prompt)?;
+        fs::write(in_dir.join("agent.sh"), &inputs.script)?;
         let outcome = self.containers.run_to_end(&JobSpec {
-            name: format!("nasiko-eval-agent-{}", sanitize(&key.tag)),
-            image: task.image.clone(),
+            name: format!("nasiko-eval-agent-{}", sanitize(&key.router_tag)),
+            image: key.task.image.clone(),
             cmd: vec!["bash".into(), "/eval/in/agent.sh".into()],
             network: Network::Named(self.network.to_string()),
             mounts: vec![
@@ -581,7 +712,7 @@ impl ModelRun<'_> {
                 ("CARGO_BUILD_JOBS".into(), agent::CARGO_JOBS.into()),
             ],
             limits: JobLimits {
-                wall: Duration::from_secs(wall),
+                wall: Duration::from_secs(inputs.wall_secs),
                 cpus: 4.0,
                 memory_mib: spec.memory_mib,
                 pids: 4096,
@@ -598,6 +729,54 @@ impl ModelRun<'_> {
                 outcome.exit_code, outcome.stopped, outcome.stdout, outcome.stderr
             ),
         )?;
+        Ok((outcome, out_dir))
+    }
+
+    /// The plan phase of a planned attempt, as its plan job left it.
+    fn plan_result(&self, key: &AttemptKey) -> Result<PlanResult> {
+        let path = self
+            .attempt_dir(&key.task.instance_id, key.attempt)
+            .join("plan")
+            .join("phase.json");
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("{}: the plan phase left no result", key.tag))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    fn attempt_dir(&self, instance_id: &str, attempt: u32) -> PathBuf {
+        self.run_dir
+            .join("attempts")
+            .join(instance_id)
+            .join(&self.entry.slug)
+            .join(attempt.to_string())
+    }
+
+    fn spec_for(&self, task: &TaskInstance) -> Result<EnvSpec> {
+        let slug = task.repo.rsplit('/').next().unwrap_or(&task.repo);
+        self.store
+            .load_spec(slug)?
+            .with_context(|| format!("no spec for {slug}"))
+    }
+
+    /// One graded attempt: the agent job (for a planned entry, the build job from its plan),
+    /// its cleaned patch, and the grade. A planned attempt whose plan failed runs no build job.
+    fn run_attempt(&self, key: &AttemptKey, base_url: &str) -> Result<AttemptRecord> {
+        let task = &key.task;
+        let spec = self.spec_for(task)?;
+        let dir = self.attempt_dir(&task.instance_id, key.attempt);
+        let plan = match self.batch {
+            Batch::BuildAfterPlan => Some(self.plan_result(key)?),
+            Batch::Single | Batch::Plan => None,
+        };
+        if let Some(failed) = plan.as_ref().filter(|p| !p.usable) {
+            return self.grade_failed_plan(key, &dir, failed);
+        }
+        let plan_text = match &plan {
+            Some(_) => Some(fs::read_to_string(dir.join("plan").join("plan.md"))?),
+            None => None,
+        };
+        let inputs = self.agent_inputs(task, &spec, plan_text.as_deref());
+        let (outcome, out_dir) = self.run_agent_job(key, base_url, &dir, &inputs, &spec)?;
         let export = fs::read_to_string(out_dir.join("session-export.json")).ok();
         let agent_record = export
             .as_deref()
@@ -638,28 +817,71 @@ impl ModelRun<'_> {
             script_exit,
             results: &results,
         });
+        let mut phases: Vec<PhaseRecord> = plan.map(|p| p.record).into_iter().collect();
+        phases.push(self.phase_record(exit, outcome.wall.as_secs()));
+        let setup = AttemptSetup {
+            phases,
+            failed_phase: None,
+        };
+        self.save_record(key, grade, exit, setup, agent_record.map(|r| r.usage))
+    }
+
+    /// A planned attempt whose plan was not usable: graded with an empty patch and the plan
+    /// job's exit, with no fallback to building without a plan.
+    fn grade_failed_plan(
+        &self,
+        key: &AttemptKey,
+        dir: &Path,
+        plan: &PlanResult,
+    ) -> Result<AttemptRecord> {
+        let exit = plan.record.exit.unwrap_or(AgentExit::InfraError);
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("model.patch"), "")?;
+        let grade = grade::grade(&GradeInput {
+            fail_to_pass: &key.task.fail_to_pass,
+            pass_to_pass: &key.task.pass_to_pass,
+            agent_exit: exit,
+            patch_is_empty: true,
+            script_exit: Some(0),
+            results: &testlog::TestResults::new(),
+        });
+        let setup = AttemptSetup {
+            phases: vec![plan.record.clone()],
+            failed_phase: Some(setup::Phase::Plan),
+        };
+        self.save_record(key, grade, exit, setup, None)
+    }
+
+    /// Writes `attempt.json` for an attempt of this entry.
+    fn save_record(
+        &self,
+        key: &AttemptKey,
+        grade: Grade,
+        exit: AgentExit,
+        setup: AttemptSetup,
+        agent_tokens: Option<nasiko_evals::TokenUsage>,
+    ) -> Result<AttemptRecord> {
         let record = AttemptRecord {
-            instance_id: task.instance_id.clone(),
+            instance_id: key.task.instance_id.clone(),
             model: self.entry.label.clone(),
             attempt: key.attempt,
-            difficulty: task.difficulty,
+            difficulty: key.task.difficulty,
             grade,
             usage: None,
             cost_usd: None,
             worst_price: None,
-            wall_secs: outcome.wall.as_secs(),
+            wall_secs: setup.phases.iter().map(|p| p.wall_secs).sum(),
             original_cost_usd: None,
             agent_exit: Some(exit),
-            setup: Some(AttemptSetup {
-                phases: vec![self.phase_record(exit, outcome.wall.as_secs())],
-                failed_phase: None,
-            }),
+            setup: Some(setup),
         };
         self.store.save_json(
-            &dir.join("attempt.json"),
+            &self
+                .attempt_dir(&key.task.instance_id, key.attempt)
+                .join("attempt.json"),
             &AttemptFile {
                 tag: key.tag.clone(),
-                agent_tokens: agent_record.map(|r| r.usage),
+                agent_tokens,
                 record: record.clone(),
             },
         )?;
@@ -949,12 +1171,23 @@ mod tests {
         rows: BTreeMap<String, fake_router::Row>,
         outcomes: Vec<JobOutcome>,
     ) -> (WholeRun, Result<RunInfo>) {
+        whole_run_with(Some("sonnet"), entries, rows, outcomes, Vec::new())
+    }
+
+    /// [`whole_run`] with a chosen control and the files each fake job writes.
+    pub(crate) fn whole_run_with(
+        control: Option<&str>,
+        entries: &[&str],
+        rows: BTreeMap<String, fake_router::Row>,
+        outcomes: Vec<JobOutcome>,
+        writes: Vec<Vec<(String, String)>>,
+    ) -> (WholeRun, Result<RunInfo>) {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Store::new(nasiko_evals::EvalLayout::new(dir.path()));
         let config: EvalConfig = serde_json::from_value(serde_json::json!({
             "models": {"sonnet": {"provider": "openrouter", "model": "anthropic/sonnet"},
                        "haiku": {"provider": "openrouter", "model": "anthropic/haiku"}},
-            "control": "sonnet",
+            "control": control,
             "attempt_minutes": 45
         }))
         .expect("config");
@@ -970,6 +1203,7 @@ mod tests {
         store.save_spec("repo", &spec).expect("saves spec");
         let containers = crate::commands::eval::containers::tests::FakeContainers::default();
         *containers.outcomes.lock().expect("lock") = outcomes;
+        *containers.writes.lock().expect("lock") = writes;
         let router = fake_router::FakeRouter::start(
             r#"{"provider":{"require_parameters":true},"reasoning":{"effort":"low"}}"#,
             rows,
@@ -1075,6 +1309,152 @@ mod tests {
                 && params.as_deref() == Some(r#"{"effort":"low"}"#)),
             "{chats:?}"
         );
+    }
+
+    fn plan_export(text: &str) -> String {
+        serde_json::json!({"info": {}, "messages": [
+            {"info": {"role": "user"}, "parts": [{"type": "text", "text": "plan it"}]},
+            {"info": {"role": "assistant"}, "parts": [
+                {"type": "text", "text": text},
+                {"type": "step-finish", "reason": "stop", "tokens": {"input": 1, "output": 1}}
+            ]}
+        ]})
+        .to_string()
+    }
+
+    const BUILD_PATCH: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-fn a() -> u8 { 1 }\n+fn a() -> u8 { 2 }\n";
+
+    /// Every file under the attempt's `in` folders (both jobs' inputs).
+    fn input_files(dir: &Path) -> Vec<String> {
+        let mut texts = Vec::new();
+        for sub in ["in", "plan/in"] {
+            if let Ok(entries) = fs::read_dir(dir.join(sub)) {
+                for e in entries.flatten() {
+                    texts.push(fs::read_to_string(e.path()).unwrap_or_default());
+                }
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn a_planned_attempt_runs_two_jobs_and_mounts_no_tests() {
+        let (run, info) = whole_run_with(
+            None,
+            &["plan=sonnet+build=haiku"],
+            BTreeMap::new(),
+            vec![finished(), finished(), finished()],
+            vec![
+                vec![
+                    ("exit_code".into(), "0".into()),
+                    ("session-export.json".into(), plan_export("change src/a.rs")),
+                    ("raw.patch".into(), "diff --git a/x b/x\n".into()),
+                ],
+                vec![
+                    ("exit_code".into(), "0".into()),
+                    ("raw.patch".into(), BUILD_PATCH.into()),
+                ],
+            ],
+        );
+        let info = info.expect("runs");
+        let dir = run
+            .store
+            .layout()
+            .run_dir(&info.run_id)
+            .join("attempts/repo__abcd1234/plan-sonnet-build-haiku/1");
+        let jobs = run.containers.jobs.lock().expect("lock");
+        let agents: Vec<&JobSpec> = jobs
+            .iter()
+            .filter(|j| j.name.starts_with("nasiko-eval-agent-"))
+            .collect();
+        assert_eq!(agents.len(), 2, "exactly two agent jobs");
+        assert!(agents[0].name.ends_with("-plan"), "{}", agents[0].name);
+        assert!(agents[1].name.ends_with("-build"), "{}", agents[1].name);
+        assert!(
+            jobs.iter()
+                .filter(|j| j.name.starts_with("nasiko-eval-agent-"))
+                .flat_map(|j| &j.mounts)
+                .all(|m| !m.host.to_string_lossy().contains("grade")),
+            "no agent job mounts the grading folder"
+        );
+        let build_prompt = fs::read_to_string(dir.join("in/prompt.md")).expect("build prompt");
+        assert!(build_prompt.contains("change src/a.rs"));
+        for text in input_files(&dir) {
+            assert!(
+                !text.contains("hidden_case"),
+                "a test name reached an agent: {text}"
+            );
+        }
+        let build_cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("in/opencode.json")).expect("config"),
+        )
+        .expect("json");
+        assert_eq!(build_cfg["agent"]["build"]["steps"], 150 - 40);
+        let plan_cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("plan/in/opencode.json")).expect("config"),
+        )
+        .expect("json");
+        assert_eq!(plan_cfg["agent"]["plan"]["steps"], 40);
+        assert_eq!(agents[1].limits.wall, Duration::from_secs((45 - 10) * 60));
+        let graded = fs::read_to_string(dir.join("model.patch")).expect("model patch");
+        assert!(
+            graded.contains("src/a.rs") && !graded.contains("a/x"),
+            "{graded}"
+        );
+        assert!(dir.join("plan/plan.md").exists());
+        let file = record_of(&run, &info, "plan-sonnet-build-haiku");
+        let setup = file.record.setup.expect("setup");
+        assert_eq!(setup.phases.len(), 2);
+        assert_eq!(
+            (setup.phases[0].phase, setup.phases[1].phase),
+            (setup::Phase::Plan, setup::Phase::Build)
+        );
+        assert_eq!(
+            (
+                setup.phases[0].model.as_str(),
+                setup.phases[1].model.as_str()
+            ),
+            ("sonnet", "haiku")
+        );
+        assert_eq!(setup.failed_phase, None);
+        assert_eq!(
+            file.tag,
+            format!("{}:plan-sonnet-build-haiku:repo__abcd1234:1", info.run_id)
+        );
+        assert_eq!(info.entries[0].phases.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_plan_skips_the_build_job() {
+        let timed_out = JobOutcome {
+            exit_code: None,
+            stopped: Some(StopReason::TimeLimit),
+            ..finished()
+        };
+        let (run, info) = whole_run_with(
+            None,
+            &["plan=sonnet+build=haiku"],
+            BTreeMap::new(),
+            vec![timed_out],
+            Vec::new(),
+        );
+        let info = info.expect("runs");
+        let jobs = run.containers.jobs.lock().expect("lock");
+        assert_eq!(jobs.len(), 1, "no build job after a failed plan");
+        let file = record_of(&run, &info, "plan-sonnet-build-haiku");
+        let expected = grade::grade(&GradeInput {
+            fail_to_pass: &["it::hidden_case".to_string()],
+            pass_to_pass: &[],
+            agent_exit: AgentExit::TimeLimit,
+            patch_is_empty: true,
+            script_exit: Some(0),
+            results: &testlog::TestResults::new(),
+        });
+        assert!(!file.record.grade.resolved);
+        assert_eq!(file.record.grade.failure, expected.failure);
+        let setup = file.record.setup.expect("setup");
+        assert_eq!(setup.failed_phase, Some(setup::Phase::Plan));
+        assert_eq!(setup.phases.len(), 1);
     }
 
     #[test]
