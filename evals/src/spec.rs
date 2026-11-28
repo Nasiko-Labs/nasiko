@@ -41,6 +41,7 @@ pub struct EnvSpec {
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Go,
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
@@ -48,11 +49,36 @@ pub enum Language {
 /// need glibc 2.38+ and GCC 14's C++ runtime.
 pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
 
+/// Default Go toolchain image when `go.mod` gives no usable version.
+pub const DEFAULT_GO_IMAGE: &str = "golang:1";
+
 /// Proposes a spec from the files at the repo root; `toolchain` is the content of
-/// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
+/// `rust-toolchain(.toml)` (Rust) or `go.mod` (Go) when present. `Cargo.toml` wins over `go.mod`.
+/// `None` for unsupported repos.
 pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
-    if !root_files.iter().any(|f| f == "Cargo.toml") {
-        return None;
+    let has = |name: &str| root_files.iter().any(|f| f == name);
+    if !has("Cargo.toml") {
+        if !has("go.mod") {
+            return None;
+        }
+        let image = toolchain
+            .and_then(go_version)
+            .map(|v| format!("golang:{v}"))
+            .unwrap_or_else(|| DEFAULT_GO_IMAGE.to_string());
+        return Some(EnvSpec {
+            repo: repo.to_string(),
+            language: Language::Go,
+            toolchain_image: image,
+            system_packages: vec![],
+            setup: vec!["go mod download".into()],
+            build_cmd: "go test -count=1 -run '^$' {scope}".into(),
+            test_cmd: "go test -v -count=1 {scope}".into(),
+            test_paths: vec!["**/*_test.go".into(), "**/testdata/**".into()],
+            log_parser: LogParserKind::GoTest,
+            timeout_secs: 1800,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            local_path: None,
+        });
     }
     let image = toolchain
         .and_then(rust_channel)
@@ -110,6 +136,20 @@ pub fn rust_channel(text: &str) -> Option<String> {
         .next()
         .is_some_and(|c| c.is_ascii_digit())
         .then(|| value.to_string())
+}
+
+/// The `go` directive of a `go.mod` as `major.minor`, at least 1.21 (older images lack the
+/// module toolchain behaviour the harness relies on).
+pub fn go_version(go_mod: &str) -> Option<String> {
+    let v = go_mod
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("go ").map(str::trim))?
+        .split_whitespace()
+        .next()?;
+    let mut parts = v.split('.');
+    let major = parts.next()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some(format!("{major}.{}", minor.max(21)))
 }
 
 /// Fills `{scope}` in a command.
@@ -194,17 +234,65 @@ fn integration_test_target(file: &OwnedFile) -> Option<String> {
 /// The `Cargo.toml` paths that may own `path`, nearest first: each folder above it up to the
 /// repo root. The first one that exists names the file's package.
 pub fn manifests_above(path: &str) -> Vec<String> {
+    manifests_named_above(path, "Cargo.toml")
+}
+
+/// [`manifests_above`] for any manifest file name (`go.mod`).
+pub fn manifests_named_above(path: &str, name: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut dir = std::path::Path::new(path).parent();
     while let Some(d) = dir {
         out.push(if d.as_os_str().is_empty() {
-            "Cargo.toml".to_string()
+            name.to_string()
         } else {
-            format!("{}/Cargo.toml", d.display())
+            format!("{}/{name}", d.display())
         });
         dir = d.parent();
     }
     out
+}
+
+/// A file a Go task changes, with the nearest `go.mod` that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleFile {
+    pub path: String,
+    /// Path of the nearest `go.mod` (`"go.mod"` for the root module).
+    pub module: String,
+}
+
+/// Go test scope: the package directories (`.`, `./pkg/a`) the files belong to, or `./...` when
+/// none is a Go package file. `None` when no file is in the root module (nested modules are
+/// unsupported).
+pub fn go_task_scope(files: &[ModuleFile]) -> Option<Vec<String>> {
+    let root: Vec<&ModuleFile> = files.iter().filter(|f| f.module == "go.mod").collect();
+    if root.is_empty() {
+        return None;
+    }
+    let mut dirs: Vec<String> = root
+        .iter()
+        .filter_map(|f| {
+            let p = f.path.as_str();
+            let dir = if p.ends_with(".go") {
+                p.rsplit_once('/').map_or("", |(d, _)| d)
+            } else {
+                // `testdata` as a leading or inner folder; the package is the folder above it.
+                let i = format!("/{p}").find("/testdata/")?;
+                &p[..i.saturating_sub(1)]
+            };
+            Some(if dir.is_empty() {
+                ".".into()
+            } else {
+                format!("./{dir}")
+            })
+        })
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    Some(if dirs.is_empty() {
+        vec!["./...".into()]
+    } else {
+        dirs
+    })
 }
 
 /// Exit codes of [`eval_script`] that are not the test command's own.
@@ -323,6 +411,86 @@ mod tests {
             propose("o/r", &["Cargo.toml".into()], Some("channel = \"1.92\"")).expect("rust");
         assert_eq!(spec.toolchain_image, "rust:1.92-trixie");
         assert!(propose("o/r", &["package.json".into()], None).is_none());
+    }
+
+    fn mf(path: &str, module: &str) -> ModuleFile {
+        ModuleFile {
+            path: path.into(),
+            module: module.into(),
+        }
+    }
+
+    #[test]
+    fn proposes_go_for_go_mod_repos() {
+        let spec = propose("o/r", &["go.mod".into()], Some("module x\n\ngo 1.22.3\n")).expect("go");
+        assert_eq!(spec.language, Language::Go);
+        assert_eq!(spec.toolchain_image, "golang:1.22");
+        assert_eq!(spec.test_cmd, "go test -v -count=1 {scope}");
+        assert_eq!(spec.log_parser, LogParserKind::GoTest);
+        assert_eq!(
+            propose("o/r", &["go.mod".into()], None)
+                .unwrap()
+                .toolchain_image,
+            "golang:1"
+        );
+    }
+
+    #[test]
+    fn cargo_wins_when_a_repo_has_both_manifests() {
+        let spec = propose("o/r", &["Cargo.toml".into(), "go.mod".into()], None).unwrap();
+        assert_eq!(spec.language, Language::Rust);
+    }
+
+    #[test]
+    fn old_go_directives_are_clamped_to_an_image_that_still_builds() {
+        assert_eq!(go_version("module x\ngo 1.13\n").as_deref(), Some("1.21"));
+        assert_eq!(
+            go_version("module x\ngo 1.23\ntoolchain go1.23.4\n").as_deref(),
+            Some("1.23")
+        );
+        assert_eq!(go_version("module x\n"), None);
+    }
+
+    #[test]
+    fn go_scope_is_package_directories_with_dot_slash() {
+        let files = [
+            mf("pkg/a/a.go", "go.mod"),
+            mf("pkg/a/a_test.go", "go.mod"),
+            mf("main.go", "go.mod"),
+        ];
+        assert_eq!(
+            go_task_scope(&files),
+            Some(vec![".".into(), "./pkg/a".into()])
+        );
+    }
+
+    #[test]
+    fn go_testdata_maps_to_its_package_and_non_go_files_are_ignored() {
+        let files = [
+            mf("pkg/b/testdata/in.json", "go.mod"),
+            mf("README.md", "go.mod"),
+        ];
+        assert_eq!(go_task_scope(&files), Some(vec!["./pkg/b".into()]));
+    }
+
+    #[test]
+    fn a_go_task_touching_only_non_go_files_tests_everything() {
+        assert_eq!(
+            go_task_scope(&[mf("go.mod", "go.mod")]),
+            Some(vec!["./...".into()])
+        );
+    }
+
+    #[test]
+    fn files_in_nested_go_modules_are_dropped() {
+        assert_eq!(go_task_scope(&[mf("tools/x.go", "tools/go.mod")]), None);
+        let mixed = [mf("tools/x.go", "tools/go.mod"), mf("a/a.go", "go.mod")];
+        assert_eq!(go_task_scope(&mixed), Some(vec!["./a".into()]));
+    }
+
+    #[test]
+    fn go_specs_round_trip_as_lowercase() {
+        assert_eq!(serde_json::to_string(&Language::Go).unwrap(), "\"go\"");
     }
 
     #[test]
