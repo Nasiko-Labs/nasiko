@@ -52,7 +52,20 @@ pub struct ModelSummary {
     pub saving_vs_original: Option<f64>,
     pub by_level: BTreeMap<String, Rate>,
     pub failures: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub detailed_failures: BTreeMap<String, u32>,
     pub unpriced_attempts: u32,
+}
+
+/// A routing recommendation for a task difficulty tier or overall work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRecommendation {
+    pub tier: String,
+    pub recommended_model: String,
+    pub resolved_rate: f64,
+    pub cost_per_resolved: Option<f64>,
+    pub saving_vs_control: Option<f64>,
+    pub reasoning: String,
 }
 
 /// Bootstrap rounds for the 95% ranges.
@@ -107,8 +120,17 @@ fn summarise_model(
         by_level.entry(key).or_default().push(r.grade.resolved);
     }
     let mut failures = BTreeMap::new();
-    for f in mine.iter().filter_map(|r| r.grade.failure) {
-        *failures.entry(failure_name(f).to_string()).or_insert(0) += 1;
+    let mut detailed_failures = BTreeMap::new();
+    for r in &mine {
+        if let Some(f) = r.grade.failure {
+            *failures.entry(failure_name(f).to_string()).or_insert(0) += 1;
+            let detailed = match f {
+                FailureClass::TestsFailed if r.grade.f2p_passed > 0 => "tests_failed_partial",
+                FailureClass::TestsFailed => "tests_failed_zero",
+                other => failure_name(other),
+            };
+            *detailed_failures.entry(detailed.to_string()).or_insert(0) += 1;
+        }
     }
     let cost_usd: f64 = mine.iter().filter_map(|r| r.cost_usd).sum();
     let resolved = hits.iter().filter(|h| **h).count();
@@ -139,6 +161,7 @@ fn summarise_model(
         saving_vs_original: (orig > 0.0).then(|| 1.0 - mine_vs_orig / orig),
         by_level: by_level.iter().map(|(k, v)| (k.clone(), rate(v))).collect(),
         failures,
+        detailed_failures,
         unpriced_attempts: mine.iter().filter(|r| r.cost_usd.is_none()).count() as u32,
     }
 }
@@ -156,7 +179,44 @@ fn failure_name(f: FailureClass) -> &'static str {
     }
 }
 
-/// The share of `true`s, with a bootstrap 95% range.
+/// Wilson score interval for binomial proportions with 95% confidence (z ≈ 1.959964).
+/// Provides mathematically sound, non-degenerate bounds for small sample sizes.
+pub fn wilson_score_interval(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    if k == 0 {
+        let z = 1.959_964_f64;
+        let z2 = z * z;
+        let n_f = n as f64;
+        let denom = 1.0 + z2 / n_f;
+        let high = (z2 / n_f) / denom;
+        return (0.0, high.min(1.0));
+    }
+    if k == n {
+        let z = 1.959_964_f64;
+        let z2 = z * z;
+        let n_f = n as f64;
+        let denom = 1.0 + z2 / n_f;
+        let low = (1.0 + z2 / (2.0 * n_f) - z * (z2 / (4.0 * n_f * n_f)).sqrt()) / denom;
+        return (low.max(0.0), 1.0);
+    }
+    let z = 1.959_964_f64;
+    let z2 = z * z;
+    let n_f = n as f64;
+    let p = k as f64 / n_f;
+
+    let denom = 1.0 + z2 / n_f;
+    let center = (p + z2 / (2.0 * n_f)) / denom;
+    let margin = (z / denom) * ((p * (1.0 - p) / n_f) + (z2 / (4.0 * n_f * n_f))).sqrt();
+    let low = (center - margin).max(0.0);
+    let high = (center + margin).min(1.0);
+    (low, high)
+}
+
+/// The share of `true`s, with a 95% range. For small sample sizes (n < 30) or boundary cases
+/// (all true or all false), uses the Wilson score interval so ranges hold up honestly with
+/// few tasks instead of collapsing to degenerate zero-width intervals.
 pub fn rate(hits: &[bool]) -> Rate {
     let n = hits.len();
     if n == 0 {
@@ -167,7 +227,17 @@ pub fn rate(hits: &[bool]) -> Rate {
             n: 0,
         };
     }
-    let value = hits.iter().filter(|h| **h).count() as f64 / n as f64;
+    let k = hits.iter().filter(|h| **h).count();
+    let value = k as f64 / n as f64;
+    if n < 30 || k == 0 || k == n {
+        let (low95, high95) = wilson_score_interval(k, n);
+        return Rate {
+            value,
+            low95,
+            high95,
+            n: n as u32,
+        };
+    }
     let mut rng = SplitMix64(BOOTSTRAP_SEED);
     let mut samples: Vec<f64> = (0..BOOTSTRAP_ROUNDS)
         .map(|_| {
@@ -228,6 +298,128 @@ pub fn headline(m: &ModelSummary, control: Option<&str>, dataset: &str) -> Strin
         "{} {matched}{cost}, on {dataset} ({} attempts).",
         m.model, m.attempts
     )
+}
+
+/// Recommends the optimal model per difficulty level and overall, considering resolution rate,
+/// match rate, and cost efficiency.
+pub fn recommend_models(summaries: &[ModelSummary]) -> Vec<ModelRecommendation> {
+    if summaries.is_empty() {
+        return Vec::new();
+    }
+    let control = summaries.iter().find(|s| s.is_control);
+    let mut tiers = vec!["overall".to_string()];
+    for s in summaries {
+        for level in s.by_level.keys() {
+            if !tiers.contains(level) {
+                tiers.push(level.clone());
+            }
+        }
+    }
+
+    let mut recommendations = Vec::new();
+    for tier in tiers {
+        if let Some(rec) = recommend_for_tier(summaries, control, &tier) {
+            recommendations.push(rec);
+        }
+    }
+    recommendations
+}
+
+fn recommend_for_tier(
+    summaries: &[ModelSummary],
+    _control: Option<&ModelSummary>,
+    tier: &str,
+) -> Option<ModelRecommendation> {
+    let get_rate = |s: &ModelSummary| -> Option<f64> {
+        if tier == "overall" {
+            Some(s.resolved.value)
+        } else {
+            s.by_level.get(tier).map(|r| r.value)
+        }
+    };
+
+    let eligible: Vec<(&ModelSummary, f64)> = summaries
+        .iter()
+        .filter_map(|s| get_rate(s).map(|r| (s, r)))
+        .collect();
+
+    if eligible.is_empty() {
+        return None;
+    }
+
+    let max_rate = eligible.iter().map(|(_, r)| *r).fold(0.0_f64, f64::max);
+    if max_rate <= 0.0 {
+        let (first, _) = eligible[0];
+        return Some(ModelRecommendation {
+            tier: tier.to_string(),
+            recommended_model: first.model.clone(),
+            resolved_rate: 0.0,
+            cost_per_resolved: None,
+            saving_vs_control: None,
+            reasoning: format!("No model resolved tasks in {tier} tier."),
+        });
+    }
+
+    let fallback = eligible[0];
+    let acceptable_floor = (max_rate * 0.60).max(0.5);
+    let candidates: Vec<(&ModelSummary, f64)> = eligible
+        .into_iter()
+        .filter(|(_, r)| *r >= acceptable_floor && *r > 0.0)
+        .collect();
+
+    let (best_summary, best_rate) = candidates
+        .into_iter()
+        .min_by(
+            |(a_s, a_r), (b_s, b_r)| match (a_s.cost_per_resolved, b_s.cost_per_resolved) {
+                (Some(ca), Some(cb)) => ca.total_cmp(&cb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b_r.total_cmp(a_r),
+            },
+        )
+        .unwrap_or(fallback);
+    let saving = if best_summary.is_control {
+        None
+    } else {
+        best_summary.saving_vs_control
+    };
+
+    let reasoning = if best_summary.is_control {
+        format!(
+            "Highest capability ({:.0}% resolved). Cheaper models did not meet the quality threshold.",
+            best_rate * 100.0
+        )
+    } else if let Some(s) = saving {
+        if s > 0.0 {
+            format!(
+                "Cost efficient ({:.0}% resolved at {:.0}% lower cost than control).",
+                best_rate * 100.0,
+                s * 100.0
+            )
+        } else {
+            format!("Solves {:.0}% of tasks in this tier.", best_rate * 100.0)
+        }
+    } else {
+        format!("Solves {:.0}% of tasks in this tier.", best_rate * 100.0)
+    };
+
+    Some(ModelRecommendation {
+        tier: tier.to_string(),
+        recommended_model: best_summary.model.clone(),
+        resolved_rate: best_rate,
+        cost_per_resolved: best_summary.cost_per_resolved,
+        saving_vs_control: saving,
+        reasoning,
+    })
+}
+
+/// A short executive summary of model recommendations.
+pub fn recommendation_summary(recs: &[ModelRecommendation]) -> String {
+    let parts: Vec<String> = recs
+        .iter()
+        .map(|r| format!("{}: {}", r.tier, r.recommended_model))
+        .collect();
+    format!("Recommended routing -> {}", parts.join(", "))
 }
 
 #[cfg(test)]
@@ -304,5 +496,61 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.low95 <= a.value && a.value <= a.high95);
         assert_eq!(rate(&[]).n, 0);
+    }
+
+    #[test]
+    fn wilson_range_holds_up_honestly_for_small_n() {
+        // When 5 out of 5 pass, bootstrap gives [1.0, 1.0].
+        // Wilson gives an honest lower bound (< 1.0).
+        let all_pass = [true; 5];
+        let r = rate(&all_pass);
+        assert_eq!(r.value, 1.0);
+        assert!(r.low95 < 1.0, "low95 was {}", r.low95);
+        assert!(
+            r.low95 > 0.45 && r.low95 < 0.70,
+            "unexpected lower bound {}",
+            r.low95
+        );
+        assert_eq!(r.high95, 1.0);
+
+        // When 0 out of 5 pass, upper bound is honestly > 0.0
+        let zero_pass = [false; 5];
+        let r_zero = rate(&zero_pass);
+        assert_eq!(r_zero.value, 0.0);
+        assert_eq!(r_zero.low95, 0.0);
+        assert!(r_zero.high95 > 0.30 && r_zero.high95 < 0.55);
+    }
+
+    #[test]
+    fn recommendations_pick_cost_efficient_model_and_group_failures() {
+        let records = vec![
+            rec("a", "claude", true, 2.0),
+            rec("b", "claude", true, 2.0),
+            rec("c", "claude", true, 2.0),
+            rec("a", "flint", true, 0.1),
+            rec("b", "flint", true, 0.1),
+            rec("c", "flint", false, 0.1),
+        ];
+        let mut flint_partial = records[5].clone();
+        flint_partial.grade.f2p_passed = 1;
+        flint_partial.grade.f2p_total = 2;
+        let mut test_records = records[..5].to_vec();
+        test_records.push(flint_partial);
+
+        let s = summarise(&test_records, "claude");
+        let flint_summary = &s[1];
+        assert_eq!(
+            flint_summary.detailed_failures.get("tests_failed_partial"),
+            Some(&1)
+        );
+
+        let recs = recommend_models(&s);
+        assert!(!recs.is_empty());
+        let overall = recs
+            .iter()
+            .find(|r| r.tier == "overall")
+            .expect("overall rec");
+        assert_eq!(overall.recommended_model, "flint");
+        assert!(overall.reasoning.contains("Cost efficient"));
     }
 }

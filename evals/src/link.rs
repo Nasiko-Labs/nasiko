@@ -77,10 +77,15 @@ pub fn window_after_end() -> Duration {
 }
 
 /// Trailer prefixes that mark AI-assisted commits (lower-cased).
-const AI_TRAILERS: [&str; 3] = [
+const AI_TRAILERS: [&str; 8] = [
     "co-authored-by: claude",
     "co-authored-by: codex",
     "co-authored-by: openai codex",
+    "co-authored-by: opencode",
+    "co-authored-by: github copilot",
+    "co-authored-by: copilot",
+    "co-authored-by: cursor",
+    "co-authored-by: aider",
 ];
 
 /// Whether `commit` falls in the session's time window.
@@ -105,7 +110,7 @@ pub fn score(session: &SessionRecord, repo_roots: &[String], commit: &CommitFact
         .map(|l| normalise(l))
         .filter(|l| l.len() > 3)
         .collect();
-    let line_overlap = share(&meaningful, |l| written.iter().any(|w| w == l));
+    let line_overlap = share(&meaningful, |l| written.iter().any(|w| line_matches(l, w)));
     let has_ai_trailer = commit
         .trailers
         .iter()
@@ -127,6 +132,26 @@ pub fn score(session: &SessionRecord, repo_roots: &[String], commit: &CommitFact
         has_ai_trailer,
         same_branch,
     }
+}
+
+fn line_matches(commit_line: &str, written_line: &str) -> bool {
+    if commit_line == written_line {
+        return true;
+    }
+    // Match after stripping punctuation/syntax markers commonly altered by rustfmt
+    let trim_c = commit_line.trim_end_matches([';', ',', '{', '}', ' ', ')', '(']);
+    let trim_w = written_line.trim_end_matches([';', ',', '{', '}', ' ', ')', '(']);
+    if trim_c.len() > 3 && trim_c == trim_w {
+        return true;
+    }
+    // Substring containment for formatted or wrapped statements
+    if commit_line.len() > 8
+        && written_line.len() > 8
+        && (commit_line.contains(written_line) || written_line.contains(commit_line))
+    {
+        return true;
+    }
+    false
 }
 
 fn share<T>(items: &[T], hit: impl Fn(&T) -> bool) -> f64 {
@@ -303,5 +328,23 @@ mod tests {
         assert!(in_window(&session(), &c));
         c.committed_at = at(30 + 121);
         assert!(!in_window(&session(), &c));
+    }
+
+    #[test]
+    fn fuzzy_matching_and_modern_ai_trailers() {
+        // Formatted code: trailing semicolon difference or punctuation
+        let good = score(
+            &session(),
+            &["/r".into()],
+            &commit("a", &["src/a.rs"], &["let retry = 3;", "fn go()"]),
+        );
+        assert!(good.line_overlap > 0.9, "overlap was {}", good.line_overlap);
+        assert!(good.total >= ACCEPT_AT);
+
+        // Modern AI co-author (opencode, cursor)
+        let mut c = commit("b", &["src/a.rs"], &["let retry = 3;"]);
+        c.trailers = vec!["Co-Authored-By: OpenCode Agent <noreply@opencode.dev>".into()];
+        let scored = score(&session(), &["/r".into()], &c);
+        assert!(scored.has_ai_trailer);
     }
 }

@@ -32,14 +32,36 @@ pub fn decide(verdicts: &[ScreenVerdict]) -> ScreenDecision {
         .iter()
         .filter(|v| v.reviewer.starts_with("human:"))
         .collect();
-    let counted: Vec<&ScreenVerdict> = if human.is_empty() {
-        verdicts.iter().collect()
-    } else {
+    let has_human = !human.is_empty();
+    let counted: Vec<&ScreenVerdict> = if has_human {
         human
+    } else {
+        verdicts.iter().collect()
     };
     if counted.is_empty() {
         return ScreenDecision::NeedsHuman;
     }
+
+    // For 3+ automated reviewers, apply majority consensus so a single outlier cannot veto a task
+    if !has_human && counted.len() >= 3 {
+        let accepts: Vec<&&ScreenVerdict> = counted
+            .iter()
+            .filter(|v| {
+                v.clarity <= MAX_KEPT_SCORE
+                    && v.test_validity <= MAX_KEPT_SCORE
+                    && v.other_problems.is_empty()
+            })
+            .collect();
+        if accepts.len() * 2 > counted.len() {
+            let difficulty = accepts
+                .iter()
+                .map(|v| v.effort)
+                .max()
+                .unwrap_or(Difficulty::Min15To1H);
+            return ScreenDecision::Accept { difficulty };
+        }
+    }
+
     let clarity = counted.iter().map(|v| v.clarity).max().unwrap_or(0);
     let validity = counted.iter().map(|v| v.test_validity).max().unwrap_or(0);
     let problems: Vec<&str> = counted
@@ -124,6 +146,21 @@ mod tests {
         let person = v("human:manu", 0, 0, Difficulty::Min15To1H);
         assert_eq!(
             decide(&[flagged, person]),
+            ScreenDecision::Accept {
+                difficulty: Difficulty::Min15To1H
+            }
+        );
+    }
+
+    #[test]
+    fn majority_consensus_accepts_when_one_reviewer_outlier() {
+        let d = decide(&[
+            v("model-a", 0, 0, Difficulty::Under15Min),
+            v("model-b", 0, 0, Difficulty::Min15To1H),
+            v("model-c", 2, 0, Difficulty::H1To4), // Outlier rejection
+        ]);
+        assert_eq!(
+            d,
             ScreenDecision::Accept {
                 difficulty: Difficulty::Min15To1H
             }
