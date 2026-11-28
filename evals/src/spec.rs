@@ -1,5 +1,7 @@
 //! How to build and test one repository inside the eval container.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::testlog::LogParserKind;
@@ -56,10 +58,16 @@ pub const DEFAULT_GO_IMAGE: &str = "golang:1";
 /// Default Python image when the repo's version files give no usable version.
 pub const DEFAULT_PYTHON_IMAGE: &str = "python:3.11";
 
-/// Proposes a spec from the files at the repo root; `toolchain` is the joined content of the
-/// files [`toolchain_files`] names. Precedence: `Cargo.toml`, then `go.mod`, then Python markers.
-/// `None` for unsupported repos.
-pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
+/// Proposes a spec from the files at the repo root; `files` maps a root file name that
+/// [`toolchain_files`] names to its text. Precedence: `Cargo.toml`, then `go.mod`, then Python
+/// markers. `None` for unsupported repos.
+pub fn propose(repo: &str, root_files: &[String], files: &BTreeMap<String, String>) -> Option<EnvSpec> {
+    let texts: Vec<&str> = toolchain_files(root_files)
+        .iter()
+        .filter_map(|n| files.get(*n).map(String::as_str))
+        .collect();
+    let joined = (!texts.is_empty()).then(|| texts.join("\n"));
+    let toolchain = joined.as_deref();
     let has = |name: &str| root_files.iter().any(|f| f == name);
     if !has("Cargo.toml") {
         if !has("go.mod") {
@@ -606,12 +614,28 @@ mod tests {
         assert_eq!(rust_channel("[toolchain]\nchannel = \"stable\"\n"), None);
     }
 
+    fn files(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn propose_reads_toolchains_from_the_manifest_map() {
+        let go = propose("o/r", &["go.mod".into()], &files(&[("go.mod", "module x\ngo 1.22.3\n")])).unwrap();
+        assert_eq!(go.toolchain_image, "golang:1.22");
+        let rs = propose("o/r", &["Cargo.toml".into()], &files(&[("rust-toolchain", "1.80.0\n")]));
+        assert_eq!(rs.unwrap().language, Language::Rust);
+    }
+
     #[test]
     fn proposes_rust_for_cargo_repos() {
-        let spec =
-            propose("o/r", &["Cargo.toml".into()], Some("channel = \"1.92\"")).expect("rust");
+        let spec = propose(
+            "o/r",
+            &["Cargo.toml".into()],
+            &files(&[("rust-toolchain.toml", "channel = \"1.92\"")]),
+        )
+        .expect("rust");
         assert_eq!(spec.toolchain_image, "rust:1.92-trixie");
-        assert!(propose("o/r", &["package.json".into()], None).is_none());
+        assert!(propose("o/r", &["package.json".into()], &files(&[])).is_none());
     }
 
     fn mf(path: &str, module: &str) -> ChangedFile {
@@ -681,7 +705,7 @@ mod tests {
 
     #[test]
     fn go_test_timeout_follows_the_spec_timeout() {
-        let mut spec = propose("o/r", &["go.mod".into()], None).unwrap();
+        let mut spec = propose("o/r", &["go.mod".into()], &files(&[])).unwrap();
         let scope = ["./a".to_string()];
         assert_eq!(test_command(&spec, &scope), "go test -v -count=1 -timeout 1620s ./a");
         spec.timeout_secs = 600;
@@ -692,7 +716,7 @@ mod tests {
 
     #[test]
     fn python_test_timeout_follows_the_spec_timeout() {
-        let mut spec = propose("o/r", &["pyproject.toml".into()], None).unwrap();
+        let mut spec = propose("o/r", &["pyproject.toml".into()], &files(&[])).unwrap();
         let scope = ["tests".to_string()];
         assert!(test_command(&spec, &scope).starts_with("timeout -s INT -k 30s 1620s python -m pytest"));
         spec.timeout_secs = 600;
@@ -701,14 +725,14 @@ mod tests {
 
     #[test]
     fn rust_test_command_is_unchanged() {
-        let spec = propose("o/r", &["Cargo.toml".into()], None).unwrap();
+        let spec = propose("o/r", &["Cargo.toml".into()], &files(&[])).unwrap();
         let scope = ["-p".to_string(), "x".to_string()];
         assert_eq!(test_command(&spec, &scope), with_scope(&spec.test_cmd, &scope));
     }
 
     #[test]
     fn proposes_go_for_go_mod_repos() {
-        let spec = propose("o/r", &["go.mod".into()], Some("module x\n\ngo 1.22.3\n")).expect("go");
+        let spec = propose("o/r", &["go.mod".into()], &files(&[("go.mod", "module x\n\ngo 1.22.3\n")])).expect("go");
         assert_eq!(spec.language, Language::Go);
         assert_eq!(spec.toolchain_image, "golang:1.22");
         assert_eq!(spec.build_cmd, "go test -count=1 -exec /bin/true {scope}");
@@ -719,7 +743,7 @@ mod tests {
         );
         assert_eq!(spec.log_parser, LogParserKind::GoTest);
         assert_eq!(
-            propose("o/r", &["go.mod".into()], None)
+            propose("o/r", &["go.mod".into()], &files(&[]))
                 .unwrap()
                 .toolchain_image,
             "golang:1"
@@ -728,7 +752,7 @@ mod tests {
 
     #[test]
     fn cargo_wins_when_a_repo_has_both_manifests() {
-        let spec = propose("o/r", &["Cargo.toml".into(), "go.mod".into()], None).unwrap();
+        let spec = propose("o/r", &["Cargo.toml".into(), "go.mod".into()], &files(&[])).unwrap();
         assert_eq!(spec.language, Language::Rust);
     }
 
@@ -811,7 +835,7 @@ mod tests {
 
     #[test]
     fn a_spec_saved_before_memory_mib_reads_the_default() {
-        let mut saved = serde_json::to_value(propose("o/r", &["Cargo.toml".into()], None)).unwrap();
+        let mut saved = serde_json::to_value(propose("o/r", &["Cargo.toml".into()], &files(&[]))).unwrap();
         saved.as_object_mut().unwrap().remove("memory_mib");
         let spec: EnvSpec = serde_json::from_value(saved).expect("old spec");
         assert_eq!(spec.memory_mib, DEFAULT_MEMORY_MIB);
@@ -819,7 +843,7 @@ mod tests {
 
     #[test]
     fn script_applies_patches_then_builds_then_tests() {
-        let spec = propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let spec = propose("o/r", &["Cargo.toml".into()], &files(&[])).expect("rust");
         let script = eval_script(&spec, &cargo_scope(&["nasiko-compress".into()]));
         let apply = script.find("model.patch").expect("applies model patch");
         let build = script.find("--no-run").expect("builds");
@@ -839,16 +863,16 @@ mod tests {
         for root in [vec!["pyproject.toml"], vec!["setup.py"], vec!["setup.cfg"],
                      vec!["requirements.txt"], vec!["requirements-dev.txt"]] {
             let root: Vec<String> = root.into_iter().map(String::from).collect();
-            assert_eq!(propose("o/r", &root, None).unwrap().language, Language::Python);
+            assert_eq!(propose("o/r", &root, &files(&[])).unwrap().language, Language::Python);
         }
-        assert!(propose("o/r", &["requirements.md".into(), "README.md".into()], None).is_none());
-        assert_eq!(propose("o/r", &["pyproject.toml".into(), "go.mod".into()], None).unwrap().language, Language::Go);
-        assert_eq!(propose("o/r", &["pyproject.toml".into(), "Cargo.toml".into()], None).unwrap().language, Language::Rust);
+        assert!(propose("o/r", &["requirements.md".into(), "README.md".into()], &files(&[])).is_none());
+        assert_eq!(propose("o/r", &["pyproject.toml".into(), "go.mod".into()], &files(&[])).unwrap().language, Language::Go);
+        assert_eq!(propose("o/r", &["pyproject.toml".into(), "Cargo.toml".into()], &files(&[])).unwrap().language, Language::Rust);
     }
 
     #[test]
     fn python_spec_values_are_pinned() {
-        let s = propose("o/r", &["pyproject.toml".into()], None).unwrap();
+        let s = propose("o/r", &["pyproject.toml".into()], &files(&[])).unwrap();
         assert_eq!(s.toolchain_image, "python:3.11");
         assert_eq!(s.log_parser, LogParserKind::Pytest);
         assert_eq!(s.test_paths, ["**/tests/**", "**/test_*.py", "**/*_test.py", "**/conftest.py"]);
@@ -933,7 +957,7 @@ mod tests {
 
     #[test]
     fn python_setup_commands_are_single_line_and_printf_keeps_a_literal_backslash_n() {
-        let s = propose("o/r", &["pyproject.toml".into()], None).unwrap();
+        let s = propose("o/r", &["pyproject.toml".into()], &files(&[])).unwrap();
         assert!(s.setup.iter().all(|c| !c.contains('\n')));
         assert!(s.setup[0].contains("'%s\\n'"));
     }

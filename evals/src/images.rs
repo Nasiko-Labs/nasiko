@@ -163,8 +163,12 @@ fn short_hash(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn files(name: &str, text: &str) -> std::collections::BTreeMap<String, String> {
+        [(name.to_string(), text.to_string())].into()
+    }
+
     fn rust_spec() -> EnvSpec {
-        spec::propose("Nasiko-Labs/nasiko-cloud-rs", &["Cargo.toml".into()], None).expect("rust")
+        spec::propose("Nasiko-Labs/nasiko-cloud-rs", &["Cargo.toml".into()], &Default::default()).expect("rust")
     }
 
     #[test]
@@ -222,7 +226,7 @@ mod tests {
 
     #[test]
     fn go_images_start_from_golang_and_never_fetch_toolchains() {
-        let spec = spec::propose("o/r", &["go.mod".into()], Some("module x\ngo 1.22\n")).unwrap();
+        let spec = spec::propose("o/r", &["go.mod".into()], &files("go.mod", "module x\ngo 1.22\n")).unwrap();
         let df = env_dockerfile(&spec);
         assert!(df.starts_with("FROM golang:1.22\n"));
         assert!(df.contains("GOTOOLCHAIN=local"));
@@ -232,7 +236,7 @@ mod tests {
 
     #[test]
     fn python_images_start_from_python_and_flush_output() {
-        let spec = spec::propose("o/r", &["pyproject.toml".into()], Some("requires-python = \">=3.12\"")).unwrap();
+        let spec = spec::propose("o/r", &["pyproject.toml".into()], &files("pyproject.toml", "requires-python = \">=3.12\"")).unwrap();
         let df = env_dockerfile(&spec);
         assert!(df.starts_with("FROM python:3.12\n"));
         assert!(df.contains("PYTHONUNBUFFERED=1") && df.contains("PYTHONDONTWRITEBYTECODE=1"));
@@ -244,7 +248,7 @@ mod tests {
 
     #[test]
     fn rust_and_go_image_bytes_are_unchanged() {
-        let go = spec::propose("o/r", &["go.mod".into()], Some("module x\ngo 1.22\n")).unwrap();
+        let go = spec::propose("o/r", &["go.mod".into()], &files("go.mod", "module x\ngo 1.22\n")).unwrap();
         assert!(env_dockerfile(&go).ends_with("ENV GOTOOLCHAIN=local GOFLAGS=-p=2\n"));
     }
 }

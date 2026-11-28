@@ -216,14 +216,15 @@ async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Resul
     }
     let head = forge.default_branch.as_str();
     let root = forge.root_files(head).await?;
-    let mut files = Vec::new();
+    let mut files = std::collections::BTreeMap::new();
     for name in nasiko_evals::spec::toolchain_files(&root) {
         if root.iter().any(|f| f == name) {
-            files.extend(forge.file_at(head, name).await?);
+            if let Some(text) = forge.file_at(head, name).await? {
+                files.insert(name.to_string(), text);
+            }
         }
     }
-    let toolchain = (!files.is_empty()).then(|| files.join("\n"));
-    if let Some(spec) = nasiko_evals::spec::propose(&forge.repo, &root, toolchain.as_deref()) {
+    if let Some(spec) = nasiko_evals::spec::propose(&forge.repo, &root, &files) {
         store::save_spec(&state.db, user, &forge.repo, &spec).await?;
     }
     Ok(())

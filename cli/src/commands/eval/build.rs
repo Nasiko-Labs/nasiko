@@ -1,6 +1,7 @@
 //! `nasiko eval spec detect` and `nasiko eval build`: Docker images per task, and the sanity
 //! check that fills FAIL_TO_PASS / PASS_TO_PASS (`nasiko_evals::gate`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,13 +21,12 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let files: Vec<String> = spec::toolchain_files(&root)
+    let files: BTreeMap<String, String> = spec::toolchain_files(&root)
         .iter()
         .filter(|f| root.iter().any(|r| r == **f))
-        .filter_map(|f| repo.file_at("HEAD", f).ok().flatten())
+        .filter_map(|f| Some((f.to_string(), repo.file_at("HEAD", f).ok().flatten()?)))
         .collect();
-    let toolchain = (!files.is_empty()).then(|| files.join("\n"));
-    let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
+    let mut spec = spec::propose(&repo.full_name(), &root, &files)
         .context("only Cargo (Rust), Go and Python repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
@@ -353,7 +353,7 @@ mod tests {
         let spec = spec::propose(
             "o/r",
             &["go.mod".into(), "main.go".into()],
-            Some("module x\ngo 1.22\n"),
+            &BTreeMap::from([("go.mod".to_string(), "module x\ngo 1.22\n".to_string())]),
         )
         .unwrap();
         assert_eq!(spec.language, spec::Language::Go);
@@ -370,7 +370,11 @@ mod tests {
             spec::toolchain_files(&root),
             [".python-version", "pyproject.toml", "setup.cfg", "setup.py"]
         );
-        let spec = spec::propose("o/r", &root, Some("requires-python = \">=3.12\"")).unwrap();
+        let files = BTreeMap::from([(
+            "pyproject.toml".to_string(),
+            "requires-python = \">=3.12\"".to_string(),
+        )]);
+        let spec = spec::propose("o/r", &root, &files).unwrap();
         assert_eq!(spec.language, spec::Language::Python);
         assert!(
             spec::with_scope(&spec.test_cmd, &["tests".into()])
@@ -399,7 +403,7 @@ mod tests {
             outcome(EXIT_BUILD, "error: could not compile"),
             outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
         ];
-        let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let spec = spec::propose("o/r", &["Cargo.toml".into()], &BTreeMap::new()).expect("rust");
         let task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         let limits = test_limits(&spec, 2048);

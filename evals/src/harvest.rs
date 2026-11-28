@@ -672,7 +672,7 @@ func TestUsers(t *testing.T) {}
 
     #[test]
     fn spec_test_paths_and_harvest_rules_agree_on_python_paths() {
-        let spec = crate::spec::propose("o/r", &["pyproject.toml".into()], None).unwrap();
+        let spec = crate::spec::propose("o/r", &["pyproject.toml".into()], &Default::default()).unwrap();
         let from_spec = TestPathRules::from_globs(&spec.test_paths);
         let from_harvest = TestPathRules::harvest_default();
         for p in [
