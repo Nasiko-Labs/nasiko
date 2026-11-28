@@ -33,8 +33,8 @@ pub enum TestStatus {
     Ignored,
 }
 
-/// Test name → status. Names are prefixed with their test binary (`crate::path::test`), since
-/// two binaries can hold tests of the same name.
+/// Test name → status. Cargo and Go names are prefixed with their test binary or package, since
+/// two of those can hold tests of the same name; pytest keys are bare node ids.
 pub type TestResults = BTreeMap<String, TestStatus>;
 
 pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
@@ -94,7 +94,11 @@ fn parse_pytest(output: &str) -> TestResults {
             continue;
         }
         if let Some(rest) = line.strip_prefix("FAILED ").or_else(|| line.strip_prefix("ERROR ")) {
-            record(node_id(rest).0, TestStatus::Failed);
+            // Captured-log lines (`ERROR    root:x.py:3 boom`) also start this way.
+            let key = node_id(rest).0;
+            if key.contains("::") || key.ends_with(".py") {
+                record(key, TestStatus::Failed);
+            }
             continue;
         }
         let (id, rest) = node_id(line);
@@ -317,6 +321,18 @@ ERROR tests/test_c.py - ImportError: cannot import name 'y'
         assert!(!r.contains_key("tests/test_x.py::test_fake"));
         assert!(!r.contains_key("tests/test_a.py::test_hung"));
         assert_eq!(r.len(), 10);
+    }
+
+    #[test]
+    fn pytest_summary_lines_without_a_node_id_or_py_path_add_nothing() {
+        let r = parse(
+            LogParserKind::Pytest,
+            "ERROR    root:test_a.py:3 boom
+FAILED to connect
+ERROR tests/test_c.py - x
+",
+        );
+        assert_eq!(r.keys().collect::<Vec<_>>(), ["tests/test_c.py"]);
     }
 
     #[test]
