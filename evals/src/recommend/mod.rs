@@ -1,6 +1,7 @@
 //! Task-aware model recommendation: from the stored results of past eval runs, predict which
 //! model (or cheap-first cascade) to use for a new request. It never reads a task's solution.
 
+mod backtest;
 mod cascade;
 mod features;
 mod history;
@@ -8,6 +9,9 @@ mod predict;
 #[cfg(test)]
 mod test_support;
 
+pub use backtest::{
+    Backtest, BacktestInput, PolicyKind, PolicyResult, WARM_UP_TASKS, backtest, recommender_choices,
+};
 pub use cascade::{
     CascadeResult, CascadeStep, EscalationSignal, ProductionView, cascade_step, escalation_signal,
     simulate_cascade,
