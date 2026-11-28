@@ -37,11 +37,15 @@ pub struct Rate {
 }
 
 /// A continuous metric (cost or saving ratio) with its bootstrap 95% confidence interval.
+///
+/// `low95` and `high95` are `None` when fewer than 2 independent tasks (`n < 2`) were observed,
+/// or when more than 2.5% of bootstrap resamples fall in an undefined tail (e.g. zero resolved
+/// tasks for `cost_per_resolved`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MetricRange {
     pub value: f64,
-    pub low95: f64,
-    pub high95: f64,
+    pub low95: Option<f64>,
+    pub high95: Option<f64>,
     pub n: u32,
 }
 
@@ -145,7 +149,6 @@ fn summarise_model(
     control_cost: &BTreeMap<&str, f64>,
 ) -> ModelSummary {
     let mine: Vec<&AttemptRecord> = records.iter().filter(|r| r.model == model).collect();
-    let hits: Vec<bool> = mine.iter().map(|r| r.grade.resolved).collect();
     let first = first_attempts(records, model);
     let matched: Vec<bool> = first
         .iter()
@@ -162,7 +165,7 @@ fn summarise_model(
         *failures.entry(failure_name(f).to_string()).or_insert(0) += 1;
     }
     let cost_usd: f64 = mine.iter().filter_map(|r| r.cost_usd).sum();
-    let resolved = hits.iter().filter(|h| **h).count();
+    let resolved_count = mine.iter().filter(|r| r.grade.resolved).count();
     let orig_pairs: Vec<(f64, f64)> = first
         .iter()
         .filter_map(|r| Some((r.cost_usd?, r.original_cost_usd?)))
@@ -181,10 +184,10 @@ fn summarise_model(
         model: model.to_string(),
         is_control,
         attempts: mine.len() as u32,
-        resolved: rate(&hits),
+        resolved: cluster_rate(&mine),
         match_rate: (!is_control && !matched.is_empty()).then(|| rate(&matched)),
         cost_usd,
-        cost_per_resolved: (resolved > 0).then(|| cost_usd / resolved as f64),
+        cost_per_resolved: (resolved_count > 0).then(|| cost_usd / resolved_count as f64),
         saving_vs_control: (!is_control && control_on_shared > 0.0)
             .then(|| 1.0 - mine_on_shared / control_on_shared),
         saving_vs_original: (orig > 0.0).then(|| 1.0 - mine_vs_orig / orig),
@@ -192,6 +195,48 @@ fn summarise_model(
         failures,
         unpriced_attempts: mine.iter().filter(|r| r.cost_usd.is_none()).count() as u32,
         cost_confidence: Some(cost_confidence),
+    }
+}
+
+/// Task-clustered rate so multiple correlated attempts on the same task do not artificially
+/// narrow the 95% confidence interval. Matches [`rate`] when every task has one attempt.
+fn cluster_rate(records: &[&AttemptRecord]) -> Rate {
+    let total_attempts = records.len();
+    if total_attempts == 0 {
+        return rate(&[]);
+    }
+    let mut by_task: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+    let mut total_wins = 0_u32;
+    for r in records {
+        let entry = by_task.entry(r.instance_id.as_str()).or_insert((0, 0));
+        entry.1 += 1;
+        if r.grade.resolved {
+            entry.0 += 1;
+            total_wins += 1;
+        }
+    }
+    let clusters: Vec<(u32, u32)> = by_task.into_values().collect();
+    let k = clusters.len();
+    let value = f64::from(total_wins) / total_attempts as f64;
+    let mut rng = SplitMix64(BOOTSTRAP_SEED);
+    let mut samples = Vec::with_capacity(BOOTSTRAP_ROUNDS as usize);
+    for _ in 0..BOOTSTRAP_ROUNDS {
+        let (mut wins, mut attempts) = (0_u32, 0_u32);
+        for _ in 0..k {
+            let (w, a) = clusters[rng.below(k)];
+            wins += w;
+            attempts += a;
+        }
+        if attempts > 0 {
+            samples.push(f64::from(wins) / f64::from(attempts));
+        }
+    }
+    let (low95, high95) = ci_bounds(&mut samples, value);
+    Rate {
+        value,
+        low95,
+        high95,
+        n: total_attempts as u32,
     }
 }
 
@@ -223,13 +268,13 @@ fn build_cost_confidence(
     let task_clusters: Vec<Vec<(f64, bool)>> = by_task_priced.into_values().collect();
     let mean_cost_per_attempt = (priced_count > 0).then(|| {
         let value = priced_cost / f64::from(priced_count);
-        cluster_bootstrap_ci(&task_clusters, priced_count, value, |cost, count, _| {
+        cluster_bootstrap_ci(&task_clusters, value, |cost, count, _| {
             (count > 0).then(|| cost / f64::from(count))
         })
     });
     let cost_per_resolved = (priced_resolved > 0).then(|| {
         let value = priced_cost / f64::from(priced_resolved);
-        cluster_bootstrap_ci(&task_clusters, priced_count, value, |cost, _, resolved| {
+        cluster_bootstrap_ci(&task_clusters, value, |cost, _, resolved| {
             (resolved > 0).then(|| cost / f64::from(resolved))
         })
     });
@@ -272,13 +317,21 @@ fn sum_pairs(pairs: &[(f64, f64)]) -> (f64, f64) {
 
 fn cluster_bootstrap_ci(
     clusters: &[Vec<(f64, bool)>],
-    obs_count: u32,
     value: f64,
     metric: impl Fn(f64, u32, u32) -> Option<f64>,
 ) -> MetricRange {
     let k = clusters.len();
+    if k < 2 {
+        return MetricRange {
+            value,
+            low95: None,
+            high95: None,
+            n: k as u32,
+        };
+    }
     let mut rng = SplitMix64(BOOTSTRAP_SEED);
-    let mut samples = Vec::with_capacity(BOOTSTRAP_ROUNDS as usize);
+    let mut finite = Vec::with_capacity(BOOTSTRAP_ROUNDS as usize);
+    let mut upper_inf = 0_usize;
     for _ in 0..BOOTSTRAP_ROUNDS {
         let mut cost = 0.0_f64;
         let mut count = 0_u32;
@@ -292,16 +345,17 @@ fn cluster_bootstrap_ci(
                 }
             }
         }
-        if let Some(sample) = metric(cost, count, resolved) {
-            samples.push(sample);
+        match metric(cost, count, resolved) {
+            Some(sample) => finite.push(sample),
+            None => upper_inf += 1,
         }
     }
-    let (low95, high95) = ci_bounds(&mut samples, value);
+    let (low95, high95) = ci_bounds_with_tails(&mut finite, 0, upper_inf);
     MetricRange {
         value,
         low95,
         high95,
-        n: obs_count,
+        n: k as u32,
     }
 }
 
@@ -312,8 +366,18 @@ fn paired_saving_ci(pairs: &[(f64, f64)]) -> Option<MetricRange> {
     }
     let value = 1.0 - mine_sum / base_sum;
     let n = pairs.len();
+    if n < 2 {
+        return Some(MetricRange {
+            value,
+            low95: None,
+            high95: None,
+            n: n as u32,
+        });
+    }
     let mut rng = SplitMix64(BOOTSTRAP_SEED);
-    let mut samples = Vec::with_capacity(BOOTSTRAP_ROUNDS as usize);
+    let mut finite = Vec::with_capacity(BOOTSTRAP_ROUNDS as usize);
+    let mut lower_inf = 0_usize;
+    let mut upper_inf = 0_usize;
     for _ in 0..BOOTSTRAP_ROUNDS {
         let (mut m, mut b) = (0.0_f64, 0.0_f64);
         for _ in 0..n {
@@ -322,10 +386,14 @@ fn paired_saving_ci(pairs: &[(f64, f64)]) -> Option<MetricRange> {
             b += bc;
         }
         if b > 0.0 {
-            samples.push(1.0 - m / b);
+            finite.push(1.0 - m / b);
+        } else if m > 0.0 {
+            lower_inf += 1;
+        } else {
+            upper_inf += 1;
         }
     }
-    let (low95, high95) = ci_bounds(&mut samples, value);
+    let (low95, high95) = ci_bounds_with_tails(&mut finite, lower_inf, upper_inf);
     Some(MetricRange {
         value,
         low95,
@@ -334,17 +402,35 @@ fn paired_saving_ci(pairs: &[(f64, f64)]) -> Option<MetricRange> {
     })
 }
 
+fn ci_bounds_with_tails(
+    finite: &mut [f64],
+    lower_inf: usize,
+    upper_inf: usize,
+) -> (Option<f64>, Option<f64>) {
+    let total = lower_inf + finite.len() + upper_inf;
+    if total == 0 {
+        return (None, None);
+    }
+    finite.sort_by(f64::total_cmp);
+    let last = total - 1;
+    let at = |q: f64| {
+        let idx = (last as f64 * q).round() as usize;
+        if idx < lower_inf {
+            None
+        } else {
+            finite.get(idx - lower_inf).copied()
+        }
+    };
+    (at(0.025), at(0.975))
+}
+
 fn assign_pareto_status(summaries: &mut [ModelSummary]) {
     const EPS: f64 = 1e-12;
     let points: Vec<Option<(f64, f64)>> = summaries
         .iter()
         .map(|s| {
-            let cost = s
-                .cost_confidence
-                .as_ref()
-                .and_then(|cc| cc.mean_cost_per_attempt)
-                .map(|m| m.value)?;
-            (s.attempts > 0).then_some((cost, s.resolved.low95))
+            let mean = s.cost_confidence.as_ref()?.mean_cost_per_attempt?;
+            (mean.n >= 2 && s.attempts > 0).then_some((mean.value, s.resolved.low95))
         })
         .collect();
 
@@ -474,11 +560,14 @@ pub fn headline(m: &ModelSummary, control: Option<&str>, dataset: &str) -> Strin
                 Some(_) => cc.saving_vs_control_ci,
                 None => cc.saving_vs_original_ci,
             };
-            if let Some(ci) = saving_ci {
+            if let Some(ci) = saving_ci
+                && let (Some(low95), Some(high95)) = (ci.low95, ci.high95)
+            {
                 parts.push(format!(
-                    "saving 95% CI {:.0}%–{:.0}%",
-                    ci.low95 * 100.0,
-                    ci.high95 * 100.0
+                    "saving 95% CI {:.0}%–{:.0}% (n={})",
+                    low95 * 100.0,
+                    high95 * 100.0,
+                    ci.n
                 ));
             }
             if let Some(cons) = cc.consistency {
@@ -579,7 +668,7 @@ mod tests {
         assert!(
             h.contains("original sessions on 100%")
                 && h.contains("lower cost than the original")
-                && h.contains("pareto-optimal"),
+                && !h.contains("pareto-optimal"),
             "{h}"
         );
     }
@@ -616,20 +705,25 @@ mod tests {
         let mean_cost = cc.mean_cost_per_attempt.expect("mean cost");
         assert!((mean_cost.value - 0.3).abs() < 1e-9);
         assert_eq!(mean_cost.n, 4);
-        assert!(mean_cost.low95 <= mean_cost.value && mean_cost.value <= mean_cost.high95);
+        assert!(
+            mean_cost.low95.unwrap() <= mean_cost.value
+                && mean_cost.value <= mean_cost.high95.unwrap()
+        );
 
         let cpr = cc.cost_per_resolved.expect("cost per resolved");
         assert!((cpr.value - 0.6).abs() < 1e-9);
-        assert!(cpr.low95 <= cpr.value && cpr.value <= cpr.high95);
+        assert!(cpr.low95.unwrap() <= cpr.value);
+        // 2/4 tasks resolved => (2/4)^4 = 6.25% of resamples resolve 0 tasks, so upper CI is unbounded.
+        assert_eq!(cpr.high95, None);
 
         let svc = cc.saving_vs_control_ci.expect("saving vs control");
         assert!((svc.value - 0.9).abs() < 1e-9);
         assert_eq!(svc.n, 4);
-        assert!(svc.low95 <= svc.value && svc.value <= svc.high95);
+        assert!(svc.low95.unwrap() <= svc.value && svc.value <= svc.high95.unwrap());
 
         let svo = cc.saving_vs_original_ci.expect("saving vs original");
         assert!((svo.value - (1.0 - 1.2 / 16.0)).abs() < 1e-9);
-        assert!(svo.low95 <= svo.value && svo.value <= svo.high95);
+        assert!(svo.low95.unwrap() <= svo.value && svo.value <= svo.high95.unwrap());
 
         assert!((cc.resolved_per_dollar.expect("efficiency") - (2.0 / 1.2)).abs() < 1e-9);
         assert_eq!(cc.consistency, None);
@@ -640,6 +734,20 @@ mod tests {
                 .saving_vs_control_ci
                 .is_none()
         );
+    }
+
+    #[test]
+    fn single_task_or_low_n_does_not_fabricate_zero_width_ci() {
+        let mut only_one = rec_attempt("t1", "flash", 1, true, Some(0.25), Some(1.0));
+        only_one.grade.resolved = true;
+        let s = summarise(&[only_one], "none");
+        let cc = s[0].cost_confidence.as_ref().expect("cost confidence");
+        let mean_cost = cc.mean_cost_per_attempt.expect("mean cost");
+        assert_eq!(mean_cost.n, 1);
+        assert_eq!(mean_cost.low95, None);
+        assert_eq!(mean_cost.high95, None);
+        assert_eq!(cc.saving_vs_original_ci.unwrap().low95, None);
+        assert_eq!(cc.pareto_status, ParetoStatus::InsufficientData);
     }
 
     #[test]
@@ -656,7 +764,8 @@ mod tests {
         let cons = cc.consistency.expect("two multi-attempt tasks");
         assert_eq!(cons.n, 2);
         assert!((cons.value - 0.5).abs() < 1e-9);
-        assert_eq!(cc.mean_cost_per_attempt.expect("mean").n, 5);
+        // Effective sample size is 3 independent tasks, not 5 correlated attempts.
+        assert_eq!(cc.mean_cost_per_attempt.expect("mean").n, 3);
     }
 
     #[test]

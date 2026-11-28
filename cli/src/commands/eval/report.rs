@@ -51,18 +51,42 @@ fn pct(v: f64) -> String {
 }
 
 fn usd_range(r: Option<MetricRange>) -> String {
-    r.map(|r| format!("${:.4} (${:.4}–${:.4})", r.value, r.low95, r.high95))
-        .unwrap_or_else(|| "-".into())
+    r.map(|r| match (r.low95, r.high95) {
+        (Some(lo), Some(hi)) => format!("${:.4} (${lo:.4}–${hi:.4}, n={})", r.value, r.n),
+        (Some(lo), None) => format!("${:.4} (${lo:.4}–∞, n={})", r.value, r.n),
+        (None, Some(hi)) => format!("${:.4} (-∞–${hi:.4}, n={})", r.value, r.n),
+        (None, None) => format!("${:.4} (n={}, CI n/a)", r.value, r.n),
+    })
+    .unwrap_or_else(|| "-".into())
 }
 
 fn pct_range(r: Option<MetricRange>) -> String {
-    r.map(|r| format!("{} ({}–{})", pct(r.value), pct(r.low95), pct(r.high95)))
-        .unwrap_or_else(|| "-".into())
+    r.map(|r| match (r.low95, r.high95) {
+        (Some(lo), Some(hi)) => {
+            format!("{} ({}–{}, n={})", pct(r.value), pct(lo), pct(hi), r.n)
+        }
+        (Some(lo), None) => format!("{} ({}–∞, n={})", pct(r.value), pct(lo), r.n),
+        (None, Some(hi)) => format!("{} (-∞–{}, n={})", pct(r.value), pct(hi), r.n),
+        (None, None) => format!("{} (n={}, CI n/a)", pct(r.value), r.n),
+    })
+    .unwrap_or_else(|| "-".into())
 }
 
 fn rate_range(r: Option<Rate>) -> String {
-    r.map(|r| format!("{} ({}–{})", pct(r.value), pct(r.low95), pct(r.high95)))
-        .unwrap_or_else(|| "-".into())
+    r.map(|r| {
+        if r.n < 2 {
+            format!("{} (n={}, CI n/a)", pct(r.value), r.n)
+        } else {
+            format!(
+                "{} ({}–{}, n={})",
+                pct(r.value),
+                pct(r.low95),
+                pct(r.high95),
+                r.n
+            )
+        }
+    })
+    .unwrap_or_else(|| "-".into())
 }
 
 fn pareto_label(status: ParetoStatus) -> &'static str {
@@ -216,20 +240,63 @@ mod tests {
         let info = RunInfo {
             run_id: "run-1".into(),
             dataset: "ds".into(),
-            dataset_version: "1".into(),
+            dataset_version: 1,
             models: vec!["flagship".into(), "flash".into(), "unpriced".into()],
             control: Some("flagship".into()),
             builders_tested: vec![],
             attempts: 2,
             prompt_version: "p1".into(),
             opencode_version: "oc1".into(),
-            created_at: chrono::Utc::now(),
+            started_at: chrono::Utc::now(),
+            finished_at: None,
         };
         let md = markdown(&info, &summaries, Some("flagship"), "ds@1");
         assert!(md.contains("## Cost vs. Confidence"), "{md}");
         assert!(md.contains("| Model | Mean Cost / Attempt (95% CI) | Cost / Resolved (95% CI) | Saving vs Control (95% CI) | Resolved / $ | Consistency | Pareto Status |"), "{md}");
-        assert!(md.contains("| flash | $0.2000 ($0.2000–$0.2000) |"), "{md}");
-        assert!(md.contains("50% (0%–100%) | Optimal |"), "{md}");
+        assert!(
+            md.contains("| flash | $0.2000 ($0.2000–$0.2000, n=2) |"),
+            "{md}"
+        );
+        assert!(md.contains("50% (0%–100%, n=2) | Optimal |"), "{md}");
         assert!(md.contains("| unpriced | - | - | - | - | - | - |"), "{md}");
+    }
+
+    #[test]
+    fn markdown_handles_manual_model_summary_without_cost_confidence() {
+        let info = RunInfo {
+            run_id: "run-legacy".into(),
+            dataset: "ds".into(),
+            dataset_version: 1,
+            models: vec!["legacy".into()],
+            control: None,
+            builders_tested: vec![],
+            attempts: 1,
+            prompt_version: "p1".into(),
+            opencode_version: "oc1".into(),
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+        };
+        let legacy_summary = ModelSummary {
+            model: "legacy".into(),
+            is_control: false,
+            attempts: 1,
+            resolved: Rate {
+                value: 1.0,
+                low95: 1.0,
+                high95: 1.0,
+                n: 1,
+            },
+            match_rate: None,
+            cost_usd: 0.5,
+            cost_per_resolved: Some(0.5),
+            saving_vs_control: None,
+            saving_vs_original: None,
+            by_level: std::collections::BTreeMap::new(),
+            failures: std::collections::BTreeMap::new(),
+            unpriced_attempts: 0,
+            cost_confidence: None,
+        };
+        let md = markdown(&info, &[legacy_summary], None, "ds@1");
+        assert!(md.contains("| legacy | - | - | - | - | - | - |"), "{md}");
     }
 }
