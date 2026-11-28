@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DesktopReport } from './DesktopReport'
 
 const first = {
@@ -57,6 +57,54 @@ describe('Desktop report import', () => {
       within(table).getByRole('button', { name: 'Show scripted, control, trial 2' }),
     )
     expect(screen.getByText('No screenshots recorded.')).toBeInTheDocument()
+  })
+  it('reads the root report and pages through its local screenshots', async () => {
+    const original = { createObjectURL: URL.createObjectURL, revokeObjectURL: URL.revokeObjectURL }
+    const revoke = vi.fn()
+    Object.assign(URL, {
+      createObjectURL: vi.fn().mockReturnValueOnce('blob:first').mockReturnValueOnce('blob:second'),
+      revokeObjectURL: revoke,
+    })
+    const { unmount } = render(<DesktopReport />)
+    const folderFile = (path: string, content: string) => {
+      const file = new File([content], path.split('/').pop()!)
+      Object.defineProperty(file, 'webkitRelativePath', { value: path })
+      return file
+    }
+    try {
+      const input = screen.getByLabelText('Report folder')
+      const body = JSON.stringify({
+        version: 1,
+        run_id: 'local',
+        tasks: [{ id: 'confirm', prompt: 'Confirm the ticket.' }],
+        attempts: [{ ...first, resolved: false, screenshots: ['frames/a.png', 'frames/b.png'] }],
+      })
+      const nested = folderFile('bundle/attempt/report.json', body)
+      await userEvent.upload(input, nested)
+      expect(await screen.findByRole('alert')).toHaveTextContent('containing report.json')
+      await userEvent.upload(input, [
+        nested,
+        folderFile('bundle/report.json', body),
+        folderFile('bundle/frames/a.png', 'first'),
+        folderFile('bundle/frames/b.png', 'second'),
+      ])
+      expect(await screen.findByRole('img', { name: 'Screenshot 1 of 2' })).toHaveAttribute(
+        'src',
+        'blob:first',
+      )
+      expect(screen.getByText('Failed')).toBeInTheDocument()
+      await userEvent.click(screen.getByRole('button', { name: 'Next' }))
+      expect(screen.getByRole('img', { name: 'Screenshot 2 of 2' })).toHaveAttribute(
+        'src',
+        'blob:second',
+      )
+      expect(revoke).toHaveBeenCalledWith('blob:first')
+      expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    } finally {
+      unmount()
+      Object.assign(URL, original)
+    }
+    expect(revoke).toHaveBeenCalledWith('blob:second')
   })
   it('rejects an unknown report version and recovers on a valid report', async () => {
     render(<DesktopReport />)

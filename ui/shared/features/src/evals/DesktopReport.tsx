@@ -47,7 +47,7 @@ async function readBundle(files: readonly File[]): Promise<Bundle> {
   const rootFile =
     files.find(
       (f) => f.name === 'report.json' && (f.webkitRelativePath ?? '').split('/').length === 2,
-    ) ?? (files.length === 1 ? files[0] : undefined)
+    ) ?? (files.length === 1 && !files[0]?.webkitRelativePath ? files[0] : undefined)
   if (!rootFile) throw new Error('Choose the output folder containing report.json.')
   const parsed = schema.safeParse(
     JSON.parse(
