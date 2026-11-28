@@ -115,10 +115,13 @@ nasiko eval local verdict <run>                            # a run of `nasiko ev
   when it is all below, otherwise NOT ENOUGH DATA, with about how many paired tasks would settle
   it if the rates held.
 * **Cost.** The router's total cost for each side on the paired tasks, and the share a switch
-  saves. When any paired attempt is unpriced, the saving is left out rather than guessed.
+  saves (or, for a dearer candidate, how much more it costs). When any paired attempt is
+  unpriced, the saving is left out rather than guessed.
 
 It exits 0 when every candidate is SAFE, 2 when any is NOT SAFE and 3 on NOT ENOUGH DATA
-(1 stays for tool errors), so a CI job can block a model switch until the evidence supports it:
+(1 stays for tool errors, such as a `--control` or `--candidate` name that is not in the run),
+so a CI job can block a model switch until the evidence supports it. A run that has not ended
+cannot pass: a SAFE verdict on it exits 3, because later attempts could still change it.
 
 ```sh
 nasiko eval verdict "$RUN" --candidate gemini-2.5-flash-lite || exit 1
