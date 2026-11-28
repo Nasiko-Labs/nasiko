@@ -3,8 +3,10 @@
 
 mod cascade;
 mod features;
+mod history;
 #[cfg(test)]
 mod test_support;
 
 pub use cascade::{EscalationSignal, ProductionView, escalation_signal};
 pub use features::{Features, Request, WorkType, features};
+pub use history::{FirstAttempt, ModelOutcome, PastTask, history};

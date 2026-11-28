@@ -65,3 +65,40 @@ pub(crate) fn leaky(mut t: TaskInstance) -> TaskInstance {
     t.x_nasiko.test_scope = vec![LEAK.into()];
     t
 }
+
+/// One attempt of `model` on task `id`: resolved, or failed with `failure`.
+pub(crate) fn attempt(
+    id: &str,
+    model: &str,
+    n: u32,
+    failure: Option<crate::grade::FailureClass>,
+    cost: Option<f64>,
+) -> crate::report::AttemptRecord {
+    use crate::grade::{AgentExit, Grade, Resolution};
+    let resolved = failure.is_none();
+    crate::report::AttemptRecord {
+        instance_id: id.into(),
+        model: model.into(),
+        attempt: n,
+        difficulty: Some(Difficulty::Under15Min),
+        grade: Grade {
+            resolution: if resolved {
+                Resolution::Full
+            } else {
+                Resolution::No
+            },
+            resolved,
+            f2p_passed: u32::from(resolved),
+            f2p_total: 1,
+            p2p_passed: 0,
+            p2p_total: 0,
+            failure,
+        },
+        usage: None,
+        cost_usd: cost,
+        worst_price: None,
+        wall_secs: 1,
+        original_cost_usd: None,
+        agent_exit: Some(AgentExit::Finished),
+    }
+}
