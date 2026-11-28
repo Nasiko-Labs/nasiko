@@ -185,7 +185,7 @@ fn one_task(
 pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
     Ok(diff::split_tests(
         diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
+        &TestPathRules::harvest_default(),
     ))
 }
 
@@ -282,7 +282,7 @@ fn is_test_target(path: &str) -> bool {
         _ => return false,
     };
     match rest.split('/').collect::<Vec<_>>().as_slice() {
-        [file] => file.ends_with(".rs"),
+        [file] => file.ends_with(".rs") || file.ends_with("_test.go"),
         [_, "main.rs"] => true,
         _ => false,
     }
@@ -588,6 +588,39 @@ mod tests {
         assert!(parts.test[0].text.contains("fn new()"));
         assert!(parts.mixed.is_empty());
         assert!(has_tests(&parts));
+    }
+
+    fn go_diff() -> String {
+        patch::diff_texts("pkg/a/a.go", Some("package a\n"), "package a\n\nvar X = 1\n")
+            + &patch::diff_texts(
+                "pkg/a/a_test.go",
+                Some("package a\n"),
+                "package a\n\nfunc TestX(t *testing.T) {}\n",
+            )
+    }
+
+    fn go_tests_folder_diff() -> String {
+        patch::diff_texts(
+            "tests/api_test.go",
+            Some("package tests\n"),
+            "package tests\n\nfunc TestAPI(t *testing.T) {}\n",
+        )
+    }
+
+    #[test]
+    fn go_test_files_are_split_into_the_test_patch() {
+        let split = split(&go_diff()).unwrap();
+        assert_eq!(
+            split.test.iter().map(|f| f.path()).collect::<Vec<_>>(),
+            ["pkg/a/a_test.go"]
+        );
+        assert!(has_tests(&split));
+    }
+
+    #[test]
+    fn go_tests_under_a_tests_folder_still_count() {
+        let split = split(&go_tests_folder_diff()).unwrap();
+        assert!(has_tests(&split));
     }
 
     #[test]

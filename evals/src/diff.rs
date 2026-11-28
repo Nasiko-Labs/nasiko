@@ -132,6 +132,18 @@ impl TestPathRules {
         ])
     }
 
+    /// Harvest has no spec, so it recognises Rust and Go tests alike.
+    pub fn harvest_default() -> Self {
+        Self::from_globs(&[
+            "**/tests/**".to_string(),
+            "**/*_test.rs".to_string(),
+            "**/*_tests.rs".to_string(),
+            "**/tests.rs".to_string(),
+            "**/*_test.go".to_string(),
+            "**/testdata/**".to_string(),
+        ])
+    }
+
     pub fn is_test(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.is_match(path))
     }
