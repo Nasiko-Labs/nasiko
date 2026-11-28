@@ -258,6 +258,8 @@ pub struct ModuleFile {
     pub path: String,
     /// Path of the nearest `go.mod` (`"go.mod"` for the root module).
     pub module: String,
+    /// The fix creates or deletes this source file, so its package may not exist at one commit.
+    pub adds_or_removes_source: bool,
 }
 
 /// Go test scope: the package directories (`.`, `./pkg/a`) the files belong to, or `./...` when
@@ -268,10 +270,16 @@ pub fn go_task_scope(files: &[ModuleFile]) -> Option<Vec<String>> {
     if root.is_empty() {
         return None;
     }
+    if root.iter().any(|f| f.adds_or_removes_source) {
+        return Some(vec!["./...".into()]);
+    }
     let mut dirs: Vec<String> = root
         .iter()
         .filter_map(|f| {
             let p = f.path.as_str();
+            if p.starts_with("vendor/") {
+                return None;
+            }
             // A `testdata` folder (leading or inner) wins over the extension: the package is the
             // folder above it, even for `.go` fixtures.
             let dir = if let Some(i) = format!("/{p}").find("/testdata/") {
@@ -419,7 +427,26 @@ mod tests {
         ModuleFile {
             path: path.into(),
             module: module.into(),
+            adds_or_removes_source: false,
         }
+    }
+
+    #[test]
+    fn a_go_fix_that_adds_or_removes_a_source_file_tests_the_whole_module() {
+        let mut added = mf("pkg/new/n.go", "go.mod");
+        added.adds_or_removes_source = true;
+        assert_eq!(
+            go_task_scope(&[added, mf("a/a.go", "go.mod")]),
+            Some(vec!["./...".into()])
+        );
+    }
+
+    #[test]
+    fn vendored_go_files_are_not_scoped() {
+        assert_eq!(
+            go_task_scope(&[mf("vendor/x/y.go", "go.mod"), mf("a/a.go", "go.mod")]),
+            Some(vec!["./a".into()])
+        );
     }
 
     #[test]

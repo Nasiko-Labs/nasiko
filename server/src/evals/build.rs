@@ -150,12 +150,14 @@ async fn test_scope(
         }
         spec::Language::Go => {
             let mut files = Vec::new();
-            for text in [&task.patch, &task.test_patch] {
+            for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
                 for file in diff::parse_unified(text)? {
                     if let Some(module) = forge.go_module_of(sha, file.path()).await? {
                         files.push(spec::ModuleFile {
                             path: file.path().to_string(),
                             module,
+                            adds_or_removes_source: !in_tests
+                                && (file.old_path.is_none() || file.new_path.is_none()),
                         });
                     }
                 }
