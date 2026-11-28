@@ -177,6 +177,16 @@ impl Repo {
         Ok(None)
     }
 
+    /// The nearest existing `go.mod` above `path` at a commit.
+    pub fn go_module_of(&self, sha: &str, path: &str) -> Result<Option<String>> {
+        for manifest in nasiko_evals::spec::manifests_named_above(path, "go.mod") {
+            if self.file_at(sha, &manifest)?.is_some() {
+                return Ok(Some(manifest));
+            }
+        }
+        Ok(None)
+    }
+
     /// A file's content at a commit; `None` when it does not exist there.
     pub fn file_at(&self, sha: &str, path: &str) -> Result<Option<String>> {
         let spec = format!("{sha}:{path}");

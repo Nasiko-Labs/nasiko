@@ -1,6 +1,7 @@
 //! `nasiko eval spec detect` and `nasiko eval build`: Docker images per task, and the sanity
 //! check that fills FAIL_TO_PASS / PASS_TO_PASS (`nasiko_evals::gate`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,11 +21,13 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
+    let files: BTreeMap<String, String> = spec::toolchain_files(&root)
         .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
-    let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+        .filter(|f| root.iter().any(|r| r == **f))
+        .filter_map(|f| Some((f.to_string(), repo.file_at("HEAD", f).ok().flatten()?)))
+        .collect();
+    let mut spec = spec::propose(&repo.full_name(), &root, &files)
+        .context("only Cargo (Rust), Go, Python and Node (jest or vitest, no Plug'n'Play) repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -116,7 +119,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, task, &spec)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -165,26 +168,55 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
-        for file in diff::parse_unified(text)? {
-            if let Some((package, manifest)) =
-                repo.cargo_package_of(&task.x_nasiko.gold_commit, file.path())?
-            {
-                files.push(spec::OwnedFile {
-                    path: file.path().to_string(),
-                    package,
-                    manifest,
-                    in_tests,
-                });
+/// The task's test scope: the Cargo packages ([`spec::task_test_scope`]) or Go package directories
+/// ([`spec::go_task_scope`]) owning the files the fix and its tests change, or the changed Node
+/// test files ([`spec::js_task_scope`]; empty means the whole suite).
+fn test_scope(repo: &Repo, task: &TaskInstance, spec: &EnvSpec) -> Result<Vec<String>> {
+    let sha = &task.x_nasiko.gold_commit;
+    match spec.language {
+        spec::Language::Rust => {
+            let mut files = Vec::new();
+            for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
+                for file in diff::parse_unified(text)? {
+                    if let Some((package, manifest)) = repo.cargo_package_of(sha, file.path())? {
+                        files.push(spec::OwnedFile {
+                            path: file.path().to_string(),
+                            package,
+                            manifest,
+                            in_tests,
+                        });
+                    }
+                }
             }
+            spec::task_test_scope(&files)
+                .context("no Cargo package owns the task's files, so it has no tests to run")
+        }
+        spec::Language::Go => {
+            let mut files = Vec::new();
+            for mut file in spec::changed_files(&task.patch, &task.test_patch)? {
+                if let Some(module) = repo.go_module_of(sha, &file.path)? {
+                    file.owner = module;
+                    files.push(file);
+                }
+            }
+            spec::go_task_scope(&files)
+                .context("no file of the task is in the repository's root Go module")
+        }
+        spec::Language::Python => Ok(spec::python_task_scope(&spec::changed_files(
+            &task.patch,
+            &task.test_patch,
+        )?)),
+        spec::Language::TypeScript => {
+            let files: Vec<spec::ScopeFile> = spec::changed_files(&task.patch, &task.test_patch)?
+                .into_iter()
+                .map(|f| spec::ScopeFile {
+                    deleted: f.change == spec::ChangeKind::Deleted,
+                    path: f.path,
+                })
+                .collect();
+            Ok(spec::js_task_scope(spec::js_runner_of(spec), &files))
         }
     }
-    spec::task_test_scope(&files)
-        .context("no Cargo package owns the task's files, so it has no tests to run")
 }
 
 /// The three gate set-ups.
@@ -327,6 +359,57 @@ mod tests {
     use crate::commands::eval::containers::tests::FakeContainers;
     use nasiko_evals::EvalLayout;
 
+    #[test]
+    fn go_repos_get_a_go_spec_from_their_go_mod() {
+        let spec = spec::propose(
+            "o/r",
+            &["go.mod".into(), "main.go".into()],
+            &BTreeMap::from([("go.mod".to_string(), "module x\ngo 1.22\n".to_string())]),
+        )
+        .unwrap();
+        assert_eq!(spec.language, spec::Language::Go);
+        assert_eq!(
+            spec::test_command(&spec, &["./pkg/a".into()]),
+            "go test -v -count=1 -timeout 1620s ./pkg/a"
+        );
+    }
+
+    #[test]
+    fn python_repos_get_a_python_spec_from_their_pyproject() {
+        let root = vec!["pyproject.toml".to_string(), "README.md".to_string()];
+        assert_eq!(
+            spec::toolchain_files(&root),
+            [".python-version", "pyproject.toml", "setup.cfg", "setup.py"]
+        );
+        let files = BTreeMap::from([(
+            "pyproject.toml".to_string(),
+            "requires-python = \">=3.12\"".to_string(),
+        )]);
+        let spec = spec::propose("o/r", &root, &files).unwrap();
+        assert_eq!(spec.language, spec::Language::Python);
+        assert!(
+            spec::with_scope(&spec.test_cmd, &["tests".into()])
+                .ends_with("--continue-on-collection-errors tests")
+        );
+    }
+
+    #[test]
+    fn node_repos_get_a_jest_spec_and_a_test_file_scope() {
+        let files = BTreeMap::from([(
+            "package.json".to_string(),
+            r#"{"devDependencies":{"jest":"29"}}"#.to_string(),
+        )]);
+        let spec = spec::propose("o/r", &["package.json".into()], &files).unwrap();
+        assert_eq!(spec.language, spec::Language::TypeScript);
+        let scope = spec::js_task_scope(
+            spec::js_runner_of(&spec),
+            &[spec::ScopeFile { path: "src/a.test.ts".into(), deleted: false }],
+        );
+        assert!(spec::test_command(&spec, &scope).contains(
+            "--json --outputFile=/tmp/nasiko-results.json --runTestsByPath 'src/a.test.ts'; rc=$?;"
+        ));
+    }
+
     fn outcome(code: i32, out: &str) -> JobOutcome {
         JobOutcome {
             exit_code: Some(code),
@@ -348,7 +431,7 @@ mod tests {
             outcome(EXIT_BUILD, "error: could not compile"),
             outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
         ];
-        let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let spec = spec::propose("o/r", &["Cargo.toml".into()], &BTreeMap::new()).expect("rust");
         let task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         let limits = test_limits(&spec, 2048);

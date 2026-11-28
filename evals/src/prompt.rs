@@ -231,7 +231,7 @@ pub fn agent_task_prompt(task: &TaskInstance, spec: &EnvSpec) -> String {
     let scope = &task.x_nasiko.test_scope;
     P4.replace("{problem_statement}", &task.problem_statement)
         .replace("{build_cmd}", &spec::with_scope(&spec.build_cmd, scope))
-        .replace("{test_cmd}", &spec::with_scope(&spec.test_cmd, scope))
+        .replace("{test_cmd}", &spec::test_command(spec, scope))
 }
 
 /// The first `{ … }` object in a reply, also when wrapped in a code fence or prose.

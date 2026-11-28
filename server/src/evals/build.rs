@@ -42,10 +42,12 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         Ok(forge) => forge,
         Err(refusal) => bail!("the repository cannot be read: {}", refusal.code()),
     };
-    let Some(scope) = test_scope(&forge, &task).await? else {
+    let Some(scope) = test_scope(&forge, &task, &spec).await? else {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason =
-            Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
+        task.x_nasiko.reject_reason = Some(
+            "build: no package of the repository's root module owns the task's files, so it has no tests to run"
+                .into(),
+        );
         store::save_task(&state.db, row.id, &task, "done").await?;
         return Ok(());
     };
@@ -119,26 +121,60 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]); `None` when no package owns them.
-async fn test_scope(forge: &Forge, task: &TaskInstance) -> Result<Option<Vec<String>>> {
-    let mut files = Vec::new();
-    for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
-        for file in diff::parse_unified(text)? {
-            if let Some((package, manifest)) = forge
-                .cargo_package_of(&task.x_nasiko.gold_commit, file.path())
-                .await?
-            {
-                files.push(spec::OwnedFile {
-                    path: file.path().to_string(),
-                    package,
-                    manifest,
-                    in_tests,
-                });
+/// The task's test scope: the Cargo packages ([`spec::task_test_scope`]), Go package directories
+/// ([`spec::go_task_scope`]) or Python test directories owning the files the fix and its tests
+/// change, or the changed Node test files ([`spec::js_task_scope`]; empty means the whole suite);
+/// `None` when none does.
+async fn test_scope(
+    forge: &Forge,
+    task: &TaskInstance,
+    spec: &EnvSpec,
+) -> Result<Option<Vec<String>>> {
+    let sha = &task.x_nasiko.gold_commit;
+    match spec.language {
+        spec::Language::Rust => {
+            let mut files = Vec::new();
+            for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
+                for file in diff::parse_unified(text)? {
+                    if let Some((package, manifest)) =
+                        forge.cargo_package_of(sha, file.path()).await?
+                    {
+                        files.push(spec::OwnedFile {
+                            path: file.path().to_string(),
+                            package,
+                            manifest,
+                            in_tests,
+                        });
+                    }
+                }
             }
+            Ok(spec::task_test_scope(&files))
+        }
+        spec::Language::Go => {
+            let mut files = Vec::new();
+            for mut file in spec::changed_files(&task.patch, &task.test_patch)? {
+                if let Some(module) = forge.go_module_of(sha, &file.path).await? {
+                    file.owner = module;
+                    files.push(file);
+                }
+            }
+            Ok(spec::go_task_scope(&files))
+        }
+        spec::Language::Python => Ok(Some(spec::python_task_scope(&spec::changed_files(
+            &task.patch,
+            &task.test_patch,
+        )?))),
+        spec::Language::TypeScript => {
+            let files: Vec<spec::ScopeFile> = spec::changed_files(&task.patch, &task.test_patch)?
+                .into_iter()
+                .map(|f| spec::ScopeFile {
+                    deleted: f.change == spec::ChangeKind::Deleted,
+                    path: f.path,
+                })
+                .collect();
+            Ok(Some(spec::js_task_scope(spec::js_runner_of(spec), &files)))
         }
     }
-    Ok(spec::task_test_scope(&files))
 }
 
 /// The task image: the env and task recipes in one Dockerfile, with the repository at

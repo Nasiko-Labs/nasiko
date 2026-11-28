@@ -134,6 +134,43 @@ export const copy = {
     caption:
       'Score out of 100 (the share of the failing tests fixed, 0 if it broke others), cost from the router and time per task. The best score in each row is marked. Original is the session that did the work.',
     stale: 'Your picks changed since this run. Run evals again to compare them.',
+    resolvedRange: (value: number, low: number, high: number, n: number) =>
+      `Resolved ${Math.round(value * 100)}% (95% CI: ${Math.round(low * 100)}%–${Math.round(high * 100)}%, n=${n})`,
+    confidenceBarLabel: (model: string, low: number, high: number) =>
+      `${model} 95% confidence range ${Math.round(low * 100)}% to ${Math.round(high * 100)}%`,
+    recommendations: {
+      title: 'Recommended routing',
+      hint: 'Pareto-optimal model per task tier based on resolution rate and cost per resolved task.',
+      cols: {
+        tier: 'Tier',
+        model: 'Recommended model',
+        resolved: 'Resolved',
+        costPerResolved: 'Cost / resolved',
+        saving: 'Saving vs control',
+        reasoning: 'Why',
+      },
+    },
+    failures: {
+      title: 'Why attempts failed',
+      hint: 'Grouped by root cause so you can see whether a cheaper model missed edge cases or failed to build.',
+      cols: {
+        model: 'Model',
+        cause: 'Root cause',
+        count: 'Count',
+      },
+      labels: {
+        tests_failed_partial: 'Partial pass (edge case missed)',
+        tests_failed_zero: 'Zero pass (no target tests fixed)',
+        tests_failed: 'Tests failed',
+        regression: 'Regression (broke existing tests)',
+        build_failed: 'Build failed',
+        patch_failed: 'Patch failed to apply',
+        budget: 'Budget / timeout limit',
+        no_patch: 'No patch produced',
+        agent_crashed: 'Agent crashed',
+        infra_error: 'Infrastructure error',
+      } as Record<string, string>,
+    },
   },
   saved: {
     title: 'Saved evals',

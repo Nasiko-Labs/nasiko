@@ -60,16 +60,21 @@ describe('Evals (docs/superpowers/specs/2026-11-23-evals-design.md)', () => {
     await userEvent.click(run)
 
     // Compare: the task, the original session, a column per picked model; the row's best starred, and a scoreboard
-    // naming the best overall once the run ends.
+    // naming the best overall once the run ends, plus recommendations and Wilson CI ranges.
     const results = await screen.findByRole('region', { name: copy.steps.compare }, T)
     await waitFor(() => expect(results).toHaveFocus())
-    const table = within(results).getByRole('table')
+    const table = within(results).getByRole('table', { name: copy.results.title })
     expect(within(table).getAllByRole('columnheader')).toHaveLength(used.length + 2)
     expect(await within(table).findAllByText(/\d+\/100/, {}, T)).not.toHaveLength(0)
     expect(
       within(table).getAllByText(`${copy.results.best}:`, { exact: false }).length,
     ).toBeGreaterThan(0)
     expect(within(results).getAllByText(copy.results.bestOverall).length).toBeGreaterThan(0)
+    expect(
+      within(results).getByRole('region', { name: copy.results.recommendations.title }),
+    ).toBeInTheDocument()
+    expect(within(results).getAllByText(/95% CI:/).length).toBeGreaterThan(0)
+    expect(within(results).getAllByLabelText(/95% confidence range/).length).toBeGreaterThan(0)
 
     // Back on Sessions, the run is saved, and reopens from the URL.
     await userEvent.click(stepButton(copy.steps.sessions))

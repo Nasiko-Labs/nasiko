@@ -132,6 +132,31 @@ impl TestPathRules {
         ])
     }
 
+    /// Harvest has no spec, so it is the union of every language's test globs.
+    pub fn harvest_default() -> Self {
+        let mut globs: Vec<String> = [
+            "**/tests/**",
+            "**/*_test.rs",
+            "**/*_tests.rs",
+            "**/tests.rs",
+            "**/*_test.go",
+            "**/testdata/**",
+            "**/test_*.py",
+            "**/*_test.py",
+            "**/conftest.py",
+            "**/__tests__/**",
+            "**/__snapshots__/**",
+            "**/__fixtures__/**",
+        ]
+        .map(String::from)
+        .into();
+        for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"] {
+            globs.push(format!("**/*.test.{ext}"));
+            globs.push(format!("**/*.spec.{ext}"));
+        }
+        Self::from_globs(&globs)
+    }
+
     pub fn is_test(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.is_match(path))
     }

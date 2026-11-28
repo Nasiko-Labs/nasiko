@@ -29,10 +29,12 @@ pub fn render(store: &Store, run_id: &str, format: Format) -> Result<String> {
     let control = info.control.as_deref();
     let summaries = report::summarise(&records, control.unwrap_or(""));
     let dataset = format!("{}@{}", info.dataset, info.dataset_version);
+    let recommendations = report::recommend_models(&summaries);
     let out = match format {
         Format::Json => serde_json::to_string_pretty(&serde_json::json!({
             "run": info,
             "summaries": summaries,
+            "recommendations": recommendations,
             "attempts": records,
         }))?,
         Format::Text | Format::Markdown => markdown(&info, &summaries, control, &dataset),
@@ -102,8 +104,30 @@ fn markdown(
     }
     s.push_str("\n## Why attempts failed\n\n| Model | Reason | Count |\n|---|---|---|\n");
     for m in summaries {
-        for (reason, n) in &m.failures {
+        let reasons = if !m.detailed_failures.is_empty() {
+            &m.detailed_failures
+        } else {
+            &m.failures
+        };
+        for (reason, n) in reasons {
             s.push_str(&format!("| {} | {reason} | {n} |\n", m.model));
+        }
+    }
+    let recommendations = report::recommend_models(summaries);
+    if !recommendations.is_empty() {
+        s.push_str("\n## Model recommendations\n\n| Level / Tier | Recommended Model | Resolved | Cost / Resolved | Saving vs control | Reasoning |\n|---|---|---|---|---|---|\n");
+        for r in &recommendations {
+            s.push_str(&format!(
+                "| {} | **{}** | {} | {} | {} | {} |\n",
+                r.tier,
+                r.recommended_model,
+                pct(r.resolved_rate),
+                r.cost_per_resolved
+                    .map(|v| format!("${v:.4}"))
+                    .unwrap_or_else(|| "—".into()),
+                r.saving_vs_control.map(pct).unwrap_or_else(|| "—".into()),
+                r.reasoning
+            ));
         }
     }
     s.push_str(&format!(

@@ -82,3 +82,8 @@ gke-key.json
 
 # lakehouse local cold data
 /data/
+
+# local eval smoke-test clones (never committed)
+.eval-smoke/
+# local Go acceptance tests written from the blind behaviour spec (not part of the PR)
+evals/tests/go_acceptance.rs
