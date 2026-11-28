@@ -298,17 +298,24 @@ fn text_report() -> report::ReportOptions {
 }
 
 /// `nasiko eval report`.
-pub fn report_run(run_id: &str, format: report::Format) -> Result<()> {
+pub fn report_run(args: &report::ReportArgs) -> Result<()> {
     let store = open_store();
+    let run_id = args.run.as_str();
     if !report::run_exists(&store, run_id) {
         anyhow::bail!("no run {run_id} under {}", store.layout().root().display());
     }
     let options = report::ReportOptions {
-        format,
-        margin: report::DEFAULT_MARGIN,
+        format: args.format,
+        margin: args.margin,
     };
-    println!("{}", report::render(&store, run_id, &options)?.text);
-    Ok(())
+    let rendered = report::render(&store, run_id, &options)?;
+    println!("{}", rendered.text);
+    if args.gate == report::GateMode::Off {
+        return Ok(());
+    }
+    let verdict = report::gate_outcome(&rendered.decisions, args.candidate.as_deref())?;
+    eprintln!("{}", report::gate_line(verdict));
+    report::gate_result(verdict)
 }
 
 /// `nasiko eval costs`: re-reads the router's costs for a run (e.g. after adding a price).

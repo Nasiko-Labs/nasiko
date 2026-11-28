@@ -11,6 +11,23 @@ pub mod version_prompt;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
+/// Ends the process with this code and prints nothing more. A command returns it as an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitStatus(pub u8);
+
+impl std::fmt::Display for ExitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit status {}", self.0)
+    }
+}
+
+impl std::error::Error for ExitStatus {}
+
+/// `nasiko eval local report --gate`: the evidence says keep the control.
+pub const EXIT_KEEP: u8 = 3;
+/// `nasiko eval local report --gate`: the evidence cannot decide yet.
+pub const EXIT_INCONCLUSIVE: u8 = 4;
+
 #[derive(Subcommand)]
 #[command(next_help_heading = "Create")]
 pub enum AgentDevCommands {
@@ -1388,6 +1405,15 @@ pub enum EvalLocalCommands {
         /// text, json or md
         #[arg(long, default_value = "text")]
         format: String,
+        /// How much worse (0 to 1) a candidate may be and still be worth switching to
+        #[arg(long, default_value = "0.10", value_parser = parse_margin)]
+        margin: f64,
+        /// Exit 0 on SWITCH, 3 on KEEP, 4 on INCONCLUSIVE
+        #[arg(long)]
+        gate: bool,
+        /// The candidate the gate judges, when the run tested several
+        #[arg(long, requires = "gate")]
+        candidate: Option<String>,
     },
     /// Re-read a run's costs from the Nasiko router (e.g. after adding a missing price)
     Costs { run: String },
@@ -1417,6 +1443,17 @@ pub enum EvalSpecCommands {
         #[arg(long, default_value = ".")]
         repo: std::path::PathBuf,
     },
+}
+
+fn parse_margin(s: &str) -> std::result::Result<f64, String> {
+    let margin: f64 = s
+        .parse()
+        .map_err(|_| format!("margin {s:?} is not a number"))?;
+    if margin > 0.0 && margin < 1.0 {
+        Ok(margin)
+    } else {
+        Err(format!("margin {s} must be between 0 and 1 (e.g. 0.10)"))
+    }
 }
 
 fn parse_task_status(s: &str) -> std::result::Result<nasiko_evals::TaskStatus, String> {
@@ -2169,14 +2206,30 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
                 eval::run::BuilderPolicy::Refuse
             },
         }),
-        EvalLocalCommands::Report { run, format } => {
+        EvalLocalCommands::Report {
+            run,
+            format,
+            margin,
+            gate,
+            candidate,
+        } => {
             let format = match format.as_str() {
                 "text" => eval::report::Format::Text,
                 "json" => eval::report::Format::Json,
                 "md" | "markdown" => eval::report::Format::Markdown,
                 other => anyhow::bail!("unknown format {other:?}: use text, json or md"),
             };
-            eval::report_run(&run, format)
+            eval::report_run(&eval::report::ReportArgs {
+                run,
+                format,
+                margin,
+                gate: if gate {
+                    eval::report::GateMode::On
+                } else {
+                    eval::report::GateMode::Off
+                },
+                candidate,
+            })
         }
         EvalLocalCommands::Costs { run } => eval::costs(&run),
     }

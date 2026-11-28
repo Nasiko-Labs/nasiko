@@ -22,6 +22,22 @@ pub enum Format {
 /// The non-inferiority margin when none is given: 10 points.
 pub const DEFAULT_MARGIN: f64 = 0.10;
 
+/// Whether the report's verdict sets the exit code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GateMode {
+    Off,
+    On,
+}
+
+/// `nasiko eval local report <run> [--format] [--margin] [--gate [--candidate]]`.
+pub struct ReportArgs {
+    pub run: String,
+    pub format: Format,
+    pub margin: f64,
+    pub gate: GateMode,
+    pub candidate: Option<String>,
+}
+
 /// Everything a report is built from, read once from the run folder.
 pub struct RunData {
     pub info: RunInfo,
@@ -414,6 +430,66 @@ fn footer(info: &RunInfo, dataset: &str) -> String {
     )
 }
 
+/// The verdict the gate acts on: the chosen candidate's, or the only candidate's.
+pub fn gate_outcome(
+    decisions: &[(String, SwitchDecision)],
+    candidate: Option<&str>,
+) -> Result<SwitchVerdict> {
+    let labels = || {
+        decisions
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (candidate, decisions) {
+        (_, []) => anyhow::bail!(
+            "no verdict to gate on: the run needs a control model with graded attempts and at least one other model"
+        ),
+        (None, [(_, only)]) => Ok(only.verdict),
+        (None, _) => anyhow::bail!(
+            "the run compared several models with the control ({}); choose one with --candidate",
+            labels()
+        ),
+        (Some(wanted), _) => decisions
+            .iter()
+            .find(|(label, _)| label == wanted)
+            .map(|(_, d)| d.verdict)
+            .with_context(|| {
+                format!(
+                    "--candidate {wanted} is unknown or is the control; compared models: {}",
+                    labels()
+                )
+            }),
+    }
+}
+
+/// SWITCH succeeds; KEEP and INCONCLUSIVE end the process with their exit codes.
+pub fn gate_result(verdict: SwitchVerdict) -> Result<()> {
+    match gate_code(verdict) {
+        0 => Ok(()),
+        code => Err(crate::ExitStatus(code).into()),
+    }
+}
+
+fn gate_code(verdict: SwitchVerdict) -> u8 {
+    match verdict {
+        SwitchVerdict::Switch => 0,
+        SwitchVerdict::Keep => crate::EXIT_KEEP,
+        SwitchVerdict::Inconclusive => crate::EXIT_INCONCLUSIVE,
+    }
+}
+
+/// `gate: KEEP (exit 3)`.
+pub fn gate_line(verdict: SwitchVerdict) -> String {
+    let name = match verdict {
+        SwitchVerdict::Switch => "SWITCH",
+        SwitchVerdict::Keep => "KEEP",
+        SwitchVerdict::Inconclusive => "INCONCLUSIVE",
+    };
+    format!("gate: {name} (exit {})", gate_code(verdict))
+}
+
 /// Whether a run folder exists (for friendlier errors).
 pub fn run_exists(store: &Store, run_id: &str) -> bool {
     Path::new(&store.layout().run_dir(run_id))
@@ -561,6 +637,58 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    fn decision(verdict: SwitchVerdict) -> SwitchDecision {
+        SwitchDecision {
+            verdict,
+            margin: DEFAULT_MARGIN,
+            lower_bound: 0.0,
+            upper_bound: 0.0,
+            tasks: 30,
+            tasks_needed: 29,
+        }
+    }
+
+    fn exit_status_of(result: Result<()>) -> Option<crate::ExitStatus> {
+        result.err()?.downcast_ref::<crate::ExitStatus>().copied()
+    }
+
+    #[test]
+    fn gate_maps_verdicts_to_exit_statuses() {
+        let one = |v| vec![("flint".to_string(), decision(v))];
+        let gate = |d: &[(String, SwitchDecision)], c: Option<&str>| {
+            gate_outcome(d, c).and_then(gate_result)
+        };
+        assert!(gate(&one(SwitchVerdict::Switch), None).is_ok());
+        assert_eq!(
+            exit_status_of(gate(&one(SwitchVerdict::Keep), None)),
+            Some(crate::ExitStatus(crate::EXIT_KEEP))
+        );
+        assert_eq!(
+            exit_status_of(gate(&one(SwitchVerdict::Inconclusive), Some("flint"))),
+            Some(crate::ExitStatus(crate::EXIT_INCONCLUSIVE))
+        );
+
+        let none = gate(&[], None);
+        assert!(none.is_err() && exit_status_of(none).is_none());
+        let two = vec![
+            ("flint".to_string(), decision(SwitchVerdict::Switch)),
+            ("haiku".to_string(), decision(SwitchVerdict::Keep)),
+        ];
+        let unchosen = gate(&two, None);
+        let message = format!("{:#}", unchosen.as_ref().unwrap_err());
+        assert!(
+            message.contains("flint") && message.contains("haiku"),
+            "{message}"
+        );
+        assert!(exit_status_of(unchosen).is_none());
+        assert_eq!(
+            exit_status_of(gate(&two, Some("haiku"))),
+            Some(crate::ExitStatus(crate::EXIT_KEEP))
+        );
+        let unknown = gate(&two, Some("claude"));
+        assert!(unknown.is_err() && exit_status_of(unknown).is_none());
     }
 
     #[test]
