@@ -177,9 +177,11 @@ impl Applied {
     }
 }
 
-/// Sets the echo header: the compact JSON of the body keys the router set.
+/// Sets the echo header: the compact JSON of the body keys the router set, keys sorted so the
+/// text does not depend on how `serde_json` orders a map in this build.
 pub fn stamp(headers: &mut HeaderMap, applied: &Applied) {
-    let echo = Value::Object(applied.body.clone()).to_string();
+    let sorted: std::collections::BTreeMap<&String, &Value> = applied.body.iter().collect();
+    let echo = serde_json::to_string(&sorted).unwrap_or_default();
     if let Ok(value) = HeaderValue::from_str(&echo) {
         headers.insert(EVAL_PARAMS_APPLIED_HEADER, value);
     }
