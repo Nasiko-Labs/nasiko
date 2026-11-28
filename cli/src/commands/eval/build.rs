@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRejection, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec};
+use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec, LintCap};
 use nasiko_evals::testlog::LogParserKind;
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
@@ -51,12 +51,19 @@ const START_AGAIN: &str = "To start again from the proposal, delete the spec's f
 /// The spec `spec detect` saves, and what to tell the user about it. A spec already saved is
 /// kept, not replaced by the proposal: its settings may be the user's own (a pinned toolchain,
 /// more memory), and tasks already gated were built with them. So a better proposal, or a
-/// `rust-toolchain` file changed since, reaches a saved spec only as a note.
+/// `rust-toolchain` file changed since, reaches a saved spec only as a note. The same holds
+/// for the lint cap, which a spec saved before the setting existed does not have: it stays
+/// off, with a note of its own that says how to turn it on.
 fn settle_spec(saved: Option<EnvSpec>, proposed: EnvSpec) -> (EnvSpec, Vec<String>) {
     let mut notes = Vec::new();
     let spec = match saved {
         Some(mut saved) => {
-            let differing = spec::differing_settings(&saved, &proposed);
+            // The cap is left out of this list: its own note below says more about it.
+            let cap_aside = EnvSpec {
+                cap_lints: proposed.cap_lints,
+                ..saved.clone()
+            };
+            let differing = spec::differing_settings(&cap_aside, &proposed);
             if !differing.is_empty() {
                 notes.push(format!(
                     "kept the saved spec, which differs from what would be proposed today in: \
@@ -74,6 +81,9 @@ fn settle_spec(saved: Option<EnvSpec>, proposed: EnvSpec) -> (EnvSpec, Vec<Strin
                 ));
                 saved.repo = proposed.repo;
             }
+            if spec::lint_cap(&saved) == LintCap::Off {
+                notes.push(lint_cap_off_note(&saved));
+            }
             saved
         }
         None => proposed,
@@ -82,6 +92,20 @@ fn settle_spec(saved: Option<EnvSpec>, proposed: EnvSpec) -> (EnvSpec, Vec<Strin
         notes.push(rustflags_note());
     }
     (spec, notes)
+}
+
+/// What to tell the owner of a saved spec whose lint cap is off, in one sentence: that it is
+/// off, how to turn it on, and what has to be built again after.
+fn lint_cap_off_note(spec: &EnvSpec) -> String {
+    format!(
+        "the lint cap, which turns lints that stop an old commit's build on a newer compiler \
+         into warnings, is off for this spec, as it is for every spec saved before the \
+         setting existed; to turn it on, set \"cap_lints\": true in specs/{slug}.json, then \
+         build again every task of this repository that was gated without it (`nasiko eval \
+         local build --only <ids>`) and freeze again any dataset made from them, so that all \
+         of its tasks are built and graded under the same flags.",
+        slug = repo_slug(&spec.repo)
+    )
 }
 
 /// What to tell the owner of a spec whose commands mention compiler flags.
@@ -151,16 +175,13 @@ pub fn build(
         eprintln!("building {id}");
         let gated = build_task(store, containers, &mut task, args.runs.max(1), disk_mib);
         let verdict = match gated {
-            Ok(Gated {
-                verdict,
-                failed_builds,
-            }) => {
-                if let GateVerdict::Rejected { reason } = &verdict {
-                    eprintln!("{}", rejection_note(&id, *reason, &failed_builds));
+            Ok(gated) => {
+                if let Some(note) = gated.rejection_note(&id) {
+                    eprintln!("{note}");
                 }
-                apply_verdict(&mut task, &verdict);
+                apply_verdict(&mut task, &gated.verdict);
                 store.save_task(&task)?;
-                Ok(verdict)
+                Ok(gated.verdict)
             }
             Err(e) => Err(format!("{e:#}")),
         };
@@ -180,6 +201,40 @@ fn repo_slug(full_name: &str) -> &str {
 struct Gated {
     verdict: GateVerdict,
     failed_builds: Vec<FailedBuild>,
+    /// Whether the task's images cap lints: what to try for a base that does not build
+    /// depends on it.
+    lint_cap: LintCap,
+}
+
+impl Gated {
+    /// What `build` prints for a rejected task (`None` when the gate kept it): the reason in
+    /// words, and for each failed build behind it the first error and where the whole log is.
+    /// When the first of them was stopped at a limit, the words say that instead of stating a
+    /// compile failure nobody saw. For a base that does not build, the advice about lints
+    /// follows the spec: with the cap off it says to turn it on.
+    fn rejection_note(&self, id: &str) -> Option<String> {
+        let GateVerdict::Rejected { reason } = &self.verdict else {
+            return None;
+        };
+        let stopped = self
+            .failed_builds
+            .first()
+            .and_then(|f| Some((f.stopped?, f.run.as_str())));
+        let words = match stopped {
+            Some((limit, run)) => unfinished_words(limit, run),
+            None => reason.explain_for(self.lint_cap).to_string(),
+        };
+        let mut note = format!("  {id}: rejected ({reason:?}): {words}");
+        for failed in &self.failed_builds {
+            note.push_str(&format!(
+                "\n    {}: {}\n    log: {}",
+                failed.run,
+                failed.cause,
+                failed.log.display()
+            ));
+        }
+        Some(note)
+    }
 }
 
 /// A gate run that did not build, and the one line that says why.
@@ -192,29 +247,6 @@ struct FailedBuild {
     /// The limit that stopped the run, when one did: then nothing is known about the build.
     stopped: Option<StopReason>,
     log: PathBuf,
-}
-
-/// What `build` prints for a rejected task: the reason in words, and for each failed build
-/// behind it the first error and where the whole log is. When the first of them was stopped
-/// at a limit, the words say that instead of stating a compile failure nobody saw.
-fn rejection_note(id: &str, reason: GateRejection, failed: &[FailedBuild]) -> String {
-    let stopped = failed
-        .first()
-        .and_then(|f| Some((f.stopped?, f.run.as_str())));
-    let words = match stopped {
-        Some((limit, run)) => unfinished_words(limit, run),
-        None => reason.explain().to_string(),
-    };
-    let mut note = format!("  {id}: rejected ({reason:?}): {words}");
-    for failed in failed {
-        note.push_str(&format!(
-            "\n    {}: {}\n    log: {}",
-            failed.run,
-            failed.cause,
-            failed.log.display()
-        ));
-    }
-    note
 }
 
 /// The rejection in words when the run behind it never finished.
@@ -475,6 +507,7 @@ impl GateCtx<'_> {
         Ok(Gated {
             verdict,
             failed_builds,
+            lint_cap: spec::lint_cap(self.spec),
         })
     }
 
@@ -648,7 +681,7 @@ mod tests {
         assert_eq!(failed.run, "pristine-1");
         assert_eq!(failed.cause, lint);
         assert!(failed.log.ends_with("gate/pristine-1/output.log"));
-        let note = rejection_note(&task.instance_id, reason, &gated.failed_builds);
+        let note = rejection_note_of(&task, &gated);
         assert!(note.contains("rejected (BaseDoesNotBuild)"), "{note}");
         assert!(note.contains("the fix was not judged"), "{note}");
         assert!(note.contains(&format!("pristine-1: {lint}")), "{note}");
@@ -666,22 +699,77 @@ mod tests {
     /// Gates the test task against canned container outcomes, in the order the gate runs
     /// them: pristine, then before and after for each of `runs`.
     fn gate_with(outcomes: Vec<JobOutcome>, runs: u32) -> (TaskInstance, Gated) {
+        let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        gate_under(&spec, outcomes, runs)
+    }
+
+    /// [`gate_with`], under a spec of the caller's.
+    fn gate_under(spec: &EnvSpec, outcomes: Vec<JobOutcome>, runs: u32) -> (TaskInstance, Gated) {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Store::new(EvalLayout::new(dir.path()));
         let fake = FakeContainers::default();
         *fake.outcomes.lock().expect("lock") = outcomes;
-        let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
         let task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         let ctx = GateCtx {
             store: &store,
             containers: &fake,
             task: &task,
-            spec: &spec,
-            limits: test_limits(&spec, 2048),
+            spec,
+            limits: test_limits(spec, 2048),
         };
         let gated = ctx.gate(runs).expect("the gate runs");
         (task, gated)
+    }
+
+    /// A proposed spec as its file was written before the `cap_lints` setting existed.
+    fn spec_json_from_before_the_lint_cap(repo: &str) -> serde_json::Value {
+        let proposed = spec::propose(repo, &["Cargo.toml".into()], None).expect("rust");
+        let mut saved = serde_json::to_value(proposed).expect("a spec is JSON");
+        saved
+            .as_object_mut()
+            .expect("a spec is an object")
+            .remove("cap_lints");
+        saved
+    }
+
+    /// The same lint failure under a spec saved before the cap existed: the cap is off there,
+    /// so the note says to turn it on, and what to build again, instead of sending the owner
+    /// to look for what keeps a cap that was never set from the compiler.
+    #[test]
+    fn a_base_that_fails_on_a_lint_without_the_cap_is_told_how_to_turn_it_on() {
+        let lint = "error: use of deprecated constant `std::u16::MAX`\n";
+        let old: EnvSpec = serde_json::from_value(spec_json_from_before_the_lint_cap("o/r"))
+            .expect("an old spec still loads");
+        let (task, gated) = gate_under(&old, vec![outcome(EXIT_BUILD, lint); 3], 1);
+        assert_eq!(gated.lint_cap, LintCap::Off);
+        let note = rejection_note_of(&task, &gated);
+        assert!(note.contains("rejected (BaseDoesNotBuild)"), "{note}");
+        assert!(note.contains("it is off for this spec"), "{note}");
+        assert!(note.contains("set \"cap_lints\": true"), "{note}");
+        assert!(
+            note.contains("pristine-1: error: use of deprecated"),
+            "{note}"
+        );
+
+        // With the cap on, the same failure means the cap is not reaching the compiler.
+        let (task, gated) = gate_with(vec![outcome(EXIT_BUILD, lint); 3], 1);
+        assert_eq!(gated.lint_cap, LintCap::On);
+        let note = rejection_note_of(&task, &gated);
+        assert!(note.contains("not reaching the compiler"), "{note}");
+        assert!(!note.contains("it is off for this spec"), "{note}");
+
+        // A rejection the cap has no part in says nothing about it.
+        let passing = outcome(0, &format!("{RUNNING}test old ... ok\n"));
+        let (task, gated) = gate_under(&old, vec![passing; 3], 1);
+        assert!(!rejection_note_of(&task, &gated).contains("cap_lints"));
+    }
+
+    /// The note `build` prints for a task the gate rejected.
+    fn rejection_note_of(task: &TaskInstance, gated: &Gated) -> String {
+        gated
+            .rejection_note(&task.instance_id)
+            .expect("the gate rejected the task")
     }
 
     const RUNNING: &str = "     Running tests/header_map.rs (target/debug/deps/header_map-0a1b)\n";
@@ -703,7 +791,7 @@ mod tests {
         );
         let reason = GateRejection::GoldDoesNotBuild;
         assert_eq!(gated.verdict, GateVerdict::Rejected { reason });
-        let note = rejection_note(&task.instance_id, reason, &gated.failed_builds);
+        let note = rejection_note_of(&task, &gated);
         assert!(note.contains(&format!("after-1: {missing_dep}")), "{note}");
         assert!(!note.contains("pristine-1"), "{note}");
     }
@@ -768,7 +856,7 @@ mod tests {
         );
         let reason = GateRejection::BaseDoesNotBuild;
         assert_eq!(gated.verdict, GateVerdict::Rejected { reason });
-        let note = rejection_note(&task.instance_id, reason, &gated.failed_builds);
+        let note = rejection_note_of(&task, &gated);
         assert!(
             note.contains("pristine-1: error: use of deprecated"),
             "{note}"
@@ -799,7 +887,7 @@ mod tests {
         );
         let reason = GateRejection::BaseDoesNotBuild;
         assert_eq!(gated.verdict, GateVerdict::Rejected { reason });
-        let note = rejection_note(&task.instance_id, reason, &gated.failed_builds);
+        let note = rejection_note_of(&task, &gated);
         assert!(
             note.contains("pristine-1 run was stopped at the time limit"),
             "{note}"
@@ -817,7 +905,7 @@ mod tests {
         );
         let reason = GateRejection::GoldDoesNotBuild;
         assert_eq!(gated.verdict, GateVerdict::Rejected { reason });
-        let note = rejection_note(&task.instance_id, reason, &gated.failed_builds);
+        let note = rejection_note_of(&task, &gated);
         assert!(
             note.contains("after-1 run was stopped at the disk limit"),
             "{note}"
@@ -843,7 +931,7 @@ mod tests {
         };
         assert_eq!(failed.run, "after-1");
         assert_eq!(failed.cause, "error[E0308]: mismatched types");
-        let note = rejection_note(&task.instance_id, reason, &gated.failed_builds);
+        let note = rejection_note_of(&task, &gated);
         assert!(note.contains("works on the old code"), "{note}");
     }
 
@@ -855,7 +943,7 @@ mod tests {
         let reason = GateRejection::NoFailToPass;
         assert_eq!(gated.verdict, GateVerdict::Rejected { reason });
         assert!(gated.failed_builds.is_empty());
-        let note = rejection_note(&task.instance_id, reason, &gated.failed_builds);
+        let note = rejection_note_of(&task, &gated);
         assert!(!note.contains("log:"), "{note}");
     }
 
@@ -905,6 +993,60 @@ mod tests {
             note.contains("build --only") && note.contains("freeze again"),
             "{note}"
         );
+    }
+
+    /// A spec file saved before `cap_lints` existed does not mention it. `spec detect` must
+    /// leave it uncapped (its tasks were gated without the cap) and say so in one sentence:
+    /// that the cap is off, how to turn it on, and what to build again after.
+    #[test]
+    fn spec_detect_leaves_an_older_spec_uncapped_and_says_how_to_turn_the_cap_on() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(EvalLayout::new(home.path()));
+        let file = store.layout().spec_file("tool");
+        fs::create_dir_all(file.parent().expect("specs folder")).expect("mkdir");
+        let before = spec_json_from_before_the_lint_cap("o/tool");
+        fs::write(&file, before.to_string()).expect("write");
+        let saved = store.load_spec("tool").expect("reads").expect("a spec");
+        let proposed = spec::propose("o/tool", &["Cargo.toml".into()], None).expect("rust");
+        assert_eq!(
+            spec::lint_cap(&proposed),
+            LintCap::On,
+            "a new spec is capped"
+        );
+
+        let (kept, notes) = settle_spec(Some(saved.clone()), proposed.clone());
+        assert_eq!(kept, saved);
+        assert_eq!(spec::lint_cap(&kept), LintCap::Off);
+        let [note] = notes.as_slice() else {
+            panic!("one note, and no second one listing cap_lints: {notes:?}");
+        };
+        assert!(note.contains("is off for this spec"), "{note}");
+        assert!(
+            note.contains("\"cap_lints\": true in specs/tool.json"),
+            "{note}"
+        );
+        assert!(
+            note.contains("build --only") && note.contains("freeze again"),
+            "{note}"
+        );
+        // One sentence: the only full stop that ends one is the last character.
+        assert_eq!(note.matches(". ").count(), 0, "{note}");
+        assert!(note.ends_with('.'), "{note}");
+
+        // Saved again, the file says what the spec is, and it stays that way.
+        store.save_spec("tool", &kept).expect("saves");
+        let text = fs::read_to_string(&file).expect("reads");
+        let written: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(written["cap_lints"], serde_json::json!(false));
+
+        // The owner turns it on: no note, and other images, so the tasks are built again.
+        let on = EnvSpec {
+            cap_lints: true,
+            ..kept.clone()
+        };
+        let (capped, notes) = settle_spec(Some(on), proposed);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_ne!(images::env_image_tag(&capped), images::env_image_tag(&kept));
     }
 
     /// Specs are filed by repository name alone: `a/tool` and `b/tool` share one file.

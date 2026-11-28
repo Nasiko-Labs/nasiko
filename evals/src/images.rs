@@ -208,6 +208,38 @@ mod tests {
         );
     }
 
+    /// A spec saved before the `cap_lints` setting existed does not mention it. Its recipes
+    /// must be the ones it had then, so its images keep their names and are not built again,
+    /// and tasks gated earlier are not graded under other flags than new ones.
+    #[test]
+    fn a_spec_saved_before_the_lint_cap_keeps_its_images() {
+        let mut saved = serde_json::to_value(rust_spec()).expect("a spec is JSON");
+        saved
+            .as_object_mut()
+            .expect("a spec is an object")
+            .remove("cap_lints");
+        let old: EnvSpec = serde_json::from_value(saved).expect("old spec");
+
+        // The recipe ends where it ended before the setting: nothing follows the lean profile.
+        let env = env_dockerfile(&old);
+        assert!(env.ends_with(CARGO_LEAN_ENV), "{env}");
+        assert!(!env.contains("RUSTFLAGS"), "{env}");
+        assert!(!combined_dockerfile(&old, &["-p a".into()]).contains("RUSTFLAGS"));
+
+        // The same names as a spec that says "off" outright, and others than a capped one.
+        let off = EnvSpec {
+            cap_lints: false,
+            ..rust_spec()
+        };
+        let scope = ["-p a".to_string()];
+        assert_eq!(env_image_tag(&old), env_image_tag(&off));
+        assert_eq!(
+            task_image_tag(&old, "0123456789abcdef", &scope),
+            task_image_tag(&off, "0123456789abcdef", &scope)
+        );
+        assert_ne!(env_image_tag(&old), env_image_tag(&rust_spec()));
+    }
+
     #[test]
     fn the_combined_recipe_is_env_then_task_steps() {
         let s = rust_spec();

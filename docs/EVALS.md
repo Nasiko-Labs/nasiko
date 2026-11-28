@@ -133,7 +133,9 @@ A repository's spec says how to build and test it: `toolchain_image`, `system_pa
 It is proposed on first use and yours to edit (`PUT /api/evals/specs/{owner}/{repo}`; locally
 the file `specs/<repo>.json`).
 
-**Lints are capped at warnings (`cap_lints`, on by default).** The same toolchain image is
+**Lints are capped at warnings (`cap_lints`).** On in every spec proposed from now on. Off in
+a spec that does not mention it, which is every spec saved before the setting existed, until
+its owner turns it on (see "Specs saved earlier" below). The same toolchain image is
 used for every commit of a repository, and a newer compiler objects to things an older
 commit could not have known about, so code nobody touched stops compiling. Measured on
 `hyperium/http` with `rust:1-trixie`: of 20 tasks from its commit history, 9 passed the gate
@@ -158,8 +160,8 @@ found and dropped in one task. That is one repository; other repositories were n
   `deny(...)` attributes, and lints the compiler itself treats as errors by default. This
   holds for a model's fix as much as for the old code: a fix that trips such a lint builds
   here, the agent sees only a warning, and the project's own CI might refuse it. The report
-  does not flag this. The cap is on for every Rust repository, also those that built without
-  it. Type, borrow and name errors are not lints and still fail the build. Lints do not
+  does not flag this. A new spec is capped for every Rust repository, also one that would
+  build without the cap. Type, borrow and name errors are not lints and still fail the build. Lints do not
   change the compiled code, so a test that passes without the cap passes with it. Not
   covered: doc tests (rustdoc does not read this variable) and tests that compile code and
   expect a lint error (`trybuild` and the like), which can now see a warning instead.
@@ -175,11 +177,24 @@ found and dropped in one task. That is one repository; other repositories were n
   add to it; this was not tested.
 * *Turning it off.* Set `"cap_lints": false` in the spec. The images are rebuilt, because
   their names include their recipe.
-* *Specs saved earlier.* A spec without the setting reads as capped, so nothing needs
-  editing: the next `build` makes new images with the cap. The same holds on the server: a
-  spec sent to `PUT /api/evals/specs/…` without `cap_lints` is saved as capped. A task
-  already gated keeps the image and the grading script it was gated with until it is built
-  again.
+* *Specs saved earlier.* A spec that does not mention `cap_lints` is not capped. Nothing
+  changes for it: its images keep their recipe and their names, so nothing is built again,
+  and tasks gated last month and tasks gated today are built and graded under the same
+  flags. (Reading such a spec as capped would have rebuilt its images and split its dataset
+  in two without a word.) You are told the cap is off in two places: `spec detect` on the
+  repository says so in one sentence, and `build` says so when it rejects a task as
+  `BaseDoesNotBuild`.
+* *Turning it on for such a spec.* Set `"cap_lints": true` in `specs/<repo>.json`. Then
+  build again every task of the repository that was gated without it
+  (`nasiko eval local build --only <ids>`) and freeze again any dataset made from them, so
+  that all its tasks are built and graded under the same flags. A task already gated keeps
+  the image and the grading script it was gated with until it is built again; nothing
+  checks that a dataset's tasks were all gated the same way.
+* *On the server* the rule is the same, because it reads the same settings: a spec saved
+  before the setting stays uncapped, a spec the server proposes for a repository it has not
+  seen is capped, and a spec sent to `PUT /api/evals/specs/…` without `cap_lints` is saved
+  uncapped (send `"cap_lints": true` to cap it). The server prints neither of the two
+  notices above.
 * *A spec capped by hand.* If `build_cmd` and `test_cmd` carry `RUSTFLAGS=…`, remove it: it
   replaces the repository's own `build.rustflags`, and the agent's plain `cargo` runs
   compile with other flags. Then **build every task gated under it again**
@@ -190,8 +205,14 @@ found and dropped in one task. That is one repository; other repositories were n
   code does not compile, while the grader still runs the old capped script. Nothing warns
   about this state.
 * *`spec detect` on a repository that already has a spec* keeps the saved one. It prints the
-  settings in which it differs from today's proposal and whether a command mentions
-  `RUSTFLAGS` (a plain text check: any mention counts). A better proposal, or a
+  settings in which it differs from today's proposal, whether a command mentions
+  `RUSTFLAGS` (a plain text check: any mention counts), and, when the cap is off:
+
+  ```
+  note: the lint cap, which turns lints that stop an old commit's build on a newer compiler into warnings, is off for this spec, as it is for every spec saved before the setting existed; to turn it on, set "cap_lints": true in specs/http.json, then build again every task of this repository that was gated without it (`nasiko eval local build --only <ids>`) and freeze again any dataset made from them, so that all of its tasks are built and graded under the same flags.
+  ```
+
+  (The cap is not also listed among the differing settings.) A better proposal, or a
   `rust-toolchain` file changed since, therefore does not reach a saved spec by itself;
   delete `specs/<repo>.json` to start again from the proposal. Specs are filed by repository
   name alone, so `a/tool` and `b/tool` share one file: the command says so when it meets the
@@ -204,7 +225,7 @@ in snake case: `base_does_not_build`):
 
 | `reject_reason` | What the gate saw | What to try |
 |---|---|---|
-| `gate: BaseDoesNotBuild` | The build command fails on the old code in the task image with no patch applied, so the fix was not judged. Also given when that run was stopped at the time or disk limit. | Read the first error. Pin an older `toolchain_image` (`rust:1.75-bookworm`, say); if the error is a lint, see "When it does not apply" above; raise `memory_mib` if the build was killed, `timeout_secs` if the run was stopped for time. |
+| `gate: BaseDoesNotBuild` | The build command fails on the old code in the task image with no patch applied, so the fix was not judged. Also given when that run was stopped at the time or disk limit. | Read the first error. Pin an older `toolchain_image` (`rust:1.75-bookworm`, say); if the error is a lint and the spec's cap is off, turn it on ("Turning it on for such a spec" above); if it is a lint and the cap is on, see "When it does not apply" above; raise `memory_mib` if the build was killed, `timeout_secs` if the run was stopped for time. |
 | `gate: GoldDoesNotBuild` | The build command works on the old code and fails on the real fix with its tests. Also given when a run of the fix was stopped at a limit. | Read the first error; raise `memory_mib` if the build was killed, `timeout_secs` if the run was stopped for time. |
 | `gate: NoFailToPass` | No test goes from failing to passing. | Nothing: no test would show the task was done. |
 | `gate: AllFlaky` | Every test that could prove the fix changed result between identical runs. | Nothing, unless the tests can be made steady. |
@@ -225,7 +246,15 @@ path:
 ```
 
 (The lines are what the code prints for that failure; the example was put together from a
-unit test, not copied from a Docker run.) What the local `build` does with a failed run:
+unit test, not copied from a Docker run.) That is the wording for a spec with the cap on.
+With the cap off, the sentence about lints says to turn it on instead:
+
+```
+  … If the error is a lint (a warning the code or the compiler turns into an error), the lint cap would let it through, and it is off for this spec: set "cap_lints": true in the spec, then build again this task and every task of the repository gated without the cap, so that all are built and graded under the same flags. If the build was killed, raise memory_mib
+```
+
+`build` does not check whether the first error is a lint: read it before turning the cap on.
+What the local `build` does with a failed run:
 
 * The error line is printed, not saved: `reject_reason` holds the reason's name only, the
   same string locally and on the server, so tasks can be counted by it.
@@ -283,46 +312,91 @@ tasks. `--since` leaves out commits made before that date (the commit date; ever
 that date on is kept, also one that sits behind an older commit). `--max N` stops going back
 once N commits are usable tasks: tasks of an earlier run count, rejected ones do not, so the
 same command run again after `rewrite` rejected some goes further back and replaces them.
-Every commit gets exactly one outcome, printed as a funnel. A dry run on a 200-commit shallow
-clone of this repository:
+Every commit gets exactly one outcome, printed as a funnel. A dry run on this repository's
+public history, a shallow clone of 203 commits:
 
 ```
-nasiko: 200 commits reachable from HEAD
-  commits scanned                     200
-    merge or root commit               29
-    too many files                      8
-    no Rust code change                58
-    no tests                           29
+nasiko: 203 commits reachable from HEAD
+  commits scanned                     203
+    merge or root commit               83
+    too many files                      3
+    no Rust code change                27
+    no tests                           23
+    fix over 500 lines                 16
     too thin a message                  0
     unreadable                          0
-    would become a candidate task      76  (61 with a detailed message)
+    would become a candidate task      51  (45 with a detailed message)
 ```
 
 The command says when a clone is shallow: its oldest commit then counts as a root commit (one
-of the 29 above), and nothing older is listed. With `--since` the first line ends in
+of the 83 above), and nothing older is listed. With `--since` the first line ends in
 `since <date>`.
 
 | Outcome | Rule |
 |---|---|
-| merge or root commit | Not exactly one parent: a merge's diff is not one change, and a root commit has no code to start from. Also a commit with one parent whose subject is the one git writes for a branch merge (`Merge branch '…'`, `Merge remote-tracking branch '…'`, `Merge tag '…'`): a flattened history keeps such merges, and their diff is a whole branch (28 of the 29 above). |
+| merge or root commit | Not exactly one parent: a merge's diff is not one change, and a root commit has no code to start from. Also a commit with one parent whose subject says it merged a branch or a pull request (82 of the 83 above; see "Merges with one parent" below). |
 | too many files | More than 40 changed files, the limit a session's commit has too. |
 | no Rust code change | Once the diff is split into fix and tests (the same split as for sessions, inline `#[cfg(test)]` modules included), the fix has no `.rs` file: the commit changes only tests, documentation, manifests, other languages or binary files, or nothing. |
 | no tests | It adds nothing to a test: it has none, changes only shared test helpers (the `no_tests` rule above), or only removes tests, as a revert does. |
-| too thin a message | It has a fix and tests, but its message has fewer than five words (and fewer than ten characters of a script written without spaces, such as Chinese) once trailers, a generated `Merge …` subject and bare numbers such as `#712` are left out ("fix bug", "Fix #712"). Trailers are lines like `Signed-off-by: …` or `Fixes: #712` in the last paragraph; a line such as `Before: total(0.5) returned 0` is kept. |
+| fix over 500 lines | It has a fix and tests, but the fix adds and removes more than 500 lines. Tests and lock files are not counted (see "Why 500 lines" below). |
+| too thin a message | It has a fix of at most 500 lines and tests, but its message has fewer than five words (and fewer than ten characters of a script written without spaces, such as Chinese) once trailers and bare numbers such as `#712` are left out ("fix bug", "Fix #712"). Trailers are lines like `Signed-off-by: …` or `Fixes: #712` in the last paragraph; a line such as `Before: total(0.5) returned 0` is kept. |
 | task id taken | Two commits share their first 8 sha characters; the second is skipped (the row is shown only when it happens). |
 | candidate task | Everything else. Its id is `<repo>__<first 8 characters of the commit sha>`. |
 
 `--dry-run` prints the funnel and the commits that would become tasks, and writes nothing: use
 it to see whether a repository has enough of them before building anything.
 
+**Merges with one parent.** A history that was rewritten into one line keeps each merge as an
+ordinary commit with one parent. This repository's public history is one: none of its 203
+commits has two parents. What such a commit changes against its parent is whatever the
+rewriting left: a whole branch, a part of a pull request, or nothing. Only its subject still
+says it was a merge, so three kinds of subject count as one:
+
+* what git writes for a branch merge: `Merge branch '…'`, `Merge remote-tracking branch '…'`,
+  `Merge tag '…'` (28 of the 83);
+* what GitHub writes for the merge commit of a pull request: `Merge pull request #12 from
+  owner/branch` (36 of the 83). Of those 36, 22 change nothing and 14 change between 2 and
+  2,385 lines; two of the 14 are a one-line change under the subject of a merge of
+  `development`. So the diff is not known to be the pull request the message describes;
+* a hand-written subject that names the merged branch: `Merge development into …`,
+  `merge: origin/main into …`, `Merge origin/feat/page: …` (18 of the 83). The name must come
+  right after `Merge` and be a path (`feat/x`) or one of `main`, `master`, `trunk`, `develop`,
+  `development`, `dev`, `staging`, `release`, `production`; after it comes `into` (a remark in
+  brackets may stand between), a colon, or nothing.
+
+A squash merge is kept. It has one parent and the whole pull request as its diff, which is
+one piece of work, and GitHub by default names it by the pull request's title (`Fix b (#12)`)
+or by its only commit's subject, not `Merge pull request …`. A merge with two parents is left out by its parents, and the commits
+it brought in are read on their own.
+
+What this rule costs and what it misses:
+
+* Where a history kept only the merge commits of its pull requests (first parents only), with
+  one parent each, those pull requests give no task.
+* A merge under any other subject is not recognised. One `sync: …` commit is among the 51
+  candidates above, and only the rewriter can turn it down. Bitbucket's `Merged in …` passes
+  on purpose: by default Bitbucket gives a squash merge the same subject.
+* The hand-written rule reads words, not intent. `Merge tag parsing into the lexer` passes,
+  as it should; `Merge read/write into one lock` is taken for a branch merge, and `Merge the
+  release branch into main` is not.
+
+**Why 500 lines.** The 40-file limit alone lets through a commit that rewrites a few files
+from top to bottom. A fix of thousands of lines is a feature or a merged branch: one commit
+message does not describe it, the tests it adds check a part of it, and an agent has one
+attempt of 45 minutes to write it. The real fixes of SWE-bench change 32.8 lines on average
+(its paper, table 1); 500 is about fifteen times that. In the dry run above, 67 commits have a
+fix and tests: 16 are over the limit (632 to 7,380 lines; ten of them are named `feat`) and
+51 are under it (5 to 497 lines, half of them 92 or fewer). The limit was chosen by reading
+those commits in one repository. It was not tuned on eval results: a fix under it can still
+be several changes at once, and one over it can be one change that moved a lot of code. It is
+the constant `MAX_FIX_LINES`; there is no flag to change it.
+
 **A candidate is not yet a usable task.** The count is an upper bound. `rewrite` rejects
 messages that state no problem, and `build` drops a task whose tests do not fail before the
 fix and pass after it. The count of detailed messages (150 characters or more of what the
-author wrote, so without trailers and a generated merge subject) is a first guess at how many
-get through `rewrite`. Some candidates are not one change either: of the 76 above, 8 are
-merged pull requests (`Merge pull request #… from …`, kept, because a pull request is usually
-one change) and 4 are hand-written syncs (`Merge development into …`, `sync: …`) that only the
-rewriter can turn down.
+author wrote, so without trailers) is a first guess at how many get through `rewrite`. A
+candidate can still be more than one change: nothing here reads what a commit does, only its
+parents, its subject, its size and whether it has tests.
 
 **The statement is the risk.** A commit message is the only description there is, and it often
 describes the fix, which would hand the answer to the model being tested. So:
@@ -356,6 +430,8 @@ image build. Expect to lose a good share here: that is the price of not leaking 
 ledger (`harvest/<repo>.json`, beside the sessions'). `--redo` looks at every commit again; a
 commit whose task already exists, from an earlier run or from a session that ended in it, is
 left as it is, so a task keeps its gate results, its rewritten statement or its rejection.
+That also holds for a task an earlier harvest made from a commit that today's rules would
+turn away (a merge by its subject, a fix over 500 lines): `--redo` does not remove it.
 The other way round, `harvest` (from sessions) rejects the commit-history task of a commit
 that one of its sessions produced and says so: the session's task has the real request and
 the real cost, and one commit is never two tasks of a dataset.
@@ -377,8 +453,14 @@ tasks", and ignore the cost comparison (there is no original cost).
 * A task from commit history has no original session, so no original cost and no original
   model: set `control` in `config.json` so the report compares the models with each other
   (see "What a commit-history task does not have" above for what the report says otherwise).
-* The fix of a commit-history task must change a `.rs` file, and the commit must add to a
-  test; a pull request merged as several commits is several candidates, not one.
+* The fix of a commit-history task must change a `.rs` file and at most 500 lines, and the
+  commit must add to a test; a pull request merged as several commits is several candidates,
+  not one. The 500 is a cut-off read off one repository's history, not a tuned value, and
+  there is no flag for it.
+* A commit with one parent is taken for a merge by its subject alone (`Merge branch '…'`,
+  `Merge pull request #… from …`, `Merge <branch> into …`). A history that kept only the
+  merge commits of its pull requests gives no task from them, and a merge under another
+  subject (`sync: …`) is still a candidate that only `rewrite` can turn down.
 * For a public repository the real fix may be in a model's training data. Read such a run as
   a comparison between models, not as an absolute rate.
 * A session is usable only if it was synced with chat history, and after its repository was
@@ -397,11 +479,17 @@ tasks", and ignore the cost comparison (there is no original cost).
   older `toolchain_image` for the whole repository is the only remedy today.
 * A pinned version is proposed as `rust:<version>-trixie`. Whether that image exists for an
   old version was not checked; if the image build fails, set `toolchain_image` by hand.
-* The lint cap as built (a variable in the image) has not been through a Docker gate run;
-  the 18 of 20 on `hyperium/http` was measured with the cap written into the commands by
-  hand. The cap is silently off for a repository whose cargo config sets target rustflags.
-* With lints capped, a model's fix that trips a lint the project or the compiler treats as
-  an error still builds and can pass; the report does not flag it.
+* The lint cap was gated on one repository only (`hyperium/http`, 18 of 20 tasks, see the
+  spec section above); other repositories were not gated. The cap is silently off for a
+  repository whose cargo config sets target rustflags.
+* With the cap on, a model's fix that trips a lint builds here although the project's own CI
+  might refuse it: a lint the project or the compiler treats as an error is only a warning
+  in the task image, so such a fix can pass. The report does not flag it.
+* The cap is off for every spec saved before the setting existed, until its owner sets
+  `"cap_lints": true`. Old commits of such a repository that fail on a newer compiler's lints
+  are rejected as `gate: BaseDoesNotBuild` until then. After turning it on, the tasks gated
+  without it must be built again by hand; nothing checks that all tasks of a dataset were
+  gated under the same flags, and the server prints no notice that a spec is uncapped.
 * After a spec's commands are edited, tasks gated before the edit keep their old image and
   grading script while the agent is shown the new commands; `run` does not detect the
   mismatch. Build those tasks again and freeze the dataset again.

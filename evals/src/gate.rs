@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::spec::LintCap;
 use crate::testlog::{TestResults, TestStatus};
 
 /// One test run.
@@ -59,9 +60,33 @@ pub enum GateRejection {
     BaseDoesNotBuild,
 }
 
+/// What to try for a base that does not build when the spec's lint cap is off. The same words
+/// as [`GateRejection::explain`] up to the lint, where the cap cannot be "not reaching the
+/// compiler": it was never set.
+const BASE_DOES_NOT_BUILD_UNCAPPED: &str = "\
+    the build command fails on the old code in this image with no patch applied, so the fix \
+    was not judged. Read the first error. Often it is an old commit on a newer compiler: pin \
+    an older toolchain_image in the spec. If the error is a lint (a warning the code or the \
+    compiler turns into an error), the lint cap would let it through, and it is off for this \
+    spec: set \"cap_lints\": true in the spec, then build again this task and every task of \
+    the repository gated without the cap, so that all are built and graded under the same \
+    flags. If the build was killed, raise memory_mib";
+
 impl GateRejection {
+    /// [`GateRejection::explain`], worded for a spec whose lint cap is as given: with the cap
+    /// off, a base that does not build is told to turn it on, not to look for what keeps a
+    /// cap that was never set from the compiler. The other reasons read the same either way.
+    pub fn explain_for(self, lint_cap: LintCap) -> &'static str {
+        match (self, lint_cap) {
+            (GateRejection::BaseDoesNotBuild, LintCap::Off) => BASE_DOES_NOT_BUILD_UNCAPPED,
+            _ => self.explain(),
+        }
+    }
+
     /// One plain sentence a user can act on: what the gate saw, and what to try. Written for
-    /// a build that failed; a run stopped at a limit needs other words from the caller.
+    /// a build that failed; a run stopped at a limit needs other words from the caller. For a
+    /// base that does not build it takes the lint cap to be on ([`GateRejection::explain_for`]
+    /// when the caller has the spec).
     pub fn explain(self) -> &'static str {
         match self {
             GateRejection::GoldDoesNotBuild => {
@@ -342,6 +367,33 @@ mod tests {
         assert!(base.contains(".cargo/config.toml") && base.contains("memory_mib"));
         let gold = GateRejection::GoldDoesNotBuild.explain();
         assert!(gold.contains("works on the old code") && gold.contains("memory_mib"));
+    }
+
+    /// A spec saved before the cap existed has it off. Its rejection must say to turn it on,
+    /// not to look for what keeps a cap that was never set from reaching the compiler.
+    #[test]
+    fn a_base_that_does_not_build_without_the_cap_is_told_to_turn_it_on() {
+        let base = GateRejection::BaseDoesNotBuild;
+        let off = base.explain_for(LintCap::Off);
+        assert!(off.contains("it is off for this spec"), "{off}");
+        assert!(off.contains("set \"cap_lints\": true"), "{off}");
+        assert!(off.contains("every task of the repository gated without the cap"));
+        assert!(!off.contains("not reaching the compiler"), "{off}");
+        // The rest of the advice is the same with the cap on or off.
+        for kept in ["the fix was not judged", "toolchain_image", "memory_mib"] {
+            assert!(off.contains(kept), "{kept}: {off}");
+        }
+        assert_eq!(base.explain_for(LintCap::On), base.explain());
+        assert!(base.explain().contains("not reaching the compiler"));
+
+        // A reason the cap has no part in reads the same either way.
+        for reason in [
+            GateRejection::GoldDoesNotBuild,
+            GateRejection::NoFailToPass,
+            GateRejection::AllFlaky,
+        ] {
+            assert_eq!(reason.explain_for(LintCap::Off), reason.explain());
+        }
     }
 
     #[test]

@@ -33,11 +33,16 @@ pub struct EnvSpec {
     #[serde(default = "default_memory_mib")]
     pub memory_mib: u32,
     /// Whether lints are capped at warnings in every container of this repo ([`lint_cap_env`]).
-    /// On unless the spec says otherwise, also for a spec saved before this setting existed:
-    /// an old commit can fail to compile on a newer compiler for lints alone, either new
+    /// An old commit can fail to compile on a newer compiler for lints alone, either new
     /// warnings under its own `#![deny(warnings)]` or a lint the newer compiler denies by
     /// default. The cap turns both into warnings, for the model's fix as well as the old code.
-    #[serde(default = "default_cap_lints")]
+    ///
+    /// On in every spec proposed from now on ([`propose`]). Off in a spec that does not
+    /// mention it, which is every spec saved before the setting existed: turning it on
+    /// changes the repo's images, so tasks gated before and after would be built and graded
+    /// under different flags. A saved dataset therefore stays as it is until its owner sets
+    /// this and builds its tasks again.
+    #[serde(default)]
     pub cap_lints: bool,
     /// Where the repository is checked out on this machine (images are built from it).
     #[serde(default)]
@@ -114,10 +119,28 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
 /// passes. Type, borrow and name errors are not lints and still fail the build.
 pub const LINT_CAP_ENV: (&str, &str) = ("CARGO_BUILD_RUSTFLAGS", "--cap-lints=warn");
 
-/// The variable and value the repo's images set to cap lints; `None` when the spec turns the
-/// cap off.
+/// The variable and value the repo's images set to cap lints; `None` when the cap is off for
+/// the spec.
 pub fn lint_cap_env(spec: &EnvSpec) -> Option<(&'static str, &'static str)> {
     (spec.cap_lints && spec.language == Language::Rust).then_some(LINT_CAP_ENV)
+}
+
+/// Whether a repo's images cap lints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LintCap {
+    On,
+    /// The spec says `"cap_lints": false`, or says nothing: it was saved before the setting
+    /// existed.
+    Off,
+}
+
+/// Whether the spec's images cap lints ([`lint_cap_env`]), for the code that words a message
+/// by it.
+pub fn lint_cap(spec: &EnvSpec) -> LintCap {
+    match lint_cap_env(spec) {
+        Some(_) => LintCap::On,
+        None => LintCap::Off,
+    }
 }
 
 /// Whether a command of the spec (`build_cmd`, `test_cmd` or a `setup` line) appears to set
@@ -170,10 +193,6 @@ pub const DEFAULT_MEMORY_MIB: u32 = 6144;
 
 fn default_memory_mib() -> u32 {
     DEFAULT_MEMORY_MIB
-}
-
-fn default_cap_lints() -> bool {
-    true
 }
 
 /// The pinned version from `rust-toolchain(.toml)`: `channel = "1.92"` or a bare `1.92.0`.
@@ -434,16 +453,44 @@ mod tests {
         assert_eq!(lint_cap_env(&off), None);
     }
 
-    #[test]
-    fn a_spec_saved_before_cap_lints_reads_as_capped() {
+    /// A proposed spec as it was saved before the `cap_lints` setting existed.
+    fn spec_saved_before_cap_lints() -> EnvSpec {
         let mut saved = serde_json::to_value(propose("o/r", &["Cargo.toml".into()], None))
             .expect("a spec is JSON");
         saved
             .as_object_mut()
             .expect("a spec is an object")
             .remove("cap_lints");
-        let spec: EnvSpec = serde_json::from_value(saved).expect("old spec");
-        assert!(spec.cap_lints);
+        serde_json::from_value(saved).expect("old spec")
+    }
+
+    /// Loading a saved spec must not switch the cap on: its tasks were gated without it.
+    #[test]
+    fn a_spec_saved_before_cap_lints_stays_uncapped_until_its_owner_turns_it_on() {
+        let old = spec_saved_before_cap_lints();
+        assert!(!old.cap_lints);
+        assert_eq!(lint_cap_env(&old), None);
+        assert_eq!(lint_cap(&old), LintCap::Off);
+
+        // Once saved again the choice is written down, and stays what it was.
+        let saved_again = serde_json::to_value(&old).expect("a spec is JSON");
+        assert_eq!(saved_again["cap_lints"], serde_json::json!(false));
+        let turned_on = EnvSpec {
+            cap_lints: true,
+            ..old
+        };
+        let reloaded: EnvSpec =
+            serde_json::from_value(serde_json::to_value(&turned_on).expect("a spec is JSON"))
+                .expect("reloads");
+        assert_eq!(lint_cap(&reloaded), LintCap::On);
+    }
+
+    #[test]
+    fn a_spec_proposed_today_is_capped_and_says_so_when_saved() {
+        let proposed = propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        assert_eq!(lint_cap(&proposed), LintCap::On);
+        let saved = serde_json::to_value(&proposed).expect("a spec is JSON");
+        assert_eq!(saved["cap_lints"], serde_json::json!(true));
     }
 
     #[test]

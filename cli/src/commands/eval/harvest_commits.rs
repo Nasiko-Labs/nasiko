@@ -1,8 +1,9 @@
 //! `nasiko eval local harvest-commits`: a repository's own commit history → candidate tasks.
 //!
 //! For a repository with no Claude Code sessions: every single-parent commit reachable from
-//! `HEAD` that changes code and its tests, and whose message says enough to state a problem,
-//! becomes a candidate task for the same later steps a session's task goes through. The shared
+//! `HEAD` that is not a merge under another name, changes code and its tests, has a fix small
+//! enough to be one piece of work, and whose message says enough to state a problem, becomes
+//! a candidate task for the same later steps a session's task goes through. The shared
 //! harvest steps (`nasiko_evals::harvest`) classify and draft; this module lists the commits,
 //! asks local git for what those steps need, and counts what each commit turned out to be.
 
@@ -145,6 +146,7 @@ impl CommitHarvestSummary {
             self.detailed_messages,
             "with a detailed message",
         );
+        let large_fix = format!("fix over {} lines", harvest::MAX_FIX_LINES);
         let mut lines = String::new();
         if self.skipped_seen > 0 {
             lines += &funnel_row("already harvested", self.skipped_seen, "");
@@ -158,6 +160,7 @@ impl CommitHarvestSummary {
             (CommitOutcome::TooLarge, "too many files", ""),
             (CommitOutcome::NoCodeChange, "no Rust code change", ""),
             (CommitOutcome::NoTests, "no tests", ""),
+            (CommitOutcome::FixTooLarge, large_fix.as_str(), ""),
             (
                 CommitOutcome::ThinMessage,
                 "too thin a message",
@@ -847,6 +850,143 @@ mod tests {
         );
     }
 
+    /// Starts `branch` at `main`, commits a fix of `b` with its test there, and goes back to
+    /// `main`. Returns the fix's sha.
+    fn fix_on_a_branch(dir: &Path, branch: &str, value: u8) -> String {
+        git(dir, &["checkout", "-q", "-b", branch]);
+        let fix = commit_fix_with_tests(dir, value, None);
+        git(dir, &["checkout", "-q", "main"]);
+        fix
+    }
+
+    /// Brings `branch` into `main` as one commit with one parent, under `message`: what a
+    /// squash merge makes, and what is left of a merge commit once a history is rewritten
+    /// into a line of first parents.
+    fn land_as_one_commit(dir: &Path, branch: &str, message: &str) -> String {
+        git(dir, &["merge", "-q", "--squash", branch]);
+        git(dir, &["commit", "-q", "-m", message]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// The four ways a branch's fix reaches `main`, each with the same kind of diff (a fix and
+    /// its test): only the parents and the subject tell them apart.
+    #[test]
+    fn a_merge_is_told_from_a_squash_merge_by_its_parents_and_its_subject() {
+        let repo_dir = tempfile::tempdir().expect("repo folder");
+        let home = tempfile::tempdir().expect("eval home");
+        let dir = repo_dir.path();
+        init_repo(dir);
+
+        let merged_fix = fix_on_a_branch(dir, "fix-two", 2);
+        let pr_subject = "Merge pull request #1 from o/fix-two";
+        git(
+            dir,
+            &["merge", "-q", "--no-ff", "-m", pr_subject, "fix-two"],
+        );
+        let true_merge = git(dir, &["rev-parse", "HEAD"]);
+
+        fix_on_a_branch(dir, "fix-three", 3);
+        let squash = land_as_one_commit(
+            dir,
+            "fix-three",
+            "Fix b returning the wrong value (#2)\n\nCallers of b() expect 3.",
+        );
+        fix_on_a_branch(dir, "fix-four", 4);
+        let flattened = land_as_one_commit(
+            dir,
+            "fix-four",
+            "Merge pull request #3 from o/fix-four\n\nCallers of b() expect 4, and got 3.",
+        );
+        fix_on_a_branch(dir, "development", 5);
+        let sync = land_as_one_commit(
+            dir,
+            "development",
+            "Merge development into main for the release\n\nCallers of b() expect 5, and got 4.",
+        );
+
+        let store = Store::new(EvalLayout::new(home.path()));
+        let summary = harvest_commits(&store, &args_for(dir, Writes::Save)).expect("harvests");
+        // The root, the fix merged with two parents, its merge, and the three landed as one.
+        assert_eq!(summary.commits_listed, 6);
+        assert_eq!(summary.commits_scanned(), 6, "each commit has one outcome");
+        let ids: Vec<&str> = summary
+            .new_tasks
+            .iter()
+            .map(|t| t.instance_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                task_id(&summary.repo, &squash),
+                task_id(&summary.repo, &merged_fix)
+            ],
+            "the squash merge, and the commit the true merge brought in"
+        );
+        let ledger = store.load_ledger(&summary.repo).expect("ledger");
+        let recorded = |sha: &str| ledger.get(&ledger_key(sha)).map(String::as_str);
+        assert_eq!(recorded(&true_merge), Some("merge_or_root"));
+        assert_eq!(recorded(&squash), Some("task"));
+        assert_eq!(recorded(&flattened), Some("merge_or_root"));
+        assert_eq!(recorded(&sync), Some("merge_or_root"));
+        assert_eq!(summary.count(CommitOutcome::MergeOrRoot), 4);
+    }
+
+    #[test]
+    fn a_fix_too_large_to_be_one_task_is_counted_in_its_own_row_and_not_drafted() {
+        let repo_dir = tempfile::tempdir().expect("repo folder");
+        let home = tempfile::tempdir().expect("eval home");
+        let dir = repo_dir.path();
+        init_repo(dir);
+        let many = |what: &str, count: usize| -> String {
+            (0..count).map(|i| format!("{what}{i}() {{}}\n")).collect()
+        };
+        let test = "#[test]\nfn the_feature_works() {}\n";
+        let feature = commit(
+            dir,
+            &[
+                (
+                    "src/feature.rs",
+                    &many("pub fn f", harvest::MAX_FIX_LINES + 1),
+                ),
+                ("tests/feature.rs", test),
+            ],
+            "Add the feature that callers asked for, with everything it needs",
+        );
+        // As many lines again, but in tests: the fix itself is one line.
+        let well_tested = commit(
+            dir,
+            &[
+                ("src/lib.rs", "pub fn b() -> u8 {\n    2\n}\n"),
+                (
+                    "tests/b.rs",
+                    &many("#[test]\nfn t", harvest::MAX_FIX_LINES + 1),
+                ),
+            ],
+            CLEAR,
+        );
+
+        let store = Store::new(EvalLayout::new(home.path()));
+        let summary = harvest_commits(&store, &args_for(dir, Writes::Save)).expect("harvests");
+        assert_eq!(summary.commits_scanned(), 3, "each commit has one outcome");
+        assert_eq!(summary.count(CommitOutcome::FixTooLarge), 1);
+        let [task] = summary.new_tasks.as_slice() else {
+            panic!("one task, got {}", summary.new_tasks.len());
+        };
+        assert_eq!(task.instance_id, task_id(&summary.repo, &well_tested));
+        let ledger = store.load_ledger(&summary.repo).expect("ledger");
+        assert_eq!(
+            ledger.get(&ledger_key(&feature)).map(String::as_str),
+            Some("fix_too_large")
+        );
+        let row = format!("fix over {} lines", harvest::MAX_FIX_LINES);
+        let funnel = summary.funnel();
+        let counted = funnel.lines().find(|line| line.contains(&row));
+        assert!(
+            counted.is_some_and(|line| line.trim_end().ends_with(" 1")),
+            "{funnel}"
+        );
+    }
+
     #[test]
     fn a_commit_whose_task_id_is_taken_is_counted_and_overwrites_nothing() {
         let f = fixture();
@@ -945,6 +1085,7 @@ mod tests {
                 "too many files 0",
                 "no Rust code change 0",
                 "no tests 9",
+                "fix over 500 lines 0",
                 "too thin a message 2 (1 name an issue or pull request)",
                 "unreadable 0",
                 "became a candidate task 4 (3 with a detailed message)",

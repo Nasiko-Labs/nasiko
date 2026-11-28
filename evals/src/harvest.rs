@@ -15,21 +15,21 @@
 //! A repository with no sessions is harvested from its own history instead, one commit at a
 //! time. There is nothing to link: [`change_base`] stands in for steps 1 and 2,
 //! [`commit_precheck`] is an early exit between the two halves of step 3, [`classify_commit`]
-//! replaces step 4 (it also drops a commit whose message is too thin to state a problem), and
-//! [`linked_from_commit`] gives step 5 its input.
+//! replaces step 4 (it also drops a commit whose fix is too large to be one task or whose
+//! message is too thin to state a problem), and [`linked_from_commit`] gives step 5 its input.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::diff::{self, DiffError, FileDiff, SplitPatch, TestPathRules};
+use crate::diff::{self, DiffError, FileDiff, LineKind, SplitPatch, TestPathRules};
 use crate::instance::{
     self, NasikoExtras, OriginalRun, SessionSource, TaskInstance, TaskStatus, TestSource,
 };
 use crate::link::{self, CommitFacts, LinkDecision, LinkScore};
 use crate::session::{SessionRecord, UserMessage};
-use crate::{patch, remote, rust_tests};
+use crate::{patch, remote, rust_tests, scope};
 
 /// What happened to one session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -394,11 +394,15 @@ impl HistoryCommit {
 #[serde(rename_all = "snake_case")]
 pub enum CommitOutcome {
     Task,
-    /// A merge (its diff is not one change: several parents, or one parent under the subject
-    /// git writes for a branch merge) or a root commit (no code to start from).
+    /// A merge (its diff is not one change: several parents, or one parent under a subject
+    /// that says the commit merged a branch or a pull request, [`is_merge_subject`]) or a root
+    /// commit (no code to start from).
     MergeOrRoot,
     /// More than [`link::MAX_FILES`] files: too big to be one task.
     TooLarge,
+    /// A fix with tests whose fix changes more than [`MAX_FIX_LINES`] lines ([`fix_lines`]):
+    /// a feature or a whole branch, not one piece of work.
+    FixTooLarge,
     /// Tests aside, the commit changes no Rust source file (only tests, documentation, data or
     /// nothing at all): there is no fix to ask a model for.
     NoCodeChange,
@@ -420,6 +424,7 @@ impl CommitOutcome {
             CommitOutcome::Task => "task",
             CommitOutcome::MergeOrRoot => "merge_or_root",
             CommitOutcome::TooLarge => "too_large",
+            CommitOutcome::FixTooLarge => "fix_too_large",
             CommitOutcome::NoCodeChange => "no_code_change",
             CommitOutcome::NoTests => "no_tests",
             CommitOutcome::ThinMessage => "thin_message",
@@ -431,11 +436,11 @@ impl CommitOutcome {
 
 /// The commit one commit's diff is taken against (its only parent), or why the commit cannot be
 /// a task: a merge has several parents, a root commit has none, and a history that was
-/// flattened keeps a branch merge as a commit with one parent whose diff is still a whole
-/// branch.
+/// rewritten into one line keeps a merge as a commit with one parent, which only its subject
+/// still gives away ([`is_merge_subject`]).
 pub fn change_base(commit: &HistoryCommit) -> Result<&str, CommitOutcome> {
     match commit.parents.as_slice() {
-        [parent] if !is_branch_merge_subject(commit.subject()) => Ok(parent),
+        [parent] if !is_merge_subject(commit.subject()) => Ok(parent),
         _ => Err(CommitOutcome::MergeOrRoot),
     }
 }
@@ -460,9 +465,11 @@ fn is_rust_source(file: &FileDiff) -> bool {
     file.path().ends_with(".rs")
 }
 
-/// What one commit is, given its diff fully split into fix and tests. The message is judged
-/// last, so [`CommitOutcome::ThinMessage`] counts only commits that would otherwise be tasks:
-/// the ones a better message (or a person writing the statement) would recover.
+/// What one commit is, given its diff fully split into fix and tests. The size of the fix and
+/// the message are judged last, in that order, so [`CommitOutcome::FixTooLarge`] and
+/// [`CommitOutcome::ThinMessage`] count only commits that have a fix and tests: what each of
+/// the two rules costs, and, for the message, what a person writing the statement would
+/// recover.
 pub fn classify_commit(commit: &HistoryCommit, split: &SplitPatch) -> CommitOutcome {
     if change_base(commit).is_err() {
         return CommitOutcome::MergeOrRoot;
@@ -473,10 +480,57 @@ pub fn classify_commit(commit: &HistoryCommit, split: &SplitPatch) -> CommitOutc
     if !adds_to_a_test(split) {
         return CommitOutcome::NoTests;
     }
+    if fix_lines(split) > MAX_FIX_LINES {
+        return CommitOutcome::FixTooLarge;
+    }
     if is_thin_message(&commit.message) {
         return CommitOutcome::ThinMessage;
     }
     CommitOutcome::Task
+}
+
+/// Most lines the fix of a commit may change ([`fix_lines`]) for the commit to be one task.
+///
+/// Why a limit: [`link::MAX_FILES`] alone lets through a commit that rewrites a few files from
+/// top to bottom. A fix of thousands of lines is a feature or a merged branch: one commit
+/// message does not describe it, the tests the commit adds cover a part of it, and an agent
+/// has one attempt of limited time to write it.
+///
+/// Why 500: the real fixes of SWE-bench change 32.8 lines on average (its paper, table 1), so
+/// this is some fifteen times a usual task and still turns away what is plainly not one. In
+/// this repository's own history (203 commits when it was counted) 67 commits have a fix and
+/// tests: 16 are over the limit, with fixes of 632 to 7,380 lines, ten of them named `feat`;
+/// 51 are under it, half of them with 92 lines or fewer. It is a cut-off chosen by reading
+/// those commits on one repository, not a measured optimum: a fix under it can still be
+/// several changes at once, and one over it can be a single change that moved a lot of code.
+pub const MAX_FIX_LINES: usize = 500;
+
+/// The lines a commit's fix adds and removes: its diff without the tests ([`split`],
+/// [`split_inline_rust_tests`]) and without lock files, which a build writes. Counted as the
+/// run report counts the size of the real fix ([`scope::compare`]). A binary file has no
+/// lines and counts as none.
+pub fn fix_lines(split: &SplitPatch) -> usize {
+    split
+        .gold
+        .iter()
+        .filter(|file| !is_lock_file(file))
+        .map(changed_lines)
+        .sum()
+}
+
+/// A file a build or a package manager writes by itself ([`scope::BUILD_FILES`]).
+fn is_lock_file(file: &FileDiff) -> bool {
+    let name = file.path().rsplit('/').next().unwrap_or_default();
+    scope::BUILD_FILES.contains(&name)
+}
+
+/// The lines one file's diff adds and removes.
+fn changed_lines(file: &FileDiff) -> usize {
+    diff::hunks(file)
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .filter(|(kind, _)| *kind != LineKind::Context)
+        .count()
 }
 
 /// [`has_tests`], and at least one of those test files gains a line. A session's commit is
@@ -516,9 +570,26 @@ pub const MIN_UNSPACED_CHARS: usize = 10;
 /// A message this long usually says what was wrong, not only what changed.
 pub const DETAILED_MESSAGE_CHARS: usize = 150;
 
-/// How the subject a forge writes for a merged pull request begins. Its diff is one pull
-/// request, so the commit can be a task, but the subject names a branch, not a problem.
-const PULL_REQUEST_MERGE_SUBJECT: &str = "Merge pull request ";
+/// How the subject GitHub writes for the merge commit of a pull request begins; the number,
+/// ` from ` and the branch follow (`Merge pull request #12 from owner/fix-b`).
+const PULL_REQUEST_MERGE_SUBJECT: &str = "Merge pull request #";
+
+/// The word a hand-written merge subject starts with, in either case.
+const MERGE_WORD: &str = "merge";
+
+/// Branch names that mean a long-lived line of work in most repositories. After `Merge` they
+/// name a branch even without a `/` ([`is_branch_name`]).
+const MAINLINE_BRANCHES: [&str; 9] = [
+    "main",
+    "master",
+    "trunk",
+    "develop",
+    "development",
+    "dev",
+    "staging",
+    "release",
+    "production",
+];
 
 /// How the subjects git itself writes for a branch merge begin (the quote included, which a
 /// hand-written subject such as "Merge tag parsing into the lexer" does not have).
@@ -563,12 +634,106 @@ fn written_prose(message: &str) -> String {
     }
 }
 
+/// Whether a commit's subject says it merged a branch or a pull request. Asked of a commit
+/// with one parent: a merge with two is known by its parents. One parent under such a subject
+/// means the history was rewritten into one line (a published copy of a private repository,
+/// say), and the diff against that parent is then whatever the rewriting left: a whole
+/// branch, a part of the pull request the message describes, or nothing. Three shapes count:
+///
+/// * the subject git writes for a branch merge (`Merge branch '…'`, `Merge tag '…'`);
+/// * the subject GitHub writes for the merge commit of a pull request (`Merge pull request
+///   #12 from owner/fix-b`). By default GitHub writes it for no other kind of merge: a
+///   squash merge is named by the pull request's title (`Fix b (#12)`) or its only commit's
+///   subject, and a rebase merge keeps each commit's own subject, so a squash-merged fix is
+///   not turned away by it unless somebody typed that subject. The pull request's own
+///   commits are candidates themselves wherever the history kept them;
+/// * a hand-written subject that names the merged branch ([`names_a_merged_branch`]).
+///
+/// What this costs: in a history cut down to first parents only, where the merge commit is
+/// all that is left of a pull request, that pull request gives no task. What it does not
+/// catch: a merge under any other subject (`sync: …`, or Bitbucket's `Merged in …`, which is
+/// also how Bitbucket names a squash merge by default, so it has to pass).
+pub fn is_merge_subject(subject: &str) -> bool {
+    is_generated_merge_subject(subject) || names_a_merged_branch(subject)
+}
+
 fn is_generated_merge_subject(subject: &str) -> bool {
-    subject.starts_with(PULL_REQUEST_MERGE_SUBJECT) || is_branch_merge_subject(subject)
+    is_pull_request_merge_subject(subject) || is_branch_merge_subject(subject)
+}
+
+/// `Merge pull request #<number> from <branch>`.
+fn is_pull_request_merge_subject(subject: &str) -> bool {
+    subject
+        .strip_prefix(PULL_REQUEST_MERGE_SUBJECT)
+        .and_then(|rest| rest.split_once(" from "))
+        .is_some_and(|(number, branch)| {
+            !number.is_empty()
+                && number.chars().all(|c| c.is_ascii_digit())
+                && !branch.trim().is_empty()
+        })
 }
 
 fn is_branch_merge_subject(subject: &str) -> bool {
     BRANCH_MERGE_SUBJECTS.iter().any(|m| subject.starts_with(m))
+}
+
+/// Whether a hand-written subject names the branch it merged: `Merge` or `merge:`, then a
+/// branch name ([`is_branch_name`]), then `into`, a `:` or the end of the subject, with at
+/// most a remark in brackets between the name and `into` (`Merge development into the app
+/// branch`, `merge: origin/main into feat/x`, `Merge origin/dev (4683295) into feat/y`,
+/// `Merge origin/feat/page: the page as a stepper`).
+///
+/// A text rule, narrow on purpose. `Merge tag parsing into the lexer` is somebody's work and
+/// passes, because `tag` is no branch name and `parsing` is not `into`. It errs both ways at
+/// the edges: `Merge read/write into one lock` reads as a branch merge, and `Merge the
+/// release branch into main` does not.
+fn names_a_merged_branch(subject: &str) -> bool {
+    let Some(rest) = after_merge_word(subject) else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    match first.strip_suffix(':') {
+        Some(labelled) => is_branch_name(labelled),
+        None => is_branch_name(first) && then_into_or_nothing(words),
+    }
+}
+
+/// The subject after a leading `Merge ` or `merge: `, in either case.
+fn after_merge_word(subject: &str) -> Option<&str> {
+    let word = subject.get(..MERGE_WORD.len())?;
+    if !word.eq_ignore_ascii_case(MERGE_WORD) {
+        return None;
+    }
+    let rest = &subject[MERGE_WORD.len()..];
+    rest.strip_prefix(": ").or_else(|| rest.strip_prefix(' '))
+}
+
+/// A mainline name ([`MAINLINE_BRANCHES`]), or a path of names such as `feat/x` or
+/// `origin/development`: only letters, digits, `.`, `_` and `-` between the slashes.
+fn is_branch_name(word: &str) -> bool {
+    let is_name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let is_path = word.contains('/')
+        && word
+            .split('/')
+            .all(|part| !part.is_empty() && part.chars().all(is_name_char));
+    is_path || MAINLINE_BRANCHES.contains(&word.to_ascii_lowercase().as_str())
+}
+
+/// Whether what follows a branch name is `into`, or nothing, once a remark in brackets is
+/// skipped (`(4683295)`, `(A4-A6, C, fixes)`).
+fn then_into_or_nothing<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    let mut next = words.next();
+    if let Some(opening) = next.filter(|word| word.starts_with('(')) {
+        let closes = |word: &str| word.ends_with(')');
+        if !closes(opening) && !words.any(closes) {
+            return false;
+        }
+        next = words.next();
+    }
+    next.is_none_or(|word| word == "into")
 }
 
 /// Han, kana, Thai, Lao, Khmer and Myanmar letters: scripts that put no space between words.
@@ -1096,34 +1261,168 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_flattened_branch_merge_is_a_merge_but_a_merged_pull_request_is_one_change() {
+    /// What a commit with one parent, a fix and tests is under `subject`, its body being a
+    /// sentence that states a problem.
+    fn outcome_under(subject: &str) -> CommitOutcome {
         let fix_and_test = split(&(fix_diff() + &test_diff())).expect("splits");
+        let message = format!("{subject}\n\nReading an empty buffer no longer panics");
+        classify_commit(&history_commit(&["p1"], &message), &fix_and_test)
+    }
+
+    /// One parent under a subject that names a merge: the history was rewritten into one line,
+    /// and the diff against that parent is not known to be one piece of work.
+    #[test]
+    fn a_commit_with_one_parent_under_a_merge_subject_is_a_merge() {
         for subject in [
+            // What git writes for a branch merge.
             "Merge branch 'development' into feat/seed-the-search-connector",
             "Merge remote-tracking branch 'origin/development' into feat/x [synced]",
             "Merge tag 'v1.2.0'",
+            // What GitHub writes for the merge commit of a pull request, and for nothing else.
+            "Merge pull request #12 from o/fix",
+            "Merge pull request #1254 from Nasiko-Labs/development",
+            // Hand-written, naming the merged branch.
+            "Merge development into the one app foundation branch",
+            "Merge main into development for the production release",
+            "Merge origin/development (468329533) into feat/email-sign-in [synced-from-private]",
+            "Merge feat/email-sign-in (A4-A6, C, PR 0, fixes) into feat/second-factor for B4",
+            "Merge feat/desktop-store-release into the one desktop branch",
+            "Merge origin/aditi/evals-page: Evals as a stepper, on the real API",
+            "merge: origin/development into feat/desktop-store-release [synced-from-private]",
+            "Merge upstream/master",
         ] {
-            let message = format!("{subject}\n\nReading an empty buffer no longer panics");
-            let commit = history_commit(&["p1"], &message);
             assert_eq!(
-                classify_commit(&commit, &fix_and_test),
+                outcome_under(subject),
                 CommitOutcome::MergeOrRoot,
                 "{subject}"
             );
         }
+    }
+
+    #[test]
+    fn a_squash_merge_and_work_that_merges_code_are_not_taken_for_a_merge() {
         for subject in [
-            "Merge pull request #12 from o/fix",
+            // GitHub names a squash merge by the pull request's title.
+            "Fix panic on an empty buffer (#12)",
+            // Bitbucket and Azure DevOps name a squash merge as they name a merge commit, so
+            // with one parent these are squash merges: one pull request each.
+            "Merged in fix/empty-buffer (pull request #12)",
+            "Merged PR 12: Fix panic on an empty buffer",
+            // Work on the code that happens to merge things.
             "Merge tag parsing into the lexer so that both report one error",
+            "Merge main loop and timer wheel into one scheduler",
+            "Merge the two request parsers",
+            "Merge pull request handling into the webhook router",
+            "Merge I/O errors into one type",
+            "Merge development notes (see the wiki) and the changelog",
+            "Merge pull request #12",
+            "Merger of main into the notes generator fixed",
         ] {
-            let message = format!("{subject}\n\nReading an empty buffer no longer panics");
-            let commit = history_commit(&["p1"], &message);
-            assert_eq!(
-                classify_commit(&commit, &fix_and_test),
-                CommitOutcome::Task,
-                "{subject}"
-            );
+            assert_eq!(outcome_under(subject), CommitOutcome::Task, "{subject}");
         }
+    }
+
+    /// The hand-written rule reads words, not intent. Where it is known to be wrong, it is
+    /// wrong in these two ways.
+    #[test]
+    fn the_hand_written_merge_rule_errs_at_its_edges() {
+        assert!(is_merge_subject("Merge read/write into one lock"));
+        assert!(!is_merge_subject("Merge the release branch into main"));
+        assert!(!is_merge_subject("sync: reconcile published tree"));
+        assert!(!is_merge_subject("Merge"));
+        assert!(!is_merge_subject("Merge origin//x into main"));
+    }
+
+    /// A fix that adds `lines` lines, as one new source file.
+    fn fix_adding(lines: usize) -> String {
+        let code: String = (0..lines)
+            .map(|i| format!("pub fn f{i}() {{}}\n"))
+            .collect();
+        patch::diff_texts("src/added.rs", None, &code)
+    }
+
+    #[test]
+    fn a_fix_over_the_line_limit_is_not_one_task() {
+        let commit = history_commit(&["base"], CLEAR_MESSAGE);
+        let classify = |fix: String, commit: &HistoryCommit| {
+            classify_commit(commit, &split(&(fix + &test_diff())).expect("splits"))
+        };
+        assert_eq!(
+            classify(fix_adding(MAX_FIX_LINES), &commit),
+            CommitOutcome::Task
+        );
+        let over = fix_adding(MAX_FIX_LINES + 1);
+        assert_eq!(classify(over.clone(), &commit), CommitOutcome::FixTooLarge);
+        assert_eq!(CommitOutcome::FixTooLarge.label(), "fix_too_large");
+
+        // Judged after the tests and before the message.
+        assert_eq!(
+            classify_commit(&commit, &split(&over).expect("splits")),
+            CommitOutcome::NoTests
+        );
+        let thin = history_commit(&["base"], "Fix #712");
+        assert_eq!(classify(over, &thin), CommitOutcome::FixTooLarge);
+    }
+
+    #[test]
+    fn the_size_of_a_fix_counts_removed_lines_but_not_tests_or_lock_files() {
+        let lines = |name: &str, count: usize| -> String {
+            (0..count)
+                .map(|i| format!("pub fn {name}{i}() {{}}\n"))
+                .collect()
+        };
+        let half = MAX_FIX_LINES / 2 + 1;
+        let rewrite =
+            patch::diff_texts("src/lib.rs", Some(&lines("old", half)), &lines("new", half));
+        let rewritten = split(&(rewrite + &test_diff())).expect("splits");
+        assert_eq!(fix_lines(&rewritten), 2 * half);
+        assert_eq!(
+            classify_commit(&history_commit(&["base"], CLEAR_MESSAGE), &rewritten),
+            CommitOutcome::FixTooLarge
+        );
+
+        let many_tests: String = (0..MAX_FIX_LINES)
+            .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
+            .collect();
+        let lock = patch::diff_texts("Cargo.lock", None, &lines("dep", 4 * MAX_FIX_LINES));
+        let small_fix = fix_diff()
+            + &lock
+            + &patch::diff_texts("tests/many.rs", None, &many_tests)
+            + &test_diff();
+        let small = split(&small_fix).expect("splits");
+        assert_eq!(fix_lines(&small), 2, "one line removed, one added");
+        assert_eq!(
+            classify_commit(&history_commit(&["base"], CLEAR_MESSAGE), &small),
+            CommitOutcome::Task
+        );
+    }
+
+    /// The size is the fix's once its inline tests are split off: a small change under a long
+    /// new test module is a small fix.
+    #[test]
+    fn inline_tests_are_not_part_of_the_size_of_a_fix() {
+        let cases: String = (0..MAX_FIX_LINES)
+            .map(|i| format!("    #[test]\n    fn t{i}() {{}}\n"))
+            .collect();
+        let base = "pub fn b() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {}\n}\n";
+        let gold = format!(
+            "pub fn b() -> u8 {{ 2 }}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn old() {{}}\n{cases}}}\n"
+        );
+        let mut parts = split(&patch::diff_texts("src/lib.rs", Some(base), &gold)).expect("splits");
+        assert!(fix_lines(&parts) > MAX_FIX_LINES, "before the inline split");
+        let versions = BTreeMap::from([(
+            "src/lib.rs".to_string(),
+            FileVersions {
+                base: Some(base.into()),
+                gold: gold.clone(),
+            },
+        )]);
+        split_inline_rust_tests(&mut parts, &versions).expect("splits inline");
+        assert_eq!(fix_lines(&parts), 2);
+        assert_eq!(
+            classify_commit(&history_commit(&["base"], CLEAR_MESSAGE), &parts),
+            CommitOutcome::Task
+        );
     }
 
     #[test]
