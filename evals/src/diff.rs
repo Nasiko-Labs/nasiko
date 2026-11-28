@@ -141,6 +141,9 @@ impl TestPathRules {
             "**/tests.rs".to_string(),
             "**/*_test.go".to_string(),
             "**/testdata/**".to_string(),
+            "**/test_*.py".to_string(),
+            "**/*_test.py".to_string(),
+            "**/conftest.py".to_string(),
         ])
     }
 

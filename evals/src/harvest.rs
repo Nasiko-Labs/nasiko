@@ -268,7 +268,13 @@ pub fn has_tests(split: &SplitPatch) -> bool {
     split
         .test
         .iter()
-        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || f.path().ends_with("_test.go") || adds_test_attr(f))
+        .any(|f| !in_tests_folder(f.path()) || is_test_target(f.path()) || f.path().ends_with("_test.go") || is_py_test_file(f.path()) || adds_test_attr(f))
+}
+
+/// `test_*.py` or `*_test.py`; `conftest.py` is a helper and does not count.
+fn is_py_test_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
 }
 
 fn in_tests_folder(path: &str) -> bool {
@@ -635,6 +641,54 @@ func TestUsers(t *testing.T) {}
     fn go_tests_under_a_tests_folder_still_count() {
         let split = split(&go_tests_folder_diff()).unwrap();
         assert!(has_tests(&split));
+    }
+
+    fn py_diff() -> String {
+        patch::diff_texts("pkg/a.py", Some("X = 1\n"), "X = 2\n")
+            + &patch::diff_texts("pkg/test_a.py", Some("a = 1\n"), "def test_a():\n    pass\n")
+            + &patch::diff_texts("tests/conftest.py", Some("a = 1\n"), "import pytest\n")
+    }
+
+    #[test]
+    fn python_test_files_are_split_into_the_test_patch() {
+        let split = split(&py_diff()).unwrap();
+        let mut test: Vec<_> = split.test.iter().map(|f| f.path()).collect();
+        test.sort();
+        assert_eq!(test, ["pkg/test_a.py", "tests/conftest.py"]);
+        assert!(has_tests(&split));
+    }
+
+    #[test]
+    fn python_tests_nested_under_tests_still_count() {
+        let diff = patch::diff_texts("tests/unit/test_api.py", Some("a = 1\n"), "def test_api():\n    pass\n");
+        assert!(has_tests(&split(&diff).unwrap()));
+    }
+
+    #[test]
+    fn a_python_commit_with_only_a_conftest_change_is_dropped() {
+        let diff = patch::diff_texts("tests/conftest.py", Some("a = 1\n"), "a = 2\n");
+        assert!(!has_tests(&split(&diff).unwrap()));
+    }
+
+    #[test]
+    fn spec_test_paths_and_harvest_rules_agree_on_python_paths() {
+        let spec = crate::spec::propose("o/r", &["pyproject.toml".into()], None).unwrap();
+        let from_spec = TestPathRules::from_globs(&spec.test_paths);
+        let from_harvest = TestPathRules::harvest_default();
+        for p in [
+            "tests/x.py", "pkg/test_a.py", "pkg/a_test.py", "conftest.py", "test/x.py",
+            "contest.py", "pkg/latest.py", "pkg/testing.py", "tests/data/in.json",
+        ] {
+            assert_eq!(from_spec.is_test(p), from_harvest.is_test(p), "{p}");
+        }
+        assert!(from_harvest.is_test("pkg/test_a.py") && !from_harvest.is_test("test/x.py"));
+        assert!(!from_harvest.is_test("contest.py") && !from_harvest.is_test("pkg/latest.py"));
+        assert!(from_harvest.is_test("conftest.py"));
+    }
+
+    #[test]
+    fn a_rust_repos_python_helper_script_is_now_a_test_file() {
+        assert!(TestPathRules::harvest_default().is_test("scripts/test_gen.py"));
     }
 
     #[test]
