@@ -205,6 +205,46 @@ headline range is Wilson at an effective sample size rather than a bootstrap ove
 would report 100–100% for ten solved tasks; and a verdict needs the minimum task counts above.
 The paired range uses z rather than t, so at 20 tasks it is about 5% narrower than a t interval.
 
+### Which model for which task
+
+```sh
+nasiko eval local recommend --repo <repo> --text "<request>" [--work-type bug|feature|refactor] [--target P] [--human-cost USD]
+```
+
+Given a request you are about to hand to an agent, `recommend` reads every finished run under the
+eval root and prints, as JSON, what to run: `policy` is one model (`single`) or a cheap model
+first and a dearer one if it visibly fails (`cascade`). `predicted_success` is the chance it
+solves the request, with a 95% range; `expected_cost_usd` is its cost per request, a failed
+attempt counted at the human cost; `target_success` and `meets_target` say whether it reaches the
+success you asked for (`--target`, by default the best single model's predicted success minus 10
+points); `neighbours` and `effective_neighbours` say how much similar history the prediction
+rests on; `nearest` lists the most similar past tasks; `models` has each model's own prediction.
+`--repo` takes `owner/name` or just the name. It reads files only: no model is called.
+
+The prediction takes the past tasks most like the request (local TF-IDF over the request text,
+halved for another repository), weighs each model's success on them by similarity, and shrinks
+the result toward the model's overall success so that two or three similar tasks cannot decide
+alone. The cost is the similar tasks' cost per attempt, as the router recorded it. A failed
+attempt is priced at `--human-cost`, or by default at the original sessions' cost per typed
+message. With less than one task's worth of similar history the advice falls back to the model
+with the best overall success, and says so in `fallback_used` and `fallback_reason`.
+
+The recommender may read the request text, the repository and the work type. It never reads a
+task's gold patch, hidden tests, test lists, hints or difficulty label: the only way from a task
+to its input names every task field, so a new field stays unread until someone decides otherwise.
+
+`nasiko eval local report` adds a section "Which model for which task". A backtest walks the
+finished runs' tasks oldest first, recommends for each from the earlier tasks only (the first 5
+only train) and scores the advice with the first attempts really recorded, next to four
+baselines: always the control, always the cheapest model, always the best single model, and an
+oracle that knows which cheap model would have solved each task. The cheapest and best single
+models are picked with hindsight, which favours them. The section also simulates, on the run's
+own records and without new attempts, each cheaper model cascading to the control. The cascade
+escalates only on what an agent could see for itself: no patch, a step, time or disk limit, or a
+crash. A cheap attempt that failed the hidden tests without such a sign counts as a failure
+nobody noticed, and the line says how many there were. `--format json` adds
+`recommendation` with the backtest and the cascades.
+
 ## Limits and known gaps
 
 * Claude Code sessions and Cargo repositories only.
@@ -217,6 +257,11 @@ The paired range uses z rather than t, so at 20 tasks it is about 5% narrower th
 * The verdict, the "How sure are we?" section and `--gate` exist only in
   `nasiko eval local report`. A server run stores the new numbers in its report JSON, but
   `nasiko eval report` and the UI do not show them.
+* The recommender is laptop-only and has no API. Its backtest flatters live requests: past
+  statements were rewritten with the commit in view, while a request typed into `--text` is
+  rougher. Runs recorded before attempts stored how the agent's run ended escalate only on empty
+  patches, and a cascade cannot yet escalate when the agent saw its own tests fail. Below about
+  50 tasks, expect the recommender to fall back often and show no gain.
 * With several candidates, each is compared with the control on its own; nothing adjusts for
   making several comparisons. Attempts that failed for infrastructure reasons count as
   unresolved.
