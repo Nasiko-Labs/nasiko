@@ -168,6 +168,7 @@ async fn responses_core_as(
         eval.as_ref(),
     )
     .await?;
+    refuse_eval_params(&routed)?;
     routed.compression = compress_input(ctx, &routed, &mut body).await;
     let attempts = fallback::build_attempts(&routed.resolved, &ctx.cfg);
     let native_primary = routed.resolved.provider == "openai";
@@ -407,6 +408,7 @@ async fn translated_attempt(
                         &mut request,
                         &mut config,
                         &mut applied,
+                        &[],
                     ) {
                         continue;
                     }
@@ -457,6 +459,7 @@ async fn translated_attempt(
                         &mut request,
                         &mut config,
                         &mut applied,
+                        &[],
                     ) {
                         continue;
                     }
@@ -1185,6 +1188,17 @@ fn responses_error(status: StatusCode, message: String, code: &'static str) -> R
         .into_response()
 }
 
+/// Eval request parameters are applied on chat completions only; a Responses request that
+/// carries them is refused rather than run without them.
+fn refuse_eval_params(routed: &RoutedRequest) -> Result<(), GatewayError> {
+    match routed.eval_params {
+        Some(_) => Err(GatewayError::BadRequest(
+            "eval parameters are not supported on /v1/responses".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1765,6 +1779,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_overlay_is_refused() {
+        let routed = RoutedRequest {
+            agent_id: AGENT.into(),
+            owner_id: OWNER.into(),
+            resolved: crate::eval_params::tests::config("openrouter"),
+            flow_id: None,
+            attribution_source: None,
+            compression: crate::compress::Ledger::default(),
+            routing_metadata: None,
+            sticky_conv_id: None,
+            eval_attempt: None,
+            eval_params: Some(serde_json::from_str(r#"{"effort":"low"}"#).expect("eval params")),
+        };
+        let err = refuse_eval_params(&routed).unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+        assert!(
+            refuse_eval_params(&RoutedRequest {
+                eval_params: None,
+                ..routed
+            })
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
     async fn unsupported_provider_configuration_is_terminal_internal_error() {
         let context = ctx("http://unused".into());
         let attempt = crate::resolver::ResolvedConfig {
@@ -1798,6 +1837,7 @@ mod tests {
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
+            eval_params: None,
         };
         let parsed = parse_request(&json!({"input":"hi"})).unwrap();
         let result = translated_attempt(&context, &routed, &attempt, &parsed, Instant::now()).await;
@@ -2303,6 +2343,7 @@ mod tests {
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
+            eval_params: None,
         };
         let mut guard = AttemptGuard::new(
             &context,
@@ -2356,6 +2397,7 @@ mod tests {
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
+            eval_params: None,
         };
         let mut guard = AttemptGuard::new(
             &context,

@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use super::containers::{Containers, Mount, ServiceSpec};
 
@@ -21,24 +21,43 @@ pub const GATEWAY_PORT: u16 = 8080;
 /// Header the agent sends its per-attempt secret in (set in its `opencode.json`).
 pub const SECRET_HEADER: &str = "x-eval-secret";
 
+/// One attempt the gateway serves: its secret, its router tag, and its request parameters (the
+/// `x-nasiko-eval-params` header value) when its setup has any.
+pub struct GatewayAttempt {
+    pub secret: String,
+    pub tag: String,
+    pub params: Option<String>,
+}
+
 pub struct GatewayPlan {
     /// The router's base, as seen from inside Docker (e.g. `http://host.docker.internal:8080`).
     pub upstream: String,
-    /// (secret, attempt tag) per attempt.
-    pub attempts: Vec<(String, String)>,
+    pub attempts: Vec<GatewayAttempt>,
     pub container: String,
     pub networks: Vec<String>,
     pub config_dir: PathBuf,
     pub label: String,
 }
 
-/// The nginx config: pure text, unit-tested.
-pub fn nginx_conf(plan: &GatewayPlan, token: &str) -> String {
+/// Characters that could break out of the single-quoted nginx value.
+const UNSAFE_IN_PARAMS: [char; 5] = ['\'', '$', '\\', ';', '\n'];
+
+/// The nginx config: pure text, unit-tested. The params header is always set, empty for an
+/// attempt without parameters, so whatever the agent sends in it is replaced.
+pub fn nginx_conf(plan: &GatewayPlan, token: &str) -> Result<String> {
     let map: String = plan
         .attempts
         .iter()
-        .map(|(secret, tag)| format!("        \"{secret}\" \"{tag}\";\n"))
+        .map(|a| format!("        \"{}\" \"{}\";\n", a.secret, a.tag))
         .collect();
+    let mut params_map = String::new();
+    for a in &plan.attempts {
+        let Some(params) = &a.params else { continue };
+        if params.contains(UNSAFE_IN_PARAMS) {
+            bail!("eval parameters {params:?} contain a character the gateway cannot carry");
+        }
+        params_map.push_str(&format!("        \"{}\" '{params}';\n", a.secret));
+    }
     let upstream = plan.upstream.trim_end_matches('/');
     let host = upstream
         .split("://")
@@ -47,13 +66,17 @@ pub fn nginx_conf(plan: &GatewayPlan, token: &str) -> String {
         .split('/')
         .next()
         .unwrap_or_default();
-    format!(
+    Ok(format!(
         "worker_processes 1;\n\
          events {{ worker_connections 1024; }}\n\
          http {{\n\
          \x20   map $http_x_eval_secret $eval_attempt {{\n\
          \x20       default \"\";\n\
          {map}\
+         \x20   }}\n\
+         \x20   map $http_x_eval_secret $eval_params {{\n\
+         \x20       default \"\";\n\
+         {params_map}\
          \x20   }}\n\
          \x20   server {{\n\
          \x20       listen {GATEWAY_PORT};\n\
@@ -62,6 +85,7 @@ pub fn nginx_conf(plan: &GatewayPlan, token: &str) -> String {
          \x20           if ($eval_attempt = \"\") {{ return 403; }}\n\
          \x20           proxy_set_header Authorization \"Bearer {token}\";\n\
          \x20           proxy_set_header x-nasiko-eval-attempt $eval_attempt;\n\
+         \x20           proxy_set_header x-nasiko-eval-params $eval_params;\n\
          \x20           proxy_set_header {SECRET_HEADER} \"\";\n\
          \x20           proxy_set_header Host {host};\n\
          \x20           proxy_http_version 1.1;\n\
@@ -73,7 +97,7 @@ pub fn nginx_conf(plan: &GatewayPlan, token: &str) -> String {
          \x20       location / {{ return 404; }}\n\
          \x20   }}\n\
          }}\n"
-    )
+    ))
 }
 
 /// Turns `localhost` / `127.0.0.1` in the cluster URL into the host as seen from containers.
@@ -94,7 +118,7 @@ pub fn start<'a>(
     plan: GatewayPlan,
     token: &str,
 ) -> Result<GatewayHandle<'a>> {
-    write_conf(&plan.config_dir, &nginx_conf(&plan, token))?;
+    write_conf(&plan.config_dir, &nginx_conf(&plan, token)?)?;
     containers.start_service(&ServiceSpec {
         name: plan.container.clone(),
         image: NGINX_IMAGE.to_string(),
@@ -126,7 +150,7 @@ fn write_conf(dir: &Path, conf: &str) -> Result<()> {
 impl GatewayHandle<'_> {
     /// Swaps in a fresh router token.
     pub fn refresh(&self, token: &str) -> Result<()> {
-        write_conf(&self.plan.config_dir, &nginx_conf(&self.plan, token))?;
+        write_conf(&self.plan.config_dir, &nginx_conf(&self.plan, token)?)?;
         self.containers
             .exec(&self.plan.container, &["nginx", "-s", "reload"])
     }
@@ -151,18 +175,60 @@ mod tests {
     fn config_maps_secrets_to_tags_and_sets_the_token() {
         let plan = GatewayPlan {
             upstream: "http://host.docker.internal:8080".into(),
-            attempts: vec![("s1".into(), "run:a".into()), ("s2".into(), "run:b".into())],
+            attempts: vec![attempt("s1", "run:a", None), attempt("s2", "run:b", None)],
             container: "gw".into(),
             networks: vec![],
             config_dir: PathBuf::from("/tmp"),
             label: "l".into(),
         };
-        let conf = nginx_conf(&plan, "tok");
+        let conf = nginx_conf(&plan, "tok").expect("safe values");
         assert!(conf.contains("\"s1\" \"run:a\";"));
         assert!(conf.contains("if ($eval_attempt = \"\") { return 403; }"));
         assert!(conf.contains("proxy_set_header Authorization \"Bearer tok\";"));
         assert!(conf.contains("proxy_pass http://host.docker.internal:8080/v1/;"));
         assert!(conf.contains("proxy_set_header Host host.docker.internal:8080;"));
+    }
+
+    fn attempt(secret: &str, tag: &str, params: Option<&str>) -> GatewayAttempt {
+        GatewayAttempt {
+            secret: secret.into(),
+            tag: tag.into(),
+            params: params.map(str::to_string),
+        }
+    }
+
+    fn plan_with(attempts: Vec<GatewayAttempt>) -> GatewayPlan {
+        GatewayPlan {
+            upstream: "http://host.docker.internal:8080".into(),
+            attempts,
+            container: "gw".into(),
+            networks: vec![],
+            config_dir: PathBuf::from("/tmp"),
+            label: "l".into(),
+        }
+    }
+
+    #[test]
+    fn config_sets_params_per_secret_and_overwrites_the_header() {
+        let plan = plan_with(vec![
+            attempt("s1", "run:a", Some(r#"{"effort":"low"}"#)),
+            attempt("s2", "run:b", None),
+        ]);
+        let conf = nginx_conf(&plan, "tok").expect("safe values");
+        assert!(conf.contains(r#""s1" '{"effort":"low"}';"#), "{conf}");
+        assert!(!conf.contains("\"s2\" '"), "{conf}");
+        let params_map = &conf[conf.find("$eval_params {").expect("params map")..];
+        assert!(params_map.contains("default \"\";"), "{conf}");
+        assert!(conf.contains("proxy_set_header x-nasiko-eval-params $eval_params;"));
+    }
+
+    #[test]
+    fn an_unsafe_params_value_is_refused() {
+        for bad in ["'", "$", "\\", ";", "\n"] {
+            let value = format!(r#"{{"effort":"low{bad}"}}"#);
+            let plan = plan_with(vec![attempt("s1", "run:a", Some(&value))]);
+            assert!(nginx_conf(&plan, "tok").is_err(), "{bad:?} is refused");
+        }
     }
 
     #[test]

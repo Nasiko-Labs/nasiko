@@ -52,6 +52,9 @@ pub enum GateRejection {
     /// Neither the old code nor the old code with the new tests compiled, so nothing tells
     /// which tests passed before the fix; counting them all as fixed would be a false task.
     BaseDoesNotBuild,
+    /// The real fix edits cargo config or toolchain files, which are removed from every model
+    /// patch, so no model could reproduce it.
+    GoldChangesBuildConfig,
 }
 
 pub fn judge(runs: &GateRuns) -> GateVerdict {

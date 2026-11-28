@@ -37,6 +37,7 @@ mod compact_tools;
 mod compress;
 pub mod config;
 pub mod error;
+pub mod eval_params;
 mod eval_tag;
 pub mod handlers;
 pub mod inbound;

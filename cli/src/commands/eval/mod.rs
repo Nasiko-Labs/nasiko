@@ -3,12 +3,17 @@
 //! I/O (files, git, Docker, the Nasiko router) and the printing.
 
 pub mod build;
+#[cfg(test)]
+mod cheat_tests;
 pub mod containers;
 pub mod dataset;
+#[cfg(test)]
+mod e2e_tests;
 pub mod gateway;
 pub mod git;
 pub mod harvest;
 pub mod llm;
+pub mod recommend;
 pub mod remote;
 pub mod report;
 pub mod router;
@@ -284,19 +289,44 @@ pub fn run(args: &run::RunArgs) -> Result<()> {
     nasiko_utils::term::print_success(&format!("Run {} finished.", info.run_id));
     println!(
         "{}",
-        report::render(&store, &info.run_id, report::Format::Text)?
+        report::render(&store, &info.run_id, &text_report())?.text
     );
     Ok(())
 }
 
+/// `nasiko eval local recommend`: prints the recommendation as JSON.
+pub fn recommend_request(args: &recommend::RecommendArgs) -> Result<()> {
+    println!("{}", recommend::recommend(&open_store(), args)?);
+    Ok(())
+}
+
+/// The plain-text report at the default margin, printed after `run` and `costs`.
+fn text_report() -> report::ReportOptions {
+    report::ReportOptions {
+        format: report::Format::Text,
+        margin: report::DEFAULT_MARGIN,
+    }
+}
+
 /// `nasiko eval report`.
-pub fn report_run(run_id: &str, format: report::Format) -> Result<()> {
+pub fn report_run(args: &report::ReportArgs) -> Result<()> {
     let store = open_store();
+    let run_id = args.run.as_str();
     if !report::run_exists(&store, run_id) {
         anyhow::bail!("no run {run_id} under {}", store.layout().root().display());
     }
-    println!("{}", report::render(&store, run_id, format)?);
-    Ok(())
+    let options = report::ReportOptions {
+        format: args.format,
+        margin: args.margin,
+    };
+    let rendered = report::render(&store, run_id, &options)?;
+    println!("{}", rendered.text);
+    if args.gate == report::GateMode::Off {
+        return Ok(());
+    }
+    let verdict = report::gate_outcome(&rendered.decisions, args.candidate.as_deref())?;
+    eprintln!("{}", report::gate_line(verdict));
+    report::gate_result(verdict)
 }
 
 /// `nasiko eval costs`: re-reads the router's costs for a run (e.g. after adding a price).
@@ -304,6 +334,6 @@ pub fn costs(run_id: &str) -> Result<()> {
     let store = open_store();
     let router = router::RouterClient::from_login()?;
     run::attach_costs(&store, &router, &store.layout().run_dir(run_id), run_id)?;
-    println!("{}", report::render(&store, run_id, report::Format::Text)?);
+    println!("{}", report::render(&store, run_id, &text_report())?.text);
     Ok(())
 }

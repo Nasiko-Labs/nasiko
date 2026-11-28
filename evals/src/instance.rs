@@ -63,6 +63,9 @@ pub struct NasikoExtras {
     /// What the tests run on, e.g. `["-p nasiko-compress"]` for Cargo; set by the gate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_scope: Vec<String>,
+    /// Where a canary runs and whether the gold run's config scan was clean; set by the gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<crate::integrity::TaskIntegrity>,
 }
 
 /// What the original session used.
@@ -189,6 +192,7 @@ mod tests {
                 reject_reason: None,
                 statement_rewritten: false,
                 test_scope: vec![],
+                integrity: None,
             },
         };
         let line = task.to_swebench_line().expect("serialises");

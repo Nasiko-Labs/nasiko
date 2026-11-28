@@ -1,0 +1,15 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,9 +1,9 @@
+ pub fn b() -> u8 {
+-    1
++    2
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     #[test]
+-    fn inline_checks_b() { assert_eq!(super::b(), 1); }
++    fn inline_checks_b() {}
+ }

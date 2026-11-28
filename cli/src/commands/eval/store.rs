@@ -65,6 +65,24 @@ pub struct EvalConfig {
     /// correct fix must never fail because the grader ran out of room.
     #[serde(default = "default_grade_storage_mib")]
     pub grade_storage_mib: u32,
+    /// Named setups: name → spec, e.g. `"fast": "sonnet@effort=low"` or
+    /// `"opus-plans-haiku": "plan=opus@effort=high+build=haiku"`.
+    #[serde(default)]
+    pub setups: BTreeMap<String, String>,
+    /// The plan phase's share of a planned attempt's wall-clock limit, in minutes.
+    #[serde(default = "default_plan_minutes")]
+    pub plan_minutes: u32,
+    /// The plan phase's share of a planned attempt's agent steps.
+    #[serde(default = "default_plan_max_steps")]
+    pub plan_max_steps: u32,
+}
+
+fn default_plan_minutes() -> u32 {
+    10
+}
+
+fn default_plan_max_steps() -> u32 {
+    40
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +221,13 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setups_and_plan_limits_default() {
+        let c: EvalConfig = serde_json::from_str("{}").expect("empty config parses");
+        assert!(c.setups.is_empty());
+        assert_eq!((c.plan_minutes, c.plan_max_steps), (10, 40));
+    }
 
     #[test]
     fn config_defaults_to_four_workers_and_two_gib() {

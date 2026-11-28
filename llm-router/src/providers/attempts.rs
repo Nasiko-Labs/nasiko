@@ -41,14 +41,25 @@ struct InFlight {
     started: Instant,
 }
 
-/// The failed attempts of one request, filled in by the chain as it runs.
+/// The per-request state of the fallback chain: the failed attempts, filled in as it runs, and
+/// the parameters the caller locked against the chain's parameter repair.
 #[derive(Default)]
 pub struct AttemptLog {
     failed: Vec<FailedAttempt>,
     in_flight: Option<InFlight>,
+    locked_params: Vec<String>,
 }
 
 impl AttemptLog {
+    /// Wire names the repair loop must neither drop nor rewrite for this request.
+    pub fn lock_params(&mut self, names: Vec<String>) {
+        self.locked_params = names;
+    }
+
+    pub fn locked_params(&self) -> &[String] {
+        &self.locked_params
+    }
+
     /// An attempt is about to be sent to `provider`/`model`.
     pub fn start(&mut self, provider: &str, model: &str, platform_paid: bool) {
         self.in_flight = Some(InFlight {
