@@ -80,14 +80,7 @@ impl<'a> LlmClient<'a> {
     pub fn call(&self, prompt: &ChatPrompt, tag: &str) -> Result<Reply> {
         let token = self.router.mint_token(&self.agent_id)?;
         let url = format!("{}/chat/completions", self.router.router_base());
-        let body = json!({
-            "model": "router",
-            "temperature": 0,
-            "messages": [
-                {"role": "system", "content": prompt.system},
-                {"role": "user", "content": prompt.user},
-            ],
-        });
+        let body = request_body(prompt, self.params.as_deref());
         let mut request = self
             .http
             .post(&url)
@@ -119,6 +112,23 @@ impl<'a> LlmClient<'a> {
     }
 }
 
+/// A chat request for `prompt`. With eval parameters the call carries no temperature of its
+/// own: the setup's parameters are the only ones the router applies, and a provider that must
+/// honour every parameter may refuse a temperature alongside reasoning effort.
+fn request_body(prompt: &ChatPrompt, params: Option<&str>) -> Value {
+    let mut body = json!({
+        "model": "router",
+        "messages": [
+            {"role": "system", "content": prompt.system},
+            {"role": "user", "content": prompt.user},
+        ],
+    });
+    if params.is_none() {
+        body["temperature"] = json!(0);
+    }
+    body
+}
+
 /// The assistant text of an OpenAI-style chat completion.
 fn reply_text(body: &str) -> Result<String> {
     let v: Value = serde_json::from_str(body).context("the router's reply is not JSON")?;
@@ -138,6 +148,20 @@ mod tests {
             r#"{"choices":[{"message":{"role":"assistant","content":"{\"status\":\"OK\"}"}}]}"#;
         assert_eq!(reply_text(body).expect("text"), "{\"status\":\"OK\"}");
         assert!(reply_text("{}").is_err());
+    }
+
+    #[test]
+    fn a_call_with_eval_params_sets_no_temperature_of_its_own() {
+        let prompt = ChatPrompt {
+            system: "s".into(),
+            user: "u".into(),
+        };
+        assert_eq!(request_body(&prompt, None)["temperature"], 0);
+        assert!(
+            request_body(&prompt, Some(r#"{"effort":"low"}"#))
+                .get("temperature")
+                .is_none()
+        );
     }
 
     #[test]
