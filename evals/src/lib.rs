@@ -18,6 +18,7 @@ pub mod link;
 pub mod opencode;
 pub mod patch;
 pub mod prompt;
+pub mod recommend;
 pub mod remote;
 pub mod report;
 pub mod rust_tests;
