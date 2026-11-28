@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod git;
 pub mod harvest;
 pub mod llm;
+pub mod recommend;
 pub mod remote;
 pub mod report;
 pub mod router;

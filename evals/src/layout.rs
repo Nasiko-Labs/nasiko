@@ -74,8 +74,12 @@ impl EvalLayout {
             .join(format!("v{version}"))
     }
 
+    pub fn runs_dir(&self) -> PathBuf {
+        self.root.join("runs")
+    }
+
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
-        self.root.join("runs").join(run_id)
+        self.runs_dir().join(run_id)
     }
 
     /// Sessions looked at and skipped, so a second harvest does not redo them.
@@ -87,6 +91,13 @@ impl EvalLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_dir_is_the_parent_of_every_run_dir() {
+        let l = EvalLayout::new("/e");
+        assert_eq!(l.run_dir("r"), l.runs_dir().join("r"));
+        assert_eq!(l.runs_dir(), PathBuf::from("/e/runs"));
+    }
 
     #[test]
     fn paths_sit_under_root() {

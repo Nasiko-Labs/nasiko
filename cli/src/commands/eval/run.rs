@@ -572,6 +572,41 @@ fn outcome_word(g: &Grade) -> String {
 }
 
 /// Every `attempt.json` under a run.
+/// Every finished run under the eval root, oldest first, and the run folders whose `run.json`
+/// could not be read, as "<folder>: <error>".
+pub struct FinishedRuns {
+    pub runs: Vec<(RunInfo, PathBuf)>,
+    pub unreadable: Vec<String>,
+}
+
+/// Runs whose `run.json` has `finished_at` set. A missing `runs` folder gives none.
+pub fn finished_runs(store: &Store) -> Result<FinishedRuns> {
+    let mut found = FinishedRuns {
+        runs: Vec::new(),
+        unreadable: Vec::new(),
+    };
+    let entries = match fs::read_dir(store.layout().runs_dir()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e).context("reading the runs folder"),
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(text) = fs::read_to_string(dir.join("run.json")) else {
+            continue;
+        };
+        match serde_json::from_str::<RunInfo>(&text) {
+            Ok(info) if info.finished_at.is_some() => found.runs.push((info, dir)),
+            Ok(_) => {}
+            Err(e) => found
+                .unreadable
+                .push(format!("{}: {e}", entry.file_name().to_string_lossy())),
+        }
+    }
+    found.runs.sort_by_key(|(info, _)| info.started_at);
+    Ok(found)
+}
+
 pub fn attempt_files(run_dir: &Path) -> Result<Vec<(PathBuf, AttemptFile)>> {
     let mut out = Vec::new();
     let root = run_dir.join("attempts");
