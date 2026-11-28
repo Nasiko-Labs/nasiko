@@ -357,6 +357,7 @@ pub fn draft_task(repo_full_name: &str, linked: &Linked, split: SplitPatch) -> T
             reject_reason: None,
             statement_rewritten: false,
             test_scope: Vec::new(),
+            integrity: None,
         },
     }
 }

@@ -44,6 +44,7 @@ pub(crate) fn task(id: &str, repo: &str, statement: &str, day: i64) -> TaskInsta
             reject_reason: None,
             statement_rewritten: true,
             test_scope: vec![],
+            integrity: None,
         },
     }
 }
