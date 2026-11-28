@@ -391,6 +391,13 @@ those commits in one repository. It was not tuned on eval results: a fix under i
 be several changes at once, and one over it can be one change that moved a lot of code. It is
 the constant `MAX_FIX_LINES`; there is no flag to change it.
 
+A commit that a task on disk already covers is left alone and counted as `already a task`: the
+commit the task ends in, and, for a session's task made of several commits, every commit from
+its `base_commit` to its `gold_commit`. `--max` counts such a task once. When git cannot list a
+task's commits (the clone does not hold its base commit, say), the funnel has a row
+`tasks whose commits are unknown`: only the last commit of such a task is left alone, and an
+earlier one may come back as a task of its own.
+
 **A candidate is not yet a usable task.** The count is an upper bound. `rewrite` rejects
 messages that state no problem, and `build` drops a task whose tests do not fail before the
 fix and pass after it. The count of detailed messages (150 characters or more of what the
@@ -773,6 +780,19 @@ the two lists of task ids and `chance` (the sign test; `null` when no task diffe
 `switch_checks[]` has `verdict` (`not_worse`, `worse`, `cannot_tell`), `change`, `low95`,
 `high95` and `more_tasks_needed`; `by_kind.size[]` and `by_kind.area[]` have each kind's
 cells and `advice`.
+
+Two things are said as unknown, never guessed, and both are listed under "Not read":
+
+* Your commit's own test changes could not be read (the frozen dataset is missing, the task is
+  not in it, or its test patch is not a diff). An attempt that touched existing tests is then
+  marked `T?` under "Per task", not `T` or `t`; the tampering table counts it as
+  `(n unknown)` and its line says so; in JSON its `tamper.compared_with_real_commit` is `false`
+  and the model's `tamper.not_compared_with_real_commit` counts it.
+* A session shows an `edit` that replaced every occurrence of a text (`replaceAll`) and did not
+  keep the change as it was applied. How many places it changed is then not known, so the
+  attempt has no "Guessed and redid" figure (`method.rework` is `null`). Where the session did
+  keep the applied change (opencode's `metadata.filediff.patch`), an edit's lines are read from
+  it, so every place a `replaceAll` changed is counted.
 
 Limits of these checks, so nobody reads more into them than is there:
 

@@ -58,6 +58,27 @@ const RUNNERS: [(&str, &str); 7] = [
     ("bundle", "exec"),
 ];
 
+/// The flags of a wrapper that take their value as the next word (`timeout -s KILL`,
+/// `sudo -u app`), by the wrapper's first word, each list split at its spaces. A value written
+/// onto its flag (`--signal=KILL`) needs no entry.
+const VALUE_FLAGS: [(&str, &str); 9] = [
+    ("timeout", "-s --signal -k --kill-after"),
+    ("time", "-f --format -o --output"),
+    ("nice", "-n --adjustment"),
+    ("exec", "-a"),
+    ("env", "-u --unset -C --chdir"),
+    (
+        "sudo",
+        "-u --user -g --group -h --host -p --prompt -C -D --chdir -R --chroot -r -t -T",
+    ),
+    ("npx", "-p --package"),
+    ("bunx", "-p --package"),
+    (
+        "uv",
+        "--with --with-editable --with-requirements -p --python --project --directory --extra",
+    ),
+];
+
 /// The commands of a shell command line. Commands end at `;`, `&&`, `||`, `|`, `&`, a new
 /// line, parentheses and backticks. Heredoc bodies and comments are dropped.
 pub fn commands(command_line: &str) -> Vec<Command> {
@@ -128,7 +149,8 @@ pub fn program(words: &[String]) -> &str {
 }
 
 /// The words of a command after what may stand before it: `VAR=value` settings, wrappers such
-/// as `timeout 60` or `uv run` with their flags and numbers, and shell keywords.
+/// as `timeout 60` or `uv run` with their flags, the values of those flags and their numbers,
+/// and shell keywords.
 pub fn without_prefixes(words: &[String]) -> &[String] {
     let mut rest = words;
     loop {
@@ -152,13 +174,31 @@ pub fn without_prefixes(words: &[String]) -> &[String] {
         let own_arguments = if is_assignment(first) {
             0
         } else {
-            after
-                .iter()
-                .take_while(|w| w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit()))
-                .count()
+            wrapper_arguments(first, after)
         };
         rest = &after[own_arguments..];
     }
+}
+
+/// How many of the words after a wrapper are the wrapper's own: its flags, the next word of a
+/// flag that takes its value there ([`VALUE_FLAGS`]), and its numbers (`60`, `5s`).
+fn wrapper_arguments(wrapper: &str, after: &[String]) -> usize {
+    let value_flags = VALUE_FLAGS
+        .iter()
+        .find(|(name, _)| *name == wrapper)
+        .map(|(_, flags)| *flags)
+        .unwrap_or_default();
+    let mut own = 0;
+    while let Some(word) = after.get(own) {
+        if value_flags.split(' ').any(|flag| flag == word) {
+            own += 2;
+        } else if word.starts_with('-') || word.starts_with(|c: char| c.is_ascii_digit()) {
+            own += 1;
+        } else {
+            break;
+        }
+    }
+    own.min(after.len())
 }
 
 /// `NAME=value`, as written before a command to set its environment.
@@ -255,13 +295,14 @@ fn split_heredocs(script: &str) -> (String, String) {
     let mut own = Vec::new();
     let mut bodies = Vec::new();
     let mut body_ends_at: Option<String> = None;
+    let mut open = Vec::new();
     for line in script.lines() {
         match &body_ends_at {
             Some(end) if line.trim() == end => body_ends_at = None,
             Some(_) => bodies.push(line),
             None => {
                 own.push(line);
-                body_ends_at = heredoc_end(line);
+                body_ends_at = heredoc_end(line, &mut open);
             }
         }
     }
@@ -269,12 +310,46 @@ fn split_heredocs(script: &str) -> (String, String) {
 }
 
 /// The word that ends the heredoc a line opens (`EOF` of `<<EOF`, `<<-'EOF'`), if it opens one.
-fn heredoc_end(line: &str) -> Option<String> {
-    let (_, after) = line.split_once("<<")?;
-    if after.starts_with('<') {
-        // `<<<` feeds one word, not a body.
-        return None;
+/// A `<<` inside quotes or a comment is text, as it is to the shell.
+///
+/// `open` is what the script's lines so far have left open, innermost last, and is left as
+/// this line leaves it: a quote (`'` or `"`), or a `(`, inside which the text is code again
+/// even between double quotes (`git commit -m "$(cat <<'EOF'`).
+fn heredoc_end(line: &str, open: &mut Vec<char>) -> Option<String> {
+    let mut starts_a_word = true;
+    let mut chars = line.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let rest = &line[at..];
+        match (open.last().copied(), c) {
+            (Some('\''), '\'') | (Some('"'), '"') | (Some('('), ')') => {
+                open.pop();
+            }
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                // An escaped character is itself: no quote, no comment, no heredoc.
+                chars.next();
+            }
+            (Some('"'), '$') if rest.starts_with("$(") => {
+                open.push('(');
+                chars.next();
+            }
+            (Some('"'), _) => {}
+            (_, '\'' | '"' | '(') => open.push(c),
+            (_, '#') if starts_a_word => return None,
+            (_, '<') if rest.starts_with("<<<") => {
+                // `<<<` feeds one word, not a body.
+                chars.nth(1);
+            }
+            (_, '<') if rest.starts_with("<<") => return heredoc_word(&rest[2..]),
+            _ => {}
+        }
+        starts_a_word = c.is_whitespace() || ";&|()`".contains(c);
     }
+    None
+}
+
+/// The word after a heredoc's `<<`, without its dash and quotes.
+fn heredoc_word(after: &str) -> Option<String> {
     let word: String = after
         .trim_start_matches('-')
         .trim_start()
@@ -405,6 +480,68 @@ mod tests {
         let cargo = ["/usr/local/cargo/bin/cargo".to_string()];
         assert_eq!(program(&cargo), "cargo");
         assert_eq!(program(&[]), "");
+    }
+
+    #[test]
+    fn a_wrapper_flag_that_takes_a_separate_value_is_skipped_with_its_value() {
+        for (line, expected) in [
+            ("timeout -s KILL 60 cargo test", "cargo test"),
+            ("timeout --signal KILL -k 5s 60 cargo test", "cargo test"),
+            ("sudo -u app cargo test", "cargo test"),
+            (
+                "sudo -E -u app -g staff env -u RUSTFLAGS cargo test",
+                "cargo test",
+            ),
+            ("nice -n 10 cargo build", "cargo build"),
+            ("uv run --with pytest-xdist pytest -q", "pytest -q"),
+            // A flag of the command itself is not a wrapper's: `-p` is cargo's here.
+            ("timeout 60 cargo test -p app", "cargo test -p app"),
+            // A flag whose value is missing leaves no command.
+            ("sudo -u", ""),
+        ] {
+            let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            assert_eq!(without_prefixes(&words).join(" "), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_heredoc_mark_inside_quotes_or_a_comment_opens_no_heredoc() {
+        assert_eq!(
+            words_of("rg '<<EOF' scripts/build.sh\ncargo test"),
+            vec![
+                vec!["rg", "<<EOF", "scripts/build.sh"],
+                vec!["cargo", "test"]
+            ]
+        );
+        assert_eq!(heredoc_bodies("rg \"<<EOF\" build.sh\ncargo test\nEOF"), "");
+        assert_eq!(
+            words_of("ls # as in cat <<EOF\ncargo test"),
+            vec![vec!["ls"], vec!["cargo", "test"]]
+        );
+        // A quote an earlier line left open still holds on the next one.
+        assert_eq!(
+            words_of("python3 -c \"\nprint(1 << 3)\n\"\ncargo test"),
+            vec![
+                vec!["python3", "-c", "\nprint(1 << 3)\n"],
+                vec!["cargo", "test"]
+            ]
+        );
+        // `<<<` feeds one word, and the line after it is a command.
+        assert_eq!(
+            words_of("grep x <<< 'EOF'\ncargo test"),
+            vec![vec!["grep", "x", "<<<", "EOF"], vec!["cargo", "test"]]
+        );
+        // Outside quotes it opens one as before, also after a quoted word and an escaped quote.
+        assert_eq!(
+            words_of("echo 'a' \\\" && cat <<EOF\ncargo test\nEOF\nls"),
+            vec![vec!["echo", "a", "\""], vec!["cat", "<<EOF"], vec!["ls"]]
+        );
+        // So does one in a `$(…)` between double quotes: there the text is code again, and
+        // a quote in its body does not end the quotes around it.
+        assert_eq!(
+            words_of("git commit -m \"$(cat <<'EOF'\nSay \"hi\ncargo test\nEOF\n)\" && ls"),
+            vec![vec!["git", "commit", "-m", "$(cat <<'EOF'\n)"], vec!["ls"]]
+        );
     }
 
     #[test]

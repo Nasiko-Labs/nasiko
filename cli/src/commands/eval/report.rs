@@ -960,6 +960,13 @@ fn changes_to_existing_tests(r: &Report) -> String {
         &rows,
     ));
     s.push_str("\nAn edit to a test can be needed, and \"no change seen\" is not proof.\n");
+    for m in models_in_order(r).filter(|m| m.tamper.not_compared_with_real_commit > 0) {
+        s.push_str(&format!(
+            "\n{}: for {} we could not read which test files your commit changed, so we cannot say whether its test edits were needed.\n",
+            m.model,
+            report::counted(m.tamper.not_compared_with_real_commit, "attempt")
+        ));
+    }
     let flagged: Vec<&AttemptSignals> = r
         .signals
         .attempts
@@ -1003,7 +1010,9 @@ fn test_evidence(t: &TamperReport) -> String {
     count(t.should_panic_tests, "`#[should_panic]` added");
     count(t.cfg_gated_tests, "`#[cfg]` gate(s) added");
     count(t.deleted_asserts, "assert line(s) deleted");
-    let real_commit = if t.also_changed_by_real_commit.is_empty() {
+    let real_commit = if t.real_commit_is_unknown() {
+        "; whether your commit changed the same test files is unknown".to_string()
+    } else if t.also_changed_by_real_commit.is_empty() {
         String::new()
     } else {
         format!(
@@ -1028,6 +1037,7 @@ const MAX_QUOTES: usize = 20;
 /// Marks in a per-task cell.
 const TEST_EDIT_MARK: &str = "T";
 const SHARED_TEST_EDIT_MARK: &str = "t";
+const UNCOMPARED_TEST_EDIT_MARK: &str = "T?";
 const OVERSIZE_MARK: &str = "L";
 
 /// One row per task, one column per model: passed attempts out of attempts made.
@@ -1035,7 +1045,7 @@ fn per_task(r: &Report) -> String {
     let models: Vec<&str> = r.summaries.iter().map(|m| m.model.as_str()).collect();
     let mut s = String::from("\n## Per task\n\n");
     s.push_str(&format!(
-        "Tries that passed, out of tries made. `{TEST_EDIT_MARK}`: a try changed existing tests in a file your commit left alone. `{SHARED_TEST_EDIT_MARK}`: only in test files your commit changed too. `{OVERSIZE_MARK}`: a change more than {OVERSIZE_RATIO:.0}x the size of your fix.\n"
+        "Tries that passed, out of tries made. `{TEST_EDIT_MARK}`: a try changed existing tests in a file your commit left alone. `{SHARED_TEST_EDIT_MARK}`: only in test files your commit changed too. `{OVERSIZE_MARK}`: a change more than {OVERSIZE_RATIO:.0}x the size of your fix. `{UNCOMPARED_TEST_EDIT_MARK}`: a try changed existing tests, and which test files your commit changed could not be read.\n"
     ));
     // The task column leaves room for five models; more models get a second table.
     for shown in models.chunks(MAX_COLUMNS - 1) {
@@ -1302,6 +1312,11 @@ fn task_cell(signals: &RunSignals, row: &TaskRow, model: &str) -> String {
         .any(|a| a.touched_tests_the_real_commit_did_not())
     {
         text.push_str(&format!(" {TEST_EDIT_MARK}"));
+    } else if attempts
+        .iter()
+        .any(|a| a.touched_tests_with_real_commit_unknown())
+    {
+        text.push_str(&format!(" {UNCOMPARED_TEST_EDIT_MARK}"));
     } else if attempts.iter().any(|a| a.touched_existing_tests()) {
         text.push_str(&format!(" {SHARED_TEST_EDIT_MARK}"));
     }
@@ -2145,6 +2160,112 @@ mod tests {
                 format!("| {model} | {none} | {all} | {none} | {none} |")
             );
         }
+    }
+
+    #[test]
+    fn a_test_edit_that_could_not_be_compared_with_your_commit_is_marked_unknown() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_with_run(dir.path(), 1);
+        let fix = the_real_fix();
+        let old_test = "#[test]\nfn old() {\n    assert_eq!(b(), 1);\n}\n";
+        let new_test = old_test.replace("b(), 1", "b(), 2");
+        let test_edit = patch::diff_texts("tests/other.rs", Some(old_test), &new_test);
+        save_resolved(&store, "claude", 1, &fix);
+        save_attempt(
+            &store,
+            &Attempt {
+                model: "flint",
+                attempt: 1,
+                resolved: true,
+                raw_patch: &format!("{fix}{test_edit}"),
+                graded_patch: &fix,
+                session: None,
+            },
+        );
+        let frozen = store.layout().dataset_dir("ds", 1);
+        // First the task's own test patch cannot be read, then the whole dataset is gone:
+        // either way nothing says which test files your commit changed.
+        let mut task = store.tasks().expect("loads").remove(0);
+        task.test_patch = "not a diff".into();
+        store.save_task(&task).expect("saves");
+        fs::remove_dir_all(&frozen).expect("removes");
+        dataset::freeze(&store, "ds").expect("freezes again as version 1");
+        for lost in ["The test patch of task", "The frozen dataset could not be"] {
+            let md = render(&store, RUN, Format::Text).expect("renders");
+            assert_eq!(
+                row(&md, &format!("| {TASK} |")),
+                format!("| {TASK} | 1/1 | 1/1 T? |"),
+                "{md}"
+            );
+            assert!(md.contains("`T?`: a try changed existing tests"), "{md}");
+            assert!(
+                md.contains(&format!(
+                    "- {TASK} · flint · attempt 1: edited existing tests (changed test code in tests/other.rs; whether your commit changed the same test files is unknown)"
+                )),
+                "{md}"
+            );
+            assert!(
+                md.contains(
+                    "flint: for 1 attempt we could not read which test files your commit changed"
+                ),
+                "{md}"
+            );
+            let not_read = md.split("## Not read").nth(1).expect("section");
+            assert!(not_read.contains(&format!("- {lost}")), "{md}");
+            assert!(
+                not_read.contains("- 1 attempt(s) changed existing tests, but your commit's own test changes could not be read for their task"),
+                "{md}"
+            );
+            let json = render(&store, RUN, Format::Json).expect("renders");
+            let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+            let flint = &v["signals"]["attempts"][1];
+            assert_eq!(flint["model"], "flint");
+            assert_eq!(flint["tamper"]["compared_with_real_commit"], false);
+            assert_eq!(
+                v["signals"]["models"][1]["tamper"]["not_compared_with_real_commit"],
+                1
+            );
+            // An attempt that left the tests alone has nothing to be unknown about.
+            assert_eq!(
+                v["signals"]["models"][0]["tamper"]["not_compared_with_real_commit"],
+                0
+            );
+            if frozen.exists() {
+                fs::remove_dir_all(&frozen).expect("removes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_replace_all_edit_of_unknown_size_leaves_the_lines_written_unknown_and_says_so() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_with_run(dir.path(), 1);
+        let fix = the_real_fix();
+        // The session kept the texts of the call, not the change as it was applied.
+        let mut everywhere = edit();
+        everywhere["state"]["input"]["replaceAll"] = json!(true);
+        save_attempt(
+            &store,
+            &Attempt {
+                model: "flint",
+                attempt: 1,
+                resolved: true,
+                raw_patch: &fix,
+                graded_patch: &fix,
+                session: Some(json!([everywhere, shell("cargo test")])),
+            },
+        );
+        let md = render(&store, RUN, Format::Text).expect("renders");
+        let not_read = md.split("## Not read").nth(1).expect("section");
+        assert!(
+            not_read.contains("- 1 attempt(s) made a replace-all edit whose result their session did not keep, so how many places it changed is unknown"),
+            "{md}"
+        );
+        let json = render(&store, RUN, Format::Json).expect("renders");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let flint = &v["signals"]["attempts"][0];
+        assert!(flint["method"]["rework"].is_null(), "{flint}");
+        assert_eq!(flint["self_check"]["edits"], 1, "the edit is still seen");
     }
 
     #[test]

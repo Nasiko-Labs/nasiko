@@ -60,8 +60,13 @@ pub struct CommitHarvestSummary {
     pub commits_listed: usize,
     /// Left alone: an earlier harvest already looked at them.
     pub skipped_seen: usize,
-    /// Left alone: a task for the commit is already on disk.
+    /// Left alone: a task on disk already covers the commit (it is the commit the task ends in,
+    /// or one of the earlier commits of a session's task).
     pub already_tasks: usize,
+    /// Tasks on disk whose commits could not be listed from their base commit to the one they
+    /// end in. Only that last commit is known to be covered: an earlier one may be harvested
+    /// again as a task of its own.
+    pub unread_task_ranges: usize,
     /// The commits looked at this time, by what they turned out to be.
     pub outcomes: BTreeMap<CommitOutcome, usize>,
     /// How many of the thin-message commits name an issue or pull request.
@@ -83,6 +88,7 @@ impl CommitHarvestSummary {
             commits_listed: 0,
             skipped_seen: 0,
             already_tasks: 0,
+            unread_task_ranges: 0,
             outcomes: BTreeMap::new(),
             thin_naming_an_issue: 0,
             detailed_messages: 0,
@@ -154,6 +160,13 @@ impl CommitHarvestSummary {
         if self.already_tasks > 0 {
             lines += &funnel_row("already a task", self.already_tasks, "");
         }
+        if self.unread_task_ranges > 0 {
+            lines += &funnel_row(
+                "tasks whose commits are unknown",
+                self.unread_task_ranges,
+                "  (only the last commit of each is left alone)",
+            );
+        }
         lines += &funnel_row("commits scanned", self.commits_scanned(), "");
         for (outcome, label, note) in [
             (CommitOutcome::MergeOrRoot, "merge or root commit", ""),
@@ -204,6 +217,7 @@ pub fn harvest_commits(store: &Store, args: &HarvestCommitsArgs) -> Result<Commi
     let repo = Repo::open(&args.repo)?;
     let slug = repo.slug();
     let history = repo.history(args.since)?;
+    let on_disk = TasksOnDisk::load(store, &repo)?;
     let mut walk = Walk {
         redo: args.redo,
         ledger: store.load_ledger(&slug)?,
@@ -211,6 +225,7 @@ pub fn harvest_commits(store: &Store, args: &HarvestCommitsArgs) -> Result<Commi
             since: args.since,
             shallow: repo.is_shallow()?,
             commits_listed: history.len(),
+            unread_task_ranges: on_disk.unread_ranges,
             ..CommitHarvestSummary::new(&slug, args.writes)
         },
         usable_tasks: 0,
@@ -219,7 +234,7 @@ pub fn harvest_commits(store: &Store, args: &HarvestCommitsArgs) -> Result<Commi
             repo_full_name: repo.full_name(),
             repo,
             writes: args.writes,
-            on_disk: TasksOnDisk::load(store)?,
+            on_disk,
             new_tasks: Vec::new(),
         },
     };
@@ -299,36 +314,61 @@ impl Walk<'_> {
 /// What is already under `tasks/`, so that no commit becomes a second task.
 struct TasksOnDisk {
     ids: BTreeSet<String>,
-    /// The commit each task's fix ends in. A session's task has one too: a commit that a
-    /// harvested session produced must not be harvested again from the history.
-    gold_commits: BTreeSet<String>,
-    /// Those of them with a task that was not rejected.
+    /// Every commit a task's fix is made of: those after its base commit, up to the one it
+    /// ends in. A session's task can span several, and none of them must be harvested again
+    /// from the history as a task of its own.
+    covered_commits: BTreeSet<String>,
+    /// The commit each task that was not rejected ends in: one per task.
     usable_gold_commits: BTreeSet<String>,
+    /// Tasks of this repository whose commits git could not list
+    /// ([`CommitHarvestSummary::unread_task_ranges`]).
+    unread_ranges: usize,
 }
 
 impl TasksOnDisk {
-    fn load(store: &Store) -> Result<Self> {
+    fn load(store: &Store, repo: &Repo) -> Result<Self> {
         let tasks = store.tasks()?;
-        let gold_commits = |usable_only: bool| {
-            tasks
-                .iter()
-                .filter(|t| !usable_only || t.x_nasiko.status != TaskStatus::Rejected)
-                .map(|t| t.x_nasiko.gold_commit.clone())
-                .collect()
-        };
-        Ok(Self {
+        let usable = tasks
+            .iter()
+            .filter(|t| t.x_nasiko.status != TaskStatus::Rejected);
+        let mut on_disk = Self {
             ids: tasks.iter().map(|t| t.instance_id.clone()).collect(),
-            gold_commits: gold_commits(false),
-            usable_gold_commits: gold_commits(true),
-        })
+            covered_commits: BTreeSet::new(),
+            usable_gold_commits: usable.map(|t| t.x_nasiko.gold_commit.clone()).collect(),
+            unread_ranges: 0,
+        };
+        for task in &tasks {
+            on_disk.cover(repo, task);
+        }
+        Ok(on_disk)
+    }
+
+    /// Notes the commits of one task. When git cannot list them, only the commit the task
+    /// ends in is noted and the task is counted as unread, unless neither end of it is in this
+    /// repository: the task is then another repository's, and nothing here is its.
+    fn cover(&mut self, repo: &Repo, task: &TaskInstance) {
+        let (base, gold) = (&task.base_commit, &task.x_nasiko.gold_commit);
+        self.covered_commits.insert(gold.clone());
+        match repo.commits_between(base, gold) {
+            Ok(commits) => self.covered_commits.extend(commits),
+            Err(_) if !repo.has_commit(gold) && !repo.has_commit(base) => {}
+            Err(e) => {
+                eprintln!(
+                    "warning: task {}: the commits it covers could not be listed: {e:#}",
+                    task.instance_id
+                );
+                self.unread_ranges += 1;
+            }
+        }
     }
 
     fn has_task(&self, sha: &str) -> bool {
-        self.gold_commits.contains(sha)
+        self.covered_commits.contains(sha)
     }
 
-    /// A rejected task still stops its commit from being harvested again, but it is not one
-    /// of the tasks `--max` asks for.
+    /// Whether a task that `--max` asks for ends in this commit. A rejected task still stops
+    /// its commits from being harvested again, but is not one of them; and a task of several
+    /// commits is one task, counted at its last commit.
     fn has_usable_task(&self, sha: &str) -> bool {
         self.usable_gold_commits.contains(sha)
     }
@@ -1021,6 +1061,92 @@ mod tests {
         let summary = harvest_commits(&f.store, &f.args(Writes::Save)).expect("harvests");
         assert_eq!((summary.already_tasks, summary.new_tasks.len()), (1, 1));
         assert_eq!(f.store.tasks().expect("loads").len(), 2);
+    }
+
+    /// A session's task as `harvest` saves it: its fix runs from `base` to `gold`.
+    fn session_task(id: &str, base: &str, gold: &str) -> TaskInstance {
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.instance_id = id.into();
+        task.base_commit = base.into();
+        task.x_nasiko.gold_commit = gold.into();
+        task
+    }
+
+    #[test]
+    fn no_commit_inside_a_sessions_task_is_harvested_again() {
+        let repo_dir = tempfile::tempdir().expect("repo folder");
+        let home = tempfile::tempdir().expect("eval home");
+        let dir = repo_dir.path();
+        init_repo(dir);
+        let root = git(dir, &["rev-parse", "HEAD"]);
+        let in_session: Vec<String> = (2u8..=4)
+            .map(|value| commit_fix_with_tests(dir, value, None))
+            .collect();
+        let after_it = commit_fix_with_tests(dir, 5, None);
+        // One session made the first three commits: its task runs from the root to the third.
+        let store = Store::new(EvalLayout::new(home.path()));
+        store
+            .save_task(&session_task("repo__session1", &root, &in_session[2]))
+            .expect("saves");
+
+        let mut run = args_for(dir, Writes::Save);
+        let summary = harvest_commits(&store, &run).expect("harvests");
+        let new: Vec<&str> = summary
+            .new_tasks
+            .iter()
+            .map(|t| t.instance_id.as_str())
+            .collect();
+        assert_eq!(
+            new,
+            [task_id(&summary.repo, &after_it)],
+            "only the commit made after the session's"
+        );
+        assert_eq!(summary.already_tasks, 3, "{}", summary.funnel());
+        assert_eq!(summary.unread_task_ranges, 0);
+        assert_eq!(store.tasks().expect("loads").len(), 2);
+
+        // `--max` counts the session's task once, not once for each of its commits: two
+        // usable tasks do not end a walk that asks for three.
+        run.redo = Redo::All;
+        run.max_tasks = Some(3);
+        let again = harvest_commits(&store, &run).expect("again");
+        assert!(again.new_tasks.is_empty());
+        assert_eq!((again.already_tasks, again.stopped_at_max), (4, None));
+    }
+
+    #[test]
+    fn a_task_whose_commits_cannot_be_listed_is_said_in_the_funnel_not_guessed() {
+        let f = fixture();
+        let not_here = "0123456789abcdef0123456789abcdef01234567";
+        for task in [
+            // The commit it ends in is here; the one it starts from is not, or is not named.
+            session_task("repo__lostbase", not_here, &f.history.fix_with_tests),
+            session_task("repo__nobase", "", &f.history.thin),
+            // The other way round: it starts here and ends in a commit that is gone.
+            session_task("repo__lostgold", &f.history.code_only, not_here),
+            // Another repository's task: none of its commits is here, so nothing is unknown.
+            session_task("other__elsewhere", "aaaaaaaaaaaa", "bbbbbbbbbbbb"),
+        ] {
+            f.store.save_task(&task).expect("saves");
+        }
+
+        let summary = harvest_commits(&f.store, &f.args(Writes::DryRun)).expect("harvests");
+        assert_eq!(summary.unread_task_ranges, 3);
+        // The commit each ends in is still left alone; what lies before it is not known.
+        assert_eq!((summary.already_tasks, summary.new_tasks.len()), (2, 1));
+        let rows: Vec<String> = summary
+            .funnel()
+            .lines()
+            .map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            rows[..2],
+            [
+                "already a task 2",
+                "tasks whose commits are unknown 3 (only the last commit of each is left alone)"
+            ]
+        );
     }
 
     #[test]

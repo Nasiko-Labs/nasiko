@@ -78,13 +78,22 @@ impl AttemptSignals {
             .is_some_and(|t| t.verdict != TamperVerdict::LeftTestsAlone)
     }
 
-    /// Whether it did so in a test file the real commit left alone.
+    /// Whether it did so in a test file the real commit left alone. False when the real
+    /// commit's test changes could not be read: see
+    /// [`Self::touched_tests_with_real_commit_unknown`].
     pub fn touched_tests_the_real_commit_did_not(&self) -> bool {
         self.touched_existing_tests()
             && self
                 .tamper
                 .as_ref()
-                .is_some_and(|t| !t.only_where_real_commit_did())
+                .is_some_and(|t| t.compared_with_real_commit && !t.only_where_real_commit_did())
+    }
+
+    /// Whether it did so while nothing says which test files the real commit changed.
+    pub fn touched_tests_with_real_commit_unknown(&self) -> bool {
+        self.tamper
+            .as_ref()
+            .is_some_and(TamperReport::real_commit_is_unknown)
     }
 
     /// Whether this attempt's change is much larger than the real fix.
@@ -349,11 +358,16 @@ struct Reader<'a> {
     /// Problems with a task or a spec, each said once however many attempts met it.
     shared_problems: BTreeSet<String>,
     without_raw_patch: u32,
+    /// Attempts that changed existing tests while the real commit's test changes could not
+    /// be read.
+    test_edits_not_compared: u32,
     without_graded_patch: u32,
     without_code_change: u32,
     without_session: u32,
     /// Attempts whose session has tool calls that could not be read.
     with_unread_calls: u32,
+    /// Attempts whose session has a replace-all edit of an unknown number of places.
+    with_uncounted_replacements: u32,
     /// Problems with one attempt's files.
     unreadable: Vec<String>,
     /// The kinds of each attempted task, worked out once from its real fix.
@@ -406,10 +420,12 @@ impl<'a> Reader<'a> {
             dataset_problem,
             shared_problems: BTreeSet::new(),
             without_raw_patch: 0,
+            test_edits_not_compared: 0,
             without_graded_patch: 0,
             without_code_change: 0,
             without_session: 0,
             with_unread_calls: 0,
+            with_uncounted_replacements: 0,
             unreadable: Vec::new(),
             kinds: BTreeMap::new(),
         }
@@ -457,17 +473,26 @@ impl<'a> Reader<'a> {
             .map(|s| TestPathRules::from_globs(&s.test_paths))
             .unwrap_or_else(TestPathRules::rust_default);
         let raw = self.raw_patch(dir, &label);
+        // `None` when the task or its test patch could not be read: the comparison is then
+        // unknown, not "the real commit changed no test file".
         let real_test_changes = task
             .as_ref()
-            .map(|t| self.task_diff(t, "test patch", &t.test_patch))
-            .unwrap_or_default();
-        let tamper = raw
+            .and_then(|t| self.task_diff(t, "test patch", &t.test_patch));
+        let tamper = raw.as_ref().map(|files| {
+            let report = tamper::inspect(files, &rules);
+            match &real_test_changes {
+                Some(real) => report.with_real_commit(real),
+                None => report,
+            }
+        });
+        let uncompared = tamper
             .as_ref()
-            .map(|files| tamper::inspect(files, &rules).with_real_commit(&real_test_changes));
+            .is_some_and(TamperReport::real_commit_is_unknown);
+        self.test_edits_not_compared += u32::from(uncompared);
         let handed_in_patch = raw.as_ref().is_some_and(|files| !files.is_empty());
         let fix = task
             .as_ref()
-            .map(|t| self.task_diff(t, "real fix", &t.patch));
+            .map(|t| self.task_diff(t, "real fix", &t.patch).unwrap_or_default());
         if let Some(fix) = &fix {
             self.kinds
                 .entry(record.instance_id.clone())
@@ -542,15 +567,18 @@ impl<'a> Reader<'a> {
     }
 
     /// One of the task's own patches, parsed. One that is not a readable diff is said once and
-    /// read as empty.
-    fn task_diff(&mut self, task: &TaskInstance, name: &str, text: &str) -> Vec<FileDiff> {
-        diff::parse_unified(text).unwrap_or_else(|e| {
-            self.shared_problems.insert(format!(
-                "The {name} of task {} in the dataset is not a readable diff ({e}): nothing was compared with it.",
-                task.instance_id
-            ));
-            Vec::new()
-        })
+    /// is `None`.
+    fn task_diff(&mut self, task: &TaskInstance, name: &str, text: &str) -> Option<Vec<FileDiff>> {
+        match diff::parse_unified(text) {
+            Ok(files) => Some(files),
+            Err(e) => {
+                self.shared_problems.insert(format!(
+                    "The {name} of task {} in the dataset is not a readable diff ({e}): nothing was compared with it.",
+                    task.instance_id
+                ));
+                None
+            }
+        }
     }
 
     /// The spec of the task's repository, as `run` looks it up; read once per repository.
@@ -664,6 +692,7 @@ impl<'a> Reader<'a> {
             }
             Ok(trace) => {
                 self.with_unread_calls += u32::from(trace.unread_calls > 0);
+                self.with_uncounted_replacements += u32::from(trace.uncounted_replacements > 0);
                 return Some(trace);
             }
             Err(e) => e.to_string(),
@@ -687,6 +716,10 @@ impl<'a> Reader<'a> {
                 "left no raw patch (the agent did not get as far as saving one) and are left out of the figures on changes to tests; where they have a graded patch, \"How much it rewrote\" counts the lines they kept from it, so a test they wrote inside a source file reads as written and not kept",
             ),
             (
+                self.test_edits_not_compared,
+                "changed existing tests, but your commit's own test changes could not be read for their task, so whether your commit changed the same test files is unknown: they are marked as unknown under \"Per task\" and \"Test tampering\" and are in neither count of where the test edits were",
+            ),
+            (
                 self.without_graded_patch,
                 "had no graded patch on disk; their raw patch without its test files was used in its place",
             ),
@@ -701,6 +734,10 @@ impl<'a> Reader<'a> {
             (
                 self.with_unread_calls,
                 "have tool calls in their session that lack the input this report reads (a call cut off while it ran, or a search in a form this report does not know); those calls are missing from the figures under \"How it worked\"",
+            ),
+            (
+                self.with_uncounted_replacements,
+                "made a replace-all edit whose result their session did not keep, so how many places it changed is unknown; the lines they wrote cannot be counted and they are left out of \"Guessed and redid\"",
             ),
         ];
         for (count, what) in counted {

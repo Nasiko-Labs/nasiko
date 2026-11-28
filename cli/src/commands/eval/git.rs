@@ -121,6 +121,27 @@ impl Repo {
             .collect())
     }
 
+    /// The commits a change from `base` to `tip` is made of: every commit reachable from `tip`
+    /// and not from `base`, `tip` among them.
+    pub fn commits_between(&self, base: &str, tip: &str) -> Result<Vec<String>> {
+        // git reads a range with an end left out as one that ends at `HEAD`.
+        if base.is_empty() || tip.is_empty() {
+            bail!("a commit range needs both of its ends");
+        }
+        let range = format!("{base}..{tip}");
+        Ok(self
+            .git(&["rev-list", &range])?
+            .lines()
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Whether the repository holds this commit.
+    pub fn has_commit(&self, sha: &str) -> bool {
+        let commit = format!("{sha}^{{commit}}");
+        !sha.is_empty() && self.git(&["cat-file", "-e", &commit]).is_ok()
+    }
+
     /// Whether the clone was cut off at some depth (`git clone --depth`). The oldest commits of
     /// such a clone look like root commits, and nothing older is there to list.
     pub fn is_shallow(&self) -> Result<bool> {

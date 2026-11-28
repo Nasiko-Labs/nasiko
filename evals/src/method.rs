@@ -809,9 +809,13 @@ fn repo_edits<'a>(trace: &'a Trace, origins: &[Option<Origin>]) -> Vec<RepoEdit<
         .collect()
 }
 
-/// `None` without the graded patch, or when the agent made no edit inside the repository with
-/// its edit tools.
+/// `None` without the graded patch, when the agent made no edit inside the repository with
+/// its edit tools, or when one of its edits changed an unknown number of places
+/// ([`Trace::uncounted_replacements`]): the lines it wrote can then not be counted.
 fn rework(trace: &Trace, origins: &[Option<Origin>], evidence: &Evidence) -> Option<Rework> {
+    if trace.uncounted_replacements > 0 {
+        return None;
+    }
     let graded = evidence.graded?;
     let rules = evidence.rules;
     let edits = repo_edits(trace, origins);
@@ -1749,6 +1753,18 @@ pub(crate) mod tests {
         let nothing_written = rework_of(removal, &deletion, Some(&deletion));
         assert_eq!(nothing_written.ratio, None);
         assert!(!nothing_written.is_heavy(), "it wrote nothing to keep");
+    }
+
+    #[test]
+    fn rework_is_not_claimed_when_a_replace_all_edit_changed_an_unknown_number_of_places() {
+        // The session kept the texts of the call but not the change as applied: one line
+        // written is the least it can be, and the patch may keep ten.
+        let mut everywhere = edit(LIB_RS, "one();", "two();");
+        everywhere["state"]["input"]["replaceAll"] = json!(true);
+        let graded = lib_only();
+        let unknown = measured(vec![edit_lib(), everywhere], &graded);
+        assert_eq!(unknown.rework, None);
+        assert_eq!(unknown.breadth.files_edited, 1, "the edit is still a step");
     }
 
     #[test]

@@ -18,7 +18,8 @@
 //!   tool a `gpt-` model gets in place of `edit` and `write`).
 //! * Results used: `bash` keeps the command's exit status in `metadata.exit`; `write` says in
 //!   `metadata.exists` whether the file was there before; `read` of a directory answers with
-//!   `<type>directory</type>` in its output.
+//!   `<type>directory</type>` in its output; `edit` keeps the change as it was applied, as a
+//!   unified diff of the file, in `metadata.filediff.patch` and `metadata.diff`.
 //!
 //! No export written by a real run has been through this reader yet, so it claims nothing from
 //! a shape it does not know: an export without a `messages` list, one where no tool call could
@@ -135,6 +136,10 @@ pub struct Trace {
     pub other_tools: Vec<String>,
     /// Calls of known tools that were left out because the field they need was missing.
     pub unread_calls: u32,
+    /// Edits that replaced every occurrence of a text (`replaceAll`) and whose change as
+    /// applied the session did not keep. Each is a step holding the lines of one replacement;
+    /// how many were made is not known, so the lines this session wrote cannot be counted.
+    pub uncounted_replacements: u32,
 }
 
 impl Trace {
@@ -243,6 +248,8 @@ impl Reader {
         let steps = self.steps_of(tool, state);
         if steps.is_empty() {
             self.trace.unread_calls += 1;
+        } else if REPLACE_TOOLS.contains(&tool) && replaces_all_uncounted(state) {
+            self.trace.uncounted_replacements += 1;
         }
         // A call cut off while it ran may lack its input; that says nothing about the format.
         if !(steps.is_empty() && status == RUNNING_STATUS) {
@@ -272,7 +279,7 @@ impl Reader {
         } else if SHELL_TOOLS.contains(&tool) {
             one(self.shell(input, state))
         } else if REPLACE_TOOLS.contains(&tool) {
-            one(path.and_then(|path| replacement(path, input)))
+            one(path.and_then(|path| replacement(path, state)))
         } else if WRITE_TOOLS.contains(&tool) {
             one(path.and_then(|path| whole_file_write(path, input, state)))
         } else {
@@ -390,16 +397,58 @@ fn search(kind: SearchKind, input: &Value, path: Option<String>, state: &Value) 
     })
 }
 
-/// An `edit` call, or a `multiedit` call with its list of replacements.
-fn replacement(path: String, input: &Value) -> Option<Step> {
-    let pairs: Vec<&Value> = match input["edits"].as_array() {
+/// The replacements of an `edit` call (one), or of a `multiedit` call (its list).
+fn replacement_pairs(input: &Value) -> Vec<&Value> {
+    match input["edits"].as_array() {
         Some(edits) => edits.iter().collect(),
         None => vec![input],
+    }
+}
+
+/// Whether a call replaced every occurrence of a text (`replaceAll`) and the session did not
+/// keep the change as applied: how many places it changed is then not known.
+fn replaces_all_uncounted(state: &Value) -> bool {
+    let replaces_all = |pair: &&Value| {
+        ["replaceAll", "replace_all"]
+            .iter()
+            .any(|key| pair[*key].as_bool() == Some(true))
     };
+    applied_lines(state).is_none() && replacement_pairs(&state["input"]).iter().any(replaces_all)
+}
+
+/// The lines a call added and removed, read from the change as opencode applied it: a diff of
+/// the whole file, kept under `metadata.filediff.patch` and `metadata.diff`, with the
+/// indentation its lines share taken off. Every place a `replaceAll` changed is in it, and so
+/// is what a formatter did to the edit. `None` when the session kept no such diff.
+fn applied_lines(state: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let metadata = &state["metadata"];
+    let patch = metadata["filediff"]["patch"]
+        .as_str()
+        .or_else(|| metadata["diff"].as_str())?;
+    // The file's two names stand above the first hunk; below it a line's first character
+    // says what it is, also for a removed line that itself starts with `--`.
+    let mut hunk_lines = patch.lines().skip_while(|line| !line.starts_with("@@"));
+    hunk_lines.next()?;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for line in hunk_lines {
+        if let Some(text) = line.strip_prefix('+') {
+            added.push(text.to_string());
+        } else if let Some(text) = line.strip_prefix('-') {
+            removed.push(text.to_string());
+        }
+    }
+    Some((added, removed))
+}
+
+/// An `edit` call, or a `multiedit` call with its list of replacements. Its lines are those of
+/// the change as applied where the session kept it ([`applied_lines`]); otherwise the lines
+/// that differ between the texts of the call, once per replacement.
+fn replacement(path: String, state: &Value) -> Option<Step> {
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut old_texts = Vec::new();
-    for pair in pairs {
+    for pair in replacement_pairs(&state["input"]) {
         let old = text_field(pair, &["oldString", "old_string"]);
         let new = text_field(pair, &["newString", "new_string"]);
         if old.is_none() && new.is_none() {
@@ -413,6 +462,7 @@ fn replacement(path: String, input: &Value) -> Option<Step> {
     }
     // opencode's `edit` makes a new file when the text to replace is empty.
     let creates = old_texts.first().is_some_and(|old| old.is_empty());
+    let (added, removed) = applied_lines(state).unwrap_or((added, removed));
     Some(Step::Edit {
         path,
         added,
@@ -855,6 +905,73 @@ mod tests {
             edit_step("a.rs", &["fn c() {}"], &[], Some(false)),
         ];
         assert_eq!(trace.steps, expected);
+    }
+
+    /// An `edit` call that replaced every occurrence of `old`; `applied` is the change as
+    /// opencode kept it, when it did.
+    fn replace_all(old: &str, new: &str, applied: Option<&str>) -> Value {
+        let mut call = edit("/testbed/src/lib.rs", old, new);
+        call["state"]["input"]["replaceAll"] = json!(true);
+        if let Some(patch) = applied {
+            call["state"]["metadata"] = json!({"diagnostics": {}, "diff": patch,
+                "filediff": {"file": "/testbed/src/lib.rs", "patch": patch,
+                             "additions": 3, "deletions": 3}});
+        }
+        call
+    }
+
+    #[test]
+    fn a_replace_all_edit_counts_every_place_it_changed_from_the_change_as_applied() {
+        // As opencode 1.19.5 writes it: a diff of the whole file, headed by its path, with the
+        // indentation its lines share taken off.
+        let applied = "Index: /testbed/src/lib.rs\n===================================================================\n--- /testbed/src/lib.rs\n+++ /testbed/src/lib.rs\n@@ -1,4 +1,4 @@\n fn a() {\n-old();\n+new();\n }\n@@ -8,5 +8,5 @@\n fn b() {\n-old();\n-old();\n+new();\n+new();\n }\n\\ No newline at end of file";
+        let trace = trace(vec![replace_all("old();", "new();", Some(applied))]);
+        let three = ["new();", "new();", "new();"];
+        let expected = vec![edit_step(
+            "src/lib.rs",
+            &three,
+            &["old();", "old();", "old();"],
+            Some(false),
+        )];
+        assert_eq!(trace.steps, expected);
+        assert_eq!(trace.uncounted_replacements, 0);
+    }
+
+    #[test]
+    fn a_replace_all_edit_without_the_change_as_applied_is_of_unknown_size() {
+        let trace = trace(vec![
+            replace_all("old();", "new();", None),
+            // The fixture's empty `diff` is no applied change either.
+            replace_all("a", "b", Some("")),
+            edit("/testbed/src/lib.rs", "one", "two"),
+        ]);
+        assert_eq!(trace.steps.len(), 3, "each is still an edit, in order");
+        assert_eq!(trace.uncounted_replacements, 2);
+        let several = json!({"type": "tool", "tool": "multiedit", "state": {"status": "completed",
+            "input": {"filePath": "/testbed/a.rs", "edits": [
+                {"oldString": "a", "newString": "b"},
+                {"oldString": "c", "newString": "d", "replaceAll": true}]}}});
+        assert_eq!(
+            super::fixtures::trace(vec![several]).uncounted_replacements,
+            1
+        );
+    }
+
+    #[test]
+    fn an_edit_of_one_place_reads_the_change_as_applied_when_the_session_kept_it() {
+        // The line as the file has it, not the part of it the call named.
+        let applied = "Index: /testbed/src/lib.rs\n===================================================================\n--- /testbed/src/lib.rs\n+++ /testbed/src/lib.rs\n@@ -1,3 +1,3 @@\n fn a() {\n-let x = one();\n+let x = two();\n }";
+        let mut call = edit("/testbed/src/lib.rs", "one", "two");
+        call["state"]["metadata"] = json!({"diff": applied});
+        let trace = trace(vec![call]);
+        let expected = vec![edit_step(
+            "src/lib.rs",
+            &["let x = two();"],
+            &["let x = one();"],
+            Some(false),
+        )];
+        assert_eq!(trace.steps, expected);
+        assert_eq!(trace.uncounted_replacements, 0);
     }
 
     #[test]
