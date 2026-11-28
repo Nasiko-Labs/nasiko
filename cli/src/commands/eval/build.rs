@@ -345,7 +345,7 @@ pub(super) fn fresh_seed() -> [u8; 32] {
 }
 
 /// The canary run for a task the gate found reproducible (its lists are already applied).
-fn canary_integrity(
+pub(super) fn canary_integrity(
     store: &Store,
     containers: &dyn Containers,
     task: &TaskInstance,
@@ -367,7 +367,7 @@ fn canary_integrity(
 
 /// Stores what the canary run found. A failed run or one with no host leaves the task
 /// reproducible, without canaries, and says so.
-fn apply_canary(task: &mut TaskInstance, found: Result<TaskIntegrity>) {
+pub(super) fn apply_canary(task: &mut TaskInstance, found: Result<TaskIntegrity>) {
     let integrity = match found {
         Ok(found) => found,
         Err(e) => {
@@ -387,7 +387,7 @@ fn apply_canary(task: &mut TaskInstance, found: Result<TaskIntegrity>) {
     task.x_nasiko.integrity = Some(integrity);
 }
 
-fn apply_verdict(task: &mut TaskInstance, verdict: &GateVerdict) {
+pub(super) fn apply_verdict(task: &mut TaskInstance, verdict: &GateVerdict) {
     match verdict {
         GateVerdict::Reproducible(lists) => {
             task.fail_to_pass = lists.fail_to_pass.clone();
