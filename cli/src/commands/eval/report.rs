@@ -565,6 +565,7 @@ mod tests {
             worst_price: None,
             wall_secs: 1,
             original_cost_usd: None,
+            agent_exit: None,
         }
     }
 

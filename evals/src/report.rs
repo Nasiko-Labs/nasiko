@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cost::{PriceQuality, TokenUsage};
-use crate::grade::{FailureClass, Grade};
+use crate::grade::{AgentExit, FailureClass, Grade};
 use crate::instance::Difficulty;
 use crate::screen::level;
 
@@ -25,6 +25,9 @@ pub struct AttemptRecord {
     pub wall_secs: u64,
     /// The original session's cost for the same task, priced by the router.
     pub original_cost_usd: Option<f64>,
+    /// How the agent's run ended; absent in records written before it was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_exit: Option<AgentExit>,
 }
 
 pub use crate::stats::{BOOTSTRAP_ROUNDS, BOOTSTRAP_SEED, Rate};
@@ -355,6 +358,7 @@ mod tests {
             worst_price: Some(PriceQuality::Exact),
             wall_secs: 1,
             original_cost_usd: None,
+            agent_exit: None,
         }
     }
 
@@ -520,5 +524,17 @@ mod tests {
         }"#;
         let r: AttemptRecord = serde_json::from_str(record).expect("old record loads");
         assert!(r.grade.resolved);
+    }
+
+    #[test]
+    fn records_without_agent_exit_load() {
+        let mut r = rec("t1", "flint", true, 0.5);
+        let json = serde_json::to_string(&r).expect("serialises");
+        assert!(!json.contains("agent_exit"), "{json}");
+        let back: AttemptRecord = serde_json::from_str(&json).expect("loads");
+        assert_eq!(back.agent_exit, None);
+        r.agent_exit = Some(AgentExit::StepLimit);
+        let json = serde_json::to_string(&r).expect("serialises");
+        assert!(json.contains("\"agent_exit\":\"step_limit\""), "{json}");
     }
 }
