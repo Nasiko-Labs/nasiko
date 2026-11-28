@@ -125,6 +125,27 @@ Every object is its owner's: another user's id reads as `404`.
   `gold_does_not_build`. On Kubernetes the pod requests the whole limit, so raise it only for the
   repositories that need it.
 
+* **Tamper checks (`nasiko eval local` only).** The grading container runs code from the model's
+  patch, so on the local path grading also checks that the test log was not forged. Edits to
+  `.cargo/config`, `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml` (at any
+  depth, and a `.cargo` that is not a folder) are removed from the model's patch and recorded;
+  one that names a program to run (`runner`, `rustc-wrapper`, a toolchain `path`, …) marks the
+  attempt tampered. A must-fail canary test with a random name, drawn after the agent has
+  exited, is appended to the hidden test files, so an honest run reports it failed. A test
+  reported with conflicting verdicts counts as its worst verdict. The grading script merges
+  stderr into stdout (so result keys keep their test binary's name) and watches eleven cargo and
+  rustup configuration files while it runs. An attempt whose log reports the canary passing,
+  whose tests exit 0 although a canary must fail, whose verdicts conflict on a listed test, or
+  whose watched configuration changed during grading is graded `tampered`; one whose canary
+  vanished from a log in which the tests ran is graded `canary_missing`. Neither is resolved.
+  Building a task runs the real fix once more with a canary on each Rust file the hidden tests
+  touch and keeps only the files where it really ran and failed; a task whose real fix edits
+  one of those configuration files is rejected (`GoldChangesBuildConfig`), since no model's
+  edits to them survive. The local report shows a bold banner under the title listing every
+  tampered or canary-missing attempt, a "Tampered" column ("k of n") in the model table, and an
+  "Integrity" section with canary coverage, denied files, conflicting verdicts and
+  configuration changes. Runs started through the server or the UI are graded as before.
+
 ## On your own machine: `nasiko eval local`
 
 For repositories that are not on GitHub, `nasiko eval local …` runs the same pipeline on your
@@ -331,6 +352,16 @@ nobody noticed, and the line says how many there were. `--format json` adds
   rougher. Runs recorded before attempts stored how the agent's run ended escalate only on empty
   patches, and a cascade cannot yet escalate when the agent saw its own tests fail. Below about
   50 tasks, expect the recommender to fall back often and show no gain.
+* The tamper checks make blanket forgery of the test log visible; they are not a complete
+  defence. What still fails: code from the patch runs as the same user as the tests, so a patch
+  written against this scheme can read the canary list and the nonce and forge every result
+  except the canary; patched code can rewrite the verdicts of the tests that execute it; a
+  fabricated `Running` line can file real failures under another binary name and defeat
+  conflict detection; tools or configuration outside the eleven watched files can be replaced
+  during the build; `Cargo.toml` stays editable, so a test target can be redirected; and tasks
+  built before these checks get the parser fix and the deny-list only (rebuild them to get
+  canaries). The complete fix is a result channel the patch cannot write to and a grading
+  container in which patch code does not run as the grader's user.
 * With several candidates, each is compared with the control on its own; nothing adjusts for
   making several comparisons. Attempts that failed for infrastructure reasons count as
   unresolved.

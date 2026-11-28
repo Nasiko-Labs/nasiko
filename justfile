@@ -74,6 +74,7 @@ clippy:
 test-unit:
     cargo test \
       -p nasiko \
+      -p nasiko-evals \
       -p nasiko-auth \
       -p nasiko-compress \
       -p nasiko-secrets \
