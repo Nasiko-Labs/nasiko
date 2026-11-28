@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use super::super::catalog::{AgentSpec, Support};
 use super::super::launcher;
 use super::super::model::{LlmCall, SessionSnapshot, ToolCall, Turn, subagent_parent};
+use super::super::place;
 
-pub const INSTALL_VERSION: u32 = 8;
+pub const INSTALL_VERSION: u32 = 9;
 pub const SPEC: AgentSpec = AgentSpec {
     id: "opencode",
     display_name: "OpenCode",
@@ -40,6 +41,9 @@ struct HookPayload {
     /// The parent's `task` tool call that spawned this session, when known.
     #[serde(default)]
     tool_call_id: Option<String>,
+    /// The folder the session ran in (OpenCode's `session.directory`).
+    #[serde(default)]
+    directory: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,7 +167,7 @@ pub fn snapshot(raw: &str) -> Result<SessionSnapshot> {
     });
     let messages = normalize_messages(payload.messages)?;
     Ok(SessionSnapshot {
-        place: None,
+        place: payload.directory.as_deref().map(place::from_cwd),
         session_id: payload.session_id,
         title: None,
         turns: turns_from_messages(&messages),
@@ -206,6 +210,7 @@ export default {{
           (response) => ({{
             parent_id: response?.data?.parentID || undefined,
             agent: response?.data?.agent || undefined,
+            directory: response?.data?.directory || undefined,
           }}),
           () => {{
             sessions.delete(sessionID)
@@ -615,6 +620,7 @@ mod tests {
         assert!(body.contains("session.idle"));
         assert!(body.contains("client.session.get({ path: { id: sessionID } })"));
         assert!(body.contains("parent_id: response?.data?.parentID"));
+        assert!(body.contains("directory: response?.data?.directory"));
         assert!(body.contains("process.exited.then"));
         assert_eq!(launcher::version_marker(&body), Some(INSTALL_VERSION));
         assert!(body.contains("Bun.sleep(8000)"));
@@ -674,7 +680,7 @@ const plugin = (await import(pathToFileURL(process.argv[1]).href)).default
 if (typeof plugin?.server !== "function") throw new Error("default export lacks server()")
 const client = { session: {
   messages: async ({ path }) => ({ data: [{ info: { id: path.id } }] }),
-  get: async ({ path }) => ({ data: { id: path.id, parentID: "ses_root" } }),
+  get: async ({ path }) => ({ data: { id: path.id, parentID: "ses_root", directory: "/tmp/repo" } }),
 } }
 const hooks = await plugin.server({ client })
 await hooks.event({ event: { type: "message.updated", properties: { sessionID: "ignored" } } })
@@ -699,6 +705,7 @@ console.log(JSON.stringify({ id: plugin.id, spawned }))
         let payload: Value = serde_json::from_str(spawned[0]["stdin"].as_str().unwrap()).unwrap();
         assert_eq!(payload["session_id"], "ses_1");
         assert_eq!(payload["parent_id"], "ses_root");
+        assert_eq!(payload["directory"], "/tmp/repo");
         assert_eq!(payload["messages"][0]["info"]["id"], "ses_1");
     }
 
@@ -716,6 +723,17 @@ console.log(JSON.stringify({ id: plugin.id, spawned }))
         assert_eq!(snapshot.turns[0].response.as_deref(), Some("Done"));
         assert_eq!(snapshot.turns[0].calls[0].output_tokens, 5);
         assert_eq!(snapshot.turns[0].tool_calls[0].id, "call-1");
+    }
+
+    #[test]
+    fn the_session_directory_becomes_its_place() {
+        let payload = r#"{"session_id":"s","directory":"/tmp/repo","messages":[
+          {"info":{"id":"u","role":"user","time":{"created":1000}},"parts":[{"type":"text","text":"Do it"}]},
+          {"info":{"id":"a","role":"assistant","parentID":"u","finish":"stop","time":{"created":1100,"completed":1200},"tokens":{"output":1}},"parts":[{"type":"text","text":"Done"}]}
+        ]}"#;
+        let snapshot = snapshot(payload).unwrap();
+        let place = snapshot.place.expect("the directory gives a place");
+        assert_eq!(place.cwd.as_deref(), Some("/tmp/repo"));
     }
 
     #[test]
