@@ -145,14 +145,21 @@ pub fn rust_channel(text: &str) -> Option<String> {
 /// The `go` directive of a `go.mod` as `major.minor`, at least 1.21 (older images lack the
 /// module toolchain behaviour the harness relies on).
 pub fn go_version(go_mod: &str) -> Option<String> {
-    let v = go_mod
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("go ").map(str::trim))?
-        .split_whitespace()
-        .next()?;
+    // The directive's first token is exactly `go`; any whitespace may follow it.
+    let v = go_mod.lines().find_map(|l| {
+        let mut tokens = l.split_whitespace();
+        (tokens.next() == Some("go")).then(|| tokens.next()).flatten()
+    })?;
     let mut parts = v.split('.');
-    let major = parts.next()?;
-    let minor: u32 = parts.next()?.parse().ok()?;
+    let major: u32 = parts.next()?.parse().ok()?;
+    // Pre-release suffixes (`22rc1`) are dropped; a bare major (`go 1`) means minor 0.
+    let minor_digits: String = parts
+        .next()
+        .unwrap_or("0")
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let minor: u32 = minor_digits.parse().ok()?;
     Some(format!("{major}.{}", minor.max(21)))
 }
 
@@ -487,6 +494,23 @@ mod tests {
             Some("1.23")
         );
         assert_eq!(go_version("module x\n"), None);
+    }
+
+    #[test]
+    fn go_version_handles_prereleases_major_only_tabs_and_comments() {
+        let cases = [
+            ("module x\ngo 1.22rc1\n", Some("1.22")),
+            ("module x\ngo 1.23beta2\n", Some("1.23")),
+            ("module x\ngo 1\n", Some("1.21")),
+            ("module x\ngo\t1.24 // min\n", Some("1.24")),
+            ("module x\ngo 1.22.3\n", Some("1.22")),
+            ("module x\ngo 1.13\n", Some("1.21")),
+            ("module x\ntoolchain go1.23.4\n", None),
+            ("module x\n// go 1.30\n", None),
+        ];
+        for (go_mod, expected) in cases {
+            assert_eq!(go_version(go_mod).as_deref(), expected, "{go_mod:?}");
+        }
     }
 
     #[test]
