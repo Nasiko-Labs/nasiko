@@ -26,6 +26,7 @@ export const copy = {
     home: 'Home',
     chat: 'Chat',
     agents: 'Agents',
+    marketplace: 'Marketplace',
     router: 'LLM router',
     mcp: 'MCP servers',
     workflows: 'Workflows',
@@ -33,9 +34,14 @@ export const copy = {
     flows: 'Flows',
     tokenops: 'TokenOps',
     monitor: 'Monitor',
+    billing: 'Billing',
     optimise: 'Optimize',
     harnesses: 'Coding harnesses',
     settings: 'Settings',
+  },
+  marketplace: {
+    title: 'Marketplace',
+    description: 'Import an agent package from a registry allowed by this server.',
   },
   routeError: {
     title: "This page couldn't load",

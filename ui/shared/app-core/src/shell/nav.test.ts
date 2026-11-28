@@ -18,15 +18,17 @@ describe('nav items', () => {
     const now = NAV_ITEMS.map(({ to, label, shared }) => ({ to, label, shared }))
     for (const old of OLD_NAV) expect(now).toContainEqual(old)
     // Added since: Home (plans/feat-overview.md §3, renamed by plans/feat-agent-centric.md PR3), Workflows (plans/feat-workflows.md §1), the LLM router
-    // (plans/feat-llm-router.md §4), MCP servers (plans/feat-mcp.md §1), Flows (plans/feat-flows.md F1) and Optimization
+    // (plans/feat-llm-router.md §4), Marketplace, MCP servers (plans/feat-mcp.md §1), Flows (plans/feat-flows.md F1) and Optimization
     // (plans/feat-optimization-page.md P7). Deploy and Builds are Agents' sub-pages. The workspace's Settings is the
     // Organization group's item; the account's own settings (/account) open from the account menu. Budgets are
     // Enterprise only (docs/requirements/budgets.md), so the item is an EE nav patch, not a core item.
     expect(now.filter((n) => !OLD_NAV.some((o) => o.to === n.to))).toEqual([
       { to: '/', label: 'Home', shared: false },
+      { to: '/marketplace', label: 'Marketplace', shared: false },
       { to: '/workflows', label: 'Workflows', shared: false },
       { to: '/flows', label: 'Flows', shared: false },
       { to: '/evals', label: 'Evals', shared: false },
+      { to: '/billing', label: 'Billing', shared: false },
       { to: '/optimization', label: 'Optimize', shared: true },
       { to: '/router', label: 'LLM router', shared: false },
       { to: '/mcp', label: 'MCP servers', shared: false },
@@ -50,12 +52,14 @@ describe('nav items', () => {
       'Home',
       'Chat',
       'Agents',
+      'Marketplace',
       'Coding harnesses',
       'Workflows',
       'Sessions',
       'Flows',
       'Evals',
       'Monitor',
+      'Billing',
       'Optimize',
       'LLM router',
       'MCP servers',
