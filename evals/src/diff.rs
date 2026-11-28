@@ -124,12 +124,7 @@ impl TestPathRules {
 
     /// Default test-path rules for a Rust workspace.
     pub fn rust_default() -> Self {
-        Self::from_globs(&[
-            "**/tests/**".to_string(),
-            "**/*_test.rs".to_string(),
-            "**/*_tests.rs".to_string(),
-            "**/tests.rs".to_string(),
-        ])
+        crate::spec::Language::Rust.test_path_rules()
     }
 
     pub fn is_test(&self, path: &str) -> bool {

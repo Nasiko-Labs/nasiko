@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum LogParserKind {
     Cargo,
+    Pytest,
 }
 
 impl LogParserKind {
@@ -17,6 +18,7 @@ impl LogParserKind {
     pub fn swebench_name(self) -> &'static str {
         match self {
             LogParserKind::Cargo => "parse_log_cargo",
+            LogParserKind::Pytest => "parse_log_pytest",
         }
     }
 }
@@ -36,6 +38,11 @@ pub type TestResults = BTreeMap<String, TestStatus>;
 pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
     match kind {
         LogParserKind::Cargo => parse_cargo(output),
+        // pytest's report is read by a parser of its own, added with the rest of Python's test
+        // handling (docs/plans/python-support.md, step 3). Until then nothing reads as passed,
+        // so the gate rejects every Python task (`NoFailToPass`) instead of accepting one whose
+        // results it cannot read.
+        LogParserKind::Pytest => TestResults::new(),
     }
 }
 
@@ -120,5 +127,12 @@ test src/lib.rs - compress (line 10) ... ok
             Some(&TestStatus::Passed)
         );
         assert_eq!(r.len(), 5);
+    }
+
+    #[test]
+    fn pytest_output_reads_as_nothing_passed_until_its_parser_lands() {
+        let out = "PASSED tests/test_a.py::test_x\n";
+        assert!(parse(LogParserKind::Pytest, out).is_empty());
+        assert_eq!(LogParserKind::Pytest.swebench_name(), "parse_log_pytest");
     }
 }
