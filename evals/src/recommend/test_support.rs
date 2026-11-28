@@ -94,6 +94,7 @@ pub(crate) fn attempt(
             p2p_passed: 0,
             p2p_total: 0,
             failure,
+            integrity: Default::default(),
         },
         usage: None,
         cost_usd: cost,

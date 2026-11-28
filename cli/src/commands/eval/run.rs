@@ -816,6 +816,7 @@ impl ModelRun<'_> {
             patch_is_empty: model_patch.trim().is_empty(),
             script_exit,
             results: &results,
+            integrity: Default::default(),
         });
         let mut phases: Vec<PhaseRecord> = plan.map(|p| p.record).into_iter().collect();
         phases.push(self.phase_record(exit, outcome.wall.as_secs()));
@@ -844,6 +845,7 @@ impl ModelRun<'_> {
             patch_is_empty: true,
             script_exit: Some(0),
             results: &testlog::TestResults::new(),
+            integrity: Default::default(),
         });
         let setup = AttemptSetup {
             phases: vec![plan.record.clone()],
@@ -1449,6 +1451,7 @@ mod tests {
             patch_is_empty: true,
             script_exit: Some(0),
             results: &testlog::TestResults::new(),
+            integrity: Default::default(),
         });
         assert!(!file.record.grade.resolved);
         assert_eq!(file.record.grade.failure, expected.failure);

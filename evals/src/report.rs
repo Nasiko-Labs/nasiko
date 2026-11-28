@@ -418,6 +418,8 @@ fn failure_name(f: FailureClass) -> &'static str {
         FailureClass::BuildFailed => "build_failed",
         FailureClass::Regression => "regression",
         FailureClass::TestsFailed => "tests_failed",
+        FailureClass::Tampered => "tampered",
+        FailureClass::CanaryMissing => "canary_missing",
     }
 }
 
@@ -472,6 +474,7 @@ mod tests {
                 p2p_passed: 0,
                 p2p_total: 0,
                 failure: (!resolved).then_some(FailureClass::TestsFailed),
+                integrity: Default::default(),
             },
             usage: None,
             cost_usd: Some(cost),

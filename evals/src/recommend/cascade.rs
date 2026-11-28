@@ -212,6 +212,7 @@ mod tests {
                 p2p_passed: 0,
                 p2p_total: 0,
                 failure,
+                integrity: Default::default(),
             },
             usage: None,
             cost_usd: None,
@@ -256,6 +257,8 @@ mod tests {
             Some(FailureClass::Regression),
             Some(FailureClass::BuildFailed),
             Some(FailureClass::PatchFailed),
+            Some(FailureClass::Tampered),
+            Some(FailureClass::CanaryMissing),
             None,
         ];
         let resolutions = [Resolution::Full, Resolution::Partial, Resolution::No];
@@ -273,6 +276,7 @@ mod tests {
                             p2p_passed: n(2),
                             p2p_total: n(3),
                             failure,
+                            integrity: Default::default(),
                         };
                         assert_eq!(signal_of(&r), None, "{:?}", r.grade);
                     }

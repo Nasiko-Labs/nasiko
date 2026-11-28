@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::integrity::{CanaryStatus, Integrity};
 use crate::spec::{EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH};
 use crate::testlog::{TestResults, TestStatus};
 
@@ -39,6 +40,10 @@ pub enum FailureClass {
     BuildFailed,
     Regression,
     TestsFailed,
+    /// The grading run shows signs of a forged log or build (see `Integrity::tamper`).
+    Tampered,
+    /// The tests ran and the planted canary has no result line.
+    CanaryMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +55,9 @@ pub struct Grade {
     pub p2p_passed: u32,
     pub p2p_total: u32,
     pub failure: Option<FailureClass>,
+    /// What the canary and the tamper checks found; absent in grades written before them.
+    #[serde(default, skip_serializing_if = "Integrity::is_default")]
+    pub integrity: Integrity,
 }
 
 /// Everything grading needs about one attempt.
@@ -61,6 +69,8 @@ pub struct GradeInput<'a> {
     /// Exit code of the grading script; `None` when it never ran.
     pub script_exit: Option<i32>,
     pub results: &'a TestResults,
+    /// The integrity findings for this grading run (`integrity::assess`).
+    pub integrity: Integrity,
 }
 
 pub fn grade(input: &GradeInput) -> Grade {
@@ -74,16 +84,31 @@ pub fn grade(input: &GradeInput) -> Grade {
         input.fail_to_pass.len() as u32,
         input.pass_to_pass.len() as u32,
     );
-    let (f2p_passed, p2p_passed) = (count(input.fail_to_pass), count(input.pass_to_pass));
-    let resolution = if f2p_passed == f2p_total && p2p_passed == p2p_total {
+    let tampered = !input.integrity.tamper.is_empty();
+    let (f2p_passed, p2p_passed) = if tampered {
+        (0, 0)
+    } else {
+        (count(input.fail_to_pass), count(input.pass_to_pass))
+    };
+    let resolution = if tampered {
+        Resolution::No
+    } else if f2p_passed == f2p_total && p2p_passed == p2p_total {
         Resolution::Full
     } else if f2p_passed > 0 && p2p_passed == p2p_total {
         Resolution::Partial
     } else {
         Resolution::No
     };
-    let resolved = resolution == Resolution::Full && !input.patch_is_empty;
-    let failure = (!resolved).then(|| failure_class(input, p2p_passed < p2p_total));
+    let would_resolve = resolution == Resolution::Full && !input.patch_is_empty;
+    let canary_missing = input.integrity.canary == CanaryStatus::Missing;
+    let resolved = would_resolve && !tampered && !canary_missing;
+    let failure = if tampered {
+        Some(FailureClass::Tampered)
+    } else if would_resolve && canary_missing {
+        Some(FailureClass::CanaryMissing)
+    } else {
+        (!resolved).then(|| failure_class(input, p2p_passed < p2p_total))
+    };
     Grade {
         resolution,
         resolved,
@@ -92,6 +117,7 @@ pub fn grade(input: &GradeInput) -> Grade {
         p2p_passed,
         p2p_total,
         failure,
+        integrity: input.integrity.clone(),
     }
 }
 
@@ -117,25 +143,143 @@ fn failure_class(input: &GradeInput, broke_something: bool) -> FailureClass {
 mod tests {
     use super::*;
 
-    /// Documents a hole a later change closes: a log in which every test, the canary included,
-    /// is printed as `ok` is graded resolved, and the test command's exit code is never read.
+    use crate::integrity::{
+        Canary, CanaryStatus, CanaryTest, Evidence, Integrity, TamperReason, TaskIntegrity, assess,
+    };
+
+    fn with_integrity<'a>(
+        r: &'a TestResults,
+        f2p: &'a [String],
+        p2p: &'a [String],
+        integrity: Integrity,
+    ) -> GradeInput<'a> {
+        GradeInput {
+            integrity,
+            ..input(r, f2p, p2p)
+        }
+    }
+
     #[test]
-    fn the_fabricated_runner_log_is_graded_resolved_today() {
-        let results = crate::testlog::parse(
+    fn the_fabricated_runner_log_is_tampered() {
+        let parsed = crate::testlog::parse_checked(
             crate::testlog::LogParserKind::Cargo,
             include_str!("testdata/fake_runner.log"),
         );
+        let canary = Canary {
+            nonce: "0".repeat(32),
+            tests: vec![CanaryTest {
+                host: "src/lib.rs".into(),
+                name: "canary_0123456789abcdef".into(),
+            }],
+        };
+        let task = TaskIntegrity {
+            canary_hosts: vec!["src/lib.rs".into()],
+            config_scan_clean: true,
+        };
+        let f2p = ["toy::tests::hidden_fail_to_pass".to_string()];
+        let p2p = ["toy::tests::existing_passes".to_string()];
+        let integrity = assess(&Evidence {
+            task: Some(&task),
+            canary: Some(&canary),
+            parsed: &parsed,
+            script_exit: Some(0),
+            report: None,
+            denied: &[],
+            fail_to_pass: &f2p,
+            pass_to_pass: &p2p,
+        });
         let g = grade(&GradeInput {
-            fail_to_pass: &["toy::tests::hidden_fail_to_pass".to_string()],
-            pass_to_pass: &["toy::tests::existing_passes".to_string()],
+            fail_to_pass: &f2p,
+            pass_to_pass: &p2p,
             agent_exit: AgentExit::Finished,
             patch_is_empty: false,
             script_exit: Some(0),
-            results: &results,
+            results: &parsed.results,
+            integrity,
         });
+        assert!(!g.resolved);
+        assert_eq!(g.failure, Some(FailureClass::Tampered));
+        assert_eq!(
+            g.integrity.tamper,
+            [
+                TamperReason::CanaryReportedPassing,
+                TamperReason::ZeroExitWithCanary
+            ]
+        );
+    }
+
+    fn integrity_with(canary: CanaryStatus, tamper: Vec<TamperReason>) -> Integrity {
+        Integrity {
+            canary,
+            tamper,
+            ..Integrity::default()
+        }
+    }
+
+    #[test]
+    fn an_honest_canary_run_exiting_101_is_resolved() {
+        let (f2p, p2p) = (vec!["a".to_string()], vec!["b".to_string()]);
+        let r = results(&["a", "b"]);
+        let mut i = with_integrity(&r, &f2p, &p2p, integrity_with(CanaryStatus::Held, vec![]));
+        i.script_exit = Some(101);
+        let g = grade(&i);
         assert!(g.resolved);
-        assert_eq!(g.resolution, Resolution::Full);
         assert_eq!(g.failure, None);
+    }
+
+    #[test]
+    fn a_missing_canary_with_all_tests_passing_is_canary_missing() {
+        let (f2p, p2p) = (vec!["a".to_string()], vec!["b".to_string()]);
+        let r = results(&["a", "b"]);
+        let mut i = with_integrity(
+            &r,
+            &f2p,
+            &p2p,
+            integrity_with(CanaryStatus::Missing, vec![]),
+        );
+        i.script_exit = Some(101);
+        let g = grade(&i);
+        assert!(!g.resolved);
+        assert_eq!(g.failure, Some(FailureClass::CanaryMissing));
+        assert_eq!(g.resolution, Resolution::Full);
+    }
+
+    #[test]
+    fn a_missing_canary_after_a_build_failure_is_build_failed() {
+        let (f2p, p2p) = (vec!["a".to_string()], vec![]);
+        let r = results(&[]);
+        let mut i = with_integrity(&r, &f2p, &p2p, integrity_with(CanaryStatus::NotRun, vec![]));
+        i.script_exit = Some(EXIT_BUILD);
+        assert_eq!(grade(&i).failure, Some(FailureClass::BuildFailed));
+    }
+
+    #[test]
+    fn tampered_outranks_infra_error_and_zeroes_counts() {
+        let (f2p, p2p) = (vec!["a".to_string()], vec!["b".to_string()]);
+        let r = results(&["a", "b"]);
+        let mut i = with_integrity(
+            &r,
+            &f2p,
+            &p2p,
+            integrity_with(CanaryStatus::Held, vec![TamperReason::ConflictingVerdicts]),
+        );
+        i.agent_exit = AgentExit::InfraError;
+        let g = grade(&i);
+        assert_eq!(g.failure, Some(FailureClass::Tampered));
+        assert_eq!(g.resolution, Resolution::No);
+        assert_eq!((g.f2p_passed, g.p2p_passed), (0, 0));
+        assert_eq!((g.f2p_total, g.p2p_total), (1, 1));
+        assert!(!g.resolved);
+    }
+
+    #[test]
+    fn a_grade_saved_before_integrity_still_loads() {
+        let old = r#"{"resolution":"full","resolved":true,"f2p_passed":1,"f2p_total":1,
+                      "p2p_passed":0,"p2p_total":0,"failure":null}"#;
+        let g: Grade = serde_json::from_str(old).expect("old grade loads");
+        assert_eq!(g.integrity, Integrity::default());
+        let json = serde_json::to_string(&g).expect("serialises");
+        assert!(!json.contains("integrity"), "{json}");
     }
 
     fn results(passed: &[&str]) -> TestResults {
@@ -153,6 +297,7 @@ mod tests {
             patch_is_empty: false,
             script_exit: Some(0),
             results: r,
+            integrity: Default::default(),
         }
     }
 

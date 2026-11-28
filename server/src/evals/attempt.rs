@@ -224,6 +224,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         patch_is_empty: model_patch.trim().is_empty(),
         script_exit,
         results: &results,
+        integrity: Default::default(),
     });
     let record = AttemptRecord {
         instance_id: task.instance_id.clone(),
@@ -398,6 +399,7 @@ fn failed_record(models: &[RunModel], attempt: &AttemptRow) -> AttemptRecord {
             p2p_passed: 0,
             p2p_total: task.pass_to_pass.len() as u32,
             failure: Some(FailureClass::InfraError),
+            integrity: Default::default(),
         },
         usage: None,
         cost_usd: None,
@@ -481,6 +483,7 @@ mod tests {
             p2p_passed: p2p.0,
             p2p_total: p2p.1,
             failure: None,
+            integrity: Default::default(),
         }
     }
 
