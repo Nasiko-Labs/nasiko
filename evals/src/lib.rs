@@ -24,6 +24,7 @@ pub mod report;
 pub mod rust_tests;
 pub mod screen;
 pub mod session;
+pub mod setup;
 pub mod spec;
 pub mod stats;
 pub mod testlog;
