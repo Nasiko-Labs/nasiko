@@ -75,6 +75,19 @@ impl RouterClient {
         })
     }
 
+    /// A client for a fake server in tests.
+    #[cfg(test)]
+    pub fn for_tests(cluster_url: &str) -> Self {
+        Self {
+            cluster_url: cluster_url.trim_end_matches('/').to_string(),
+            api: Client::from_cluster_entry(&crate::config::ClusterEntry {
+                url: cluster_url.to_string(),
+                username: None,
+                token: Some("test-token".into()),
+            }),
+        }
+    }
+
     /// `<cluster>/v1`, the router's OpenAI-compatible base URL.
     pub fn router_base(&self) -> String {
         format!("{}/v1", self.cluster_url)

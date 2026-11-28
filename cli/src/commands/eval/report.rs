@@ -789,6 +789,7 @@ mod tests {
             opencode_version: "1.19.5".into(),
             started_at: chrono::Utc::now(),
             finished_at: None,
+            entries: Vec::new(),
         }
     }
 

@@ -183,6 +183,7 @@ pub(crate) mod testkit {
             opencode_version: "1.19.5".into(),
             started_at: started,
             finished_at: spec.finished.then_some(started + Duration::hours(1)),
+            entries: Vec::new(),
         };
         let dir = store.layout().run_dir(spec.id);
         store

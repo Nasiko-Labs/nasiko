@@ -18,7 +18,7 @@ use nasiko_evals::diff::FileDiff;
 use nasiko_evals::grade::{self, AgentExit, Grade, GradeInput};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::prompt::{self, ChatPrompt};
-use nasiko_evals::report::AttemptRecord;
+use nasiko_evals::report::{AttemptRecord, AttemptSetup, PhaseRecord};
 use nasiko_evals::spec::EnvSpec;
 use nasiko_evals::{TaskInstance, TestPathRules, agent, cost, diff, harvest, setup, testlog};
 use serde::{Deserialize, Serialize};
@@ -29,9 +29,9 @@ use super::dataset;
 use super::gateway::{self, GatewayAttempt, GatewayPlan};
 use super::git::Repo;
 use super::images::opencode_version;
-use super::llm::LlmClient;
+use super::llm::{self, LlmClient};
 use super::router::RouterClient;
-use super::store::{EvalConfig, Store};
+use super::store::{EvalConfig, ModelEntry, Store};
 
 /// Inputs of `nasiko eval run`.
 pub struct RunArgs {
@@ -68,6 +68,31 @@ pub struct RunInfo {
     pub opencode_version: String,
     pub started_at: chrono::DateTime<Utc>,
     pub finished_at: Option<chrono::DateTime<Utc>>,
+    /// Each entry's setup and what the router sent for it; absent in older runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<EntryInfo>,
+}
+
+/// One entry of a run: its label, its folder-safe slug, the spec it came from, its phases.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntryInfo {
+    pub label: String,
+    pub slug: String,
+    pub spec: String,
+    pub phases: Vec<PhaseInfo>,
+}
+
+/// One phase of an entry: the model, its parameters, and the router's echo of what it sent
+/// for them on the preflight call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseInfo {
+    pub phase: setup::Phase,
+    pub model: String,
+    pub provider: String,
+    pub model_id: String,
+    pub params: setup::Params,
+    #[serde(default)]
+    pub params_sent: Option<serde_json::Value>,
 }
 
 /// Router tokens last 10 minutes; refresh well before.
@@ -81,22 +106,14 @@ pub fn run(
 ) -> Result<RunInfo> {
     let config = store.config()?;
     let (manifest, tasks) = dataset::load(store, &args.dataset)?;
-    let mut models: Vec<String> = config.control.iter().cloned().collect();
-    for m in &args.models {
-        if !models.contains(m) {
-            models.push(m.clone());
-        }
+    let entries = resolve_entries(&config, &args.models)?;
+    if let Some(e) = entries
+        .iter()
+        .find(|e| matches!(e.setup, setup::Setup::Planned { .. }))
+    {
+        bail!("{}: planned setups cannot run yet", e.label);
     }
-    if models.is_empty() {
-        bail!("name at least one model with --model (short names from config.json)");
-    }
-    for m in &models {
-        config
-            .models
-            .get(m)
-            .with_context(|| format!("model {m:?} is not under \"models\" in config.json"))?;
-    }
-    let builders_tested = builders_among(store, &tasks, &config, &models)?;
+    let builders_tested = builders_among(store, &tasks, &config, &entries)?;
     if !builders_tested.is_empty() && args.builders == BuilderPolicy::Refuse {
         bail!(
             "{builders_tested:?} also rewrote or screened this dataset; build the dataset with a stronger model (\"rewriter\" and \"reviewers\" in config.json, then `rewrite`, `screen`, `freeze` again), or pass --allow-builder to run it as a marked reference"
@@ -107,27 +124,41 @@ pub fn run(
         Utc::now().format("%Y%m%dT%H%M%S"),
         &uuid::Uuid::new_v4().simple().to_string()[..6]
     );
+    let attempts = args.attempts.max(1);
+    check_tags(&run_id, &entries, &tasks, attempts)?;
     let mut info = RunInfo {
         run_id: run_id.clone(),
         dataset: manifest.name.clone(),
         dataset_version: manifest.version,
-        models: models.clone(),
-        control: config.control.clone(),
+        models: entries.iter().map(|e| e.label.clone()).collect(),
+        control: config
+            .control
+            .as_ref()
+            .and_then(|_| entries.first())
+            .map(|e| e.label.clone()),
         builders_tested,
-        attempts: args.attempts.max(1),
+        attempts,
         prompt_version: prompt::PROMPT_VERSION.to_string(),
         opencode_version: opencode_version().to_string(),
         started_at: Utc::now(),
         finished_at: None,
+        entries: entries
+            .iter()
+            .map(|e| entry_info(&config, e))
+            .collect::<Result<_>>()?,
     };
     let run_dir = store.layout().run_dir(&run_id);
     store.save_json(&run_dir.join("run.json"), &info)?;
     let agent_id = router.ensure_eval_agent()?;
     let network = format!("nasiko-eval-{}", sanitize(&run_id));
     containers.ensure_internal_network(&network, &run_id)?;
-    for short in &models {
+    for (i, entry) in entries.iter().enumerate() {
+        let setup::Setup::Single(phase) = &entry.setup else {
+            bail!("{}: planned setups cannot run yet", entry.label);
+        };
         eprintln!(
-            "model {short}: {} tasks × {} attempts",
+            "{}: {} tasks × {} attempts",
+            entry.label,
             tasks.len(),
             info.attempts
         );
@@ -139,10 +170,15 @@ pub fn run(
             run_id: &run_id,
             run_dir: &run_dir,
             agent_id: &agent_id,
-            short,
+            entry,
+            phase,
+            params_sent: None,
             network: &network,
         };
-        ctx.run_model(
+        let params_sent = ctx.prepare()?;
+        info.entries[i].phases[0].params_sent = params_sent.clone();
+        store.save_json(&run_dir.join("run.json"), &info)?;
+        ModelRun { params_sent, ..ctx }.run_model(
             &tasks,
             info.attempts,
             args.workers.unwrap_or(config.workers).max(1),
@@ -194,14 +230,85 @@ pub fn resolve_entries(config: &EvalConfig, wanted: &[String]) -> Result<Vec<set
     Ok(entries)
 }
 
+/// Every router tag the run will use, checked before the first model call.
+fn check_tags(
+    run_id: &str,
+    entries: &[setup::Entry],
+    tasks: &[TaskInstance],
+    attempts: u32,
+) -> Result<()> {
+    for entry in entries {
+        let phases = phases_of(&entry.setup);
+        for (phase, _) in &phases {
+            setup::preflight_tag(run_id, &entry.slug, *phase)?;
+        }
+        for task in tasks {
+            for n in 1..=attempts {
+                let tag = setup::attempt_tag(run_id, &entry.slug, &task.instance_id, n)?;
+                if phases.len() > 1 {
+                    for (phase, _) in &phases {
+                        setup::phase_tag(&tag, *phase)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A setup's phases in run order.
+fn phases_of(setup: &setup::Setup) -> Vec<(setup::Phase, &setup::PhaseSetup)> {
+    match setup {
+        setup::Setup::Single(build) => vec![(setup::Phase::Build, build)],
+        setup::Setup::Planned { plan, build } => {
+            vec![(setup::Phase::Plan, plan), (setup::Phase::Build, build)]
+        }
+    }
+}
+
+/// An entry as `run.json` records it, before any phase has been sent.
+fn entry_info(config: &EvalConfig, entry: &setup::Entry) -> Result<EntryInfo> {
+    let phases = phases_of(&entry.setup)
+        .into_iter()
+        .map(|(phase, p)| {
+            let model = model_entry(config, &p.model)?;
+            Ok(PhaseInfo {
+                phase,
+                model: p.model.clone(),
+                provider: model.provider.clone(),
+                model_id: model.model.clone(),
+                params: p.params.clone(),
+                params_sent: None,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(EntryInfo {
+        label: entry.label.clone(),
+        slug: entry.slug.clone(),
+        spec: config
+            .setups
+            .get(&entry.label)
+            .cloned()
+            .unwrap_or_else(|| entry.label.clone()),
+        phases,
+    })
+}
+
+fn model_entry<'a>(config: &'a EvalConfig, short: &str) -> Result<&'a ModelEntry> {
+    config
+        .models
+        .get(short)
+        .with_context(|| format!("model {short:?} is not under \"models\" in config.json"))
+}
+
 /// The dataset must be built by stronger models than the ones tested: a model that rewrote a
-/// task's request or screened it would be scored on tasks it shaped itself. Returns the tested
-/// models that did.
+/// task's request or screened it would be scored on tasks it shaped itself. Returns the labels
+/// of the entries that use such a model.
 fn builders_among(
     store: &Store,
     tasks: &[TaskInstance],
     config: &EvalConfig,
-    models: &[String],
+    entries: &[setup::Entry],
 ) -> Result<Vec<String>> {
     let mut builders: Vec<String> = config.reviewers.clone();
     builders.extend(config.rewriter.clone());
@@ -213,10 +320,14 @@ fn builders_among(
                 .map(|r| r.reviewer),
         );
     }
-    Ok(models
+    Ok(entries
         .iter()
-        .filter(|m| builders.contains(m))
-        .cloned()
+        .filter(|e| {
+            phases_of(&e.setup)
+                .iter()
+                .any(|(_, p)| builders.contains(&p.model))
+        })
+        .map(|e| e.label.clone())
         .collect())
 }
 
@@ -229,7 +340,11 @@ struct ModelRun<'a> {
     run_id: &'a str,
     run_dir: &'a Path,
     agent_id: &'a str,
-    short: &'a str,
+    entry: &'a setup::Entry,
+    /// The phase this batch runs: its model short name and parameters.
+    phase: &'a setup::PhaseSetup,
+    /// The router's echo of the parameters, from the preflight call.
+    params_sent: Option<serde_json::Value>,
     network: &'a str,
 }
 
@@ -243,10 +358,16 @@ struct AttemptKey {
 }
 
 impl ModelRun<'_> {
+    /// Pins the phase's model and runs the preflight; returns what the router sent for the
+    /// phase's parameters.
+    fn prepare(&self) -> Result<Option<serde_json::Value>> {
+        let model = model_entry(self.config, &self.phase.model)?;
+        self.router
+            .pin_model(self.agent_id, &self.phase.model, model)?;
+        self.preflight()
+    }
+
     fn run_model(&self, tasks: &[TaskInstance], attempts: u32, workers: u32) -> Result<()> {
-        let entry = &self.config.models[self.short];
-        self.router.pin_model(self.agent_id, self.short, entry)?;
-        self.preflight()?;
         let keys: Vec<AttemptKey> = tasks
             .iter()
             .flat_map(|t| (1..=attempts).map(move |a| (t, a)))
@@ -256,13 +377,15 @@ impl ModelRun<'_> {
                     .join("attempt.json")
                     .exists()
             })
-            .map(|(t, a)| AttemptKey {
-                task: t.clone(),
-                attempt: a,
-                secret: uuid::Uuid::new_v4().simple().to_string(),
-                tag: format!("{}:{}:{}:{a}", self.run_id, self.short, t.instance_id),
+            .map(|(t, a)| {
+                Ok(AttemptKey {
+                    task: t.clone(),
+                    attempt: a,
+                    secret: uuid::Uuid::new_v4().simple().to_string(),
+                    tag: setup::attempt_tag(self.run_id, &self.entry.slug, &t.instance_id, a)?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         if keys.is_empty() {
             return Ok(());
         }
@@ -277,12 +400,12 @@ impl ModelRun<'_> {
                     .map(|k| GatewayAttempt {
                         secret: k.secret.clone(),
                         tag: k.tag.clone(),
-                        params: None,
+                        params: self.phase.params.header_json(),
                     })
                     .collect(),
                 container: format!("nasiko-eval-gw-{}", sanitize(self.run_id)),
                 networks: vec![self.network.to_string()],
-                config_dir: self.run_dir.join("gateway").join(self.short),
+                config_dir: self.run_dir.join("gateway").join(&self.entry.slug),
                 label: self.run_id.to_string(),
             },
             &self.router.mint_token(self.agent_id)?.token,
@@ -332,28 +455,35 @@ impl ModelRun<'_> {
         Ok(())
     }
 
-    /// One tiny tagged call; it must come back from the router's usage with a real price.
-    fn preflight(&self) -> Result<()> {
-        let entry = &self.config.models[self.short];
-        let llm = LlmClient::pinned(self.router, self.short, entry)?;
-        let tag = format!("{}:preflight:{}", self.run_id, self.short);
-        llm.complete(
-            &ChatPrompt {
-                system: "Answer with one word.".into(),
-                user: "Say ok.".into(),
-            },
-            &tag,
-        )
-        .context("preflight call through the router failed")?;
+    /// One tiny tagged call with the phase's parameters; the router must echo that it applied
+    /// them, and the call must come back from the router's usage with a real price.
+    fn preflight(&self) -> Result<Option<serde_json::Value>> {
+        let entry = model_entry(self.config, &self.phase.model)?;
+        let params = self.phase.params.header_json();
+        let llm =
+            LlmClient::pinned(self.router, &self.phase.model, entry)?.with_params(params.clone());
+        let tag = setup::preflight_tag(self.run_id, &self.entry.slug, setup::Phase::Build)?;
+        let reply = llm
+            .call(
+                &ChatPrompt {
+                    system: "Answer with one word.".into(),
+                    user: "Say ok.".into(),
+                },
+                &tag,
+            )
+            .context("preflight call through the router failed")?;
+        let sent = llm::check_echo(params.as_deref(), &reply)
+            .with_context(|| format!("{}: preflight", self.entry.label))?;
         // The router writes usage asynchronously; give it a moment.
         for _ in 0..10 {
             if let Some(u) = self.router.run_usage(self.run_id)?.get(&tag) {
-                return cost::check_priced(u).with_context(|| {
+                cost::check_priced(u).with_context(|| {
                     format!(
                         "the router has no price for {}; add one before running (see oss/docs/EVALS.md)",
                         entry.model
                     )
-                });
+                })?;
+                return Ok(sent);
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -362,11 +492,33 @@ impl ModelRun<'_> {
         )
     }
 
+    /// This batch's phase as an attempt records it; costs are attached after the run.
+    fn phase_record(&self, exit: AgentExit, wall_secs: u64) -> PhaseRecord {
+        PhaseRecord {
+            phase: setup::Phase::Build,
+            model: self.phase.model.clone(),
+            model_id: self
+                .config
+                .models
+                .get(&self.phase.model)
+                .map(|m| m.model.clone())
+                .unwrap_or_default(),
+            params: self.phase.params.clone(),
+            params_sent: self.params_sent.clone(),
+            exit: Some(exit),
+            wall_secs,
+            calls: 0,
+            usage: None,
+            cost_usd: None,
+            served_by: Vec::new(),
+        }
+    }
+
     fn attempt_dir(&self, instance_id: &str, attempt: u32) -> PathBuf {
         self.run_dir
             .join("attempts")
             .join(instance_id)
-            .join(self.short)
+            .join(&self.entry.slug)
             .join(attempt.to_string())
     }
 
@@ -488,7 +640,7 @@ impl ModelRun<'_> {
         });
         let record = AttemptRecord {
             instance_id: task.instance_id.clone(),
-            model: self.short.to_string(),
+            model: self.entry.label.clone(),
             attempt: key.attempt,
             difficulty: task.difficulty,
             grade,
@@ -498,7 +650,10 @@ impl ModelRun<'_> {
             wall_secs: outcome.wall.as_secs(),
             original_cost_usd: None,
             agent_exit: Some(exit),
-            setup: None,
+            setup: Some(AttemptSetup {
+                phases: vec![self.phase_record(exit, outcome.wall.as_secs())],
+                failed_phase: None,
+            }),
         };
         self.store.save_json(
             &dir.join("attempt.json"),
@@ -681,18 +836,22 @@ pub fn attach_costs(
     let usage = router.run_usage(run_id)?;
     let mut original: BTreeMap<String, Option<f64>> = BTreeMap::new();
     for (path, mut file) in attempt_files(run_dir)? {
-        if let Some(u) = usage.get(&file.tag) {
+        if let Some(mut setup) = file.record.setup.take() {
+            attach_phase_costs(&usage, &file.tag, &mut setup, &mut file.record);
+            file.record.setup = Some(setup);
+        } else if let Some(u) = usage.get(&file.tag) {
             file.record.usage = Some(u.usage);
             file.record.worst_price = Some(u.worst_price);
             file.record.cost_usd = cost::check_priced(u).ok().map(|_| u.cost_usd);
-            if let Some(agent) = &file.agent_tokens
-                && !cost::tokens_agree(&u.usage, agent)
-            {
-                eprintln!(
-                    "warning: {}: router and agent token counts differ by more than 2%",
-                    file.tag
-                );
-            }
+        }
+        if let Some(u) = usage.get(&file.tag)
+            && let Some(agent) = &file.agent_tokens
+            && !cost::tokens_agree(&u.usage, agent)
+        {
+            eprintln!(
+                "warning: {}: router and agent token counts differ by more than 2%",
+                file.tag
+            );
         }
         let id = file.record.instance_id.clone();
         if !original.contains_key(&id) {
@@ -702,6 +861,44 @@ pub fn attach_costs(
         store.save_json(&path, &file)?;
     }
     Ok(())
+}
+
+/// Fills each phase from the router's usage for its tag (the attempt's tag for a single phase,
+/// with `:plan` / `:build` for a planned setup). The attempt's cost is the sum of its phases,
+/// and unpriced when any phase is.
+fn attach_phase_costs(
+    usage: &BTreeMap<String, nasiko_evals::RouterUsage>,
+    tag: &str,
+    setup: &mut AttemptSetup,
+    record: &mut AttemptRecord,
+) {
+    let planned = setup.phases.iter().any(|p| p.phase == setup::Phase::Plan);
+    let mut total = nasiko_evals::TokenUsage::default();
+    let mut cost = Some(0.0);
+    let mut worst = None;
+    for p in &mut setup.phases {
+        let phase_tag = if planned {
+            format!("{tag}:{}", p.phase.name())
+        } else {
+            tag.to_string()
+        };
+        let Some(u) = usage.get(&phase_tag) else {
+            cost = None;
+            continue;
+        };
+        p.calls = u.calls;
+        p.usage = Some(u.usage);
+        p.served_by = u.models.clone();
+        p.cost_usd = cost::check_priced(u).ok().map(|_| u.cost_usd);
+        total.add(&u.usage);
+        worst = worst.max(Some(u.worst_price));
+        cost = cost.zip(p.cost_usd).map(|(a, b)| a + b);
+    }
+    if worst.is_some() {
+        record.usage = Some(total);
+        record.worst_price = worst;
+        record.cost_usd = cost;
+    }
 }
 
 fn original_cost(store: &Store, router: &RouterClient, id: &str) -> Result<Option<f64>> {
@@ -738,6 +935,313 @@ fn write_predictions(store: &Store, run_dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A whole run of `entries` on the fixture task with fake containers and a fake router.
+    pub(crate) struct WholeRun {
+        pub _dir: tempfile::TempDir,
+        pub store: Store,
+        pub containers: crate::commands::eval::containers::tests::FakeContainers,
+        pub router: fake_router::FakeRouter,
+    }
+
+    pub(crate) fn whole_run(
+        entries: &[&str],
+        rows: BTreeMap<String, fake_router::Row>,
+        outcomes: Vec<JobOutcome>,
+    ) -> (WholeRun, Result<RunInfo>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(nasiko_evals::EvalLayout::new(dir.path()));
+        let config: EvalConfig = serde_json::from_value(serde_json::json!({
+            "models": {"sonnet": {"provider": "openrouter", "model": "anthropic/sonnet"},
+                       "haiku": {"provider": "openrouter", "model": "anthropic/haiku"}},
+            "control": "sonnet",
+            "attempt_minutes": 45
+        }))
+        .expect("config");
+        store.save_config(&config).expect("saves config");
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.x_nasiko.status = nasiko_evals::TaskStatus::Verified;
+        task.fail_to_pass = vec!["it::hidden_case".into()];
+        store.save_task(&task).expect("saves task");
+        dataset::freeze(&store, "ds").expect("freezes");
+        let spec =
+            nasiko_evals::spec::propose("o/repo", &["Cargo.toml".into()], None).expect("rust spec");
+        store.save_spec("repo", &spec).expect("saves spec");
+        let containers = crate::commands::eval::containers::tests::FakeContainers::default();
+        *containers.outcomes.lock().expect("lock") = outcomes;
+        let router = fake_router::FakeRouter::start(
+            r#"{"provider":{"require_parameters":true},"reasoning":{"effort":"low"}}"#,
+            rows,
+        );
+        let client = RouterClient::for_tests(&router.url);
+        let args = RunArgs {
+            dataset: "ds".into(),
+            models: entries.iter().map(|e| e.to_string()).collect(),
+            attempts: 1,
+            workers: Some(1),
+            builders: BuilderPolicy::Refuse,
+        };
+        let info = run(&store, &containers, &client, &args);
+        (
+            WholeRun {
+                _dir: dir,
+                store,
+                containers,
+                router,
+            },
+            info,
+        )
+    }
+
+    pub(crate) fn finished() -> JobOutcome {
+        JobOutcome {
+            exit_code: Some(0),
+            stopped: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            wall: Duration::from_secs(1),
+        }
+    }
+
+    fn record_of(run: &WholeRun, info: &RunInfo, slug: &str) -> AttemptFile {
+        let path = run
+            .store
+            .layout()
+            .run_dir(&info.run_id)
+            .join("attempts/repo__abcd1234")
+            .join(slug)
+            .join("1/attempt.json");
+        serde_json::from_str(&fs::read_to_string(&path).expect("attempt.json")).expect("parses")
+    }
+
+    #[test]
+    fn a_variant_records_what_the_router_sent() {
+        let (run, info) = whole_run(
+            &["sonnet", "sonnet@effort=low"],
+            BTreeMap::new(),
+            vec![finished(), finished()],
+        );
+        let info = info.expect("runs");
+        let echo = serde_json::json!({
+            "provider": {"require_parameters": true}, "reasoning": {"effort": "low"}
+        });
+        let plain = record_of(&run, &info, "sonnet");
+        assert_eq!(
+            plain.tag,
+            format!("{}:sonnet:repo__abcd1234:1", info.run_id)
+        );
+        assert_eq!(plain.record.model, "sonnet");
+        let variant = record_of(&run, &info, "sonnet-effort-low");
+        assert_eq!(
+            variant.tag,
+            format!("{}:sonnet-effort-low:repo__abcd1234:1", info.run_id)
+        );
+        assert_eq!(variant.record.model, "sonnet@effort=low");
+        let phase = &variant.record.setup.as_ref().expect("setup").phases[0];
+        assert_eq!(phase.phase, setup::Phase::Build);
+        assert_eq!(phase.model, "sonnet");
+        assert_eq!(phase.model_id, "anthropic/sonnet");
+        assert_eq!(phase.params_sent.as_ref(), Some(&echo));
+        assert_eq!(info.entries.len(), 2);
+        assert_eq!(info.entries[1].label, "sonnet@effort=low");
+        assert_eq!(info.entries[1].phases[0].params_sent.as_ref(), Some(&echo));
+        assert_eq!(info.entries[0].phases[0].params_sent, None);
+        let conf = fs::read_to_string(
+            run.store
+                .layout()
+                .run_dir(&info.run_id)
+                .join("gateway/sonnet-effort-low/nginx.conf"),
+        )
+        .expect("gateway config");
+        assert!(conf.contains(r#"'{"effort":"low"}';"#), "{conf}");
+        let jobs = run.containers.jobs.lock().expect("lock");
+        assert_eq!(jobs.len(), 2);
+        assert!(
+            jobs[1].name.contains("sonnet-effort-low"),
+            "{}",
+            jobs[1].name
+        );
+        assert!(
+            jobs.iter()
+                .flat_map(|j| &j.mounts)
+                .all(|m| !m.host.to_string_lossy().contains("grade")),
+            "no agent job mounts the grading folder"
+        );
+        let chats = &run.router.seen.lock().expect("lock").chats;
+        let preflight = format!("{}:preflight:sonnet-effort-low.build", info.run_id);
+        assert!(
+            chats.iter().any(|(tag, params)| *tag == preflight
+                && params.as_deref() == Some(r#"{"effort":"low"}"#)),
+            "{chats:?}"
+        );
+    }
+
+    #[test]
+    fn phase_costs_sum_and_a_foreign_model_is_flagged() {
+        let (run, info) = whole_run(
+            &["sonnet", "sonnet@effort=low"],
+            BTreeMap::new(),
+            vec![finished(), finished()],
+        );
+        let info = info.expect("runs");
+        let tag = |slug: &str| format!("{}:{slug}:repo__abcd1234:1", info.run_id);
+        let rows: BTreeMap<String, fake_router::Row> = [
+            (tag("sonnet"), (0.10, "Exact", vec!["other/model".into()])),
+            (
+                tag("sonnet-effort-low"),
+                (0.05, "Default", vec!["anthropic/sonnet".into()]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let costs = fake_router::FakeRouter::start("{}", rows);
+        let run_dir = run.store.layout().run_dir(&info.run_id);
+        attach_costs(
+            &run.store,
+            &RouterClient::for_tests(&costs.url),
+            &run_dir,
+            &info.run_id,
+        )
+        .expect("attaches");
+        let plain = record_of(&run, &info, "sonnet").record;
+        let phase = &plain.setup.as_ref().expect("setup").phases[0];
+        assert_eq!((phase.cost_usd, plain.cost_usd), (Some(0.10), Some(0.10)));
+        assert_eq!(phase.calls, 2);
+        assert_eq!(phase.served_by, ["other/model"]);
+        let variant = record_of(&run, &info, "sonnet-effort-low").record;
+        assert_eq!(variant.cost_usd, None);
+        assert_eq!(
+            variant.setup.as_ref().expect("setup").phases[0].cost_usd,
+            None
+        );
+    }
+
+    /// A stand-in for the Nasiko server and router, for whole-run tests: it registers the eval
+    /// identity, pins configs, mints tokens, answers chat calls (echoing eval parameters) and
+    /// reports usage per attempt tag.
+    pub(crate) mod fake_router {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        /// A usage row the fake reports for a tag: cost, price source, serving models.
+        pub(crate) type Row = (f64, &'static str, Vec<String>);
+
+        #[derive(Default)]
+        pub(crate) struct Seen {
+            /// (attempt tag, params header) of every chat call.
+            pub chats: Vec<(String, Option<String>)>,
+        }
+
+        pub(crate) struct FakeRouter {
+            pub url: String,
+            pub seen: Arc<Mutex<Seen>>,
+        }
+
+        impl FakeRouter {
+            /// Answers chat calls that carry eval parameters with `echo` as the applied header;
+            /// usage is `rows` plus an exact-priced row per chat call's tag.
+            pub(crate) fn start(echo: &str, rows: BTreeMap<String, Row>) -> FakeRouter {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+                let url = format!("http://{}", listener.local_addr().expect("addr"));
+                let seen = Arc::new(Mutex::new(Seen::default()));
+                let (state, echo) = (seen.clone(), echo.to_string());
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let mut headers = BTreeMap::new();
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':') {
+                                headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+                            }
+                        }
+                        let len = headers
+                            .get("content-length")
+                            .and_then(|l| l.parse().ok())
+                            .unwrap_or(0);
+                        let mut body = vec![0; len];
+                        let _ = reader.read_exact(&mut body);
+                        let (status, extra, reply) = answer(&line, &headers, &state, &echo, &rows);
+                        let mut out = stream;
+                        let _ = write!(
+                            out,
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{reply}",
+                            reply.len()
+                        );
+                    }
+                });
+                FakeRouter { url, seen }
+            }
+        }
+
+        fn answer(
+            line: &str,
+            headers: &BTreeMap<String, String>,
+            seen: &Mutex<Seen>,
+            echo: &str,
+            rows: &BTreeMap<String, Row>,
+        ) -> (&'static str, String, String) {
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            let ok = |body: serde_json::Value| ("200 OK", String::new(), body.to_string());
+            if path.starts_with("/v1/chat/completions") {
+                let tag = headers
+                    .get("x-nasiko-eval-attempt")
+                    .cloned()
+                    .unwrap_or_default();
+                let params = headers.get("x-nasiko-eval-params").cloned();
+                let extra = match &params {
+                    Some(_) => format!("x-nasiko-eval-params-applied: {echo}\r\n"),
+                    None => String::new(),
+                };
+                seen.lock().expect("lock").chats.push((tag, params));
+                let body = serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                });
+                return ("200 OK", extra, body.to_string());
+            }
+            if path.starts_with("/api/evals/usage") {
+                let mut all: BTreeMap<String, Row> = seen
+                    .lock()
+                    .expect("lock")
+                    .chats
+                    .iter()
+                    .map(|(tag, _)| (tag.clone(), (0.001, "Exact", vec!["m".into()])))
+                    .collect();
+                all.extend(rows.clone());
+                let data: Vec<serde_json::Value> = all
+                    .iter()
+                    .map(|(tag, (cost, source, models))| {
+                        serde_json::json!({
+                            "attempt": tag, "calls": 2, "models": models,
+                            "input_tokens": 100, "output_tokens": 40,
+                            "cache_read_tokens": 0, "cache_creation_tokens": 0,
+                            "cost_usd": cost, "worst_price_source": source, "estimated_calls": 0
+                        })
+                    })
+                    .collect();
+                return ok(serde_json::json!({ "data": data, "next_cursor": null }));
+            }
+            if path.ends_with("/llm-token") {
+                return ok(serde_json::json!({
+                    "data": {"token": "tok", "expires_at": "2030-01-01T00:00:00Z"}
+                }));
+            }
+            if path.starts_with("/api/llm-configs") && line.starts_with("GET") {
+                return ok(serde_json::json!({ "data": [] }));
+            }
+            ok(serde_json::json!({ "data": { "id": "id-1" } }))
+        }
+    }
 
     fn setup_config() -> EvalConfig {
         serde_json::from_value(serde_json::json!({
@@ -780,6 +1284,18 @@ mod tests {
     }
     use super::*;
 
+    /// A plain model entry, label and slug equal to the name.
+    fn plain(name: &str) -> setup::Entry {
+        setup::Entry {
+            label: name.into(),
+            slug: name.into(),
+            setup: setup::Setup::Single(setup::PhaseSetup {
+                model: name.into(),
+                params: setup::Params::default(),
+            }),
+        }
+    }
+
     #[test]
     fn a_model_that_built_the_dataset_is_not_tested_on_it() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -791,12 +1307,12 @@ mod tests {
         config.reviewers = vec!["strong".into()];
         let tasks = vec![task];
         assert!(
-            builders_among(&store, &tasks, &config, &["flint".into()])
+            builders_among(&store, &tasks, &config, &[plain("flint")])
                 .expect("reads")
                 .is_empty()
         );
         assert_eq!(
-            builders_among(&store, &tasks, &config, &["strong".into()]).expect("reads"),
+            builders_among(&store, &tasks, &config, &[plain("strong")]).expect("reads"),
             vec!["strong".to_string()]
         );
         config.reviewers = vec![];
@@ -818,7 +1334,7 @@ mod tests {
             )
             .expect("saves");
         assert_eq!(
-            builders_among(&store, &tasks, &config, &["flint".into()]).expect("reads"),
+            builders_among(&store, &tasks, &config, &[plain("flint")]).expect("reads"),
             vec!["flint".to_string()]
         );
     }
