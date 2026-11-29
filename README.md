@@ -335,6 +335,19 @@ it. The key stays encrypted on the server; the harness only gets a short-lived t
 per user, so connecting affects every session of that harness on the machine.
 [What `connect` changes](https://docs.nasiko.com/coding-agents/routing).
 
+### Replay evals
+
+Replay evals turn finished coding-agent sessions into reproducible benchmarks and replay them across models through OpenCode (see [`docs/EVALS.md`](docs/EVALS.md)):
+
+- [x] Replay evals working on **TypeScript** (`Vitest`) repositories (alongside Cargo / Rust)
+
+Verified TypeScript run (`6ac13f8a-105f-41f6-9675-d652d7d64e2e`, `gemini` / `gemini-3.5-flash-lite` on `pratyushjaiswal0806-dot/rangot`):
+
+| Task | Title | Difficulty | Score | F2P | P2P | Time | Cost (vs Orig) | Tokens (In / Out / Cache Read) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `dbfd1169` (`rangot__1781c4a2`) | Add ticket pricing calculator utility and tests | `<15 min fix` | 52 | 13/25 | 102/102 | 127s | $0.099086 ($0.006147) | 89,544 / 22,504 / 531,961 |
+| `c2c5dc4c` (`rangot__664b4d58`) | Add festival countdown utility with unit tests | `15 min - 1 hour` | 46 | 15/32 | 0/0 | 53s | $0.022045 ($0.008243) | 34,754 / 4,040 / 50,621 |
+
 ## Deploy your own agents
 
 Nasiko runs any agent that speaks [A2A](https://github.com/a2aproject/a2a-spec) v1.0, in Python,
