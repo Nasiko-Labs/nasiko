@@ -31,7 +31,6 @@ members = [
     "tool-compact",
     "mcp-gateway",
     "cli",
-    "evals",
     "github",
     "bench",
     "bench-support",
@@ -72,7 +71,6 @@ nasiko-coding-policy = { path = "coding-policy" }
 nasiko-oci = { path = "oci" }
 nasiko-llm-router = { path = "llm-router" }
 nasiko-tool-compact = { path = "tool-compact" }
-nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }
 
 # ─── Testing ────────────────────────────────────────────────────────────────
@@ -98,8 +96,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 
 # ─── Text / patterns ────────────────────────────────────────────────────────
 regex = "1"
-# Unified diffs written and applied in process, for replay evals (the server has no git CLI).
-diffy = "0.4"
 
 # ─── Database & state ───────────────────────────────────────────────────────
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "rust_decimal", "migrate", "json", "tls-rustls"] }
@@ -176,6 +172,10 @@ sha2 = "0.10"
 # Already resolved transitively via jsonwebtoken; a direct dep for Ed25519
 # keygen (ring::signature::Ed25519KeyPair).
 ring = "0.17"
+# ECDSA P-256 verification of mobile HITL decisions signed in a phone's secure
+# hardware (`oss/hitl/src/attest.rs`). Already in the lock through the AWS SDK;
+# `pkcs8` reads the SubjectPublicKeyInfo the phones register.
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 hkdf = "0.12"
 hmac = "0.12"
 hex = "0.4"

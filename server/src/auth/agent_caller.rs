@@ -108,6 +108,8 @@ async fn user_claims(state: &AppState, user_id: Uuid) -> Result<Claims, Response
         sub: user_id.to_string(),
         username,
         is_superuser,
+        // An agent acting for its flow's user is never a paired phone.
+        device_id: None,
     })
 }
 

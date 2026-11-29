@@ -33,7 +33,6 @@ nasiko-flow.workspace = true
 nasiko-hitl.workspace = true
 nasiko-mcp-gateway.workspace = true
 nasiko-secrets.workspace = true
-nasiko-evals = { workspace = true }
 nasiko-github = { workspace = true }
 nasiko-oci.workspace = true
 nasiko-pricing.workspace = true
@@ -130,6 +129,8 @@ criterion = { workspace = true }
 nasiko-bench-support = { workspace = true }
 # The harness turn e2e runs the real shim in-process.
 nasiko-harness-shim = { workspace = true }
+# A phone's signing key, for the device pairing / signed-resolve tests.
+p256 = { workspace = true }
 
 [[bench]]
 name = "control_plane"
