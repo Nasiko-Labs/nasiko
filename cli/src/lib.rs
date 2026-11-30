@@ -1177,6 +1177,254 @@ pub enum SkillCommands {
     },
 }
 
+/// `nasiko eval` subcommands: replay evals the cluster runs (`/api/evals/*`).
+#[derive(Subcommand)]
+pub enum EvalSubCommands {
+    /// Your connected coding harnesses
+    Harnesses {
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// A harness's newest sessions, each marked usable for evals or why not
+    Sessions {
+        #[arg(long, default_value = "claude")]
+        harness: String,
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// Datasets: tasks built from your sessions
+    Datasets {
+        #[command(subcommand)]
+        command: EvalDatasetCommands,
+    },
+    /// A dataset's tasks
+    Tasks {
+        dataset: String,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// Decide a task no reviewer model could judge (scores 0 = good … 3 = bad)
+    Review {
+        task: String,
+        #[arg(long)]
+        clarity: u8,
+        #[arg(long)]
+        validity: u8,
+        /// `<15 min fix`, `15 min - 1 hour`, `1-4 hours` or `>4 hours`
+        #[arg(long)]
+        effort: String,
+        /// Anything else wrong with the task (repeatable)
+        #[arg(long = "problem")]
+        problems: Vec<String>,
+    },
+    /// Runs: tasks replayed on your models
+    Runs {
+        #[command(subcommand)]
+        command: EvalRunCommands,
+    },
+    /// A run's report
+    Report {
+        run: String,
+        /// text, json or md
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// The pipeline on this machine: local Claude Code logs, local git and Docker
+    Local {
+        #[command(subcommand)]
+        command: EvalLocalCommands,
+    },
+}
+
+/// `nasiko eval datasets` subcommands.
+#[derive(Subcommand)]
+pub enum EvalDatasetCommands {
+    /// Build a dataset from sessions (repositories come from the sessions; GitHub must be connected)
+    Create {
+        #[arg(long, default_value = "claude")]
+        harness: String,
+        /// Session ids (repeatable); default: the newest usable sessions
+        #[arg(long = "session")]
+        sessions: Vec<String>,
+        /// How many of the newest usable sessions, when no --session is given
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// LLM config (name or id) that rewrites requests as issues
+        #[arg(long)]
+        rewriter: Option<String>,
+        /// LLM configs (name or id) that screen tasks (repeatable)
+        #[arg(long = "reviewer")]
+        reviewers: Vec<String>,
+        /// Runs of each gate set-up, to catch flaky tests
+        #[arg(long)]
+        gate_runs: Option<i32>,
+        /// Wait until the dataset is ready
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Your datasets
+    Ls,
+    /// One dataset: status, tasks, models to test
+    Show {
+        id: String,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// Delete a dataset and its runs
+    Rm { id: String },
+}
+
+/// `nasiko eval runs` subcommands.
+#[derive(Subcommand)]
+pub enum EvalRunCommands {
+    /// Replay tasks on models
+    Create {
+        #[arg(long)]
+        dataset: String,
+        /// Task ids (repeatable); default: every verified task
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// LLM configs to test, by name or id (repeatable)
+        #[arg(long = "model", required = true)]
+        models: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        attempts: i32,
+        /// Wait until the run is done, then print its report
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Your runs
+    Ls {
+        #[arg(long)]
+        dataset: Option<String>,
+    },
+    /// One run: status and each attempt
+    Show {
+        id: String,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// Stop a run: no new attempt starts
+    Cancel { id: String },
+    /// Delete a finished or cancelled run
+    Rm { id: String },
+}
+
+/// `nasiko eval local` subcommands: the pipeline run on this machine (local git, Docker, `~/.nasiko/eval`).
+#[derive(Subcommand)]
+pub enum EvalLocalCommands {
+    /// Create ~/.nasiko/eval/ and a default config.json
+    Init,
+    /// Turn finished Claude Code sessions of a repo into candidate tasks
+    Harvest {
+        /// The repository (any folder inside it)
+        #[arg(long, default_value = ".")]
+        repo: std::path::PathBuf,
+        /// Only sessions started on or after this date (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<chrono::NaiveDate>,
+        /// Claude Code's log folder (default ~/.claude/projects)
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
+        /// Look again at sessions an earlier harvest already looked at
+        #[arg(long)]
+        redo: bool,
+    },
+    /// Build and test settings per repository
+    Spec {
+        #[command(subcommand)]
+        command: EvalSpecCommands,
+    },
+    /// Build each candidate task's Docker image and run its tests to fill FAIL_TO_PASS / PASS_TO_PASS
+    Build {
+        /// Only these task ids (default: every candidate task)
+        #[arg(long)]
+        only: Vec<String>,
+        /// Runs of each set-up, to catch flaky tests
+        #[arg(long, default_value_t = 3)]
+        runs: u32,
+    },
+    /// Rewrite each task's request as an issue (prompt P1), through the Nasiko router
+    Rewrite {
+        /// Only these task ids (default: every task not yet rewritten)
+        #[arg(long)]
+        only: Vec<String>,
+    },
+    /// Screen reproducible tasks with the reviewer models (prompt P3), SWE-bench Verified style
+    Screen,
+    /// Review, as a person, the tasks no reviewer model could judge
+    Review,
+    /// Freeze every verified task into a new dataset version
+    Freeze {
+        /// Dataset name
+        #[arg(long)]
+        name: String,
+    },
+    /// Print a frozen dataset as SWE-bench JSONL (NAME or NAME@VERSION)
+    Export { dataset: String },
+    /// Replay a frozen dataset with opencode on one or more models, and grade every attempt
+    Run {
+        /// Dataset (NAME or NAME@VERSION)
+        #[arg(long)]
+        dataset: String,
+        /// Model short names from config.json (repeatable); the configured control runs first
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// Attempts per task
+        #[arg(long, default_value_t = 1)]
+        attempts: u32,
+        /// Parallel attempts (default: "workers" in config.json)
+        #[arg(long)]
+        workers: Option<u32>,
+        /// Also test models that rewrote or screened the dataset (marked in the report)
+        #[arg(long)]
+        allow_builder: bool,
+    },
+    /// Show a run's results
+    Report {
+        run: String,
+        /// text, json or md
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Re-read a run's costs from the Nasiko router (e.g. after adding a missing price)
+    Costs { run: String },
+    /// Remove leftover eval containers and networks
+    Clean {
+        /// Only those of this run or task label
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List tasks and their status
+    Tasks {
+        /// Only tasks with this status (candidate, reproducible, verified, rejected)
+        #[arg(long, value_parser = parse_task_status)]
+        status: Option<nasiko_evals::TaskStatus>,
+        /// Output as JSON
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+}
+
+/// `nasiko eval spec` subcommands.
+#[derive(Subcommand)]
+pub enum EvalSpecCommands {
+    /// Propose and save the build/test commands of a repository
+    Detect {
+        /// The repository (any folder inside it)
+        #[arg(long, default_value = ".")]
+        repo: std::path::PathBuf,
+    },
+}
+
+fn parse_task_status(s: &str) -> std::result::Result<nasiko_evals::TaskStatus, String> {
+    serde_json::from_value(serde_json::Value::String(s.to_lowercase())).map_err(|_| {
+        format!("unknown status {s:?}: use candidate, reproducible, verified or rejected")
+    })
+}
+
 #[derive(Subcommand)]
 pub enum RegistrySubCommands {
     /// Connect to an artifact registry
@@ -1812,6 +2060,125 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
                 json,
             } => commands::maf::trace(&instruction, content.as_deref(), cleanup, json),
         },
+    }
+}
+
+pub fn dispatch_eval(cmd: EvalSubCommands) -> Result<()> {
+    use commands::eval::remote;
+    match cmd {
+        EvalSubCommands::Harnesses { json } => remote::harnesses(json),
+        EvalSubCommands::Sessions {
+            harness,
+            limit,
+            json,
+        } => remote::sessions(&harness, limit, json),
+        EvalSubCommands::Datasets { command } => match command {
+            EvalDatasetCommands::Create {
+                harness,
+                sessions,
+                limit,
+                rewriter,
+                reviewers,
+                gate_runs,
+                wait,
+            } => remote::create_dataset(&remote::NewDataset {
+                harness,
+                sessions,
+                limit,
+                rewriter,
+                reviewers,
+                gate_runs,
+                wait,
+            }),
+            EvalDatasetCommands::Ls => remote::list_datasets(),
+            EvalDatasetCommands::Show { id, json } => remote::show_dataset(&id, json),
+            EvalDatasetCommands::Rm { id } => remote::delete_dataset(&id),
+        },
+        EvalSubCommands::Tasks { dataset, json } => remote::show_dataset(&dataset, json),
+        EvalSubCommands::Review {
+            task,
+            clarity,
+            validity,
+            effort,
+            problems,
+        } => remote::review(&task, clarity, validity, &effort, problems),
+        EvalSubCommands::Runs { command } => match command {
+            EvalRunCommands::Create {
+                dataset,
+                tasks,
+                models,
+                attempts,
+                wait,
+            } => remote::create_run(&dataset, &tasks, &models, attempts, wait),
+            EvalRunCommands::Ls { dataset } => remote::list_runs(dataset.as_deref()),
+            EvalRunCommands::Show { id, json } => remote::show_run(&id, json),
+            EvalRunCommands::Cancel { id } => remote::cancel_run(&id),
+            EvalRunCommands::Rm { id } => remote::delete_run(&id),
+        },
+        EvalSubCommands::Report { run, format } => remote::report(&run, &format),
+        EvalSubCommands::Local { command } => dispatch_eval_local(command),
+    }
+}
+
+pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
+    use commands::eval;
+    match cmd {
+        EvalLocalCommands::Init => eval::init(),
+        EvalLocalCommands::Harvest {
+            repo,
+            since,
+            log_dir,
+            redo,
+        } => eval::harvest(&eval::HarvestArgs {
+            repo,
+            since: since
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|t| t.and_utc()),
+            log_dir,
+            redo: if redo {
+                eval::Redo::All
+            } else {
+                eval::Redo::Skip
+            },
+        }),
+        EvalLocalCommands::Tasks { status, json } => eval::tasks(status, json),
+        EvalLocalCommands::Spec {
+            command: EvalSpecCommands::Detect { repo },
+        } => eval::spec_detect(&repo),
+        EvalLocalCommands::Build { only, runs } => eval::build(&eval::BuildArgs { only, runs }),
+        EvalLocalCommands::Clean { label } => eval::clean(label.as_deref()),
+        EvalLocalCommands::Rewrite { only } => eval::rewrite(&only),
+        EvalLocalCommands::Screen => eval::screen_tasks(),
+        EvalLocalCommands::Review => eval::review(),
+        EvalLocalCommands::Freeze { name } => eval::freeze(&name),
+        EvalLocalCommands::Export { dataset } => eval::export(&dataset),
+        EvalLocalCommands::Run {
+            dataset,
+            models,
+            attempts,
+            workers,
+            allow_builder,
+        } => eval::run(&eval::run::RunArgs {
+            dataset,
+            models,
+            attempts,
+            workers,
+            builders: if allow_builder {
+                eval::run::BuilderPolicy::AllowAndMark
+            } else {
+                eval::run::BuilderPolicy::Refuse
+            },
+        }),
+        EvalLocalCommands::Report { run, format } => {
+            let format = match format.as_str() {
+                "text" => eval::report::Format::Text,
+                "json" => eval::report::Format::Json,
+                "md" | "markdown" => eval::report::Format::Markdown,
+                other => anyhow::bail!("unknown format {other:?}: use text, json or md"),
+            };
+            eval::report_run(&run, format)
+        }
+        EvalLocalCommands::Costs { run } => eval::costs(&run),
     }
 }
 
