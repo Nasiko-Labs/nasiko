@@ -27,10 +27,13 @@ pub struct Dataset {
     pub outcomes: Json<BTreeMap<String, String>>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// What the person called the eval (`None` for one made before evals had names).
+    pub name: Option<String>,
+    pub email_me: bool,
 }
 
 const DATASET_COLS: &str = "id, user_id, harness, status, session_ids, rewriter_config_id, \
-     reviewer_config_ids, gate_runs, outcomes, error, created_at";
+     reviewer_config_ids, gate_runs, outcomes, error, created_at, name, email_me";
 
 pub async fn dataset(db: &PgPool, id: Uuid) -> Result<Option<Dataset>> {
     Ok(sqlx::query_as(&format!(
@@ -64,13 +67,15 @@ pub struct NewDataset<'a> {
     pub rewriter_config_id: Option<Uuid>,
     pub reviewer_config_ids: &'a [Uuid],
     pub gate_runs: i32,
+    pub name: &'a str,
+    pub email_me: bool,
 }
 
 pub async fn insert_dataset(db: impl PgExecutor<'_>, new: &NewDataset<'_>) -> Result<Uuid> {
     Ok(sqlx::query_scalar(
-        "INSERT INTO eval_datasets \
-         (user_id, harness, session_ids, rewriter_config_id, reviewer_config_ids, gate_runs) \
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        "INSERT INTO eval_datasets (user_id, harness, session_ids, rewriter_config_id, \
+         reviewer_config_ids, gate_runs, name, email_me) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
     )
     .bind(new.user_id)
     .bind(new.harness)
@@ -78,8 +83,29 @@ pub async fn insert_dataset(db: impl PgExecutor<'_>, new: &NewDataset<'_>) -> Re
     .bind(new.rewriter_config_id)
     .bind(new.reviewer_config_ids)
     .bind(new.gate_runs)
+    .bind(new.name)
+    .bind(new.email_me)
     .fetch_one(db)
     .await?)
+}
+
+/// Renames the eval or changes whether to email its owner; `None` keeps the value.
+pub async fn update_dataset(
+    db: &PgPool,
+    id: Uuid,
+    name: Option<&str>,
+    email_me: Option<bool>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE eval_datasets SET name = COALESCE($2, name), email_me = COALESCE($3, email_me), \
+         updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(email_me)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub async fn set_dataset_status(
@@ -110,6 +136,20 @@ pub async fn set_outcomes(
         .bind(Json(outcomes))
         .execute(db)
         .await?;
+    Ok(())
+}
+
+/// Records what one session gave, keeping the others'.
+pub async fn set_outcome(db: &PgPool, id: Uuid, session_id: &str, outcome: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE eval_datasets SET outcomes = jsonb_set(outcomes, ARRAY[$2], to_jsonb($3::text)), \
+         updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(session_id)
+    .bind(outcome)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

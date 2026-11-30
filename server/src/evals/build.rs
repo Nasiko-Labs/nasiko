@@ -54,6 +54,8 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     task.log_parser = spec.log_parser.swebench_name().to_string();
     task.eval_type = "pass_and_fail".to_string();
     task.x_nasiko.test_scope = scope;
+    // The code is built; checking the tests is the next step a person sees.
+    store::save_task(&state.db, row.id, &task, "gate").await?;
 
     let runs = dataset.gate_runs.max(1) as u32;
     let label = format!("eval-gate-{}", row.id);

@@ -27,10 +27,14 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     let dataset = store::dataset(&state.db, need(job.dataset_id)?)
         .await?
         .context("dataset gone")?;
-    let mut outcomes = BTreeMap::new();
+    // A retry harvests its one session again and keeps what the others gave.
+    let (mut outcomes, picked) = match &job.session_id {
+        Some(one) => (dataset.outcomes.0.clone(), vec![one.clone()]),
+        None => (BTreeMap::new(), dataset.session_ids.clone()),
+    };
     let mut forges: BTreeMap<String, Option<Forge>> = BTreeMap::new();
     let mut tasks = 0;
-    for session_id in &dataset.session_ids {
+    for session_id in &picked {
         let outcome = match harvest_session(state, &dataset, session_id, &mut forges).await {
             Ok(task_ids) => {
                 tasks += task_ids.len();
@@ -48,8 +52,9 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         outcomes.insert(session_id.clone(), outcome);
     }
     store::set_outcomes(&state.db, dataset.id, &outcomes).await?;
-    let status = if tasks == 0 { "ready" } else { "preparing" };
-    store::set_dataset_status(&state.db, dataset.id, status, None).await?;
+    // Ready once nothing is left to do (`steps::after` settles it), at once when no task came.
+    store::set_dataset_status(&state.db, dataset.id, "preparing", None).await?;
+    tracing::debug!(dataset = %dataset.id, tasks, "evals: harvested");
     Ok(())
 }
 

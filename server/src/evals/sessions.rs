@@ -1,5 +1,5 @@
-//! The caller's coding harnesses and their sessions, as replay evals see them: whether a
-//! session can become a task, and the session itself rebuilt from its synced turns.
+//! The caller's coding sessions as replay evals see them: whether a session can become a task,
+//! and the session itself rebuilt from its synced turns.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -10,58 +10,6 @@ use uuid::Uuid;
 
 /// The integrations replay evals can read sessions of today.
 pub const SUPPORTED_HARNESSES: [&str; 1] = ["claude"];
-/// The eval runner's own identity is never a harness to evaluate.
-const EVAL_INTEGRATION: &str = "eval";
-
-/// One connected coding harness.
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct Harness {
-    /// The integration id (`claude`, `codex`, `opencode`, `cursor`).
-    pub id: String,
-    pub sessions: i64,
-    pub last_active_at: Option<DateTime<Utc>>,
-    /// Whether evals can be built from its sessions yet (Claude Code only, for now).
-    #[sqlx(skip)]
-    pub supported: bool,
-}
-
-pub async fn harnesses(db: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Harness>> {
-    let mut rows: Vec<Harness> = sqlx::query_as(
-        r#"SELECT a.coding_agent_integration_id AS id,
-                  count(cs.session_id) AS sessions,
-                  max(cs.updated_at) AS last_active_at
-           FROM agents a
-           LEFT JOIN chat_sessions cs
-                  ON cs.agent_id = a.id AND cs.user_id = $1
-                 AND cs.deleted_at IS NULL AND cs.parent_session_id IS NULL
-           WHERE a.owner_id = $1 AND a.deleted_at IS NULL
-             AND a.coding_agent_integration_id IS NOT NULL
-             AND a.coding_agent_integration_id <> $2
-           GROUP BY a.coding_agent_integration_id
-           ORDER BY max(cs.updated_at) DESC NULLS LAST"#,
-    )
-    .bind(user_id)
-    .bind(EVAL_INTEGRATION)
-    .persistent(false)
-    .fetch_all(db)
-    .await?;
-    for h in &mut rows {
-        h.supported = SUPPORTED_HARNESSES.contains(&h.id.as_str());
-    }
-    Ok(rows)
-}
-
-/// Whether the caller has this harness connected.
-pub async fn has_harness(db: &sqlx::PgPool, user_id: Uuid, harness: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM agents WHERE owner_id = $1 AND deleted_at IS NULL \
-         AND coding_agent_integration_id = $2)",
-    )
-    .bind(user_id)
-    .bind(harness)
-    .fetch_one(db)
-    .await?)
-}
 
 /// Why a session cannot become a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
@@ -117,18 +65,23 @@ pub struct SessionSummary {
     pub has_content: bool,
     #[serde(skip)]
     pub has_edits: bool,
+    /// The first turn's request, for estimating the kind of work.
+    #[serde(skip)]
+    pub first_prompt: Option<String>,
     #[sqlx(skip)]
     pub eligible: bool,
     #[sqlx(skip)]
     pub ineligible_reason: Option<Ineligible>,
 }
 
-/// The harness's newest top-level sessions updated before `before` (all when `None`).
+/// The harness's newest top-level sessions updated before `before` (all when `None`), only
+/// those in `only` when it is given.
 pub async fn sessions(
     db: &sqlx::PgPool,
     user_id: Uuid,
     harness: &str,
     before: Option<DateTime<Utc>>,
+    only: Option<&[String]>,
     limit: i64,
 ) -> Result<Vec<SessionSummary>> {
     Ok(sqlx::query_as(
@@ -146,6 +99,9 @@ pub async fn sessions(
                                  jsonb_array_elements(e.payload->'turn'->'tool_calls') t
                           WHERE e.user_id = cs.user_id AND e.session_id = cs.session_id
                             AND t->>'name' IN ('Edit', 'Write', 'MultiEdit')) AS has_edits,
+                  (SELECT e.payload->'turn'->>'prompt' FROM coding_agent_telemetry_events e
+                    WHERE e.user_id = cs.user_id AND e.session_id = cs.session_id
+                    ORDER BY e.turn_started_at LIMIT 1) AS first_prompt,
                   COALESCE((SELECT sum(u.cost_usd) FROM trace_usage u
                     WHERE u.session_id = cs.session_id), 0)::float8 AS cost_usd,
                   COALESCE((SELECT array_agg(DISTINCT u.model) FROM trace_usage u
@@ -155,6 +111,7 @@ pub async fn sessions(
            WHERE cs.user_id = $1 AND a.coding_agent_integration_id = $2
              AND cs.deleted_at IS NULL AND cs.parent_session_id IS NULL
              AND ($3::timestamptz IS NULL OR cs.updated_at < $3)
+             AND ($5::text[] IS NULL OR cs.session_id = ANY($5))
            ORDER BY cs.updated_at DESC
            LIMIT $4"#,
     )
@@ -162,6 +119,7 @@ pub async fn sessions(
     .bind(harness)
     .bind(before)
     .bind(limit)
+    .bind(only)
     .persistent(false)
     .fetch_all(db)
     .await?)
@@ -308,6 +266,7 @@ mod tests {
             repo_host: Some("github.com".into()),
             has_content: true,
             has_edits: true,
+            first_prompt: None,
             eligible: false,
             ineligible_reason: None,
         }
