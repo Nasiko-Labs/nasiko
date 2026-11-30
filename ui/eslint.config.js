@@ -68,8 +68,6 @@ const PUBLIC = {
     // The agent hub's deploy markers (plans/feat-agent-centric.md eng): the agent's builds read and its record type.
     'api',
     'types',
-    // An external agent's page offers Sync, its credential and its connection settings as the Deploy tab does.
-    'components/ExternalConnection',
     // Evals reads sessions' repositories through GitHub, and connects it the way the GitHub tab does.
     'github',
   ],
