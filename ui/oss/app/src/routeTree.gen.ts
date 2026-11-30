@@ -13,9 +13,11 @@ import { Route as AppRouteImport } from './../../../shared/app-shell/src/routes/
 import { Route as LoginRouteImport } from './../../../shared/app-shell/src/routes/login'
 import { Route as AppIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/index'
 import { Route as AppAssessmentRouteImport } from './../../../shared/app-shell/src/routes/_app/assessment'
+import { Route as AppBillingRouteImport } from './../../../shared/app-shell/src/routes/_app/billing'
 import { Route as AppCliRouteImport } from './../../../shared/app-shell/src/routes/_app/cli'
 import { Route as AppDeployRouteImport } from './../../../shared/app-shell/src/routes/_app/deploy'
 import { Route as AppHarnessesRouteImport } from './../../../shared/app-shell/src/routes/_app/harnesses'
+import { Route as AppMarketplaceRouteImport } from './../../../shared/app-shell/src/routes/_app/marketplace'
 import { Route as AppOptimizationRouteImport } from './../../../shared/app-shell/src/routes/_app/optimization'
 import { Route as AppRouterRouteImport } from './../../../shared/app-shell/src/routes/_app/router'
 import { Route as AppStatusRouteImport } from './../../../shared/app-shell/src/routes/_app/status'
@@ -70,6 +72,11 @@ const AppAssessmentRoute = AppAssessmentRouteImport.update({
   path: '/assessment',
   getParentRoute: () => AppRoute,
 } as any)
+const AppBillingRoute = AppBillingRouteImport.update({
+  id: '/billing',
+  path: '/billing',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppCliRoute = AppCliRouteImport.update({
   id: '/cli',
   path: '/cli',
@@ -83,6 +90,11 @@ const AppDeployRoute = AppDeployRouteImport.update({
 const AppHarnessesRoute = AppHarnessesRouteImport.update({
   id: '/harnesses',
   path: '/harnesses',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppMarketplaceRoute = AppMarketplaceRouteImport.update({
+  id: '/marketplace',
+  path: '/marketplace',
   getParentRoute: () => AppRoute,
 } as any)
 const AppOptimizationRoute = AppOptimizationRouteImport.update({
@@ -261,9 +273,11 @@ export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/login': typeof LoginRoute
   '/assessment': typeof AppAssessmentRoute
+  '/billing': typeof AppBillingRoute
   '/cli': typeof AppCliRoute
   '/deploy': typeof AppDeployRoute
   '/harnesses': typeof AppHarnessesRoute
+  '/marketplace': typeof AppMarketplaceRoute
   '/optimization': typeof AppOptimizationRoute
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
@@ -302,9 +316,11 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/assessment': typeof AppAssessmentRoute
+  '/billing': typeof AppBillingRoute
   '/cli': typeof AppCliRoute
   '/deploy': typeof AppDeployRoute
   '/harnesses': typeof AppHarnessesRoute
+  '/marketplace': typeof AppMarketplaceRoute
   '/optimization': typeof AppOptimizationRoute
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
@@ -346,9 +362,11 @@ export interface FileRoutesById {
   '/_app': typeof AppRouteWithChildren
   '/login': typeof LoginRoute
   '/_app/assessment': typeof AppAssessmentRoute
+  '/_app/billing': typeof AppBillingRoute
   '/_app/cli': typeof AppCliRoute
   '/_app/deploy': typeof AppDeployRoute
   '/_app/harnesses': typeof AppHarnessesRoute
+  '/_app/marketplace': typeof AppMarketplaceRoute
   '/_app/optimization': typeof AppOptimizationRoute
   '/_app/router': typeof AppRouterRoute
   '/_app/status': typeof AppStatusRoute
@@ -391,9 +409,11 @@ export interface FileRouteTypes {
     | '/'
     | '/login'
     | '/assessment'
+    | '/billing'
     | '/cli'
     | '/deploy'
     | '/harnesses'
+    | '/marketplace'
     | '/optimization'
     | '/router'
     | '/status'
@@ -432,9 +452,11 @@ export interface FileRouteTypes {
   to:
     | '/login'
     | '/assessment'
+    | '/billing'
     | '/cli'
     | '/deploy'
     | '/harnesses'
+    | '/marketplace'
     | '/optimization'
     | '/router'
     | '/status'
@@ -475,9 +497,11 @@ export interface FileRouteTypes {
     | '/_app'
     | '/login'
     | '/_app/assessment'
+    | '/_app/billing'
     | '/_app/cli'
     | '/_app/deploy'
     | '/_app/harnesses'
+    | '/_app/marketplace'
     | '/_app/optimization'
     | '/_app/router'
     | '/_app/status'
@@ -550,6 +574,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppAssessmentRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/billing': {
+      id: '/_app/billing'
+      path: '/billing'
+      fullPath: '/billing'
+      preLoaderRoute: typeof AppBillingRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/cli': {
       id: '/_app/cli'
       path: '/cli'
@@ -569,6 +600,13 @@ declare module '@tanstack/react-router' {
       path: '/harnesses'
       fullPath: '/harnesses'
       preLoaderRoute: typeof AppHarnessesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/marketplace': {
+      id: '/_app/marketplace'
+      path: '/marketplace'
+      fullPath: '/marketplace'
+      preLoaderRoute: typeof AppMarketplaceRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/optimization': {
@@ -814,9 +852,11 @@ declare module '@tanstack/react-router' {
 
 interface AppRouteChildren {
   AppAssessmentRoute: typeof AppAssessmentRoute
+  AppBillingRoute: typeof AppBillingRoute
   AppCliRoute: typeof AppCliRoute
   AppDeployRoute: typeof AppDeployRoute
   AppHarnessesRoute: typeof AppHarnessesRoute
+  AppMarketplaceRoute: typeof AppMarketplaceRoute
   AppOptimizationRoute: typeof AppOptimizationRoute
   AppRouterRoute: typeof AppRouterRoute
   AppStatusRoute: typeof AppStatusRoute
@@ -856,9 +896,11 @@ interface AppRouteChildren {
 
 const AppRouteChildren: AppRouteChildren = {
   AppAssessmentRoute: AppAssessmentRoute,
+  AppBillingRoute: AppBillingRoute,
   AppCliRoute: AppCliRoute,
   AppDeployRoute: AppDeployRoute,
   AppHarnessesRoute: AppHarnessesRoute,
+  AppMarketplaceRoute: AppMarketplaceRoute,
   AppOptimizationRoute: AppOptimizationRoute,
   AppRouterRoute: AppRouterRoute,
   AppStatusRoute: AppStatusRoute,

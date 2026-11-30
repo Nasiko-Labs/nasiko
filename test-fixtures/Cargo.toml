@@ -1,0 +1,21 @@
+[package]
+name = "nasiko-test-fixtures"
+edition.workspace = true
+version.workspace = true
+publish = false
+description = "Test infrastructure: fixture recording/replay, fake provider server, golden assertions"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = { workspace = true }

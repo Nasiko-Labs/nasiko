@@ -16,7 +16,9 @@ import {
   MessageSquare,
   Network,
   Plug,
+  ReceiptText,
   Settings,
+  Store,
   SquareTerminal,
   Waypoints,
   Workflow,
@@ -48,6 +50,7 @@ export interface NavItem {
     | '/'
     | '/chat'
     | '/agents'
+    | '/marketplace'
     | '/router'
     | '/mcp'
     | '/workflows'
@@ -56,6 +59,7 @@ export interface NavItem {
     | '/evals'
     | '/tokenops'
     | '/optimization'
+    | '/billing'
     | '/harnesses'
     | '/settings'
   label: string
@@ -79,6 +83,13 @@ export const NAV_ITEMS: readonly NavItem[] = [
     shared: false,
     also: ['/deploy', '/builds'],
   },
+  {
+    to: '/marketplace',
+    label: copy.nav.marketplace,
+    icon: Store,
+    group: 'fleet',
+    shared: false,
+  },
   // Coding harnesses before Workflows (user request 2026-11-06).
   {
     to: '/harnesses',
@@ -95,6 +106,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
   // Harness sessions → eval dataset → model comparison (docs/superpowers/specs/2026-11-23-evals-design.md).
   { to: '/evals', label: copy.nav.evals, icon: FlaskConical, group: 'evals', shared: false },
   { to: '/tokenops', label: copy.nav.monitor, icon: DollarSign, group: 'tokenops', shared: true },
+  { to: '/billing', label: copy.nav.billing, icon: ReceiptText, group: 'tokenops', shared: false },
   // Budgets (Control) are Enterprise only (docs/requirements/budgets.md): the item is an EE nav patch, after Optimise.
   // What context optimization saves and your settings for it (plans/feat-optimization-page.md P7, P2).
   {
