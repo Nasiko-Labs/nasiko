@@ -326,7 +326,7 @@ where
         ));
 
     // MCP-server-upload MUTATIONS (build a container from user-supplied
-    // source): deployer+ only, same reasoning as `build_routes` above —
+    // source, stop the workload one runs): deployer+ only, same reasoning as `build_routes` above —
     // building a container is a privileged, resource-consuming operation.
     // Build-status/build-logs reads stay in `mcp::router()` below, at plain
     // `require_auth` (ownership-checked inside the handler).
