@@ -53,17 +53,20 @@ pub(crate) struct RegisterCodingAgentResponse {
     created: bool,
 }
 
-fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
     match integration_id {
         "claude" => Some(("claude-code", "Claude Code")),
         "opencode" => Some(("opencode", "OpenCode")),
         "codex" => Some(("codex", "Codex")),
         "cursor" => Some(("cursor", "Cursor")),
+        // The replay-eval runner's own identity: its calls may carry an attempt tag
+        // (`x-nasiko-eval-attempt`), which the router keeps for this integration only.
+        "eval" => Some(("nasiko-eval", "Nasiko Eval")),
         _ => None,
     }
 }
 
-fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
+pub(crate) fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
     let mut normalized = String::new();
     let mut pending_separator = false;
     for character in username.chars().flat_map(char::to_lowercase) {
@@ -605,6 +608,23 @@ fn default_limit() -> i64 {
     50
 }
 
+/// The response header carrying how many agents a listing matches across all its pages. The
+/// conventions put a list's `total_count` in its envelope (`oss/docs/API_CONVENTIONS.md`,
+/// section 1); this list predates the envelope and its body stays the bare array every client
+/// reads, so the count rides a header instead. A page shorter than `limit` is still the last one.
+pub const TOTAL_COUNT_HEADER: &str = "x-total-count";
+
+/// `response` with [`TOTAL_COUNT_HEADER`] set to `total`: the full filtered count, never the size
+/// of the page. Counted by its own statement, so a write between the two can leave it one off the
+/// rows; a client pages by short page, not by the total.
+pub fn with_total_count(mut response: Response, total: i64) -> Response {
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static(TOTAL_COUNT_HEADER),
+        axum::http::HeaderValue::from(total),
+    );
+    response
+}
+
 /// List agents visible to the caller (superuser → all; otherwise owner ∪
 /// public ∪ user-grant — see `agent_access_predicate`).
 #[utoipa::path(
@@ -613,7 +633,8 @@ fn default_limit() -> i64 {
     tag = "catalog",
     params(ListQuery),
     responses(
-        (status = 200, description = "Agents visible to the caller", body = [Agent]),
+        (status = 200, description = "One page of the agents visible to the caller", body = [Agent],
+            headers(("x-total-count" = i64, description = "How many agents match across all pages"))),
     ),
 )]
 pub(crate) async fn list(
@@ -626,18 +647,12 @@ pub(crate) async fn list(
         Err(e) => return e.into_response(),
     };
 
-    match list_agents(
-        &state,
-        user_id,
-        claims.is_superuser,
-        q.owner,
-        q.status.as_deref(),
-        q.limit,
-        q.offset,
-    )
-    .await
-    {
-        Ok(list) => Json(list).into_response(),
+    let scope = ListScope::of(&state, user_id, claims.is_superuser).await;
+    let status = q.status.as_deref();
+    let page = scope.page(&state, q.owner, status, q.limit, q.offset);
+    let total = scope.count(&state, q.owner, status);
+    match tokio::try_join!(page, total) {
+        Ok((list, total)) => with_total_count(Json(list).into_response(), total),
         Err(e) => {
             tracing::error!(%e, "list agents: db error");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -654,47 +669,105 @@ pub async fn list_agents(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    let limit = limit.clamp(1, 100);
-    let offset = offset.max(0);
+    ListScope::of(state, user_id, is_superuser)
+        .await
+        .page(state, owner, status, limit, offset)
+        .await
+}
 
-    let (scope_user, org_granted): (Option<Uuid>, Vec<String>) = if is_superuser {
-        (None, Vec::new())
-    } else {
+/// How many agents [`list_agents`] matches across every page, under the same scope and filter.
+pub async fn count_agents(
+    state: &AppState,
+    user_id: Uuid,
+    is_superuser: bool,
+    owner: Option<Uuid>,
+    status: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    ListScope::of(state, user_id, is_superuser)
+        .await
+        .count(state, owner, status)
+        .await
+}
+
+/// Which agents a listing may show: every agent for a superuser, otherwise the caller's own, the
+/// public ones, and those granted to them (`agent_access_predicate`).
+struct ListScope {
+    user: Option<Uuid>,
+    org_granted: Vec<String>,
+}
+
+impl ListScope {
+    async fn of(state: &AppState, user_id: Uuid, is_superuser: bool) -> Self {
+        if is_superuser {
+            return Self {
+                user: None,
+                org_granted: Vec::new(),
+            };
+        }
         let identity = nasiko_auth::Identity {
             user_id: user_id.to_string(),
             username: String::new(),
             is_superuser: false,
         };
-        (
-            Some(user_id),
-            state.auth.org_granted_agent_ids(&identity).await,
+        Self {
+            user: Some(user_id),
+            org_granted: state.auth.org_granted_agent_ids(&identity).await,
+        }
+    }
+
+    /// The listing's `FROM ... WHERE`: `$1` owner, `$2` status, `$3` caller, `$4` org grants.
+    fn filter() -> String {
+        format!(
+            r#"FROM agents
+               WHERE deleted_at IS NULL
+                 AND NOT is_internal
+                 AND ($1::uuid IS NULL OR owner_id = $1)
+                 AND ({access})
+                 AND ($2::text IS NULL OR status = $2)"#,
+            access = agent_access_predicate("$3", "$4", "agents")
         )
-    };
+    }
 
-    let sql = format!(
-        r#"SELECT * FROM agents
-           WHERE deleted_at IS NULL
-             AND NOT is_internal
-             AND ($1::uuid IS NULL OR owner_id = $1)
-             AND ({access})
-             AND ($2::text IS NULL OR status = $2)
-           ORDER BY created_at DESC
-           LIMIT $4 OFFSET $5"#,
-        access = agent_access_predicate("$3", "$6", "agents")
-    );
+    async fn page(
+        &self,
+        state: &AppState,
+        owner: Option<Uuid>,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Agent>, sqlx::Error> {
+        let sql = format!(
+            "SELECT * {} ORDER BY created_at DESC LIMIT $5 OFFSET $6",
+            Self::filter()
+        );
+        let mut agents = sqlx::query_as::<_, Agent>(&sql)
+            .bind(owner)
+            .bind(status)
+            .bind(self.user)
+            .bind(&self.org_granted)
+            .bind(limit.clamp(1, 100))
+            .bind(offset.max(0))
+            .fetch_all(&state.db)
+            .await?;
+        reconcile_running_status(state, &mut agents).await;
+        Ok(agents)
+    }
 
-    let mut agents = sqlx::query_as::<_, Agent>(&sql)
-        .bind(owner)
-        .bind(status)
-        .bind(scope_user)
-        .bind(limit)
-        .bind(offset)
-        .bind(&org_granted)
-        .fetch_all(&state.db)
-        .await?;
-
-    reconcile_running_status(state, &mut agents).await;
-    Ok(agents)
+    async fn count(
+        &self,
+        state: &AppState,
+        owner: Option<Uuid>,
+        status: Option<&str>,
+    ) -> Result<i64, sqlx::Error> {
+        let sql = format!("SELECT count(*) {}", Self::filter());
+        sqlx::query_scalar(&sql)
+            .bind(owner)
+            .bind(status)
+            .bind(self.user)
+            .bind(&self.org_granted)
+            .fetch_one(&state.db)
+            .await
+    }
 }
 
 /// A container that crashed after its last deploy/restart call still reads
