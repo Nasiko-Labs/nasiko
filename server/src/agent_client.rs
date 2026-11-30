@@ -1,12 +1,7 @@
 //! The HTTP client the server calls agents with: the agent proxy, A2A dispatch, the
 //! orchestrator's agent tool calls, MAF steps and HITL resume deliveries.
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
-
-use nasiko_mcp_gateway::net::is_blocked_ip;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 /// Builds the client for server-to-agent calls.
 ///
@@ -24,99 +19,13 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 /// `http://169.254.169.254/...` would hand the cloud metadata server's answer to
 /// the member, as the MCP gateway's guarded client once did (its redirect policy,
 /// `nasiko_mcp_gateway::net`).
-///
-/// Unless `allow_private` (`AGENT_ALLOW_PRIVATE_URLS`) is set, it also checks every
-/// address a host name resolves to, at connect time ([`AgentResolver`]). The save-time
-/// check resolves the name once; a name the member controls can resolve to a public
-/// address then and to `169.254.169.254` a minute later (DNS rebinding).
-pub fn build(timeout: Duration, allow_private: bool) -> reqwest::Client {
-    let builder = reqwest::Client::builder()
+pub fn build(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
         .pool_max_idle_per_host(0)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
-    let builder = if allow_private {
-        builder
-    } else {
-        builder.dns_resolver(Arc::new(AgentResolver))
-    };
-    builder
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("failed to build the agent http client")
-}
-
-/// Resolves agent host names and drops the addresses the server must not reach for a
-/// member. reqwest connects to exactly the addresses returned here, so the check and
-/// the connection share one lookup.
-///
-/// One client serves both kinds of agent, so the rule goes by the shape of the name:
-///
-/// - **A platform name** (one label, such as a Docker container name or `localhost`,
-///   or a name under `.cluster.local`, a Kubernetes Service) is how the runtime
-///   addresses the agents it deployed. Private addresses are expected there; only
-///   link-local ones (the cloud metadata server) are dropped.
-/// - **Any other name** is one a member registered. Every non-public address is
-///   dropped, as `check_public_url` refuses it at save.
-///
-/// A member cannot register a platform name: at save it resolves to a private address
-/// or to nothing, and `check_public_url` refuses both. An IP literal never reaches a
-/// resolver; a registered one was checked at save and cannot change.
-#[derive(Debug, Default)]
-struct AgentResolver;
-
-impl Resolve for AgentResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let addrs: Addrs = Box::new(allowed_addresses(&host, resolved)?.into_iter());
-            Ok(addrs)
-        })
-    }
-}
-
-/// The addresses `host` resolved to that the client may connect to; `Err` when none.
-fn allowed_addresses(
-    host: &str,
-    resolved: impl Iterator<Item = SocketAddr>,
-) -> Result<Vec<SocketAddr>, String> {
-    let platform = is_platform_name(host);
-    let allowed: Vec<SocketAddr> = resolved
-        .filter(|address| address_allowed(address.ip(), platform))
-        .collect();
-    if allowed.is_empty() {
-        return Err(format!(
-            "agent host '{host}' did not resolve to an address the server may reach"
-        ));
-    }
-    Ok(allowed)
-}
-
-/// Whether `host` is a name the platform's runtimes give their agents: one label, or
-/// a Kubernetes cluster name.
-fn is_platform_name(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    !host.contains('.') || host.ends_with(".cluster.local")
-}
-
-/// Whether the client may connect to `ip` for a host of the given kind.
-fn address_allowed(ip: IpAddr, platform_name: bool) -> bool {
-    if platform_name {
-        !is_link_local(ip)
-    } else {
-        !is_blocked_ip(ip)
-    }
-}
-
-/// 169.254.0.0/16 and fe80::/10, and the IPv4-mapped form: where the cloud metadata
-/// server lives. No runtime places an agent there.
-fn is_link_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.is_link_local(),
-            None => (v6.segments()[0] & 0xffc0) == 0xfe80,
-        },
-    }
 }
 
 #[cfg(test)]
@@ -169,7 +78,7 @@ mod tests {
     #[tokio::test]
     async fn every_agent_request_opens_its_own_connection() {
         let (url, accepted) = counting_listener().await;
-        get_twice(&build(Duration::from_secs(5), true), &url).await;
+        get_twice(&build(Duration::from_secs(5)), &url).await;
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
@@ -187,95 +96,12 @@ mod tests {
                 });
             }
         });
-        let response = build(Duration::from_secs(5), true)
+        let response = build(Duration::from_secs(5))
             .post(&url)
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FOUND);
-    }
-
-    #[test]
-    fn platform_names_are_one_label_or_cluster_local() {
-        for host in [
-            "localhost",
-            "agent-1234",
-            "nasiko-agent-x.nasiko-agents.svc.cluster.local",
-            "svc.CLUSTER.local.",
-        ] {
-            assert!(is_platform_name(host), "{host} should be a platform name");
-        }
-        for host in [
-            "agent.example.com",
-            "metadata.google.internal",
-            "printer.local",
-            "cluster.local.evil.com",
-        ] {
-            assert!(
-                !is_platform_name(host),
-                "{host} should not be a platform name"
-            );
-        }
-    }
-
-    #[test]
-    fn a_registered_name_reaches_public_addresses_only() {
-        for ip in [
-            "10.0.0.5",
-            "127.0.0.1",
-            "169.254.169.254",
-            "::ffff:10.0.0.5",
-            "fd00::1",
-        ] {
-            assert!(!address_allowed(ip.parse().unwrap(), false), "{ip}");
-        }
-        assert!(address_allowed("93.184.216.34".parse().unwrap(), false));
-    }
-
-    #[test]
-    fn a_platform_name_reaches_private_addresses_but_never_link_local() {
-        for ip in ["10.0.0.5", "127.0.0.1", "172.18.0.4", "::1"] {
-            assert!(address_allowed(ip.parse().unwrap(), true), "{ip}");
-        }
-        for ip in ["169.254.169.254", "::ffff:169.254.169.254", "fe80::1"] {
-            assert!(!address_allowed(ip.parse().unwrap(), true), "{ip}");
-        }
-    }
-
-    /// `localhost` is a platform name (the Docker runtime's), so the guarded client
-    /// still reaches a local agent.
-    #[tokio::test]
-    async fn the_guarded_client_reaches_a_platform_name() {
-        let (url, accepted) = counting_listener().await;
-        let url = url.replace("127.0.0.1", "localhost");
-        let body = build(Duration::from_secs(5), false)
-            .get(&url)
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert_eq!(body, "ok");
-        assert_eq!(accepted.load(Ordering::SeqCst), 1);
-    }
-
-    /// A registered name that rebinds to the metadata server keeps no address, so the
-    /// request fails before any connection is opened.
-    #[test]
-    fn a_rebound_registered_name_keeps_no_address() {
-        let rebound = [
-            "169.254.169.254:0".parse().unwrap(),
-            "10.0.0.5:0".parse().unwrap(),
-        ];
-        assert!(allowed_addresses("agent.example.com", rebound.into_iter()).is_err());
-
-        let mixed = [
-            "10.0.0.5:0".parse().unwrap(),
-            "93.184.216.34:0".parse().unwrap(),
-        ];
-        let kept = allowed_addresses("agent.example.com", mixed.into_iter()).unwrap();
-        assert_eq!(kept, vec!["93.184.216.34:0".parse::<SocketAddr>().unwrap()]);
     }
 
     /// The control: the same listener sees a pooled client reuse one connection, so
