@@ -179,130 +179,27 @@ The `contextId` of a `message/send` or `message/stream` is the session id:
   instead.
 
 The response is an SSE stream. While the harness works, it carries `working` status updates
-tagged with `metadata.kind` set to `tool_call`, `thought`, `plan` or `mode`: a tool call or plan
-carries a small data part (identity and status, never the tool's raw input or output), a thought
-carries its text, and a `mode` update carries one of the [mode events](#session-modes). A client
-that does not know a kind ignores it. Reply text arrives in further `working` updates, and the stream ends with a terminal
+tagged with `metadata.kind` set to `tool_call`, `thought` or `plan`: a tool call or plan carries a
+small data part (identity and status, never the tool's raw input or output), and a thought carries
+its text. Reply text arrives in further `working` updates, and the stream ends with a terminal
 `completed` update that carries the full reply.
 
 Approvals are the user's choice, set on their harness agent: its `hitl_enabled`, read on every
 turn. It is off when the agent is created, and then every tool call the harness asks permission for
-is approved, unless the session's [mode](#session-modes) holds it to less. The owner turns it on with
-`PUT /api/agents/{id}` and `{"hitl_enabled": true}`; it then applies to every session of that harness.
-With it on, or with a session mode below `auto`, Codex runs with `approval_policy="untrusted"`,
-OpenCode with its `edit`, `bash`, `webfetch` and `websearch` permissions set to `ask`, and Claude
-Code asks by default; each permission prompt surfaces as a human-in-the-loop approval in the same
-way it does for other coding agents on the platform. (On an `env`-mode sandbox the harness's own
-ask-before-acting settings change only when the sandbox is created again; section 9.) An approval lives only as long as the turn that asked it. While the turn waits on it the turn is
+is approved. The owner turns it on with `PUT /api/agents/{id}` and `{"hitl_enabled": true}`; it
+then applies to every session of that harness. With it on, Codex runs with
+`approval_policy="untrusted"`, OpenCode with its `edit`, `bash` and `webfetch` permissions set to
+`ask`, and Claude Code asks by default; each permission prompt surfaces as a human-in-the-loop
+approval in the same way it does for other coding agents on the platform. (On an `env`-mode
+sandbox the harness's own ask-before-acting settings change only when the sandbox is created again;
+section 9.) An approval lives only as long as the turn that asked it. While the turn waits on it the turn is
 live, which keeps the session from being suspended, for at most `AGENT_CALL_TIMEOUT_SECS`. When the
 turn ends (it completes, reaches `AGENT_CALL_TIMEOUT_SECS`, is cancelled, or loses the session), the
 approvals it asked that nobody answered are closed. An answer given after that does not resume the
 work; send a new message.
 
-A person answers an approval with `POST /api/hitl/{id}/resolve` (`decision`, and optionally `scope`
-and `note`). Every answer is for that one call: the pending `approval` event's `scopes` is `["once"]`,
-and the agent is answered with its one-time option whatever the person chose (the agent's own
-standing options are never offered; see [session modes](#session-modes)). A coding approval takes `scope: "session"` as an
-alias of `once`, which older clients send: it is recorded as `once`, so the settled `approval`
-event reports `once`, and no standing grant is stored. Any other scope, `turn` included, is `400`.
-
 Only users drive harness sessions. An agent calling through the proxy cannot start a turn on one
 (the request is refused with a JSON-RPC invalid-request error).
-
-### Masking secrets
-
-What a session sends to clients and stores is a masked copy. These carry no secret that the masking
-recognizes: a tool call's output (text blocks, embedded text resources, raw output), a terminal's command,
-working directory and output, a tool call's title (for Codex the title of a command is the command line),
-the text of a diff (its hunk lines and its whole old and new text, in a call's `args`, in the applied-change
-block, in the "Changes" panel and in `GET /api/sessions/{id}/tools/{tool_id}/diff`), the reasons of a tool
-call's `risk` (see [Risk of a tool call](#risk-of-a-tool-call)), and the approval question
-(its tool call, its `action`, the names of its options, and the `tool_name` stored with it). Masking changes
-only the copy that leaves the server. It never touches what is written to the workspace, what the agent
-receives or is answered with, or the hashes a diff is checked against. A masked diff keeps its structure: the
-same lines, counts, line numbers and `exact`, with only the text of a line replaced.
-
-A secret is found by name and by value, and replaced by `••••`:
-
-- **By name:** a JSON field, a flag (`--token x`) or a variable (`API_KEY=x`) whose name has `token`, `secret`,
-  `password`, `credential`, `authorization`, `api_key`, … as a whole word. `issue_key` and `monkey` are not
-  secret. In free text a plural alone (`max_tokens=4096`) is a count, not a secret.
-- **By value:** `sk-…` keys (OpenAI, Anthropic), GitHub, Slack, AWS and Google API keys, a Nasiko gateway
-  credential, a JWT, the credential of an `Authorization: Basic` or `Bearer` header and a bare
-  `Basic <base64>`, the password of `scheme://user:password@host` and of `-u user:password` /
-  `--user user:password` on curl, wget and httpie (the user stays), and PEM private keys (every line of the key
-  is masked, so a diff keeps its line count).
-
-Masking is best-effort, not a guarantee. It finds the forms above and nothing else: a password written
-`password: x`, a key of a provider not listed, or a secret in a sentence is sent as written. A key still
-arriving in a terminal's streamed output is shown as far as it has come until enough of it is there to be
-recognized; the block is then sent again, masked. The agent's reply and thought text are not masked, and neither
-is the reply stored in the session's history.
-
-### Risk of a tool call
-
-A tool event carries a `risk`: a `severity` (`none`, `low`, `medium`, `high`) and the `reasons` for it, each a
-`code`, a `message` and an `origin`. It is advisory: it allows and denies nothing, and the approval card shows it
-to the person deciding. The `args` of a call are cut to keep an event small (a command to 4 KB, a list of paths
-to its first 20, with `count` the total), but `risk` is judged on what the call asked for **whole**, so a danger
-past a cut is still reported; it is sent again whenever it changes, even when the cut `args` did not.
-
-- **Paths.** `outside_workspace` is a path outside `/workspace`, `/scratch` and `/tmp`, or one that names no
-  place (`~`, `~user`, `$HOME/x`, as for the [session modes](#session-modes)); `sensitive_path` a path that
-  holds credentials, SSH keys, a private key, git's own data or a CI definition. A path is read where it leads: `.` and `..` are resolved on the text, by the same code the
-  [session modes](#session-modes) use to place a path against the workspace, so `/workspace/../etc/passwd`
-  and a relative `../../x` are outside, and `/workspace/a/../b` is not. A relative path is read from the
-  command's working directory when it gives one, else from the workspace, moved by the `cd`s the command line
-  makes (below). Nothing touches a filesystem, so a symbolic link out of the workspace is not seen.
-- **Commands.** The command line is read for what it runs, not just its first word:
-  - It is split into commands on `;`, newlines, `&&`, `||`, `&`, `|` and parentheses, outside quotes (`echo "a; b"`
-    is one command; `2>&1` and `&>file` are redirects, not separators). `sudo`, `doas`, `env`, `exec`, `time`,
-    `nohup` and `command` (with their options), and the keywords a command follows (`then`, `do`, `else`, `{`, `!`),
-    are looked through to the command they run, so `if x; then rm -rf ~; fi` is read as `rm -rf ~`.
-  - A script handed to a shell (`bash -c '…'`, `sh -lc …`), `eval`, `$(…)`, backticks, `<(…)`, `xargs` and
-    `find -exec` is read as a command line of its own, up to four levels deep; deeper is reported as
-    `unreadable_command` (medium) rather than skipped.
-  - `recursive_delete` (`rm -r`), `sudo`, `force_push`, and `destructive_command` (high) for what throws work
-    away: `git clean` with `-f` (not a dry run), `git reset --hard`, `find -delete`, `shred`.
-    `recursive_permissions` (medium) is `chmod`, `chown` or `chgrp` with `-R`.
-  - `pipe_to_shell` (high) is running what the network gave: `curl … | sh`, `bash -c "$(curl …)"`,
-    `source <(curl …)`, and a file an earlier step of the same line downloaded and then runs, with an
-    interpreter, with `source` or `.`, or as a program (`curl -o i.sh … && sh i.sh`, `… && . ./i.sh`).
-  - `cd` is followed through the line, so `cd sub && make && cd ..` does not report the last `..`, while
-    `cd sub && cd ../.. && ls` does. A `cd` moves the directory only when it stands alone in the shell the
-    line runs in and follows the line's order (`;`, a newline, `&&`, the `{ }` and `if` bodies). One in a
-    pipeline (`cd sub | cat`), in the background (`cd sub &`), inside `( … )` or `$(…)`, or in a `bash -c`
-    script ends with that subshell and moves nothing outside it; a script starts where its caller is.
-  - The paths a command names (a word starting `/` or `~`, a sensitive name, one with a `..` segment, the file of
-    `curl -d @file` / `-F f=@file`, the target of `dd of=`).
-- **Network.** `external_network` (medium): a fetch call, and a command that runs `curl`, `wget`, `nc`, `ncat`,
-  `netcat`, `socat`, `telnet`, `ssh`, `scp`, `sftp`, `ftp`, or `rsync` to another machine. A request to this machine
-  (`localhost`, a loopback address) is not one; a target that cannot be read (`curl $URL`) is. `git push`,
-  `git pull` and package managers are not reported. The reasons for an MCP server (`untrusted_mcp`,
-  `destructive_mcp`) are defined but not yet produced: no call passes the server's class in.
-
-What the command parser does not read: variables (`$HOME`, `$URL`), functions and aliases, the script of a heredoc
-(its lines are read as commands), what a command not named above does, `docker exec` / `kubectl exec` (they run
-elsewhere), and an option written `--flag=value`.
-
-How far `cd` is followed, and where it stops:
-- Each `cd` is taken to succeed, so a `cd` to a directory that is not there is followed as if it were.
-- Where the text does not say where the shell ends up, the directory is **unknown**, and a relative path that
-  climbs with `..` or names a sensitive file is then read as outside the workspace: a bare `cd`, `cd -`,
-  `cd ~`, a variable or a glob (`cd $DIR`, `cd src/*`), and a `cd` that may not have run (`cd x || exit 1`,
-  `false || cd x`). So `for d in a b; do cd $d && make; cd ..; done` reports the `..`. An absolute `cd`
-  (`cd /workspace/x`) says where the shell is again.
-- `pushd` and `popd` are not followed, nor are `env -C dir` and `sudo -D dir`, nor `eval 'cd x'`: the directory is
-  left where it was.
-- A relative word that is not a path by the rules above (`cat shadow` after `cd /etc`) is not judged; the `cd`
-  into the outside directory is what is reported.
-
-A call that is a command (an `execute` call, or an `other` one with a `command`) is shown as that command, never
-as a diff of a patch its text happens to contain.
-
-A reason names the path or word it is about, masked as above and cut to 256 bytes. A word of a command that
-masking hid (the value after `--password`) is shown as `••••` in a reason too, though the command is still
-judged on it.
 
 ### Tasks
 
@@ -356,14 +253,11 @@ failure.
 | Route | Purpose | Success | Errors |
 |-------|---------|---------|--------|
 | `GET /api/harnesses` | Enabled harnesses | `200` | |
-| `POST /api/sessions` | Open a session `{harness, repo?, mode?}`: creates your harness agent for the harness if you have none, and starts the session's sandbox, set up for `mode` when one is given (`plan`, `ask`, `auto_edit` or `auto`, checked as `PUT …/mode` checks it, before anything is written) | `201`, the session `starting` or `running` | `401` `unauthorized`, `400` `invalid_repo`, `400` `unknown_harness`, the `PUT …/mode` refusals for `mode`, `403` `harness_sessions_disabled`, an edition's refusal (for instance `402`), `503` `harness_not_ready`, `409` `harness_agent_name_taken` (you have another agent named `harness-<harness id>`), `500` |
+| `POST /api/sessions` | Open a session `{harness, repo?}`: creates your harness agent for the harness if you have none, and starts the session's sandbox | `201`, the session `starting` or `running` | `401` `unauthorized`, `400` `invalid_repo`, `400` `unknown_harness`, `403` `harness_sessions_disabled`, an edition's refusal (for instance `402`), `503` `harness_not_ready`, `409` `harness_agent_name_taken` (you have another agent named `harness-<harness id>`), `500` |
 | `GET /api/sessions` | List your sessions, newest activity first. Query: `harness`, `state`, `limit` (1-200, default 50), `cursor`; a superuser may add `user_id` | `200`, a cursor-paged list of the object below | `400` `invalid_parameter`, `403` `forbidden` (`user_id` of someone else), `500` |
 | `GET /api/sessions/{id}` | Read your session | `200` | `404` `session_not_found` |
 | `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session (owner or superuser) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
 | `POST /api/sessions/{id}/suspend` | Suspend its sandbox | `204`, or `202` while another suspend is finishing | `404`, `409` `session_busy`, `502` `sandbox_error`, `500` |
-| `GET /api/sessions/{id}/tools/{tool_id}/diff` | Git's diff against `HEAD` in the running sandbox: of `?path=` (and `&old_path=` for a move), or of every changed file without it. `{tool_id, files}` | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
-| `GET /api/sessions/{id}/modes` | The session's [mode](#session-modes), the cap on it, which modes can be picked, and the agent's own modes | `200` | `404` `session_not_found`, `500` |
-| `PUT /api/sessions/{id}/mode` | Pick the session's mode `{mode}`: `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`; takes effect at the next turn | `200` | `400` `unknown_mode` `unknown_agent_mode` `agent_mode_not_selectable` `mode_unsupported_harness`, `403` `mode_above_ceiling`, `404` `session_not_found`, `409` `agent_modes_unknown`, `500` |
 
 Opening a session first asks the server's session admission (`SessionAdmission`,
 `server/src/sessions/admission.rs`), before anything is written for it. `POST /api/sessions` checks
@@ -388,40 +282,6 @@ sandbox starts.
 
 Suspend answers `204` when there is nothing to do (no sandbox, or already parked). It answers
 `409` while a turn is using the session; a turn that starts during the suspend wins.
-
-During a turn, every edit, delete or move that finishes is followed by `git diff HEAD` of its files
-in the sandbox, and the turn's stream sends a `changes` event: the files that now differ from `HEAD`
-(`op`, `added` / `removed`, hunks) and the paths that no longer do. A client merges them by `path` into
-its "Changes" panel, one entry per file however often it was edited. Nothing is stored; after a
-reload the route above gives the same view while the sandbox runs.
-
-**Files and commands the agent asks Nasiko to handle** (TECH-2026-019 §4, §7;
-`server/src/coding/client_methods.rs`). ACP lets the client offer to write files and run commands for
-the agent (`fs/*`, `terminal/*`). Nasiko offers them to Claude Code only: its adapter then routes its
-`Read`, `Write`, `Edit` and `Bash` tools through them, while Codex and OpenCode do their own work (Codex
-is offered `_meta.terminal_output` instead, and streams each command's output in its tool updates;
-offering OpenCode file writes would make it write an approved edit twice). Nasiko does the work in the
-sandbox through the shim (`/control/write-file`, `/control/terminal/*`), first holding it to the
-session's mode: a write or a command `decide()` refuses (both, in `plan`) is never made, and the agent
-gets error `-32000` "<mode> mode does not allow <action>". Where the mode says `ask` (every write and
-command in `ask`; commands and writes outside the workspace in `auto_edit`), the write or the command
-runs only if a person approved exactly that operation through `session/request_permission` earlier in
-the same turn. The approval is bound to the request's `rawInput` (the adapters send no tool kind or
-locations on a permission request): an approved `{file_path, content}` write covers one write of that
-content to that file, an approved `{file_path, old_string, new_string, replace_all?}` edit covers one
-write whose content is the file as it is now with that replacement applied, and an approved
-`{command}` covers one command with exactly that command line. A rejection, a cancellation (how a
-timed-out or abandoned approval ends), an option the agent never offered, or no one to ask records
-nothing; each approval is spent by the call it lets through, and nothing carries over to the next
-turn (`server/src/coding/modes/approvals.rs`). Without one the agent gets error `-32000` "<mode> mode needs
-a person's approval for <action>; ask for permission first", so an agent that skips the question, or
-sits in a native mode that never asks, cannot write or run anything a person did not approve. A
-session that picked no mode is not held to one. The tool call that embeds the terminal gets its `terminal` block filled (`command`,
-`cwd`, `output` as one stream with `stderr_lines`, `exit_code` or `signal`, `truncated`; a later `tool`
-event replaces the block with the same `terminal_id`), and the call a decision applied to gets
-`authorization {decision, mode, decided_by, enforced: true}`, where `decided_by` is `"person"` when an
-approval let it through and `"mode_gate"` otherwise. Claude Code's `Glob`,
-`Grep`, `NotebookEdit`, web tools and the user's own MCP servers still run inside the agent.
 
 Delete answers `409` while a turn (or a suspend) holds the session; a running turn is never
 killed, so suspend first. The sandbox is released on a best-effort basis (a failure is logged
@@ -469,14 +329,12 @@ Content-Type: application/json
     "sandbox_ref": null,
     "last_turn_at": null,
     "suspended_at": null,
-    "workspace_repo": "https://github.com/acme/app.git",
-    "desired_mode": null
+    "workspace_repo": "https://github.com/acme/app.git"
   }
 }
 ```
 
-`desired_mode` is the [mode](#session-modes) the user picked (`plan`, `ask`, `auto_edit`, `auto` or
-`agent:<id>`), `null` until they pick one. `GET /api/sessions/{id}` returns the same object. Someone else's session is
+`GET /api/sessions/{id}` returns the same object. Someone else's session is
 `404 {"error": "session not found", "code": "session_not_found"}`.
 
 Suspend a session, then the answer while another suspend is finishing:
@@ -506,227 +364,18 @@ The optional `repo` is stored as the session's `workspace_repo`. It must be a UR
 The scp form `git@github.com:org/repo.git` is rejected with the hint
 `use ssh://git@host/org/repo.git`.
 
-### Session modes
-
-A session runs in one of four modes, whichever harness drives it. They form a ladder from the least
-an agent may do on its own to the most: `plan` < `ask` < `auto_edit` < `auto`.
-
-| Mode | read, search, think | fetch | edit, delete, move | command |
-|------|---------------------|-------|--------------------|---------|
-| `plan` | allowed | allowed | refused | refused |
-| `ask` | allowed | asks a person | asks a person | asks a person |
-| `auto_edit` | allowed | asks a person | allowed inside the workspace, otherwise asks a person | asks a person |
-| `auto` | allowed | allowed | allowed | allowed |
-
-A tool call the agent does not classify, and a request to switch its own mode, ask a person in
-every mode below `auto`: a person decides what no rule covers. An edit that names no path counts as
-outside the workspace. "Asks a person" is the ordinary approval: a `hitl_requests` row, the `hitl`
-frame on the stream, and a decision before the turn's deadline; an unanswered request is denied.
-"Refused" answers the agent's request with its reject option and puts a `denied` event on the
-stream; no person is asked. The policy is one function (`nasiko_types::session_mode::decide`), so
-everything that enforces a mode agrees.
-
-The *workspace* is the session's working directory and its scratch area. Paths are compared as
-text (`.` and `..` are resolved, symlinks are not), so this decides when a person is asked; the
-sandbox is what contains an agent. A path written as a home directory (`~`, `~/x`, `~user`) or a variable
-(`$HOME/x`) names no place that can be checked, so it counts as outside the workspace: an edit of
-`~/.bashrc` is asked about in `auto_edit`, never allowed as if it were a file named `~` in the workspace.
-
-**Picking a mode.**
-
-```http
-PUT /api/sessions/4f0c6c1e-…/mode
-Content-Type: application/json
-
-{ "mode": "auto_edit" }
-```
-
-```json
-{ "data": { "desired": "auto_edit", "effective": "auto_edit", "applies": "next_turn", "warnings": [] } }
-```
-
-The pick is stored and takes effect at the session's next turn; a turn already running keeps the
-mode it started in. Picking never touches the session's lease, so it is allowed at any time.
-`mode` is one of the four names, or `agent:<id>` (below).
-
-```http
-GET /api/sessions/4f0c6c1e-…/modes
-```
-
-```json
-{
-  "data": {
-    "desired": "auto_edit",
-    "effective": "auto_edit",
-    "managed": true,
-    "ceiling": "auto",
-    "canonical": [
-      { "mode": "plan", "enabled": true },
-      { "mode": "ask", "enabled": true },
-      { "mode": "auto_edit", "enabled": true },
-      { "mode": "auto", "enabled": true }
-    ],
-    "agent_modes": [
-      { "id": "plan", "name": "Plan", "description": null, "selectable": true, "counts_as": "plan" }
-    ],
-    "current_agent_mode_id": "default",
-    "warnings": []
-  }
-}
-```
-
-`effective` is what Nasiko enforces: the pick (or the legacy level, below), held under the cap.
-`managed` says whether Nasiko's gate runs for the session at all. A mode above the cap has
-`"enabled": false, "reason": "above_ceiling"`. `agent_modes` are the agent's own modes as it last
-advertised them, so it is empty until a turn has opened the session; `counts_as` is the Nasiko mode
-each one counts as against the cap. `warnings` explains a result that is not exactly what was asked for.
-
-**A session that never picked** (`desired_mode` is `null`) behaves exactly as it did before modes
-existed: the agent's `hitl_enabled` flag decides, so with HITL off every request is approved (the
-equivalent of `auto`) and with it on every request goes to a person (stricter than `ask`). No gate
-runs for it, and its sandbox is not touched. The one exception is an administrator's cap that is
-below what that behaviour amounts to: then the session is held to the cap.
-
-**The cap.** An administrator can limit the highest mode a session on an agent may use:
-`PUT /api/agents/{id}` with `"max_session_mode": "plan" | "ask" | "auto_edit" | "auto"`, or `null` to
-clear it (superusers only, both to set and to clear: a cap the agent's owner could lift would not be
-one; an update that leaves the field out keeps it). With no cap, `auto` is off by default
-(TECH-2026-019 §3): a session can be picked into at most `auto_edit`, and no higher than its agent's
-own configuration already allows, so `ask` while the agent's HITL flag is on. A harness agent is its
-user's own and so is its HITL flag, which is why the flag alone does not decide: only a superuser's
-cap lets `auto` in. A HITL agent stays at `ask` until an administrator raises its cap (to `auto_edit`
-or `auto`). The default is about picks only: a session that never picked keeps running as before. A pick above the ceiling is `403 mode_above_ceiling`; a cap lowered
-afterwards holds the session down at its next turn, with a warning, and an `agent:<id>` pick the cap
-no longer allows runs as the cap through the harness's map instead of switching the agent into its own
-looser mode.
-
-**How a mode is enforced.** Nasiko can only gate what an agent asks about, so three things work
-together:
-
-1. *The agent is forced to ask.* A session held to a mode below `auto` (or by HITL) has its
-   sandbox created with the agent in its ask-everything posture (the profile's OpenCode
-   `permission` rules, Codex's approval flags, Claude Code's default). The posture does not depend on
-   the mode, so switching modes never restarts the harness. Opening a session starts its sandbox,
-   so a session opened with `mode` (`POST /api/sessions`) has the posture from the outset; a sandbox
-   made before the session needed it (a mode picked after opening, say) is stopped and created again
-   on the first turn that needs it; its files stay (`chat_sessions.ask_posture` records which
-   sandboxes have it).
-2. *Nasiko's gate decides.* Each permission request the agent sends is answered by the table above.
-3. *The agent is put in its own matching mode*, so it behaves accordingly (Claude's plan mode, say).
-   This is done at the start of every turn and is checked: below `auto`, a switch that fails (or an
-   agent known to sit in a looser mode with nowhere stricter to go) stops the turn before it is
-   prompted, with `503` and `{"error": …}` naming the mode, instead of running it ungated.
-
-**Approval enforcement per harness** (`server/src/coding/modes/{gate,operation,approvals}.rs`). The
-three adapters ask differently, and the gate reads each in its own shape (checked against their
-source at the pinned versions: `claude-code-acp` 0.16.2, `codex-acp` 0.16.0, OpenCode 1.19.5):
-
-| | Claude Code | Codex | OpenCode |
-|---|---|---|---|
-| How it asks | `canUseTool`: no `kind`, `rawInput` = the tool input (`Bash {command}`, `Write {file_path, content}`, `Edit {…old_string, new_string}`) | exec and patch approvals: `kind` from Codex's own command parser (`cat …` is `read`), `rawInput` = the Codex event (`command: [argv]`, `changes: {path: {type, move_path}}`) | `permission.asked`: `kind` from the permission name, `rawInput` = its metadata (`{command, cwd}`, `{filepath, diff}`, `{files: […]}`, `{url}`, `{query}`) |
-| Who runs it | Nasiko, through the client methods (`fs/write_text_file`, `terminal/create`) | Codex itself | OpenCode itself |
-| What makes it ask | its default mode, switched to every turn | `approval_policy="untrusted"` (every patch, every command outside Codex's read-only safe list), `sandbox_mode="workspace-write"`, `web_search="disabled"` (Codex's web search never asks) | `permission: {edit, bash, webfetch, websearch: "ask"}` (`edit` covers edit, write and apply_patch) |
-
-- *One reading of every request.* `rawInput` is normalized into one operation (a command, a file
-  write or replacement, a set of file changes, a fetch), and the gate takes the stricter of what the
-  ACP `kind` and what the operation say. `rawInput` can only tighten a decision: a shell command Codex
-  labels `read` is still held as a command, and an unusual `rawInput` never loosens what the kind
-  says. A Claude Code write therefore asks in `auto_edit` (its request carries no kind), while a
-  Codex or OpenCode edit inside the workspace goes through unasked.
-- *One time only.* Every adapter offers a standing permission it would remember and act on without
-  asking again (Claude Code's and OpenCode's "always", Codex's `approved-for-session` and
-  `approved-execpolicy-amendment`). The gate never answers with one: a person's "always" reaches the
-  agent as its `allow_once` option, and below `auto` a request that offers no one-time option is
-  refused.
-- *Where Nasiko carries it out.* Claude Code's writes and commands come back to Nasiko, which runs
-  them only if they are exactly what a person approved this turn (above). Codex and OpenCode apply
-  their own patches and run their own commands in the sandbox, so for them the answer to the
-  permission request is the enforcement point: they act only on an approval (a rejection, a
-  cancellation or an option they never offered reads as "no" in each adapter), and the sandbox
-  bounds what they can reach.
-
-**The agent's own modes.** Which of the agent's modes stands for each Nasiko mode is data, the
-harness's `mode_map` in `harness_catalog`, so a correction or an adapter upgrade needs no release.
-A string switches the agent to that mode, an explicit `null` means "no switch" (the posture and the
-gate already implement the mode), and an absent key falls back to the nearest stricter mode and
-warns. The seeds:
-
-| Nasiko | Claude Code | Codex | OpenCode |
-|--------|-------------|-------|----------|
-| `plan` | `plan` | no switch | `plan` |
-| `ask` | `default` | no switch | `build` |
-| `auto_edit` | `default` | no switch | `build` |
-| `auto` | `bypassPermissions` | no switch | `build` |
-
-Claude's `acceptEdits` is not used for `auto_edit`: it suppresses the ask, so Nasiko could no
-longer enforce the workspace boundary itself. Codex's presets each bundle an approval policy that
-would loosen the posture, so Nasiko does not switch them.
-
-**These seeds have been checked against the shipped adapters only in part.** The ids come from the
-adapters' public documentation and source (`@zed-industries/claude-code-acp` 0.16.2, `codex-acp`
-0.16.0, `opencode-ai` 1.19.5). OpenCode 1.19.5 was run live, without a model: it advertises `build` and
-`plan`, and a session moved to `plan` ended up in OpenCode's `plan` agent. The rest needs a real model
-key, one image at a time, before you rely on it:
-
-- Claude Code: the `session/new` mode list names `default`, `plan` and `bypassPermissions` (the last
-  only when the image runs as a non-root user); `set_mode` to `plan` really refuses an edit; what
-  `ExitPlanMode` offers; whether `acceptEdits` still asks for a path outside the workspace.
-- Codex: the modes and config options it reports under Nasiko's `approval_policy="untrusted"` and
-  `sandbox_mode="workspace-write"` flags, and that `apply_patch` and shell commands still ask.
-- OpenCode: which call carries the switch (the switch itself works) and that
-  `session/set_config_option` for its mode answers with the resulting options; that its `plan` agent
-  refuses an edit.
-- All three: how a call to an MCP gateway tool is named in a permission request, and that the web
-  approval flow copes with several approvals in one stream (`ask` makes that normal). The CLI's does:
-  after an approval it keeps reading the stream the request arrived on, and handled two approvals in
-  one turn in a live check.
-
-A seed that proves wrong is a data fix in `harness_catalog.mode_map`, with no release.
-
-`agent:<id>` picks one of the agent's own modes. It is accepted only if the agent advertised that id
-and the harness maps every Nasiko mode to a real agent mode (so the agent can always be put back:
-Claude Code and OpenCode, not Codex). Until a turn has recorded what the agent advertises there is
-nothing to check an id against, so a pick before the first turn is `409 agent_modes_unknown` rather
-than stored unchecked. The id is read two ways, each in the direction that cannot loosen anything:
-against the cap it counts as the most permissive Nasiko mode mapped to it, or `auto` if none is; the
-gate holds it to the strictest mode mapped to it (Claude's `default` stands for `ask` and `auto_edit`,
-and gates as `ask`), else to what its name says (`plan`/`read` as `plan`, `accept` as `auto_edit`,
-`bypass` as `auto`, `default` as `ask`), else to `ask` (`dontAsk`, say). Codex's modes are listed but
-not selectable.
-
-**Mode events.** The stream carries `working` updates with `metadata.kind = "mode"` and one of:
-
-```json
-{ "event": "applied", "canonical": "plan", "agent_mode_id": "plan", "by": "user" }
-{ "event": "switched", "agent_mode_id": "acceptEdits", "by": "agent" }
-{ "event": "denied", "tool_call_id": "call-1", "tool_kind": "edit", "reason": "plan mode does not allow edit" }
-```
-
-`applied` opens a turn (`by` is `user` for a pick, `nasiko` for the legacy level or a cap; a
-`warning` appears when the result is not what was asked for). `switched` is the agent changing its own
-mode, which can mean it now asks for less than the session's mode expects: the session's mode is
-applied again at the next turn. `denied` is the gate refusing a call. An approval card gains a
-`decision` object (`verdict`, `mode`, `action`) saying why a person is being asked.
-
 ## 5. CLI
 
 ```sh
 nasiko harnesses                                  # list harnesses you can start a session on
 nasiko session new --harness opencode             # open a session and start its sandbox (add --json for the raw object)
 nasiko session new --harness opencode --repo https://github.com/acme/app.git
-nasiko session new --harness opencode --mode plan # open it in a mode (plan, ask, auto_edit, auto); its sandbox starts set up for it
-nasiko session show <id>                          # state, mode, sandbox, last turn, suspension, repo
-nasiko session mode <id>                          # the mode, the cap on it, what can be picked, the agent's own modes
-nasiko session mode <id> auto_edit                # pick the mode for the next turn (or agent:<id>)
+nasiko session show <id>                          # state, sandbox, last turn, suspension, repo
 nasiko session ls [--harness ID] [--state S] [--all] [--json]   # your sessions (--all follows every page)
 nasiko session suspend <id>                       # stop the sandbox; chatting again resumes it
 nasiko session rm <id> [--yes]                    # delete it (asks first); refused while a turn runs
 nasiko chat --session <id>                        # chat in that session; the session picks the agent
-nasiko chat --session <id> --mode ask "…"         # pick the mode first; it applies to this turn
 ```
-
-An approval prompt shows what the agent wants to do (the command, or the start of the diff) and, when
-a session mode is why you are being asked, which mode and what kind of action.
 
 `session rm` answers "a turn is running; `nasiko session suspend <id>` first" when the server
 refuses with `409`.
@@ -812,8 +461,8 @@ point it there — and sends it with the rest of the sandbox's configuration:
 
 | Harness | What the profile sets |
 |---------|-----------------------|
-| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI-compatible provider (`openai-chat`) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on or the session is held to a [mode](#session-modes) below `auto`, `edit`/`bash`/`webfetch` permissions set to `ask` |
-| Codex | `~/.codex/config.toml` (Codex's default `$HOME/.codex`; `CODEX_HOME` is not set, so it follows the session's own HOME) naming the router as a Responses-API provider (`nasiko`) read from `OPENAI_API_KEY`, plus `model`. The approval flags (HITL, or a session mode below `auto`) stay on the command line and win over the file |
+| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI-compatible provider (`openai-chat`) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on, `edit`/`bash`/`webfetch` permissions set to `ask` |
+| Codex | `~/.codex/config.toml` (Codex's default `$HOME/.codex`; `CODEX_HOME` is not set, so it follows the session's own HOME) naming the router as a Responses-API provider (`nasiko`) read from `OPENAI_API_KEY`, plus `model`. The HITL approval flags stay on the command line and win over the file |
 | Claude Code | `ANTHROPIC_MODEL` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; the router is reached through `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` from the base env |
 
 The model is the user's default LLM config (`/api/llm-configs`, the row with `is_default`; its
@@ -893,14 +542,6 @@ for every control call.
 | `GET /control/status` | `200` with `mode` (`env` or `handshake`), `configured`, `env_hash` (the stored configuration), `running_env_hash` (what the live child was started with, `null` unless running), `child_generation` (spawn counter), `child` (`waiting`, `running` or `exited`), `evicting`, and `workspace` (the directory the shim serves; the server runs the ACP session there). |
 | `GET /control/stats` | `200` with `processes` (`null` when `/proc` cannot be read, never `0`), `cpu_millicores`, `memory_bytes`, `sampled_at` and `evicting`, taken from the sandbox's own `/proc` for the shim's process tree. Works in both modes. On Linux the shim is a child subreaper, so a process whose parent exited (a backgrounded job whose shell exited, a server that daemonized itself) is re-parented to the shim and still counted. |
 | `POST /control/restart` | Replaces the harness child, for a turn that ended while the child was blocked and may not answer the next prompt. `200` `{"child_generation": n}` once the new child is up; `409` while no child has been started yet; `500` `{"error": ...}` when the spawn failed (a handshake shim keeps serving); `503` while shutting down. |
-| `POST /control/file` | `{"path"}`: one file's text, for exact diffs. `200` `{"state": "text", "text"}`, or `missing`, `binary {size}`, `too_large {size}` (over 1 MB). `400` for a path outside the workspace. |
-| `POST /control/git-diff` | `{"paths"?}`: git's diff against `HEAD` (`-M`, untracked files as additions) of up to 20 paths, or of every changed file when `paths` is empty or absent. `200` `{"state": "patch", "patch", "truncated"}` (1 MB cap) or `{"state": "no_repo"}`. |
-| `POST /control/write-file` | `{"path", "content"}`: writes a file the agent asked Nasiko to write, creating its directories. `204`; `400` outside the workspace; `413` over 8 MB. |
-| `POST /control/terminal/create` | `{"command", "args"?, "env"?: [{"name", "value"}], "cwd"?, "output_byte_limit"?}`: runs a command the agent asked Nasiko to run, with the harness's environment, in its own process group. A `command` with `args` runs as that program; one without is a shell line and runs under `sh -c` (Claude Code's adapter sends its `Bash` tool's whole command line that way). `200` `{"terminal_id"}`; `400` for a `cwd` outside the workspace; `429` past 32 terminals. |
-| `POST /control/terminal/output` | `{"terminal_id"}`: `200` `{"output", "truncated", "stderr_lines", "exit_status": {"exit_code", "signal"} \| null}`. `output` is one stream in the order written, cut from the front past the limit (1 MB by default); `stderr_lines` are its 1-based lines that came from stderr. `404` for an unknown id. |
-| `POST /control/terminal/wait` | `{"terminal_id"}`: waits up to 20 s for the command to end. `200` `{"exited": true, "exit_code", "signal"}`, or `{"exited": false}` while it runs; the server asks again. |
-| `POST /control/terminal/kill` | `{"terminal_id"}`: SIGKILLs the command's process group; the terminal stays readable. `204`. |
-| `POST /control/terminal/release` | `{"terminal_id"}`: kills it if it still runs and forgets it. `204`. |
 
 Once a bearer is set, every route except `/healthz` needs `Authorization: Bearer <token>`; a missing
 or wrong one is `401`. While none is set (an `env` shim without `HARNESS_SHIM_TOKEN`, or a handshake
@@ -971,19 +612,4 @@ server's idle reaper suspends an `evicting` session at once, busy or not, unless
   is reachable (otherwise state changes and the final reply, polled from the row), never replays
   frames sent before subscribing, and `tasks/get` polling on the dispatch route counts against
   its rate limit.
-- A [session mode](#session-modes) is a policy over what the agent says it is doing: the gate
-  trusts a tool's kind and the paths it names, and compares paths as text. An agent that lies, or
-  runs a tool it never asks about, is held by the sandbox, not by the mode. Forcing the agent to ask
-  is what makes the gate see its actions at all.
-- MCP tool calls are not classified yet. `nasiko_types::mcp_class::classify` is the rule as a
-  function (a tool's `ToolAnnotations` hints, its server's trust flag and an administrator's override
-  in; `read`, `write` or `destructive` out, each standing in for an ACP kind in `decide`), and a hint a
-  server left out is never assumed. Nothing feeds it: the gateway keeps no tool annotations and has no
-  trust flag or override, and an ACP permission request does not name the gateway tool it is for. So
-  below `auto` every call through the MCP gateway counts as an unclassified tool and asks a person,
-  which keeps a destructive tool from running unasked; but nothing refuses one in `plan` (the gateway
-  does not know a session's mode), and nothing lets a read-only tool through unasked.
-- Claude Code's adapter implements only the legacy `session/set_mode`, whose reply is empty, so a
-  switch there is confirmed only by the request succeeding.
-- A rejection's note is not carried to the agent: ACP has no text channel on a permission response.
 - Only OpenCode, Claude Code and Codex ship.
