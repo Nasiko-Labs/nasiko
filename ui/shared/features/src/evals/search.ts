@@ -1,16 +1,11 @@
-/** Evals URL state (docs/superpowers/specs/2026-11-27-evals-redesign.md). Junk falls back instead of throwing. */
 import { z } from 'zod/mini'
-import { opt, text } from '@nasiko/ui/lib/search'
+import { opt } from '@nasiko/ui/lib/search'
 
-/** `/evals/new?sessions=a,b`: the sessions picked in Observe › Sessions, ticked on arrival. */
-export const newEvalSearchSchema = z.object({ sessions: opt(text) })
-export type NewEvalSearch = z.infer<typeof newEvalSearchSchema>
-
-/** `/evals/$id`: the run shown (`run`), the task drawer (`task` + `model`), and "test another model" (`step`). */
-export const evalSearchSchema = z.object({
-  run: opt(text),
-  task: opt(text),
-  model: opt(text),
-  step: opt(z.enum(['models'])),
+// Here, not in logic.ts: the route's search schema loads with the shell, and logic.ts would come with it.
+/** `/evals`'s URL state: the dataset being built or picked from, and the run being compared, so either can be
+ * reopened later. Junk values fall back, so a stale link still opens the sessions. */
+export const evalsSearchSchema = z.object({
+  dataset: opt(z.string().check(z.maxLength(64))),
+  run: opt(z.string().check(z.maxLength(64))),
 })
-export type EvalSearch = z.infer<typeof evalSearchSchema>
+export type EvalsSearch = z.infer<typeof evalsSearchSchema>
