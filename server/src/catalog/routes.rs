@@ -2062,12 +2062,9 @@ pub(crate) struct UserSearchResponse {
 /// — OSS returns `None` (unrestricted, no org hierarchy to scope by); EE
 /// restricts non-admin callers to their own department/team, same as the MCP
 /// share-target picker (`oss/mcp-gateway`'s `search_share_targets_view`).
-/// An exact username/display-name match bypasses that scope, mirroring
-/// `resolve_share_target`/`departments.rs::resolve`/`teams.rs::resolve` —
-/// a caller who already knows exactly who they're looking for (e.g. a
-/// connector owner sharing outside their own team) can still find them by
-/// typing the full name, they just can't browse/enumerate people outside
-/// their scope via a partial query.
+/// An exact username or display name gets no way around that scope: where
+/// usernames are emails, an exact-match hit would confirm that an address has
+/// an account and hand back its id, to a caller who may see nobody else.
 #[utoipa::path(
     get,
     path = "/api/search/users",
@@ -2097,8 +2094,7 @@ pub(crate) async fn search_users(
 
     // Escaped term + a hard LIMIT so the endpoint can't be turned into a full-table
     // dump via a wildcard. The extra AND clause: unrestricted (superuser/admin),
-    // OR in the caller's visible set, OR an exact username/display_name match —
-    // see the doc comment above for why the exact-match escape hatch exists.
+    // OR in the caller's visible set.
     let sql = format!(
         r#"SELECT id, username,
                   COALESCE(display_name, username) AS display_name,
@@ -2112,8 +2108,7 @@ pub(crate) async fn search_users(
                WHERE deleted_at IS NULL
            ) _s
            WHERE score > 0
-             AND ($2::uuid[] IS NULL OR id = ANY($2)
-                  OR lower(username) = lower($3) OR lower(display_name) = lower($3))
+             AND ($2::uuid[] IS NULL OR id = ANY($2))
            ORDER BY score DESC, username ASC
            LIMIT 50"#
     );
@@ -2121,7 +2116,6 @@ pub(crate) async fn search_users(
     let result = sqlx::query_as::<_, UserSearchRow>(&sql)
         .bind(escape_like(&q))
         .bind(&visible_ids)
-        .bind(&q)
         .fetch_all(&state.db)
         .await;
 
