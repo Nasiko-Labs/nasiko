@@ -127,6 +127,10 @@ pub struct Config {
     /// Where `POST /api/assessments` forwards the free-assessment form: the Nasiko
     /// intake that stores it. Unset → the route answers 503.
     pub assessment_intake_url: Option<String>,
+    /// A key the server proves it holds when `/health` is challenged (`server_proof.rs`), so a client that
+    /// shares it (the desktop app, for its local stack) knows it reached this server before it sends
+    /// credentials. Unset → no proof.
+    pub server_proof_key: Option<String>,
     pub secrets_encryption_key: String,
     pub oci_storage_bucket: String,
     /// Registry prefix prepended to agent image tags at build time.
@@ -855,6 +859,10 @@ impl Config {
             },
             s3_region: env_or("S3_REGION", "us-east-1"),
             assessment_intake_url: std::env::var("ASSESSMENT_INTAKE_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            server_proof_key: std::env::var("SERVER_PROOF_KEY")
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
