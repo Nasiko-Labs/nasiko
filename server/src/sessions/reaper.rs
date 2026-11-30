@@ -772,35 +772,42 @@ impl Reaper<'_> {
         }
     }
 
-    /// Whether the router logged a model call for *this session* recently enough to count as a
-    /// sign of life: after the session went idle (see [`SessionRow::idle_since`]) and within the
-    /// last idle TTL. The TTL bound keeps one stale row (a crashed turn's own call, a usage row
-    /// written after a turn ended) from pinning the session until its next turn.
-    ///
-    /// The router upserts one `trace_usage` row per flow and agent (`trace_id` is the flow id the
-    /// call was attributed to) and stamps `materialized_at` on every call; `flows.session_id` is
-    /// the chat session that flow belongs to, so joining the two counts only this session's
-    /// calls: a busy sibling session of the same user on the same harness agent does not keep an
-    /// idle one alive. (`token_usage`, the per-call log this used to read, is retired.)
-    ///
-    /// TODO NAS-1100: the MCP gateway persists no per-call rows, so outbound tool calls are
-    /// not part of this signal yet.
     async fn llm_call_since_idle(&self, session: &SessionRow) -> Result<bool, ReapError> {
-        let Some(since) = session.idle_since() else {
-            return Ok(false);
-        };
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM trace_usage tu \
-             JOIN flows f ON f.flow_id = tu.trace_id \
-             WHERE f.session_id = $1 \
-               AND tu.materialized_at > GREATEST($2, now() - ($3::bigint * interval '1 second')))",
-        )
-        .bind(&session.session_id)
-        .bind(since)
-        .bind(self.state.config.coding_agent_idle_ttl_secs)
-        .fetch_one(&self.state.db)
-        .await?)
+        Ok(llm_call_since_idle(self.state, session).await?)
     }
+}
+
+/// Whether the router logged a model call for *this session* recently enough to count as a
+/// sign of life: after the session went idle (see [`SessionRow::idle_since`]) and within the
+/// last idle TTL. The TTL bound keeps one stale row (a crashed turn's own call, a usage row
+/// written after a turn ended) from pinning the session until its next turn.
+///
+/// The router upserts one `trace_usage` row per flow and agent (`trace_id` is the flow id the
+/// call was attributed to) and stamps `materialized_at` on every call; `flows.session_id` is
+/// the chat session that flow belongs to, so joining the two counts only this session's
+/// calls: a busy sibling session of the same user on the same harness agent does not keep an
+/// idle one alive. (`token_usage`, the per-call log this used to read, is retired.)
+///
+/// TODO NAS-1100: the MCP gateway persists no per-call rows, so outbound tool calls are
+/// not part of this signal yet.
+pub(super) async fn llm_call_since_idle(
+    state: &AppState,
+    session: &SessionRow,
+) -> sqlx::Result<bool> {
+    let Some(since) = session.idle_since() else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM trace_usage tu \
+         JOIN flows f ON f.flow_id = tu.trace_id \
+         WHERE f.session_id = $1 \
+           AND tu.materialized_at > GREATEST($2, now() - ($3::bigint * interval '1 second')))",
+    )
+    .bind(&session.session_id)
+    .bind(since)
+    .bind(state.config.coding_agent_idle_ttl_secs)
+    .fetch_one(&state.db)
+    .await
 }
 
 /// Whether a session row says no turn is using its sandbox although the sandbox is live: parked,

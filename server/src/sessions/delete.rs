@@ -70,7 +70,8 @@ pub async fn delete_session(state: &AppState, row: SessionRow) -> anyhow::Result
     Ok(Deleted::Done)
 }
 
-/// What deleting the sessions of an agent about to be deleted came to.
+/// Whether an agent about to be deleted is a harness agent, and whether its caller may delete it
+/// now.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AgentSessions {
     /// The agent is not a live harness agent; it has no sessions to delete.
@@ -78,17 +79,16 @@ pub enum AgentSessions {
     /// The caller does not own it. A harness agent is its owner's alone, superusers included: its
     /// sessions are their conversations.
     NotOwner,
-    /// A turn is using one of its sessions. None was deleted if that was known up front; one that
-    /// started meanwhile can leave the others deleted.
+    /// A turn is using one of its sessions.
     Busy,
-    /// Every session of it is deleted.
-    Deleted,
+    /// The caller's harness agent, no turn using any of its sessions: claim its delete, then
+    /// [`delete_sessions_of_harness_agent`].
+    Idle,
 }
 
-/// Delete every session of `agent_id` when it is `caller`'s harness agent, before the agent itself
-/// is deleted: a deleted harness agent leaves no session behind, and the user's next session of
-/// that harness creates a new one.
-pub async fn delete_sessions_of_harness_agent(
+/// Check, before its delete is claimed, whether `agent_id` is `caller`'s harness agent and none of
+/// its sessions is in use, so a busy agent is refused without touching it.
+pub async fn check_harness_agent(
     state: &AppState,
     caller: Uuid,
     agent_id: Uuid,
@@ -110,15 +110,34 @@ pub async fn delete_sessions_of_harness_agent(
     let sessions = SessionStore::new(state.db.clone())
         .list_for_agent(agent_id)
         .await?;
-    if sessions.iter().any(holds_a_turn) {
-        return Ok(AgentSessions::Busy);
-    }
+    Ok(if sessions.iter().any(holds_a_turn) {
+        AgentSessions::Busy
+    } else {
+        AgentSessions::Idle
+    })
+}
+
+/// Delete every session of a harness agent whose delete is already claimed (`deleted_at` set): a
+/// deleted harness agent leaves no session behind, and the user's next session of that harness
+/// creates a new one. The claim comes first because it is what stops new sessions: a session is
+/// only created on a live agent, under a share lock on its row (`SessionStore::create`,
+/// `find_or_create_for_harness`), so one being created as the claim lands is committed before
+/// it and listed here, and none can follow. False when a turn that started since
+/// [`check_harness_agent`] holds a session: it is left, the sessions before it stay deleted,
+/// and the caller must undo the claim.
+pub async fn delete_sessions_of_harness_agent(
+    state: &AppState,
+    agent_id: Uuid,
+) -> anyhow::Result<bool> {
+    let sessions = SessionStore::new(state.db.clone())
+        .list_for_agent(agent_id)
+        .await?;
     for row in sessions {
         if delete_session(state, row).await? == Deleted::Busy {
-            return Ok(AgentSessions::Busy);
+            return Ok(false);
         }
     }
-    Ok(AgentSessions::Deleted)
+    Ok(true)
 }
 
 /// Whether a turn (or a suspend claim) holds the session now: the same test `delete_idle` applies.
