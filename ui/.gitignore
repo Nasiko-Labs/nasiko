@@ -61,3 +61,6 @@ storybook-static/
 
 # Turbo's local cache (turbo.json).
 .turbo/
+
+# TanStack Router plugin scratch files.
+.tanstack/
