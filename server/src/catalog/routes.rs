@@ -14,7 +14,6 @@ use uuid::Uuid;
 use nasiko_runtime::ContainerId;
 
 use crate::auth::Claims;
-use crate::sessions::delete::AgentSessions;
 use crate::state::AppState;
 
 use super::models::{Agent, AgentSummary, AgentVersion, CreateAgent, UpdateAgent};
@@ -53,17 +52,20 @@ pub(crate) struct RegisterCodingAgentResponse {
     created: bool,
 }
 
-fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn coding_agent_spec(integration_id: &str) -> Option<(&'static str, &'static str)> {
     match integration_id {
         "claude" => Some(("claude-code", "Claude Code")),
         "opencode" => Some(("opencode", "OpenCode")),
         "codex" => Some(("codex", "Codex")),
         "cursor" => Some(("cursor", "Cursor")),
+        // The replay-eval runner's own identity: its calls may carry an attempt tag
+        // (`x-nasiko-eval-attempt`), which the router keeps for this integration only.
+        "eval" => Some(("nasiko-eval", "Nasiko Eval")),
         _ => None,
     }
 }
 
-fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
+pub(crate) fn coding_agent_name(username: &str, base_name: &str) -> Option<String> {
     let mut normalized = String::new();
     let mut pending_separator = false;
     for character in username.chars().flat_map(char::to_lowercase) {
@@ -605,6 +607,23 @@ fn default_limit() -> i64 {
     50
 }
 
+/// The response header carrying how many agents a listing matches across all its pages. The
+/// conventions put a list's `total_count` in its envelope (`oss/docs/API_CONVENTIONS.md`,
+/// section 1); this list predates the envelope and its body stays the bare array every client
+/// reads, so the count rides a header instead. A page shorter than `limit` is still the last one.
+pub const TOTAL_COUNT_HEADER: &str = "x-total-count";
+
+/// `response` with [`TOTAL_COUNT_HEADER`] set to `total`: the full filtered count, never the size
+/// of the page. Counted by its own statement, so a write between the two can leave it one off the
+/// rows; a client pages by short page, not by the total.
+pub fn with_total_count(mut response: Response, total: i64) -> Response {
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static(TOTAL_COUNT_HEADER),
+        axum::http::HeaderValue::from(total),
+    );
+    response
+}
+
 /// List agents visible to the caller (superuser → all; otherwise owner ∪
 /// public ∪ user-grant — see `agent_access_predicate`).
 #[utoipa::path(
@@ -613,7 +632,8 @@ fn default_limit() -> i64 {
     tag = "catalog",
     params(ListQuery),
     responses(
-        (status = 200, description = "Agents visible to the caller", body = [Agent]),
+        (status = 200, description = "One page of the agents visible to the caller", body = [Agent],
+            headers(("x-total-count" = i64, description = "How many agents match across all pages"))),
     ),
 )]
 pub(crate) async fn list(
@@ -626,18 +646,12 @@ pub(crate) async fn list(
         Err(e) => return e.into_response(),
     };
 
-    match list_agents(
-        &state,
-        user_id,
-        claims.is_superuser,
-        q.owner,
-        q.status.as_deref(),
-        q.limit,
-        q.offset,
-    )
-    .await
-    {
-        Ok(list) => Json(list).into_response(),
+    let scope = ListScope::of(&state, user_id, claims.is_superuser).await;
+    let status = q.status.as_deref();
+    let page = scope.page(&state, q.owner, status, q.limit, q.offset);
+    let total = scope.count(&state, q.owner, status);
+    match tokio::try_join!(page, total) {
+        Ok((list, total)) => with_total_count(Json(list).into_response(), total),
         Err(e) => {
             tracing::error!(%e, "list agents: db error");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -654,47 +668,105 @@ pub async fn list_agents(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    let limit = limit.clamp(1, 100);
-    let offset = offset.max(0);
+    ListScope::of(state, user_id, is_superuser)
+        .await
+        .page(state, owner, status, limit, offset)
+        .await
+}
 
-    let (scope_user, org_granted): (Option<Uuid>, Vec<String>) = if is_superuser {
-        (None, Vec::new())
-    } else {
+/// How many agents [`list_agents`] matches across every page, under the same scope and filter.
+pub async fn count_agents(
+    state: &AppState,
+    user_id: Uuid,
+    is_superuser: bool,
+    owner: Option<Uuid>,
+    status: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    ListScope::of(state, user_id, is_superuser)
+        .await
+        .count(state, owner, status)
+        .await
+}
+
+/// Which agents a listing may show: every agent for a superuser, otherwise the caller's own, the
+/// public ones, and those granted to them (`agent_access_predicate`).
+struct ListScope {
+    user: Option<Uuid>,
+    org_granted: Vec<String>,
+}
+
+impl ListScope {
+    async fn of(state: &AppState, user_id: Uuid, is_superuser: bool) -> Self {
+        if is_superuser {
+            return Self {
+                user: None,
+                org_granted: Vec::new(),
+            };
+        }
         let identity = nasiko_auth::Identity {
             user_id: user_id.to_string(),
             username: String::new(),
             is_superuser: false,
         };
-        (
-            Some(user_id),
-            state.auth.org_granted_agent_ids(&identity).await,
+        Self {
+            user: Some(user_id),
+            org_granted: state.auth.org_granted_agent_ids(&identity).await,
+        }
+    }
+
+    /// The listing's `FROM ... WHERE`: `$1` owner, `$2` status, `$3` caller, `$4` org grants.
+    fn filter() -> String {
+        format!(
+            r#"FROM agents
+               WHERE deleted_at IS NULL
+                 AND NOT is_internal
+                 AND ($1::uuid IS NULL OR owner_id = $1)
+                 AND ({access})
+                 AND ($2::text IS NULL OR status = $2)"#,
+            access = agent_access_predicate("$3", "$4", "agents")
         )
-    };
+    }
 
-    let sql = format!(
-        r#"SELECT * FROM agents
-           WHERE deleted_at IS NULL
-             AND NOT is_internal
-             AND ($1::uuid IS NULL OR owner_id = $1)
-             AND ({access})
-             AND ($2::text IS NULL OR status = $2)
-           ORDER BY created_at DESC
-           LIMIT $4 OFFSET $5"#,
-        access = agent_access_predicate("$3", "$6", "agents")
-    );
+    async fn page(
+        &self,
+        state: &AppState,
+        owner: Option<Uuid>,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Agent>, sqlx::Error> {
+        let sql = format!(
+            "SELECT * {} ORDER BY created_at DESC LIMIT $5 OFFSET $6",
+            Self::filter()
+        );
+        let mut agents = sqlx::query_as::<_, Agent>(&sql)
+            .bind(owner)
+            .bind(status)
+            .bind(self.user)
+            .bind(&self.org_granted)
+            .bind(limit.clamp(1, 100))
+            .bind(offset.max(0))
+            .fetch_all(&state.db)
+            .await?;
+        reconcile_running_status(state, &mut agents).await;
+        Ok(agents)
+    }
 
-    let mut agents = sqlx::query_as::<_, Agent>(&sql)
-        .bind(owner)
-        .bind(status)
-        .bind(scope_user)
-        .bind(limit)
-        .bind(offset)
-        .bind(&org_granted)
-        .fetch_all(&state.db)
-        .await?;
-
-    reconcile_running_status(state, &mut agents).await;
-    Ok(agents)
+    async fn count(
+        &self,
+        state: &AppState,
+        owner: Option<Uuid>,
+        status: Option<&str>,
+    ) -> Result<i64, sqlx::Error> {
+        let sql = format!("SELECT count(*) {}", Self::filter());
+        sqlx::query_scalar(&sql)
+            .bind(owner)
+            .bind(status)
+            .bind(self.user)
+            .bind(&self.org_granted)
+            .fetch_one(&state.db)
+            .await
+    }
 }
 
 /// A container that crashed after its last deploy/restart call still reads
@@ -782,14 +854,6 @@ pub(crate) struct AgentDetailResponse {
     /// so the UI shows the choice unavailable instead of offering one that has no effect.
     #[serde(rename = "resident_available")]
     resident_available: bool,
-    /// What runs the agent: `agent`, `mcp_connector`, `acp_coding_agent` or `harness` (a user's own
-    /// harness agent, which runs their coding sessions and is never shared).
-    #[serde(rename = "workload_kind")]
-    workload_kind: String,
-    /// A harness agent's harness: an id from `GET /api/harnesses`, what `POST /api/sessions`
-    /// takes. `None` for every other agent.
-    #[serde(rename = "harness_id")]
-    harness_id: Option<String>,
     /// Whether this agent's card reads as code work, and so should be offered minimal-code
     /// mode at all. Served rather than re-derived in the browser: the settings page used to
     /// run its own `/code/i` over the skills, mirroring a Postgres `ILIKE '%code%'` in the
@@ -935,8 +999,6 @@ pub(crate) async fn get_one(
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
         resident_available: state.agent_scaling.honours_resident_policy(),
-        workload_kind: agent.workload_kind.clone(),
-        harness_id: agent.harness_id.clone(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),
         metadata: agent.metadata.0.clone(),
         status: agent.status.clone(),
@@ -1385,9 +1447,7 @@ pub enum DeleteAgentOutcome {
     Deleted(DeletedAgent),
     Forbidden,
     NotFound,
-    /// A harness agent one of whose sessions a turn is using.
-    Busy,
-    Error(anyhow::Error),
+    Error(sqlx::Error),
 }
 
 pub async fn delete_agent(
@@ -1404,17 +1464,6 @@ pub async fn delete_agent(
     if !crate::acl::can_manage_agent(state, &claims, agent_id).await {
         return DeleteAgentOutcome::Forbidden;
     }
-    // A harness agent goes with its sessions, and only its owner deletes it, superusers included:
-    // its sessions are the owner's conversations. The user's next session of that harness creates
-    // a new one.
-    let harness = match crate::sessions::delete::check_harness_agent(state, user_id, agent_id).await
-    {
-        Ok(AgentSessions::NotHarness) => false,
-        Ok(AgentSessions::Idle) => true,
-        Ok(AgentSessions::NotOwner) => return DeleteAgentOutcome::Forbidden,
-        Ok(AgentSessions::Busy) => return DeleteAgentOutcome::Busy,
-        Err(e) => return DeleteAgentOutcome::Error(e),
-    };
 
     // Claim the delete up front: one statement is both the existence check and
     // the mutual exclusion, and it hands back the primary container name needed
@@ -1436,41 +1485,19 @@ pub async fn delete_agent(
     // row still read as live to every query that selects agents by status, so the orchestrator
     // kept offering a deleted agent as a routing candidate (and, once its name was reused,
     // dropped both agents as indistinguishable).
-    //
-    // The status it had is kept so a harness agent's delete can be undone (below).
-    let (name, prior_status): (String, String) = match sqlx::query_as(
-        "UPDATE agents a SET deleted_at = NOW(), status = 'stopped' \
-         FROM (SELECT id, status FROM agents WHERE id = $1 AND deleted_at IS NULL FOR UPDATE) prior \
-         WHERE a.id = prior.id \
-         RETURNING a.name, prior.status",
+    let name: String = match sqlx::query_scalar(
+        "UPDATE agents SET deleted_at = NOW(), status = 'stopped' \
+         WHERE id = $1 AND deleted_at IS NULL \
+         RETURNING name",
     )
     .bind(agent_id)
     .fetch_optional(&state.db)
     .await
     {
-        Ok(Some(claimed)) => claimed,
+        Ok(Some(n)) => n,
         Ok(None) => return DeleteAgentOutcome::NotFound,
-        Err(e) => return DeleteAgentOutcome::Error(e.into()),
+        Err(e) => return DeleteAgentOutcome::Error(e),
     };
-
-    // A harness agent's sessions go once the claim has stopped new ones opening. A turn that
-    // started since the check above leaves its session, so the claim is undone and the delete
-    // refused, as it would have been had the turn started first.
-    if harness {
-        let refusal = match crate::sessions::delete::delete_sessions_of_harness_agent(
-            state, agent_id,
-        )
-        .await
-        {
-            Ok(true) => None,
-            Ok(false) => Some(DeleteAgentOutcome::Busy),
-            Err(e) => Some(DeleteAgentOutcome::Error(e)),
-        };
-        if let Some(refusal) = refusal {
-            undo_delete_claim(state, agent_id, &prior_status).await;
-            return refusal;
-        }
-    }
 
     // Tombstone the agent's credentials - a destroyed agent's leaked env must not
     // keep authenticating at /api/mcp or the agent state API. Best-effort: the soft
@@ -1569,26 +1596,8 @@ pub async fn delete_agent(
     })
 }
 
-/// Undo a harness agent's delete claim when its sessions could not all be deleted: nothing of the
-/// agent was torn down yet, so clearing `deleted_at` and restoring its status leaves it as it was,
-/// short the sessions already deleted. It fails only if the owner opened a session of that harness
-/// meanwhile, which created a new agent under the same name; the claimed one then stays deleted.
-async fn undo_delete_claim(state: &AppState, agent_id: Uuid, prior_status: &str) {
-    let undone = sqlx::query(
-        "UPDATE agents SET deleted_at = NULL, status = $2 \
-         WHERE id = $1 AND deleted_at IS NOT NULL",
-    )
-    .bind(agent_id)
-    .bind(prior_status)
-    .execute(&state.db)
-    .await;
-    if let Err(e) = undone {
-        tracing::error!(%e, %agent_id, "delete agent: could not undo the claim of a harness agent whose sessions were not all deleted");
-    }
-}
-
 /// Delete an agent and tear down its running containers (best-effort).
-/// Owner-or-superuser only; a harness agent owner-only, with all its sessions.
+/// Owner-or-superuser only.
 #[utoipa::path(
     delete,
     path = "/api/agents/{id}",
@@ -1598,9 +1607,8 @@ async fn undo_delete_claim(state: &AppState, agent_id: Uuid, prior_status: &str)
     ),
     responses(
         (status = 200, description = "Deleted", body = DeletedAgent),
-        (status = 403, description = "Caller cannot manage this agent (a harness agent: not its owner)"),
+        (status = 403, description = "Caller cannot manage this agent"),
         (status = 404, description = "No agent with this id"),
-        (status = 409, description = "A harness agent one of whose sessions a turn is using (`session_busy`)"),
     ),
 )]
 pub(crate) async fn delete(
@@ -1617,14 +1625,6 @@ pub(crate) async fn delete(
         DeleteAgentOutcome::Deleted(deleted) => (StatusCode::OK, Json(deleted)).into_response(),
         DeleteAgentOutcome::Forbidden => StatusCode::FORBIDDEN.into_response(),
         DeleteAgentOutcome::NotFound => StatusCode::NOT_FOUND.into_response(),
-        DeleteAgentOutcome::Busy => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "a turn is running in one of this agent's sessions; stop it first",
-                "code": "session_busy",
-            })),
-        )
-            .into_response(),
         DeleteAgentOutcome::Error(e) => {
             tracing::error!(%e, %id, "delete agent: claim soft delete");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
