@@ -509,7 +509,7 @@ pub async fn agent_proxy(
         return match turn {
             Ok(response) => Ok(response),
             Err(crate::coding::turn::CodingTurnError::NotConfigured(message)) => {
-                tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
+                tracing::warn!(%agent_id, %message, "coding-agent turn refused");
                 Ok(not_configured_answer(&message))
             }
             Err(e) => {
@@ -814,28 +814,15 @@ pub async fn agent_proxy(
 /// The answer to a request whose agent could not be resolved: its status, and a `Retry-After`
 /// when a retry can get past it (the agent was parked as the request reached it).
 fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
-    refusal(
-        e.http_status(),
-        &e.client_message(),
-        e.code(),
-        e.retry_after_secs(),
-    )
-}
-
-/// A refusal in the one error shape (`{"error", "code"}`), with `Retry-After` when a retry can
-/// get past it.
-fn refusal(status: StatusCode, message: &str, code: &str, retry_after: Option<u64>) -> Response {
-    use axum::response::IntoResponse;
-    let body = axum::Json(serde_json::json!({ "error": message, "code": code }));
-    match retry_after {
-        Some(secs) => (
-            status,
-            [(axum::http::header::RETRY_AFTER, secs.to_string())],
-            body,
-        )
-            .into_response(),
-        None => (status, body).into_response(),
+    let mut response = Response::new(Body::from(e.client_message()));
+    *response.status_mut() = e.http_status();
+    if let Some(secs) = e.retry_after_secs() {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(secs),
+        );
     }
+    response
 }
 
 /// Resolves the path segment to append to `agent_base` for this forward. A bare `/` (the chat
@@ -973,8 +960,9 @@ async fn refuse_agent_driving_coding_target(
     ))
 }
 
-/// A coding turn this server is not set up to run, answered as a `503` JSON-RPC error carrying the
-/// setup message, in the same shape the orchestrator dispatch uses, instead of an empty `502`.
+/// A coding turn this server cannot run as asked (it is not set up for it, or the session's mode
+/// cannot be enforced on the agent), answered as a `503` JSON-RPC error carrying the message, in
+/// the same shape the orchestrator dispatch uses, instead of an empty `502`.
 fn not_configured_answer(message: &str) -> Response {
     let error = serde_json::json!({
         "jsonrpc": "2.0",
@@ -1906,10 +1894,7 @@ impl Drop for SseReplyTap {
 mod tests {
     use super::{SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal};
     use crate::agent_resolver::ResolveError;
-    use axum::http::{
-        StatusCode,
-        header::{CONTENT_TYPE, RETRY_AFTER},
-    };
+    use axum::http::{StatusCode, header::RETRY_AFTER};
 
     #[test]
     fn a_request_that_met_a_park_is_told_when_to_try_again() {
@@ -1922,31 +1907,6 @@ mod tests {
         assert!(gone.headers().get(RETRY_AFTER).is_none());
     }
 
-    async fn json_body(response: axum::response::Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read the body");
-        serde_json::from_slice(&bytes).expect("a JSON body")
-    }
-
-    #[tokio::test]
-    async fn a_refused_resolve_says_why_in_the_error_shape() {
-        let parked = resolve_refusal(&ResolveError::ParkedMidRequest(
-            "the agent was parked as this request reached it; try again shortly".to_owned(),
-        ));
-        assert_eq!(parked.headers()[CONTENT_TYPE], "application/json");
-
-        let body = json_body(parked).await;
-
-        assert_eq!(body["code"], "agent_parked_mid_request");
-        assert!(
-            body["error"].as_str().unwrap().contains("try again"),
-            "{body}"
-        );
-    }
-
-    /// A request whose second wake was declined is told the refusing layer's reason, in the error
-    /// shape, and when to try again.
     #[tokio::test]
     async fn a_request_refused_after_a_declined_wake_is_told_why_and_when_to_try_again() {
         let reason = "This workspace cannot start more agents.";
@@ -1954,7 +1914,10 @@ mod tests {
 
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[RETRY_AFTER], "2");
-        assert_eq!(json_body(refused).await["error"], reason);
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body, reason);
     }
 
     #[test]

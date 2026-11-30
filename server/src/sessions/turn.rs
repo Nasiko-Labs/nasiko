@@ -493,7 +493,8 @@ pub(super) struct TurnMode {
 }
 
 /// The mode the session's sandbox is set up for, from the row read after taking the lease: so a
-/// mode set while a turn runs reaches the next turn and never one already running. The start of a
+/// mode set while a turn runs reaches the next turn and never one already running, for the MCP
+/// gateway too (`record_turn_mode`). The start of a
 /// new session's sandbox (`sessions::start`) reads it the same way, so a mode picked when the
 /// session was opened is in place before its first message.
 fn turn_mode(target: &HarnessTarget, session: &SessionRow, harness: &Harness) -> TurnMode {
@@ -504,6 +505,18 @@ fn turn_mode(target: &HarnessTarget, session: &SessionRow, harness: &Harness) ->
         roots: WorkspaceRoots::default(),
         approvals: Approvals::default(),
     }
+}
+
+/// Record the mode this turn runs in, so the MCP gateway holds the turn's MCP calls to the same
+/// mode as its own tools (`sessions::routes::enforced_mode`).
+async fn record_turn_mode(
+    start: &SandboxStart<'_>,
+    resolved: &session_modes::ResolvedMode,
+) -> Result<(), CodingTurnError> {
+    let written = SessionStore::new(start.state.db.clone())
+        .set_turn_mode_fenced(start.lease, resolved.effective)
+        .await;
+    require_fence(written)
 }
 
 /// A session's sandbox, ready for its turn.
@@ -542,10 +555,14 @@ pub(super) async fn provision_sandbox(
     .await
     .map_err(early)?;
     start.gate().map_err(early)?;
+    // Before the agent can connect, so its first MCP call is held to this turn's mode.
+    record_turn_mode(start, &mode.resolved)
+        .await
+        .map_err(early)?;
     let sandbox_exists = session.sandbox_ref.is_some();
-    let recreated = session_modes::posture_is_stale(asks, session.ask_posture, sandbox_exists);
-    if recreated {
-        recreate_for_posture(start).await.map_err(early)?;
+    let stale = session_modes::posture_is_stale(asks, session.ask_posture, sandbox_exists);
+    if stale {
+        apply_posture(start).await.map_err(early)?;
     }
     let workspace = workspace_env(state, session, start.user_id).await;
     let gateway = nasiko_llm_router::GatewayConfig::from_env();
@@ -569,9 +586,16 @@ pub(super) async fn provision_sandbox(
         .set_sandbox_ref_fenced(start.lease, &handle.sandbox_ref())
         .await;
     require_fence(recorded).map_err(StartFailure::running)?;
-    record_posture(start, &handle, Posture { asks, recreated })
-        .await
-        .map_err(StartFailure::running)?;
+    record_posture(
+        start,
+        &handle,
+        Posture {
+            asks,
+            applied: stale,
+        },
+    )
+    .await
+    .map_err(StartFailure::running)?;
     // The decorator adds the platform's OTEL env inside `acquire`; a shim configured over HTTP
     // gets the same additions here.
     let mut env = spec.env;
@@ -587,31 +611,150 @@ pub(super) async fn provision_sandbox(
     })
 }
 
-/// The session's sandbox was created before the agent was forced to ask, and a sandbox's env is
-/// fixed when it is created on some providers, so it is stopped and the next acquire brings it up
-/// with the posture. Its files stay (`stop_for_new_env`). Stopping destroys on this start's say-so,
-/// so the lease is confirmed first.
-async fn recreate_for_posture(start: &SandboxStart<'_>) -> Result<(), CodingTurnError> {
+/// How an existing sandbox comes to run the env of a changed ask posture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostureChange {
+    /// The sandbox takes the new env as it is: a stopped one whose provider applies the env it is
+    /// resumed with, or a running shim configured over the handshake, which restarts only the
+    /// harness when the env it is sent differs (`handshake::prepare`).
+    InPlace,
+    /// The sandbox keeps the env it runs with, so it is stopped and the next acquire brings it up
+    /// on the new one (`stop_for_new_env`).
+    Recreate,
+}
+
+/// Whether a sandbox in `state` is up, so that what it runs with is decided by its shim rather
+/// than by the next resume.
+fn is_up(state: nasiko_runtime::SandboxState) -> bool {
+    !matches!(
+        state,
+        nasiko_runtime::SandboxState::Suspended | nasiko_runtime::SandboxState::Absent
+    )
+}
+
+/// What the sandbox's state calls for. `handshake` is whether a sandbox that is up runs a shim
+/// configured over the handshake; it is `false` when that cannot be told, so whatever cannot be
+/// told is recreated.
+fn posture_change(
+    state: nasiko_runtime::SandboxState,
+    resume_takes_new_env: bool,
+    handshake: bool,
+) -> PostureChange {
+    let takes_new_env = if is_up(state) {
+        handshake
+    } else {
+        resume_takes_new_env
+    };
+    if takes_new_env {
+        PostureChange::InPlace
+    } else {
+        PostureChange::Recreate
+    }
+}
+
+/// The session's sandbox was set up before the agent was forced to ask. Where it can take the new
+/// env as it is, it is left alone: a stopped one is resumed on it, and a running handshake shim
+/// restarts only the harness when the connect sends it (`handshake::prepare`). Elsewhere (a
+/// running Docker container or pod, whose env was fixed when it was created, or a sandbox whose
+/// state cannot be read) it is stopped and the next acquire brings it up with the posture. Its
+/// files stay either way (`stop_for_new_env`). Stopping destroys on this start's say-so, so the
+/// lease is confirmed first.
+async fn apply_posture(start: &SandboxStart<'_>) -> Result<(), CodingTurnError> {
+    let (state, session) = (start.state, start.session);
+    let change = match session_sandbox_state(state, session).await {
+        Ok((handle, found)) => {
+            let resumes_with_new_env = state.sandbox.resume_takes_new_env(&handle).await?;
+            let handshake = is_up(found) && shim_takes_new_config(state, session, &handle).await;
+            posture_change(found, resumes_with_new_env, handshake)
+        }
+        Err(e) => {
+            tracing::info!(session_id = %session.session_id, error = %e, "sandbox state unreadable");
+            PostureChange::Recreate
+        }
+    };
+    if change == PostureChange::InPlace {
+        tracing::info!(
+            session_id = %session.session_id,
+            "the session's mode needs the agent to ask before acting; applying it without stopping the sandbox"
+        );
+        return Ok(());
+    }
     tracing::info!(
-        session_id = %start.session.session_id,
+        session_id = %session.session_id,
         "recreating the sandbox: the session's mode needs the agent to ask before acting"
     );
-    confirm_lease(start.state, start.lease).await?;
-    stop_for_new_env(start.state.sandbox.as_ref(), start.session).await
+    confirm_lease(state, start.lease).await?;
+    stop_for_new_env(state.sandbox.as_ref(), session).await
+}
+
+/// The sandbox the session's row records, and its state.
+async fn session_sandbox_state(
+    state: &AppState,
+    session: &SessionRow,
+) -> Result<(SandboxHandle, nasiko_runtime::SandboxState), CodingTurnError> {
+    let sandbox_ref = session
+        .sandbox_ref
+        .as_deref()
+        .ok_or_else(|| CodingTurnError::Setup("the session records no sandbox".into()))?;
+    let handle = SandboxHandle::parse(sandbox_ref, session_key(session))?;
+    let found = state.sandbox.status(&handle).await?;
+    Ok((handle, found))
+}
+
+/// Whether the session's running shim takes its configuration over the handshake, so a changed
+/// env reaches the harness by a restart of the harness alone. `false` whenever that cannot be
+/// told (the shim does not answer, or predates `/control/status`): stopping is always correct.
+async fn shim_takes_new_config(
+    state: &AppState,
+    session: &SessionRow,
+    handle: &SandboxHandle,
+) -> bool {
+    match shim_mode(state, session, handle).await {
+        Ok(mode) => mode == "handshake",
+        Err(e) => {
+            tracing::info!(session_id = %session.session_id, error = %e, "could not read the shim's mode");
+            false
+        }
+    }
+}
+
+/// The mode the session's shim reports (`env` or `handshake`).
+async fn shim_mode(
+    state: &AppState,
+    session: &SessionRow,
+    handle: &SandboxHandle,
+) -> Result<String, CodingTurnError> {
+    let bearer = shim_token(&state.config.agent_jwt_secret, &session_key(session))
+        .map_err(|e| CodingTurnError::Setup(format!("shim bearer: {e}")))?;
+    let SandboxTransport::WebSocket { url, headers, tls } = state.sandbox.attach(handle).await?
+    else {
+        return Err(CodingTurnError::Setup(
+            "the sandbox offers no WebSocket transport".into(),
+        ));
+    };
+    let routing = sanitize_routing(headers, &session.session_id);
+    let http = control_http(&state.http_client, tls.as_ref())?;
+    let control = ControlClient {
+        http: &http,
+        base_ws_url: &url,
+        routing: &routing,
+        bearer: &bearer,
+    };
+    Ok(control.status().await?.mode)
 }
 
 /// What setting the sandbox up did about its ask posture.
 struct Posture {
     /// Whether the session needs the agent forced to ask before it acts.
     asks: bool,
-    /// Whether the sandbox was stopped so that the next acquire brings it up on that env.
-    recreated: bool,
+    /// Whether this start made sure the sandbox it acquires runs on that env.
+    applied: bool,
 }
 
 /// Remember whether the sandbox just acquired carries the ask posture, when this acquire decided
-/// that: a sandbox recreated or created now, or one on a provider that applies the new env on
-/// resume. A resumed Docker container keeps the env it was created with, so what it carries is
-/// unchanged and the flag is left alone.
+/// that: a sandbox recreated, reconfigured or created now, or one on a provider that applies the
+/// new env on resume. A resumed Docker container keeps the env it was created with, so what it
+/// carries is unchanged and the flag is left alone.
 async fn record_posture(
     start: &SandboxStart<'_>,
     handle: &SandboxHandle,
@@ -619,9 +762,8 @@ async fn record_posture(
 ) -> Result<(), CodingTurnError> {
     let session = start.session;
     let created_now = session.sandbox_ref.as_deref() != Some(handle.sandbox_ref().as_str());
-    let carried = posture.recreated
-        || created_now
-        || start.state.sandbox.resume_takes_new_env(handle).await?;
+    let carried =
+        posture.applied || created_now || start.state.sandbox.resume_takes_new_env(handle).await?;
     if !carried || session.ask_posture == posture.asks {
         return Ok(());
     }
@@ -658,6 +800,9 @@ async fn begin_prompt(
     // workspace once the connection is made.
     let approvals = ApprovalGuard::new();
     let policy = turn_policy(ctx, &mode, out_tx.clone(), approvals.clone());
+    let client = client_side(req, &mode, &out_tx);
+    let offers_terminals = client.offer.terminal;
+    let terminals = client.terminals.clone();
     let (
         Attached {
             conn,
@@ -667,17 +812,23 @@ async fn begin_prompt(
             workspace,
         },
         bearer,
-    ) = connect_shim(ctx, &handle, env, policy, client_side(req, &mode, &out_tx))
+    ) = connect_shim(ctx, &handle, env, policy, client)
         .await
         .map_err(StartFailure::running)?;
-    // The workspace reads go through the same shim, on the same client and routing.
-    let files: Arc<dyn crate::coding::files::SessionFiles> = Arc::new(ShimFiles::new(
+    // The workspace reads, and the release of the terminals a turn leaves open, go through the
+    // same shim, on the same client and routing.
+    let shim = Arc::new(ShimFiles::new(
         http.clone(),
         url.clone(),
         routing.clone(),
         bearer.clone(),
     ));
+    let files: Arc<dyn crate::coding::files::SessionFiles> = shim.clone();
     approvals.bind(files.clone());
+    let open_terminals = offers_terminals.then(|| crate::coding::turn::OpenTerminals {
+        terminals,
+        commands: shim,
+    });
     let shim_restart = ShimRestart {
         client: http,
         ws_url: url,
@@ -743,6 +894,7 @@ async fn begin_prompt(
         keep_alive: Some(ctx.live.clone()),
         shim_restart: Some(shim_restart),
         questions: ctx.questions.clone(),
+        terminals: open_terminals,
     };
     tokio::spawn(driver.run());
     Ok(StartedTurn {
@@ -773,11 +925,29 @@ fn turn_policy(
             })),
             cancel: Some(ctx.live.cancel.clone()),
             questions: ctx.questions.clone(),
-            mode: mode_gate(mode),
+            mode: Some(mode_gate(mode)),
+            mcp: Some(mcp_tools(ctx, mode)),
             approvals: Some(approvals),
         },
         out_tx,
     )
+}
+
+/// The gateway's tools as this turn's gate sees them.
+fn mcp_tools(
+    ctx: &TurnCtx<'_, '_>,
+    mode: &TurnMode,
+) -> Arc<dyn crate::coding::modes::mcp_call::McpTools> {
+    let (state, req) = (ctx.state, ctx.req);
+    Arc::new(super::mcp_tools::GatewayMcpTools {
+        db: state.db.clone(),
+        agent_id: req.target.agent_id,
+        user_id: req.user_id,
+        mode: mode.resolved.effective,
+        flow_id: req.flow_id.to_owned(),
+        ttl_days: state.config.hitl_request_ttl_days,
+        questions: ctx.questions.clone(),
+    })
 }
 
 /// What this turn's agent is offered of ACP's file and terminal methods, and who answers them.
@@ -788,18 +958,19 @@ fn client_side(
 ) -> ClientSide {
     ClientSide {
         offer: crate::coding::client_methods::offer_for(&req.target.harness_id),
-        gate: mode_gate(mode),
+        gate: Some(mode_gate(mode)),
         events: events.clone(),
+        terminals: crate::coding::client_methods::TurnTerminals::default(),
     }
 }
 
-/// The gate to hold the agent to, when the session is held to a mode; `None` keeps the legacy rule.
-fn mode_gate(mode: &TurnMode) -> Option<GateSpec> {
-    mode.resolved.managed.then(|| GateSpec {
+/// The gate to hold the agent to: the session's mode, picked or its default.
+fn mode_gate(mode: &TurnMode) -> GateSpec {
+    GateSpec {
         mode: mode.resolved.effective,
         roots: mode.roots.clone(),
         approvals: mode.approvals.clone(),
-    })
+    }
 }
 
 /// The directories the agent may change without asking: the session's workspace, and its scratch
@@ -811,9 +982,9 @@ fn session_roots(cwd: &std::path::Path, session: &SessionRow) -> Vec<PathBuf> {
     ]
 }
 
-/// Record what the agent says about its modes and, when the session is held to a mode, put the
-/// agent in the native mode that stands for it. A session that cannot be held to its mode does not
-/// run: the turn stops here, before the prompt.
+/// Record what the agent says about its modes and put the agent in the native mode that stands for
+/// the session's. A session that cannot be held to its mode does not run: the turn stops here,
+/// before the prompt.
 async fn prepare_session_mode(
     ctx: &TurnCtx<'_, '_>,
     conn: &AcpConnection,
@@ -821,18 +992,14 @@ async fn prepare_session_mode(
     mode: &TurnMode,
     events: &mpsc::UnboundedSender<CodingTurnEvent>,
 ) -> Result<(), CodingTurnError> {
-    if !mode.resolved.managed {
-        // Nothing to apply, but the modes are still worth keeping for the modes API.
-        return remember_modes(ctx, conn.modes(session).as_ref(), None).await;
-    }
     let wanted = Wanted {
         effective: mode.resolved.effective,
         requested: mode.resolved.requested.as_ref(),
         map: &mode.map,
     };
-    let applied = apply_session_mode(conn, session, &wanted)
-        .await
-        .map_err(|refused| CodingTurnError::ModeNotEnforceable(refused.to_string()))?;
+    // Never refused: an agent that could not be put in its mapped mode runs under the gate for the
+    // session's mode, and the `applied` event carries the warning (TECH-2026-019 §11).
+    let applied = apply_session_mode(conn, session, &wanted).await;
     remember_modes(
         ctx,
         applied.modes.as_ref(),
@@ -1100,6 +1267,8 @@ struct ClientSide {
     offer: nasiko_acp_client::ClientOffer,
     gate: Option<GateSpec>,
     events: mpsc::UnboundedSender<CodingTurnEvent>,
+    /// The terminals the agent opens this turn, released when the turn ends.
+    terminals: crate::coding::client_methods::TurnTerminals,
 }
 
 impl ClientSide {
@@ -1127,7 +1296,8 @@ impl ClientSide {
                 shim,
                 self.gate.clone(),
                 self.events.clone(),
-            ),
+            )
+            .with_terminals(self.terminals.clone()),
         ))
     }
 }
@@ -1277,6 +1447,39 @@ impl PendingPermissionSink for SessionPendingSink {
 
 #[cfg(test)]
 mod tests {
+    use nasiko_runtime::SandboxState;
+
+    #[test]
+    fn a_stopped_sandbox_takes_the_posture_on_resume_only_where_the_provider_applies_new_env() {
+        for stopped in [SandboxState::Suspended, SandboxState::Absent] {
+            // Pod and harness-agent: the resume brings it up on the new env.
+            assert_eq!(
+                super::posture_change(stopped, true, false),
+                super::PostureChange::InPlace
+            );
+            // Docker: the container keeps the env it was created with.
+            assert_eq!(
+                super::posture_change(stopped, false, true),
+                super::PostureChange::Recreate
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_sandbox_is_kept_only_when_its_shim_is_configured_over_the_handshake() {
+        for up in [SandboxState::Running, SandboxState::Starting] {
+            assert_eq!(
+                super::posture_change(up, false, true),
+                super::PostureChange::InPlace
+            );
+            // A running pod resumes on new env but runs on the env it started with until then.
+            assert_eq!(
+                super::posture_change(up, true, false),
+                super::PostureChange::Recreate
+            );
+        }
+    }
+
     use super::*;
     use crate::sessions::token::{RENEW_WITHIN_SECS, has_life};
     use nasiko_acp_client::ConnectFailure;
@@ -1297,16 +1500,16 @@ mod tests {
             approvals: Approvals::default(),
         };
         // The turn builds one spec for the permission policy and one for the client methods.
-        let recorded_by_gate = mode_gate(&turn).expect("a managed session");
-        let spent_by_client = mode_gate(&turn).expect("a managed session");
+        let recorded_by_gate = mode_gate(&turn);
+        let spent_by_client = mode_gate(&turn);
         assert!(
             recorded_by_gate
                 .approvals
                 .record(Some(&serde_json::json!({ "command": "make" })))
         );
-        assert!(spent_by_client.approvals.take_command("make"));
+        assert!(spent_by_client.approvals.take_command_line("make"));
         assert!(
-            !recorded_by_gate.approvals.take_command("make"),
+            !recorded_by_gate.approvals.take_command_line("make"),
             "spent once"
         );
     }

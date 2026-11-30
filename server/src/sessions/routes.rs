@@ -21,13 +21,16 @@ use uuid::Uuid;
 
 use super::admission::refuse_session;
 use super::catalog::{Harness, HarnessCatalog};
-use super::model::{ListedSession, SessionFilter, SessionRow, SessionRuntimeState, SessionStore};
+use super::model::{
+    ListedSession, RecordedTurnMode, SessionFilter, SessionRow, SessionRuntimeState, SessionStore,
+};
 use super::modes::{self, ModeContext, ModeError, ViewInputs};
 use super::own_agent;
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
 use crate::auth::Claims;
 use crate::coding::proxy::{AgentTarget, load_agent_target};
 use crate::state::AppState;
+use nasiko_types::session_mode::SessionMode;
 
 const MAX_REPO_LEN: usize = 2048;
 const DEFAULT_LIST_LIMIT: i64 = 50;
@@ -176,28 +179,22 @@ async fn create_session(
             "coding sessions are not set up on this server",
         ));
     }
-    let agent_id = own_harness_agent(&state, user_id, &harness).await?;
+    // Checked before anything is written: a mode the session cannot have creates neither the
+    // user's harness agent nor a session.
     let pick = match body.mode.as_deref() {
-        Some(mode) => {
-            let context = agent_mode_context(&state, agent_id, &harness).await?;
-            Some(modes::validate_pick(mode, &context, &[])?.to_string())
-        }
+        Some(mode) => Some(open_mode(&state, user_id, &harness, mode).await?),
         None => None,
     };
+    let agent_id = own_harness_agent(&state, user_id, &harness).await?;
 
     let store = SessionStore::new(state.db.clone());
-    let mut row = store
-        .create(agent_id, user_id, repo)
-        .await
-        .map_err(|e| ApiError::internal("create harness session", e))?;
-    // Before the start below reads the row: the sandbox is set up for the mode from the outset.
-    if let Some(pick) = &pick {
-        store
-            .set_desired_mode(&row.session_id, pick)
-            .await
-            .map_err(|e| ApiError::internal("set the session's mode", e))?;
-        row.desired_mode = Some(pick.clone());
-    }
+    // One statement, so a session never exists without the mode it was opened in; the start below
+    // reads it, so the sandbox is set up for the mode from the outset.
+    let created = match &pick {
+        Some(pick) => store.create_in_mode(agent_id, user_id, repo, pick).await,
+        None => store.create(agent_id, user_id, repo).await,
+    };
+    let mut row = created.map_err(|e| ApiError::internal("create harness session", e))?;
     // The click that opened the session starts its sandbox; the row is answered as the start
     // left it (`starting`, or `running` if it was quick).
     if super::start::begin(&state, &row.session_id, agent_id).await
@@ -258,6 +255,25 @@ async fn enabled_harness(state: &AppState, id: &str) -> ApiResult<Harness> {
         "unknown_harness",
         "unknown or disabled harness",
     ))
+}
+
+/// The mode a new session of `harness` is opened in, checked against the user's harness agent for
+/// it without creating that agent: one that does not exist yet is judged as it will be created.
+/// No turn has run, so the agent's own modes are not known and an `agent:<id>` pick is refused.
+async fn open_mode(
+    state: &AppState,
+    user_id: Uuid,
+    harness: &Harness,
+    mode: &str,
+) -> ApiResult<String> {
+    let existing = own_agent::find(&state.db, user_id, &harness.id)
+        .await
+        .map_err(|e| ApiError::internal("find the user's harness agent", e))?;
+    let context = match existing {
+        Some(agent_id) => agent_mode_context(state, agent_id, harness).await?,
+        None => ModeContext::for_new_agent(harness),
+    };
+    Ok(modes::validate_pick(mode, &context, &[])?.to_string())
 }
 
 /// The user's own harness agent for `harness` (`own_agent`), created if they have none.
@@ -380,38 +396,84 @@ async fn harness_target(
     }
 }
 
-/// The mode a harness session's MCP calls are held to (TECH-2026-019 §6): the session's effective
-/// mode when Nasiko holds the session to one, `None` when it holds it to none or the token is not
-/// for a harness session. An error when it cannot be read, or when a harness agent's token names a
-/// session that no longer exists (deleted while its token is still valid), so the gateway refuses
-/// rather than run unheld.
+/// The mode a harness session's MCP calls are held to (TECH-2026-019 §6): the mode the session's
+/// turn runs in, as the turn recorded it after taking its lease, so the agent's MCP calls and its
+/// own tools are held to the same mode and a pick reaches both at the next turn (§10). A session no
+/// turn has recorded a mode for yet is held to what its pick (or, with none, `ask`)
+/// resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
+/// modes: a harness session is always held to one.
+///
+/// An error, so the gateway refuses rather than run unheld, whenever a harness session's mode
+/// cannot be worked out: the store cannot be read, the token's agent does not exist or was
+/// deleted, its session is gone, the recorded mode is not one Nasiko knows, or (with nothing
+/// recorded) its harness is gone.
 pub(crate) async fn enforced_mode(
     state: &AppState,
     session_id: &str,
     agent_id: Uuid,
-) -> Result<Option<nasiko_types::session_mode::SessionMode>, String> {
-    let row = SessionStore::new(state.db.clone())
+) -> Result<Option<SessionMode>, String> {
+    match agent_kind(&state.db, agent_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        None => return Err("the session token's agent does not exist".to_owned()),
+        // The exec-based coding agents mint session tokens too, with or without a session row;
+        // they have no session modes.
+        Some(AgentKind { harness: false, .. }) => return Ok(None),
+        Some(AgentKind { deleted: true, .. }) => {
+            return Err("the session's harness agent was deleted".to_owned());
+        }
+        Some(_) => {}
+    }
+    let store = SessionStore::new(state.db.clone());
+    match store
+        .turn_mode(session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the harness session no longer exists")?
+    {
+        RecordedTurnMode::Held(mode) => mode
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("the session's turn mode {mode:?} is unknown")),
+        RecordedTurnMode::NotYet => picked_mode(state, &store, session_id).await.map(Some),
+    }
+}
+
+/// The mode a session's pick (or `ask`) resolves to now, for a session no turn has
+/// recorded a mode for.
+async fn picked_mode(
+    state: &AppState,
+    store: &SessionStore,
+    session_id: &str,
+) -> Result<SessionMode, String> {
+    let row = store
         .get(session_id)
         .await
-        .map_err(|e| e.to_string())?;
-    let Some(row) = row else {
-        // The exec-based coding agents mint session tokens for contexts with no session row;
-        // only a harness agent's token must name a live session.
-        let target = load_agent_target(&state.db, agent_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        return match target {
-            Some(AgentTarget::Harness(_)) => Err("the harness session no longer exists".to_owned()),
-            _ => Ok(None),
-        };
-    };
-    let context = match mode_context(state, &row).await {
-        Ok(context) => context,
-        Err(ApiError(StatusCode::NOT_FOUND, ..)) => return Ok(None),
-        Err(ApiError(_, _, message)) => return Err(message.to_owned()),
-    };
-    let resolved = modes::resolve(row.desired_mode.as_deref(), &context);
-    Ok(resolved.managed.then_some(resolved.effective))
+        .map_err(|e| e.to_string())?
+        .ok_or("the harness session no longer exists")?;
+    let context = mode_context(state, &row)
+        .await
+        .map_err(|ApiError(_, _, message)| format!("the session's mode is unknown: {message}"))?;
+    Ok(modes::resolve(row.desired_mode.as_deref(), &context).effective)
+}
+
+/// What [`enforced_mode`] needs to know of a session token's agent.
+struct AgentKind {
+    harness: bool,
+    deleted: bool,
+}
+
+/// Whether `agent_id` is a harness agent and whether it was deleted: a deleted harness agent's
+/// token must be refused, not taken for an agent with no modes. `None` when there is no such agent.
+async fn agent_kind(db: &sqlx::PgPool, agent_id: Uuid) -> sqlx::Result<Option<AgentKind>> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT workload_kind = 'harness', deleted_at IS NOT NULL FROM agents WHERE id = $1",
+    )
+    .bind(agent_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(harness, deleted)| AgentKind { harness, deleted }))
 }
 
 /// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko
