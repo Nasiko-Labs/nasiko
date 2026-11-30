@@ -122,6 +122,11 @@ pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
             axum::http::header::AUTHORIZATION,
             "a2a-version".parse().unwrap(),
         ])
+        // A cross-origin client can read only the response headers listed here; the agent
+        // listing's total rides one.
+        .expose_headers([axum::http::HeaderName::from_static(
+            crate::catalog::routes::TOTAL_COUNT_HEADER,
+        )])
         .allow_credentials(true)
 }
 
