@@ -196,8 +196,6 @@ export const CHAT_PAGE_VARIANTS = [
  * - `router-secrets-fail` / `router-no-secrets`: the secret list fails / is empty;
  * - `router-repin-fail`: a pin-only PATCH fails with a 500 (the second step of attach → re-pin);
  * - `router-usage-fail` / `router-usage-full`: by-agent usage fails / returns 1,000 rows;
- * - `router-price-gate`: the custom provider is price-gated (74 models hidden, its model can't call tools) and its
- *   last price update failed.
  * - `router-legacy`: configs made elsewhere (openrouter, a missing saved key, a deleted custom provider, off-catalog models).
  * - `router-budgets-empty` / `router-budgets-fail`: aliases of `budgets-empty` / `budgets-fail` (plans/feat-budget-burn.md
  *   eng D2), kept so the documented router variants still work.
@@ -207,7 +205,6 @@ export const ROUTER_PAGE_VARIANTS = [
   'router-409',
   'router-custom-down',
   'router-catalog-fail',
-  'router-price-gate',
   'router-secrets-fail',
   'router-no-secrets',
   'router-repin-fail',
@@ -1600,19 +1597,9 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         data: [...byProvider.entries()].flatMap(([provider, models]) => {
           if (hidden.has(provider)) return []
           const c = custom.get(provider)
-          const gate = { price_gated: false, hidden_models: 0 }
-          if (c && hasVariant('router-price-gate'))
-            return {
-              provider,
-              provider_id: c.id,
-              display_name: c.display_name,
-              price_gated: true,
-              hidden_models: 74,
-              models: models.map((m) => ({ ...m, supports_tools: false })),
-            }
           return c
-            ? { provider, provider_id: c.id, display_name: c.display_name, ...gate, models }
-            : { provider, ...gate, models }
+            ? { provider, provider_id: c.id, display_name: c.display_name, models }
+            : { provider, models }
         }),
         status_code: 200,
         message: 'ok',
@@ -2093,19 +2080,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     // the key) holds the caller's own, and for a superuser other superusers' (`usable_by`); edit, delete and sync
     // for its creator or a superuser (`managed`: 403).
     http.get('/api/custom-providers', () =>
-      routed(() =>
-        envelope(
-          listCustom(getRouter(), providerViewer()).map((c) =>
-            hasVariant('router-price-gate')
-              ? {
-                  ...c,
-                  last_pricing_sync_status: 'failed',
-                  last_pricing_sync_error: 'price book unreachable',
-                }
-              : c,
-          ),
-        ),
-      ),
+      routed(() => envelope(listCustom(getRouter(), providerViewer()))),
     ),
     http.post('/api/custom-providers', async ({ request }) => {
       const body = (await request.json().catch(() => ({}))) as { base_url?: string }

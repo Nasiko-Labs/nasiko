@@ -89,6 +89,8 @@ services:
   loki:
     image: docker.io/grafana/loki:3.3.2
     command: ["-config.file=/etc/loki/local-config.yaml"]
+    # Loki takes about 20 s to shut down cleanly; Docker's default 10 s kills it part-way.
+    stop_grace_period: 45s
     restart: unless-stopped
     networks:
       - nasiko-local

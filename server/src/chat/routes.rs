@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     extract::{Multipart, Path, Query, State, rejection::JsonRejection},
     http::{HeaderValue, StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -163,6 +163,8 @@ const SESSION_LIST_SELECT: &str = r#"
              ELSE a.name
            END AS agent_name,
            (a.coding_agent_integration_id IS NOT NULL) AS is_coding_agent,
+           CASE WHEN a.workload_kind = 'harness' THEN a.harness_id END AS harness,
+           CASE WHEN a.workload_kind = 'harness' THEN cs.runtime_state END AS runtime_state,
            lm.content AS last_message,
            agg.message_count,
            agg.trace_count,
@@ -649,22 +651,31 @@ async fn delete_session(
 
     // FIX: verify ownership BEFORE touching any files — prevents IDOR where an
     // attacker deletes another user's S3 objects then receives 404.
-    // Superusers bypass the ownership check (consistent with delete_file/download_file).
+    // The owner only, superusers included (as delete_file/download_file): a superuser sees
+    // other users' spend, never their conversations, and does not remove them either.
     // DB errors surface as 500, not silently as 404.
-    if !claims.is_superuser {
-        let owned = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = $1 AND user_id = $2)",
-        )
-        .bind(&session_id)
-        .bind(user_id)
-        .fetch_one(&state.db)
-        .await;
+    let owned = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = $1 AND user_id = $2)",
+    )
+    .bind(&session_id)
+    .bind(user_id)
+    .fetch_one(&state.db)
+    .await;
+    match owned {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 
-        match owned {
-            Ok(true) => {}
-            Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
+    // A harness session is deleted the one way every harness session is: never while a turn is
+    // using it, and with its sandbox, its token, its attachments and its archived messages.
+    match crate::sessions::SessionStore::new(state.db.clone())
+        .get(&session_id)
+        .await
+    {
+        Ok(Some(row)) => return delete_harness_session(&state, row).await,
+        Ok(None) => {}
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
     // Collect S3 keys — propagate DB errors so we never silently orphan file rows.
@@ -697,18 +708,9 @@ async fn delete_session(
         }
     }
 
-    // A harness session's sandbox is released once the row is gone, so it is looked up now: the
-    // row is not readable afterwards, and an unauthorized caller's delete below matches nothing.
-    let store = crate::sessions::SessionStore::new(state.db.clone());
-    let doomed =
-        store.get(&session_id).await.ok().flatten().filter(|row| {
-            row.sandbox_ref.is_some() && (claims.is_superuser || row.user_id == user_id)
-        });
-    // The sandbox itself is released and its token revoked only after the delete matched, from
-    // what was read above and what `RETURNING` hands back. RETURNING gives the deleted row's
-    // sandbox-token jti, so the credential of a harness
-    // session's sandbox dies with the session. Revoking from the deleted row (not before) means
-    // a caller who may not delete the session cannot revoke its token either.
+    // A sandbox token is revoked only after the delete matched, from what `RETURNING` hands back
+    // (a row whose harness agent was deleted can still carry one). Revoking from the deleted row
+    // (not before) means a caller who may not delete the session cannot revoke its token either.
     //
     // The session row and the request to erase its tiered (cold) messages commit
     // together, so a delete never leaves cold copies behind unrecorded. Only a
@@ -718,7 +720,7 @@ async fn delete_session(
     let result: Result<Option<(Option<String>, bool)>, anyhow::Error> = async {
         let mut tx = state.db.begin().await?;
         let deleted: Option<(Option<String>, bool)> = sqlx::query_as(
-            "DELETE FROM chat_sessions WHERE session_id = $1 AND (user_id = $2 OR $3::bool)
+            "DELETE FROM chat_sessions WHERE session_id = $1 AND user_id = $2
              RETURNING sandbox_token_jti,
                  cold_since IS NOT NULL
                  OR EXISTS (SELECT 1 FROM tier_batches
@@ -726,7 +728,6 @@ async fn delete_session(
         )
         .bind(&session_id)
         .bind(user_id)
-        .bind(claims.is_superuser)
         .fetch_optional(&mut *tx)
         .await?;
         if matches!(deleted, Some((_, true))) {
@@ -739,11 +740,6 @@ async fn delete_session(
 
     match result {
         Ok(Some((jti, may_be_cold))) => {
-            // The turn running on it, if any, notices on its next heartbeat and ends with
-            // "session was deleted".
-            if let Some(row) = doomed {
-                crate::sessions::teardown::release_row_sandbox(&state, &row).await;
-            }
             if let Some(jti) = jti {
                 crate::sessions::teardown::revoke_deleted(&state, &session_id, &jti).await;
             }
@@ -763,9 +759,36 @@ async fn delete_session(
     }
 }
 
+/// `DELETE /api/chat/sessions/{id}` on a harness session the caller owns
+/// (`sessions::delete::delete_session`); a session a turn is using is 409 `session_busy`, as on
+/// `DELETE /api/sessions/{id}`.
+async fn delete_harness_session(
+    state: &AppState,
+    row: crate::sessions::model::SessionRow,
+) -> Response {
+    use crate::sessions::delete::{Deleted, delete_session};
+    let session_id = row.session_id.clone();
+    match delete_session(state, row).await {
+        Ok(Deleted::Done) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Deleted::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Deleted::Busy) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "a turn is using this session", "code": "session_busy" })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(%e, session_id, "delete harness session failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// Removes a deleted chat's tiered messages off the request path. A busy tiering
 /// lock or a cold-store error leaves the recorded request for the tiering worker.
-fn spawn_cold_session_erasure(store: nasiko_event_store::EventStore, session_id: String) {
+pub(crate) fn spawn_cold_session_erasure(
+    store: nasiko_event_store::EventStore,
+    session_id: String,
+) {
     tokio::spawn(async move {
         match store.erase_session(&session_id).await {
             Ok(true) => tracing::debug!(session_id, "cold chat messages erased"),
@@ -1791,14 +1814,14 @@ async fn download_file(
         Err(e) => return e.into_response(),
     };
 
+    // The chat's owner only, superusers included: an attachment is part of the conversation.
     let row = sqlx::query_as::<_, ChatMessageFile>(
         r#"SELECT cmf.* FROM chat_message_files cmf
            JOIN chat_sessions cs ON cs.session_id = cmf.session_id
-           WHERE cmf.id = $1 AND (cs.user_id = $2 OR $3)"#,
+           WHERE cmf.id = $1 AND cs.user_id = $2"#,
     )
     .bind(file_id)
     .bind(user_id)
-    .bind(claims.is_superuser)
     .fetch_optional(&state.db)
     .await;
 
@@ -1939,14 +1962,14 @@ async fn delete_file(
         Err(e) => return e.into_response(),
     };
 
+    // The chat's owner only, superusers included: an attachment is part of the conversation.
     let row = sqlx::query_as::<_, ChatMessageFile>(
         r#"SELECT cmf.* FROM chat_message_files cmf
            JOIN chat_sessions cs ON cs.session_id = cmf.session_id
-           WHERE cmf.id = $1 AND (cs.user_id = $2 OR $3)"#,
+           WHERE cmf.id = $1 AND cs.user_id = $2"#,
     )
     .bind(file_id)
     .bind(user_id)
-    .bind(claims.is_superuser)
     .fetch_optional(&state.db)
     .await;
 

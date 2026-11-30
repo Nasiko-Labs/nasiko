@@ -6,7 +6,8 @@
 //!   caller can see. Volumes and spend cover the range; problems are "now" (the last week against
 //!   the one before), whatever the range.
 //! - `PATCH /overview/problems/{id}` — who is on a problem, a snooze, or "handled". Answers the
-//!   problem as it now stands.
+//!   problem as it now stands. Only the owner of what the problem is about, or a superuser, makes
+//!   a decision, since everyone who sees the problem sees it.
 //!
 //! Problems are computed on every read, never stored: only the decisions people make about them
 //! are (`overview_problem_state`). Responses use the `{data}` envelope; errors are plain text.
@@ -22,6 +23,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch},
 };
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use nasiko_mcp_gateway::error::McpError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -57,7 +60,11 @@ async fn get_estate(
     let Some(range) = Range::parse(q.range.as_deref()) else {
         return (StatusCode::BAD_REQUEST, "range must be 7d, 30d or 90d").into_response();
     };
-    match estate_for(&state, &claims, range, Utc::now()).await {
+    let estate = match Scope::of(&state, &claims).await {
+        Ok(scope) => estate_for(&state, &scope, range, Utc::now()).await,
+        Err(e) => Err(e),
+    };
+    match estate {
         Ok(estate) => Json(Envelope { data: estate }).into_response(),
         Err(e) => e.into_response(),
     }
@@ -75,23 +82,25 @@ async fn patch_problem(
     }
 }
 
-/// The estate as `claims` may see it, with everyone's decisions on its problems applied.
+/// The estate as `scope` may see it, with everyone's decisions on its problems applied.
 async fn estate_for(
     state: &AppState,
-    claims: &Claims,
+    scope: &Scope,
     range: Range,
     now: DateTime<Utc>,
 ) -> Result<estate::Estate, OverviewError> {
-    let scope = Scope::of(state, claims).await?;
-    let snapshot = load::snapshot(state, &scope, Windows::new(range, now)).await?;
+    let snapshot = load::snapshot(state, scope, Windows::new(range, now)).await?;
     let mut estate = estate::build(&snapshot);
     let ids: Vec<String> = estate.problems.iter().map(|p| p.id.clone()).collect();
     let decisions = decisions(&state.db, &ids).await?;
     rules::apply_decisions(&mut estate.problems, &decisions, now);
+    mark_decidable(&state.db, scope, &mut estate.problems).await?;
     Ok(estate)
 }
 
 /// Records one decision on a problem the caller can see, and answers the problem with it applied.
+/// A decision is everyone's view of the problem, so only whoever owns what it is about (or a
+/// superuser) makes one, and a new owner must be someone the caller can see.
 async fn apply_patch(
     state: &AppState,
     claims: &Claims,
@@ -99,17 +108,26 @@ async fn apply_patch(
     body: ProblemPatch,
 ) -> Result<Problem, OverviewError> {
     let change = body.into_change()?;
-    let me = claims
-        .user_uuid()
-        .map_err(|e| OverviewError::Rejected(e.into_response()))?;
+    let scope = Scope::of(state, claims).await?;
+    let me = scope.me;
     let now = Utc::now();
     // Problems are "now" whatever the range: any range finds the same ones.
-    let estate = estate_for(state, claims, Range::Days30, now).await?;
+    let estate = estate_for(state, &scope, Range::Days30, now).await?;
     let mut problem = estate
         .problems
         .into_iter()
         .find(|p| p.id == id)
         .ok_or(OverviewError::NoSuchProblem)?;
+    if !problem.may_decide {
+        return Err(OverviewError::NotYours);
+    }
+    if let rules::Change::Owner(Some(owner)) = change
+        && !scope.sees(owner)
+    {
+        // The same answer as an owner who does not exist, so a guess at someone outside the
+        // caller's view confirms nothing.
+        return Err(OverviewError::NoSuchPerson);
+    }
     let current = decisions(&state.db, &[id.to_owned()])
         .await?
         .into_iter()
@@ -205,6 +223,62 @@ impl Scope {
     pub(super) fn listing_user(&self) -> Option<Uuid> {
         (!self.superuser).then_some(self.me)
     }
+
+    /// Whether `person` is someone the caller may see.
+    fn sees(&self, person: Uuid) -> bool {
+        self.visible_people
+            .as_ref()
+            .is_none_or(|people| people.contains(&person))
+    }
+}
+
+/// Marks each of `problems` the caller may decide for everyone who sees it (`may_decide`): a
+/// superuser may decide any; anyone else only one about an agent, harness, workflow or MCP server
+/// they own, or about their own sign-in (which no one else sees). Problems about a model or a
+/// provider are the whole workspace's, so only a superuser decides those. One query for them all.
+async fn mark_decidable(
+    db: &PgPool,
+    scope: &Scope,
+    problems: &mut [Problem],
+) -> Result<(), OverviewError> {
+    if scope.superuser {
+        problems.iter_mut().for_each(|p| p.may_decide = true);
+        return Ok(());
+    }
+    let subjects: Vec<Uuid> = problems
+        .iter()
+        .filter_map(|p| Uuid::parse_str(p.entities.first()?).ok())
+        .collect();
+    let owned: HashSet<Uuid> = if subjects.is_empty() {
+        HashSet::new()
+    } else {
+        // Harnesses are agent rows too, so the agents table covers them.
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM agents WHERE id = ANY($1) AND owner_id = $2 \
+             UNION SELECT id FROM mafs WHERE id = ANY($1) AND user_id = $2 \
+             UNION SELECT id FROM mcp_connectors WHERE id = ANY($1) AND owner_id = $2",
+        )
+        .bind(&subjects)
+        .bind(scope.me)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    for problem in problems {
+        problem.may_decide = may_decide(scope.me, problem, &owned);
+    }
+    Ok(())
+}
+
+/// Whether `me`, not a superuser, may decide `problem`, given the subjects among the problems'
+/// that `me` owns.
+fn may_decide(me: Uuid, problem: &Problem, owned: &HashSet<Uuid>) -> bool {
+    let Some(subject) = problem.entities.first() else {
+        return false;
+    };
+    problem.id == format!("tool-signin:{subject}:{me}")
+        || Uuid::parse_str(subject).is_ok_and(|subject| owned.contains(&subject))
 }
 
 /// OV-2's body: exactly one change. `null` clears an owner or a snooze; `handled: false` reopens.
@@ -281,6 +355,8 @@ pub(super) enum OverviewError {
     Connectors(McpError),
     NoSuchProblem,
     NoSuchPerson,
+    /// A problem the caller sees but does not own what it is about.
+    NotYours,
     BadPatch,
 }
 
@@ -314,6 +390,11 @@ impl IntoResponse for OverviewError {
             OverviewError::NoSuchPerson => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "no such person").into_response()
             }
+            OverviewError::NotYours => (
+                StatusCode::FORBIDDEN,
+                "only the owner of what this problem is about can decide it",
+            )
+                .into_response(),
             OverviewError::BadPatch => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "send exactly one of owner_id, snoozed_until or handled",

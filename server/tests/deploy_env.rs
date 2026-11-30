@@ -1108,6 +1108,80 @@ async fn a_failed_upload_build_leaves_the_running_agents_credentials_unrotated()
     f.server.cleanup().await;
 }
 
+/// The upload's status once it has completed or failed.
+async fn finished_upload_status(f: &Fixture, upload_id: &str) -> Value {
+    let path = format!("/api/agents/uploads/{upload_id}");
+    for _ in 0..200 {
+        let status: Value = get_as_admin(f, &path).await.json().await.unwrap();
+        if status["status"] == "failed" || status["status"] == "completed" {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("upload {upload_id} never finished");
+}
+
+/// `GET` `path` as the fixture's superuser.
+async fn get_as_admin(f: &Fixture, path: &str) -> reqwest::Response {
+    common::as_superuser(f.server.client.get(f.server.url(path)), &f.uid(), "admin")
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A failed upload's status said only "upload and deploy failed". It now carries the last lines
+/// of the build's output, here the builder's error. A failed first upload removes the agent it
+/// created and its build rows, so the output must outlive them on the upload itself.
+#[tokio::test]
+#[serial]
+async fn a_failed_first_uploads_status_carries_the_end_of_its_build_output() {
+    let f = start().await;
+    f.server.runtime.set_fail_build(true);
+    let agent_id = upload_zip(&f, "broken-build-agent", vec![]).await;
+    let upload_id = upload_id_of(&f, "broken-build-agent").await;
+
+    let status = finished_upload_status(&f, &upload_id).await;
+
+    assert_eq!(status["status"], "failed", "{status}");
+    let tail = status["build_log_tail"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the failed upload keeps its build output: {status}"));
+    assert!(tail.contains("fake build failure"), "{tail}");
+    let agent_left: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1)")
+        .bind(agent_id)
+        .fetch_one(&f.server.db)
+        .await
+        .unwrap();
+    assert!(
+        !agent_left,
+        "precondition: the failed first upload removed its agent"
+    );
+    f.server.cleanup().await;
+}
+
+/// A build that succeeds keeps nothing on its upload: the output is the build row's to serve.
+#[tokio::test]
+#[serial]
+async fn a_successful_uploads_status_carries_no_build_output() {
+    let f = start().await;
+    upload_zip(&f, "good-build-agent", vec![]).await;
+    let upload_id = upload_id_of(&f, "good-build-agent").await;
+
+    let status = finished_upload_status(&f, &upload_id).await;
+
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(status["build_log_tail"], Value::Null, "{status}");
+    f.server.cleanup().await;
+}
+
+async fn upload_id_of(f: &Fixture, agent_name: &str) -> String {
+    sqlx::query_scalar("SELECT upload_id FROM upload_status WHERE agent_name = $1")
+        .bind(agent_name)
+        .fetch_one(&f.server.db)
+        .await
+        .unwrap()
+}
+
 /// Same guarantee for the clone pipeline (the legacy `Clone` job and the GitHub clone arm share
 /// it): a build that fails leaves the running agent's credentials alone.
 #[tokio::test]

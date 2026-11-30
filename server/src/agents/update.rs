@@ -18,7 +18,9 @@ use crate::build::{self, BuildStatus, download_repo_tarball, routes::extract_zip
 use crate::github::load_github_token;
 use crate::state::AppState;
 
-use super::utils::{set_build_status, set_upload_status, store_build_logs};
+use super::utils::{
+    record_failed_build_output, set_build_status, set_upload_status, store_build_logs,
+};
 
 /// Max multipart body for an agent update (mirrors the upload router). Without
 /// this the update route inherited axum's 2 MiB default, and `field.bytes()`
@@ -770,20 +772,17 @@ pub async fn execute_agent_update(
             .await;
 
             set_build_status(db, build_id, BuildStatus::Failed).await;
-            // Persist what explains the failure on the build row: the build output when the image
-            // built, otherwise the error text, which carries the builder's own log for a build
-            // failure. The `upload_status.error_message` column stays a generic reason because
-            // clients read it via GET /agents/uploads; the detail lives in the build logs. A deploy
-            // the runtime declined is the exception: its message is the reason, worded for the user.
-            store_build_logs(
+            // Persist what explains the failure on the build row and its last lines on the upload
+            // (`record_failed_build_output`). `upload_status.error_message` stays a generic reason;
+            // the detail is the upload's `build_log_tail` and the build logs. A deploy the runtime
+            // declined is the exception: its message is the reason, worded for the user.
+            record_failed_build_output(
                 db,
                 state.oci_storage.as_ref(),
                 build_id,
-                if build_logs.trim().is_empty() {
-                    &e
-                } else {
-                    &build_logs
-                },
+                &upload_id,
+                &build_logs,
+                &e,
             )
             .await;
             set_upload_status(

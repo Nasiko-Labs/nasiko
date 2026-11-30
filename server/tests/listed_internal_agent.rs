@@ -1,4 +1,4 @@
-//! A listed internal agent (migration 0114): shown in the agent list to whoever may access it, like any other agent,
+//! A listed internal agent (migration 0126): shown in the agent list to whoever may access it, like any other agent,
 //! while an unlisted internal agent stays out of it, and neither is a routing candidate.
 //!
 //! Requires infra (Postgres :5432, Redis, S3):

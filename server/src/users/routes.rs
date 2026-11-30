@@ -376,7 +376,7 @@ pub(crate) struct CreateUserResponse {
         (status = 201, description = "User created", body = CreateUserResponse),
         (status = 403, description = "Only a superuser can create a superuser"),
         (status = 400, description = "The database rejected a value, such as an unknown or retired role"),
-        (status = 409, description = "Username or email already exists"),
+        (status = 409, description = "Username or email already exists, or a limit on active accounts refuses another (`code` names the limit)"),
     ),
 )]
 pub(crate) async fn create_user(
@@ -443,7 +443,9 @@ pub(crate) async fn create_user(
             }
         }
         Err(e) => {
-            if e.to_string().contains("duplicate key") {
+            if let Some(refused) = limit_refused(&e, id) {
+                refused
+            } else if e.to_string().contains("duplicate key") {
                 (StatusCode::CONFLICT, "username or email already exists").into_response()
             } else if let Some(reason) = rejected_input(&e) {
                 (StatusCode::BAD_REQUEST, reason).into_response()
@@ -489,7 +491,7 @@ pub struct ChangeRoleRequest {
         (status = 400, description = "Empty username/email or password too short"),
         (status = 403, description = "Cannot deactivate your own account, or the target is a superuser and the caller is not"),
         (status = 404, description = "No such user"),
-        (status = 409, description = "Username/email already taken, cannot deactivate the last admin, or user has no local credentials to set a password for"),
+        (status = 409, description = "Username/email already taken, cannot deactivate the last admin, user has no local credentials to set a password for, or a limit on active accounts refuses reactivating them (`code` names the limit)"),
     ),
 )]
 pub async fn update_user(
@@ -633,7 +635,9 @@ pub async fn update_user(
             Json(updated).into_response()
         }
         Err(e) => {
-            if e.to_string().contains("duplicate key") {
+            if let Some(refused) = limit_refused(&e, id) {
+                refused
+            } else if e.to_string().contains("duplicate key") {
                 (StatusCode::CONFLICT, "username or email already taken").into_response()
             } else {
                 tracing::error!(%e, %id, "update_user: db error");
@@ -641,6 +645,28 @@ pub async fn update_user(
             }
         }
     }
+}
+
+/// A database limit refused making the account active (`nasiko_auth::limit`): 409 with the
+/// limit's code and sentence, so the client can say why. Logged at `info`, not `error`: the
+/// limit answered as configured, nothing failed. `None` for any other error.
+fn limit_refused(e: &sqlx::Error, id: Uuid) -> Option<axum::response::Response> {
+    let refusal = nasiko_auth::limit::LimitRefusal::from_db_error(e)?;
+    tracing::info!(%id, code = refusal.code(), "a database limit refused the account");
+    Some(limit_refusal_response(&refusal))
+}
+
+/// The one wire shape of a limit refusal on a JSON route: `409 {"error": <sentence>, "code":
+/// <slug>}`. Every route that writes a user row answers a refusal through this, so the shape the
+/// UI switches on lives in one place.
+pub fn limit_refusal_response(
+    refusal: &nasiko_auth::limit::LimitRefusal,
+) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"error": refusal.message(), "code": refusal.code()})),
+    )
+        .into_response()
 }
 
 /// The database's own reason when it refused a value the caller sent (Q3-15): an invalid enum
@@ -941,6 +967,7 @@ pub(crate) async fn deactivate(
         (status = 204, description = "Reinstated"),
         (status = 403, description = "The target is a superuser and the caller is not"),
         (status = 404, description = "No such user"),
+        (status = 409, description = "A limit on active accounts refuses another (`code` names the limit)"),
     ),
 )]
 pub(crate) async fn reinstate(
@@ -959,6 +986,9 @@ pub(crate) async fn reinstate(
         Ok(r) if r.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
+            if let Some(refused) = limit_refused(&e, id) {
+                return refused;
+            }
             tracing::error!(%e, %id, "reinstate: db error");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -792,16 +792,18 @@ async fn the_lease_is_kept_alive_while_the_sandbox_is_being_acquired() {
     server.cleanup().await;
 }
 
+/// A running turn is never killed by a delete, through either route: the chat delete is refused
+/// `409 session_busy` like `DELETE /api/sessions/{id}`, and the session and its sandbox stay.
 #[tokio::test]
 #[serial]
-async fn deleting_a_session_mid_turn_ends_it_as_deleted_and_releases_the_sandbox() {
+async fn deleting_a_session_mid_turn_is_refused_and_leaves_the_turn_running() {
     let World {
         server,
         alice_agent,
         alice,
         ..
     } = world_with(|c| c.coding_agent_lease_heartbeat_secs = 1).await;
-    let (key, sid) = session_with_script(&server, SLOW_ACP).await;
+    let (_, sid) = session_with_script(&server, SLOW_ACP).await;
 
     let resp = turn_over_proxy(&server, alice_agent, (alice, "alice"), &sid).await;
     assert_eq!(resp.status(), 200);
@@ -815,18 +817,17 @@ async fn deleting_a_session_mid_turn_ends_it_as_deleted_and_releases_the_sandbox
     .send()
     .await
     .unwrap();
-    assert_eq!(deleted.status(), 204);
-
-    let text = tokio::time::timeout(Duration::from_secs(15), resp.text())
-        .await
-        .expect("the stream ends on the next heartbeat")
-        .unwrap();
-    assert!(text.contains("session was deleted"), "{text}");
-    assert!(
-        server.sandbox.list().await.unwrap().is_empty(),
-        "the deleted session's sandbox is released"
+    assert_eq!(deleted.status(), 409);
+    assert_eq!(
+        deleted.json::<Value>().await.unwrap()["code"],
+        "session_busy"
     );
-    let _ = key;
+    assert!(session_exists(&server, &sid).await);
+    assert!(
+        !server.sandbox.list().await.unwrap().is_empty(),
+        "the running turn's sandbox is kept"
+    );
+    drop(resp);
     server.cleanup().await;
 }
 
@@ -2549,8 +2550,8 @@ async fn a_message_addressed_by_name_reaches_the_senders_own_harness_agent() {
 
 /// A harness agent is never shared, superusers included. A superuser who messages another user's
 /// harness agent, over the proxy or dispatch, opens no session on it and resumes none of theirs:
-/// each is answered 404, as for a missing session, and nothing is written. They still see that
-/// user's sessions.
+/// each is answered 404, as for a missing session, and nothing is written. They still list that
+/// user's sessions, as state only (no repository), and can neither suspend nor delete one.
 #[tokio::test]
 #[serial]
 async fn a_superuser_sees_another_users_sessions_but_cannot_talk_to_their_harness_agent() {
@@ -2624,6 +2625,13 @@ async fn a_superuser_sees_another_users_sessions_but_cannot_talk_to_their_harnes
     assert_eq!(sessions_on_alices_agent().await, before);
     assert_eq!(server.sandbox.acquire_count(&key), acquired);
 
+    const REPO: &str = "https://github.com/acme/app.git";
+    sqlx::query("UPDATE chat_sessions SET workspace_repo = $1 WHERE session_id = $2")
+        .bind(REPO)
+        .bind(&sid)
+        .execute(&server.db)
+        .await
+        .unwrap();
     let listed: Value = common::as_superuser(
         server
             .client
@@ -2637,12 +2645,373 @@ async fn a_superuser_sees_another_users_sessions_but_cannot_talk_to_their_harnes
     .json()
     .await
     .unwrap();
-    let listed: Vec<&str> = listed["data"]
-        .as_array()
-        .unwrap()
+    let rows = listed["data"].as_array().unwrap();
+    let listed: Vec<&str> = rows
         .iter()
         .filter_map(|session| session["session_id"].as_str())
         .collect();
     assert_eq!(listed, vec![sid.as_str()]);
+    assert!(
+        rows.iter()
+            .all(|session| session["workspace_repo"].is_null()),
+        "a superuser lists another user's sessions without their repository: {listed:?}"
+    );
+    let own: Value = common::as_member(
+        server.client.get(server.url("/api/sessions")),
+        &alice.to_string(),
+        "alice",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        own["data"][0]["workspace_repo"], REPO,
+        "the owner still sees it"
+    );
+
+    for (method, path) in [
+        (
+            reqwest::Method::POST,
+            format!("/api/sessions/{sid}/suspend"),
+        ),
+        (reqwest::Method::DELETE, format!("/api/sessions/{sid}")),
+        (reqwest::Method::DELETE, format!("/api/chat/sessions/{sid}")),
+    ] {
+        let resp = common::as_superuser(
+            server.client.request(method.clone(), server.url(&path)),
+            &admin.to_string(),
+            "admin",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 404, "{method} {path}");
+    }
+    let still_there: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = $1)")
+            .bind(&sid)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert!(
+        still_there,
+        "a superuser's delete removed another user's session"
+    );
     server.cleanup().await;
+}
+
+async fn runtime_state_of(server: &common::TestServer, session_id: &str) -> String {
+    sqlx::query_scalar("SELECT runtime_state FROM chat_sessions WHERE session_id = $1")
+        .bind(session_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+async fn session_exists(server: &common::TestServer, session_id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = $1)")
+        .bind(session_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+/// Make a turn hold the session: a live lease, as a running turn's.
+async fn hold_with_a_turn(server: &common::TestServer, session_id: &str, held: bool) {
+    sqlx::query(
+        "UPDATE chat_sessions SET turn_owner = CASE WHEN $2 THEN 'test-turn' END, \
+         lease_expires_at = CASE WHEN $2 THEN now() + interval '5 minutes' END \
+         WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .bind(held)
+    .execute(&server.db)
+    .await
+    .unwrap();
+}
+
+/// One turn on a fresh session of alice's, so it has a running sandbox; returns its id.
+async fn alices_running_session(world: &World) -> String {
+    let (_, sid) = session_with_shim(&world.server).await;
+    let resp = turn_over_proxy(
+        &world.server,
+        world.alice_agent,
+        (world.alice, "alice"),
+        &sid,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    sid
+}
+
+/// The chat rail reads a coding session's harness and sandbox state off the chat list itself.
+#[tokio::test]
+#[serial]
+async fn the_chat_list_carries_a_coding_sessions_harness_and_state() {
+    let world = world().await;
+    let sid = alices_running_session(&world).await;
+    let listed: Value = common::as_member(
+        world
+            .server
+            .client
+            .get(world.server.url("/api/chat/sessions")),
+        &world.alice.to_string(),
+        "alice",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let row = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == sid.as_str())
+        .unwrap_or_else(|| panic!("session {sid} not listed: {listed}"))
+        .clone();
+    assert_eq!(row["harness"], "opencode", "{row}");
+    assert_eq!(row["runtime_state"], "running", "{row}");
+    world.server.cleanup().await;
+}
+
+/// Both delete routes delete a coding session the one way: refused while a turn holds it, and
+/// otherwise with its attachments.
+#[tokio::test]
+#[serial]
+async fn deleting_a_coding_session_takes_its_attachments_and_waits_for_its_turn() {
+    let world = world().await;
+    let server = &world.server;
+    let sid = alices_running_session(&world).await;
+    sqlx::query(
+        "INSERT INTO chat_message_files (session_id, filename, mime_type, size_bytes, storage_uri) \
+         VALUES ($1, 'notes.txt', 'text/plain', 4, 'chat-files/test/notes.txt')",
+    )
+    .bind(&sid)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let delete = |path: String| async move {
+        common::as_member(
+            server.client.delete(server.url(&path)),
+            &world.alice.to_string(),
+            "alice",
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+    };
+
+    hold_with_a_turn(server, &sid, true).await;
+    assert_eq!(delete(format!("/api/sessions/{sid}")).await, 409);
+    assert_eq!(delete(format!("/api/chat/sessions/{sid}")).await, 409);
+    assert!(session_exists(server, &sid).await);
+
+    hold_with_a_turn(server, &sid, false).await;
+    assert_eq!(delete(format!("/api/chat/sessions/{sid}")).await, 204);
+    assert!(!session_exists(server, &sid).await);
+    let files: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_message_files WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(files, 0, "the session's attachments outlived it");
+    world.server.cleanup().await;
+}
+
+/// A harness agent goes with its sessions, only by its owner's hand, and not while a turn runs in
+/// one of them.
+#[tokio::test]
+#[serial]
+async fn deleting_a_harness_agent_deletes_its_sessions_and_only_its_owner_may() {
+    let world = world().await;
+    let server = &world.server;
+    let sid = alices_running_session(&world).await;
+    let admin: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    let path = format!("/api/agents/{}", world.alice_agent);
+
+    let by_admin = common::as_superuser(
+        server.client.delete(server.url(&path)),
+        &admin.to_string(),
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(by_admin.status(), 403);
+    assert!(session_exists(server, &sid).await);
+
+    let by_alice = || async {
+        common::as_member(
+            server.client.delete(server.url(&path)),
+            &world.alice.to_string(),
+            "alice",
+        )
+        .send()
+        .await
+        .unwrap()
+    };
+    hold_with_a_turn(server, &sid, true).await;
+    let busy = by_alice().await;
+    assert_eq!(busy.status(), 409);
+    assert_eq!(busy.json::<Value>().await.unwrap()["code"], "session_busy");
+    assert!(session_exists(server, &sid).await);
+
+    hold_with_a_turn(server, &sid, false).await;
+    assert_eq!(by_alice().await.status(), 200);
+    assert!(!session_exists(server, &sid).await);
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM agents WHERE id = $1")
+            .bind(world.alice_agent)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert!(deleted);
+    world.server.cleanup().await;
+}
+
+/// A harness agent that runs as many sessions as it may makes room: the user's least recently
+/// used session there that no turn is using is suspended, its files kept, and the new one starts.
+#[tokio::test]
+#[serial]
+async fn a_full_harness_agent_suspends_the_least_recently_used_idle_session_to_make_room() {
+    let world = world().await;
+    let server = &world.server;
+    let idle = alices_running_session(&world).await;
+    assert_eq!(runtime_state_of(server, &idle).await, "running");
+
+    let (_, new) = session_with_shim(server).await;
+    server
+        .sandbox
+        .fail_next_acquire(nasiko_runtime::RuntimeError::SandboxHostFull(
+            "harness agent full".into(),
+        ));
+    let resp = turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &new).await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("TASK_STATE_COMPLETED"), "{body}");
+    assert_eq!(runtime_state_of(server, &idle).await, "parked");
+    assert_eq!(runtime_state_of(server, &new).await, "running");
+    world.server.cleanup().await;
+}
+
+/// With no other session to suspend, a full harness agent refuses the turn with its own code.
+#[tokio::test]
+#[serial]
+async fn a_full_harness_agent_with_nothing_to_suspend_refuses_the_turn_with_its_code() {
+    let world = world().await;
+    let server = &world.server;
+    let (_, sid) = session_with_shim(server).await;
+    server
+        .sandbox
+        .fail_next_acquire(nasiko_runtime::RuntimeError::SandboxHostFull(
+            "harness agent full".into(),
+        ));
+    let resp = turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &sid).await;
+    assert_eq!(resp.status(), 409);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"]["code"],
+        nasiko_server::sessions::room::SESSION_LIMIT_RPC_CODE,
+        "{body}"
+    );
+    world.server.cleanup().await;
+}
+
+/// Making room passes over a session that is still working (CPU busy after its turn, say a dev
+/// server it left running) and one whose sandbox no longer runs, which would free no room: with
+/// only those two, the turn is refused and both are left as they were.
+#[tokio::test]
+#[serial]
+async fn making_room_passes_over_a_working_session_and_a_stopped_sandbox() {
+    let world = world().await;
+    let server = &world.server;
+    let working = alices_running_session(&world).await;
+    let stopped = alices_running_session(&world).await;
+    let handle_of = |sid: String| async move {
+        nasiko_server::sessions::SessionStore::new(server.db.clone())
+            .get(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .handle(server.sandbox.kind())
+            .unwrap()
+    };
+    server.sandbox.set_stats(
+        &handle_of(working.clone()).await,
+        nasiko_runtime::SandboxStats {
+            cpu_millicores: 500,
+            sampled_at: chrono::Utc::now(),
+            ..Default::default()
+        },
+    );
+    server.sandbox.set_state(
+        &handle_of(stopped.clone()).await,
+        nasiko_runtime::SandboxState::Suspended,
+    );
+
+    let (_, new) = session_with_shim(server).await;
+    server
+        .sandbox
+        .fail_next_acquire(nasiko_runtime::RuntimeError::SandboxHostFull(
+            "harness agent full".into(),
+        ));
+    let resp = turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &new).await;
+    assert_eq!(resp.status(), 409);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"]["code"],
+        nasiko_server::sessions::room::SESSION_LIMIT_RPC_CODE,
+        "{body}"
+    );
+    assert_eq!(runtime_state_of(server, &working).await, "running");
+    assert_eq!(runtime_state_of(server, &stopped).await, "running");
+    world.server.cleanup().await;
+}
+
+/// Once a harness agent's delete is claimed, no session can be created on it, by either entry
+/// point: that is what lets its delete list its sessions and miss none.
+#[tokio::test]
+#[serial]
+async fn no_session_is_created_on_a_harness_agent_whose_delete_is_claimed() {
+    let world = world().await;
+    let server = &world.server;
+    sqlx::query("UPDATE agents SET deleted_at = now() WHERE id = $1")
+        .bind(world.alice_agent)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let store = nasiko_server::sessions::SessionStore::new(server.db.clone());
+    assert!(
+        store
+            .create(world.alice_agent, world.alice, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let context = Uuid::new_v4().to_string();
+    assert!(
+        store
+            .find_or_create_for_harness(world.alice_agent, world.alice, &context)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_sessions WHERE agent_id = $1")
+        .bind(world.alice_agent)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    world.server.cleanup().await;
 }

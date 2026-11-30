@@ -37,6 +37,10 @@ pub struct Agent {
     /// `nasiko chat` labels it, and `--coding-agent` asserts on it).
     #[serde(default)]
     pub workload_kind: String,
+    /// The harness a harness agent (`workload_kind = harness`) runs sessions of: an id from
+    /// `GET /api/harnesses`, what `POST /api/sessions` takes. `None` for every other agent.
+    #[serde(default)]
+    pub harness_id: Option<String>,
     /// Path of the agent's advertised JSON-RPC transport (e.g. "/jsonrpc"),
     /// extracted from its AgentCard `supportedInterfaces` at deploy time.
     /// Clients chat via `{base}/api/agents/{id}{transport_path}`.

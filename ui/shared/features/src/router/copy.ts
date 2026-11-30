@@ -170,24 +170,6 @@ export const copy = {
     synced: (when: string) => `Synced ${when}`,
     failed: (err: string) => `Sync failed: ${err}`,
   },
-  prices: {
-    never: 'Prices not checked yet',
-    updated: (when: string, models: number | null | undefined) =>
-      `Prices updated ${when}${models == null ? '' : ` · ${models} ${models === 1 ? 'model' : 'models'}`}`,
-    failedStale: (err: string, when: string) =>
-      `Price update failed: ${err}. Using prices from ${when}.`,
-    failedNone: (err: string) =>
-      `Price update failed: ${err}. Costs for this provider are estimates.`,
-  },
-  hiddenModels: (shown: number, hidden: number) =>
-    `Showing ${shown} of ${shown + hidden} models. ${hidden} ${hidden === 1 ? 'has' : 'have'} no verified price, so the router won’t use ${hidden === 1 ? 'it' : 'them'}.`,
-  noTools: 'no tools',
-  noToolsWarn: 'This model can’t call tools. Agents that use tools will fail on it.',
-  notOffered:
-    'Not in the catalog. This provider hides models without a verified price, and calls to those are refused.',
-  cpPresets: 'Provider',
-  cpPresetOther: 'Other',
-  cpPresetsHint: 'Pick one to fill in its details, or choose Other to enter your own endpoint.',
   syncNow: 'Sync models',
   syncDone: (name: string, n: number) => `Synced ${name}: ${n} models.`,
   keySaved: 'Key saved',

@@ -565,34 +565,3 @@ describe('field errors', () => {
     expect(name).toHaveAttribute('aria-invalid', 'true')
   })
 })
-
-describe('model warnings', () => {
-  it('says when a model can’t call tools, and why a model may be missing on a price-gated provider', async () => {
-    server.use(
-      http.get('/api/llm-router/providers', () =>
-        HttpResponse.json({
-          data: [
-            {
-              provider: 'openai',
-              price_gated: true,
-              hidden_models: 3,
-              models: [{ model: 'chat-only', pricing_available: true, supports_tools: false }],
-            },
-          ],
-          status_code: 200,
-          message: 'ok',
-        }),
-      ),
-    )
-    renderApp('/router')
-    await ready()
-    const sheet = await openNew()
-    await choose(within(sheet).getByLabelText(copy.fieldProvider), 'openai')
-    const model = within(sheet).getByLabelText(copy.fieldModel)
-    await userEvent.type(model, 'chat-only{Tab}')
-    expect(within(sheet).getByText(copy.noToolsWarn)).toBeInTheDocument()
-    await userEvent.clear(model)
-    await userEvent.type(model, 'ghost{Tab}')
-    expect(within(sheet).getByText(copy.notOffered)).toBeInTheDocument()
-  })
-})

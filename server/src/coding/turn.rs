@@ -119,6 +119,13 @@ pub enum CodingTurnError {
     /// answered as `503` with the message, never as an internal error.
     #[error("{0}")]
     NotConfigured(String),
+    /// The user's harness agent already runs as many sessions as it may, and a turn is using every
+    /// other one, so none could be suspended to make room (`sessions::room`). Safe to show the
+    /// caller, who can wait for a turn to end or suspend a session.
+    #[error(
+        "all your running sessions of this harness are in use; wait for one to finish or suspend one, then try again"
+    )]
+    SessionLimit,
     #[error(transparent)]
     Runtime(#[from] nasiko_runtime::RuntimeError),
     #[error(transparent)]

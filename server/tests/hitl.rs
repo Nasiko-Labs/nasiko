@@ -185,6 +185,84 @@ async fn list_pending_returns_only_the_callers_own_rows() {
     server.cleanup().await;
 }
 
+/// An approval is its owner's alone, superusers included: a superuser's pending list holds none of
+/// another user's, and they can neither read nor answer one. Requeue stays a superuser's operator
+/// action, but its answer carries neither the question nor the reply.
+#[tokio::test]
+#[serial]
+async fn a_superuser_sees_and_answers_only_their_own_approvals() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-su").await;
+    let root = seed_user(&server, "hitl-root-su").await;
+    let agent_id = seed_agent(&server, owner, "hitl-test-agent-su").await;
+    let request_id = seed_pending_input_required(
+        &server,
+        agent_id,
+        owner,
+        "ctx-su",
+        json!({"message": "Delete prod database?"}),
+    )
+    .await;
+    let as_root =
+        |rb: reqwest::RequestBuilder| common::as_superuser(rb, &root.to_string(), "hitl-root-su");
+
+    let pending: Value = as_root(server.client.get(server.url("/api/hitl/pending")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending["data"], json!([]), "{pending}");
+    let read = as_root(
+        server
+            .client
+            .get(server.url(&format!("/api/hitl/{request_id}"))),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(read.status(), 403);
+    let resolve = as_root(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+    )
+    .json(&json!({"decision": "approve"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resolve.status(), 403);
+
+    sqlx::query(
+        "UPDATE hitl_requests SET resume_status = 'delivery_outcome_unknown', \
+         human_response = '{\"answer\": \"yes, drop it\"}' WHERE id = $1",
+    )
+    .bind(request_id)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let requeued = as_root(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/requeue"))),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(requeued.status(), 200);
+    let requeued: Value = requeued.json().await.unwrap();
+    assert_eq!(
+        requeued["resume_status"],
+        json!("not_started"),
+        "{requeued}"
+    );
+    assert!(requeued.get("question").is_none(), "{requeued}");
+    assert!(requeued.get("human_response").is_none(), "{requeued}");
+
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn resolve_by_a_non_owner_is_forbidden() {

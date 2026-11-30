@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::live::LiveTurn;
 use crate::state::AppState;
 
-const TASK_NOT_FOUND: i32 = -32001;
+pub(crate) const TASK_NOT_FOUND: i32 = -32001;
 const TASK_NOT_CANCELABLE: i32 = -32002;
 const INVALID_PARAMS: i32 = -32602;
 const INTERNAL_ERROR: i32 = -32603;

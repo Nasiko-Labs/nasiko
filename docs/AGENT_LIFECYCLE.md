@@ -242,6 +242,9 @@ enterprise feature.
 A parked agent's workload is scaled to zero. Its image, registry entry and workload stay in place,
 its status reads `parked`, and the next request starts the same workload again and waits until it
 answers, so the agent keeps its env, ports and mounts (a `--writable` agent finds its files again).
+A streamed chat message (`message/stream` to `/api/orchestrator/a2a` naming the agent) is answered
+at once with a `working` status carrying an `agent_waking` event, then the agent's reply once it
+is up; if the agent cannot be started, the stream ends with a `failed` status giving the reason.
 
 Every deploy starts the agent's workload. When an agent that may be parked has had no request,
 and no deploy or other change, for `AGENT_PARK_IDLE_SECS` (default `3600`), has nothing in

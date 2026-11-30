@@ -39,6 +39,15 @@ pub fn read_json_body<T: for<'de> Deserialize<'de>>(
     })
 }
 
+/// Build output made safe to print: control characters (an ANSI or OSC escape a build echoed)
+/// are dropped, so they cannot recolour or rewrite the terminal; lines and tabs stay.
+fn printable_log(output: &str) -> String {
+    output
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 /// The message for a request that never got an HTTP answer (DNS, refused, TLS, timeout).
 fn unreachable(base_url: &str) -> String {
     format!("cannot reach control plane at {base_url}")
@@ -1245,24 +1254,40 @@ impl Client {
 
     /// Why a build failed, from the first of the server's `error_details` on
     /// `/agents/uploads/{build_id}`: a version clash is explained with the next version to use,
-    /// any other detail is shown as the server wrote it, and no detail says so.
+    /// any other detail is shown as the server wrote it, and no detail says so. The last lines of
+    /// the build's output follow when the server kept them (`build_log_tail`): the compiler or
+    /// Docker error the one-line detail only summarises.
     fn build_failure_message(&self, build_id: &str) -> String {
-        let detail = self
+        let item = self
             .get_json::<serde_json::Value>(&format!("/agents/uploads/{build_id}"))
-            .ok()
-            .and_then(|item| {
-                item.get("error_details")?
-                    .get(0)?
-                    .as_str()
-                    .map(str::to_owned)
-            });
-        match detail {
-            Some(detail) => Self::version_conflict_message(&detail)
-                .unwrap_or_else(|| format!("build {build_id} failed: {detail}")),
+            .ok();
+        let detail = item.as_ref().and_then(|item| {
+            item.get("error_details")?
+                .get(0)?
+                .as_str()
+                .map(str::to_owned)
+        });
+        let message = match detail {
+            Some(detail) => match Self::version_conflict_message(&detail) {
+                // A version clash never ran a build: there is no output to show.
+                Some(conflict) => return conflict,
+                None => format!("build {build_id} failed: {detail}"),
+            },
             None => format!(
                 "build {build_id} failed (no detail from server) — check the build's logs on the \
                  server, or the agent's with: nasiko logs <agent>"
             ),
+        };
+        let log_tail = item
+            .as_ref()
+            .and_then(|item| item.get("build_log_tail")?.as_str())
+            .filter(|tail| !tail.trim().is_empty());
+        match log_tail {
+            Some(tail) => format!(
+                "{message}\n\nlast lines of the build output:\n{}",
+                printable_log(tail)
+            ),
+            None => message,
         }
     }
 
@@ -2095,5 +2120,54 @@ mod tests {
         let client = Client::for_test(&srv.url(), Some("token"));
         let namespace = client.image_namespace().unwrap();
         assert_eq!(namespace, None);
+    }
+
+    /// A failed upload used to say only "upload and deploy failed"; the end of the build's own
+    /// output, which the server keeps with the upload, now follows it.
+    #[test]
+    fn a_failed_build_shows_the_tail_of_its_build_output() {
+        let mut srv = mockito::Server::new();
+        let status = srv
+            .mock("GET", "/api/agents/uploads/b-1")
+            .with_body(
+                serde_json::json!({
+                    "error_details": ["upload and deploy failed"],
+                    "build_log_tail": "step 40\nerror[E0425]: cannot find value `x`",
+                })
+                .to_string(),
+            )
+            .create();
+        let client = Client::for_test(&srv.url(), None);
+
+        let message = client.build_failure_message("b-1");
+
+        assert_eq!(
+            message,
+            "build b-1 failed: upload and deploy failed\n\nlast lines of the build output:\n\
+             step 40\nerror[E0425]: cannot find value `x`"
+        );
+        status.assert();
+    }
+
+    #[test]
+    fn build_output_is_printed_without_terminal_escapes() {
+        assert_eq!(
+            printable_log("\u{1b}[31merror\u{1b}[0m\n\tat x\u{1b}]0;title\u{7}"),
+            "[31merror[0m\n\tat x]0;title"
+        );
+    }
+
+    #[test]
+    fn a_failed_build_without_stored_output_shows_the_detail_alone() {
+        let mut srv = mockito::Server::new();
+        srv.mock("GET", "/api/agents/uploads/b-2")
+            .with_body(serde_json::json!({"error_details": ["no Dockerfile found"]}).to_string())
+            .create();
+        let client = Client::for_test(&srv.url(), None);
+
+        assert_eq!(
+            client.build_failure_message("b-2"),
+            "build b-2 failed: no Dockerfile found"
+        );
     }
 }

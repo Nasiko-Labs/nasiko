@@ -85,7 +85,6 @@ export const HARNESS_MOCK_VARIANTS = [
   'router-409',
   'router-custom-down',
   'router-catalog-fail',
-  'router-price-gate',
   'router-secrets-fail',
   'router-no-secrets',
   'router-repin-fail',

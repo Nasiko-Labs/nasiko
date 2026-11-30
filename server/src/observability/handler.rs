@@ -1642,7 +1642,6 @@ async fn context_savings_query<'a>(
         end,
         agent_id,
         caller_id,
-        caller_is_superuser: claims.is_superuser,
         accessible_agent_ids: accessible.as_deref(),
         user_ids: user_ids.as_deref(),
         series,

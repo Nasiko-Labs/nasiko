@@ -161,6 +161,7 @@ async fn parked_session(server: &common::TestServer, user: &str, harness: &str) 
         .create(agent, user, None)
         .await
         .unwrap()
+        .expect("the user's harness agent is live")
         .session_id
 }
 

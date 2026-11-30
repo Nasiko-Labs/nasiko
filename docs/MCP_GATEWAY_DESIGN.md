@@ -881,8 +881,9 @@ owner or a superuser via `DELETE`.
 | POST | `/api/mcp/connectors/probe` | Detect a candidate server's required auth type before registering; for OAuth also `supports_dcr` and `public_client` (the authorization server accepts clients without a secret) |
 | POST | `/api/mcp/connectors/upload` | Upload your own MCP server's source as a zip; the platform builds and deploys it (deployer+) |
 | POST | `/api/mcp/connectors/upload-github` | Same, from a GitHub repository (deployer+) |
-| GET | `/api/mcp/connectors/{id}/build-status` | Build status of an uploaded server |
-| GET | `/api/mcp/connectors/{id}/build-logs` | Build logs of an uploaded server (`?tail=`, default 200 lines) |
+| GET | `/api/mcp/connectors/{id}/build-status` | Build status of an uploaded server (owner or superuser) |
+| GET | `/api/mcp/connectors/{id}/build-logs` | Build logs of an uploaded server (`?tail=`, default 200 lines; owner or superuser) |
+| POST | `/api/mcp/connectors/{id}/stop` | Stop an uploaded server: its workload is scaled to zero and the connector is kept but inactive, so no tool listing offers it (deployer+, and owner or superuser; `400` for a connector the platform does not run, `409` while a build of it is queued or running) |
 | GET | `/api/mcp/connectors/my-uploads` | The caller's uploaded MCP servers |
 | GET | `/api/mcp/connectors/uploads/{upload_id}` | One upload's durable status (survives the connector's deletion on a failed build) |
 | GET / PATCH / DELETE | `/api/mcp/connectors/{id}` | Read / update / delete an owned connector |

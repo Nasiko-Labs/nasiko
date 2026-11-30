@@ -68,6 +68,7 @@ pub mod seed_mirror;
 pub mod seed_registry_ready;
 pub mod seed_workflows;
 pub mod serve;
+pub mod server_proof;
 pub mod sessions;
 pub mod settings;
 pub mod shutdown;
@@ -122,6 +123,11 @@ pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
             axum::http::header::AUTHORIZATION,
             "a2a-version".parse().unwrap(),
         ])
+        // A cross-origin client can read only the response headers listed here; the agent
+        // listing's total rides one.
+        .expose_headers([axum::http::HeaderName::from_static(
+            crate::catalog::routes::TOTAL_COUNT_HEADER,
+        )])
         .allow_credentials(true)
 }
 
@@ -158,12 +164,6 @@ where
     F: Handler<T, ()> + Clone + Send + 'static,
     T: 'static,
 {
-    let login_limiter = RateLimiter::new(
-        &RateLimitStore::Redis(state.redis.clone()),
-        "login",
-        30,
-        Duration::from_secs(60),
-    );
     // Agent grants/visibility API (list grants, public toggle, user and
     // agent-agent shares, ownership transfer). Mounted HERE and not in
     // `agents::router()` so a caller composing its own app can replace it
@@ -179,7 +179,12 @@ where
         ));
     build_app_with_user_router(state.clone(), fallback, users::router())
         .nest("/api", grant_routes.with_state(state.clone()))
-        .merge(auth::login::public_router(login_limiter).with_state(state))
+        .merge(
+            auth::login::public_router(rate_limit::SignInLimiter::per_minute(
+                &RateLimitStore::Redis(state.redis.clone()),
+            ))
+            .with_state(state),
+        )
 }
 
 /// Build the full control plane Axum application with a custom user orchestrator.
@@ -210,6 +215,8 @@ where
                     .unwrap_or_default(),
             },
             ledger: state.usage_tracker.ledger(),
+            // The shared cell, so a sink a distribution installs later is the one used.
+            signals: state.signals.clone(),
             // Platform-key calls go through the in-process router, so any configured
             // provider (OpenAI, Vertex, Anthropic, ...) serves them and the router alone
             // writes their usage.
@@ -322,7 +329,7 @@ where
         ));
 
     // MCP-server-upload MUTATIONS (build a container from user-supplied
-    // source): deployer+ only, same reasoning as `build_routes` above —
+    // source, stop the workload one runs): deployer+ only, same reasoning as `build_routes` above —
     // building a container is a privileged, resource-consuming operation.
     // Build-status/build-logs reads stay in `mcp::router()` below, at plain
     // `require_auth` (ownership-checked inside the handler).
@@ -598,8 +605,12 @@ where
         // from.
         .route("/api/{*rest}", any(api_not_found));
 
+    let proof_key = state.config.server_proof_key.clone();
     Router::new()
-        .route("/health", get(health))
+        .route(
+            "/health",
+            get(move |headers| server_proof::health(proof_key.clone(), headers)),
+        )
         .route("/ready", get(ready))
         .merge(observability::router())
         .merge(openapi::router())
@@ -850,10 +861,6 @@ fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String
     let decoded = String::from_utf8(decoded).ok()?;
     let (username, password) = decoded.split_once(':')?;
     Some((username.to_string(), password.to_string()))
-}
-
-async fn health() -> &'static str {
-    "ok"
 }
 
 /// Readiness, separate from `/health` (liveness): 503 once this replica is draining, so the load

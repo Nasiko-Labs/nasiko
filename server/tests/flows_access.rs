@@ -1,4 +1,4 @@
-//! A flow is its owner's, except that a superuser may open anyone's.
+//! A flow is its owner's alone, superusers included: its steps summarise the owner's conversation.
 
 mod common;
 
@@ -40,7 +40,7 @@ async fn status_of(
 
 #[tokio::test]
 #[serial]
-async fn a_superuser_may_open_and_extend_a_flow_that_is_not_theirs() {
+async fn only_the_owner_may_open_or_extend_a_flow_superusers_included() {
     let server = common::TestServer::start().await;
     let owner = seed_user(&server, "flow-owner").await;
     let other = seed_user(&server, "flow-other").await;
@@ -65,7 +65,7 @@ async fn a_superuser_may_open_and_extend_a_flow_that_is_not_theirs() {
     for (method, path, body, allowed) in calls {
         for (label, user, expected) in [
             ("owner", (owner, "flow-owner", false), allowed),
-            ("superuser", (root, "flow-root", true), allowed),
+            ("superuser", (root, "flow-root", true), 404),
             ("another member", (other, "flow-other", false), 404),
         ] {
             let status = status_of(&server, user, method.clone(), path, body.clone()).await;

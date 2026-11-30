@@ -49,14 +49,6 @@ const URL_PLACEHOLDER: Record<ProviderKind, string> = {
   'bedrock-converse': 'https://bedrock-runtime.us-west-2.amazonaws.com',
 }
 
-/** The providers the server prices from their own model list; the host is how it recognises them. */
-const PRESETS = [
-  { name: 'Together AI', url: 'https://api.together.xyz/v1' },
-  { name: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1' },
-  { name: 'Novita', url: 'https://api.novita.ai/openai/v1' },
-  { name: 'Mistral', url: 'https://api.mistral.ai/v1' },
-]
-
 const origin = (v: string) => safeHttpUrl(v.trim()) && new URL(v.trim()).origin
 
 /**
@@ -157,7 +149,6 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
   const [saveError, setSaveError] = useState<unknown>(null)
   const errs = fieldErrors(schema, { name, kind, apiVersion, baseUrl, key, defaultModel, sync })
   const azure = kind === 'azure-openai'
-  const preset = PRESETS.find((p) => p.url === baseUrl)
   // Sent only for Azure: the server ignores it elsewhere, and keeps its column null there.
   const version = azure ? { api_version: apiVersion.trim() } : {}
   const urlBad = !!baseUrl && !safeHttpUrl(baseUrl.trim())
@@ -238,45 +229,6 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
       >
         <LeaveGuard when={isDirty && !busy} />
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-sm">
-          {src ? null : (
-            <div role="group" aria-label={copy.cpPresets} className="space-y-1">
-              <p className="text-sm font-medium">{copy.cpPresets}</p>
-              <div className="flex flex-wrap gap-1.5">
-                {PRESETS.map((preset) => (
-                  <Button
-                    key={preset.name}
-                    type="button"
-                    size="sm"
-                    variant={baseUrl === preset.url ? 'secondary' : 'outline'}
-                    aria-pressed={baseUrl === preset.url}
-                    className="pointer-coarse:min-h-11"
-                    onClick={() => {
-                      setValue('name', preset.name, { shouldDirty: true })
-                      setValue('kind', 'openai', { shouldDirty: true })
-                      setValue('baseUrl', preset.url, { shouldDirty: true })
-                    }}
-                  >
-                    {preset.name}
-                  </Button>
-                ))}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={preset ? 'outline' : 'secondary'}
-                  aria-pressed={!preset}
-                  className="pointer-coarse:min-h-11"
-                  onClick={() => {
-                    if (!preset) return
-                    setValue('name', '', { shouldDirty: true })
-                    setValue('baseUrl', '', { shouldDirty: true })
-                  }}
-                >
-                  {copy.cpPresetOther}
-                </Button>
-              </div>
-              <p className="text-xs text-muted-foreground">{copy.cpPresetsHint}</p>
-            </div>
-          )}
           <Field className="gap-1">
             <FieldLabel htmlFor={`${ids}-n`}>{copy.cpName}</FieldLabel>
             <Input

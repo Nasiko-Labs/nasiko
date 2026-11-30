@@ -93,7 +93,6 @@ pub struct ContextSavingsQuery<'a> {
     pub agent_id: Option<Uuid>,
     /// The caller, so their own agent-less chat reports stay visible to them.
     pub caller_id: Uuid,
-    pub caller_is_superuser: bool,
     /// Restricts every aggregate to agents the caller may see. `None` means unrestricted
     /// (superuser); an empty slice means the caller can see nothing.
     pub accessible_agent_ids: Option<&'a [Uuid]>,
@@ -645,9 +644,11 @@ pub async fn get_top_requests(
 ///
 /// Access to an agent is not access to the chats that used it. Without this, any user a shared
 /// agent is granted to could read every other user's chat titles off this list and open their
-/// traces. Tokens and the timestamp stay: they are the row's reason for being on the page.
+/// traces. Tokens and the timestamp stay: they are the row's reason for being on the page. A
+/// superuser's view is redacted the same way: they see other users' spend, never their
+/// conversations.
 fn redact(r: TopRow, q: &ContextSavingsQuery<'_>) -> TopRequest {
-    let own = q.caller_is_superuser || r.owner_id == Some(q.caller_id);
+    let own = r.owner_id == Some(q.caller_id);
     TopRequest {
         own,
         trace_id: own.then_some(r.trace_id).flatten(),
@@ -667,13 +668,12 @@ fn redact(r: TopRow, q: &ContextSavingsQuery<'_>) -> TopRequest {
 mod tests {
     use super::*;
 
-    fn query<'a>(caller: Uuid, superuser: bool) -> ContextSavingsQuery<'a> {
+    fn query<'a>(caller: Uuid) -> ContextSavingsQuery<'a> {
         ContextSavingsQuery {
             start: Utc::now() - Duration::days(30),
             end: Utc::now(),
             agent_id: None,
             caller_id: caller,
-            caller_is_superuser: superuser,
             accessible_agent_ids: None,
             user_ids: None,
             series: None,
@@ -702,7 +702,7 @@ mod tests {
     #[test]
     fn your_own_request_comes_back_whole() {
         let me = Uuid::new_v4();
-        let out = redact(row(me), &query(me, false));
+        let out = redact(row(me), &query(me));
         assert!(out.own);
         assert_eq!(out.chat_title.as_deref(), Some("Review PR #481"));
         assert!(out.trace_id.is_some());
@@ -711,7 +711,7 @@ mod tests {
     /// Agent access is not chat access. This is the whole reason the endpoint exists in this shape.
     #[test]
     fn another_users_request_loses_everything_that_identifies_their_chat() {
-        let out = redact(row(Uuid::new_v4()), &query(Uuid::new_v4(), false));
+        let out = redact(row(Uuid::new_v4()), &query(Uuid::new_v4()));
         assert!(!out.own);
         assert_eq!(out.chat_title, None);
         assert_eq!(out.trace_id, None);
@@ -720,13 +720,6 @@ mod tests {
         // Still a row on the page: the tokens are why it is listed at all.
         assert_eq!(out.pool_tokens, 38_200);
         assert_eq!(out.agent_name, "PR reviewer");
-    }
-
-    #[test]
-    fn a_superuser_sees_every_row_in_full() {
-        let out = redact(row(Uuid::new_v4()), &query(Uuid::new_v4(), true));
-        assert!(out.own);
-        assert!(out.chat_title.is_some());
     }
 
     /// The live symptom this guards: four reports against three counted turns rendered as

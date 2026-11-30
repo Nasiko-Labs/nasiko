@@ -81,8 +81,6 @@ export function ProvidersSection({
         provider: c.label,
         provider_id: c.id,
         display_name: c.display_name,
-        price_gated: false,
-        hidden_models: 0,
         models: [],
       })
   return (
@@ -190,7 +188,6 @@ function ProviderRow({
         </div>
         {custom ? <p className="font-mono text-xs text-muted-foreground">{custom.label}</p> : null}
         {custom ? <SyncStatus p={custom} /> : null}
-        {custom ? <PriceStatus p={custom} /> : null}
         {!routable ? (
           <p className="flex items-start gap-1 text-xs text-warning">
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />{' '}
@@ -209,25 +206,12 @@ function ProviderRow({
                     ? `${price(m.input_price_per_1m)} / ${price(m.output_price_per_1m)}`
                     : copy.noPrice}
                 </span>
-                {m.supports_tools === false ? (
-                  <>
-                    {' '}
-                    <Badge variant="outline" className="font-sans text-warning">
-                      {copy.noTools}
-                    </Badge>
-                  </>
-                ) : null}
               </li>
             ))}
           </ul>
-        ) : group.hidden_models ? null : (
+        ) : (
           <span className="text-xs text-muted-foreground">{copy.noModels}</span>
         )}
-        {group.hidden_models ? (
-          <p className="mt-1.5 text-xs text-muted-foreground">
-            {copy.hiddenModels(group.models.length, group.hidden_models)}
-          </p>
-        ) : null}
       </TableCell>
       <TableCell className={cn(CELL, 'sm:text-right')}>
         {custom && manage ? <CustomMenu p={custom} onEdit={onEdit} /> : null}
@@ -248,21 +232,6 @@ function SyncStatus({ p }: { p: CustomProvider }) {
       {text}
     </p>
   )
-}
-
-/** The price update's outcome; nothing on a server that doesn't report one. */
-function PriceStatus({ p }: { p: CustomProvider }) {
-  if (p.last_pricing_sync_status === undefined) return null
-  const failed = p.last_pricing_sync_status === 'failed'
-  const err = p.last_pricing_sync_error ?? 'unknown error'
-  const text = failed
-    ? p.last_pricing_success_at
-      ? copy.prices.failedStale(err, relTime(p.last_pricing_success_at))
-      : copy.prices.failedNone(err)
-    : p.last_pricing_success_at
-      ? copy.prices.updated(relTime(p.last_pricing_success_at), p.last_pricing_success_models)
-      : copy.prices.never
-  return <p className={`text-xs ${failed ? 'text-warning' : 'text-muted-foreground'}`}>{text}</p>
 }
 
 function CustomMenu({ p, onEdit }: { p: CustomProvider; onEdit: (p: CustomProvider) => void }) {

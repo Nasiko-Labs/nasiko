@@ -4,7 +4,8 @@
  * where it is against the target alone when there is no trend, or in a compact list), who is on it (Assign, Reassign, Unassign, I'll take it), and one primary action into the owning page, then
  * the cause chain, the evidence, Snooze and Mark handled. Snooze and Mark handled leave the lists at once and offer
  * Undo; handled reopens tomorrow if the numbers are still behind (the server's rule, OV-2). Without OV-2 the owner
- * row says assigning needs a newer server, and Snooze and Mark handled are left out.
+ * row says assigning needs a newer server, and Snooze and Mark handled are left out; so they are on a problem the
+ * viewer may not decide (`may_decide`: only the owner of what it is about, or a superuser), whose owner row says so.
  */
 import { Check, ChevronDown, Link2, UserPlus } from 'lucide-react'
 import { useId, useState } from 'react'
@@ -23,6 +24,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@nasiko/ui/primitives/p
 import { fmtShortDay } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
 import { estateCopy as copy } from '../estate/copy'
+import { mayDecide } from '../estate/model'
 import type { Metric, Person, Problem, ProblemPatch } from '../estate/types'
 import type { EstateView } from '../estate/useEstateView'
 import { STRONG_BG, STRONG_BORDER, STRONG_STROKE, TINT } from '../map/tones'
@@ -51,6 +53,7 @@ export function ProblemCard({
   const [open, setOpen] = useState(false)
   const owner = p.owner_id ? (v.estate.people.find((x) => x.id === p.owner_id) ?? null) : null
   const me = owner?.id === actions.me
+  const decides = actions.enabled && mayDecide(p)
   const hasMetric = p.metric.max > p.metric.min
   return (
     <article
@@ -95,7 +98,7 @@ export function ProblemCard({
           )}
         </div>
       ) : null}
-      <Owner p={p} owner={owner} me={me} v={v} actions={actions} />
+      <Owner p={p} owner={owner} me={me} v={v} actions={actions} decides={decides} />
       <div className="mt-2.5 flex flex-wrap items-center gap-1">
         <TargetLink target={p.action.target} estate={v.estate} className="h-7 px-2.5 text-xs">
           {p.action.label}
@@ -119,7 +122,7 @@ export function ProblemCard({
         >
           {open ? copy.card.hideEvidence : copy.card.evidence}
         </Button>
-        {actions.enabled ? (
+        {decides ? (
           <>
             <Button
               variant="ghost"
@@ -189,12 +192,15 @@ function Owner({
   me,
   v,
   actions,
+  decides,
 }: {
   p: Problem
   owner: Person | null
   me: boolean
   v: EstateView
   actions: ProblemActions
+  /** The viewer may change who is on it (OV-2 is on and the problem is theirs to decide). */
+  decides: boolean
 }) {
   const [open, setOpen] = useState(false)
   const people = [...v.estate.people].sort(
@@ -231,7 +237,7 @@ function Owner({
           <span className="text-muted-foreground">{copy.card.whoNone}</span>
         )}
       </span>
-      {actions.enabled ? (
+      {decides ? (
         <span className="ml-auto flex shrink-0 items-center gap-1">
           {!me ? (
             <Button
@@ -301,7 +307,9 @@ function Owner({
           </Popover>
         </span>
       ) : (
-        <span className="text-2xs text-muted-foreground">{copy.card.readOnly}</span>
+        <span className="text-2xs text-muted-foreground">
+          {actions.enabled ? copy.card.notYours : copy.card.readOnly}
+        </span>
       )}
     </div>
   )

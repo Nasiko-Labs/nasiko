@@ -22,6 +22,7 @@
 //! first. Unlike the exchange, that path creates or links the user under the
 //! workspace's ordinary sign-in rules.
 
+use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -519,7 +520,7 @@ enum SignInOutcome {
     /// Retrying may work: the dashboard re-enters on its own, session kept.
     Retry,
     /// Retrying cannot help: the sign-in page shows the code.
-    Refused(&'static str),
+    Refused(Cow<'static, str>),
     /// Carries the new workspace session token.
     SignedIn(String),
 }
@@ -557,7 +558,7 @@ pub async fn sign_in(
     let clearing = clearing_cookies(secure);
     match outcome {
         SignInOutcome::Retry => found(&retry_url(&origin), clearing),
-        SignInOutcome::Refused(code) => found(&refused_url(&origin, code), clearing),
+        SignInOutcome::Refused(code) => found(&refused_url(&origin, &code), clearing),
         SignInOutcome::SignedIn(token) => {
             let mut response = found(&target, clearing);
             response
@@ -605,7 +606,7 @@ async fn complete_sign_in(
         Ok(email) => email,
         Err(e) => {
             tracing::error!(error = %e, "assertion sign-in: user lookup failed");
-            return SignInOutcome::Refused("user_save_failed");
+            return SignInOutcome::Refused("user_save_failed".into());
         }
     };
     // An assertion carries no IdP claims, so the OIDC callback's steps that
@@ -625,21 +626,29 @@ async fn complete_sign_in(
             );
             SignInOutcome::SignedIn(result.token)
         }
-        Err(nasiko_auth::AuthError::NotInvited) => SignInOutcome::Refused("not_invited"),
-        Err(nasiko_auth::AuthError::Disabled) => SignInOutcome::Refused("account_deactivated"),
+        Err(nasiko_auth::AuthError::NotInvited) => SignInOutcome::Refused("not_invited".into()),
+        Err(nasiko_auth::AuthError::Disabled) => {
+            SignInOutcome::Refused("account_deactivated".into())
+        }
+        // A policy refused making the account (a capacity gate, a database
+        // limit). The reason is a caller-facing code, never internal detail.
+        Err(nasiko_auth::AuthError::Forbidden(reason)) => {
+            tracing::info!(reason, "assertion sign-in: refused making the account");
+            SignInOutcome::Refused(reason.into())
+        }
         // No error text: `Conflict` says "no free username derived from '<username>'",
         // and the username here is the full address. A soft-deleted row that still
         // holds the address makes every insert conflict.
         Err(nasiko_auth::AuthError::Conflict(_)) => {
             tracing::error!("assertion sign-in: no free username for the new user (conflict)");
-            SignInOutcome::Refused("user_save_failed")
+            SignInOutcome::Refused("user_save_failed".into())
         }
         // `%e`, not `?e`: every other variant's Display is a fixed message or a
         // reason code (`Database` and `Internal` are scrubbed on purpose), while a
         // unique-violation's Debug carries the address it rejected.
         Err(e) => {
             tracing::error!(error = %e, "assertion sign-in: upsert_oauth_user failed");
-            SignInOutcome::Refused("user_save_failed")
+            SignInOutcome::Refused("user_save_failed".into())
         }
     }
 }

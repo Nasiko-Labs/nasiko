@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
-        sse::{Event, Sse},
+        sse::{Event, KeepAlive, Sse},
     },
 };
 use futures::StreamExt;
@@ -182,7 +182,7 @@ pub async fn a2a_dispatch_handler(
             Ok(id) => id,
             Err(e) => return Ok(e.into_response()),
         };
-        return reconnect_stream(&state, hitl_id, user_id, claims.is_superuser).await;
+        return reconnect_stream(&state, hitl_id, user_id).await;
     }
 
     let text = params
@@ -259,9 +259,9 @@ pub async fn a2a_dispatch_handler(
     // The caller picks `contextId` and `metadata.session_id`, and both are used to read history
     // and to append messages. A session that already belongs to someone else is a `404
     // session_not_found`, as the proxy and the harness path answer it, never a `403` that would
-    // confirm it exists; superusers keep their access.
+    // confirm it exists. Superusers included: a message reads the session's history.
     for sid in std::iter::once(context_id.as_str()).chain(session_id.as_deref()) {
-        if session_owned_by_other(&state, sid, user_id, claims.is_superuser).await? {
+        if session_owned_by_other(&state, sid, user_id).await? {
             return Err(A2aDispatchError::SessionNotFound);
         }
     }
@@ -355,22 +355,29 @@ pub async fn a2a_dispatch_handler(
         // before the agent's own knowledge, which goes before the conversation — the ordering IS
         // the precedence, since nothing downstream re-ranks these against each other.
         let org_context = state.prompt_context.org_context().await;
-        agent_stream(
-            &state,
+        let turn = DirectTurn {
             agent,
-            &query,
-            &text,
-            org_context.as_deref(),
-            &task_id,
-            &context_id,
+            query,
+            user_message: text,
+            org_context,
+            task_id,
+            context_id,
             user_id,
-            &file_parts,
-            &attached_files,
+            file_parts,
+            attached_files,
             session_id,
-            history.user_turn_count(),
-            Some(&history.report),
-        )
-        .await
+            prior_turn_count: history.user_turn_count(),
+            context_report: Some(history.report),
+        };
+        let dispatch = open_direct_dispatch(&state, turn).await?;
+        // A wake can take up to `AGENT_STARTUP_BUDGET_SECS`. A client that streams is answered
+        // at once and told the agent is waking; any other waits for the agent, as before.
+        if streams_reply(&req.method) && dispatch.turn.agent.is_parked() {
+            return Ok(stream_through_wake(state, dispatch));
+        }
+        agent_stream(&state, dispatch)
+            .await
+            .map(|events| Sse::new(events).into_response())
     } else {
         orchestrator_stream(
             &state,
@@ -404,7 +411,6 @@ async fn reconnect_stream(
     state: &AppState,
     hitl_id: Uuid,
     user_id: Uuid,
-    is_superuser: bool,
 ) -> Result<Response, A2aDispatchError> {
     let row = state
         .hitl_store
@@ -421,10 +427,7 @@ async fn reconnect_stream(
     // user's HITL row's origin and lifecycle state purely from which error came back, without
     // ever passing authorization (found in review). Ownership can't change any of these rows'
     // state, so checking it first changes no legitimate caller's outcome.
-    let identity = nasiko_hitl::HitlIdentity {
-        user_id,
-        is_superuser,
-    };
+    let identity = nasiko_hitl::HitlIdentity { user_id };
     nasiko_hitl::authorize_hitl_action(&identity, &row, nasiko_hitl::HitlAction::View).map_err(
         |_| A2aDispatchError::Forbidden("not authorized to reconnect to this execution".into()),
     )?;
@@ -1373,8 +1376,7 @@ pub(crate) async fn orchestrator_stream(
 
                 flow_event = flow_rx.recv() => {
                     let Ok(fe) = flow_event else { continue };
-                    let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(serde_json::to_value(&fe).unwrap_or_default()));
-                    yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                    yield Ok(flow_event_frame(&task_id, &context_id, &fe));
                 }
             }
         }
@@ -1467,12 +1469,14 @@ async fn resolve_agent(
     target: &str,
     caller: Uuid,
 ) -> Result<AgentRow, A2aDispatchError> {
-    // Excludes `is_internal` agents unconditionally, including for the owning
+    // Excludes `is_internal` agents, including for the owning
     // superuser — this is the platform's only generic A2A entry point, and an
     // internal agent (e.g. Weave's dashboard-generator) must be reachable
     // exclusively through its own dedicated route, never here, or the
     // superuser-ACL-bypass would leak it into ordinary chat
-    // history/usage tracking.
+    // history/usage tracking. The one exception is an internal agent that is
+    // `listed` (migration 0126): shown in the agent lists, so chatting with it by
+    // name is expected. Routing (`routable_agents` below) never picks one.
     //
     // Also reads the columns `agent_resolver` routes on, so the forward resolves from this row
     // instead of reading it again. `keeps_session_memory` is only ever true for an internal
@@ -1483,7 +1487,8 @@ async fn resolve_agent(
                 is_internal, false AS keeps_session_memory \
          FROM agents \
          WHERE (id::text = $1 OR (name = $1 AND (workload_kind <> $3 OR owner_id = $2))) \
-           AND status IN ('running', 'parked') AND NOT is_internal AND deleted_at IS NULL \
+           AND status IN ('running', 'parked') AND (NOT is_internal OR listed) \
+           AND deleted_at IS NULL \
          ORDER BY id::text = $1 DESC, owner_id = $2 DESC, created_at, id \
          LIMIT 1",
     )
@@ -1548,52 +1553,68 @@ async fn opted_out_agent_tools(
         .collect())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn agent_stream(
-    state: &AppState,
+/// A direct dispatch's inputs. Owned, so that a parked agent's wake can run inside the stream
+/// that announces it ([`stream_through_wake`]), and so the reply's `async_stream::stream! {}`
+/// generators, which `Sse` requires to be `'static`, can take what they need by move.
+struct DirectTurn {
     agent: AgentRow,
-    // The user's actual message — persisted (`flows.title`) and traced
-    // (`gen_ai.input.messages`) verbatim. Per-agent supplemental context (L1A) no longer gets
-    // folded into this text at all — that injection now happens at the EE injection proxy
-    // instead, on every outbound forward `forwarding_endpoint()` resolves — including this one.
-    // What's actually sent to the agent is `effective_query` below, which may still differ from
-    // this for an unrelated reason (the minimal-code ladder addendum).
-    query: &str,
-    // What the caller typed, before history packing — recorded on the flow for the LLM gateway.
-    user_message: &str,
-    // Organization policy (L0), if any is currently configured. Appended as a separate `parts[]`
-    // entry on the outbound request rather than prepended to the query text: that text may already
-    // be history-glued with `session_history.rs`'s `"Current message: "` marker, and any agent that
-    // follows the platform's own documented convention for extracting just the current turn
-    // (`oss/llm-router::latest_user_query`) silently discards whatever was prepended ahead of that
-    // marker inside the same part. See `nasiko_agent_proxy::context_part`'s module doc.
-    org_context: Option<&str>,
-    task_id: &str,
-    context_id: &str,
+    /// The user's actual message — persisted (`flows.title`) and traced
+    /// (`gen_ai.input.messages`) verbatim. Per-agent supplemental context (L1A) no longer gets
+    /// folded into this text at all — that injection now happens at the EE injection proxy
+    /// instead, on every outbound forward `forwarding_endpoint()` resolves — including this one.
+    /// What's actually sent to the agent is `effective_query` in [`agent_stream`], which may
+    /// still differ from this for an unrelated reason (the minimal-code ladder addendum).
+    query: String,
+    /// What the caller typed, before history packing — recorded on the flow for the LLM gateway.
+    user_message: String,
+    /// Organization policy (L0), if any is currently configured. Appended as a separate `parts[]`
+    /// entry on the outbound request rather than prepended to the query text: that text may
+    /// already be history-glued with `session_history.rs`'s `"Current message: "` marker, and any
+    /// agent that follows the platform's own documented convention for extracting just the
+    /// current turn (`oss/llm-router::latest_user_query`) silently discards whatever was
+    /// prepended ahead of that marker inside the same part. See
+    /// `nasiko_agent_proxy::context_part`'s module doc.
+    org_context: Option<String>,
+    task_id: String,
+    context_id: String,
     user_id: Uuid,
-    file_parts: &[nasiko_types::a2a::Part],
-    attached_files: &[AttachedFile],
-    // The web UI's chat session id (metadata.session_id) — `None` for CLI/TUI callers that
-    // address history by contextId alone. Threaded through purely so a HITL pause created on
-    // this turn can be tagged with `chat_session_id`, letting `chat/routes.rs::list_messages`
-    // surface it on session load without a separate discovery call. Not used for anything else
-    // in this function — history lookup already happened in the caller.
-    //
-    // Owned, not `&str`: both pause branches below build an `async_stream::stream! {}` that
-    // `Sse::new(...).into_response()` requires to be `'static` — a caller-borrowed `&str`
-    // cannot satisfy that, only a value this function owns and moves into the generator can.
+    file_parts: Vec<nasiko_types::a2a::Part>,
+    attached_files: Vec<AttachedFile>,
+    /// The web UI's chat session id (metadata.session_id) — `None` for CLI/TUI callers that
+    /// address history by contextId alone. Threaded through purely so a HITL pause created on
+    /// this turn can be tagged with `chat_session_id`, letting `chat/routes.rs::list_messages`
+    /// surface it on session load without a separate discovery call. Not used for anything else
+    /// here — history lookup already happened in the caller.
     session_id: Option<String>,
-    // Prior user turns in this session (`history.user_turn_count()` at the call
-    // site) — picks which minimal-code ladder variant to inject below. A fresh
-    // session has nothing in its workspace yet to search for; forcing the full
-    // search-first ladder there only spends tokens finding nothing. An
-    // established session (several turns in) leans the other way — see
-    // nasiko-coding-policy's minimal_code_addendum() doc comment.
+    /// Prior user turns in this session (`history.user_turn_count()` at the call site) — picks
+    /// which minimal-code ladder variant to inject. A fresh session has nothing in its workspace
+    /// yet to search for; forcing the full search-first ladder there only spends tokens finding
+    /// nothing. An established session (several turns in) leans the other way — see
+    /// nasiko-coding-policy's minimal_code_addendum() doc comment.
     prior_turn_count: usize,
-    // As `OrchestratorTurn::context_report`: this function owns the `a2a.dispatch` span the
-    // report has to be attached to.
-    context_report: Option<&nasiko_orchestrator::ContextReport>,
-) -> Result<Response, A2aDispatchError> {
+    /// As `OrchestratorTurn::context_report`: the dispatch owns the `a2a.dispatch` span the report
+    /// has to be attached to.
+    context_report: Option<nasiko_orchestrator::ContextReport>,
+}
+
+/// A direct turn whose flow is known and is the caller's own.
+struct DirectDispatch {
+    turn: DirectTurn,
+    /// The turn's `a2a.dispatch` span, held until its reply ends.
+    span: tracing::Span,
+    flow_ctx: FlowContext,
+}
+
+/// The SSE events a direct turn is answered with.
+type AgentEvents = futures::stream::BoxStream<'static, Result<Event, Infallible>>;
+
+/// Opens the turn's `a2a.dispatch` span and refuses a flow that belongs to another user. Called
+/// from the request's own context, so the span is the child of the inbound traceparent.
+async fn open_direct_dispatch(
+    state: &AppState,
+    turn: DirectTurn,
+) -> Result<DirectDispatch, A2aDispatchError> {
+    let org_context = turn.org_context.as_deref();
     let org_applied = org_context.is_some();
     // `org_applied` alone is a boolean — a block that grew toward `MAX_POLICY_CHARS` would
     // otherwise be invisible in observability.
@@ -1601,32 +1622,104 @@ async fn agent_stream(
 
     // Real root span for the direct-agent exchange — same rationale as the
     // orchestrator path: the forwarded traceparent must name an exported span.
-    let dispatch_span = tracing::info_span!(
+    let span = tracing::info_span!(
         "a2a.dispatch",
         otel.kind = "server",
         gen_ai.operation.name = "invoke_agent",
-        gen_ai.agent.name = %agent.name,
-        session.id = %context_id,
+        gen_ai.agent.name = %turn.agent.name,
+        session.id = %turn.context_id,
         nasiko.prompt_context.org_applied = org_applied,
         nasiko.prompt_context.org_policy_chars = org_policy_chars,
         gen_ai.input.messages = tracing::field::Empty,
         gen_ai.output.messages = tracing::field::Empty,
     );
-    let capture_content = state.config.otel_capture_content;
-    if capture_content {
-        dispatch_span.record(
+    if state.config.otel_capture_content {
+        span.record(
             "gen_ai.input.messages",
-            crate::telemetry::genai_text_message("user", query).as_str(),
+            crate::telemetry::genai_text_message("user", &turn.query).as_str(),
         );
     }
-    let flow_ctx = crate::telemetry::flow_context_from_span(&dispatch_span)
-        .unwrap_or_else(FlowContext::new_root);
-    let flow_id = flow_ctx.flow_id.clone();
+    let flow_ctx =
+        crate::telemetry::flow_context_from_span(&span).unwrap_or_else(FlowContext::new_root);
     // The inbound traceparent seeds this trace id, and it is the caller's to send, so it can
     // name a flow that belongs to someone else. Refuse before any per-flow state is touched
-    // (including the telemetry below, which is keyed by this trace id); `open_flow` further down
-    // is the race-free backstop.
-    refuse_foreign_flow(state, &flow_id, user_id).await?;
+    // (including the telemetry in `agent_stream`, which is keyed by this trace id);
+    // `open_flow` there is the race-free backstop.
+    refuse_foreign_flow(state, &flow_ctx.flow_id, turn.user_id).await?;
+    Ok(DirectDispatch {
+        turn,
+        span,
+        flow_ctx,
+    })
+}
+
+/// Answers a streaming turn to a parked agent at once, then wakes, resolves and forwards inside
+/// the stream, so the client sees the wake instead of nothing until the agent is up. The wake is
+/// announced as the routed path relays it, an `agent_waking` flow event. A refusal from here on
+/// can no longer be an HTTP status, so it ends the stream with a `failed` frame carrying what
+/// that status's body would have said.
+fn stream_through_wake(state: AppState, dispatch: DirectDispatch) -> Response {
+    let task_id = dispatch.turn.task_id.clone();
+    let context_id = dispatch.turn.context_id.clone();
+    let waking = nasiko_flow::FlowEvent::AgentWaking {
+        agent_id: dispatch.turn.agent.id.to_string(),
+        wake_ms: None,
+    };
+    let stream = async_stream::stream! {
+        yield Ok::<_, Infallible>(to_sse(a2a::status_event(a2a::working(&task_id, &context_id))));
+        yield Ok(flow_event_frame(&task_id, &context_id, &waking));
+        match agent_stream(&state, dispatch).await {
+            Ok(mut events) => {
+                while let Some(event) = events.next().await {
+                    yield event;
+                }
+            }
+            Err(error) => yield Ok(failed_frame(&task_id, &context_id, error)),
+        }
+    };
+    // Nothing else is sent while the agent starts, and a proxy in between can cut a connection
+    // that stays idle that long.
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Wakes the agent if it is parked, resolves where the call goes, forwards the turn and relays
+/// the agent's reply.
+async fn agent_stream(
+    state: &AppState,
+    dispatch: DirectDispatch,
+) -> Result<AgentEvents, A2aDispatchError> {
+    let DirectDispatch {
+        turn,
+        span: dispatch_span,
+        flow_ctx,
+    } = dispatch;
+    let DirectTurn {
+        agent,
+        query,
+        user_message,
+        org_context,
+        task_id,
+        context_id,
+        user_id,
+        file_parts,
+        attached_files,
+        session_id,
+        prior_turn_count,
+        context_report,
+    } = turn;
+    // Read as borrows below; the owned values live until this returns.
+    let (query, user_message, task_id, context_id) = (
+        query.as_str(),
+        user_message.as_str(),
+        task_id.as_str(),
+        context_id.as_str(),
+    );
+    let org_context = org_context.as_deref();
+    let (file_parts, attached_files) = (file_parts.as_slice(), attached_files.as_slice());
+    let capture_content = state.config.otel_capture_content;
+    let flow_id = flow_ctx.flow_id.clone();
 
     // Woken, then resolved by kind, once the flow is known, so a wake is announced on its event
     // stream. The wake comes first: a parked agent has no endpoint until its workload is back.
@@ -1648,7 +1741,7 @@ async fn agent_stream(
         Err(e) => return Err(A2aDispatchError::Resolve(e)),
     };
 
-    if let Some(report) = context_report {
+    if let Some(report) = &context_report {
         crate::telemetry::record_context_report(
             &state.db,
             &dispatch_span,
@@ -1978,8 +2071,7 @@ async fn agent_stream(
 
                     flow_event = flow_rx.recv() => {
                         let Ok(fe) = flow_event else { continue };
-                        let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(serde_json::to_value(&fe).unwrap_or_default()));
-                        yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        yield Ok(flow_event_frame(&task_id, &context_id, &fe));
                     }
                 }
             }
@@ -2080,7 +2172,7 @@ async fn agent_stream(
             }
         };
 
-        Ok(Sse::new(stream).into_response())
+        Ok(stream.boxed())
     } else {
         // Non-streaming JSON — wrap as A2A stream
         let mut resp_body: serde_json::Value = response
@@ -2119,7 +2211,7 @@ async fn agent_stream(
         // much as it does to the streaming branch; without this check the pause was silently
         // flattened into `extract_text`'s ordinary-reply fallback and lost entirely.
         // A transport or parse failure above returned early with the guard still `Error`.
-        request_guard.set_outcome(non_streaming_reply_outcome(reply_status_ok, &resp_body));
+        request_guard.set_outcome(RequestOutcome::from_reply(reply_status_ok, &resp_body));
 
         crate::agents::open_tasks::note_response(&db, agent_id_for_hitl, &resp_body).await;
 
@@ -2173,7 +2265,7 @@ async fn agent_stream(
                     yield Ok(error_event);
                 }
             };
-            return Ok(Sse::new(stream).into_response());
+            return Ok(stream.boxed());
         }
 
         let text = nasiko_types::a2a::extract_text(resp_body.get("result").unwrap_or(&resp_body))
@@ -2238,7 +2330,7 @@ async fn agent_stream(
             flow_events.remove(&flow_id_cleanup).await;
         };
 
-        Ok(Sse::new(stream).into_response())
+        Ok(stream.boxed())
     }
 }
 
@@ -2268,18 +2360,32 @@ pub(crate) struct RouterStatsResponse {
 
 /// Aggregated agent-selection stats from the `agent_selection_stats`
 /// materialized view (newest date, most-selected agent first; max 200 rows).
+///
+/// The counts cover every user's chats, so only a user manager (superuser or
+/// admin, `AuthService::can_manage_users`) reads them: the same rule that lets
+/// them see every user's FinOps usage.
 #[utoipa::path(
     get,
     path = "/api/orchestrator/stats",
     tag = "orchestrator",
     responses(
         (status = 200, description = "Routing/selection stats", body = RouterStatsResponse),
+        (status = 403, description = "Caller is not a superuser or admin"),
     ),
 )]
 pub async fn router_stats_handler(
     State(state): State<AppState>,
-    _claims: Claims,
-) -> Result<axum::Json<serde_json::Value>, (StatusCode, String)> {
+    claims: Claims,
+) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
+    if !state.auth.can_manage_users(&claims.clone().into()).await {
+        return Err((
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": "only a superuser or admin may read routing stats",
+                "code": "forbidden",
+            })),
+        ));
+    }
     let rows = sqlx::query_as::<_, StatsRow>(
         r#"SELECT
             selected_agent_name AS agent_name,
@@ -2301,7 +2407,7 @@ pub async fn router_stats_handler(
         tracing::error!(%e, "router_stats_handler: db error");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "internal error".to_string(),
+            axum::Json(serde_json::json!({ "error": "internal error", "code": "internal_error" })),
         )
     })?;
 
@@ -2942,17 +3048,38 @@ fn to_sse(event: StreamResponse) -> Event {
     Event::default().data(a2a::to_sse_data(&event))
 }
 
+/// A flow event as a chat stream shows it: a `working` status whose message carries the event as
+/// its one data part.
+fn flow_event_frame(task_id: &str, context_id: &str, event: &nasiko_flow::FlowEvent) -> Event {
+    let data = serde_json::to_value(event).unwrap_or_default();
+    let message = a2a::agent_message(context_id, task_id, a2a::data_part(data));
+    to_sse(a2a::status_event(a2a::working_with_message(
+        task_id, context_id, message,
+    )))
+}
+
+/// The terminal frame of a stream that `error` stopped, carrying what an HTTP caller would have
+/// been told.
+fn failed_frame(task_id: &str, context_id: &str, error: A2aDispatchError) -> Event {
+    let (_, _, message) = error.answer();
+    to_sse(a2a::status_event(a2a::failed(
+        task_id, context_id, &message,
+    )))
+}
+
+/// Whether the client asked for a streamed reply.
+fn streams_reply(method: &str) -> bool {
+    matches!(method, "message/stream" | "SendStreamingMessage")
+}
+
 /// Whether `session_id` names an existing chat session that belongs to a user other than
-/// `user_id`. Superusers own every session for this purpose.
+/// `user_id`. A superuser is such a user too: they see other users' spend, never their
+/// conversations.
 async fn session_owned_by_other(
     state: &AppState,
     session_id: &str,
     user_id: Uuid,
-    is_superuser: bool,
 ) -> Result<bool, A2aDispatchError> {
-    if is_superuser {
-        return Ok(false);
-    }
     let owner: Option<Uuid> =
         sqlx::query_scalar("SELECT user_id FROM chat_sessions WHERE session_id = $1")
             .bind(session_id)
@@ -3187,6 +3314,7 @@ async fn harness_agent_stream(
     .map_err(|e| match e {
         crate::coding::turn::CodingTurnError::Busy
         | crate::coding::turn::CodingTurnError::Superseded => A2aDispatchError::SessionBusy,
+        crate::coding::turn::CodingTurnError::SessionLimit => A2aDispatchError::SessionLimit,
         crate::coding::turn::CodingTurnError::NotConfigured(message) => {
             A2aDispatchError::Unavailable(message)
         }
@@ -3293,18 +3421,6 @@ async fn ensure_coding_chat_session(
 /// resolved by id in `CpCallGuard::before_call`.
 const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
 
-/// Normalize a Python a2a-sdk JSONRPC event to CP native StreamResponse format.
-/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
-/// The per-agent metrics outcome of a non-streaming agent reply: a success status, no JSON-RPC
-/// `error`, and a task that did not end failed. The task state is read with the same wire-shape
-/// classifier the streaming relay ends its exchange on, which (unlike `extract_failure_message`)
-/// also reads the task-wrapped reply a non-streaming agent sends.
-fn non_streaming_reply_outcome(status_ok: bool, body: &serde_json::Value) -> RequestOutcome {
-    let task_failed =
-        a2a::classify_stream_disposition(&body.to_string()) == a2a::StreamDisposition::Failed;
-    RequestOutcome::from_success(status_ok && body.get("error").is_none() && !task_failed)
-}
-
 /// Why the agent's reply stream ended before its final event, in words for the user.
 fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     if err.is_timeout() {
@@ -3316,6 +3432,7 @@ fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     }
 }
 
+/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
 fn extract_failure_message(data: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(data).ok()?;
     let status_update = parsed
@@ -3711,6 +3828,12 @@ impl AgentRow {
             "acp_coding_agent" | "harness"
         )
     }
+
+    /// Whether the agent's workload was scaled to zero when the row was read, so the call waits
+    /// for a wake.
+    fn is_parked(&self) -> bool {
+        self.status == "parked"
+    }
 }
 
 #[derive(Debug)]
@@ -3727,6 +3850,9 @@ pub enum A2aDispatchError {
     SessionNotFound,
     /// The harness session already has a turn running.
     SessionBusy,
+    /// Every running session of the caller's harness agent is in use, so the session's sandbox
+    /// could not start (`sessions::room`).
+    SessionLimit,
     /// A `reconnect_after_hitl_id` reconnect was for a HITL row that exists but isn't the
     /// caller's — same rule `authorize_hitl_action` enforces for every other `/api/hitl/*` route.
     Forbidden(String),
@@ -3750,11 +3876,31 @@ pub enum A2aDispatchError {
 
 impl IntoResponse for A2aDispatchError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match self {
-            Self::SessionRefused { refusal, id } => {
-                let body = refusal.json_rpc_error(&id);
-                return (refusal.status, Json(body)).into_response();
-            }
+        if let Self::SessionRefused { refusal, id } = &self {
+            return (refusal.status, Json(refusal.json_rpc_error(id))).into_response();
+        }
+        let (status, code, message) = self.answer();
+
+        let body = Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": code, "message": message }
+        }));
+
+        (status, body).into_response()
+    }
+}
+
+impl A2aDispatchError {
+    /// The HTTP status, JSON-RPC error code and message the caller is answered with. The message
+    /// is caller-safe: internal detail is logged here, never returned.
+    fn answer(self) -> (StatusCode, i64, String) {
+        match self {
+            Self::SessionRefused { refusal, .. } => (
+                refusal.status,
+                crate::sessions::admission::SESSION_REFUSED,
+                refusal.message().to_owned(),
+            ),
             Self::InvalidRequest(e) => (StatusCode::BAD_REQUEST, -32602, e),
             Self::NoAgents => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -3793,6 +3939,11 @@ impl IntoResponse for A2aDispatchError {
                 -32608,
                 "another turn is already running for this session".to_string(),
             ),
+            Self::SessionLimit => (
+                StatusCode::CONFLICT,
+                crate::sessions::room::SESSION_LIMIT_RPC_CODE,
+                crate::coding::turn::CodingTurnError::SessionLimit.to_string(),
+            ),
             Self::Internal(e) => {
                 // `e` may carry raw DB/IO/upstream error text (see call sites) — log
                 // it server-side and never echo it back to the client (SRV raw-error
@@ -3804,15 +3955,7 @@ impl IntoResponse for A2aDispatchError {
                     "internal error".to_string(),
                 )
             }
-        };
-
-        let body = Json(json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "error": { "code": code, "message": message }
-        }));
-
-        (status, body).into_response()
+        }
     }
 }
 
@@ -3999,44 +4142,6 @@ mod build_preamble_tests {
             preamble.matches("##").count(),
             1,
             "agent_facts must not be re-headed: {preamble:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod reply_outcome_tests {
-    use super::*;
-
-    #[test]
-    fn a_non_streaming_reply_is_ok_only_without_an_error_or_a_failed_task() {
-        let completed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
-            "id": "t", "status": {"state": "TASK_STATE_COMPLETED"}}}});
-        let flat_message = json!({"jsonrpc": "2.0", "id": "1",
-            "result": {"kind": "message", "parts": [{"kind": "text", "text": "ok"}]}});
-        let failed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
-            "id": "t", "status": {"state": "TASK_STATE_FAILED"}}}});
-        let rpc_error = json!({"jsonrpc": "2.0", "id": "1",
-            "error": {"code": -32601, "message": "method not found"}});
-
-        assert_eq!(
-            non_streaming_reply_outcome(true, &completed),
-            RequestOutcome::Ok
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &flat_message),
-            RequestOutcome::Ok
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(false, &completed),
-            RequestOutcome::Error
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &failed),
-            RequestOutcome::Error
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &rpc_error),
-            RequestOutcome::Error
         );
     }
 }

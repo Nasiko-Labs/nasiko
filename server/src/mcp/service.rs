@@ -153,8 +153,14 @@ pub mod connectors {
     ) -> R<()> {
         connectors::revoke_share(&s.mcp, caller, is_admin, id, target).await
     }
-    pub async fn list_shares(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<Value> {
-        connectors::list_shares_view(&s.mcp, caller, is_admin, id).await
+    pub async fn list_shares(
+        s: &AppState,
+        caller: Uuid,
+        is_admin: bool,
+        shows_emails: bool,
+        id: Uuid,
+    ) -> R<Value> {
+        connectors::list_shares_view(&s.mcp, caller, is_admin, shows_emails, id).await
     }
     pub async fn search_share_targets(
         s: &AppState,
@@ -173,22 +179,28 @@ pub mod connectors {
         });
         connectors::search_share_targets_view(&s.mcp, q, visible_ids).await
     }
-    /// Exact, unscoped username → user_id resolution for `share add`/`share
-    /// remove` — deliberately NOT org-visibility-scoped like
-    /// [`search_share_targets`]. The grant/revoke routes those commands call
-    /// next (`share`/`revoke` above) have no org-visibility check of their
-    /// own either (only connector ownership), so scoping this lookup would
-    /// only block a caller from *naming* someone they're already allowed to
-    /// share with — it can't add a restriction the grant itself doesn't
-    /// enforce, only an inconsistent, easily-worked-around one. Exact match
-    /// only (never a substring search), so it can't be used to enumerate
-    /// usernames the way the scoped picker deliberately can within a team.
-    pub async fn resolve_share_target(s: &AppState, username: &str) -> R<Value> {
+    /// Exact username → user_id resolution for `share add`/`share remove`,
+    /// scoped to the same org visibility as [`search_share_targets`]: a user
+    /// outside it reads as no user at all. Where usernames are emails an
+    /// unscoped lookup would confirm that an address has an account, and hand
+    /// back its id, to a caller who may see nobody else. OSS
+    /// (`org_visible_user_ids` = `None`) resolves anyone, as before. Exact
+    /// match only, never a substring search.
+    pub async fn resolve_share_target(
+        s: &AppState,
+        claims: crate::auth::Claims,
+        username: &str,
+    ) -> R<Value> {
+        let not_found = || McpError::NotFound(format!("no user found with username '{username}'"));
         let user_id = nasiko_mcp_gateway::repo::resolve_username_to_user_id(&s.mcp.db, username)
             .await?
-            .ok_or_else(|| {
-                McpError::NotFound(format!("no user found with username '{username}'"))
-            })?;
+            .ok_or_else(not_found)?;
+        let identity: nasiko_auth::Identity = claims.into();
+        if let Some(visible) = s.auth.org_visible_user_ids(&identity).await
+            && !visible.contains(&user_id.to_string())
+        {
+            return Err(not_found());
+        }
         Ok(json!({ "user_id": user_id, "username": username }))
     }
     pub async fn list_consumers(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<Value> {

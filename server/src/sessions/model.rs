@@ -185,24 +185,32 @@ impl SessionStore {
     }
 
     /// Open a fresh parked session for `user_id` on a harness agent, with its workspace repo
-    /// set in the same statement. The session id (the contextId) is a new UUID.
+    /// set in the same statement. The session id (the contextId) is a new UUID. `None` when the
+    /// agent is no longer live: its delete was claimed since the caller looked it up.
+    ///
+    /// The agent row is share-locked for the insert, as in
+    /// [`find_or_create_for_harness`](Self::find_or_create_for_harness), so a session is never
+    /// created on an agent whose delete has already listed its sessions.
     pub async fn create(
         &self,
         agent_id: Uuid,
         user_id: Uuid,
         repo: Option<&str>,
-    ) -> sqlx::Result<SessionRow> {
+    ) -> sqlx::Result<Option<SessionRow>> {
         sqlx::query_as(&format!(
-            "WITH s AS (INSERT INTO chat_sessions \
-                 (session_id, user_id, agent_id, title, runtime_state, workspace_repo) \
-                 VALUES ($1, $2, $3, 'Coding session', 'parked', $4) RETURNING *) \
+            "WITH live AS (SELECT id FROM agents \
+                           WHERE id = $3 AND owner_id = $2 AND deleted_at IS NULL FOR SHARE), \
+                  s AS (INSERT INTO chat_sessions \
+                          (session_id, user_id, agent_id, title, runtime_state, workspace_repo) \
+                        SELECT $1, $2, live.id, 'Coding session', 'parked', $4 FROM live \
+                        RETURNING *) \
              SELECT {COLUMNS} FROM s"
         ))
         .bind(Uuid::new_v4().to_string())
         .bind(user_id)
         .bind(agent_id)
         .bind(repo)
-        .fetch_one(&self.db)
+        .fetch_optional(&self.db)
         .await
     }
 
@@ -213,6 +221,10 @@ impl SessionStore {
     /// superuser, who sees every session, does not talk to someone else's. So `None` means the
     /// contextId already belongs to someone else (or another agent), or the agent is not the
     /// caller's; the caller must not learn which, so it is reported as a conflict, not a row.
+    ///
+    /// The agent row is share-locked for the insert: a harness agent's delete claims the row
+    /// (`deleted_at`) and only then lists its sessions to delete them, so an insert racing the
+    /// claim either commits before it (and is listed) or waits for it and finds the agent gone.
     pub async fn find_or_create_for_harness(
         &self,
         agent_id: Uuid,
@@ -220,10 +232,10 @@ impl SessionStore {
         context_id: &str,
     ) -> sqlx::Result<Option<SessionRow>> {
         sqlx::query(
-            "INSERT INTO chat_sessions (session_id, user_id, agent_id, title, runtime_state) \
-             SELECT $1, $2, $3, 'Coding session', 'parked' \
-             WHERE EXISTS (SELECT 1 FROM agents \
-                           WHERE id = $3 AND owner_id = $2 AND deleted_at IS NULL) \
+            "WITH live AS (SELECT id FROM agents \
+                           WHERE id = $3 AND owner_id = $2 AND deleted_at IS NULL FOR SHARE) \
+             INSERT INTO chat_sessions (session_id, user_id, agent_id, title, runtime_state) \
+             SELECT $1, $2, live.id, 'Coding session', 'parked' FROM live \
              ON CONFLICT (session_id) DO NOTHING",
         )
         .bind(context_id)
@@ -306,25 +318,63 @@ impl SessionStore {
         .await
     }
 
-    /// Delete a session row unless a turn or a suspend claim holds it, and give back the
-    /// sandbox-token `jti` it carried (`Some(None)`: deleted, no token). The delete is fenced on
-    /// `fence`, the value the caller read, so a turn that started since makes it miss.
-    /// `None` means nothing was deleted: the row is gone, or busy, or its fence moved.
-    pub async fn delete_idle(
+    /// The sessions of `agent_id` other than `except` whose sandbox runs and that no turn or
+    /// suspend holds, least recently used first (`COALESCE(last_turn_at, created_at)`): the ones
+    /// that may be suspended to make room in a full harness agent.
+    pub async fn list_suspendable_in_agent(
         &self,
+        agent_id: Uuid,
+        except: &str,
+    ) -> sqlx::Result<Vec<SessionRow>> {
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM {FROM} \
+             WHERE s.agent_id = $1 AND s.session_id <> $2 AND s.deleted_at IS NULL \
+               AND s.runtime_state = 'running' AND s.sandbox_ref IS NOT NULL \
+               AND NOT (s.turn_owner IS NOT NULL \
+                        AND (s.lease_expires_at IS NULL OR s.lease_expires_at > now())) \
+             ORDER BY COALESCE(s.last_turn_at, s.created_at), s.session_id"
+        ))
+        .bind(agent_id)
+        .bind(except)
+        .fetch_all(&self.db)
+        .await
+    }
+
+    /// Every harness session of `agent_id`, oldest first.
+    pub async fn list_for_agent(&self, agent_id: Uuid) -> sqlx::Result<Vec<SessionRow>> {
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM {FROM} \
+             WHERE s.agent_id = $1 AND s.deleted_at IS NULL ORDER BY s.created_at"
+        ))
+        .bind(agent_id)
+        .fetch_all(&self.db)
+        .await
+    }
+
+    /// Delete a session row, in `conn`'s transaction, unless a turn or a suspend claim holds it.
+    /// Gives back the sandbox-token `jti` it carried (`None` when it had none) and whether its
+    /// messages may have archived copies to erase: it was tiered (`cold_since`), or a chat batch is
+    /// mid-write and may hold some of them. The delete is fenced on `fence`, the value the caller
+    /// read, so a turn that started since makes it miss. `None` means nothing was deleted: the row
+    /// is gone, or busy, or its fence moved.
+    pub async fn delete_idle(
+        conn: &mut sqlx::PgConnection,
         session_id: &str,
         fence: i64,
-    ) -> sqlx::Result<Option<Option<String>>> {
-        sqlx::query_scalar(
+    ) -> sqlx::Result<Option<(Option<String>, bool)>> {
+        sqlx::query_as(
             "DELETE FROM chat_sessions \
              WHERE session_id = $1 AND turn_fence = $2 \
                AND NOT ((turn_owner IS NOT NULL OR runtime_state = 'stopping') \
                         AND (lease_expires_at IS NULL OR lease_expires_at > now())) \
-             RETURNING sandbox_token_jti",
+             RETURNING sandbox_token_jti, \
+                 cold_since IS NOT NULL \
+                 OR EXISTS (SELECT 1 FROM tier_batches \
+                             WHERE table_name = 'chat_messages' AND state = 'writing')",
         )
         .bind(session_id)
         .bind(fence)
-        .fetch_optional(&self.db)
+        .fetch_optional(conn)
         .await
     }
 

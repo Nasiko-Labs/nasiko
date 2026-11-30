@@ -33,11 +33,12 @@ or a group, or giving it to another owner is refused with `409` and the code
 agent is not shown in agent listings, routing or the A2A registry. A harness agent is private, and
 making it private (again) is always allowed.
 
-Only its owner talks to a harness agent, superusers included. A superuser sees every user's sessions,
-their transcripts, traces and token usage (`GET /api/sessions?user_id=`, observability), and may
-suspend or delete them, but cannot open a session on someone else's harness agent, resume one of theirs,
-or answer its approval prompts: a message is answered `404`, as for a session that does not exist, and
-an approval prompt can be viewed but not answered or cancelled (`403`).
+Only its owner talks to a harness agent, superusers included. A superuser sees other users' spend,
+never their conversations: they can list another user's sessions with their state
+(`GET /api/sessions?user_id=`, without the repository) and see their token usage and sandbox minutes,
+but cannot read a session's transcript, trace or approval prompts, open a session on someone else's
+harness agent, resume, suspend or delete one of theirs, or answer its approval prompts. A message or a
+session route is answered `404`, as for a session that does not exist, and an approval prompt `403`.
 `POST /api/agents/{id}/grants/agents` is not a share and is not refused: it lists the agents the
 harness agent may itself call.
 
@@ -254,9 +255,9 @@ failure.
 |-------|---------|---------|--------|
 | `GET /api/harnesses` | Enabled harnesses | `200` | |
 | `POST /api/sessions` | Open a session `{harness, repo?}`: creates your harness agent for the harness if you have none, and starts the session's sandbox | `201`, the session `starting` or `running` | `401` `unauthorized`, `400` `invalid_repo`, `400` `unknown_harness`, `403` `harness_sessions_disabled`, an edition's refusal (for instance `402`), `503` `harness_not_ready`, `409` `harness_agent_name_taken` (you have another agent named `harness-<harness id>`), `500` |
-| `GET /api/sessions` | List your sessions, newest activity first. Query: `harness`, `state`, `limit` (1-200, default 50), `cursor`; a superuser may add `user_id` | `200`, a cursor-paged list of the object below | `400` `invalid_parameter`, `403` `forbidden` (`user_id` of someone else), `500` |
+| `GET /api/sessions` | List your sessions, newest activity first. Query: `harness`, `state`, `limit` (1-200, default 50), `cursor`; a superuser may add `user_id`, and gets another user's rows without `workspace_repo` | `200`, a cursor-paged list of the object below | `400` `invalid_parameter`, `403` `forbidden` (`user_id` of someone else), `500` |
 | `GET /api/sessions/{id}` | Read your session | `200` | `404` `session_not_found` |
-| `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session (owner or superuser) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
+| `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session with its attachments and archived messages (owner only) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
 | `POST /api/sessions/{id}/suspend` | Suspend its sandbox | `204`, or `202` while another suspend is finishing | `404`, `409` `session_busy`, `502` `sandbox_error`, `500` |
 
 Opening a session first asks the server's session admission (`SessionAdmission`,
@@ -284,8 +285,24 @@ Suspend answers `204` when there is nothing to do (no sandbox, or already parked
 `409` while a turn is using the session; a turn that starts during the suspend wins.
 
 Delete answers `409` while a turn (or a suspend) holds the session; a running turn is never
-killed, so suspend first. The sandbox is released on a best-effort basis (a failure is logged
-and the idle reaper's orphan pass is the backstop); the row is removed either way.
+killed, so suspend first. `DELETE /api/chat/sessions/{id}` on a harness session is the same delete
+(`server/src/sessions/delete.rs`), `409 session_busy` included. The row, its attachments' rows and a
+request to erase its archived messages commit together; the sandbox is then released, the token
+revoked and the attachments' files deleted, each on a best-effort basis (a failure is logged, and
+the idle reaper's orphan pass is the backstop for the sandbox). Deleting a harness agent
+(`DELETE /api/agents/{id}`, its owner only, superusers included) is `409 session_busy` while a turn
+is using one of its sessions. Otherwise it marks the agent deleted, which stops new sessions opening
+on it, then deletes all its sessions this way; a turn that started in between leaves its session, and
+the agent's delete is undone and answered `409 session_busy` too. The user's next session of that
+harness creates a new agent.
+
+Under a provider that runs a user's sessions of a harness in one workload (`harness-agent`, at most
+`HARNESS_AGENT_MAX_SESSIONS` at once), a session that cannot start because that workload is full
+makes room: the user's least recently used session there that is idle by the reaper's signals (no
+turn using it, CPU at or below `SESSION_CPU_QUIESCENT_MILLICORES` in a fresh sample, no model call
+since its last turn) and whose sandbox is running is suspended, its files kept, and the start is
+tried once more (`server/src/sessions/room.rs`). When no other session qualifies the turn is
+refused: `409` and JSON-RPC code `-32611`, on both entry points.
 
 List the harnesses:
 

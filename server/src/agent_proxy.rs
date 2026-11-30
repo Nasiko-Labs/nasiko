@@ -93,6 +93,13 @@ pub async fn agent_proxy(
         EarlyAnswer::Continue(req) => req,
     };
 
+    // Any other agent's task methods name a task by id alone: on an agent others may call, only
+    // the task's starter, the agent's owner or a superuser may send one (`agents::task_owners`).
+    let req = match refuse_foreign_task(&state, &claims, agent_id, &forwarded_path, req).await? {
+        EarlyAnswer::Answered(response) => return Ok(response),
+        EarlyAnswer::Continue(req) => req,
+    };
+
     // Flow guard: prevent infinite A2A cascades
     let traceparent = req
         .headers()
@@ -194,6 +201,13 @@ pub async fn agent_proxy(
     let body_bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    // The user a task this message starts is recorded under, so its task methods answer them
+    // (`agents::task_owners`). Only a send naming no task starts one: a continuation records
+    // nothing. Read before `ensure_chat_session` rewrites the body.
+    let task_starter = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        .is_ok_and(|rpc| crate::agents::task_owners::starts_task(&rpc, MESSAGE_SEND_METHODS))
+        .then(|| claims.user_uuid().ok())
+        .flatten();
 
     // A message to a harness starts a turn, refused while coding sessions are switched off.
     // Asked before anything is written for the turn: a refused one leaves no session row,
@@ -244,17 +258,13 @@ pub async fn agent_proxy(
     } else {
         // Wake a parked agent before resolving where the call goes: until its workload is back
         // there is nowhere to resolve to.
-        if let Err(msg) = state
+        if let Err(refused) = state
             .agent_wake
-            .before_forward(agent_id, Some(&flow_ctx.flow_id))
+            .before_forward_or_decline(agent_id, Some(&flow_ctx.flow_id))
             .await
         {
-            tracing::warn!(%agent_id, %msg, "agent proxy: before_forward refused");
-            // Still a 503: a wrapping runtime may translate one it recorded a refusal for.
-            return Ok(axum::response::IntoResponse::into_response((
-                StatusCode::SERVICE_UNAVAILABLE,
-                msg,
-            )));
+            tracing::warn!(%agent_id, msg = %refused.message, declined = refused.declined, "agent proxy: before_forward refused");
+            return Ok(wake_refusal(&refused));
         }
         let caller = Caller {
             flow_id: Some(flow_ctx.flow_id.clone()),
@@ -512,6 +522,10 @@ pub async fn agent_proxy(
                 tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
                 Ok(not_configured_answer(&message))
             }
+            Err(e @ crate::coding::turn::CodingTurnError::SessionLimit) => {
+                tracing::info!(%agent_id, "harness turn refused: every running session is in use");
+                Ok(session_limit_answer(&e.to_string()))
+            }
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
                 Err(match e {
@@ -631,7 +645,8 @@ pub async fn agent_proxy(
             flow_ctx.flow_id.clone(),
             claims.sub.parse::<Uuid>().ok(),
             !agent_call,
-        );
+        )
+        .with_task_starter(task_starter);
         // `stream::unfold`, not `take_while`: `take_while`'s predicate only runs when a
         // NEW upstream chunk arrives, so an agent that emits the pausing event and then
         // goes quiet — never sends anything further, never closes the connection
@@ -658,13 +673,18 @@ pub async fn agent_proxy(
                     RelayStep::Inject(extra) => Some((Ok(extra), RelayStep::Done)),
                     RelayStep::Read(mut stream, mut tap, mut guard) => {
                         let Some(chunk_result) = stream.next().await else {
-                            guard.settle(upstream_outcome);
+                            guard.settle(if tap.collector.reported_failure() {
+                                RequestOutcome::Error
+                            } else {
+                                upstream_outcome
+                            });
                             return None;
                         };
                         match &chunk_result {
                             Ok(bytes) => tap.collector.feed(bytes),
                             Err(_) => guard.set_outcome(RequestOutcome::Error),
                         }
+                        tap.note_task_starter().await;
                         if !tap.collector.is_paused() {
                             return Some((chunk_result, RelayStep::Read(stream, tap, guard)));
                         }
@@ -696,9 +716,16 @@ pub async fn agent_proxy(
         tracing::error!(error = %e, %agent_id, "agent proxy: failed to read agent response body");
         StatusCode::BAD_GATEWAY
     })?;
+    // Parsed once: the outcome, the open-task note and the pause check below all read it.
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+
     // The agent's work is done once its reply is fully read; the pause check and persistence
-    // below are not load on the agent.
-    request_guard.set_outcome(upstream_outcome);
+    // below are not load on the agent. A JSON-RPC error or a failed task in a 2xx reply is
+    // still the agent failing.
+    request_guard.set_outcome(match &parsed {
+        Some(reply) => RequestOutcome::from_reply(status.is_success(), reply),
+        None => upstream_outcome,
+    });
     drop(request_guard);
 
     // A non-streaming reply can pause too — same check `agent_stream()`'s own non-streaming
@@ -713,13 +740,15 @@ pub async fn agent_proxy(
     // the UI, with the resumed hop unattributable to it.
     let mut is_paused = false;
 
-    // Parsed once: the open-task note and the pause check below both read it.
-    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-
     // A task the agent answered with but did not finish keeps it awake: noted so the idle
     // reaper does not park it mid-task. A harness never reaches here (it is diverted above).
     if let Some(rpc_val) = parsed.as_ref().filter(|v| v.get("result").is_some()) {
         crate::agents::open_tasks::note_response(&state.db, agent_id, rpc_val).await;
+        if let (Some(user_id), Some(task)) =
+            (task_starter, crate::agents::open_tasks::observe(rpc_val))
+        {
+            crate::agents::task_owners::record(&state.db, agent_id, &task.task_id, user_id).await;
+        }
     }
 
     if let Some(ref info) = persist_info
@@ -814,15 +843,51 @@ pub async fn agent_proxy(
 /// The answer to a request whose agent could not be resolved: its status, and a `Retry-After`
 /// when a retry can get past it (the agent was parked as the request reached it).
 fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
-    let mut response = Response::new(Body::from(e.client_message()));
-    *response.status_mut() = e.http_status();
-    if let Some(secs) = e.retry_after_secs() {
-        response.headers_mut().insert(
-            axum::http::header::RETRY_AFTER,
-            axum::http::HeaderValue::from(secs),
-        );
+    refusal(
+        e.http_status(),
+        &e.client_message(),
+        e.code(),
+        e.retry_after_secs(),
+    )
+}
+
+/// A refusal in the one error shape (`{"error", "code"}`), with `Retry-After` when a retry can
+/// get past it.
+/// The `Retry-After` a call is told when its agent could not be started now. A failed wake scales
+/// the workload back down, so the retry wakes it again; by then a queue of wakes has moved.
+const WAKE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
+
+/// The answer to a call whose agent was not prepared (a parked agent that did not wake): the
+/// refusal's own message in the one error shape, `agent_start_declined` when the runtime declined
+/// the start (a reason the user can act on, which a retry does not get past) and
+/// `agent_unavailable` otherwise, with `Retry-After` only then. Still a 503 either way: a wrapping
+/// runtime may translate one it recorded a refusal for. Admin Start answers the same.
+pub(crate) fn wake_refusal(refused: &crate::agent_wake::WakeRefusal) -> Response {
+    let (code, retry_after) = if refused.declined {
+        ("agent_start_declined", None)
+    } else {
+        ("agent_unavailable", Some(WAKE_UNAVAILABLE_RETRY_AFTER_SECS))
+    };
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &refused.message,
+        code,
+        retry_after,
+    )
+}
+
+fn refusal(status: StatusCode, message: &str, code: &str, retry_after: Option<u64>) -> Response {
+    use axum::response::IntoResponse;
+    let body = axum::Json(serde_json::json!({ "error": message, "code": code }));
+    match retry_after {
+        Some(secs) => (
+            status,
+            [(axum::http::header::RETRY_AFTER, secs.to_string())],
+            body,
+        )
+            .into_response(),
+        None => (status, body).into_response(),
     }
-    response
 }
 
 /// Resolves the path segment to append to `agent_base` for this forward. A bare `/` (the chat
@@ -974,9 +1039,20 @@ fn not_configured_answer(message: &str) -> Response {
     ))
 }
 
-/// What [`answer_harness_task`] decided.
+/// A harness turn refused because every running session of the caller's harness agent is in use
+/// (`sessions::room`): a `409` JSON-RPC error with `SESSION_LIMIT_RPC_CODE`, as dispatch answers it.
+fn session_limit_answer(message: &str) -> Response {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": crate::sessions::room::SESSION_LIMIT_RPC_CODE, "message": message },
+    });
+    axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
+}
+
+/// What [`answer_harness_task`] or [`refuse_foreign_task`] decided.
 enum EarlyAnswer {
-    /// A task request to a harness session, already answered.
+    /// A task request already answered (by a harness session, or refused).
     Answered(Response),
     /// Anything else: the request, body intact, to carry on with.
     Continue(Request),
@@ -1016,6 +1092,118 @@ async fn answer_harness_task(
     Ok(EarlyAnswer::Answered(
         crate::sessions::tasks::handle(state, agent_id, user_id, method, &rpc).await,
     ))
+}
+
+/// Answers a request about a task the caller may not send it for (`agents::task_owners`) with the
+/// `TaskNotFound` error an unknown task gets, on a 200 like the agent's own JSON-RPC errors, so a
+/// task id is never confirmed. Every other request goes on with its body intact.
+///
+/// Two shapes the JSON-RPC check cannot read are kept to the agent's owner as well: a path with a
+/// `tasks` segment (the A2A HTTP+JSON binding, `GET /v1/tasks/{id}`, `POST /v1/tasks/{id}:cancel`,
+/// under any method), answered `404`, and a JSON-RPC batch (an array body), which A2A does not use.
+async fn refuse_foreign_task(
+    state: &AppState,
+    claims: &Claims,
+    agent_id: Uuid,
+    forwarded_path: &str,
+    req: Request,
+) -> Result<EarlyAnswer, StatusCode> {
+    if claims.is_superuser {
+        return Ok(EarlyAnswer::Continue(req));
+    }
+    if names_task_path(forwarded_path) {
+        let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if owns_agent(state, agent_id, user_id).await? {
+            return Ok(EarlyAnswer::Continue(req));
+        }
+        tracing::info!(%agent_id, %user_id, "agent proxy: refused a task path to a non-owner");
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if req.method() != axum::http::Method::POST {
+        return Ok(EarlyAnswer::Continue(req));
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, 10 * 1024 * 1024)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let rpc = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let restored = Request::from_parts(parts, axum::body::Body::from(bytes));
+    let Some(rpc) = rpc else {
+        return Ok(EarlyAnswer::Continue(restored));
+    };
+    if rpc.is_array() {
+        let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if owns_agent(state, agent_id, user_id).await? {
+            return Ok(EarlyAnswer::Continue(restored));
+        }
+        tracing::info!(%agent_id, %user_id, "agent proxy: refused a JSON-RPC batch from a non-owner");
+        return Ok(json_rpc_error(
+            serde_json::Value::Null,
+            INVALID_REQUEST,
+            "Batch requests are not accepted",
+        ));
+    }
+    let Some(request) = crate::agents::task_owners::task_request(&rpc, MESSAGE_SEND_METHODS) else {
+        return Ok(EarlyAnswer::Continue(restored));
+    };
+    let user_id = claims.user_uuid().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let owns_agent = owns_agent(state, agent_id, user_id).await?;
+    let allowed =
+        crate::agents::task_owners::may_send(&state.db, agent_id, user_id, owns_agent, &request)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, %agent_id, "agent proxy: task starter check failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+    if allowed {
+        return Ok(EarlyAnswer::Continue(restored));
+    }
+    tracing::info!(%agent_id, %user_id, "agent proxy: refused a request about another user's task");
+    Ok(json_rpc_error(
+        rpc.get("id").cloned().unwrap_or(serde_json::Value::Null),
+        crate::sessions::tasks::TASK_NOT_FOUND,
+        "Task not found",
+    ))
+}
+
+/// JSON-RPC's code for a request that is not a valid request object.
+const INVALID_REQUEST: i32 = -32600;
+
+fn json_rpc_error(id: serde_json::Value, code: i32, message: &str) -> EarlyAnswer {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    });
+    EarlyAnswer::Answered(axum::response::IntoResponse::into_response(axum::Json(
+        error,
+    )))
+}
+
+/// Whether `user_id` owns `agent_id`.
+async fn owns_agent(state: &AppState, agent_id: Uuid, user_id: Uuid) -> Result<bool, StatusCode> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND owner_id = $2)",
+    )
+    .bind(agent_id)
+    .bind(user_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, %agent_id, "agent proxy: agent owner check failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+/// Whether a forwarded path addresses a task the way the A2A HTTP+JSON binding does: a `tasks`
+/// segment (`/v1/tasks/{id}`, `/v1/tasks:list`), read percent-decoded and case-insensitively, as
+/// an agent's router might.
+fn names_task_path(forwarded_path: &str) -> bool {
+    let decoded = percent_encoding::percent_decode_str(forwarded_path).decode_utf8_lossy();
+    decoded.split('/').any(|segment| {
+        let name = segment.split(':').next().unwrap_or_default();
+        name.eq_ignore_ascii_case("tasks")
+    })
 }
 
 /// The task request in `body`, if it is one: its method and the parsed JSON-RPC request.
@@ -1273,7 +1461,6 @@ async fn ensure_chat_session(
             .filter(|s| !s.is_empty());
         if let Some(context_id) = context_id
             && let Some((owner, _)) = session_binding(state, context_id).await?
-            && !claims.is_superuser
             && owner != user_id
         {
             return Err(StatusCode::FORBIDDEN);
@@ -1348,18 +1535,19 @@ async fn ensure_chat_session(
     })?;
 
     // Session already existed — look up who owns it and which agent it was
-    // opened against. It must belong to the caller (checked for everyone but
-    // superusers), otherwise any authenticated user could graft messages onto
+    // opened against. It must belong to the caller, superusers included (a message reads the
+    // session's history, and a superuser sees other users' spend, never their conversations),
+    // otherwise any authenticated user could graft messages onto
     // someone else's session by guessing/replaying its contextId. The bound
     // agent_id also gates history injection below: `contextId` is
     // caller-supplied and not scoped to an agent, so resuming the same
     // session against a *different* agent must not leak the first agent's
-    // conversation into the second agent's prompt — checked regardless of
-    // superuser status, since this is about context isolation, not access.
+    // conversation into the second agent's prompt — this is about context
+    // isolation, not access.
     let same_agent_session = if inserted.rows_affected() == 0 {
         match session_binding(state, &session_id).await? {
             Some((owner, bound_agent)) => {
-                if !claims.is_superuser && owner != user_id {
+                if owner != user_id {
                     return Err(StatusCode::FORBIDDEN);
                 }
                 bound_agent == agent_id
@@ -1552,6 +1740,9 @@ struct SseReplyText {
     /// The last task state any event reported; a terminal one closes the task, anything else
     /// leaves it open (see `open_tasks::note_observed`).
     last_task: Option<crate::agents::open_tasks::Observed>,
+    /// Set once any event reported a failure (a JSON-RPC error or a failed task): the
+    /// per-agent metrics count the request as an error even though the HTTP status was 2xx.
+    failed: bool,
 }
 
 impl SseReplyText {
@@ -1576,6 +1767,7 @@ impl SseReplyText {
             if let Some(observed) = crate::agents::open_tasks::observe(&event) {
                 self.last_task = Some(observed);
             }
+            self.failed |= crate::telemetry::agent_request::reports_failure(&event);
             let result = event.get("result").unwrap_or(&event);
             if let Some(text) = artifact_chunk_text(result) {
                 self.artifact_text.push_str(&text);
@@ -1589,6 +1781,10 @@ impl SseReplyText {
 
     fn is_paused(&self) -> bool {
         self.pause_data.is_some()
+    }
+
+    fn reported_failure(&self) -> bool {
+        self.failed
     }
 
     fn finish(&mut self) -> Option<String> {
@@ -1676,6 +1872,9 @@ struct SseReplyTap {
     /// `hitl_requests` row creation is skipped without a real owner, but the stream is still
     /// correctly truncated either way.
     owner_user_id: Option<Uuid>,
+    /// The user to record as the starter of the task this stream reports, until it is recorded.
+    /// `None` for a request that sends no message (`agents::task_owners`).
+    task_starter: Option<Uuid>,
     collector: SseReplyText,
 }
 
@@ -1697,8 +1896,25 @@ impl SseReplyTap {
             agent_id,
             flow_id,
             owner_user_id,
+            task_starter: None,
             collector: SseReplyText::default(),
         }
+    }
+
+    fn with_task_starter(mut self, task_starter: Option<Uuid>) -> Self {
+        self.task_starter = task_starter;
+        self
+    }
+
+    /// Records the task starter the first time the stream names its task, awaited so the record
+    /// exists before the client can read the task id and ask after it.
+    async fn note_task_starter(&mut self) {
+        let (Some(user_id), Some(task)) = (self.task_starter, self.collector.last_task.as_ref())
+        else {
+            return;
+        };
+        crate::agents::task_owners::record(&self.db, self.agent_id, &task.task_id, user_id).await;
+        self.task_starter = None;
     }
 
     /// Called once `collector.is_paused()` goes true: persists the `hitl_requests` row
@@ -1891,9 +2107,38 @@ impl Drop for SseReplyTap {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal};
+    use super::{
+        SseReplyText, message_send_context_id, names_task_path, resolve_forwarded_path,
+        resolve_refusal,
+    };
     use crate::agent_resolver::ResolveError;
-    use axum::http::{StatusCode, header::RETRY_AFTER};
+    use axum::http::{
+        StatusCode,
+        header::{CONTENT_TYPE, RETRY_AFTER},
+    };
+
+    #[test]
+    fn a_tasks_segment_names_a_task_path_under_any_spelling() {
+        for path in [
+            "/v1/tasks/t1",
+            "/v1/tasks/t1:cancel",
+            "/tasks",
+            "/v1/tasks:list",
+            "/v1/Tasks/t1",
+            "/v1/%74asks/t1",
+            "/a2a/v1/tasks/t1/pushNotificationConfigs/c",
+        ] {
+            assert!(names_task_path(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/.well-known/agent-card.json",
+            "/v1/message:send",
+            "/v1/taskset",
+        ] {
+            assert!(!names_task_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn a_request_that_met_a_park_is_told_when_to_try_again() {
@@ -1906,6 +2151,31 @@ mod tests {
         assert!(gone.headers().get(RETRY_AFTER).is_none());
     }
 
+    async fn json_body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read the body");
+        serde_json::from_slice(&bytes).expect("a JSON body")
+    }
+
+    #[tokio::test]
+    async fn a_refused_resolve_says_why_in_the_error_shape() {
+        let parked = resolve_refusal(&ResolveError::ParkedMidRequest(
+            "the agent was parked as this request reached it; try again shortly".to_owned(),
+        ));
+        assert_eq!(parked.headers()[CONTENT_TYPE], "application/json");
+
+        let body = json_body(parked).await;
+
+        assert_eq!(body["code"], "agent_parked_mid_request");
+        assert!(
+            body["error"].as_str().unwrap().contains("try again"),
+            "{body}"
+        );
+    }
+
+    /// A request whose second wake was declined is told the refusing layer's reason, in the error
+    /// shape, and when to try again.
     #[tokio::test]
     async fn a_request_refused_after_a_declined_wake_is_told_why_and_when_to_try_again() {
         let reason = "This workspace cannot start more agents.";
@@ -1913,10 +2183,52 @@ mod tests {
 
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[RETRY_AFTER], "2");
-        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+        assert_eq!(json_body(refused).await["error"], reason);
+    }
+
+    async fn refusal_body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
-            .expect("body");
-        assert_eq!(body, reason);
+            .expect("read the body");
+        serde_json::from_slice(&bytes).expect("a JSON body")
+    }
+
+    /// A wake that failed (no wake slot, no answer in time) says why, and when to try again.
+    #[tokio::test]
+    async fn a_failed_wake_says_why_and_when_to_try_again() {
+        let refused = super::wake_refusal(&crate::agent_wake::WakeRefusal::from(
+            "the agent did not start in time, try again shortly".to_owned(),
+        ));
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[RETRY_AFTER], "5");
+        assert_eq!(
+            refusal_body(refused).await,
+            serde_json::json!({
+                "error": "the agent did not start in time, try again shortly",
+                "code": "agent_unavailable",
+            })
+        );
+    }
+
+    /// A start the runtime declined says why in the declining layer's words, and promises no
+    /// retry: a retry does not get past it until the user acts.
+    #[tokio::test]
+    async fn a_declined_wake_says_why_and_promises_no_retry() {
+        let refused = super::wake_refusal(&crate::agent_wake::WakeRefusal {
+            message: "This workspace cannot start more agents right now.".to_owned(),
+            declined: true,
+        });
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.headers().get(RETRY_AFTER).is_none());
+        assert_eq!(
+            refusal_body(refused).await,
+            serde_json::json!({
+                "error": "This workspace cannot start more agents right now.",
+                "code": "agent_start_declined",
+            })
+        );
     }
 
     #[test]
@@ -1967,6 +2279,22 @@ mod tests {
             resolve_forwarded_path("/.well-known/agent-card.json", Some("/a2a")),
             "/.well-known/agent-card.json"
         );
+    }
+
+    #[test]
+    fn a_stream_that_reports_a_failure_is_remembered_as_one() {
+        let mut ok = SseReplyText::default();
+        ok.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"status\":{\"state\":\"working\"}}}\n");
+        ok.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"final\":true,\"status\":{\"state\":\"completed\"}}}\n");
+        assert!(!ok.reported_failure());
+
+        let mut failed = SseReplyText::default();
+        failed.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"final\":true,\"status\":{\"state\":\"failed\"}}}\n");
+        assert!(failed.reported_failure());
+
+        let mut rpc_error = SseReplyText::default();
+        rpc_error.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"boom\"}}\n");
+        assert!(rpc_error.reported_failure());
     }
 
     #[test]

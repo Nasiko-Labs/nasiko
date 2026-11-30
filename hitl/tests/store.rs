@@ -484,18 +484,14 @@ async fn list_pending_for_never_returns_another_users_row() {
 
     let other_identity = HitlIdentity {
         user_id: other_user,
-        is_superuser: false,
     };
     let visible_to_other = store.list_pending_for(&other_identity).await.unwrap();
     assert!(
         visible_to_other.iter().all(|r| r.owner_user_id != owner),
-        "a non-superuser must never see another user's pending row, of any kind"
+        "nobody may see another user's pending row, of any kind"
     );
 
-    let owner_identity = HitlIdentity {
-        user_id: owner,
-        is_superuser: false,
-    };
+    let owner_identity = HitlIdentity { user_id: owner };
     let visible_to_owner = store.list_pending_for(&owner_identity).await.unwrap();
     assert!(visible_to_owner.iter().all(|r| r.owner_user_id == owner));
     assert!(visible_to_owner.len() >= 2);
@@ -1238,10 +1234,7 @@ async fn list_pending_hides_a_direct_chat_mirror_of_a_still_pending_mcp_tool_row
         .await
         .unwrap();
 
-    let identity = HitlIdentity {
-        user_id: owner,
-        is_superuser: false,
-    };
+    let identity = HitlIdentity { user_id: owner };
     let visible = store.list_pending_for(&identity).await.unwrap();
     assert!(
         visible.iter().any(|r| r.id == mcp_row.id),
@@ -1293,10 +1286,7 @@ async fn list_pending_is_unaffected_by_a_malformed_hitl_request_id() {
         .await
         .unwrap();
 
-    let identity = HitlIdentity {
-        user_id: owner,
-        is_superuser: false,
-    };
+    let identity = HitlIdentity { user_id: owner };
     let visible = store.list_pending_for(&identity).await.unwrap();
     assert!(
         visible.iter().any(|r| r.id == row.id),
