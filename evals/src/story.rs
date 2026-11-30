@@ -12,10 +12,10 @@ use crate::selfcheck::SelfCheck;
 const MAX_STORY_FINDINGS: usize = 3;
 
 /// The story of a failed attempt whose session shows none of the findings.
-pub const NOTHING_STANDS_OUT: &str = "Nothing stands out in what its session shows.";
+pub const NOTHING_STANDS_OUT: &str = "Nothing stands out in what its log shows.";
 
 /// The story of a failed attempt that left no session to read.
-pub const NO_SESSION: &str = "It left no session this report could read.";
+pub const NO_SESSION: &str = "There is no log of what it did on this try.";
 
 /// What stands out in how a failed attempt worked, as one line of short sentences: the first
 /// [`MAX_STORY_FINDINGS`] of the findings below that apply, in the report's order. A likely
@@ -36,7 +36,7 @@ pub fn story(method: &Method, self_check: Option<&SelfCheck>) -> String {
     if findings.is_empty() {
         NOTHING_STANDS_OUT.into()
     } else {
-        format!("Its session shows {}.", findings.join(". It shows "))
+        format!("Its log shows {}.", findings.join(". It shows "))
     }
 }
 
@@ -73,8 +73,8 @@ fn names_finding(shared: &SharedItems) -> Option<String> {
     let not_searched = shared.not_searched();
     (!not_searched.is_empty()).then(|| {
         format!(
-            "no search for the name of {} shared item(s) it changed ({})",
-            not_searched.len(),
+            "no search for the name of {} it changed ({})",
+            crate::report::counted(not_searched.len() as u32, "shared item"),
             named(&not_searched)
         )
     })
@@ -126,7 +126,7 @@ mod tests {
     fn the_story_joins_the_first_findings_as_what_the_session_shows() {
         assert_eq!(
             story(&a_hasty_attempt(), Some(&unchecked())),
-            "Its session shows no look at src/uri/path.rs, which the real fix changed. It shows no build or test run before its first change to existing code. It shows no look at src/lib.rs before editing it."
+            "Its log shows no look at src/uri/path.rs, which the real fix changed. It shows no build or test run before its first change to existing code. It shows no look at src/lib.rs before editing it."
         );
         let looked = measured(
             vec![read(LIB_RS), read(PATH_RS), shell("cargo test"), edit_lib()],
@@ -134,7 +134,7 @@ mod tests {
         );
         assert_eq!(
             story(&looked, Some(&unchecked())),
-            "Its session shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed. It shows no search for the name of 3 shared item(s) it changed (parse, port, host). It shows no build or test run after its last edit."
+            "Its log shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed. It shows no search for the name of 3 shared items it changed (parse, port, host). It shows no build or test run after its last edit."
         );
     }
 
@@ -159,7 +159,7 @@ mod tests {
         };
         assert_eq!(
             story(&listed, Some(&checked)),
-            "Its session shows src/uri/path.rs only in a search result or named in a command, never opened, though the real fix changed it."
+            "Its log shows src/uri/path.rs only in a search result or named in a command, never opened, though the real fix changed it."
         );
     }
 
@@ -184,7 +184,7 @@ mod tests {
         };
         assert_eq!(
             story(&reverted, Some(&checked)),
-            "Its session shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed. It shows 4 line(s) written and none kept."
+            "Its log shows a look at src/lib.rs, src/uri/path.rs without a change to them, which the real fix changed. It shows 4 lines written and none kept."
         );
     }
 

@@ -157,8 +157,22 @@ pub enum Advice {
     TooFewTasks,
     /// These models have an attempt without a price, so "cheapest" cannot be said.
     CostUnknown { models: Vec<String> },
-    /// The best model is also the cheapest.
+    /// The best model is also the cheapest, and the sign test tells it apart from every other
+    /// model.
     BestCostsLeast { best: String },
+    /// The model with the highest pass rate is also the cheapest. The sign test does not tell
+    /// it apart from the others, but the switch check shows it is not worse than any of them by
+    /// more than the allowed drop.
+    CostsLeastAndKeptUp { model: String },
+    /// These models passed the same share of the tasks, and none costs less than the first.
+    /// `cheapest` is the first when it costs less than the others.
+    SamePassRate {
+        models: Vec<String>,
+        cheapest: Option<String>,
+    },
+    /// The model with the highest pass rate is also the cheapest, but this run can neither
+    /// tell it apart from the others nor show it kept up with them.
+    CannotTellBest,
     /// `model` is the cheapest that kept up with `best`. `undecided` are cheaper models still
     /// that could not be told either way.
     Cheapest {
@@ -187,6 +201,21 @@ impl Advice {
                 models.join(", ")
             ),
             Self::BestCostsLeast { best } => format!("{best} did best and costs least."),
+            Self::CostsLeastAndKeptUp { model } => format!(
+                "{model} costs least, and the run shows it is at most {:.0} percentage points below any other model.",
+                switch::DEFAULT_MAX_DROP_POINTS
+            ),
+            Self::SamePassRate { models, cheapest } => match cheapest {
+                Some(cheapest) => format!(
+                    "{} passed the same share. {cheapest} costs less.",
+                    models.join(" and ")
+                ),
+                None => format!(
+                    "{} passed the same share and cost the same.",
+                    models.join(" and ")
+                ),
+            },
+            Self::CannotTellBest => "Too few tasks to say which is better.".to_string(),
             Self::Cheapest {
                 model,
                 best,
@@ -203,10 +232,10 @@ impl Advice {
                 undecided.join(", ")
             ),
             Self::NoCheaperKeptUp { best } => {
-                format!("{best} did best, and no cheaper model kept up.")
+                format!("No cheaper model kept up with {best}.")
             }
             Self::CannotTell { best, undecided } => format!(
-                "Too few tasks to say whether {} can replace {best}.",
+                "This run cannot yet say whether {} can replace {best}.",
                 undecided.join(", ")
             ),
         }
@@ -231,8 +260,10 @@ pub struct KindRow {
 /// (the cheaper one, then the first by name, when two are level). A cheaper model *kept up*
 /// when the switch check ([`switch::check`]) from the best to it, on the tasks of this kind,
 /// with [`switch::DEFAULT_MAX_DROP_POINTS`] allowed, says it is not worse. The advice names
-/// the cheapest model that kept up. It names nobody on fewer than [`MIN_TASKS`] tasks or
-/// while a price is missing.
+/// the cheapest model that kept up. When no model is cheaper than the best, it says "did best"
+/// only when the sign test tells the best apart from every other model (one in twenty, shared
+/// over the others); models level with it are named as level. It names nobody on fewer than
+/// [`MIN_TASKS`] tasks or while a price is missing.
 pub fn by_kind<K: Ord + ToString>(
     records: &[AttemptRecord],
     kind_of: &BTreeMap<String, K>,
@@ -318,11 +349,60 @@ fn advise(of_kind: &[AttemptRecord], cells: &[KindCell]) -> Advice {
         .collect();
     cheaper.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.model.cmp(&b.0.model)));
     if cheaper.is_empty() {
+        return best_costs_least(of_kind, (best, best_cost), &priced);
+    }
+    cheapest_that_kept_up(of_kind, best, &cheaper)
+}
+
+/// The advice when no model is cheaper than the best: name it as best only on evidence.
+fn best_costs_least(
+    of_kind: &[AttemptRecord],
+    (best, best_cost): (&KindCell, f64),
+    priced: &[(&KindCell, f64)],
+) -> Advice {
+    let others: Vec<&KindCell> = priced
+        .iter()
+        .map(|(cell, _)| *cell)
+        .filter(|cell| cell.model != best.model)
+        .collect();
+    let level: Vec<(&KindCell, f64)> = priced
+        .iter()
+        .copied()
+        .filter(|(cell, _)| cell.model != best.model && cell.resolved.value == best.resolved.value)
+        .collect();
+    if !level.is_empty() {
+        let mut models = vec![best.model.clone()];
+        models.extend(level.iter().map(|(cell, _)| cell.model.clone()));
+        let costs_less = level.iter().all(|(_, cost)| best_cost < *cost);
+        return Advice::SamePassRate {
+            models,
+            cheapest: costs_less.then(|| best.model.clone()),
+        };
+    }
+    let shared_limit = paired::CHANCE_LIMIT / others.len() as f64;
+    let pairs: Vec<paired::Paired> = others
+        .iter()
+        .map(|other| paired::compare(of_kind, &other.model, &best.model))
+        .collect();
+    let told_apart = pairs.iter().all(|pair| {
+        pair.only_model > pair.only_base && pair.chance.is_some_and(|c| c < shared_limit)
+    });
+    if told_apart {
         return Advice::BestCostsLeast {
             best: best.model.clone(),
         };
     }
-    cheapest_that_kept_up(of_kind, best, &cheaper)
+    let allowed_drop = switch::DEFAULT_MAX_DROP_POINTS / 100.0;
+    let kept_up = pairs
+        .iter()
+        .all(|pair| switch::check(pair, allowed_drop).verdict == Verdict::NotWorse);
+    if kept_up {
+        Advice::CostsLeastAndKeptUp {
+            model: best.model.clone(),
+        }
+    } else {
+        Advice::CannotTellBest
+    }
 }
 
 /// The cell with the highest pass rate; the cheaper, then the first by name, when level.
@@ -500,7 +580,7 @@ mod tests {
         );
         assert_eq!(
             large.advice.in_words(),
-            "claude did best, and no cheaper model kept up."
+            "No cheaper model kept up with claude."
         );
     }
 
@@ -526,21 +606,49 @@ mod tests {
         );
         assert_eq!(
             advice(&short).in_words(),
-            "Too few tasks to say whether flint can replace claude."
+            "This run cannot yet say whether flint can replace claude."
         );
-        // The best model is the cheaper one: nothing to weigh. Level models count the same
-        // way: of two with the same rate, the cheaper is the best.
+        // The best model is the cheaper one, and six flips one way tell it apart.
         let cheap_and_best = tasks(0, 6, &[("claude", false, 4.0), ("flint", true, 1.0)]);
         assert_eq!(
             advice(&cheap_and_best).in_words(),
             "flint did best and costs least."
         );
+    }
+
+    #[test]
+    fn did_best_is_said_only_when_the_counts_tell_the_best_apart() {
+        // flint passes 3 of 5 and claude 2 of 5; they differ on one task.
+        let mut close_call = tasks(0, 5, &[("claude", true, 4.0), ("flint", true, 1.0)]);
+        fail_first(&mut close_call, "claude", 3);
+        fail_first(&mut close_call, "flint", 2);
+        assert_eq!(advice(&close_call), Advice::CannotTellBest);
+        assert_eq!(
+            advice(&close_call).in_words(),
+            "Too few tasks to say which is better."
+        );
+        // Level rates are said as level, never as "did best".
         let level = tasks(0, 6, &[("claude", true, 4.0), ("flint", true, 1.0)]);
         assert_eq!(
-            advice(&level),
-            Advice::BestCostsLeast {
-                best: "flint".into()
-            }
+            advice(&level).in_words(),
+            "flint and claude passed the same share. flint costs less."
+        );
+        let same_cost = tasks(0, 6, &[("claude", true, 1.0), ("flint", true, 1.0)]);
+        assert_eq!(
+            advice(&same_cost).in_words(),
+            "claude and flint passed the same share and cost the same."
+        );
+        let both_failed = tasks(0, 6, &[("claude", false, 4.0), ("flint", false, 1.0)]);
+        assert_eq!(
+            advice(&both_failed).in_words(),
+            "flint and claude passed the same share. flint costs less."
+        );
+        // One task apart in 60: not told apart, but the cheapest is shown to keep up.
+        let mut kept_up = tasks(0, 60, &[("claude", true, 4.0), ("flint", true, 1.0)]);
+        fail_first(&mut kept_up, "claude", 1);
+        assert_eq!(
+            advice(&kept_up).in_words(),
+            "flint costs least, and the run shows it is at most 10 percentage points below any other model."
         );
     }
 

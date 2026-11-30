@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod git;
 pub mod harvest;
 pub mod harvest_commits;
+pub mod headings;
 pub mod llm;
 pub mod remote;
 pub mod report;

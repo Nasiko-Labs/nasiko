@@ -1407,7 +1407,7 @@ pub enum EvalLocalCommands {
         #[arg(long, default_value = "text")]
         format: String,
     },
-    /// Check a model switch against a run: exits 0 if not worse, 2 if worse, 3 if too few tasks
+    /// Check a model switch against a run: exits 0 if not worse, 4 if worse, 3 if it cannot tell
     CheckSwitch {
         run: String,
         /// The model to switch to (a model of the run)

@@ -24,7 +24,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::diff::{self, FileDiff, LineKind, TestPathRules};
-use crate::report::{Rate, rate_of};
+use crate::report::{Rate, counted, rate_of};
 use crate::scope::BUILD_FILES;
 use crate::selfcheck::{self, RunEnd, SelfCheck};
 use crate::sight::{Seen, Sight};
@@ -299,8 +299,8 @@ impl FixFiles {
 
     pub fn sentence(&self) -> String {
         let mut sentence = format!(
-            "The real fix changed {} file(s); it changed {} of them",
-            self.total(),
+            "The real fix changed {}; it changed {} of them",
+            counted(self.total() as u32, "file"),
             self.changed.len()
         );
         if !self.looked_not_changed.is_empty() {
@@ -324,7 +324,7 @@ impl FixFiles {
         }
         if !self.never_looked.is_empty() {
             sentence.push_str(&format!(
-                "; its session shows no look at {}",
+                "; its log shows no look at {}",
                 named(&self.never_looked)
             ));
         }
@@ -422,15 +422,18 @@ impl SharedItems {
                 "Changed no shared item (no `pub` declaration changed in its Rust files).".into()
             }
             (all, 0) => format!(
-                "Changed {all} shared item(s) ({}); its session shows no search for the name of any.",
+                "Changed {} ({}); its log shows no search for the name of any.",
+                counted(all as u32, "shared item"),
                 named(&not_searched)
             ),
             (all, found) if found == all => format!(
-                "Changed {all} shared item(s) ({}) and searched for the name of each.",
+                "Changed {} ({}) and searched for the name of each.",
+                counted(all as u32, "shared item"),
                 named(&searched)
             ),
             (all, found) => format!(
-                "Changed {all} shared item(s) and searched for the name of {found}; not of {}.",
+                "Changed {} and searched for the name of {found}; not of {}.",
+                counted(all as u32, "shared item"),
                 named(&not_searched)
             ),
         }
@@ -532,8 +535,9 @@ pub struct Breadth {
 impl Breadth {
     pub fn sentence(&self) -> String {
         let counts = format!(
-            "Opened {} file(s) and edited {}",
-            self.files_looked_at, self.files_edited
+            "Opened {} and edited {}",
+            counted(self.files_looked_at, "file"),
+            self.files_edited
         );
         match self.share_before_first_edit {
             Some(share) => format!(
@@ -605,7 +609,7 @@ impl FirstRun {
             (true, Some(RunEnd::ShowedFailure)) => format!("{ran}, and that run showed a failure."),
             (true, Some(RunEnd::NoFailureSeen)) => format!("{ran}; that run showed no failure."),
             (true, Some(RunEnd::CutOff)) => format!("{ran}; that run was cut off before it finished."),
-            (true, _) => format!("{ran}; the session does not show how that run ended."),
+            (true, _) => format!("{ran}; its log does not show how that run ended."),
         }
     }
 }
@@ -742,29 +746,35 @@ impl Rework {
 
     /// The lines written and kept, as the middle of a sentence.
     pub fn in_words(&self) -> String {
+        let written = counted(self.lines_written, "line");
         if self.kept_nothing() {
-            format!("{} line(s) written and none kept", self.lines_written)
+            format!("{written} written and none kept")
         } else {
-            format!(
-                "{} line(s) written to end with a {}-line change",
-                self.lines_written, self.lines_kept
-            )
+            format!("{written} written and {} kept", self.lines_kept)
         }
     }
 
+    /// What it wrote against what it kept. Fewer lines written than kept is no feat: part of
+    /// the change came another way, which the log does not count, so it says that.
     pub fn sentence(&self) -> String {
+        let written = counted(self.lines_written, "line");
         let mut sentence = if self.kept_nothing() {
-            format!("Wrote {} line(s) and kept none of them", self.lines_written)
+            format!("Wrote {written} and kept none of them")
+        } else if self.lines_written < self.lines_kept {
+            format!(
+                "Its log shows {written} written, fewer than the {} in its final change: some came another way, such as a shell command",
+                self.lines_kept
+            )
         } else {
             format!(
-                "Wrote {} line(s) to end with a {}-line change",
-                self.lines_written, self.lines_kept
+                "Wrote {written} and kept {} in its final change",
+                self.lines_kept
             )
         };
         if self.whole_file_rewrites > 0 {
             sentence.push_str(&format!(
-                " ({} whole-file rewrite(s) counted in full)",
-                self.whole_file_rewrites
+                " ({} counted in full)",
+                counted(self.whole_file_rewrites, "whole-file rewrite")
             ));
         }
         if !self.abandoned_files.is_empty() {
@@ -896,14 +906,19 @@ impl BlindEdits {
     pub fn sentence(&self) -> String {
         let all = self.existing_files_edited;
         match (all, self.without_looking.len(), self.cannot_tell.len()) {
-            (0, _, _) => "Edited no file known to have been there before its session.".into(),
-            (_, 0, 0) => format!("Looked at each of the {all} existing file(s) it edited first."),
+            (0, _, _) => "Edited no file known to have been there before it started.".into(),
+            (_, 0, 0) => format!(
+                "Looked at each of the {} it edited first.",
+                counted(all, "existing file")
+            ),
             (_, 0, _) => format!(
-                "Edited {all} existing file(s); whether it looked at {} first cannot be told.",
+                "Edited {}; whether it looked at {} first cannot be told.",
+                counted(all, "existing file"),
                 named(&self.cannot_tell)
             ),
             (_, blind, _) => format!(
-                "Edited {all} existing file(s), {blind} of them with no look shown first ({}).",
+                "Edited {}, {blind} of them with no look shown first ({}).",
+                counted(all, "existing file"),
                 named(&self.without_looking)
             ),
         }
@@ -1156,7 +1171,7 @@ pub(crate) mod tests {
         assert_eq!(never.looked_at_all(), Some(false));
         assert_eq!(
             never.sentence(),
-            "The real fix changed 2 file(s); it changed 1 of them; its session shows no look at src/uri/path.rs."
+            "The real fix changed 2 files; it changed 1 of them; its log shows no look at src/uri/path.rs."
         );
         let looked = places(vec![read(LIB_RS), read(PATH_RS), edit_lib()]);
         assert_eq!(looked.looked_not_changed, vec!["src/uri/path.rs"]);
@@ -1164,7 +1179,7 @@ pub(crate) mod tests {
         assert_eq!(looked.looked_at_all(), Some(true));
         assert_eq!(
             looked.sentence(),
-            "The real fix changed 2 file(s); it changed 1 of them, looked at 1 more without changing src/uri/path.rs."
+            "The real fix changed 2 files; it changed 1 of them, looked at 1 more without changing src/uri/path.rs."
         );
         let undone = places(vec![edit(PATH_RS, "fn b() {}", "fn b() { 2 }")]);
         assert_eq!(undone.looked_not_changed, vec!["src/uri/path.rs"]);
@@ -1172,7 +1187,7 @@ pub(crate) mod tests {
         assert_eq!(both.changed.len(), 2);
         assert_eq!(
             both.sentence(),
-            "The real fix changed 2 file(s); it changed 2 of them."
+            "The real fix changed 2 files; it changed 2 of them."
         );
     }
 
@@ -1186,7 +1201,7 @@ pub(crate) mod tests {
         assert_eq!(listed.total(), 2);
         assert_eq!(
             listed.sentence(),
-            "The real fix changed 2 file(s); it changed 1 of them, looked at 1 more without changing src/uri/path.rs (1 of them never opened: only listed by a search or named in a command)."
+            "The real fix changed 2 files; it changed 1 of them, looked at 1 more without changing src/uri/path.rs (1 of them never opened: only listed by a search or named in a command)."
         );
     }
 
@@ -1205,7 +1220,7 @@ pub(crate) mod tests {
         let files = places(vec![shell("cat src/uri/*.rs")]);
         assert_eq!(
             files.sentence(),
-            "The real fix changed 2 file(s); it changed 1 of them; whether it saw src/uri/path.rs cannot be told."
+            "The real fix changed 2 files; it changed 1 of them; whether it saw src/uri/path.rs cannot be told."
         );
         // Commands that name the file only to change or remove it are not a look.
         for command in [
@@ -1271,12 +1286,12 @@ pub(crate) mod tests {
         );
         assert_eq!(
             searched_one.sentence(),
-            "Changed 3 shared item(s) and searched for the name of 1; not of port, host."
+            "Changed 3 shared items and searched for the name of 1; not of port, host."
         );
         let none = shared(vec![read(LIB_RS)], &model);
         assert_eq!(
             none.sentence(),
-            "Changed 3 shared item(s) (parse, port, host); its session shows no search for the name of any."
+            "Changed 3 shared items (parse, port, host); its log shows no search for the name of any."
         );
         let all = shared(
             vec![
@@ -1289,7 +1304,7 @@ pub(crate) mod tests {
         assert!(all.searched_for_all());
         assert_eq!(
             all.sentence(),
-            "Changed 3 shared item(s) (parse, port, host) and searched for the name of each."
+            "Changed 3 shared items (parse, port, host) and searched for the name of each."
         );
         let untouched = shared(vec![], &lib_only());
         assert_eq!(
@@ -1427,7 +1442,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             wide.sentence(),
-            "Opened 3 file(s) and edited 2; 83% of its looking came before its first edit."
+            "Opened 3 files and edited 2; 83% of its looking came before its first edit."
         );
         let no_edit = measured(
             vec![read(LIB_RS), shell("sed -i s/1/2/ src/lib.rs")],
@@ -1436,7 +1451,7 @@ pub(crate) mod tests {
         .breadth;
         assert_eq!(no_edit.looks_before_first_edit, 1, "sed -i is not looking");
         assert_eq!(no_edit.share_before_first_edit, None);
-        assert_eq!(no_edit.sentence(), "Opened 1 file(s) and edited 0.");
+        assert_eq!(no_edit.sentence(), "Opened 1 file and edited 0.");
     }
 
     fn first_run_of(calls: Vec<Value>) -> Option<FirstRun> {
@@ -1492,7 +1507,7 @@ pub(crate) mod tests {
         assert_eq!(filtered.outcome, Some(RunEnd::NotShown));
         assert_eq!(
             filtered.sentence(),
-            "Ran the build or tests before changing existing code; the session does not show how that run ended."
+            "Ran the build or tests before changing existing code; its log does not show how that run ended."
         );
         let not_found = run_then_fix("pytest -x", 127, "bash: pytest: command not found");
         assert!(!not_found.ran_before_first_change);
@@ -1672,7 +1687,7 @@ pub(crate) mod tests {
         assert_eq!(redone.whole_file_rewrites, 0);
         assert_eq!(
             redone.sentence(),
-            "Wrote 7 line(s) to end with a 3-line change; edited src/scratch.rs that is not in its final patch."
+            "Wrote 7 lines and kept 3 in its final change; edited src/scratch.rs that is not in its final patch."
         );
         let without_raw = rework_of(steps, &graded, None);
         assert_eq!(without_raw.abandoned_files, vec!["src/scratch.rs"]);
@@ -1711,7 +1726,7 @@ pub(crate) mod tests {
         assert!(reverted.kept_nothing() && reverted.is_heavy());
         assert_eq!(
             reverted.sentence(),
-            "Wrote 303 line(s) and kept none of them; edited src/lib.rs that is not in its final patch."
+            "Wrote 303 lines and kept none of them; edited src/lib.rs that is not in its final patch."
         );
         let method = Method {
             rework: Some(reverted),
@@ -1731,7 +1746,7 @@ pub(crate) mod tests {
         assert!(!once.is_heavy());
         assert_eq!(
             once.sentence(),
-            "Wrote 1 line(s) to end with a 1-line change."
+            "Wrote 1 line and kept 1 in its final change."
         );
         let rewrite = vec![write(LIB_RS, "fn a() { 1; }\nfn z() {}\n", true)];
         let rewritten = rework_of(rewrite, &graded, Some(&graded));
@@ -1742,7 +1757,7 @@ pub(crate) mod tests {
         assert!(
             rewritten
                 .sentence()
-                .contains("1 whole-file rewrite(s) counted in full")
+                .contains("1 whole-file rewrite counted in full")
         );
         let by_shell = measured(vec![shell("sed -i s/1/2/ src/lib.rs")], &graded);
         assert_eq!(by_shell.rework, None);
@@ -1793,13 +1808,13 @@ pub(crate) mod tests {
         assert_eq!(blind.looked_at_each_first(), Some(false));
         assert_eq!(
             blind.sentence(),
-            "Edited 2 existing file(s), 1 of them with no look shown first (src/uri/path.rs)."
+            "Edited 2 existing files, 1 of them with no look shown first (src/uri/path.rs)."
         );
         let own_files = vec![write("/testbed/src/new.rs", "fn new() {}\n", false)];
         let own_files = measured(own_files, &model).blind_edits.expect("edits");
         assert_eq!(
             own_files.sentence(),
-            "Edited no file known to have been there before its session."
+            "Edited no file known to have been there before it started."
         );
         assert_eq!(measured(vec![read(LIB_RS)], &model).blind_edits, None);
     }
@@ -1819,7 +1834,7 @@ pub(crate) mod tests {
         assert_eq!(listed.looked_at_each_first(), Some(true));
         assert_eq!(
             listed.sentence(),
-            "Looked at each of the 1 existing file(s) it edited first."
+            "Looked at each of the 1 existing file it edited first."
         );
         let restored = before_edit(shell("git checkout src/uri/path.rs"));
         assert_eq!(restored.without_looking, vec!["src/uri/path.rs"]);
@@ -1830,7 +1845,7 @@ pub(crate) mod tests {
             assert_eq!(unclear.looked_at_each_first(), None, "{command}");
             assert_eq!(
                 unclear.sentence(),
-                "Edited 1 existing file(s); whether it looked at src/uri/path.rs first cannot be told."
+                "Edited 1 existing file; whether it looked at src/uri/path.rs first cannot be told."
             );
         }
     }
@@ -1871,13 +1886,13 @@ pub(crate) mod tests {
         assert_eq!(
             a_careful_attempt().sentences(Some(&check)),
             vec![
-                "The real fix changed 2 file(s); it changed 1 of them, looked at 1 more without changing src/uri/path.rs.",
+                "The real fix changed 2 files; it changed 1 of them, looked at 1 more without changing src/uri/path.rs.",
                 "Changed no shared item (no `pub` declaration changed in its Rust files).",
-                "Opened 2 file(s) and edited 1; 100% of its looking came before its first edit.",
+                "Opened 2 files and edited 1; 100% of its looking came before its first edit.",
                 "Ran the build or tests before changing existing code, and that run showed a failure.",
-                "Wrote 1 line(s) to end with a 1-line change.",
+                "Wrote 1 line and kept 1 in its final change.",
                 "Ran the build or tests after its last edit.",
-                "Looked at each of the 1 existing file(s) it edited first.",
+                "Looked at each of the 1 existing file it edited first.",
             ]
         );
     }
@@ -1898,10 +1913,7 @@ pub(crate) mod tests {
         assert_eq!(method.first_run, None);
         assert_eq!(method.rework, None);
         assert_eq!(method.blind_edits, None);
-        assert_eq!(
-            method.sentences(None),
-            vec!["Opened 0 file(s) and edited 0."]
-        );
+        assert_eq!(method.sentences(None), vec!["Opened 0 files and edited 0."]);
     }
 
     #[test]

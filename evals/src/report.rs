@@ -108,6 +108,34 @@ pub fn first_attempt_results(records: &[AttemptRecord], model: &str) -> BTreeMap
         .collect()
 }
 
+/// Whether the model's work in an attempt was graded at all. It was not when the sandbox or
+/// the agent program failed first ([`FailureClass::InfraError`], [`FailureClass::AgentCrashed`]):
+/// such an attempt counts as not resolved in the rates, but it says nothing about the model.
+pub fn was_graded(record: &AttemptRecord) -> bool {
+    !matches!(
+        record.grade.failure,
+        Some(FailureClass::InfraError | FailureClass::AgentCrashed)
+    )
+}
+
+/// [`first_attempt_results`] with `None` for a task whose first attempt was not graded
+/// ([`was_graded`]). A comparison of two models leaves such a task out instead of reading it
+/// as a failure on both sides.
+pub fn first_attempt_outcomes(
+    records: &[AttemptRecord],
+    model: &str,
+) -> BTreeMap<String, Option<bool>> {
+    first_attempts(records, model)
+        .into_iter()
+        .map(|r| {
+            (
+                r.instance_id.clone(),
+                was_graded(r).then_some(r.grade.resolved),
+            )
+        })
+        .collect()
+}
+
 fn summarise_model(
     records: &[AttemptRecord],
     model: &str,
@@ -125,7 +153,11 @@ fn summarise_model(
         .collect();
     let mut by_level: BTreeMap<String, Vec<bool>> = BTreeMap::new();
     for r in &firsts {
-        let key = r.difficulty.map(level).unwrap_or("unknown").to_string();
+        let key = r
+            .difficulty
+            .map(level)
+            .unwrap_or(NO_EFFORT_ESTIMATE)
+            .to_string();
         by_level.entry(key).or_default().push(r.grade.resolved);
     }
     let mut failures = BTreeMap::new();
@@ -185,6 +217,56 @@ pub fn infra_failed_first_attempts(records: &[AttemptRecord]) -> BTreeMap<String
         .map(|model| (model.to_string(), failed_tasks(model)))
         .filter(|(_, tasks)| !tasks.is_empty())
         .collect()
+}
+
+/// Per model, the tasks whose first attempt was not graded ([`was_graded`]): the sandbox or the
+/// agent program failed. Models without such a task have no entry.
+pub fn ungraded_first_attempts(records: &[AttemptRecord]) -> BTreeMap<String, Vec<String>> {
+    let mut models: Vec<&str> = records.iter().map(|r| r.model.as_str()).collect();
+    models.sort();
+    models.dedup();
+    models
+        .into_iter()
+        .map(|model| {
+            let tasks: Vec<String> = first_attempts(records, model)
+                .into_iter()
+                .filter(|r| !was_graded(r))
+                .map(|r| r.instance_id.clone())
+                .collect();
+            (model.to_string(), tasks)
+        })
+        .filter(|(_, tasks)| !tasks.is_empty())
+        .collect()
+}
+
+/// Every grader code, in the grader's order.
+const FAILURE_CLASSES: [FailureClass; 8] = [
+    FailureClass::InfraError,
+    FailureClass::AgentCrashed,
+    FailureClass::NoPatch,
+    FailureClass::Budget,
+    FailureClass::PatchFailed,
+    FailureClass::BuildFailed,
+    FailureClass::Regression,
+    FailureClass::TestsFailed,
+];
+
+/// A grader code ([`failure_name`]) in everyday words, for a person: "tests_failed" is "tests
+/// failed". `None` for a name the grader does not use.
+pub fn failure_in_words(name: &str) -> Option<&'static str> {
+    let class = FAILURE_CLASSES
+        .into_iter()
+        .find(|class| failure_name(*class) == name)?;
+    Some(match class {
+        FailureClass::InfraError => "sandbox failed",
+        FailureClass::AgentCrashed => "agent program crashed",
+        FailureClass::NoPatch => "no change handed in",
+        FailureClass::Budget => "ran out of budget",
+        FailureClass::PatchFailed => "change did not apply",
+        FailureClass::BuildFailed => "did not build",
+        FailureClass::Regression => "broke tests that passed before",
+        FailureClass::TestsFailed => "tests failed",
+    })
 }
 
 /// The grader's code for a failure, as the report and its JSON spell it.
@@ -308,6 +390,9 @@ fn headline_for(
     )
 }
 
+/// The key of [`ModelSummary::by_level`] for tasks nobody estimated the effort of.
+pub const NO_EFFORT_ESTIMATE: &str = "unknown";
+
 /// "1 attempt", "3 attempts".
 pub fn counted(count: u32, noun: &str) -> String {
     match count {
@@ -319,6 +404,22 @@ pub fn counted(count: u32, noun: &str) -> String {
 /// Below this many tasks a headline says the sample is small. At 30 tasks and a rate near one
 /// half, the 95% range still reaches about 17 points either side.
 pub const SMALL_SAMPLE_TASKS: u32 = 30;
+
+/// Below this many tasks a headline gives no range: one task passed reads "very likely 21% or
+/// more", which says nothing a reader can use. It says the tasks are too few instead. The
+/// model table keeps the range.
+pub const TOO_FEW_FOR_A_RANGE: u32 = 5;
+
+/// "2.00", "0.034": an amount in US dollars, with two decimals, or two significant digits
+/// when it is below ten cents, so a small cost never reads as "0.00".
+pub fn money(usd: f64) -> String {
+    let decimals = if usd.abs() >= 0.1 || usd == 0.0 {
+        2
+    } else {
+        (1 - usd.abs().log10().floor() as i32).clamp(2, 6) as usize
+    };
+    format!("{usd:.decimals$}")
+}
 
 /// How many of a rate's `n` were hits. A [`Rate`] keeps the share, not the count.
 pub fn hits(rate: &Rate) -> u32 {
@@ -345,73 +446,159 @@ pub fn likely_range(rate: &Rate) -> String {
 }
 
 /// "(60%, very likely between 31% and 83%)": a share's size and range, to follow its count.
+/// Below [`TOO_FEW_FOR_A_RANGE`] tasks only the size: "(100%)".
 fn size_and_range(rate: &Rate) -> String {
+    if rate.n < TOO_FEW_FOR_A_RANGE {
+        return format!("({})", percent(rate.value));
+    }
     format!("({}, {})", percent(rate.value), likely_range(rate))
 }
 
+/// What one model's plain headline is written from.
+pub struct HeadlineFacts<'a> {
+    pub summary: &'a ModelSummary,
+    /// The share of tasks solved on every try, from [`crate::consistency`]; `None` when no
+    /// task was tried more than once.
+    pub every_time: Option<&'a Rate>,
+    /// Tasks whose first try was not graded ([`was_graded`]). They count as failed in the rate.
+    pub not_graded: u32,
+}
+
 /// The headline of one model in plain words, for a run that may have several attempts per
-/// task. It leads with the first-try rate, its count and its range. When tasks were tried
-/// more than once (`every_time`, from [`crate::consistency`]), the share solved on every try
-/// stands beside it, so a model that passed one try of two never reads as 100%.
+/// task. It leads with the first-try rate, its count and its range (no range below
+/// [`TOO_FEW_FOR_A_RANGE`] tasks). When tasks were tried more than once, the share solved on
+/// every try stands beside it, so a model that passed one try of two never reads as 100%. Tasks whose first try was not graded are said in the same
+/// breath; when none was graded, no rate and no range is given.
 ///
 /// [`headline`] keeps its one-line form for the server's report.
-pub fn first_try_headline(m: &ModelSummary, every_time: Option<&Rate>) -> String {
-    let first = &m.resolved;
+pub fn first_try_headline(facts: &HeadlineFacts) -> String {
+    let (m, first) = (facts.summary, &facts.summary.resolved);
     if first.n == 0 {
         return format!("{} has no graded task.", m.model);
     }
-    let (passed, tasks) = (hits(first), counted(first.n, "task"));
-    match every_time.filter(|rate| rate.n > 0) {
+    let tasks = counted(first.n, "task");
+    if facts.not_graded >= first.n {
+        return format!(
+            "None of {}'s {tasks} was graded. The sandbox or the agent program failed on every first try.",
+            m.model
+        );
+    }
+    let rate = match facts.every_time.filter(|rate| rate.n > 0) {
         None => format!(
-            "{} passed {passed} of {tasks} {}.",
+            "{} passed {} of {tasks} {}.",
             m.model,
+            hits(first),
             size_and_range(first)
         ),
         Some(every) => format!(
-            "{} passed {passed} of {tasks} on its first try {}. It passed {} of {} on every try {}.",
+            "{} passed {} of {tasks} on its first try {}. It passed every try on {} of the {} it tried more than once {}.",
             m.model,
+            hits(first),
             size_and_range(first),
             hits(every),
-            every.n,
+            counted(every.n, "task"),
             size_and_range(every)
+        ),
+    };
+    match facts.not_graded {
+        0 => rate,
+        lost => format!(
+            "{rate} The sandbox or the agent program failed on the first try of {lost} of them. Those count as failed."
         ),
     }
 }
 
-/// One short line when the sample is small, so nobody reads the single number alone.
+/// One short line when the sample is small, so nobody reads the single number alone. Below
+/// [`TOO_FEW_FOR_A_RANGE`] tasks the headline has no range, and this line says why.
 pub fn small_sample_note(tasks: u32) -> Option<String> {
-    (tasks > 0 && tasks < SMALL_SAMPLE_TASKS).then(|| match tasks {
-        1 => "One task is too few to be sure.".to_string(),
-        _ => format!("{tasks} tasks are too few to be sure."),
-    })
+    match tasks {
+        0 => None,
+        1 => Some("One task is too few to know its real pass rate.".to_string()),
+        _ if tasks < TOO_FEW_FOR_A_RANGE => Some(format!(
+            "{tasks} tasks are too few to know its real pass rate."
+        )),
+        _ if tasks < SMALL_SAMPLE_TASKS => Some(format!(
+            "With only {tasks} tasks, treat this number as rough."
+        )),
+        _ => None,
+    }
+}
+
+/// What a model is set against in its headline.
+pub struct Baseline<'a> {
+    /// The run's control model, when it has one.
+    pub control: Option<&'a str>,
+    /// Whether the tasks have original sessions to compare cost with (a commit-history dataset
+    /// has none).
+    pub has_sessions: bool,
+    /// Whether any task was tried more than once. The saving counts first tries only, while
+    /// the cost columns count every try, so the sentence then says so.
+    pub repeated: bool,
+    /// The control's cost per pass, over every try; `None` without a control or a pass.
+    pub control_cost_per_pass: Option<f64>,
 }
 
 /// How a model did next to the control, in short sentences: how many of the control's solved
-/// tasks it also passed, and what it cost. Empty for the control itself and when there is
-/// nothing to compare with. Without a control the cost is set against the original sessions,
-/// unless the tasks have none (`has_sessions` is false for a commit-history dataset).
-pub fn next_to_control(m: &ModelSummary, control: Option<&str>, has_sessions: bool) -> String {
+/// tasks it also passed, what it cost in total, and what each pass cost next to the
+/// control's. A total "about the same" can hide a pass that cost twice as much, so both are
+/// said. Empty for the control itself and when there is nothing to compare with. Without a
+/// control the cost is set against the original sessions, unless the tasks have none.
+pub fn next_to_control(m: &ModelSummary, baseline: &Baseline) -> String {
     let mut sentences = Vec::new();
-    if let (Some(control), Some(matched)) = (control, m.match_rate) {
+    if let (Some(control), Some(matched)) = (baseline.control, m.match_rate) {
         sentences.push(format!(
             "It passed {} of the {} that {control} passed.",
             hits(&matched),
             counted(matched.n, "task")
         ));
     }
-    let (saving, than) = match control {
+    let (saving, than) = match baseline.control {
         Some(control) => (m.saving_vs_control, control),
-        None if has_sessions => (m.saving_vs_original, "the original sessions"),
+        None if baseline.has_sessions => (m.saving_vs_original, "the original sessions"),
         None => (None, ""),
+    };
+    let it = if baseline.repeated {
+        "On first tries, it"
+    } else {
+        "It"
     };
     match saving {
         // Less than half a point either way prints as 0%: say what that means.
-        Some(s) if s.abs() < 0.005 => sentences.push(format!("It cost about the same as {than}.")),
-        Some(s) if s >= 0.0 => sentences.push(format!("It cost {} less than {than}.", percent(s))),
-        Some(s) => sentences.push(format!("It cost {} more than {than}.", percent(-s))),
+        Some(s) if s.abs() < 0.005 => {
+            sentences.push(format!("{it} cost about the same as {than} in total."))
+        }
+        Some(s) if s >= 0.0 => sentences.push(format!(
+            "{it} cost {} less than {than} in total.",
+            percent(s)
+        )),
+        Some(s) => sentences.push(format!(
+            "{it} cost {} more than {than} in total.",
+            percent(-s)
+        )),
         None => {}
     }
+    sentences.extend(cost_per_pass_next_to_control(m, baseline));
     sentences.join(" ")
+}
+
+/// "Over all its tries, each pass cost more: US$2.00, against US$1.00 for claude."; `None`
+/// without a control, when either has no pass, or when the two read the same.
+fn cost_per_pass_next_to_control(m: &ModelSummary, baseline: &Baseline) -> Option<String> {
+    let control = baseline.control?;
+    let (own, theirs) = (m.cost_per_resolved?, baseline.control_cost_per_pass?);
+    let (own_text, theirs_text) = (money(own), money(theirs));
+    if own_text == theirs_text {
+        return None;
+    }
+    let more_or_less = if own > theirs { "more" } else { "less" };
+    let each = if baseline.repeated {
+        "Over all its tries, each pass"
+    } else {
+        "Each pass"
+    };
+    Some(format!(
+        "{each} cost {more_or_less}: US${own_text}, against US${theirs_text} for {control}."
+    ))
 }
 
 /// Attempt records for this crate's tests.
@@ -528,8 +715,12 @@ mod tests {
         let flint = &summarise(&records, "none")[0];
         let steady = crate::consistency::per_model(&records);
         assert_eq!(
-            first_try_headline(flint, Some(&steady[0].every_time)),
-            "flint passed 1 of 1 task on its first try (100%, very likely 21% or more). It passed 0 of 1 on every try (0%, very likely 79% or less)."
+            first_try_headline(&HeadlineFacts {
+                summary: flint,
+                every_time: Some(&steady[0].every_time),
+                not_graded: 0,
+            }),
+            "flint passed 1 of 1 task on its first try (100%). It passed every try on 0 of the 1 task it tried more than once (0%)."
         );
         // One try per task: nothing to set beside the first-try rate.
         let once = [
@@ -539,12 +730,24 @@ mod tests {
         ];
         let flint = &summarise(&once, "none")[0];
         assert_eq!(
-            first_try_headline(flint, None),
-            "flint passed 2 of 3 tasks (67%, very likely between 21% and 94%)."
+            first_try_headline(&HeadlineFacts {
+                summary: flint,
+                every_time: None,
+                not_graded: 0,
+            }),
+            "flint passed 2 of 3 tasks (67%)."
         );
         assert_eq!(
             small_sample_note(3).as_deref(),
-            Some("3 tasks are too few to be sure.")
+            Some("3 tasks are too few to know its real pass rate.")
+        );
+        assert_eq!(
+            small_sample_note(1).as_deref(),
+            Some("One task is too few to know its real pass rate.")
+        );
+        assert_eq!(
+            small_sample_note(TOO_FEW_FOR_A_RANGE).as_deref(),
+            Some("With only 5 tasks, treat this number as rough.")
         );
         assert_eq!(small_sample_note(SMALL_SAMPLE_TASKS), None);
         assert_eq!(
@@ -554,6 +757,67 @@ mod tests {
         );
         assert_eq!(counted(1, "attempt"), "1 attempt");
         assert_eq!(counted(2, "attempt"), "2 attempts");
+    }
+
+    #[test]
+    fn a_headline_on_fewer_than_five_tasks_gives_no_range_and_five_get_one() {
+        let one = [rec("a", "flint", true, 1.0)];
+        let flint = &summarise(&one, "none")[0];
+        let facts = HeadlineFacts {
+            summary: flint,
+            every_time: None,
+            not_graded: 0,
+        };
+        // "very likely 21% or more" on one task says nothing a reader can use.
+        assert_eq!(
+            first_try_headline(&facts),
+            "flint passed 1 of 1 task (100%)."
+        );
+        let five: Vec<AttemptRecord> = (0..5)
+            .map(|i| rec(&format!("t{i}"), "flint", true, 1.0))
+            .collect();
+        let flint = &summarise(&five, "none")[0];
+        assert_eq!(
+            first_try_headline(&HeadlineFacts {
+                summary: flint,
+                every_time: None,
+                not_graded: 0,
+            }),
+            "flint passed 5 of 5 tasks (100%, very likely 57% or more)."
+        );
+    }
+
+    #[test]
+    fn money_has_two_decimals_and_keeps_small_amounts_readable() {
+        assert_eq!(money(1.0), "1.00");
+        assert_eq!(money(2.0), "2.00");
+        assert_eq!(money(12.345), "12.35");
+        assert_eq!(money(0.25), "0.25");
+        assert_eq!(money(0.034), "0.034");
+        assert_eq!(money(0.0034), "0.0034");
+        assert_eq!(money(0.0), "0.00");
+    }
+
+    #[test]
+    fn the_same_total_cost_still_says_when_each_pass_cost_more() {
+        // One task tried twice: both cost 1 a try. claude passed both tries, flint one.
+        let records = vec![
+            nth("a", "claude", 1, true),
+            nth("a", "claude", 2, true),
+            nth("a", "flint", 1, true),
+            nth("a", "flint", 2, false),
+        ];
+        let s = summarise(&records, "claude");
+        let baseline = Baseline {
+            control: Some("claude"),
+            has_sessions: true,
+            repeated: true,
+            control_cost_per_pass: s[0].cost_per_resolved,
+        };
+        assert_eq!(
+            next_to_control(&s[1], &baseline),
+            "It passed 1 of the 1 task that claude passed. On first tries, it cost about the same as claude in total. Over all its tries, each pass cost more: US$2.00, against US$1.00 for claude."
+        );
     }
 
     #[test]
@@ -578,14 +842,110 @@ mod tests {
             rec("c", "flint", true, 1.0),
         ];
         let s = summarise(&records, "claude");
+        let against_claude = Baseline {
+            control: Some("claude"),
+            has_sessions: true,
+            repeated: false,
+            control_cost_per_pass: s[0].cost_per_resolved,
+        };
         assert_eq!(
-            next_to_control(&s[1], Some("claude"), true),
-            "It passed 1 of the 2 tasks that claude passed. It cost 75% less than claude."
+            next_to_control(&s[1], &against_claude),
+            "It passed 1 of the 2 tasks that claude passed. It cost 75% less than claude in total. Each pass cost less: US$1.50, against US$6.00 for claude."
         );
-        assert_eq!(next_to_control(&s[0], Some("claude"), true), "");
+        assert_eq!(next_to_control(&s[0], &against_claude), "");
         // No control and no original session: nothing to compare the cost with.
         let alone = summarise(&records[3..], "");
-        assert_eq!(next_to_control(&alone[0], None, false), "");
+        let nothing = Baseline {
+            control: None,
+            has_sessions: false,
+            repeated: false,
+            control_cost_per_pass: None,
+        };
+        assert_eq!(next_to_control(&alone[0], &nothing), "");
+    }
+
+    #[test]
+    fn with_repeated_tries_the_saving_says_it_counts_first_tries_only() {
+        // One task tried twice: claude 4 + 4, flint 1 + 7. Every try costs 8 for both; the
+        // first tries alone differ.
+        let mut records = vec![rec("a", "claude", true, 4.0), rec("a", "flint", true, 1.0)];
+        records.push(AttemptRecord {
+            attempt: 2,
+            ..rec("a", "claude", true, 4.0)
+        });
+        records.push(AttemptRecord {
+            attempt: 2,
+            ..rec("a", "flint", true, 7.0)
+        });
+        let s = summarise(&records, "claude");
+        assert_eq!((s[0].cost_usd, s[1].cost_usd), (8.0, 8.0));
+        let baseline = Baseline {
+            control: Some("claude"),
+            has_sessions: true,
+            repeated: true,
+            control_cost_per_pass: s[0].cost_per_resolved,
+        };
+        // Each pass cost 4 for both over every try, so nothing is said about it.
+        assert_eq!(
+            next_to_control(&s[1], &baseline),
+            "It passed 1 of the 1 task that claude passed. On first tries, it cost 75% less than claude in total."
+        );
+    }
+
+    #[test]
+    fn a_model_with_no_graded_first_try_gets_no_rate_and_a_partial_loss_is_said_at_once() {
+        let lost: Vec<AttemptRecord> = (0..26)
+            .map(|i| infra_failed(&format!("t{i:02}"), "flint", 1))
+            .collect();
+        let flint = &summarise(&lost, "none")[0];
+        assert_eq!(
+            first_try_headline(&HeadlineFacts {
+                summary: flint,
+                every_time: None,
+                not_graded: 26,
+            }),
+            "None of flint's 26 tasks was graded. The sandbox or the agent program failed on every first try."
+        );
+        let mut some = lost[..2].to_vec();
+        some.push(rec("t99", "flint", true, 1.0));
+        let flint = &summarise(&some, "none")[0];
+        assert_eq!(
+            first_try_headline(&HeadlineFacts {
+                summary: flint,
+                every_time: None,
+                not_graded: 2,
+            }),
+            "flint passed 1 of 3 tasks (33%). The sandbox or the agent program failed on the first try of 2 of them. Those count as failed."
+        );
+    }
+
+    #[test]
+    fn an_attempt_lost_to_the_sandbox_or_a_crash_is_not_graded() {
+        let mut crashed = nth("a", "flint", 1, false);
+        crashed.grade.failure = Some(FailureClass::AgentCrashed);
+        let records = vec![
+            infra_failed("b", "flint", 1),
+            nth("b", "flint", 2, true),
+            crashed,
+            nth("c", "flint", 1, false),
+            nth("d", "flint", 1, true),
+        ];
+        assert!(!was_graded(&records[0]) && !was_graded(&records[2]));
+        assert!(was_graded(&records[3]));
+        let outcomes = first_attempt_outcomes(&records, "flint");
+        assert_eq!(
+            outcomes.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("a".to_string(), None),
+                ("b".to_string(), None),
+                ("c".to_string(), Some(false)),
+                ("d".to_string(), Some(true)),
+            ]
+        );
+        assert_eq!(ungraded_first_attempts(&records)["flint"], vec!["a", "b"]);
+        assert_eq!(failure_in_words("tests_failed"), Some("tests failed"));
+        assert_eq!(failure_in_words("infra_error"), Some("sandbox failed"));
+        assert_eq!(failure_in_words("no_such_code"), None);
     }
 
     #[test]

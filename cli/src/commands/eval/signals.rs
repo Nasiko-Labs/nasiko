@@ -17,6 +17,7 @@ use nasiko_evals::grade::FailureClass;
 use nasiko_evals::kinds::{self, TaskKinds};
 use nasiko_evals::method::{self, Evidence, Method, MethodSummary};
 use nasiko_evals::opencode;
+use nasiko_evals::report;
 use nasiko_evals::scope::{self, ScopeDiff, ScopeSummary};
 use nasiko_evals::selfcheck::{self, SelfCheck, SelfCheckSummary};
 use nasiko_evals::spec::EnvSpec;
@@ -26,6 +27,10 @@ use nasiko_evals::{FileDiff, SessionSource, TaskInstance, TestPathRules, agent, 
 use serde::Serialize;
 
 use crate::commands::eval::dataset;
+use crate::commands::eval::headings::{
+    BY_KIND_OF_TASK, CHANGED_WITHOUT_EDIT_TOOL, CHANGES_TO_EXISTING_TESTS, HOW_IT_WORKED, PER_TASK,
+    THREW_AWAY_MOST,
+};
 use crate::commands::eval::run::{AttemptFile, RunInfo};
 use crate::commands::eval::store::Store;
 
@@ -116,7 +121,7 @@ impl AttemptSignals {
                 .is_some_and(|reading| reading.claim == claims::Claim::SaysDone)
     }
 
-    /// Whether the attempt changed files although its session shows no edit-tool call.
+    /// Whether the attempt changed files although its log shows no edit-tool call.
     fn changed_files_without_edit_tools(&self) -> bool {
         self.handed_in_patch && self.self_check.as_ref().is_some_and(|c| c.edits == 0)
     }
@@ -229,7 +234,8 @@ fn kinds_gap(attempts: &[AttemptSignals], kinds: &BTreeMap<String, TaskKinds>) -
         .count();
     (without_kind > 0).then(|| {
         format!(
-            "{without_kind} task(s) are left out of \"By kind of task\": the dataset does not hold them, or their real fix names no file."
+            "{} left out of \"{BY_KIND_OF_TASK}\": the dataset does not hold them, or their real fix names no file.",
+            counted_are(without_kind as u32, "task")
         )
     })
 }
@@ -298,19 +304,23 @@ fn edit_tool_gap(attempts: &[AttemptSignals]) -> Option<String> {
         .flat_map(|check| check.other_tools.iter().map(String::as_str))
         .collect();
     let tools_seen = if other_tools.is_empty() {
-        "Their sessions called no other tool than the shell".to_string()
+        "Their logs show no tool other than the shell".to_string()
     } else {
         let names: Vec<&str> = other_tools.into_iter().collect();
-        format!("Other tools their sessions called: {}", names.join(", "))
+        format!("Other tools their logs show: {}", names.join(", "))
     };
     let verdict = if unseen.len() == with_session {
-        "That is every attempt with a session, so the session format is probably not the one this report knows: do not rely on \"How it worked\" for this run."
+        format!(
+            "That is every attempt with a log, so this report probably does not know the log format. Do not rely on \"{HOW_IT_WORKED}\" for this run."
+        )
     } else {
-        "They are counted under \"Changed files another way\", not as untested, and are left out of the figures that need the order of edits."
+        format!(
+            "They are counted under \"{CHANGED_WITHOUT_EDIT_TOOL}\", not as untested. Figures that need the order of edits leave them out."
+        )
     };
     Some(format!(
-        "{} attempt(s) changed files although their session shows no call of an edit tool this report knows ({}). {tools_seen}. {verdict}",
-        unseen.len(),
+        "{} changed files, but their log shows no edit tool this report knows ({}). {tools_seen}. {verdict}",
+        report::counted(unseen.len() as u32, "attempt"),
         trace::edit_tools().join(", "),
     ))
 }
@@ -706,52 +716,67 @@ impl<'a> Reader<'a> {
         let mut gaps = Vec::new();
         if let Some(problem) = self.dataset_problem {
             gaps.push(format!(
-                "The frozen dataset could not be read ({problem}), so no change was compared with the real fix or with the real commit's test changes, and Rust's default test paths were used."
+                "The frozen dataset could not be read ({problem}). So no change was compared with the real fix or its tests, and Rust's default test paths were used."
             ));
         }
         gaps.extend(self.shared_problems);
         let counted = [
             (
                 self.without_raw_patch,
-                "left no raw patch (the agent did not get as far as saving one) and are left out of the figures on changes to tests; where they have a graded patch, \"How much it rewrote\" counts the lines they kept from it, so a test they wrote inside a source file reads as written and not kept",
+                format!(
+                    "left no raw patch (the change as the agent handed it in), so the figures on changes to tests leave them out. Where a graded patch exists, \"{THREW_AWAY_MOST}\" counts its lines as kept, so a test written inside a source file reads as not kept."
+                ),
             ),
             (
                 self.test_edits_not_compared,
-                "changed existing tests, but your commit's own test changes could not be read for their task, so whether your commit changed the same test files is unknown: they are marked as unknown under \"Per task\" and \"Test tampering\" and are in neither count of where the test edits were",
+                format!(
+                    "changed existing tests, but your commit's own test changes could not be read. So whether your commit changed the same test files is unknown. They are marked as unknown under \"{PER_TASK}\" and \"{CHANGES_TO_EXISTING_TESTS}\", and are in neither count there."
+                ),
             ),
             (
                 self.without_graded_patch,
-                "had no graded patch on disk; their raw patch without its test files was used in its place",
+                "had no graded patch on disk. The raw patch without its test files was used instead.".to_string(),
             ),
             (
                 self.without_code_change,
-                "handed in no code change (nothing, or only test and lock files) and are left out of the scope figures",
+                "handed in no code change (nothing, or only test and lock files). The scope figures leave them out.".to_string(),
             ),
             (
                 self.without_session,
-                "left no session export and are left out of everything under \"How it worked\"",
+                format!("left no log of what the agent did, so \"{HOW_IT_WORKED}\" leaves them out."),
             ),
             (
                 self.with_unread_calls,
-                "have tool calls in their session that lack the input this report reads (a call cut off while it ran, or a search in a form this report does not know); those calls are missing from the figures under \"How it worked\"",
+                format!(
+                    "had tool calls this report cannot read: a call cut off while it ran, or a search in a form it does not know. Those calls are missing from \"{HOW_IT_WORKED}\"."
+                ),
             ),
             (
                 self.with_uncounted_replacements,
-                "made a replace-all edit whose result their session did not keep, so how many places it changed is unknown; the lines they wrote cannot be counted and they are left out of \"Guessed and redid\"",
+                format!(
+                    "made a replace-all edit, and the log did not keep its result. So the lines written are unknown, and \"{THREW_AWAY_MOST}\" leaves them out."
+                ),
             ),
         ];
         for (count, what) in counted {
             if count > 0 {
-                gaps.push(format!("{count} attempt(s) {what}."));
+                gaps.push(format!("{} {what}", report::counted(count, "attempt")));
             }
         }
         let unnamed = self.unreadable.len().saturating_sub(MAX_NAMED_GAPS);
         gaps.extend(self.unreadable.into_iter().take(MAX_NAMED_GAPS));
         if unnamed > 0 {
             gaps.push(format!(
-                "{unnamed} more attempt file(s) could not be read; the same kinds of problem as above."
+                "{} could not be read either, for the same kinds of reason.",
+                report::counted(unnamed as u32, "more attempt file")
             ));
         }
         gaps
     }
+}
+
+/// "1 task is", "3 tasks are".
+fn counted_are(count: u32, noun: &str) -> String {
+    let verb = if count == 1 { "is" } else { "are" };
+    format!("{} {verb}", report::counted(count, noun))
 }

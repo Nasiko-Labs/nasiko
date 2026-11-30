@@ -3,12 +3,17 @@
 //! A report that ends on its numbers invites more trust than a small run has earned. This
 //! module turns what is known about a run (how many tasks, where they come from, how much of
 //! it could be read) into a short list of plain limits. A limit is listed only when it is true
-//! for this run, and the list is kept to [`MOST_LIMITS`] lines so that it is read.
+//! for this run, and the list is kept to [`MOST_LIMITS`] lines so that it is read. The one limit
+//! that is always true, that a pass is not a review, is never the one left out.
 
 use crate::report::{SMALL_SAMPLE_TASKS, counted};
 
 /// Most lines in the list. The lines come in a fixed order, the facts of this run first.
 pub const MOST_LIMITS: usize = 8;
+
+/// The limit that holds for every run, so it is always listed, last.
+const A_PASS_IS_NOT_A_REVIEW: &str =
+    "A pass means the hidden tests passed. It does not mean a reviewer would accept the change.";
 
 /// What is known about a run when its report is written.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -16,8 +21,9 @@ pub struct RunFacts {
     /// Tasks with at least one attempt, and attempts in all.
     pub tasks: u32,
     pub attempts: u32,
-    /// Attempts per task the run was asked for.
-    pub attempts_per_task: u32,
+    /// The most attempts one model made at one task, as found on disk: a run asked for three
+    /// tries that was stopped after the first has 1 here.
+    pub most_tries_of_a_task: u32,
     /// The repositories the attempted tasks come from, each once. Empty when the dataset
     /// could not be read.
     pub repositories: Vec<String>,
@@ -28,32 +34,27 @@ pub struct RunFacts {
 }
 
 /// The limits that hold for this run, at most [`MOST_LIMITS`], each one or two short
-/// sentences.
+/// sentences. When there are more, the last of the others give way; that a pass is not a
+/// review is always the last line.
 pub fn of_run(facts: &RunFacts) -> Vec<String> {
-    [
+    let mut limits: Vec<String> = [
         Some(sample_size(facts)),
         Some(where_the_tasks_come_from(facts)),
         commit_history(facts),
         seen_in_training(facts),
-        unread_attempts(facts),
         single_attempts(facts),
-        Some(
-            "The how-it-worked figures are signals read from the agent's own record. They have not yet been checked against a real run's export."
-                .to_string(),
-        ),
+        sessions_unverified(facts),
         Some(
             "It says nothing about work that never became a task: work without tests, or spread over many commits."
-                .to_string(),
-        ),
-        Some(
-            "A pass means the hidden tests passed. It does not mean a reviewer would accept the change."
                 .to_string(),
         ),
     ]
     .into_iter()
     .flatten()
-    .take(MOST_LIMITS)
-    .collect()
+    .take(MOST_LIMITS - 1)
+    .collect();
+    limits.push(A_PASS_IS_NOT_A_REVIEW.to_string());
+    limits
 }
 
 fn sample_size(facts: &RunFacts) -> String {
@@ -104,19 +105,17 @@ fn seen_in_training(facts: &RunFacts) -> Option<String> {
     })
 }
 
-fn unread_attempts(facts: &RunFacts) -> Option<String> {
-    let unread = facts.attempts_without_session;
-    (unread > 0).then(|| {
-        format!(
-            "{unread} of {} left no session this report could read. How they worked is not known.",
-            counted(facts.attempts, "attempt")
-        )
-    })
+fn single_attempts(facts: &RunFacts) -> Option<String> {
+    (facts.most_tries_of_a_task <= 1)
+        .then(|| "Each task was tried once, so it cannot say whether a pass was luck. Run with `--attempts 3` to find out.".to_string())
 }
 
-fn single_attempts(facts: &RunFacts) -> Option<String> {
-    (facts.attempts_per_task <= 1)
-        .then(|| "Each task was tried once. So it cannot say whether a pass was luck.".to_string())
+/// Said only when some session was read: without one there are no such figures.
+fn sessions_unverified(facts: &RunFacts) -> Option<String> {
+    (facts.attempts_without_session < facts.attempts).then(|| {
+        "The \"How it worked\" numbers come from the agent's own log. They have not yet been verified against a real run, so treat them as hints."
+            .to_string()
+    })
 }
 
 #[cfg(test)]
@@ -127,7 +126,7 @@ mod tests {
         RunFacts {
             tasks: 10,
             attempts: 20,
-            attempts_per_task: 1,
+            most_tries_of_a_task: 1,
             repositories: vec!["hyperium/http".into()],
             commit_history_tasks: 10,
             attempts_without_session: 3,
@@ -144,13 +143,29 @@ mod tests {
                 "Every task comes from one repository (hyperium/http). Another code base can give other results.",
                 "Every task comes from commit history. Such a task has no original request and no original cost.",
                 "If the repository is public, a model may have seen the real fix in training. Compare the models with each other.",
-                "3 of 20 attempts left no session this report could read. How they worked is not known.",
-                "Each task was tried once. So it cannot say whether a pass was luck.",
-                "The how-it-worked figures are signals read from the agent's own record. They have not yet been checked against a real run's export.",
+                "Each task was tried once, so it cannot say whether a pass was luck. Run with `--attempts 3` to find out.",
+                "The \"How it worked\" numbers come from the agent's own log. They have not yet been verified against a real run, so treat them as hints.",
                 "It says nothing about work that never became a task: work without tests, or spread over many commits.",
+                // The limit that is always true is last.
+                "A pass means the hidden tests passed. It does not mean a reviewer would accept the change.",
             ]
         );
         assert_eq!(limits.len(), MOST_LIMITS);
+    }
+
+    #[test]
+    fn with_no_session_read_nothing_is_said_about_how_it_worked_figures() {
+        let unread = RunFacts {
+            attempts_without_session: 20,
+            ..a_small_run()
+        };
+        assert!(
+            !of_run(&unread)
+                .iter()
+                .any(|line| line.contains("How it worked")),
+            "{:?}",
+            of_run(&unread)
+        );
     }
 
     #[test]
@@ -158,7 +173,7 @@ mod tests {
         let limits = of_run(&RunFacts {
             tasks: 60,
             attempts: 360,
-            attempts_per_task: 3,
+            most_tries_of_a_task: 3,
             repositories: vec!["a/one".into(), "b/two".into()],
             commit_history_tasks: 0,
             attempts_without_session: 0,
@@ -168,7 +183,7 @@ mod tests {
             vec![
                 "It rests on 60 tasks and 360 attempts.",
                 "The tasks come from 2 repositories. Other code bases can still give other results.",
-                "The how-it-worked figures are signals read from the agent's own record. They have not yet been checked against a real run's export.",
+                "The \"How it worked\" numbers come from the agent's own log. They have not yet been verified against a real run, so treat them as hints.",
                 "It says nothing about work that never became a task: work without tests, or spread over many commits.",
                 "A pass means the hidden tests passed. It does not mean a reviewer would accept the change.",
             ]

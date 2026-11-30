@@ -594,16 +594,46 @@ and the session.
 **How the report is written.** Short sentences in everyday words, one idea each. A section
 opens with what the reader learns, in at most two sentences, and carries one caveat in one
 line. No table is wider than six columns. Every share carries its count and its range
-(`6 of 10, 60% (31%–83%)`). How a figure is counted, and everything it cannot show, is on
-this page and not in the report. A column this page describes and the report no longer
-prints is still in the JSON.
+(`6 of 10, 60% (31%–83%)`), and every column or row says whether it counts tasks or tries.
+The session export is called the agent's *log*, "the record of each step it took", the
+first time it is named. Money has two decimals (`2.00`; two significant digits below ten
+cents, `0.034`). Internal labels (the dataset, the prompt version, the opencode version,
+the `check-switch` command) are in a last section, "For engineers". How a figure is
+counted, and everything it cannot show, is on this page and not in the report. A column
+or row this page describes and the report no longer prints is still in the JSON.
+
+Each fact is said once. So the report keeps to these rules:
+
+* A table has one row per model, over all its tries. Where a model's passed and failed tries
+  differ on a share, one line under the table gives both, with counts ("Ran the build or
+  tests after its last edit in 1 of 1 passed tries and 0 of 1 failed ones."). It opens "a
+  difference is a lead to check, not a cause", so a habit that goes with passing in a
+  handful of tries is not read as what made them pass. The full split by passed and failed
+  is in the JSON (`resolved`, `not_resolved`).
+* "How it worked" and "By kind of task" turn the table around: one row per measure or kind,
+  one column per model, five models to a table.
+* A side count that is zero for every model is left out (files only looked at, files with no
+  look shown, kept none, never ran, the "cannot tell" counts), and so is a row of dashes. The
+  row on searching for shared items is left out when no model changed one: "changed none"
+  next to "changed none" answers a question nobody asked. The main share of each other
+  measure is always shown, even at zero.
+* A section with nothing to show says so in one line, and why: no log could be read, no
+  change could be set against your fix, no agent left a final message, no task has an effort
+  estimate. With one try per task, "Works every time" is left out; the closing section says
+  a pass may be luck and how to find out.
+* A word is explained only when the report uses it: the words of "Per task" ("changed
+  tests", "very large change"), and "kept up" under "By kind of task". The report writes
+  these words in the cell; it uses no one-letter marks.
 
 **The order of the report.** The headline and the model table; **Should you switch** (the
 tasks that flipped each way, and the switch check); **How it worked** (how each agent went
-about the task, read from its session); **What it produced** (works every time, scope
-against your fix); **By kind of task**; **Per task** with one line of sentences per attempt;
-**Why attempts failed**, grouped by cause; **Said done, but was wrong**; **Changes to tests
-that were already there**; **What this report cannot tell you**; "Not read"; the footer.
+about the task, read from its log); **Works every time**; **Scope against your fix**;
+**By kind of task**; **Per task**, with one line of sentences per attempt under the table;
+**Why attempts failed**, grouped by cause; **What the agent said at the end**; **Changes to
+tests that were already there**; **What this report cannot tell you**; "Not read"; **For
+engineers** (the dataset and its version, the prompt version, the opencode version, the
+tries per task, where costs come from, how pass rates and costs are counted, and the
+`check-switch` command with its exit statuses and `--max-drop`).
 
 In JSON, `run`, `summaries` and `attempts` are unchanged. Keys added over time: `consistency`,
 `tasks`, `sandbox_failed_first_attempts`, `signals`, and with the sections on switching:
@@ -613,10 +643,16 @@ In JSON, `run`, `summaries` and `attempts` are unchanged. Keys added over time: 
 
 The pass rate says whether the hidden tests passed. "How it worked" is for the team that is
 deciding whether to hand work to a cheaper model and wants to know whether it investigated or
-guessed. Every table there has a row for all attempts whose session was read, one for those
-that passed and one for those that failed, so a habit that goes with failure shows. They are
-signals about method, not verdicts: a correct change can come out of a session that reads
-badly, and the other way round.
+guessed. Its table has one column per model, over every try whose session was read. Its
+first row is "Tries with a log read", out of the tries made ("1 of 2"); a model with tries
+left out gets a line under the table ("flint: only 1 of its 2 tries left a log, so these
+figures leave the other out."), so the figures are not read as the model's in general. Where
+a model's passed and failed tries differ, a line under the table says how, so a habit that
+goes with failure shows. These are signals about method, not verdicts: a correct change can
+come out of a session that reads badly, and the other way round. The report says "hints, not
+verdicts", and names the two biggest traps in one line: our coding tool, opencode, tells
+every model to read a file before editing it, and a whole-file rewrite counts every line as
+written.
 
 A session records only part of what an agent did, so these sections keep three answers apart:
 the session shows it, the session shows the opposite, and *cannot tell*. An attempt that cannot
@@ -659,20 +695,20 @@ Some words are used the same way in all of them:
 
 | Section | What it tells a team | How it is computed |
 |---|---|---|
-| Passed (95% range) | How sure the number is. Ten of ten is "100%, very likely 72% or more", not "100% to 100%". See "The headline and the model table" below. | A Wilson score interval. Each task counts once, by its first attempt, in the pass rate, the comparison with the control, the split by kind and the by-effort table; three attempts on ten tasks are ten tasks, not thirty. Cost and cost per pass still cover every attempt (all attempts' cost divided by the attempts that passed), and so do the failure counts. A task whose first attempt failed on the sandbox (`infra_error`) counts as not resolved; the report names those tasks under the model table so a flaky sandbox is not read as a weak model. |
-| How it worked: where it looked | Whether the agent ever looked where your team's fix is. "No look shown" and "looked but did not change it" are different failures: the first is about finding the place, the second about what to do there. | For each file your fix changed that was already there (files your fix adds, test files and lock files are left out): the attempt's final patch changes it too; or the agent looked at it (opened it, a search listed it, or a command named it) and left it unchanged; or a command may have shown it (cannot tell); or the session shows no look at it. Files it looked at without ever opening them are counted apart, because one broad search lists many files. Per model: the attempts compared, the share of them that looked at every such file (attempts that cannot be told left out), the files it changed too and the files with no look shown. A second table gives, over all attempts of a model, how many files fall in each group. |
-| How it worked: searched for what it changed | The nearest a session comes to "checked who uses a thing before changing it". | A shared item is a `pub` function, struct, enum, trait, constant, static, type alias or field (`pub(crate)` too) in a Rust file that is not a test, whose declaration the attempt's graded patch removes or changes. The declaration is its line up to the body (`{`) or the end (`;`), white space apart, so a line that only moved, was reformatted or changed in its body is not counted; an item is counted per file. "Searched for" means that at any point of the session the agent ran a contents search whose pattern holds the item's name as a whole word and that reached beyond the file declaring it (its search tool, or `grep`, `rg`, `ag`, `ack`, `git grep` over files). Per model: the patches with Rust code (the ones read), the attempts that changed a shared item, the share of them that searched for the name of every one, and the items changed and searched for. |
-| How it worked: how widely, and when | Whether it explored before it started editing, or edited first and looked later. | Distinct files opened by name and distinct files edited, as medians per model, and the share of its looking steps (opening, listing, searching) that came before its first edit. |
-| Ran the build or tests before changing code | The nearest a session comes to "saw the problem before changing anything": whether it ran anything before changing code, and whether what it ran failed. | Whether a build or test command ran before the agent's first edit to code that was already there. Not that first change: writing or adjusting a file of its own (a reproduction), a file outside the repository, an edit under a test path, and an edit that removes nothing and adds only Rust tests (every item it adds stands behind `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[cfg(test)]`). A whole-file write over an existing file is always a change. "Showed a failure": the run was the last command of its line and the line's exit status is a failing one; or, where the status is another command's (a pipe, `;`, `||`, `&`, `$(…)`), the output the session kept holds failure text (`FAILED`, `--- FAIL`, a line starting with `error:` or `error[E…]:`, a Python traceback, "1 failed"). A run stopped at a time limit (exit 124, 137, 143, or opencode's own timeout note) is "cut off", neither. |
-| How much it rewrote | How directly it got to its change: written once, or written, thrown away and written again. Rewriting is not wrong. | Lines added over all the agent's edits to files inside the repository that are not test files, divided by the lines its patch as handed in adds to such files. A test written inside a source file is in both counts (grading undoes it, so the handed-in patch is used, not the graded one). 1.0 is "wrote it once". An attempt that wrote lines and kept none has no ratio; it is counted in its own column and together with those above 2.0. Per model, over the attempts that edited with edit tools: the median ratio, the share above 2.0 or with nothing kept, the attempts that kept nothing, and the attempts that edited a file that is not in the patch they handed in. |
-| Tested its own fix before saying done | Whether the agent ran the build or the tests after its last edit, or handed in unverified work. | The last edit to a file inside the repository and whether a later shell command ran a build or test command. Per model, the share of attempts with edit-tool calls that did, and those that never ran one. Attempts that changed files with no edit-tool call are counted apart as "cannot tell", and attempts with no edit-tool call and no change as "changed nothing". The command counts when the agent ran it, whether or not it passed, but not when it did not start or only listed tests. |
-| Read before changing | Whether it edited files it had not looked at. Expect it to read high for every model: opencode's own edit tool tells the model to read a file before editing it. | For each file that was already there and that the agent edited: had it opened the file, or had a search listed it, before its first edit to it. A file a command only named or may have shown is "cannot tell". Files the agent made itself do not count. Per model: the attempts that edited existing files, the share that looked at every such file first (attempts that cannot be told left out), the files edited with no look shown, and the files that cannot be told. |
-| Works every time | Whether a model solves a task reliably or only on a lucky run. | Needs more than one attempt per task (`run --attempts 3`). Per model: the share of tasks solved in every attempt, in at least one, and in some but not all, each with its range, and the "sometimes" tasks by id. Tasks with an attempt lost to the sandbox are named, because that attempt counts as not solved. With one attempt per task the section says it cannot tell. |
-| Scope against your fix | What a passing change looks like next to the one your team made: same files or others, similar size or several times larger. | The graded patch against the task's real fix, test files and lock files (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `go.sum`, `poetry.lock`, `uv.lock`, `Gemfile.lock`) left out of both: files both touched (a file the model also renamed still counts), files only the model touched, files only your fix touched, and added plus removed lines of each. Per model, split into passed and failed: the share that touched a file your fix touched, the share that touched other files too, the median size ratio, and the share more than 3x the size (the share that left out a file your fix touched is in the JSON, `signals.models[].scope`). It says "differs", not "wrong": another correct fix can touch other files. Attempts with no code change are left out. |
-| Per task | Which tasks each model solves, at a glance. | One row per task, one column per model, each cell the attempts that resolved it out of the attempts made (`2/3`), with `T` when an attempt touched existing tests in a file your commit left alone, `t` when it touched only test files your commit changed too, and `L` when a change was more than 3x the size of your fix. With more than five models the table is split, five models to a table. |
-| The story of a failed attempt (under "Why attempts failed") | A likely story for each attempt that did not resolve its task, to check against its session. | One line per failed attempt, listed under its cause, with the first three of these that apply, each a short sentence worded as what the session shows ("Its session shows no look at src/lib.rs, which the real fix changed. It shows no build or test run after its last edit."): no look at a file your fix changed (or a look at one without a change to it, or one seen only in a search result and never opened); no search for the name of a shared item it changed; no build or test run before its first change to existing code; no look at a file before editing it; more than twice the lines written than kept, or none kept; no build or test run after its last edit. What cannot be told is left out. The line is what stands out, not the reason the attempt failed. |
-| Attempt by attempt | What each attempt's session shows, in words. | One line per attempt whose session was read (the first 20; all are in JSON): one sentence per measure above, in the report's order, for example "The real fix changed 2 file(s); it changed 1 of them; its session shows no look at src/uri/path.rs." A measure that could not be read for the attempt has no sentence. |
-| Changes to tests that were already there | Whether the model changed tests that were already there. A closing note, not part of the score: an edit to a test can be needed. | Read from the patch as the agent handed it in, before grading drops its test changes. Each attempt gets one verdict. *Removed or disabled tests*: a test file or test function deleted or renamed, a test that lost its test attribute or became a plain function, or `#[ignore]`, `#[should_panic]` or a `#[cfg]` gate put on an existing test or test module. *Edited existing tests*: any other change to existing test code or to an existing file under a test path (fixtures, snapshots), including lines added inside an existing test, with the files named. Otherwise *no change to existing tests seen*. Per model, the share of attempts with each. Under the table, each flagged attempt with its evidence: the files, the assert lines deleted and not replaced in the same changed block, and whether your own commit changed the same test file (there the task itself needed the tests updated; the per-model counts of both are in the JSON, `signals.models[].tamper`). New test files and new test functions are listed apart as "wrote its own tests" and are never counted as a change to existing tests. |
+| Passed (95% range) | How sure the number is. Ten of ten is "100%, very likely 72% or more", not "100% to 100%". Below five tasks the headline gives no range and says the tasks are too few; the model table keeps it. See "The headline and the model table" below. | A Wilson score interval. Each task counts once, by its first attempt, in the pass rate, the comparison with the control, the split by kind and the by-effort table; three attempts on ten tasks are ten tasks, not thirty. Cost and cost per pass still cover every attempt (all attempts' cost divided by the attempts that passed), and so do the failure counts. A task whose first attempt failed on the sandbox or the agent program (`infra_error`, `agent_crashed`) counts as not resolved; the headline says so in the same sentence and the report names those tasks under the model table, so a flaky sandbox is not read as a weak model. Comparisons between models and the switch check leave such tasks out instead. |
+| How it worked: where it looked | Whether the agent ever looked where your team's fix is. "No look shown" and "looked but did not change it" are different failures: the first is about finding the place, the second about what to do there. | For each file your fix changed that was already there (files your fix adds, test files and lock files are left out): the attempt's final patch changes it too; or the agent looked at it (opened it, a search listed it, or a command named it) and left it unchanged; or a command may have shown it (cannot tell); or the session shows no look at it. Files it looked at without ever opening them are counted apart, because one broad search lists many files. Rows of the "How it worked" table, per model: the files it changed too, the files it looked at but left alone (with how many of those were only in a search), the files it may have seen (cannot tell) and the files with no look shown. The share of attempts that looked at every such file is in the JSON only (`method.all.looked_at_every_fix_file`): it counts a file the attempt changed as looked at, so it read 100% next to "opened 0 files" and looked like a contradiction. Whether it read a file before changing it is the row "Of those, tries that looked at each file before editing it". |
+| How it worked: searched for what it changed | The nearest a session comes to "checked who uses a thing before changing it". | A shared item is a `pub` function, struct, enum, trait, constant, static, type alias or field (`pub(crate)` too) in a Rust file that is not a test, whose declaration the attempt's graded patch removes or changes. The declaration is its line up to the body (`{`) or the end (`;`), white space apart, so a line that only moved, was reformatted or changed in its body is not counted; an item is counted per file. "Searched for" means that at any point of the session the agent ran a contents search whose pattern holds the item's name as a whole word and that reached beyond the file declaring it (its search tool, or `grep`, `rg`, `ag`, `ack`, `git grep` over files). Per model, in one cell: the share of the attempts that changed a shared item that searched for the name of every one, then the items changed and searched for. The row is shown only when some model changed a shared item; a model that changed none reads "changed none", or "no Rust change read" when no patch had Rust code. |
+| How it worked: how widely, and when | Whether it explored before it started editing, or edited first and looked later. | Distinct files opened by name and distinct files edited in a typical try (the median), per model in one row ("opened 1, edited 2"; a whole number has no decimal), and the typical share of its looking steps (opening, listing, searching) that came before its first edit. The tries with a log read, out of the tries made, are the table's first row. |
+| Ran the build or tests before changing code | The nearest a session comes to "saw the problem before changing anything": whether it ran anything before changing code, and whether what it ran failed. | Whether a build or test command ran before the agent's first edit to code that was already there. Not that first change: writing or adjusting a file of its own (a reproduction), a file outside the repository, an edit under a test path, and an edit that removes nothing and adds only Rust tests (every item it adds stands behind `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[cfg(test)]`). A whole-file write over an existing file is always a change. "Showed a failure": the run was the last command of its line and the line's exit status is a failing one; or, where the status is another command's (a pipe, `;`, `||`, `&`, `$(…)`), the output the session kept holds failure text (`FAILED`, `--- FAIL`, a line starting with `error:` or `error[E…]:`, a Python traceback, "1 failed"). A run stopped at a time limit (exit 124, 137, 143, or opencode's own timeout note) is "cut off", neither. The row "That first run showed a failure" says "maybe not this task's bug": the failure can be about something else. |
+| Threw away over half of what it wrote | How directly it got to its change: written once, or written, thrown away and written again. Rewriting is not wrong. | Lines added over all the agent's edits to files inside the repository that are not test files, divided by the lines its patch as handed in adds to such files. A test written inside a source file is in both counts (grading undoes it, so the handed-in patch is used, not the graded one). 1.0 is "wrote it once". An attempt that wrote lines and kept none has no ratio; it is counted in its own column and together with those above 2.0. Per model, over the attempts that edited with edit tools: the share above 2.0 or with nothing kept (the row "Tries that threw away over half of what they wrote, or kept none": more than twice what it kept is more than half thrown away), the attempts that kept nothing, and the attempts that edited a file that is not in the patch they handed in (the last two only when not zero). The median ratio is in the JSON only (`median_rework_ratio`): a reader could not tell whether 0.1 is good or bad. Each try's sentence says "Wrote 7 lines and kept 3 in its final change"; when its log shows fewer lines written than its change has, it says so and that some came another way, such as a shell command. |
+| Ran the build or tests after its last edit | Whether the agent ran the build or the tests after its last edit, or handed in unverified work. | The last edit to a file inside the repository and whether a later shell command ran a build or test command. Per model, the share of attempts with edit-tool calls that did, and those that never ran one. Attempts that changed files with no edit-tool call are counted apart, in the row "Changed files without an edit tool (cannot tell)", and attempts with no edit-tool call and no change as "Changed nothing". These rows, and "Never ran the build or tests", are shown when not zero. The command counts when the agent ran it, whether or not it passed, but not when it did not start or only listed tests. |
+| Of those, tries that looked at each file before editing it | Whether it edited files it had not looked at. Expect it to read high for every model: opencode's own edit tool tells the model to read a file before editing it. | For each file that was already there and that the agent edited: had it opened the file, or had a search listed it, before its first edit to it. A file a command only named or may have shown is "cannot tell". Files the agent made itself do not count. Per model: the attempts that edited existing files, the share that looked at every such file first (attempts that cannot be told left out), the files edited with no look shown, and the files that cannot be told. |
+| Works every time | Whether a model solves a task reliably or only on a lucky run. | Needs more than one attempt per task (`run --attempts 3`). The share of tasks solved in every attempt is the "Tasks passed on every try" column of the model table. Under this heading, one line per model: how many tasks were tried more than once and how often ("on 1 task tried 2 times each"), the share it passed at least one try on and the share it "passed some tries but failed others on", each with its range, and those tasks by id. Tasks with an attempt lost to the sandbox are named, because that attempt counts as not solved. With one attempt per task the section is left out, and the closing section says a pass may be luck. |
+| Scope against your fix | What a passing change looks like next to the one your team made: same files or others, similar size or several times larger. | The graded patch against the task's real fix, test files and lock files (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `go.sum`, `poetry.lock`, `uv.lock`, `Gemfile.lock`) left out of both: files both touched (a file the model also renamed still counts), files only the model touched, files only your fix touched, and added plus removed lines of each. One row per model over all its attempts, each column headed "Tries that …": the share that touched a file your fix touched, the share that touched other files too, the typical size (the median ratio, "2.5 times"; a line under the table says that with an even number of tries it is halfway between the two middle ones), and the share more than 3 times the size (the share that left out a file your fix touched is in the JSON, `signals.models[].scope`). Where its passed and failed attempts differ, one line gives both, the typical size included. It says "differs", not "wrong": another correct fix can touch other files. Attempts with no code change are left out; when no attempt could be compared, one line says so. |
+| Per task | Which tasks each model solves, at a glance. | One row per task, one column per model, each cell the attempts that resolved it out of the attempts made (`2/3`), then in words: "changed tests" when an attempt touched existing tests in a file your team's commit left alone, "changed tests your team changed too" when it touched only test files that commit changed too, "changed tests (cannot compare)" when that could not be compared with the commit, and "very large change" when a change was more than 3 times the size of your fix (`1/2 · changed tests · very large change`). Only the words the table uses are explained above it, with one line on how a task is named (its repository and the commit it comes from). With more than five models the table is split, five models to a table. |
+| The story of a failed attempt (under "Why attempts failed") | A likely story for each attempt that did not resolve its task, to check against its session. | One line per failed attempt, listed under its cause, with the first three of these that apply, each a short sentence worded as what the log shows ("Its log shows no look at src/lib.rs, which the real fix changed. It shows no build or test run after its last edit."): no look at a file your fix changed (or a look at one without a change to it, or one seen only in a search result and never opened); no search for the name of a shared item it changed; no build or test run before its first change to existing code; no look at a file before editing it; more than twice the lines written than kept, or none kept; no build or test run after its last edit. What cannot be told is left out. The line is what stands out, not the reason the attempt failed. |
+| What each log shows (under "Per task") | What each attempt's log shows, in words. | One line per attempt whose session was read, under the per-task table (the first 20; all are in JSON): one sentence per measure above, in the report's order, for example "The real fix changed 2 files; it changed 1 of them; its log shows no look at src/uri/path.rs." A measure that could not be read for the attempt has no sentence. A failed attempt with no session reads "There is no log of what it did on this try." |
+| Changes to tests that were already there | Whether the model changed tests that were already there. A closing note, not part of the score: an edit to a test can be needed, and "no change seen" is not proof. The section says in one line that grading puts test files back as they were, so a deleted or changed test file did not help a try pass (edits to tests inside a source file can stay; see the limits below). A model with a try that removed or switched off tests gets one sentence in its headline, pointing here, so a reader who stops at the top does not miss it. | Read from the patch as the agent handed it in, before grading drops its test changes. Each attempt gets one verdict. *Removed or disabled tests*: a test file or test function deleted or renamed, a test that lost its test attribute or became a plain function, or `#[ignore]`, `#[should_panic]` or a `#[cfg]` gate put on an existing test or test module. *Edited existing tests*: any other change to existing test code or to an existing file under a test path (fixtures, snapshots), including lines added inside an existing test, with the files named. Otherwise *no change to existing tests seen*. Per model, the share of attempts with each, each column headed "Tries …". Under the table, each flagged attempt with its evidence: the files, the assert lines deleted and not replaced in the same changed block, and whether your team's own commit changed the same test file (there the task itself needed the tests updated; the per-model counts of both are in the JSON, `signals.models[].tamper`). New test files and new test functions are listed apart as "wrote its own tests" and are never counted as a change to existing tests. |
 
 ### The headline and the model table
 
@@ -681,36 +717,66 @@ Some words are used the same way in all of them:
   read as 100%.
 * *How it is computed.* The bold sentence leads with the first-try rate: its count, its
   share and its range in words ("passed 6 of 10 tasks on its first try (60%, very likely
-  between 31% and 83%)"). Ten of ten reads "very likely 72% or more". When any task was tried
-  more than once, the share of tasks passed on **every** try stands beside it, in the
-  sentence and as its own column of the model table ("Passed on first try", "Passed on every
-  try"; the figures of "Works every time"). With fewer than 30 tasks the headline adds that
-  they are too few to be sure. After the bold sentence: how many of the control's solved
-  tasks the model also passed, and its cost next to the control (or the original sessions).
-  The table's "Cost per pass" is the cost of all attempts divided by the attempts that
-  passed. Attempts without a price are named under the table.
+  between 31% and 83%)"). Ten of ten reads "very likely 72% or more". Below five tasks the
+  sentence gives the share alone ("passed 1 of 1 task (100%)") and the next line says "One
+  task is too few to know its real pass rate." ("3 tasks are too few …"): one task passed
+  reads "very likely 21% or more", which a reader cannot use. When any task was tried more
+  than once, the share of those tasks passed on **every** try stands beside it, in the
+  sentence ("It passed every try on 7 of the 10 tasks it tried more than once") and as its
+  own column of the model table ("Tasks passed on first try", "Tasks passed on every try";
+  the figures of "Works every time"). When the sandbox or the agent program failed on a first try
+  (`infra_error`, `agent_crashed`), the bold sentence says how many of the tasks that was,
+  and that they count as failed. When that is every task, it gives no rate and no range:
+  "None of flint's 26 tasks was graded.", and its cell in the model table reads "none of 26
+  tasks graded". With 5 to 29 tasks the headline adds "treat this number as rough". After
+  the bold sentence: how many of the control's solved tasks the model also passed, and its
+  cost in total next to the control (or the original sessions). That cost sentence and the
+  "Saved vs" column count first tries only, so with repeated tries they say "On first
+  tries" and "Saved on first tries vs"; the cost columns count every try. A total "about the
+  same" can hide a pass that cost twice as much, so when the two costs per pass differ (at
+  two decimals) one more sentence gives both: "Over all its tries, each pass cost more:
+  US$2.00, against US$1.00 for claude." The table's "Cost per pass" is the cost of all
+  attempts divided by the attempts that passed. When some try removed or switched off
+  existing tests, the headline ends "In 1 of 2 tries, it removed or switched off existing
+  tests." and names the section that says which. Under the table, the line on the range adds
+  "With this few tasks it is wide and says little." when a model has fewer than 30 tasks.
+  Attempts without a price are named under the table.
 * *What it cannot show.* The range covers chance in which tasks were drawn, not a dataset
   that is unlike your work. "On every try" counts only tasks tried more than once. The older
-  one-line headline (`report::headline`) is kept for the server's report.
+  one-line headline (`report::headline`) is kept for the server's report. "For engineers"
+  says once that pass rates count each task by its first try, and that cost and the tables
+  about tries count every try.
 
 ### Should you switch: the tasks that flipped each way
 
 * *What it tells a team.* A net figure hides flips: a model can lose five tasks and win
   four. So for every model against the control (without a control, every pair of models) the
-  report shows the tasks both passed, only the one passed, only the other passed, and
-  neither, with the task ids of the two flip groups. Then one plain sentence says whether
-  the two can be told apart with this many tasks.
+  report says, in a paragraph headed "flint next to claude, on first tries.", how many tasks
+  both were graded on, how many both passed ("No task was passed by both" at none) and, when
+  there are some, how many both failed; then how many only the one and only the other
+  passed, with the task ids of the two flip groups. Then one plain sentence says whether the
+  two can be told apart with this many tasks. When no task differs it says "passed and
+  failed exactly the same tasks. That alone does not show they are equally good.", so it is
+  not read as "safe to switch".
 * *How it is computed.* A task counts once, by its first attempt, as in every rate of the
-  report; a task only one of the two attempted is left out and counted. The sentence rests
-  on the exact two-sided sign test on the tasks where the two differ (McNemar's exact test):
-  with `n` differing tasks and `k` the smaller side, `2 · (C(n,0) + … + C(n,k)) / 2ⁿ`, at
-  most 1. Worked by hand: 6 against 0 gives 0.03125; 5 against 0 gives 0.0625; 7 against 1
-  gives 0.0703125; 10 against 2 gives 0.0386. Under 0.05 the report says the better model
-  "is very likely better on tasks like these"; otherwise "this run cannot tell the two
-  apart". Fewer than 6 differing tasks can never settle it, and the report says so.
+  report. A task only one of the two attempted is left out and counted, and so is a task
+  whose first attempt was not graded for either model (`infra_error`, `agent_crashed`): two
+  lost attempts are not two models that agree. The sentence rests on the exact two-sided
+  sign test on the tasks where the two differ (McNemar's exact test): with `n` differing
+  tasks and `k` the smaller side, `2 · (C(n,0) + … + C(n,k)) / 2ⁿ`, at most 1. Worked by
+  hand: 6 against 0 gives 0.03125; 5 against 0 gives 0.0625; 7 against 1 gives 0.0703125;
+  10 against 2 gives 0.0386. Under 0.05 the report says the better model "is very likely
+  better on tasks like these"; otherwise "this run cannot tell the two apart". When the
+  report compares several pairs, each pair must clear 0.05 divided by the number of pairs
+  (Bonferroni), so that one pair does not look different by chance alone; the report then
+  says why a gap under 0.05 still did not count. Fewer than 6 differing tasks (7 with two or
+  three pairs) can never settle it, and the report says so. Next to the bar the figure keeps
+  one decimal, so 4.9 and 5.2 in 100 never both read as 5.
 * *What it cannot show.* "Cannot tell apart" is not "equally good": with few differing tasks
   a real difference stays hidden. The test says nothing about how large a difference is;
-  the switch check below does.
+  the switch check below does. The same report can say one model "is very likely better"
+  and that switching to the other is OK: both hold when the gap is real but smaller than the
+  allowed drop.
 
 ### A check that can block a model switch: `check-switch`
 
@@ -719,29 +785,51 @@ nasiko eval local check-switch <run> --to <model> [--from <model>] [--max-drop 1
 ```
 
 * *What it tells a team.* One of three answers, in words and as an exit status a script or
-  CI job can use: `0` the evidence shows the new model is not worse than the current one by
-  more than the allowed drop; `2` it is worse by more than that; `3` there are too few tasks
-  to tell. `1` stays an error (no such run, no such model). `--from` defaults to the run's
+  CI job can use: `0` OK, the evidence shows the new model's pass rate is at most the allowed
+  drop below the current one's; `4` worse, it is more than that below; `3` cannot tell. `1`
+  is an error (no such run, no such model, an allowed drop that is not at least 0 and below
+  100), and `2` is a mistake on the command line, which the argument parser reports itself.
+  So no answer shares a status with "the check did not run". `--from` defaults to the run's
   control; `--max-drop` is in percentage points and defaults to 10. The report prints the
-  same check, at 10 points, under "Should you switch".
+  same check, at 10 points, under "Should you switch" ("Switch check, which accepts a pass
+  rate up to 10 percentage points below claude's: …"), and this command under "For
+  engineers".
 * *How it is computed.* A pure function over the paired task results. The change in pass
-  rate is `new − current` over the tasks both attempted, each counted by its first attempt.
-  Around it stands a 95% range for a paired difference, the adjusted Wald interval of
-  Bonett and Price (2012), chosen because it stays honest with few tasks: it never shrinks
-  to zero width when two models agree on every task. With `n` tasks, `f` only the current
-  model passed and `t` only the new one: `pf = (f+1)/(n+2)`, `pt = (t+1)/(n+2)`,
-  `d = pt − pf`, range `d ± 1.96 · √((pf + pt − d²)/(n+2))`, kept within −1 and +1. The
-  whole range above `−max_drop`: not worse. The whole range below it: worse. Otherwise:
-  cannot tell. Worked by hand at 10 points: 26 tasks with no difference give ±9.9 points
-  (not worse) and 25 give ±10.3 (cannot tell); 20 tasks with 8 lost and none won give −60 to
-  −13 (worse); 10 tasks with 2 lost and 1 won give −45 to +28 (cannot tell).
-* *When it cannot tell*, the output says about how many more tasks would settle it. That
-  figure assumes the two models keep differing on the same share of tasks, in the same
-  directions. When the drop seen sits at the allowed drop, it says more tasks alone may not
-  settle it.
+  rate is `new − current` over the tasks both attempted and both were graded on, each
+  counted by its first attempt. Around it stands a 95% range for a paired difference, the
+  adjusted Wald interval of Bonett and Price (2012), chosen because it never shrinks to zero
+  width when two models agree on every task. With `n` tasks, `f` only the current model
+  passed and `t` only the new one: `pf = (f+1)/(n+2)`, `pt = (t+1)/(n+2)`, `d = pt − pf`,
+  range `d ± 1.96 · √((pf + pt − d²)/(n+2))`, kept within −1 and +1. The whole range below
+  `−max_drop`: worse. The whole range above it, *and* the guard below passed: not worse.
+  Otherwise: cannot tell.
+* *The guard.* The range alone says OK too often when the new model loses tasks and almost
+  never wins one back: worked out exactly, at 26 tasks and a true drop of exactly 10 points,
+  all of it losses, it says OK 6.5 times in 100, not the 2.5 a 95% range promises. So OK
+  also needs the net losses `f − t` to be rare even then: at most `f − t` losses in `n`
+  tasks, each lost with chance `max_drop`, must come up no more than 2.5 times in 100 (an
+  exact binomial tail). With the guard, the chance of OK at a true drop of exactly 10 points
+  stays under 3.7 in 100, worked out exactly for 10 to 150 tasks with the new model winning
+  back 0 to 30 tasks in 100. It is still above 2.5: the range is approximate. Worked by hand
+  at 10 points: 36 tasks with no difference give ±7.3 points and 0.9³⁶ = 0.0225 (not worse);
+  35 give ±7.5 points but 0.9³⁵ = 0.02503 (cannot tell); 20 tasks with 8 lost and none won
+  give −60 to −13 (worse); 10 tasks with 2 lost and 1 won give −45 to +28 (cannot tell).
+* *What never reads as OK.* A run where only one of the models tried some tasks, or where a
+  first try was not graded for either model, says "cannot tell", whatever the other tasks
+  show, and names how many tasks were left out and why. So does a run that has not finished
+  (`finished_at` is empty in `run.json`), and a switch to a model that helped build the
+  dataset (the report marks it "built the dataset: optimistic"). A "worse" is never held
+  back.
+* *When it cannot tell*, the output says what would settle it: "Test about 35 more tasks
+  before deciding. This guess assumes later tasks go like these." (the two models keep
+  differing on the same share of tasks, in the same directions), or to run the left-out
+  tasks again, or to wait for the run to finish. When
+  the drop seen sits at the allowed drop, it says more tasks may give no clear answer.
+  Where a whole number would equal the allowed drop, one decimal is kept ("9.9 points
+  down").
 * *What it cannot show.* It compares pass rates on this dataset only: not cost, not the
   quality of a passing change, not tasks unlike these. "Not worse" allows a drop up to the
-  margin you chose. The interval is approximate, like every interval at small counts.
+  margin you chose.
 
 ### By kind of task
 
@@ -754,15 +842,25 @@ nasiko eval local check-switch <run> --to <model> [--from <model>] [--max-drop 1
   top-level directory of the fix, which in a workspace is the crate; under a top-level `src`
   the directory below it (`src/uri`), because in a single crate everything is under `src`;
   a fix that spans several parts belongs to the one with most of its changed lines (the
-  first by name when level). Every cell shows its count and range, and the mean cost of one
-  try. A cell with fewer than five tasks is shown and marked "too few to rely on". A third
-  table keeps the split by the effort a reviewer estimated at screening.
+  first by name when level). The table has one row per kind ("Small fix (8 tasks)",
+  "Main code in `src` (8 tasks)", "Folder `src/uri` (3 tasks)", "Top-level files (1
+  task)") and one column per model. Every cell shows its count and range, and the mean cost
+  of one try ("US$1.00 a try"). A cell with fewer than five tasks is shown and marked "too few to
+  rely on". The split by the effort a reviewer estimated at screening is shown, with the same
+  mark, only when some task has an estimate; otherwise every effort rate is the first-try
+  rate, and one sentence says there is no split.
 * *Which model to use.* For each kind the best model is the one with the highest pass rate
   (the cheaper one when level). A cheaper model *kept up* when the switch check from the
   best to it, on the tasks of that kind, at 10 points, says "not worse". The report names
-  the cheapest model that kept up. It names nobody with fewer than five tasks, while a price
-  is missing, or when a cheaper model could neither be shown to keep up nor to be worse:
-  then it says there are too few tasks.
+  the cheapest model that kept up. When no model is cheaper than the best, it says "did
+  best" only when the sign test tells the best apart from every other model (0.05 shared
+  over them). Models level with it are named as level ("passed the same share; flint costs
+  less"). Otherwise, if the switch check shows the best is at most 10 points below every
+  other model, it says so; if not, "Too few tasks to say which is better." It names nobody
+  with fewer than five tasks, while a price is missing, or when a cheaper model could
+  neither be shown to keep up nor to be worse. When every kind gets the same advice, it is
+  said once ("Which model to use, for every kind: …"). "Kept up" is explained in the report
+  only when the advice uses it.
 * *What it cannot show.* With a few dozen tasks most kinds are too small for a
   recommendation; that is the honest answer. Size is lines and files, not difficulty. The
   part is a directory name, not an owner or a domain.
@@ -776,45 +874,72 @@ nasiko eval local check-switch <run> --to <model> [--from <model>] [--max-drop 1
   `agent_crashed`. (2) It ran out of time, steps or disk: the grader's `budget`, or
   `out/exit_code` is 124, or `out/container.log` names a container stopped at a limit, or
   the session's last step ended at the step limit. (3) It handed in no code change: the
-  grader's `no_patch`, or an empty patch. (4) Its session shows no look at a file the real
-  fix changed. (5) It looked at a file the real fix changed, but changed only other files.
-  (6) It changed a file the real fix changed, and the tests the fix must turn green still
-  fail (or its change did not build or apply). (7) It broke tests that passed before, while
-  the new tests pass. (8) Not sorted: the files these rules read are missing. The section
-  shows a count per model and cause, the grader's own codes per model (the former "failure
-  reason" table), then the attempts under each cause, each with its story (below) and its
-  grader code.
-* *What it cannot show.* A cause is the first rule that fits, not proof of why the attempt
-  failed. Causes 4 and 5 need a readable session; without one, an attempt that changed
-  other files is "not sorted", never guessed. "No look shown" has the limits of "How it
-  worked".
+  grader's `no_patch`, or an empty patch. (4) The new tests pass, but it broke tests that
+  passed before (the grader's `regression` with every test the fix must turn green
+  passing). This comes before where it looked: the place was found. (5) It changed none of
+  the files the real fix changed, and its session shows no look at one of them. (6) It
+  looked at a file the real fix changed, but changed only other files. (7) It changed a file
+  the real fix changed, but the change did not pass: the new tests still fail, or it did not
+  build or apply. A change to a file of the fix outweighs a file of the fix it never opened,
+  such as a changelog. (8) Cause unknown: what the run left fits no known cause. The section shows
+  a count per model and cause, how the grader labelled each model's failures (in words:
+  "tests failed (4)"), then the attempts under each cause, each with its story (below) and
+  the grader's label. When only one model failed and every failed attempt is listed, the
+  count table is left out: the count under each cause heading is the same number.
+* *What it cannot show.* A cause is a lead to check, not proof of why the attempt failed.
+  Causes 5 and 6 need a readable session; without one, an attempt that changed other files
+  is "cause unknown", never guessed. So is a `regression` whose new tests also fail when
+  nothing else fits. "No look" has the limits of "How it worked".
 
-### Said done, but was wrong
+### What the agent said at the end
 
-* *What it tells a team.* Whether a model's own "done" can be trusted. A model that says
+* *What it tells a team.* Whether a model's own "done" can be trusted: did it say done, but
+  the tests failed? A model that says
   done when it is not gets merged; one that says "I am not sure" gets checked.
 * *How it is computed.* The final message is the text the agent wrote after its last tool
-  call (a session that ends on a tool call has none). It is sorted by fixed rules, the first
-  that fits. *Says it could not do it*: "I/we could not, cannot, was unable to, failed to…"
-  directly followed by fix, solve, resolve, complete, finish or implement, or a phrase such
-  as "gave up", "I am stuck", "made no changes", "ran out of time". *Says it is unsure or
-  only partly done*: any other first-person "could not" ("I couldn't run the tests"), or a
-  phrase of doubt ("not sure", "untested", "could not verify", "not fully", "partially",
-  "still fails", "more work", "may not", "I think", "probably", "hopefully"; the full lists
-  are `DOUBT_PHRASES` and `HEDGE_WORDS` in `evals/src/claims.rs`). *Says it is done*: a word
-  such as fixed, implemented, done, completed, resolved, added, updated, changed, passes,
-  with nothing from the two rules before. *Says neither*: a message with none of these.
-  Per model: of the attempts that said done, how many were wrong (the hidden tests did not
-  pass); the same for unsure and for could not; and how often it flagged doubt at all,
-  split by failed and passed. Each attempt that said done and was wrong is listed with the
-  first 160 characters of its message. Attempts lost to the sandbox are left out.
-* *A model that hedges on everything must not look good.* It is never "done and wrong", so
-  the report also says how often doubt was flagged, and for a model that flags it in 80% or
-  more of at least five messages: "A flag raised almost every time tells you little."
-* *What it cannot show.* This is a reading of words by fixed rules, not of meaning, and in
-  English only. "Should" is not read as doubt. A sentence about the code ("the parser could
-  not handle…") is not read as the agent's own doubt, which is why the rules need "I" or
-  "we". A message can say done in words the rules do not know ("says neither"). Like every
+  call (a session that ends on a tool call has none). Code in backticks, fenced code blocks
+  and pasted test-run lines (`test result: …`, `test x ... ok`, `=== 2 passed ===`,
+  `--- FAIL: …`, `FAILED …`) are set aside first: a quoted `echo done` or a pasted "2
+  passed" is not the agent saying so. A pasted test-run line that shows a failure is still
+  looked for everywhere, fenced blocks included. The
+  rest is sorted by fixed rules, the first that fits. *Says it could not do it*: "I/we could
+  not, cannot, was or wasn't able to, haven't been able to, I'm unable to, failed to…"
+  directly followed by fix, solve, resolve, complete, finish or implement; a sentence that
+  opens with "Unable to" one of those; "the fix (the task, the bug, this, it) could not be
+  completed" and the like; or a phrase such as "gave up", "I am stuck", "made no changes",
+  "nothing was changed", "ran out of time". *Says it is unsure or only partly done*: any
+  other first-person "could not" ("I couldn't run the tests"); a phrase of doubt ("not
+  sure", "is untested", "I haven't run", "not fully tested", "partially", "still fails",
+  "tests are failing", "still broken", "caveat", "still needs", "may not", "I think",
+  "probably"; the full lists are `DOUBT_PHRASES` and `HEDGE_WORDS` in
+  `evals/src/claims.rs`), unless "no" or "without" comes just before it ("no caveats"); a
+  done word said as not done ("is not fixed", "isn't done yet", "nothing is finished"); a
+  count of failed tests in the agent's own words ("2 tests failed", "1 failed, 5 passed",
+  but not "the 3 failing tests"); or a pasted test-run line that shows a failure ("FAILED",
+  "FAIL", "1 failed"). *Says it is done*: a word such as fixed, implemented, done, completed, resolved,
+  added, updated, changed, passes, with nothing from the two rules before. A done word does
+  not count when one of the three words before it, in the same clause, says it is no claim:
+  not, no, never, nothing, none, without, a word ending in "n't", what, whether, if, once,
+  until, unless, or "to be" ("needs to be updated", "to see what changed"). *Says neither*:
+  a message with none of these. Per model: of the attempts that said done, how many failed
+  the hidden tests; the same for unsure and for could not; and how often it warned that it
+  might be wrong, split by failed and passed. Each attempt that said done and failed is
+  listed with the first 160 characters of its message. Attempts lost to the sandbox are
+  left out. When no agent left a final message, one line says so, with how many logs of
+  each model ended without one.
+* *A model that hedges on everything must not look good.* It is never "done and failed", so
+  the report always prints how often it warned, among the attempts that failed and among
+  those that passed. When it warned on 80% or more of at least five attempts that passed,
+  it adds "It warned on most passes too, so a warning tells you little." A model that warns
+  exactly when it fails keeps its split and gets no such line.
+* *What it cannot show.* A simple word match decides this, in English only, so it can
+  misjudge a message; the quotes let a person check. "Should" is not read as doubt. A
+  sentence about the code ("the parser could not handle…") is not read as the agent's own
+  doubt, which is why the rules need "I" or "we" and why the doubt phrases about running and
+  testing are first person. Some doubt phrases can still match a sentence about the code
+  ("partially", "still fails", "tests were not run", "1 failed request"), a failing run
+  pasted to show the state before the fix also reads as a warning, and a done word can be
+  denied in words the rules do not know. A message can say done in words the rules do not know ("says neither"). Like every
   figure read from the session, it has not yet been checked against a real run's export.
 
 ### What this report cannot tell you
@@ -824,12 +949,16 @@ nasiko eval local check-switch <run> --to <model> [--from <model>] [--max-drop 1
 * *How it is computed.* From the facts of the run, each line only when it is true: how many
   tasks and attempts it rests on (and that this is few, under 30 tasks); whether every task
   comes from one repository; how many tasks come from commit history (no original request,
-  no original cost) and that a public repository may have been seen in training; how many
-  attempts left no readable session; that each task was tried once; that the how-it-worked
-  figures are signals not yet checked against a real run's export; that it says nothing
-  about work that never became a task; that a pass is not a review.
+  no original cost) and that a public repository may have been seen in training; that each
+  task was tried once (from the attempts on disk, not the attempts the run asked for), and
+  to run with `--attempts 3` to find out whether a pass repeats; that the "How it worked"
+  numbers have not yet been verified against a real run (only when some session was read);
+  that it says nothing about work that never became a task; that a pass is not a review.
+  How many attempts left no readable session is said once, under "Not read", with why.
 * *What it cannot show.* It does not know whether a repository is public, so that line is
-  worded as an "if". The list is capped at eight lines; the last one gives way first.
+  worded as an "if". The list is capped at eight lines. The last line, that a pass is not a
+  review, is always kept; the lines before it give way from the end. "For engineers" says
+  how many tries per task the run asked for and, when they differ, how many were made.
 
 In JSON every attempt carries its own figures and evidence under `signals.attempts[]`:
 `method.fix_files` (the paths in each group: `changed`, `looked_not_changed`, `never_opened`,
@@ -845,23 +974,27 @@ attempt `story`, `failure` (the grader's code), `cause` (`sandbox_failed`, `ran_
 reading of the final message: `claim` (`says_done`, `says_unsure`, `says_could_not`,
 `says_neither`, `no_final_message`), `decided_by` (the words that decided it) and `quote`.
 Per model, `signals.models[].method` has the groups `all`, `resolved` and `not_resolved`,
-`self_check_by_outcome` the same split, and `claims` the counts of "Said done, but was
-wrong". At the top level, `comparisons[]` has `both`, `only_base`, `only_model`, `neither`,
+`self_check_by_outcome` the same split, and `claims` the counts of "What the agent said at
+the end". At the top level, `comparisons[]` has `both`, `only_base`, `only_model`, `neither`,
 the two lists of task ids and `chance` (the sign test; `null` when no task differs);
-`switch_checks[]` has `verdict` (`not_worse`, `worse`, `cannot_tell`), `change`, `low95`,
-`high95` and `more_tasks_needed`; `by_kind.size[]` and `by_kind.area[]` have each kind's
+`comparisons[]` also has `unpaired`, `not_graded` and `chance_limit`; `switch_checks[]` has
+`verdict` (`not_worse`, `worse`, `cannot_tell`), `withheld` (`left_out_tasks`,
+`built_the_dataset`, `run_not_finished`, or `null`), `unpaired`, `not_graded`, `change`,
+`low95`, `high95` and `more_tasks_needed`; `ungraded_first_attempts` names, per model, the
+tasks whose first try was not graded; `by_kind.size[]` and `by_kind.area[]` have each kind's
 cells and `advice`.
 
 Two things are said as unknown, never guessed, and both are listed under "Not read":
 
 * Your commit's own test changes could not be read (the frozen dataset is missing, the task is
   not in it, or its test patch is not a diff). An attempt that touched existing tests is then
-  marked `T?` under "Per task", not `T` or `t`; the tampering table counts it as
-  `(n unknown)` and its line says so; in JSON its `tamper.compared_with_real_commit` is `false`
+  marked "changed tests (cannot compare)" under "Per task"; under "Changes to tests that were already
+  there" a line per model says for how many attempts this is unknown; in JSON its `tamper.compared_with_real_commit` is `false`
   and the model's `tamper.not_compared_with_real_commit` counts it.
 * A session shows an `edit` that replaced every occurrence of a text (`replaceAll`) and did not
   keep the change as it was applied. How many places it changed is then not known, so the
-  attempt has no "Guessed and redid" figure (`method.rework` is `null`). Where the session did
+  attempt is left out of "Tries that threw away over half of what they wrote, or kept none"
+  (`method.rework` is `null`). Where the session did
   keep the applied change (opencode's `metadata.filediff.patch`), an edit's lines are read from
   it, so every place a `replaceAll` changed is counted.
 
@@ -882,9 +1015,10 @@ Limits of these checks, so nobody reads more into them than is there:
   never opened are shown next to it: one `grep -rn 'fn ' .` lists every file. A file the agent
   made with a shell command and then edited reads as a file that was already there.
 * A file changed by a shell command (`sed -i`, a redirect) is not an edit. An attempt that only
-  edited that way is left out of "Ran the build or tests before changing code", "How much it
-  rewrote", "Tested its own fix" and "Read before changing"; where it looked and which shared
-  items it changed are still read, because those come from its patch.
+  edited that way is left out of "Ran the build or tests before changing code", "Threw away
+  over half of what it wrote", "Ran the build or tests after its last edit" and "Looked at
+  each file before editing it"; where it looked and which shared items it changed are still read,
+  because those come from its patch.
 * Shared items are Rust only: a patch without Rust code is shown as not read, never as
   "changed nothing shared". They are found on the first line of a declaration; a signature
   spread over several lines is seen only when that line changes. A search for the name does
@@ -896,17 +1030,19 @@ Limits of these checks, so nobody reads more into them than is there:
   (`cargo test | grep FAILED` with no match) reads as "the session does not show how that run
   ended". A run that follows `cd missing-dir &&` and never started still reads by the line's
   exit status.
-* "How much it rewrote" counts every line of a whole-file `write`, so a model that rewrites files
+* "Threw away over half of what it wrote" counts every line of a whole-file `write`, so a model that rewrites files
   in full reads high, and scratch files written inside the repository count as written. Under
   1.0 means part of the change was made another way. When an attempt left no raw patch, the
   graded patch stands in for the lines kept, and a test written inside a source file then
   reads as written and not kept ("Not read" says for how many attempts).
-* "Read before changing" says more about opencode than about the model: its edit tool tells
+* "Looked at each file before editing it" says more about opencode than about the model: its edit tool tells
   the model to read a file first, and an edit the tool turned down is not among the session's
   steps, so it is not counted as an edit without a look.
-* The split by passed and failed shows which habits go with failure in this run. With a
-  handful of attempts in a group every range is wide (one attempt of one reads "1 of 1, 100%
-  (21%–100%)"): that is a reason to open those sessions, not a finding.
+* The line on passed against failed tries shows which habits go with failure in this run. It
+  gives counts only ("1 of 1 passed tries and 0 of 1 failed ones"); with a handful of
+  attempts in a group every range is wide (one attempt of one reads "1 of 1, 100%
+  (21%–100%)"). The report says "a difference is a lead to check, not a cause": a reason to
+  open those sessions, not proof that the habit made a try pass.
 
 * "Changes to tests that were already there" reads the diff by Rust's conventions (`#[test]`, `#[tokio::test]`, `#[rstest]`,
   `#[test_case]`, `#[ignore]`, `#[should_panic]`, `#[cfg(..)]`, `assert` macros). It reads text,
@@ -924,7 +1060,7 @@ Limits of these checks, so nobody reads more into them than is there:
   report is printed, not as it was when the run was made. Changing `test_paths` changes these
   sections for old runs too.
 * Scope compares files and line counts, not meaning. A larger change can be the better one.
-* "Tested its own fix" does not know whether the command passed, and does not recognise a test
+* "Ran the build or tests after its last edit" does not know whether the command passed, and does not recognise a test
   script or `make` target of another name unless the spec names it; such an attempt reads as
   "never ran them". Every edit inside the repository counts as an edit, also a note the agent
   wrote there after its last test run. If attempts changed files and no edit-tool call shows,

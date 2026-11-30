@@ -1,4 +1,5 @@
-//! The two statistics the run report needs: a 95% range for a share, and a median.
+//! The statistics the run report needs: a 95% range for a share, an exact binomial tail, and a
+//! median.
 
 /// z for a two-sided 95% range: the 97.5th percentile of the standard normal distribution.
 pub const Z95: f64 = 1.959_963_984_540_054;
@@ -31,6 +32,33 @@ pub fn wilson95(hits: u32, n: u32) -> (f64, f64) {
         (centre + half_width).min(1.0)
     };
     (low, high)
+}
+
+/// The exact chance that `n` independent trials, each a hit with chance `p`, give at most
+/// `hits` hits: the sum of C(n,i)·pⁱ·(1−p)ⁿ⁻ⁱ for i from 0 to `hits`. A negative `hits` gives 0;
+/// `hits ≥ n` gives 1.
+///
+/// Worked by hand: at most 0 hits of 26 at 0.1 is 0.9²⁶ = 0.0646; of 36 it is 0.9³⁶ = 0.0225.
+pub fn binomial_at_most(hits: i64, n: u32, p: f64) -> f64 {
+    if hits < 0 {
+        return 0.0;
+    }
+    if hits >= i64::from(n) || p <= 0.0 {
+        return 1.0;
+    }
+    if p >= 1.0 {
+        return 0.0;
+    }
+    // Each term C(n,i)·pⁱ·(1−p)ⁿ⁻ⁱ is built from the one before, in logarithms, so a large n
+    // neither overflows the binomial nor underflows the powers.
+    let (log_hit, log_miss) = (p.ln(), (1.0 - p).ln());
+    let mut log_term = f64::from(n) * log_miss;
+    let mut tail = log_term.exp();
+    for i in 0..hits as u32 {
+        log_term += f64::from(n - i).ln() - f64::from(i + 1).ln() + log_hit - log_miss;
+        tail += log_term.exp();
+    }
+    tail.min(1.0)
 }
 
 /// The middle value (the mean of the two middle values for an even count); `None` when empty.
@@ -100,6 +128,23 @@ mod tests {
         };
         assert!(width(50, 100) < width(5, 10));
         assert!(width(100, 100) < width(10, 10));
+    }
+
+    #[test]
+    fn the_binomial_tail_matches_values_worked_by_hand() {
+        let close = |got: f64, expected: f64| assert!((got - expected).abs() < 1e-12, "{got}");
+        close(binomial_at_most(0, 26, 0.1), 0.9_f64.powi(26));
+        close(binomial_at_most(0, 36, 0.1), 0.9_f64.powi(36));
+        // At most 1 of 60: 0.9⁶⁰ + 60 · 0.1 · 0.9⁵⁹.
+        close(
+            binomial_at_most(1, 60, 0.1),
+            0.9_f64.powi(60) + 6.0 * 0.9_f64.powi(59),
+        );
+        close(binomial_at_most(2, 4, 0.5), 11.0 / 16.0);
+        assert_eq!(binomial_at_most(-1, 10, 0.1), 0.0);
+        assert_eq!(binomial_at_most(10, 10, 0.1), 1.0);
+        assert_eq!(binomial_at_most(3, 10, 0.0), 1.0);
+        assert_eq!(binomial_at_most(3, 10, 1.0), 0.0);
     }
 
     #[test]

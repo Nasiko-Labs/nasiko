@@ -5,9 +5,11 @@
 //! never find the place, or did it find the place and get the change wrong?
 //!
 //! Every failed attempt gets ONE cause: the first of [`Cause::IN_ORDER`] that applies. The
-//! order goes from what says least about the model's work (the sandbox) to what says most. A
-//! cause is the first rule that fits, read from the grade, the patches and the session. It is
-//! not proof of why the attempt failed.
+//! order goes from what says least about the model's work (the sandbox) to what says most. An
+//! attempt whose new tests all pass but which broke older ones is filed as such before where
+//! it looked is weighed, because then the place was found. A cause is the first rule that
+//! fits, read from the grade, the patches and the session. It is not proof of why the attempt
+//! failed.
 
 use std::collections::BTreeMap;
 
@@ -35,16 +37,17 @@ pub enum Cause {
     RanOut,
     /// It handed in no change to the code.
     NoChange,
-    /// Its session shows no look at a file the real fix changed.
+    /// Every test the fix must turn green passes, but tests that passed before now fail.
+    BrokeOtherTests,
+    /// It changed none of the files the real fix changed, and its log shows no look at
+    /// one of them.
     NoLookAtFix,
     /// It looked at a file the real fix changed, and changed only other files.
     LookedChangedElsewhere,
-    /// It changed a file the real fix changed, and the tests the fix must turn green still
-    /// fail (or its change did not build or apply).
+    /// It changed a file the real fix changed, and its change did not pass: the tests the
+    /// fix must turn green still fail, or the change did not build or apply.
     ChangedFixStillFails,
-    /// It broke tests that passed before.
-    BrokeOtherTests,
-    /// None of the rules could be applied: the files they read are missing.
+    /// No rule fits what the run left, often because a file the rules read is missing.
     NotSorted,
 }
 
@@ -54,10 +57,10 @@ impl Cause {
         Cause::SandboxFailed,
         Cause::RanOut,
         Cause::NoChange,
+        Cause::BrokeOtherTests,
         Cause::NoLookAtFix,
         Cause::LookedChangedElsewhere,
         Cause::ChangedFixStillFails,
-        Cause::BrokeOtherTests,
         Cause::NotSorted,
     ];
 
@@ -67,15 +70,17 @@ impl Cause {
             Self::SandboxFailed => "The sandbox or the agent program failed",
             Self::RanOut => "It ran out of time, steps or disk",
             Self::NoChange => "It handed in no code change",
-            Self::NoLookAtFix => "Its session shows no look at a file the real fix changed",
+            Self::BrokeOtherTests => "The new tests pass, but it broke tests that passed before",
+            Self::NoLookAtFix => {
+                "It never looked at a file the real fix changed, as far as its log shows"
+            }
             Self::LookedChangedElsewhere => {
                 "It looked at a file the real fix changed, but changed other files"
             }
             Self::ChangedFixStillFails => {
-                "It changed a file the real fix changed, and the tests still fail"
+                "It changed a file the real fix changed, but the change did not pass"
             }
-            Self::BrokeOtherTests => "It broke tests that passed before",
-            Self::NotSorted => "Not sorted: the files needed were not read",
+            Self::NotSorted => "Cause unknown: what the run left fits no known cause",
         }
     }
 }
@@ -146,13 +151,13 @@ fn applies(cause: Cause, failure: FailureClass, facts: &Facts) -> bool {
         Cause::NoChange => {
             failure == FailureClass::NoPatch || facts.handed_in_change == Some(false)
         }
-        Cause::NoLookAtFix => looks.is_some_and(|files| !files.never_looked.is_empty()),
+        Cause::BrokeOtherTests => only_broke_other_tests(failure, facts.grade),
+        Cause::NoLookAtFix => {
+            looks.is_some_and(|files| files.changed.is_empty() && !files.never_looked.is_empty())
+        }
         Cause::LookedChangedElsewhere => looks
             .is_some_and(|files| files.changed.is_empty() && !files.looked_not_changed.is_empty()),
-        Cause::ChangedFixStillFails => {
-            changed_a_fix_file(facts) && !only_broke_other_tests(failure, facts.grade)
-        }
-        Cause::BrokeOtherTests => failure == FailureClass::Regression,
+        Cause::ChangedFixStillFails => changed_a_fix_file(facts),
         Cause::NotSorted => true,
     }
 }
@@ -244,11 +249,12 @@ mod tests {
             cause_of(&tests_failed, Some(&changed)),
             Some(Cause::ChangedFixStillFails)
         );
-        // A file it never looked at comes before a file it changed.
-        let part = files(&["src/lib.rs"], &[], &["src/uri.rs"]);
+        // A change to a file of the fix outweighs a file of the fix it never opened, such as
+        // a changelog: the place was found.
+        let part = files(&["src/lib.rs"], &[], &["CHANGELOG.md"]);
         assert_eq!(
             cause_of(&tests_failed, Some(&part)),
-            Some(Cause::NoLookAtFix)
+            Some(Cause::ChangedFixStillFails)
         );
         // The sandbox comes before everything the session shows.
         let lost = failed(FailureClass::InfraError);
@@ -299,6 +305,29 @@ mod tests {
         );
         // Without a session nothing says where it looked; the grade still does.
         assert_eq!(cause_of(&regression, None), Some(Cause::BrokeOtherTests));
+        // The new tests pass, so the place was found: where it looked does not come first.
+        let never = files(&[], &[], &["src/lib.rs"]);
+        let looked = files(&[], &["src/lib.rs"], &[]);
+        for seen in [&never, &looked] {
+            assert_eq!(
+                cause_of(&regression, Some(seen)),
+                Some(Cause::BrokeOtherTests)
+            );
+        }
+        // New tests that still fail, with nothing else to go on, are not guessed at.
+        let both_broken = failed(FailureClass::Regression);
+        assert_eq!(cause_of(&both_broken, None), Some(Cause::NotSorted));
+    }
+
+    #[test]
+    fn a_change_that_did_not_build_or_apply_is_not_said_to_fail_its_tests() {
+        let changed = files(&["src/lib.rs"], &[], &[]);
+        for failure in [FailureClass::BuildFailed, FailureClass::PatchFailed] {
+            let cause = cause_of(&failed(failure), Some(&changed));
+            assert_eq!(cause, Some(Cause::ChangedFixStillFails));
+            let words = cause.map(Cause::in_words).unwrap_or_default();
+            assert!(!words.contains("tests"), "{words}");
+        }
     }
 
     #[test]
@@ -369,10 +398,26 @@ mod tests {
         assert_eq!(counts["flint"][&Cause::NoLookAtFix], 2);
         assert_eq!(counts["flint"][&Cause::RanOut], 1);
         assert_eq!(counts["claude"].len(), 1);
-        assert_eq!(
-            Cause::IN_ORDER.len(),
-            8,
-            "every cause has a place in the order"
-        );
+    }
+
+    #[test]
+    fn every_cause_has_exactly_one_place_in_the_order() {
+        // Every cause once, in the order they are declared. A new cause does not compile until
+        // it has an arm here, which puts it in this chain.
+        let next = |cause: Cause| match cause {
+            Cause::SandboxFailed => Some(Cause::RanOut),
+            Cause::RanOut => Some(Cause::NoChange),
+            Cause::NoChange => Some(Cause::BrokeOtherTests),
+            Cause::BrokeOtherTests => Some(Cause::NoLookAtFix),
+            Cause::NoLookAtFix => Some(Cause::LookedChangedElsewhere),
+            Cause::LookedChangedElsewhere => Some(Cause::ChangedFixStillFails),
+            Cause::ChangedFixStillFails => Some(Cause::NotSorted),
+            Cause::NotSorted => None,
+        };
+        let every: Vec<Cause> =
+            std::iter::successors(Some(Cause::SandboxFailed), |c| next(*c)).collect();
+        let mut in_order = Cause::IN_ORDER.to_vec();
+        in_order.sort();
+        assert_eq!(in_order, every, "each cause once, none missing");
     }
 }
