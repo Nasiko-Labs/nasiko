@@ -45,6 +45,10 @@ export function OverviewTab({
   // Needs attention covers `crashed` and `failed`; a failed deploy isn't a crash.
   const failed = raw === 'failed'
   const cardTitle = failed ? copy.failedTitle : copy.crashTitle
+  // Sync, the credential and the connection settings are the owner's alone (not a superuser's): Sync can send the
+  // owner's messages and credential to another host (nasiko-cloud-rs `external.rs` `owned_external_agent`).
+  const me = useQuery(meQuery).data
+  const ownsExternal = isExternal(agent) && !!me?.sub && me.sub === agent.ownerId
 
   return (
     <div className="space-y-4">
@@ -92,9 +96,7 @@ export function OverviewTab({
         </section>
       ) : null}
 
-      {isExternal(agent) && agent.canManage ? (
-        <ExternalAgentPanel agentId={agent.id} metadata={agent.metadata} />
-      ) : null}
+      {ownsExternal ? <ExternalAgentPanel agentId={agent.id} metadata={agent.metadata} /> : null}
 
       {display === 'not-deployed' && !agent.isHarness ? (
         <Section title={copy.activeVersion}>

@@ -361,7 +361,7 @@ async fn store(state: &AppState, agent_id: Uuid, encrypted: Option<&str>) -> Res
         .map_err(|e| Refusal::internal("external agent credential: database error", e))
 }
 
-/// The agent and its card's scheme, for its owner (or a superuser); see
+/// The agent and its card's scheme, for its owner only; see
 /// `external::owned_external_agent` for the refusals.
 async fn owned_external_scheme(
     state: &AppState,

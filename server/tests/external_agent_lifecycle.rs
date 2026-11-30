@@ -716,5 +716,21 @@ async fn credential_refusals_use_the_standard_error_body() {
         (status, body["code"].as_str()),
         (404, Some("agent_not_found"))
     );
+
+    // A superuser who is not the owner can neither set the credential nor Sync the agent
+    // (which could send the owner's messages and credential to another host).
+    let admin = User::seed(&server, "credential-admin").await;
+    let as_admin = |rb| common::as_superuser(rb, &admin.id, &admin.name);
+    let path = |route: &str| server.url(&format!("/api/agents/{guarded}/{route}"));
+    for (status, body) in [
+        call(as_admin(server.client.put(path("credential"))).json(&json!({"value": "x"}))).await,
+        call(as_admin(server.client.delete(path("credential")))).await,
+        call(as_admin(server.client.post(path("sync")))).await,
+    ] {
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (404, Some("agent_not_found"))
+        );
+    }
     server.cleanup().await;
 }

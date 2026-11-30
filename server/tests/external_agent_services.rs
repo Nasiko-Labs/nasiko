@@ -776,6 +776,17 @@ async fn otlp_and_connect_refusals_use_the_standard_error_body() {
         (not_theirs.0, not_theirs.1.as_str()),
         (404, "agent_not_found")
     );
+    // Not for a superuser either: these routes are the owner's alone.
+    let superuser_not_owner = refusal(
+        connect_as(external, &someone.to_string(), true)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (superuser_not_owner.0, superuser_not_owner.1.as_str()),
+        (404, "agent_not_found")
+    );
     server.cleanup().await;
 }
 

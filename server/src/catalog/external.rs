@@ -392,9 +392,12 @@ pub(super) fn agent_not_found() -> Refusal {
     Refusal::new(StatusCode::NOT_FOUND, "agent_not_found", "agent not found")
 }
 
-/// The agent `raw_id` names, for its owner or a superuser. A bad id, a deleted agent and someone
-/// else's agent are the same `404`, so these routes do not reveal which agents exist; an agent
-/// that is not external is `409 not_external`.
+/// The agent `raw_id` names, for its owner only. Not for a superuser either: Sync can point the
+/// agent at another host, which then receives the owner's messages and stored credential, and
+/// Connect mints keys that act as the agent, while superusers see other users' spend but never
+/// their conversations (DECISIONS #45). A bad id, a deleted agent and someone else's agent are the
+/// same `404`, so these routes do not reveal which agents exist; an agent that is not external is
+/// `409 not_external`.
 pub(super) async fn owned_external_agent(
     state: &AppState,
     claims: &Claims,
@@ -417,7 +420,7 @@ pub(super) async fn owned_external_agent(
     .await
     .map_err(db_error)?
     .ok_or_else(agent_not_found)?;
-    if agent.owner_id != caller && !claims.is_superuser {
+    if agent.owner_id != caller {
         return Err(agent_not_found());
     }
     if agent.workload_kind != EXTERNAL_KIND {

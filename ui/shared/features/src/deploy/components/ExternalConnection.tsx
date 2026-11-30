@@ -128,7 +128,7 @@ export function ConnectSettings({ agentId }: { agentId: string }) {
 
 /**
  * The agent page's panel for an external agent: where its card is, why it is unreachable (when it is), Sync (with a
- * new URL when it moved), its credential and its connection settings. For its owner or a superuser.
+ * new URL when it moved), its credential and its connection settings. For its owner only, not a superuser.
  */
 export function ExternalAgentPanel({
   agentId,
