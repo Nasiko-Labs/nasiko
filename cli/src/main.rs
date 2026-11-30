@@ -49,7 +49,7 @@ const HELP_TEXT: &str = "\
   history    Show message history for a session
   delete-session  Delete a session
   harnesses  List coding-agent harnesses
-  session    Harness sessions (new/show/mode/suspend); chat with `chat --session <id>`
+  session    Harness sessions (new/show/suspend); chat with `chat --session <id>`
   context-strategy  How your chat history is selected (pacms/topk/lastk)
   budget     How much chat history a request carries (low/medium/high)
 
@@ -81,7 +81,7 @@ const HELP_TEXT: &str = "\
   registry   Connect to and browse the artifact registry
 
 \x1b[33mEvals:\x1b[0m
-  eval       Replay finished coding tasks on other models (sessions/new/show/run/report; `local` on this machine)
+  eval       Replay finished coding tasks on other models (sessions/datasets/runs/report; `local` on this machine)
 
 \x1b[33mMCP:\x1b[0m
   mcp        MCP Gateway — connectors, connections, sharing, credentials, oauth, agent-tools
@@ -308,16 +308,7 @@ enum ContextStrategyCommands {
     },
 }
 
-/// Before any TLS: rustls's aws-lc-rs provider for the whole process. ureq uses the process default when there is
-/// one and ring otherwise, and ring has no ML-KEM; with aws-lc-rs every connection offers the hybrid post-quantum key
-/// exchange X25519MLKEM768 first (rustls's `prefer-post-quantum`), so what the CLI sends to a server (sign-in tokens,
-/// agent images, secrets) can't be recorded now and decrypted later. Servers without it get X25519, as before.
-fn install_tls_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
 fn main() -> Result<()> {
-    install_tls_provider();
     let cli = Cli::parse();
     nasiko::config::enable_default_cloud();
 
@@ -494,17 +485,6 @@ mod tests {
     use super::*;
     use nasiko::EvalLocalCommands;
 
-    /// NAS-2001: the provider `main` installs offers the hybrid post-quantum key exchange first, so every server that
-    /// supports it gets it.
-    #[test]
-    fn the_tls_provider_offers_the_post_quantum_hybrid_first() {
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        assert_eq!(
-            provider.kx_groups.first().map(|g| g.name()),
-            Some(rustls::NamedGroup::X25519MLKEM768)
-        );
-    }
-
     #[test]
     fn parses_local_eval_harvest_and_tasks() {
         let cli = Cli::try_parse_from([
@@ -567,8 +547,10 @@ mod tests {
         let cli = Cli::try_parse_from([
             "nasiko",
             "eval",
-            "run",
-            "e1",
+            "runs",
+            "create",
+            "--dataset",
+            "d1",
             "--model",
             "opus",
             "--model",
@@ -580,42 +562,31 @@ mod tests {
         .unwrap();
         let Commands::Eval(EvalCommands::Eval {
             command:
-                EvalSubCommands::Run {
-                    id,
-                    models,
-                    attempts,
-                    wait,
-                    tasks,
+                EvalSubCommands::Runs {
+                    command:
+                        nasiko::EvalRunCommands::Create {
+                            dataset,
+                            models,
+                            attempts,
+                            wait,
+                            tasks,
+                        },
                 },
         }) = cli.command
         else {
-            panic!("expected eval run");
+            panic!("expected eval runs create");
         };
-        assert_eq!(id, "e1");
+        assert_eq!(dataset, "d1");
         assert_eq!(models, vec!["opus", "haiku"]);
         assert_eq!((attempts, wait, tasks.len()), (2, true, 0));
         assert!(
-            Cli::try_parse_from(["nasiko", "eval", "run", "e1"]).is_err(),
+            Cli::try_parse_from(["nasiko", "eval", "runs", "create", "--dataset", "d1"]).is_err(),
             "a run names at least one model"
         );
-        for ok in [
-            vec!["nasiko", "eval", "new", "--limit", "5", "--name", "first"],
-            vec!["nasiko", "eval", "show", "e1"],
-            vec!["nasiko", "eval", "task", "e1", "t1"],
-            vec![
-                "nasiko", "eval", "report", "e1", "--run", "r1", "--format", "md",
-            ],
-            vec!["nasiko", "eval", "cancel", "e1", "r1"],
-            vec!["nasiko", "eval", "retry", "e1", "s1"],
-        ] {
-            assert!(Cli::try_parse_from(&ok).is_ok(), "{ok:?}");
-        }
-        for gone in [
-            ["nasiko", "eval", "datasets"],
-            ["nasiko", "eval", "harnesses"],
-        ] {
-            assert!(Cli::try_parse_from(gone).is_err(), "{gone:?}");
-        }
+        assert!(
+            Cli::try_parse_from(["nasiko", "eval", "datasets", "create", "--limit", "5"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["nasiko", "eval", "tasks", "d1"]).is_ok());
     }
 
     #[test]
@@ -917,7 +888,6 @@ mod tests {
                 nasiko::SessionCommands::New {
                     harness,
                     repo,
-                    mode,
                     json,
                 },
         }) = cli.command
@@ -926,7 +896,6 @@ mod tests {
         };
         assert_eq!(harness, "opencode");
         assert_eq!(repo.as_deref(), Some("https://x/y.git"));
-        assert_eq!(mode, None);
         assert!(!json);
 
         assert!(Cli::try_parse_from(["nasiko", "session", "new"]).is_err());
@@ -936,50 +905,6 @@ mod tests {
         assert!(Cli::try_parse_from(["nasiko", "session", "rm", "s1", "--yes"]).is_ok());
         assert!(Cli::try_parse_from(["nasiko", "session", "rm"]).is_err());
         assert!(Cli::try_parse_from(["nasiko", "harnesses"]).is_ok());
-    }
-
-    #[test]
-    fn session_mode_shows_or_picks_and_chat_mode_needs_a_session() {
-        let cli = Cli::try_parse_from(["nasiko", "session", "mode", "s1"]).unwrap();
-        let Commands::Ops(AgentOpsCommands::Session {
-            command: nasiko::SessionCommands::Mode { id, mode, json },
-        }) = cli.command
-        else {
-            panic!("expected session mode");
-        };
-        assert_eq!((id.as_str(), mode, json), ("s1", None, false));
-
-        let picked =
-            Cli::try_parse_from(["nasiko", "session", "mode", "s1", "agent:plan"]).unwrap();
-        let Commands::Ops(AgentOpsCommands::Session {
-            command: nasiko::SessionCommands::Mode { mode, .. },
-        }) = picked.command
-        else {
-            panic!("expected session mode");
-        };
-        assert_eq!(mode.as_deref(), Some("agent:plan"));
-
-        assert!(Cli::try_parse_from(["nasiko", "session", "mode"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "nasiko",
-                "session",
-                "new",
-                "--harness",
-                "h",
-                "--mode",
-                "plan"
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(["nasiko", "chat", "--session", "s1", "--mode", "ask", "hi"])
-                .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(["nasiko", "chat", "--mode", "ask", "hi"]).is_err(),
-            "--mode only makes sense with --session"
-        );
     }
 
     #[test]

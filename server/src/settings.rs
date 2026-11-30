@@ -18,7 +18,6 @@ pub fn router() -> Router<AppState> {
             get(get_context_tiers).put(update_context_tiers),
         )
         .merge(crate::composio_settings::router())
-        .merge(crate::builtin_mcp::router())
         .merge(write_settings)
 }
 

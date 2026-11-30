@@ -177,16 +177,6 @@ impl Default for DockerCli {
 }
 
 /// The `docker run` arguments for a job (without the binary), detached.
-/// A mount as `docker run -v` takes it. A Windows verbatim path (`\\?\C:\…`, what
-/// `canonicalize` returns there) loses its prefix: Docker reads the `?\C` part's colon as the
-/// separator and refuses the spec.
-fn volume_arg(mount: &Mount) -> String {
-    let host = mount.host.display().to_string();
-    let host = host.strip_prefix(r"\\?\").unwrap_or(&host);
-    let mode = if mount.read_only { ":ro" } else { "" };
-    format!("{host}:{}{mode}", mount.container)
-}
-
 pub fn run_args(job: &JobSpec) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -212,8 +202,9 @@ pub fn run_args(job: &JobSpec) -> Vec<String> {
         },
     ];
     for m in &job.mounts {
+        let mode = if m.read_only { ":ro" } else { "" };
         args.push("-v".into());
-        args.push(volume_arg(m));
+        args.push(format!("{}:{}{mode}", m.host.display(), m.container));
     }
     for (k, v) in &job.env {
         args.push("-e".into());
@@ -328,8 +319,9 @@ impl Containers for DockerCli {
             format!("{LABEL_KEY}={}", svc.label),
         ];
         for m in &svc.mounts {
+            let mode = if m.read_only { ":ro" } else { "" };
             args.push("-v".into());
-            args.push(volume_arg(m));
+            args.push(format!("{}:{}{mode}", m.host.display(), m.container));
         }
         args.push(svc.image.clone());
         args.extend(svc.cmd.iter().cloned());
@@ -481,20 +473,5 @@ pub mod tests {
         ] {
             assert!(args.contains(part), "missing {part:?} in {args}");
         }
-    }
-
-    /// `canonicalize` on Windows gives `\\?\C:\…`, whose extra colon Docker's `-v` cannot parse.
-    #[test]
-    fn a_windows_verbatim_path_mounts_as_a_plain_one() {
-        let mount = |host: &str| Mount {
-            host: PathBuf::from(host),
-            container: "/eval".into(),
-            read_only: true,
-        };
-        assert_eq!(
-            volume_arg(&mount(r"\\?\C:\Users\me\.nasiko\eval\gate")),
-            r"C:\Users\me\.nasiko\eval\gate:/eval:ro"
-        );
-        assert_eq!(volume_arg(&mount("/h")), "/h:/eval:ro");
     }
 }

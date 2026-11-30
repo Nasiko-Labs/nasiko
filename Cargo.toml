@@ -14,8 +14,6 @@ members = [
     "react-agent",
     "acp-client",
     "harness-shim",
-    "harness-tools",
-    "harness-rs",
     "session-token",
     "orchestrator",
     "types",
@@ -25,7 +23,6 @@ members = [
     "coding-policy",
     "oci",
     "flow",
-    "step-dag",
     "redis",
     "leader",
     "hitl",
@@ -53,7 +50,6 @@ nasiko-pricing = { path = "pricing" }
 nasiko-event-store = { path = "event-store" }
 nasiko-savings = { path = "savings" }
 nasiko-flow = { path = "flow" }
-nasiko-step-dag = { path = "step-dag" }
 nasiko-redis = { path = "redis" }
 nasiko-leader = { path = "leader" }
 nasiko-hitl = { path = "hitl" }
@@ -66,7 +62,6 @@ nasiko-runtime = { path = "runtime", default-features = false }
 nasiko-react-agent = { path = "react-agent" }
 nasiko-acp-client = { path = "acp-client" }
 nasiko-harness-shim = { path = "harness-shim" }
-nasiko-harness-tools = { path = "harness-tools" }
 nasiko-session-token = { path = "session-token" }
 nasiko-orchestrator = { path = "orchestrator" }
 nasiko-types = { path = "types" }
@@ -181,10 +176,6 @@ sha2 = "0.10"
 # Already resolved transitively via jsonwebtoken; a direct dep for Ed25519
 # keygen (ring::signature::Ed25519KeyPair).
 ring = "0.17"
-# ECDSA P-256 verification of mobile HITL decisions signed in a phone's secure
-# hardware (`oss/hitl/src/attest.rs`). Already in the lock through the AWS SDK;
-# `pkcs8` reads the SubjectPublicKeyInfo the phones register.
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 hkdf = "0.12"
 hmac = "0.12"
 hex = "0.4"
@@ -195,7 +186,7 @@ rand_distr = "0.5"
 tempfile = "3"
 
 # ─── Archive ────────────────────────────────────────────────────────────────
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 # Word/Excel XML parts (llm-router). 0.42 is the copy the lock already holds.
 quick-xml = { version = "0.42", default-features = false }

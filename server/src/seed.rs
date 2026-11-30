@@ -420,9 +420,6 @@ pub struct InternalAgentSeed {
     /// redeploy (restart, reconcile) gives the container the same environment.
     pub env: HashMap<String, String>,
     pub public: bool,
-    /// Shown in the agent lists and open to direct chat for whoever may access it, while staying out of routing
-    /// and discovery (`agents.listed`, migration 0131). For a platform agent people work with by name.
-    pub listed: bool,
     /// Where the agent's persistent writable volume is mounted — the internal
     /// agent's `--writable-path`. `None` deploys without one, which leaves no
     /// writable path at all where the runtime makes the root filesystem
@@ -450,7 +447,6 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
         force_pull,
         env: extra_env,
         public,
-        listed,
         writable_path,
     } = seed;
     if let Some(path) = writable_path.as_deref()
@@ -498,12 +494,10 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
                     || stored_writable(&state.db, agent.id).await.ok()
                         != Some((writable_path.is_some(), writable_path.clone()));
             let _ = sqlx::query(
-                "UPDATE agents SET is_public = $2, listed = $3 WHERE id = $1 \
-                 AND (is_public IS DISTINCT FROM $2 OR listed IS DISTINCT FROM $3)",
+                "UPDATE agents SET is_public = $2 WHERE id = $1 AND is_public IS DISTINCT FROM $2",
             )
             .bind(agent.id)
             .bind(public)
-            .bind(listed)
             .execute(&state.db)
             .await;
             if image_changed || settings_changed || force_pull {
@@ -544,8 +538,8 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
         }
         None => {
             let inserted = sqlx::query_as::<_, Agent>(
-                r#"INSERT INTO agents (name, owner_id, image, status, is_public, is_internal, listed, writable, writable_path, parking_policy, metadata)
-                   VALUES ($1, $2, $3, 'deploying', $4, true, $8, $5, $6, $7, '{"seed": true}')
+                r#"INSERT INTO agents (name, owner_id, image, status, is_public, is_internal, writable, writable_path, parking_policy, metadata)
+                   VALUES ($1, $2, $3, 'deploying', $4, true, $5, $6, $7, '{"seed": true}')
                    RETURNING *"#,
             )
             .bind(&agent_name)
@@ -555,7 +549,6 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
             .bind(writable_path.is_some())
             .bind(&writable_path)
             .bind(ParkingPolicy::Resident.as_str())
-            .bind(listed)
             .fetch_one(&state.db)
             .await;
             match inserted {
@@ -915,39 +908,38 @@ pub(crate) fn toolkit_description(toolkit: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn toolkit_logo_url(toolkit: &str) -> Option<&'static str> {
-    nasiko_mcp_gateway::logos::for_name(toolkit)
-}
-
-/// Give a Composio toolkit registered before logos were stored inline its mark: it has none, or the
-/// simple-icons link an earlier release seeded (a CDN the UI's CSP refuses). A logo an admin set to
-/// anything else stays, an inline `data:` image included: it cannot be told from a mark we shipped, so
-/// changing a shipped mark later means matching the old value exactly here, never every `data:` image.
-pub async fn refresh_toolkit_logos(db: &sqlx::PgPool) {
-    let (names, logos): (Vec<&str>, Vec<&str>) = KNOWN_TOOLKITS
-        .iter()
-        .filter_map(|t| toolkit_logo_url(t).map(|logo| (*t, logo)))
-        .unzip();
-    let result = sqlx::query(
-        "UPDATE mcp_connectors c SET logo_url = v.logo \
-         FROM unnest($1::text[], $2::text[]) AS v(name, logo) \
-         WHERE c.provider_type = 'composio' AND c.name = v.name AND ( \
-               c.logo_url IS NULL \
-            OR c.logo_url LIKE 'https://cdn.jsdelivr.net/npm/simple-icons@%')",
-    )
-    .bind(&names)
-    .bind(&logos)
-    .execute(db)
-    .await;
-    match result {
-        Ok(done) if done.rows_affected() > 0 => {
-            info!(
-                toolkits = done.rows_affected(),
-                "refreshed Composio toolkit logos"
-            )
+    // simple-icons on jsdelivr CDN — monochrome SVGs, always available.
+    Some(match toolkit {
+        "slack" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/slack.svg",
+        "gmail" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/gmail.svg",
+        "github" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/github.svg",
+        "notion" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/notion.svg",
+        "jira" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/jira.svg",
+        "linear" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/linear.svg",
+        "asana" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/asana.svg",
+        "trello" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/trello.svg",
+        "discord" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/discord.svg",
+        "dropbox" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/dropbox.svg",
+        "salesforce" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/salesforce.svg",
+        "hubspot" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/hubspot.svg",
+        "zendesk" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/zendesk.svg",
+        "intercom" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/intercom.svg",
+        "stripe" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/stripe.svg",
+        "airtable" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/airtable.svg",
+        "clickup" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/clickup.svg",
+        "monday" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/monday.svg",
+        "gitlab" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/gitlab.svg",
+        "pagerduty" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/pagerduty.svg",
+        "sentry" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/sentry.svg",
+        "confluence" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/confluence.svg",
+        "bitbucket" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/bitbucket.svg",
+        "googlecalendar" => {
+            "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/googlecalendar.svg"
         }
-        Ok(_) => {}
-        Err(e) => warn!(%e, "could not refresh Composio toolkit logos"),
-    }
+        "googledrive" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/googledrive.svg",
+        "googlesheets" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/googlesheets.svg",
+        _ => return None,
+    })
 }
 
 /// The Composio toolkits an admin can switch on from Settings — the ones with a

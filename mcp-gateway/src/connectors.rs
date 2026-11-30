@@ -9,98 +9,18 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::builtin_catalog::{self, BuiltinMcp};
 use crate::error::{McpError, Result};
-use crate::net::{OutboundClient, UrlNetwork};
 use crate::oauth::ClientOnboarding;
 use crate::permissions;
 use crate::provider::first_str;
 use crate::provider::generic::MCP_PROTOCOL_VERSION;
 use crate::repo::{self, McpConnector, NewConnector};
 use crate::state::McpState;
-use crate::types::{AccessReason, GrantType, PUBLIC_GRANTEE};
+use crate::types::{GrantType, PUBLIC_GRANTEE};
 
 pub const AUTH_TYPES: [&str; 5] = ["none", "bearer", "basic", "oauth2", "url_param"];
 
-/// Longest connector description accepted. A description is untrusted text that
-/// other users read on a connector card (and a shared connector reaches people
-/// who did not write it), so it is bounded like any user input.
-pub const MAX_DESCRIPTION_CHARS: usize = 1000;
-/// Longest connector display name accepted.
-pub const MAX_DISPLAY_NAME_CHARS: usize = 80;
-
-/// Refuse a caller-supplied display name or description over its limit.
-fn check_text_limits(display_name: Option<&str>, description: Option<&str>) -> Result<()> {
-    if display_name.is_some_and(|d| d.chars().count() > MAX_DISPLAY_NAME_CHARS) {
-        return Err(McpError::BadRequest(format!(
-            "display_name must be at most {MAX_DISPLAY_NAME_CHARS} characters"
-        )));
-    }
-    if description.is_some_and(|d| d.chars().count() > MAX_DESCRIPTION_CHARS) {
-        return Err(McpError::BadRequest(format!(
-            "description must be at most {MAX_DESCRIPTION_CHARS} characters"
-        )));
-    }
-    Ok(())
-}
-
-/// Whether an update changes what an admin reviewed when making a connector
-/// public: the server it points at, and the text users read on its card.
-fn changes_reviewed_fields(connector: &McpConnector, input: &UpdateConnectorInput) -> bool {
-    fn differs(new: Option<&String>, old: Option<&String>) -> bool {
-        new.is_some_and(|n| Some(n) != old)
-    }
-    differs(input.url.as_ref(), connector.url.as_ref())
-        || differs(input.description.as_ref(), connector.description.as_ref())
-        || differs(input.display_name.as_ref(), connector.display_name.as_ref())
-        || differs(input.logo_url.as_ref(), connector.logo_url.as_ref())
-}
-
-/// Longest tool description passed on from a third-party server. Tool
-/// descriptions are the text that reaches the model, written by whoever runs
-/// the server, so they are bounded like its `instructions`.
-pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 4 * 1024;
-
-/// `text` cut to at most `max` bytes, at a char boundary.
-fn truncate_bytes(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-/// A tool description bounded to [`MAX_TOOL_DESCRIPTION_BYTES`].
-pub fn cap_tool_description(description: &str) -> &str {
-    truncate_bytes(description, MAX_TOOL_DESCRIPTION_BYTES)
-}
-
-/// Cut a description the server or a model wrote to the same limit, so a
-/// fallback cannot carry more than a caller could have typed.
-fn bounded_description(description: Option<String>) -> Option<String> {
-    description.map(|d| match d.char_indices().nth(MAX_DESCRIPTION_CHARS) {
-        Some((cut, _)) => d[..cut].to_string(),
-        None => d,
-    })
-}
-
-/// The built-in a server stands for: an `mcp_server` at a built-in's URL.
-fn builtin_of(c: &McpConnector) -> Option<&'static BuiltinMcp> {
-    (c.provider_type == "mcp_server")
-        .then(|| c.url.as_deref().and_then(builtin_catalog::for_url))
-        .flatten()
-}
-
 pub fn connector_dto(c: &McpConnector) -> Value {
-    // A server with no logo of its own takes the built-in's when it points at the same URL, so a
-    // hand-added Linear looks like the shipped one.
-    let logo_url = c
-        .logo_url
-        .clone()
-        .or_else(|| builtin_of(c).map(|b| b.logo.to_string()));
     json!({
         "connector_id": c.id,
         "provider_type": c.provider_type,
@@ -113,13 +33,12 @@ pub fn connector_dto(c: &McpConnector) -> Value {
         "credential_header_name": c.credential_header_name,
         "description": c.description,
         "display_name": c.display_name,
-        "logo_url": logo_url,
+        "logo_url": c.logo_url,
         "is_active": c.active(),
         "oauth_configured": c.oauth_configured(),
         "oauth_scopes": c.oauth_scopes,
         "oauth_send_resource": c.oauth_send_resource,
         "source_kind": c.source_kind,
-        "private_network": c.private_network,
         "build_status": c.build_status,
         "setup_status": c.setup_status,
         "setup_error": c.setup_error,
@@ -207,7 +126,10 @@ fn cap_instructions(instructions: String) -> String {
     if instructions.len() <= MAX_INSTRUCTIONS_BYTES {
         return instructions;
     }
-    let end = truncate_bytes(&instructions, MAX_INSTRUCTIONS_BYTES).len();
+    let mut end = MAX_INSTRUCTIONS_BYTES;
+    while !instructions.is_char_boundary(end) {
+        end -= 1;
+    }
     tracing::warn!(
         original_bytes = instructions.len(),
         capped_bytes = end,
@@ -291,46 +213,14 @@ pub(crate) async fn probe_initialize(
     Ok((auth_type, status.as_u16(), metadata))
 }
 
-/// Whether a caller may point a connector at a private network the operator opened
-/// (`MCP_PRIVATE_NETWORKS`): an admin may, and the platform's own boot-time registrations
-/// (`SEED_CONNECTORS`, the built-in catalog), which the operator configured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrivateNetworkAccess {
-    Allowed,
-    Denied,
-}
-
-/// Where `url` is, refusing a private one to a caller without [`PrivateNetworkAccess`]. The
-/// refusal is the one an address outside every opened range gets, so a caller who may not add a
-/// private connector can't use the probe to learn which internal hosts and ports are opened.
-async fn connector_url_network(
-    state: &McpState,
-    url: &str,
-    access: PrivateNetworkAccess,
-) -> Result<UrlNetwork> {
-    let network = crate::net::classify_connector_url(&state.egress, url).await?;
-    if network == UrlNetwork::Private && access == PrivateNetworkAccess::Denied {
-        return Err(McpError::BadRequest(
-            "url resolves to a disallowed (private/internal) address".into(),
-        ));
-    }
-    Ok(network)
-}
-
 /// `POST /connectors/probe` — detect a server's auth type without storing anything.
-pub async fn probe_connector_view(
-    state: &McpState,
-    url: &str,
-    access: PrivateNetworkAccess,
-) -> Result<Value> {
+pub async fn probe_connector_view(state: &McpState, url: &str) -> Result<Value> {
     let url = url.trim_end_matches('/').to_string();
-    let private = connector_url_network(state, &url, access).await? == UrlNetwork::Private;
-    // The classification is a one-shot pre-check; the probe itself goes through
-    // the client whose resolver enforces the same rules, so a rebinding DNS
-    // can't point it elsewhere between the two resolutions.
-    let mut view = probe_server(&state.outbound(private), &url).await?;
-    view["private_network"] = json!(private);
-    Ok(view)
+    crate::net::validate_public_url(&url).await?;
+    // Guarded client: `validate_public_url` is a one-shot pre-check; the probe
+    // itself must go through the SSRF/DNS-rebinding-guarded client so a rebinding
+    // DNS can't point it at an internal address between the two resolutions.
+    probe_server(&state.guarded_http_client, &url).await
 }
 
 /// How the probe tells the user to onboard an OAuth client, from what the
@@ -372,30 +262,30 @@ fn oauth_probe_view(url: &str, onboarding: Option<ClientOnboarding>) -> Value {
     })
 }
 
-async fn probe_server(outbound: &OutboundClient, url: &str) -> Result<Value> {
+async fn probe_server(http: &reqwest::Client, url: &str) -> Result<Value> {
     // Primary: RFC 9728 direct discovery — the MCP spec's own recommended
     // method, and deterministic when a server implements it (unlike guessing
     // from a bare unauthenticated response, which is a real, verified source
     // of false classifications — see classify_response's doc comment).
-    if let Some(rm) = crate::oauth::fetch_protected_resource_metadata(outbound, url).await {
+    if let Some(rm) = crate::oauth::fetch_protected_resource_metadata(http, url).await {
         // One extra hop: check the authorization-server metadata so the
         // frontend knows whether client credentials are required or can be
         // obtained via DCR (RFC 7591), and whether a secret is needed.
-        let onboarding = crate::oauth::as_client_onboarding(outbound, &rm).await;
+        let onboarding = crate::oauth::as_client_onboarding(http, &rm).await;
         return Ok(oauth_probe_view(url, onboarding));
     }
 
     // Fallback: no well-known metadata found (either the server doesn't
     // support OAuth, or — confirmed live for at least one real server,
     // Atlassian — it does but doesn't publish RFC 9728 metadata at all).
-    let (detected, status, metadata) = probe_initialize(outbound.http(), url)
+    let (detected, status, metadata) = probe_initialize(http, url)
         .await
         .map_err(|e| McpError::Backend(format!("could not reach MCP server: {e}")))?;
 
     if detected == DetectedAuthType::OAuth2 {
         // Some servers (Entra ID behind API Management) publish authorization
         // server metadata at their own origin instead of RFC 9728 documents.
-        let onboarding = crate::oauth::origin_client_onboarding(outbound, url).await;
+        let onboarding = crate::oauth::origin_client_onboarding(http, url).await;
         let mut resp = oauth_probe_view(url, onboarding);
         resp["instructions"] = json!(metadata.description_fallback());
         return Ok(resp);
@@ -405,7 +295,7 @@ async fn probe_server(outbound: &OutboundClient, url: &str) -> Result<Value> {
         // A plain Bearer challenge can still front a server that is its own
         // authorization server (MCP 2025-03-26 style, e.g. Atlassian); agree
         // with discovery, which would authorize it through the origin.
-        if let Some(onboarding) = crate::oauth::origin_client_onboarding(outbound, url).await {
+        if let Some(onboarding) = crate::oauth::origin_client_onboarding(http, url).await {
             let mut resp = oauth_probe_view(url, Some(onboarding));
             resp["instructions"] = json!(metadata.description_fallback());
             return Ok(resp);
@@ -461,13 +351,11 @@ pub struct NewConnectorInput {
     pub oauth_send_resource: Option<bool>,
 }
 
-/// Register a custom MCP connector owned by `owner_id` (private until shared). A URL on a
-/// private network the operator opened needs [`PrivateNetworkAccess::Allowed`].
+/// Register a custom MCP connector owned by `owner_id` (private until shared).
 pub async fn register_connector(
     state: &McpState,
     owner_id: Uuid,
     input: NewConnectorInput,
-    access: PrivateNetworkAccess,
 ) -> Result<McpConnector> {
     if !AUTH_TYPES.contains(&input.auth_type.as_str()) {
         return Err(McpError::BadRequest(format!(
@@ -479,9 +367,7 @@ pub async fn register_connector(
             "url_param_name is required when auth_type='url_param'".into(),
         ));
     }
-    check_text_limits(input.display_name.as_deref(), input.description.as_deref())?;
-    let private_network =
-        connector_url_network(state, &input.url, access).await? == UrlNetwork::Private;
+    crate::net::validate_public_url(&input.url).await?;
     crate::net::validate_connector_headers(
         input
             .headers
@@ -547,7 +433,7 @@ pub async fn register_connector(
     // Never blocks or fails registration — a server requiring auth even for
     // `initialize` (e.g. Notion) or one that simply doesn't set `instructions`
     // just leaves both `None`, same as before this existed.
-    let probed = probe_initialize(state.outbound(private_network).http(), &input.url)
+    let probed = probe_initialize(&state.guarded_http_client, &input.url)
         .await
         .map(|(_, _, metadata)| metadata)
         .unwrap_or_default();
@@ -573,7 +459,6 @@ pub async fn register_connector(
         .await;
         description = result.server_description;
     }
-    let description = bounded_description(description);
 
     let connector = repo::create_connector(
         &state.db,
@@ -596,7 +481,6 @@ pub async fn register_connector(
             build_status: None,
             oauth_scopes: oauth_scopes.clone(),
             oauth_send_resource: input.oauth_send_resource,
-            private_network,
             ..Default::default()
         },
     )
@@ -672,15 +556,12 @@ pub struct UpdateConnectorInput {
 
 /// Update an owned custom connector (owner or admin). Avoids the destructive
 /// delete+recreate that would CASCADE away every connected user's credentials.
-/// A new URL is classified again, so moving a connector onto (or keeping it on) a
-/// private network needs [`PrivateNetworkAccess::Allowed`]; other changes don't.
 pub async fn update_connector(
     state: &McpState,
     caller: Uuid,
     is_admin: bool,
     id: Uuid,
     input: UpdateConnectorInput,
-    access: PrivateNetworkAccess,
 ) -> Result<McpConnector> {
     let connector = repo::get_connector_by_id(&state.db, id)
         .await?
@@ -693,19 +574,6 @@ pub async fn update_connector(
     if !is_admin && connector.owner_id != Some(caller) {
         return Err(McpError::Forbidden(
             "this connector does not belong to you".into(),
-        ));
-    }
-    // An admin approved a public connector's server and card text for every
-    // user. The owner may not swap them afterwards: an admin can, or the owner
-    // can stop sharing it publicly first.
-    if !is_admin
-        && changes_reviewed_fields(&connector, &input)
-        && repo::is_public_connector(&state.db, id).await?
-    {
-        return Err(McpError::Forbidden(
-            "this connector is shared with everyone: ask an admin to change its URL, name, \
-             description or logo, or stop sharing it publicly first"
-                .into(),
         ));
     }
 
@@ -731,11 +599,9 @@ pub async fn update_connector(
             "url_param_name is required when auth_type='url_param'".into(),
         ));
     }
-    check_text_limits(input.display_name.as_deref(), input.description.as_deref())?;
-    let private_network = match &input.url {
-        Some(url) => Some(connector_url_network(state, url, access).await? == UrlNetwork::Private),
-        None => None,
-    };
+    if let Some(url) = &input.url {
+        crate::net::validate_public_url(url).await?;
+    }
     crate::net::validate_connector_headers(
         input
             .headers
@@ -776,21 +642,11 @@ pub async fn update_connector(
             is_active: input.is_active,
             oauth_scopes: input.oauth_scopes,
             oauth_send_resource: input.oauth_send_resource,
-            private_network,
         },
     )
     .await?;
     tracing::info!(name = %updated.name, "updated mcp connector");
     Ok(updated)
-}
-
-/// The tools to show on a card: the ones a sync found, else what a built-in offered when the
-/// catalog was written, since a server that wants a sign-in has none to read until someone connects.
-fn shown_tool_count(synced: i64, c: &McpConnector) -> i64 {
-    if synced > 0 {
-        return synced;
-    }
-    builtin_of(c).map_or(0, |b| i64::from(b.tool_count))
 }
 
 /// `GET /api/mcp/connectors` — custom connectors visible to the caller,
@@ -861,32 +717,16 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    // `(username, is_superuser)` per owner. A connector a superuser owns is
-    // the platform's own (`official`); any other is community-made, and the
-    // card says so — its name, logo and description are the owner's words.
-    let owners: HashMap<Uuid, (String, bool)> = if owner_ids.is_empty() {
+    let owner_names: HashMap<Uuid, String> = if owner_ids.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (Uuid, String, bool)>(
-            "SELECT id, username, is_superuser FROM users WHERE id = ANY($1)",
-        )
-        .bind(&owner_ids)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, username, is_superuser)| (id, (username, is_superuser)))
-        .collect()
-    };
-
-    // The platform's own copies of built-in servers (`mcp_builtin_connectors`); a hand-added server at
-    // the same URL, or an admin's own of the same name, is not one.
-    let builtins: HashSet<Uuid> = if ids.is_empty() {
-        HashSet::new()
-    } else {
-        repo::builtin_connector_ids(&state.db, &ids)
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, username FROM users WHERE id = ANY($1)")
+            .bind(&owner_ids)
+            .fetch_all(&state.db)
             .await
             .unwrap_or_default()
+            .into_iter()
+            .collect()
     };
 
     let mut created_by_you = Vec::new();
@@ -894,18 +734,11 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
 
     for c in &connectors {
         let is_owner = c.owner_id == Some(user_id);
-        let owner = c.owner_id.and_then(|oid| owners.get(&oid));
-        let owner_username = owner.map(|(username, _)| username);
+        let owner_username = c.owner_id.and_then(|oid| owner_names.get(&oid));
         let mut dto = connector_dto(c);
-        let official = owner.is_some_and(|(_, is_superuser)| *is_superuser);
-        dto["official"] = json!(official);
-        dto["builtin"] = json!(builtins.contains(&c.id));
         dto["is_owner"] = json!(is_owner);
         dto["version"] = json!(version_map.get(&c.id));
-        dto["tool_count"] = json!(shown_tool_count(
-            tool_counts.get(&c.id).copied().unwrap_or(0),
-            c
-        ));
+        dto["tool_count"] = json!(tool_counts.get(&c.id).copied().unwrap_or(0));
         dto["is_connected"] = json!(connected_set.contains(&c.id));
         dto["owner_username"] = json!(owner_username);
 
@@ -922,21 +755,6 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
         "shared_with_you": shared_with_you,
         "total": total,
     }))
-}
-
-/// Whether a superuser owns the connector — the platform's own, shown as
-/// official. An unreadable owner reads as not official.
-async fn owned_by_superuser(state: &McpState, owner_id: Option<Uuid>) -> bool {
-    let Some(owner_id) = owner_id else {
-        return false;
-    };
-    sqlx::query_scalar::<_, bool>("SELECT is_superuser FROM users WHERE id = $1")
-        .bind(owner_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false)
 }
 
 /// `GET /api/mcp/connectors/{id}` — a single connector. 404s (not 403) when the
@@ -960,12 +778,6 @@ pub async fn get_connector_view(
         .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
     let mut dto = connector_dto(&connector);
     dto["is_owner"] = json!(connector.owner_id == Some(user_id));
-    dto["official"] = json!(owned_by_superuser(state, connector.owner_id).await);
-    dto["builtin"] = json!(
-        repo::builtin_connector_ids(&state.db, &[connector_id])
-            .await
-            .is_ok_and(|ids| ids.contains(&connector_id))
-    );
 
     // Tools — full list with names and UI-summarized descriptions (see
     // `permissions::summarize_description`'s doc for why this is shared).
@@ -1238,15 +1050,6 @@ pub async fn create_share_grant(
     grant_type: &str,
     grantee_id: &str,
 ) -> Result<Value> {
-    // Making a connector public lists it, with its owner's name, logo and
-    // description, for every user of the deployment; on a shared plane that is
-    // a way to put text in front of strangers and their models. Only an admin
-    // may do it; owners still share with named users and agents.
-    if grant_type == GrantType::Public.as_str() && !is_admin {
-        return Err(McpError::Forbidden(
-            "only an administrator can make a connector public".into(),
-        ));
-    }
     let connector = if grant_type == "agent" {
         let agent_id = Uuid::parse_str(grantee_id)
             .map_err(|_| McpError::BadRequest("invalid agent id".into()))?;
@@ -1404,29 +1207,22 @@ pub async fn revoke_share(
     Ok(())
 }
 
-/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants, plus who
+/// `GET /api/mcp/connectors/{id}/share` — list a connector's grants, plus who
 /// has access and why (`access_reasons`, EE-aware via the authorizer seam)
-/// and whether it's public (a flag, not a per-person reason). Email addresses
-/// only when `shows_emails` (the caller can manage users).
+/// and whether it's public (a flag, not a per-person reason).
 pub async fn list_shares_view(
     state: &McpState,
     caller: Uuid,
     is_admin: bool,
-    shows_emails: bool,
     connector_id: Uuid,
 ) -> Result<Value> {
     let connector = owned_shareable(state, caller, is_admin, connector_id).await?;
     let grants = repo::list_grants_for_connector(&state.db, connector.id).await?;
     let is_public = grants.iter().any(|g| g.grant_type == "public");
-    let mut access_reasons = state
+    let access_reasons = state
         .authorizer
         .list_access_reasons(&state.db, &connector)
         .await?;
-    if !shows_emails {
-        access_reasons
-            .iter_mut()
-            .for_each(AccessReason::hide_address);
-    }
     let data: Vec<Value> = grants
         .into_iter()
         .map(|g| {
@@ -1647,28 +1443,6 @@ async fn connectors_reachable_in_order(
 mod tests {
     use super::*;
 
-    #[test]
-    fn text_limits_refuse_an_overlong_display_name_or_description() {
-        let long_name = "n".repeat(MAX_DISPLAY_NAME_CHARS + 1);
-        let long_description = "d".repeat(MAX_DESCRIPTION_CHARS + 1);
-        assert!(check_text_limits(Some("GitHub"), Some("Issues and PRs")).is_ok());
-        assert!(check_text_limits(None, None).is_ok());
-        assert!(check_text_limits(Some(&long_name), None).is_err());
-        assert!(check_text_limits(None, Some(&long_description)).is_err());
-    }
-
-    #[test]
-    fn a_fallback_description_is_cut_on_a_character_boundary() {
-        let long = "é".repeat(MAX_DESCRIPTION_CHARS + 5);
-        let cut = bounded_description(Some(long)).unwrap();
-        assert_eq!(cut.chars().count(), MAX_DESCRIPTION_CHARS);
-        assert_eq!(
-            bounded_description(Some("short".into())).as_deref(),
-            Some("short")
-        );
-        assert_eq!(bounded_description(None), None);
-    }
-
     #[tokio::test]
     async fn probe_reads_public_client_support_from_origin_metadata() {
         let mut server = mockito::Server::new_async().await;
@@ -1696,12 +1470,9 @@ mod tests {
             .create_async()
             .await;
 
-        let view = probe_server(
-            &OutboundClient::public(reqwest::Client::new()),
-            &format!("{}/mcp", server.url()),
-        )
-        .await
-        .expect("probe succeeds");
+        let view = probe_server(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+            .await
+            .expect("probe succeeds");
 
         assert_eq!(view["auth_type"], "oauth2");
         assert_eq!(view["supports_dcr"], false);
@@ -1757,12 +1528,9 @@ mod tests {
             .create_async()
             .await;
 
-        let view = probe_server(
-            &OutboundClient::public(reqwest::Client::new()),
-            &format!("{}/mcp", server.url()),
-        )
-        .await
-        .expect("probe succeeds");
+        let view = probe_server(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+            .await
+            .expect("probe succeeds");
 
         assert_eq!(view["auth_type"], "oauth2");
         assert_eq!(view["supports_dcr"], true);
@@ -1773,12 +1541,9 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         mount_plain_bearer_server(&mut server).await;
 
-        let view = probe_server(
-            &OutboundClient::public(reqwest::Client::new()),
-            &format!("{}/mcp", server.url()),
-        )
-        .await
-        .expect("probe succeeds");
+        let view = probe_server(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
+            .await
+            .expect("probe succeeds");
 
         assert_eq!(view["auth_type"], "bearer");
         assert_eq!(view["requires"], "api_key_input");
@@ -2060,85 +1825,5 @@ mod tests {
             metadata.description_fallback().as_deref(),
             Some("Full guide.")
         );
-    }
-
-    fn server_at(url: &str, logo_url: Option<&str>) -> McpConnector {
-        McpConnector {
-            id: Uuid::new_v4(),
-            provider_type: "mcp_server".into(),
-            owner_id: None,
-            name: "linear".into(),
-            display_name: None,
-            logo_url: logo_url.map(str::to_string),
-            description: None,
-            instructions: None,
-            auth_config_id: None,
-            auth_scheme: None,
-            use_composio_managed: None,
-            url: Some(url.into()),
-            transport: Some("streamable_http".into()),
-            auth_type: Some("oauth2".into()),
-            url_param_name: None,
-            credential_header_name: None,
-            headers: None,
-            is_active: Some(true),
-            oauth_authorization_endpoint: None,
-            oauth_token_endpoint: None,
-            oauth_client_id: None,
-            oauth_client_secret: None,
-            oauth_scopes: None,
-            oauth_send_resource: None,
-            source_kind: crate::repo::SourceKind::ExternalUrl,
-            auto_enable: false,
-            build_status: None,
-            container_image_tag: None,
-            setup_status: None,
-            setup_error: None,
-            private_network: false,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        }
-    }
-
-    fn linear() -> &'static BuiltinMcp {
-        builtin_catalog::for_url("https://mcp.linear.app/mcp").unwrap()
-    }
-
-    #[test]
-    fn a_built_in_with_no_synced_tools_shows_the_count_the_catalog_remembers() {
-        let at_linear = server_at("https://mcp.linear.app/mcp", None);
-        assert_eq!(
-            shown_tool_count(0, &at_linear),
-            i64::from(linear().tool_count)
-        );
-        assert_eq!(shown_tool_count(7, &at_linear), 7, "a real sync wins");
-        let elsewhere = server_at("https://example.com/mcp", None);
-        assert_eq!(shown_tool_count(0, &elsewhere), 0);
-    }
-
-    #[test]
-    fn a_server_at_a_built_in_url_without_a_logo_gets_the_built_in_logo() {
-        for url in ["https://mcp.linear.app/mcp", "https://mcp.linear.app/mcp/"] {
-            let dto = connector_dto(&server_at(url, None));
-            assert_eq!(dto["logo_url"], linear().logo);
-        }
-    }
-
-    #[test]
-    fn an_explicit_logo_wins_and_an_unknown_url_stays_without_one() {
-        let own = connector_dto(&server_at(
-            "https://mcp.linear.app/mcp",
-            Some("https://x/l.png"),
-        ));
-        assert_eq!(own["logo_url"], "https://x/l.png");
-        let other = connector_dto(&server_at("https://example.com/mcp", None));
-        assert!(other["logo_url"].is_null());
-    }
-
-    #[test]
-    fn a_system_connector_never_takes_a_built_in_logo() {
-        let mut system = server_at("https://mcp.linear.app/mcp", None);
-        system.provider_type = "system".into();
-        assert!(connector_dto(&system)["logo_url"].is_null());
     }
 }

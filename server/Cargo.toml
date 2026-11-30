@@ -117,8 +117,7 @@ serial_test = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 reqwest = { workspace = true, features = ["multipart"] }
 uuid = { workspace = true }
-# `test-util` for `tokio::time::pause` in the stream's workspace tests.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true }
 async-trait = { workspace = true }
 jsonwebtoken = { workspace = true }
 sha2 = { workspace = true }
@@ -131,10 +130,6 @@ criterion = { workspace = true }
 nasiko-bench-support = { workspace = true }
 # The harness turn e2e runs the real shim in-process.
 nasiko-harness-shim = { workspace = true }
-# A phone's signing key, for the device pairing / signed-resolve tests.
-p256 = { workspace = true }
-# mcp_private_networks runs its "private" MCP servers on loopback.
-nasiko-mcp-gateway = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "control_plane"

@@ -4,11 +4,9 @@ use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
 mod evals;
-pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
 pub use evals::EvalsConfig;
-pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
 /// Model for a platform task call (selector, titles, capability generation, MCP
@@ -57,14 +55,10 @@ mod task_model_tests {
 pub const DEFAULT_DELEGATION_AUDIENCE: &str = "nasiko-cp";
 
 fn nonempty_env(key: &str) -> Option<String> {
-    trimmed_nonempty(std::env::var(key).ok())
-}
-
-/// A value with surrounding whitespace removed, or `None` when nothing is left. A
-/// secret written with `echo` keeps a trailing newline, and an API key sent as a header
-/// with one fails every request before it leaves the process.
-fn trimmed_nonempty(raw: Option<String>) -> Option<String> {
-    raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// `scheme://host[:port]` of a URL, or `None` when it has no scheme.
@@ -133,10 +127,6 @@ pub struct Config {
     /// Where `POST /api/assessments` forwards the free-assessment form: the Nasiko
     /// intake that stores it. Unset → the route answers 503.
     pub assessment_intake_url: Option<String>,
-    /// A key the server proves it holds when `/health` is challenged (`server_proof.rs`), so a client that
-    /// shares it (the desktop app, for its local stack) knows it reached this server before it sends
-    /// credentials. Unset → no proof.
-    pub server_proof_key: Option<String>,
     pub secrets_encryption_key: String,
     pub oci_storage_bucket: String,
     /// Registry prefix prepended to agent image tags at build time.
@@ -278,19 +268,6 @@ pub struct Config {
     /// loop expires it. `oss/hitl`'s own store applies this at row-creation time — see
     /// `PgHitlStore::with_ttl_days`.
     pub hitl_request_ttl_days: i64,
-    /// Lifetime of a paired phone's device-bound session token (`oss/server/src/router/devices.rs`).
-    /// Renewed by a signed refresh before it lapses; revoking the device ends it at once.
-    pub device_token_ttl_days: u64,
-    /// How long a pairing code shown on a phone stays confirmable.
-    pub device_pairing_ttl_secs: i64,
-    /// How recently the session that confirms a pairing must have signed in
-    /// (`DEVICE_PAIRING_MAX_SESSION_AGE_SECS`, default 600; `0` turns the check
-    /// off). Pairing turns a browser session into a phone that can approve for
-    /// 30 days and renews itself, so a session left open for days is not enough.
-    pub device_pairing_max_session_age_secs: u64,
-    /// Accepted clock difference, either way, between a phone's `signed_at` and the server on a
-    /// signed decision or refresh proof.
-    pub device_signature_skew_secs: i64,
     /// `nasiko_hitl::dispatcher::DispatcherConfig`'s remaining tunables (the `mcp_tool`-origin
     /// resume dispatcher, `oss/hitl/src/dispatcher.rs`) — every comparable tunable elsewhere in
     /// this codebase goes through this single `Config` struct, and `hitl_request_ttl_days` right
@@ -409,13 +386,6 @@ pub struct Config {
     /// per calling agent. AGENT_PEER_CALL_RATE_LIMIT_PER_MINUTE, default 300, clamped 1-10000.
     /// Over it gets a 429 with `Retry-After`. Counted in memory by each server process.
     pub agent_peer_call_rate_limit_per_minute: u32,
-    /// OTLP requests per minute one external agent may send to `/api/otlp/v1/*`, counted per
-    /// agent. OTLP_INGEST_RATE_LIMIT_PER_MINUTE, default 6000, floored at 1. Over it gets a 429
-    /// with `Retry-After`.
-    pub otlp_ingest_rate_limit_per_minute: u32,
-    /// Largest OTLP request body `/api/otlp/v1/*` accepts, after decompression.
-    /// OTLP_INGEST_MAX_BODY_BYTES, default 8 MiB, floored at 1. Larger gets a 413.
-    pub otlp_ingest_max_body_bytes: usize,
     /// Most body bytes one agent state listing page carries. AGENT_STATE_LIST_BYTES_BUDGET,
     /// default 8 MiB, floored at 1. A page stops before the next row would pass it and hands back
     /// a cursor, so a short page is normal; a single row larger than it still lists, alone.
@@ -542,17 +512,6 @@ pub struct Config {
     /// Turn it on only where every such user is trusted, e.g. an on-prem
     /// install whose external agents live on internal hosts.
     pub agent_allow_private_urls: bool,
-    /// Private address ranges, each with one port, that the MCP gateway may reach
-    /// (`MCP_PRIVATE_NETWORKS`, e.g. `10.20.0.0/16:8000,10.30.1.5:443`; default empty, which
-    /// keeps the gateway public-only). For MCP servers on the operator's own network. A bad
-    /// entry, or one overlapping loopback, link-local or cloud metadata space, fails startup
-    /// (`private_networks.rs`).
-    pub mcp_private_networks: Vec<PrivateNetwork>,
-    /// Path to a PEM bundle of extra CA certificates the MCP gateway trusts for connectors on
-    /// those private networks, alongside the public roots (`MCP_EXTRA_CA_BUNDLE`, default unset):
-    /// for internal MCP servers whose certificate a corporate CA issued. Public connectors never
-    /// use it. A file that is unreadable or holds no certificate fails startup.
-    pub mcp_extra_ca_bundle: Option<String>,
     /// Whether every new message the platform hands an agent carries the current date and time
     /// as its own text part (`AGENT_CONTEXT_CURRENT_TIME`, default on;
     /// `nasiko_types::agent_clock`). Off sends agent messages exactly as before.
@@ -569,9 +528,6 @@ pub struct Config {
 
     pub admin_username: String,
     pub admin_password: String,
-    /// Optional bootstrap token required by `POST /api/auth/initialize-admin` when set.
-    /// Maps to env var `NASIKO_BOOTSTRAP_TOKEN`.
-    pub bootstrap_token: Option<String>,
     /// Docker network to attach agent containers to.
     /// Set to the compose network name (e.g. `nasiko-cloud-rs_default`) when the
     /// server itself runs inside Docker so agents are reachable via container IP.
@@ -723,10 +679,6 @@ pub struct Config {
     /// unconnected catalog cards — changes rarely, so a much longer TTL than
     /// the permission/session caches.
     pub mcp_toolcount_ttl_seconds: u64,
-    /// How many upstream MCP servers' `notifications/tools/list_changed` event streams this
-    /// replica holds open at once. MCP_LIST_CHANGED_MAX_STREAMS, default 64; 0 turns the feature
-    /// off (a changed tool list is then picked up only when the manifest cache expires).
-    pub mcp_list_changed_max_streams: usize,
     /// Comma-separated Composio toolkit names to auto-register at first boot.
     /// SEED_TOOLKITS, default empty. Requires COMPOSIO_API_KEY to be set.
     pub seed_toolkits: Vec<String>,
@@ -749,9 +701,6 @@ pub struct Config {
     /// (both per-user; the Helm chart's default seeds these plus Tavily, also
     /// `oauth2`).
     pub seed_connectors: String,
-    /// Whether the built-in catalog of well-known remote MCP servers is registered and shared at
-    /// boot (`BUILTIN_MCP_CATALOG`, default on). Off for an install with no outbound access.
-    pub builtin_mcp_catalog: bool,
     /// MCP tool search mode: `semantic` (embedding cosine, default), `keyword`
     /// (BM25 fallback), or `none` (eager fan-out, no search — rollback).
     pub mcp_tool_search_mode: String,
@@ -909,10 +858,6 @@ impl Config {
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
-            server_proof_key: std::env::var("SERVER_PROOF_KEY")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
             secrets_encryption_key: required_env("SECRETS_ENCRYPTION_KEY")?,
             oci_storage_bucket: env_or("OCI_STORAGE_BUCKET", "nasiko-artifacts"),
             agent_image_registry: env_or("AGENT_IMAGE_REGISTRY", ""),
@@ -948,9 +893,7 @@ impl Config {
             tiering_enabled,
             tiering_interval_secs,
             cold_path: env_or("NASIKO_COLD_PATH", "./data/cold"),
-            // Blank is no key: an install with no platform key writes "" so the
-            // Secret's earlier value is overwritten, not kept.
-            openai_api_key: nonempty_env("OPENAI_API_KEY"),
+            openai_api_key: std::env::var("OPENAI_API_KEY").ok(),
             openai_base_url: std::env::var("OPENAI_BASE_URL").ok(),
             openai_model: task_model("OPENAI_MODEL"),
             agent_platform_key_fallback: env_bool("AGENT_PLATFORM_KEY_FALLBACK", true),
@@ -1007,13 +950,6 @@ impl Config {
             // it has to live at least as long.
             flow_timeout_secs: env_parse("NASIKO_FLOW_TIMEOUT_SECS", 600),
             hitl_request_ttl_days: env_parse("HITL_REQUEST_TTL_DAYS", 7),
-            device_token_ttl_days: env_parse("DEVICE_TOKEN_TTL_DAYS", 30),
-            device_pairing_ttl_secs: env_parse("DEVICE_PAIRING_TTL_SECS", 300),
-            device_pairing_max_session_age_secs: env_parse(
-                "DEVICE_PAIRING_MAX_SESSION_AGE_SECS",
-                600,
-            ),
-            device_signature_skew_secs: env_parse("DEVICE_SIGNATURE_SKEW_SECS", 300),
             // Defaults match `nasiko_hitl::dispatcher::DispatcherConfig::default()` exactly, so
             // an unset env var changes nothing.
             hitl_resume_poll_interval_secs: env_parse("HITL_RESUME_POLL_INTERVAL_SECS", 5),
@@ -1054,10 +990,6 @@ impl Config {
                 300,
             )
             .clamp(1, 10_000),
-            otlp_ingest_rate_limit_per_minute: env_parse("OTLP_INGEST_RATE_LIMIT_PER_MINUTE", 6000)
-                .max(1),
-            otlp_ingest_max_body_bytes: env_parse("OTLP_INGEST_MAX_BODY_BYTES", 8 * 1024 * 1024)
-                .max(1),
             agent_state_list_bytes_budget: env_parse(
                 "AGENT_STATE_LIST_BYTES_BUDGET",
                 8 * 1024 * 1024,
@@ -1130,11 +1062,6 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             agent_allow_private_urls: env_bool("AGENT_ALLOW_PRIVATE_URLS", false),
-            mcp_private_networks: parse_private_networks(
-                std::env::var("MCP_PRIVATE_NETWORKS").ok().as_deref(),
-            )
-            .map_err(anyhow::Error::msg)?,
-            mcp_extra_ca_bundle: nonempty_env("MCP_EXTRA_CA_BUNDLE"),
             agent_current_time: env_bool("AGENT_CONTEXT_CURRENT_TIME", true),
             oidc_issuer_url: std::env::var("OIDC_ISSUER_URL")
                 .ok()
@@ -1162,11 +1089,10 @@ impl Config {
 
             admin_username: env_or("ADMIN_USERNAME", "admin"),
             admin_password: required_env("ADMIN_PASSWORD")?,
-            bootstrap_token: nonempty_env("NASIKO_BOOTSTRAP_TOKEN"),
 
-            // Trimmed: a key pasted into a Secret often carries a trailing newline, which
-            // makes every Composio request fail to build (`x-api-key` is not a valid header).
-            composio_api_key: nonempty_env("COMPOSIO_API_KEY"),
+            composio_api_key: std::env::var("COMPOSIO_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
             composio_base_url: env_or("COMPOSIO_BASE_URL", "https://backend.composio.dev"),
             composio_webhook_secret: std::env::var("COMPOSIO_WEBHOOK_SECRET")
                 .ok()
@@ -1207,7 +1133,6 @@ impl Config {
             agent_memory_volume: env_or("AGENT_MEMORY_VOLUME", "nasiko-agent-memory"),
             agent_memory_init_image: env_or("AGENT_MEMORY_INIT_IMAGE", "alpine:3.21"),
             mcp_toolcount_ttl_seconds: env_parse("MCP_TOOLCOUNT_TTL_SECONDS", 3600),
-            mcp_list_changed_max_streams: env_parse("MCP_LIST_CHANGED_MAX_STREAMS", 64),
             seed_toolkits: std::env::var("SEED_TOOLKITS")
                 .unwrap_or_default()
                 .split(',')
@@ -1215,7 +1140,6 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             seed_connectors: env_or("SEED_CONNECTORS", ""),
-            builtin_mcp_catalog: env_bool("BUILTIN_MCP_CATALOG", true),
             mcp_tool_search_mode: env_or("MCP_TOOL_SEARCH_MODE", "semantic"),
             mcp_tool_search_tool_limit: env_parse("MCP_TOOL_SEARCH_TOOL_LIMIT", 15),
             mcp_tool_search_meta_limit: env_parse("MCP_TOOL_SEARCH_META_LIMIT", 10),
@@ -1635,16 +1559,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn a_secret_from_env_loses_its_trailing_newline() {
-        assert_eq!(
-            trimmed_nonempty(Some("ak_example\n".to_string())),
-            Some("ak_example".to_string())
-        );
-        assert_eq!(trimmed_nonempty(Some(" \r\n".to_string())), None);
-        assert_eq!(trimmed_nonempty(None), None);
-    }
 
     #[test]
     fn an_unset_startup_budget_is_the_default_silently() {

@@ -5,7 +5,6 @@ pub mod hitl;
 pub mod oci;
 pub mod session_store;
 pub mod skill;
-pub mod tool_calls;
 pub mod util;
 pub mod version_prompt;
 
@@ -365,10 +364,6 @@ pub enum AgentOpsCommands {
         /// It also becomes the current conversation for that agent.
         #[arg(long, conflicts_with_all = ["agent", "session_id", "new", "tui", "resume", "coding_agent"])]
         session: Option<String>,
-        /// With `--session`: pick the session's mode before chatting (plan, ask, auto_edit, auto,
-        /// or agent:<id>). It takes effect for this turn, and stays for the ones after.
-        #[arg(long, requires = "session")]
-        mode: Option<String>,
     },
     /// List the coding-agent harnesses a session can run on
     Harnesses,
@@ -958,22 +953,7 @@ pub enum SessionCommands {
         /// Git URL to clone into the session workspace
         #[arg(long)]
         repo: Option<String>,
-        /// Start in this mode: plan, ask, auto_edit or auto (see `nasiko session mode`)
-        #[arg(long)]
-        mode: Option<String>,
         /// Print the raw session object as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show a session's mode, or pick one (it takes effect at the next turn)
-    #[command(after_help = "Examples:\n  nasiko session mode <id>\n  \
-        nasiko session mode <id> plan\n  nasiko session mode <id> agent:acceptEdits")]
-    Mode {
-        /// Session id
-        id: String,
-        /// plan, ask, auto_edit, auto, or agent:<id>; omit to show the current mode
-        mode: Option<String>,
-        /// Print the raw object as JSON
         #[arg(long)]
         json: bool,
     },
@@ -1197,89 +1177,36 @@ pub enum SkillCommands {
     },
 }
 
-/// `nasiko eval` subcommands: replay evals the cluster runs (`/api/evals/*`). An eval is the
-/// tasks built from your sessions, and its runs on your models.
+/// `nasiko eval` subcommands: replay evals the cluster runs (`/api/evals/*`).
 #[derive(Subcommand)]
 pub enum EvalSubCommands {
-    /// Your newest Claude Code sessions: can each become a task, and is it in an eval
+    /// Your connected coding harnesses
+    Harnesses {
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// A harness's newest sessions, each marked usable for evals or why not
     Sessions {
+        #[arg(long, default_value = "claude")]
+        harness: String,
         #[arg(long, default_value_t = 20)]
-        limit: usize,
+        limit: i64,
         #[arg(short = 'j', long)]
         json: bool,
     },
-    /// Build an eval from sessions (repositories come from the sessions; GitHub must be connected)
-    New {
-        /// Session ids (repeatable); default: the newest sessions ready to become tasks
-        #[arg(long = "session")]
-        sessions: Vec<String>,
-        /// How many of the newest ready sessions, when no --session is given
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Default: the repository and the day
-        #[arg(long)]
-        name: Option<String>,
-        /// The model (or LLM config name) that rewrites requests as issues
-        #[arg(long)]
-        rewriter: Option<String>,
-        /// Models (or LLM config names) that judge each task (repeatable)
-        #[arg(long = "reviewer")]
-        reviewers: Vec<String>,
-        /// Runs of each test set-up, to catch flaky tests
-        #[arg(long)]
-        gate_runs: Option<i32>,
-        /// Wait until its tasks are ready
-        #[arg(long)]
-        wait: bool,
+    /// Datasets: tasks built from your sessions
+    Datasets {
+        #[command(subcommand)]
+        command: EvalDatasetCommands,
     },
-    /// Your evals
-    Ls,
-    /// One eval: its build, tasks and runs
-    Show {
-        id: String,
+    /// A dataset's tasks
+    Tasks {
+        dataset: String,
         #[arg(short = 'j', long)]
         json: bool,
     },
-    /// Replay an eval's tasks on models
-    Run {
-        id: String,
-        /// Task ids (repeatable); default: every task ready to run
-        #[arg(long = "task")]
-        tasks: Vec<String>,
-        /// Models to test, by name (or LLM config name) (repeatable)
-        #[arg(long = "model", required = true)]
-        models: Vec<String>,
-        #[arg(long, default_value_t = 1)]
-        attempts: i32,
-        /// Wait until the run is done, then print its report
-        #[arg(long)]
-        wait: bool,
-    },
-    /// A run's report (default: the eval's newest run)
-    Report {
-        id: String,
-        #[arg(long)]
-        run: Option<String>,
-        /// text, json or md
-        #[arg(long, default_value = "text")]
-        format: String,
-    },
-    /// One task: the request and each model's attempt, step by step
-    Task {
-        id: String,
-        task: String,
-        #[arg(long)]
-        run: Option<String>,
-        #[arg(short = 'j', long)]
-        json: bool,
-    },
-    /// Rename an eval
-    Rename { id: String, name: String },
-    /// Build a task (or a session that gave none) again after it failed for a reason that may pass
-    Retry { id: String, task: String },
-    /// Decide a task yourself (scores 0 = good … 3 = bad); your verdict overrides the models'
+    /// Decide a task no reviewer model could judge (scores 0 = good … 3 = bad)
     Review {
-        id: String,
         task: String,
         #[arg(long)]
         clarity: u8,
@@ -1292,15 +1219,97 @@ pub enum EvalSubCommands {
         #[arg(long = "problem")]
         problems: Vec<String>,
     },
-    /// Stop a run: no new attempt starts
-    Cancel { id: String, run: String },
-    /// Delete an eval and its runs
-    Rm { id: String },
+    /// Runs: tasks replayed on your models
+    Runs {
+        #[command(subcommand)]
+        command: EvalRunCommands,
+    },
+    /// A run's report
+    Report {
+        run: String,
+        /// text, json or md
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// The pipeline on this machine: local Claude Code logs, local git and Docker
     Local {
         #[command(subcommand)]
         command: EvalLocalCommands,
     },
+}
+
+/// `nasiko eval datasets` subcommands.
+#[derive(Subcommand)]
+pub enum EvalDatasetCommands {
+    /// Build a dataset from sessions (repositories come from the sessions; GitHub must be connected)
+    Create {
+        #[arg(long, default_value = "claude")]
+        harness: String,
+        /// Session ids (repeatable); default: the newest usable sessions
+        #[arg(long = "session")]
+        sessions: Vec<String>,
+        /// How many of the newest usable sessions, when no --session is given
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// LLM config (name or id) that rewrites requests as issues
+        #[arg(long)]
+        rewriter: Option<String>,
+        /// LLM configs (name or id) that screen tasks (repeatable)
+        #[arg(long = "reviewer")]
+        reviewers: Vec<String>,
+        /// Runs of each gate set-up, to catch flaky tests
+        #[arg(long)]
+        gate_runs: Option<i32>,
+        /// Wait until the dataset is ready
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Your datasets
+    Ls,
+    /// One dataset: status, tasks, models to test
+    Show {
+        id: String,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// Delete a dataset and its runs
+    Rm { id: String },
+}
+
+/// `nasiko eval runs` subcommands.
+#[derive(Subcommand)]
+pub enum EvalRunCommands {
+    /// Replay tasks on models
+    Create {
+        #[arg(long)]
+        dataset: String,
+        /// Task ids (repeatable); default: every verified task
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// LLM configs to test, by name or id (repeatable)
+        #[arg(long = "model", required = true)]
+        models: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        attempts: i32,
+        /// Wait until the run is done, then print its report
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Your runs
+    Ls {
+        #[arg(long)]
+        dataset: Option<String>,
+    },
+    /// One run: status and each attempt
+    Show {
+        id: String,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// Stop a run: no new attempt starts
+    Cancel { id: String },
+    /// Delete a finished or cancelled run
+    Rm { id: String },
 }
 
 /// `nasiko eval local` subcommands: the pipeline run on this machine (local git, Docker, `~/.nasiko/eval`).
@@ -1320,22 +1329,6 @@ pub enum EvalLocalCommands {
         #[arg(long)]
         log_dir: Option<std::path::PathBuf>,
         /// Look again at sessions an earlier harvest already looked at
-        #[arg(long)]
-        redo: bool,
-    },
-    /// Turn a repo's commits that change code with its tests into candidate tasks, with no
-    /// sessions: each commit's message is the request
-    HarvestCommits {
-        /// The repository (any folder inside it)
-        #[arg(long, default_value = ".")]
-        repo: std::path::PathBuf,
-        /// Only commits made on or after this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<chrono::NaiveDate>,
-        /// Look at no more than this many commits, newest first
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Look again at commits an earlier harvest already looked at
         #[arg(long)]
         redo: bool,
     },
@@ -1438,21 +1431,8 @@ pub enum RegistrySubCommands {
     Connect { url: String },
     /// Disconnect from the artifact registry
     Disconnect,
-    /// Show connected registry, and who you're signed in as
+    /// Show connected registry
     Status,
-    /// Sign in to the connected registry with a publishing token
-    ///
-    /// Mint a token in the registry's web UI, then paste it when prompted. With
-    /// a token, search and list see your private artifacts too.
-    Login {
-        /// Read the token from stdin instead of prompting (for CI)
-        #[arg(long)]
-        token_stdin: bool,
-    },
-    /// Forget the stored registry token on this machine
-    Logout,
-    /// Show which registry account the CLI is acting as
-    Whoami,
     /// Semantically discover artifacts by natural-language query
     #[command(alias = "discover")]
     Search {
@@ -1685,10 +1665,9 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             new,
             coding_agent,
             session,
-            mode,
         } => {
             if let Some(session) = session {
-                return commands::session::chat(session.as_str(), mode.as_deref(), url, message);
+                return commands::session::chat(session.as_str(), url, message);
             }
             // `nasiko chat "some message"` — a lone positional *containing
             // whitespace* is a natural-language message for the orchestrator,
@@ -1766,12 +1745,8 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             SessionCommands::New {
                 harness,
                 repo,
-                mode,
                 json,
-            } => commands::session::new(&harness, repo.as_deref(), mode.as_deref(), json),
-            SessionCommands::Mode { id, mode, json } => {
-                commands::session::mode(&id, mode.as_deref(), json)
-            }
+            } => commands::session::new(&harness, repo.as_deref(), json),
             SessionCommands::Show { id, json } => commands::session::show(&id, json),
             SessionCommands::Suspend { id } => commands::session::suspend(&id),
             SessionCommands::Ls {
@@ -2091,52 +2066,56 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
 pub fn dispatch_eval(cmd: EvalSubCommands) -> Result<()> {
     use commands::eval::remote;
     match cmd {
-        EvalSubCommands::Sessions { limit, json } => remote::sessions(limit, json),
-        EvalSubCommands::New {
-            sessions,
+        EvalSubCommands::Harnesses { json } => remote::harnesses(json),
+        EvalSubCommands::Sessions {
+            harness,
             limit,
-            name,
-            rewriter,
-            reviewers,
-            gate_runs,
-            wait,
-        } => remote::create(&remote::NewEval {
-            sessions,
-            limit,
-            name,
-            rewriter,
-            reviewers,
-            gate_runs,
-            wait,
-        }),
-        EvalSubCommands::Ls => remote::list_evals(),
-        EvalSubCommands::Show { id, json } => remote::show(&id, json),
-        EvalSubCommands::Run {
-            id,
-            tasks,
-            models,
-            attempts,
-            wait,
-        } => remote::run(&id, &tasks, &models, attempts, wait),
-        EvalSubCommands::Report { id, run, format } => remote::report(&id, run.as_deref(), &format),
-        EvalSubCommands::Task {
-            id,
-            task,
-            run,
             json,
-        } => remote::task(&id, &task, run.as_deref(), json),
-        EvalSubCommands::Rename { id, name } => remote::rename(&id, &name),
-        EvalSubCommands::Retry { id, task } => remote::retry(&id, &task),
+        } => remote::sessions(&harness, limit, json),
+        EvalSubCommands::Datasets { command } => match command {
+            EvalDatasetCommands::Create {
+                harness,
+                sessions,
+                limit,
+                rewriter,
+                reviewers,
+                gate_runs,
+                wait,
+            } => remote::create_dataset(&remote::NewDataset {
+                harness,
+                sessions,
+                limit,
+                rewriter,
+                reviewers,
+                gate_runs,
+                wait,
+            }),
+            EvalDatasetCommands::Ls => remote::list_datasets(),
+            EvalDatasetCommands::Show { id, json } => remote::show_dataset(&id, json),
+            EvalDatasetCommands::Rm { id } => remote::delete_dataset(&id),
+        },
+        EvalSubCommands::Tasks { dataset, json } => remote::show_dataset(&dataset, json),
         EvalSubCommands::Review {
-            id,
             task,
             clarity,
             validity,
             effort,
             problems,
-        } => remote::review(&id, &task, clarity, validity, &effort, problems),
-        EvalSubCommands::Cancel { id, run } => remote::cancel(&id, &run),
-        EvalSubCommands::Rm { id } => remote::delete(&id),
+        } => remote::review(&task, clarity, validity, &effort, problems),
+        EvalSubCommands::Runs { command } => match command {
+            EvalRunCommands::Create {
+                dataset,
+                tasks,
+                models,
+                attempts,
+                wait,
+            } => remote::create_run(&dataset, &tasks, &models, attempts, wait),
+            EvalRunCommands::Ls { dataset } => remote::list_runs(dataset.as_deref()),
+            EvalRunCommands::Show { id, json } => remote::show_run(&id, json),
+            EvalRunCommands::Cancel { id } => remote::cancel_run(&id),
+            EvalRunCommands::Rm { id } => remote::delete_run(&id),
+        },
+        EvalSubCommands::Report { run, format } => remote::report(&run, &format),
         EvalSubCommands::Local { command } => dispatch_eval_local(command),
     }
 }
@@ -2156,23 +2135,6 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
                 .map(|t| t.and_utc()),
             log_dir,
-            redo: if redo {
-                eval::Redo::All
-            } else {
-                eval::Redo::Skip
-            },
-        }),
-        EvalLocalCommands::HarvestCommits {
-            repo,
-            since,
-            limit,
-            redo,
-        } => eval::harvest_commits(&eval::CommitHarvestArgs {
-            repo,
-            since: since
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|t| t.and_utc()),
-            limit,
             redo: if redo {
                 eval::Redo::All
             } else {
@@ -2225,9 +2187,6 @@ pub fn dispatch_registry(cmd: RegistrySubCommands) -> Result<()> {
         RegistrySubCommands::Connect { url } => commands::registry::connect(&url),
         RegistrySubCommands::Disconnect => commands::registry::disconnect(),
         RegistrySubCommands::Status => commands::registry::status(),
-        RegistrySubCommands::Login { token_stdin } => commands::registry::login(token_stdin),
-        RegistrySubCommands::Logout => commands::registry::logout(),
-        RegistrySubCommands::Whoami => commands::registry::whoami(),
         RegistrySubCommands::Search {
             query,
             artifact_type,

@@ -43,7 +43,7 @@ impl SessionRefusal {
         })
     }
 
-    pub(crate) fn message(&self) -> &str {
+    fn message(&self) -> &str {
         ["error", "message"]
             .into_iter()
             .find_map(|key| self.body.get(key)?.as_str())

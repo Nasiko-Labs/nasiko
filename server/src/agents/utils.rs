@@ -218,16 +218,12 @@ async fn embed_updated_agent(
             )
             .await
         }
-        // A blank key is no key (an install with no platform key writes "").
-        (None, None) => match std::env::var("OPENAI_API_KEY")
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-        {
-            Some(key) => {
+        (None, None) => match std::env::var("OPENAI_API_KEY") {
+            Ok(key) => {
                 nasiko_orchestrator::embed_and_store_agent(db, &agent, &key, &base_url, &model)
                     .await
             }
-            None => return,
+            Err(_) => return,
         },
     };
     if let Err(e) = result {
@@ -336,71 +332,14 @@ pub(crate) async fn fetch_agent_card_with_retry(
     } else {
         agent_url
     };
-    // A fixed handful of tries gave up on agents that start slowly (a large Python image takes
-    // well over a minute to listen), leaving the previous version's card stored; back off up to
-    // `CARD_FETCH_WAIT` instead.
-    let deadline = tokio::time::Instant::now() + CARD_FETCH_WAIT;
-    let mut pause = CARD_FETCH_FIRST_PAUSE;
-    let mut attempt = 0u32;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(pause).await;
-        attempt += 1;
+    for attempt in 1..=30u32 {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         if fetch_and_apply_agent_card(&db, &http, Some(&backend), agent_id, &agent_url).await {
             return;
         }
         tracing::debug!(%agent_id, attempt, "agent card fetch attempt failed");
-        pause = (pause * 2).min(CARD_FETCH_MAX_PAUSE);
     }
-    tracing::warn!(%agent_id, url = %agent_url, attempt, "agent card fetch: giving up after retries");
-}
-
-/// How long a deploy keeps trying to read a reachable agent's card.
-const CARD_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// The pause before the first card read; it doubles after each miss, up to
-/// [`CARD_FETCH_MAX_PAUSE`].
-const CARD_FETCH_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
-/// The longest pause between card reads.
-const CARD_FETCH_MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
-/// Card reads a refresh tries before giving up: the agent is already up when it asks for one.
-const CARD_REFRESH_ATTEMPTS: u32 = 5;
-/// The pause between a refresh's card reads.
-const CARD_REFRESH_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Re-reads the card `agent_id` serves now and stores it. Called when the agent's own new process
-/// registers its task store: the deploy-time fetch ([`fetch_agent_card_with_retry`]) can miss a
-/// slow start or read the previous version's pod mid-rollout, and keeps the old card when it
-/// does, which leaves durable recovery off for an agent whose current card opts in. The agent is
-/// reached the way the agent proxy reaches it: the runtime's live address, else the stored URL.
-pub(crate) async fn refresh_agent_card(state: crate::state::AppState, agent_id: Uuid) {
-    let container_id = nasiko_runtime::ContainerId::from_uuid(agent_id);
-    let url = match state.runtime.endpoint(&container_id).await {
-        Ok(url) if !url.is_empty() => url,
-        _ => {
-            let stored: Option<Option<String>> =
-                sqlx::query_scalar("SELECT url FROM agents WHERE id = $1")
-                    .bind(agent_id)
-                    .fetch_optional(&state.db)
-                    .await
-                    .unwrap_or_default();
-            match stored.flatten().filter(|url| !url.is_empty()) {
-                Some(url) => url,
-                None => {
-                    tracing::warn!(%agent_id, "agent card refresh: the agent has no address");
-                    return;
-                }
-            }
-        }
-    };
-    for attempt in 1..=CARD_REFRESH_ATTEMPTS {
-        let backend = Some(&state.llm_backend);
-        if fetch_and_apply_agent_card(&state.db, &state.http_client, backend, agent_id, &url).await
-        {
-            tracing::info!(%agent_id, attempt, "agent card refreshed from the running agent");
-            return;
-        }
-        tokio::time::sleep(CARD_REFRESH_PAUSE).await;
-    }
-    tracing::warn!(%agent_id, %url, "agent card refresh: the agent's card could not be read");
+    tracing::warn!(%agent_id, url = %agent_url, "agent card fetch: giving up after retries");
 }
 
 /// On failure of a first-time deploy (no prior successful `agent_builds`), delete
@@ -549,74 +488,6 @@ pub(crate) async fn store_build_logs(
     }
 }
 
-/// How many of a failed build's last output lines its upload keeps.
-const BUILD_LOG_TAIL_LINES: usize = 50;
-
-/// The most bytes of a failed build's output its upload keeps.
-const BUILD_LOG_TAIL_BYTES: usize = 8 * 1024;
-
-/// Records what explains a failed build: on its build row, as every build's output is
-/// ([`store_build_logs`]), the build output when the image built (a later step failed), otherwise
-/// `error`, which carries the builder's own log for a build failure; and the last lines on the
-/// upload's own row (`upload_status.metadata.build_log_tail`), which
-/// `GET /api/agents/uploads/{id}` returns, with `error` after the build output when the image built,
-/// so a deploy failure is not hidden behind a successful build's last lines. The build row alone is
-/// not enough: a failed first upload removes the agent it created, and its build rows with it,
-/// while the upload row stays.
-pub(crate) async fn record_failed_build_output(
-    db: &sqlx::PgPool,
-    storage: &dyn nasiko_runtime::BlobStore,
-    build_id: Uuid,
-    upload_id: &str,
-    build_logs: &str,
-    error: &str,
-) {
-    let built = !build_logs.trim().is_empty();
-    store_build_logs(
-        db,
-        storage,
-        build_id,
-        if built { build_logs } else { error },
-    )
-    .await;
-    let output = if built {
-        format!("{}\n{error}", build_logs.trim_end())
-    } else {
-        error.to_owned()
-    };
-    let tail = log_tail(&output);
-    if tail.is_empty() {
-        return;
-    }
-    if let Err(e) = sqlx::query(
-        "UPDATE upload_status \
-            SET metadata = jsonb_set(metadata, '{build_log_tail}', to_jsonb($2::text)) \
-          WHERE upload_id = $1",
-    )
-    .bind(upload_id)
-    .bind(tail)
-    .execute(db)
-    .await
-    {
-        tracing::warn!(%e, upload_id, "failed to keep the build output's tail on the upload");
-    }
-}
-
-/// The last [`BUILD_LOG_TAIL_LINES`] lines of `output`, at most [`BUILD_LOG_TAIL_BYTES`] of them
-/// (cut at a character boundary, keeping the end, where the error is).
-fn log_tail(output: &str) -> &str {
-    let output = output.trim_end();
-    let from_lines = output
-        .rmatch_indices('\n')
-        .nth(BUILD_LOG_TAIL_LINES - 1)
-        .map_or(0, |(at, _)| at + 1);
-    let mut from = from_lines.max(output.len().saturating_sub(BUILD_LOG_TAIL_BYTES));
-    while !output.is_char_boundary(from) {
-        from += 1;
-    }
-    &output[from..]
-}
-
 pub(crate) async fn set_upload_status(
     db: &sqlx::PgPool,
     upload_id: &str,
@@ -650,27 +521,6 @@ pub(crate) async fn set_upload_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_build_log_tail_keeps_the_last_lines() {
-        let output: String = (1..=80).map(|n| format!("line {n}\n")).collect();
-
-        let tail = log_tail(&output);
-
-        assert!(tail.starts_with("line 31\n"), "{tail}");
-        assert!(tail.ends_with("line 80"), "{tail}");
-        assert_eq!(tail.lines().count(), BUILD_LOG_TAIL_LINES);
-    }
-
-    #[test]
-    fn a_build_log_tail_keeps_the_end_of_one_long_line_whole_characters_only() {
-        let output = format!("é{}", "x".repeat(BUILD_LOG_TAIL_BYTES - 1));
-
-        let tail = log_tail(&output);
-
-        assert_eq!(tail, "x".repeat(BUILD_LOG_TAIL_BYTES - 1));
-        assert_eq!(log_tail("  \n"), "");
-    }
 
     #[test]
     fn build_logs_key_is_stable_and_namespaced() {

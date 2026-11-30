@@ -596,8 +596,6 @@ mod tests {
                 },
             )]),
             registry_url: None,
-            registry_username: None,
-            registry_token: None,
         }
     }
 
@@ -1045,8 +1043,6 @@ mod tests {
                 ),
             ]),
             registry_url: None,
-            registry_username: None,
-            registry_token: None,
         };
 
         assert_eq!(

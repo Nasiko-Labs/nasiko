@@ -28,14 +28,7 @@ fn s3_endpoint() -> String {
 
 /// Rate limits are counted in Redis, which every test server shares, so without this a test
 /// would start on whatever budget the tests before it spent (30 logins a minute, run-wide).
-///
-/// A test that points its server at another Redis (one that is down, to test that case) is left
-/// alone: its server does not count in the shared one, and there is nothing to connect to.
-async fn clear_rate_limits(state: &AppState) {
-    if state.config.redis_url != redis_url() {
-        return;
-    }
-    let redis = &state.redis;
+async fn clear_rate_limits(redis: &nasiko_redis::SharedRedis) {
     let mut connection = redis
         .connection()
         .await
@@ -109,8 +102,6 @@ pub struct FakeRuntime {
     reported_state: std::sync::Mutex<Option<RuntimeState>>,
     /// Every `restart` call, in order.
     restarted: std::sync::Mutex<Vec<ContainerId>>,
-    /// Every `scale` call, in order: the container and the replica count it was given.
-    scaled: std::sync::Mutex<Vec<(ContainerId, u32)>>,
     /// Every `refresh_secrets` call, in order: the container and the env it was given.
     refreshed: std::sync::Mutex<Vec<(ContainerId, std::collections::HashMap<String, String>)>>,
     /// When set, the next `destroy` waits this long first, once.
@@ -224,12 +215,6 @@ impl FakeRuntime {
         self.restarted.lock().unwrap().clone()
     }
 
-    /// Every `scale` call so far, in order.
-    #[allow(dead_code)]
-    pub fn scaled(&self) -> Vec<(ContainerId, u32)> {
-        self.scaled.lock().unwrap().clone()
-    }
-
     /// The env most recently given to `refresh_secrets` for `container_id`, if any.
     #[allow(dead_code)]
     pub fn last_refreshed_env(
@@ -313,11 +298,7 @@ impl ContainerRuntime for FakeRuntime {
         Ok(())
     }
 
-    async fn scale(&self, container_id: &ContainerId, replicas: u32) -> RuntimeResult<()> {
-        self.scaled
-            .lock()
-            .unwrap()
-            .push((container_id.clone(), replicas));
+    async fn scale(&self, _container_id: &ContainerId, _replicas: u32) -> RuntimeResult<()> {
         Ok(())
     }
 
@@ -594,34 +575,10 @@ fn minimal_pool_opts() -> PgPoolOptions {
         .acquire_timeout(std::time::Duration::from_secs(30))
 }
 
-/// What a test may put in place of the app's defaults; `None` keeps the default.
-#[derive(Default)]
-struct Overrides {
-    oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
-    agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
-    spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
-    entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
-    egress: Option<nasiko_mcp_gateway::egress::EgressPolicy>,
-}
-
 impl TestServer {
     #[allow(dead_code)]
     pub async fn start() -> Self {
         Self::start_with(|_| {}).await
-    }
-
-    /// Same as [`start_with`](Self::start_with), but `configure` is also given the address the
-    /// server will serve at, for settings that name the server itself (`MCP_GATEWAY_PUBLIC_URL`).
-    #[allow(dead_code)]
-    pub async fn start_with_own_url(configure: impl FnOnce(&mut Config, &str)) -> Self {
-        let fake_runtime = Arc::new(FakeRuntime::default());
-        Self::start_with_runtime_and_handle(
-            configure,
-            fake_runtime.clone(),
-            fake_runtime,
-            Overrides::default(),
-        )
-        .await
     }
 
     /// Same as [`start`](Self::start), but lets the caller override fields on
@@ -632,10 +589,13 @@ impl TestServer {
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
         let fake_runtime = Arc::new(FakeRuntime::default());
         Self::start_with_runtime_and_handle(
-            |config, _| configure(config),
+            configure,
             fake_runtime.clone(),
             fake_runtime,
-            Overrides::default(),
+            None,
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -644,13 +604,13 @@ impl TestServer {
     pub async fn start_with_storage(oci_storage: Arc<dyn nasiko_runtime::BlobStore>) -> Self {
         let fake_runtime = Arc::new(FakeRuntime::default());
         Self::start_with_runtime_and_handle(
-            |_, _| {},
+            |_| {},
             fake_runtime.clone(),
             fake_runtime,
-            Overrides {
-                oci_storage: Some(oci_storage),
-                ..Overrides::default()
-            },
+            Some(oci_storage),
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -662,13 +622,13 @@ impl TestServer {
     ) -> Self {
         let fake_runtime = Arc::new(FakeRuntime::default());
         Self::start_with_runtime_and_handle(
-            |_, _| {},
+            |_| {},
             fake_runtime.clone(),
             fake_runtime,
-            Overrides {
-                spend_gate: Some(spend_gate),
-                ..Overrides::default()
-            },
+            None,
+            None,
+            Some(spend_gate),
+            None,
         )
         .await
     }
@@ -680,13 +640,13 @@ impl TestServer {
     ) -> Self {
         let fake_runtime = Arc::new(FakeRuntime::default());
         Self::start_with_runtime_and_handle(
-            |_, _| {},
+            |_| {},
             fake_runtime.clone(),
             fake_runtime,
-            Overrides {
-                agent_wake: Some(agent_wake),
-                ..Overrides::default()
-            },
+            None,
+            Some(agent_wake),
+            None,
+            None,
         )
         .await
     }
@@ -700,34 +660,13 @@ impl TestServer {
     ) -> Self {
         let fake_runtime = Arc::new(FakeRuntime::default());
         Self::start_with_runtime_and_handle(
-            |_, _| {},
+            |_| {},
             fake_runtime.clone(),
             fake_runtime,
-            Overrides {
-                entitlements: Some(entitlements),
-                ..Overrides::default()
-            },
-        )
-        .await
-    }
-
-    /// Same as [`start_with`](Self::start_with), with the MCP gateway's egress policy replaced:
-    /// for `tests/mcp_private_networks.rs`, whose "private network" MCP servers run on loopback
-    /// (`EgressPolicy::opening_loopback_for_tests`).
-    #[allow(dead_code)]
-    pub async fn start_with_egress(
-        policy: nasiko_mcp_gateway::egress::EgressPolicy,
-        configure: impl FnOnce(&mut Config),
-    ) -> Self {
-        let fake_runtime = Arc::new(FakeRuntime::default());
-        Self::start_with_runtime_and_handle(
-            |config, _| configure(config),
-            fake_runtime.clone(),
-            fake_runtime,
-            Overrides {
-                egress: Some(policy),
-                ..Overrides::default()
-            },
+            None,
+            None,
+            None,
+            Some(entitlements),
         )
         .await
     }
@@ -746,10 +685,13 @@ impl TestServer {
         runtime: Arc<dyn ContainerRuntime>,
     ) -> Self {
         Self::start_with_runtime_and_handle(
-            |config, _| configure(config),
+            configure,
             runtime,
             Arc::new(FakeRuntime::default()),
-            Overrides::default(),
+            None,
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -826,7 +768,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state).await;
+        clear_rate_limits(&state.redis).await;
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -857,18 +799,14 @@ impl TestServer {
     /// *same* `Arc` when the caller wants that capability (only [`start_with`]
     /// guarantees this).
     async fn start_with_runtime_and_handle(
-        configure: impl FnOnce(&mut Config, &str),
+        configure: impl FnOnce(&mut Config),
         runtime: Arc<dyn ContainerRuntime>,
         fake_handle: Arc<FakeRuntime>,
-        overrides: Overrides,
+        oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
+        agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
+        spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
+        entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
     ) -> Self {
-        let Overrides {
-            oci_storage,
-            agent_wake,
-            spend_gate,
-            entitlements,
-            egress,
-        } = overrides;
         let pg_admin = pg_admin_url();
         let db_name = format!("nasiko_test_{}", Uuid::new_v4().simple());
 
@@ -899,13 +837,9 @@ impl TestServer {
         // (or, for routes that don't hit auth first, a generic query error).
         AppState::run_migrations(&db).await;
 
-        // Bound before the config is built, so a test can hand the server its own address.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-
         let s3_ep = s3_endpoint();
         let mut config = test_config(db_url, redis_url(), s3_ep.clone());
-        configure(&mut config, &base_url);
+        configure(&mut config);
 
         let jwt_secret = std::env::var("JWT_SECRET").expect("JWT_SECRET must be set");
         let auth: Arc<dyn nasiko_auth::AuthService> =
@@ -934,7 +868,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state).await;
+        clear_rate_limits(&state.redis).await;
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
         }
@@ -948,14 +882,14 @@ impl TestServer {
         if let Some(entitlements) = entitlements {
             state.mcp.entitlements = entitlements;
         }
-        if let Some(policy) = egress {
-            state.mcp = state.mcp.clone().with_egress(policy);
-        }
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
 
         let app = nasiko_server::build_app(state, fallback);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
 
         tokio::spawn(async move {
             // As the server binary does, so per-address limits see the peer.
@@ -964,7 +898,7 @@ impl TestServer {
         });
 
         TestServer {
-            base_url,
+            base_url: format!("http://127.0.0.1:{port}"),
             client: reqwest::Client::new(),
             db: db.clone(),
             runtime: fake_handle,
@@ -1021,7 +955,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
 
     Config {
         bind: "127.0.0.1:0".into(),
-        bootstrap_token: None,
         shutdown_drain_delay_secs: 0,
         shutdown_grace_secs: 0,
         domain: None,
@@ -1039,7 +972,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         s3_secret_key: "nasiko123".into(),
         s3_region: "us-east-1".into(),
         assessment_intake_url: None,
-        server_proof_key: None,
         secrets_encryption_key: "12345678901234567890123456789012".into(),
         oci_storage_bucket: "nasiko-test-artifacts".into(),
         agent_image_registry: String::new(),
@@ -1096,10 +1028,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         flow_max_tokens: 100_000,
         flow_timeout_secs: 120,
         hitl_request_ttl_days: 7,
-        device_token_ttl_days: 30,
-        device_pairing_ttl_secs: 300,
-        device_pairing_max_session_age_secs: 600,
-        device_signature_skew_secs: 300,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,
@@ -1122,8 +1050,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         agent_state_max_body_bytes: 1_048_576,
         agent_state_rate_limit_per_minute: 600,
         agent_peer_call_rate_limit_per_minute: 300,
-        otlp_ingest_rate_limit_per_minute: 6000,
-        otlp_ingest_max_body_bytes: 8 * 1024 * 1024,
         agent_state_list_bytes_budget: 8 * 1024 * 1024,
         github_client_id: None,
         github_client_secret: None,
@@ -1167,8 +1093,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,
-        mcp_private_networks: Vec::new(),
-        mcp_extra_ca_bundle: None,
         agent_current_time: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
@@ -1227,10 +1151,8 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         agent_memory_volume: "nasiko-agent-memory".to_string(),
         agent_memory_init_image: "alpine:3.21".to_string(),
         mcp_toolcount_ttl_seconds: 3600,
-        mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
-        builtin_mcp_catalog: false,
         mcp_tool_search_mode: "".to_string(),
         mcp_tool_search_tool_limit: 0,
         app_base_url: "".to_string(),

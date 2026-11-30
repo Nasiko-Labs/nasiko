@@ -149,45 +149,20 @@ impl Repo {
         self.git(&["diff", "--no-color", "--binary", from, to])
     }
 
-    /// The commits reachable from `HEAD`, newest first, made on or after `since` when given.
-    pub fn history(&self, since: Option<DateTime<Utc>>) -> Result<Vec<String>> {
-        let since = since.map(|s| format!("--since=@{}", s.timestamp()));
-        let mut args = vec!["log", "--format=%H"];
-        args.extend(since.as_deref());
-        args.push("HEAD");
-        Ok(self.git(&args)?.lines().map(str::to_string).collect())
-    }
-
-    /// A commit's full message: subject, body and trailers.
-    pub fn commit_message(&self, sha: &str) -> Result<String> {
-        self.git(&["show", "-s", "--format=%B", sha])
-    }
-
-    /// Every tracked file at a commit, from the repo root.
-    pub fn tracked_files(&self, sha: &str) -> Result<Vec<String>> {
+    /// Names of the files and folders at the repo root at a commit.
+    pub fn root_files(&self, sha: &str) -> Result<Vec<String>> {
         Ok(self
-            .git(&["ls-tree", "-r", "--name-only", sha])?
+            .git(&["ls-tree", "--name-only", sha])?
             .lines()
             .map(str::to_string)
             .collect())
     }
 
-    /// Writes `git archive <sha>` (a tar of the tree, no history) to `out`, with the files'
-    /// bytes as committed. `git archive` otherwise applies the machine's `core.autocrlf`, which
-    /// Git for Windows sets: the task image would get CRLF files no LF patch applies to.
+    /// Writes `git archive <sha>` (a tar of the tree, no history) to `out`.
     pub fn archive(&self, sha: &str, out: &Path) -> Result<()> {
         let out_arg = format!("--output={}", out.display());
-        self.git(&[
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.eol=lf",
-            "archive",
-            "--format=tar",
-            &out_arg,
-            sha,
-        ])
-        .map(|_| ())
+        self.git(&["archive", "--format=tar", &out_arg, sha])
+            .map(|_| ())
     }
 
     /// The Cargo package that owns `path` at a commit, and its `Cargo.toml`: the `[package]
@@ -240,45 +215,6 @@ fn slug_from_remote(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Git for Windows sets `core.autocrlf=true`, and `git archive` applies it: the task image
-    /// got CRLF files, and no LF patch applied to them.
-    #[test]
-    fn the_archive_keeps_the_repositorys_line_endings_whatever_autocrlf_says() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let root = dir.path().join("r");
-        fs_create(&root);
-        let git = |args: &[&str]| {
-            assert!(
-                Command::new("git")
-                    .current_dir(&root)
-                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                    .args(args)
-                    .status()
-                    .expect("git runs")
-                    .success()
-            )
-        };
-        git(&["init", "-q"]);
-        git(&["config", "core.autocrlf", "false"]);
-        std::fs::write(root.join("a.py"), "x = 1\ny = 2\n").expect("write");
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "a"]);
-        git(&["config", "core.autocrlf", "true"]);
-        let tar = dir.path().join("src.tar");
-        Repo::open(&root)
-            .expect("repo")
-            .archive("HEAD", &tar)
-            .expect("archives");
-        let bytes = std::fs::read(&tar).expect("tar");
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("x = 1\ny = 2\n"), "LF kept");
-        assert!(!text.contains("x = 1\r\n"), "no CRLF");
-    }
-
-    fn fs_create(path: &Path) {
-        std::fs::create_dir_all(path).expect("dir");
-    }
 
     #[test]
     fn slugs_come_from_ssh_and_https_remotes() {

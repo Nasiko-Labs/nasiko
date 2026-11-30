@@ -56,15 +56,6 @@ impl GitHubService {
         })
     }
 
-    /// The origin GitHub sends this server's browser back to (scheme, host and
-    /// port of its own `callback_url`): where a link that starts a flow in a
-    /// browser must point, so the binding cookie it sets rides the callback.
-    pub fn callback_origin(&self) -> Result<String> {
-        let url = reqwest::Url::parse(&self.cfg.callback_url)
-            .map_err(|e| Error::GitHubOAuth(format!("invalid callback_url: {e}")))?;
-        Ok(url.origin().ascii_serialization())
-    }
-
     // ── OAuth state ─────────────────────────────────────────────────────────
 
     /// Mint a tamper-proof OAuth `state` parameter.
@@ -77,23 +68,17 @@ impl GitHubService {
     /// string during verification.
     ///
     /// # Security
-    /// - `browser_nonce` is the caller's random value, also set in a cookie on
-    ///   the browser that started the flow; the callback must see both match
-    ///   (see [`OAuthStateClaims::nonce`]), so a state minted for one browser
-    ///   cannot be completed in another.
+    /// - Uses a 16-byte CSPRNG nonce (via UUID v4 bytes).
     /// - The signing key is `cfg.oauth_state_secret`; it is never logged.
-    #[instrument(skip(self, browser_nonce))]
-    pub fn build_state(&self, user_id: &str, browser_nonce: &str) -> Result<String> {
-        self.signed_state("connect", user_id, browser_nonce)
-    }
-
-    fn signed_state(&self, flow: &str, user_id: &str, browser_nonce: &str) -> Result<String> {
+    #[instrument(skip(self))]
+    pub fn build_state(&self, user_id: &str) -> Result<String> {
         let iat = unix_now();
+        let nonce = Uuid::new_v4().to_string();
 
         let mut payload: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
-        payload.insert("flow", serde_json::Value::String(flow.into()));
+        payload.insert("flow", serde_json::Value::String("connect".into()));
         payload.insert("iat", serde_json::Value::Number(iat.into()));
-        payload.insert("nonce", serde_json::Value::String(browser_nonce.into()));
+        payload.insert("nonce", serde_json::Value::String(nonce));
         payload.insert("user_id", serde_json::Value::String(user_id.into()));
 
         if let Some(ref cb) = self.cfg.central_callback_url {
@@ -170,17 +155,10 @@ impl GitHubService {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let nonce = payload
-            .get("nonce")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| invalid("missing 'nonce' in state payload"))?
-            .to_string();
-
         Ok(OAuthStateClaims {
             user_id,
             issued_at: iat,
             flow,
-            nonce,
         })
     }
 
@@ -190,9 +168,9 @@ impl GitHubService {
     ///
     /// `redirect_uri` is the central callback URL when one is configured,
     /// otherwise `cfg.callback_url`.
-    #[instrument(skip(self, browser_nonce))]
-    pub fn authorization_url(&self, user_id: &str, browser_nonce: &str) -> Result<String> {
-        let state = self.build_state(user_id, browser_nonce)?;
+    #[instrument(skip(self))]
+    pub fn authorization_url(&self, user_id: &str) -> Result<String> {
+        let state = self.build_state(user_id)?;
         let redirect_uri = self
             .cfg
             .central_callback_url
@@ -218,14 +196,32 @@ impl GitHubService {
     /// Build the GitHub consent-page URL for the **login** flow (unauthenticated).
     ///
     /// Unlike [`authorization_url`](Self::authorization_url), there is no
-    /// existing user — a random UUID is used in `user_id` purely to
+    /// existing user — a random UUID nonce is used in `user_id` purely to
     /// satisfy the state format.  The callback detects `flow = "login"` and
     /// uses the GitHub identity to find or create the user instead.
-    /// `browser_nonce` binds the state to the starting browser, as there.
-    #[instrument(skip(self, browser_nonce))]
-    pub fn login_authorization_url(&self, browser_nonce: &str) -> Result<String> {
-        let session_id = Uuid::new_v4().to_string();
-        let state = self.signed_state("login", &session_id, browser_nonce)?;
+    #[instrument(skip(self))]
+    pub fn login_authorization_url(&self) -> Result<String> {
+        let nonce = Uuid::new_v4().to_string();
+        let iat = unix_now();
+        let session_nonce = Uuid::new_v4().to_string();
+
+        let mut payload: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+        payload.insert("flow", serde_json::Value::String("login".into()));
+        payload.insert("iat", serde_json::Value::Number(iat.into()));
+        payload.insert("nonce", serde_json::Value::String(nonce));
+        payload.insert("user_id", serde_json::Value::String(session_nonce));
+
+        if let Some(ref cb) = self.cfg.central_callback_url {
+            payload.insert(
+                "gateway_callback_url",
+                serde_json::Value::String(cb.clone()),
+            );
+        }
+
+        let serialized = serde_json::to_string(&payload)?;
+        let encoded = URL_SAFE_NO_PAD.encode(serialized.as_bytes());
+        let signature = self.sign_payload(&encoded);
+        let state = format!("{OAUTH_STATE_VERSION}.{encoded}.{signature}");
 
         let redirect_uri = self
             .cfg
@@ -846,31 +842,15 @@ mod tests {
     #[test]
     fn state_round_trip() {
         let svc = standalone_svc();
-        let state = svc.build_state("user-abc", "test-nonce").unwrap();
+        let state = svc.build_state("user-abc").unwrap();
         let claims = svc.verify_state(&state).unwrap();
         assert_eq!(claims.user_id, "user-abc");
-        assert_eq!(claims.nonce, "test-nonce");
-    }
-
-    #[test]
-    fn login_state_carries_the_browser_nonce_and_login_flow() {
-        let svc = standalone_svc();
-        let url = svc.login_authorization_url("browser-nonce").unwrap();
-        let parsed = reqwest::Url::parse(&url).unwrap();
-        let state = parsed
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .map(|(_, v)| v.to_string())
-            .unwrap();
-        let claims = svc.verify_state(&state).unwrap();
-        assert_eq!(claims.nonce, "browser-nonce");
-        assert_eq!(claims.flow.as_deref(), Some("login"));
     }
 
     #[test]
     fn state_tampered_signature_rejected() {
         let svc = standalone_svc();
-        let state = svc.build_state("user-abc", "test-nonce").unwrap();
+        let state = svc.build_state("user-abc").unwrap();
         // Flip the last character of the hex signature.
         let tampered = {
             let mut s = state.clone();
@@ -884,7 +864,7 @@ mod tests {
     #[test]
     fn state_wrong_version_rejected() {
         let svc = standalone_svc();
-        let state = svc.build_state("user-abc", "test-nonce").unwrap();
+        let state = svc.build_state("user-abc").unwrap();
         // Replace leading "v1." with "v2.".
         let tampered = state.replacen("v1.", "v2.", 1);
         assert!(svc.verify_state(&tampered).is_err());
@@ -914,7 +894,7 @@ mod tests {
     #[test]
     fn authorization_url_contains_client_id() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-abc", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-abc").unwrap();
         assert!(
             url.contains("client_id=test-client-id"),
             "URL should contain client_id"
@@ -1165,7 +1145,7 @@ mod tests {
         // signing and verification routines agree on the serialized form.
         // A HashMap-based serializer could produce different orderings.
         for _ in 0..10 {
-            let state = svc.build_state("user-sorted", "test-nonce").unwrap();
+            let state = svc.build_state("user-sorted").unwrap();
             let claims = svc.verify_state(&state).unwrap();
             assert_eq!(claims.user_id, "user-sorted");
         }
@@ -1176,7 +1156,7 @@ mod tests {
     #[test]
     fn authorization_url_contains_all_required_query_params() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
 
         // Parse the URL so we can inspect params reliably.
         let parsed = reqwest::Url::parse(&url).unwrap();
@@ -1191,7 +1171,7 @@ mod tests {
     #[test]
     fn authorization_url_scope_includes_repo_and_user_email() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
         let parsed = reqwest::Url::parse(&url).unwrap();
         let scope = parsed
             .query_pairs()
@@ -1212,7 +1192,7 @@ mod tests {
     #[test]
     fn authorization_url_redirect_uri_uses_callback_url() {
         let svc = standalone_svc();
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
         let parsed = reqwest::Url::parse(&url).unwrap();
         let redirect_uri = parsed
             .query_pairs()
@@ -1236,7 +1216,7 @@ mod tests {
             GitHubService::with_base_urls(cfg, "https://github.com", "https://api.github.com")
                 .unwrap();
 
-        let url = svc.authorization_url("user-1", "test-nonce").unwrap();
+        let url = svc.authorization_url("user-1").unwrap();
         let parsed = reqwest::Url::parse(&url).unwrap();
         let redirect_uri = parsed
             .query_pairs()

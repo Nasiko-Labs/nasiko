@@ -296,10 +296,7 @@ async fn create_sessions(
     let mut ids = Vec::with_capacity(count);
     for i in 0..count {
         let (user, agent) = owners[i % owners.len()];
-        let row = store
-            .create(agent, user, None)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("agent {agent} of user {user} is not live"))?;
+        let row = store.create(agent, user, None).await?;
         ids.push(row.session_id);
     }
     Ok(ids)

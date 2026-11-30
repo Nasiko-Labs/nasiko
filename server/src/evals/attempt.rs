@@ -10,12 +10,12 @@ use anyhow::{Context, Result, bail};
 use nasiko_evals::grade::{self, FailureClass, Grade, GradeInput, Resolution};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::report::{self, AttemptRecord};
-use nasiko_evals::{PriceQuality, RouterUsage, TokenUsage, agent, diff, harvest, lang};
+use nasiko_evals::{PriceQuality, RouterUsage, TestPathRules, TokenUsage, agent, diff, harvest};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner, BatchStop};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::build::{GRADE_DISK_MIB, test_run};
+use super::build::test_run;
 use super::forge::Forge;
 use super::jobs::{Job, JobKind, NewJob, enqueue, notify};
 use super::steps::need;
@@ -25,9 +25,8 @@ use crate::state::AppState;
 
 /// Wall-clock budget of one attempt.
 pub const ATTEMPT_MINUTES: u64 = 45;
-/// Disk the agent's container may write: as much as a grading run, since an agent builds and
-/// runs the same tests (a crate's test build outgrows 2 GiB, and the pod is evicted).
-const AGENT_DISK_MIB: u64 = GRADE_DISK_MIB;
+/// Disk the agent's container may write.
+const AGENT_DISK_MIB: u64 = 2048;
 /// What the replayed agent is told about its model (opencode compacts its context by it).
 const AGENT_CONFIG: AgentConfig = AgentConfig {
     context_tokens: 128_000,
@@ -183,7 +182,6 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         outcome.exit_code,
         outcome.output_text(agent::EXIT_CODE_FILE).as_deref(),
         record.as_ref().is_some_and(|r| r.hit_step_limit),
-        record.as_ref().is_some_and(|r| r.provider_failed),
     );
     let raw = outcome.output_text(agent::PATCH_FILE).unwrap_or_default();
     let model_patch = graded_patch(state, job.user_id, task, &spec, &raw).await?;
@@ -201,20 +199,9 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         save_artifact(state, &attempt, agent::EXPORT_FILE, export, &mut artifacts).await;
     }
 
-    let tampered = nasiko_evals::tamper::findings(
-        &diff::parse_unified(&model_patch).unwrap_or_default(),
-        &diff::parse_unified(&task.patch).unwrap_or_default(),
-    );
-    if !tampered.is_empty() {
-        let text = tampered.join("\n");
-        save_artifact(state, &attempt, "tampered.txt", &text, &mut artifacts).await;
-    }
-    // Nothing to grade: an empty patch cannot resolve anything, and a tampered one is failed
-    // whatever its tests say, so skip the test build.
+    // Nothing to grade: an empty patch cannot resolve anything, so skip the test build.
     let (script_exit, results) = if model_patch.trim().is_empty() {
         (Some(0), Default::default())
-    } else if !tampered.is_empty() {
-        (None, Default::default())
     } else {
         let graded = test_run(
             state.batch_runner.as_ref(),
@@ -237,7 +224,6 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         patch_is_empty: model_patch.trim().is_empty(),
         script_exit,
         results: &results,
-        tampered: !tampered.is_empty(),
     });
     let record = AttemptRecord {
         instance_id: task.instance_id.clone(),
@@ -254,9 +240,8 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     store::finish_attempt(&state.db, attempt.id, &record, &model_patch, &artifacts).await
 }
 
-/// The model's raw diff as graded: its edits to test files and to test configuration dropped
-/// (`nasiko_evals::lang::graded_changes`), and its edits to inline Rust test modules undone
-/// (`nasiko_evals::harvest::graded_files`). The grader applies the hidden tests over it.
+/// The model's raw diff as graded: test files dropped, and its edits to inline Rust test
+/// modules undone (`nasiko_evals::harvest::graded_files`).
 async fn graded_patch(
     state: &AppState,
     user_id: Uuid,
@@ -264,9 +249,9 @@ async fn graded_patch(
     spec: &nasiko_evals::spec::EnvSpec,
     raw: &str,
 ) -> Result<String> {
-    let files = lang::graded_changes(
+    let files = diff::without_tests(
         diff::parse_unified(raw).context("the agent's diff is unreadable")?,
-        spec,
+        &TestPathRules::from_globs(&spec.test_paths),
     );
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {
@@ -411,7 +396,6 @@ fn failed_record(models: &[RunModel], attempt: &AttemptRow) -> AttemptRecord {
             p2p_passed: 0,
             p2p_total: task.pass_to_pass.len() as u32,
             failure: Some(FailureClass::InfraError),
-            failed_tests: Vec::new(),
         },
         usage: None,
         cost_usd: None,
@@ -467,9 +451,42 @@ pub fn router_usage(u: &AttemptUsage) -> RouterUsage {
     }
 }
 
+/// The score a comparison cell shows, 0-100: the share of `FAIL_TO_PASS` tests the attempt
+/// fixed, and 0 when it broke any `PASS_TO_PASS` test (a fix that breaks other code is no fix).
+pub fn score(grade: &Grade) -> u32 {
+    if grade.p2p_passed < grade.p2p_total || grade.f2p_total == 0 {
+        return if grade.resolved { 100 } else { 0 };
+    }
+    (100 * grade.f2p_passed / grade.f2p_total).min(100)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grade(f2p: (u32, u32), p2p: (u32, u32), resolved: bool) -> Grade {
+        Grade {
+            resolution: if resolved {
+                Resolution::Full
+            } else {
+                Resolution::No
+            },
+            resolved,
+            f2p_passed: f2p.0,
+            f2p_total: f2p.1,
+            p2p_passed: p2p.0,
+            p2p_total: p2p.1,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn scores_are_the_fixed_share_and_zero_after_a_regression() {
+        assert_eq!(score(&grade((2, 2), (958, 958), true)), 100);
+        assert_eq!(score(&grade((1, 4), (10, 10), false)), 25);
+        assert_eq!(score(&grade((4, 4), (9, 10), false)), 0);
+        assert_eq!(score(&grade((0, 0), (0, 0), false)), 0);
+    }
 
     #[test]
     fn router_totals_become_report_usage() {
@@ -489,14 +506,6 @@ mod tests {
         let r = router_usage(&u);
         assert_eq!(r.usage.cache_write, 1);
         assert_eq!(r.worst_price, PriceQuality::Family);
-        let model_only = AttemptUsage {
-            worst_price_source: "ModelOnly".into(),
-            ..u.clone()
-        };
-        assert_eq!(
-            router_usage(&model_only).worst_price,
-            PriceQuality::ModelOnly
-        );
         let unknown = AttemptUsage {
             worst_price_source: "Nonsense".into(),
             ..u

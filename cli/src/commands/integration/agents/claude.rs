@@ -386,18 +386,10 @@ fn read_transcript(payload: &HookPayload) -> Result<SessionSnapshot> {
             payload.transcript_path.display()
         )
     })?;
-    let turns = turns_from_lines(&content);
-    let title = session_title(&content, &payload.session_id).or_else(|| {
-        // Claude Code titles only interactive sessions; one run through its SDK (`claude -p`)
-        // would otherwise stay "Coding session" for good.
-        is_sdk_session(&content)
-            .then(|| turns.first().and_then(|t| prompt_title(&t.prompt)))
-            .flatten()
-    });
     Ok(SessionSnapshot {
-        title,
+        title: session_title(&content, &payload.session_id),
         session_id: payload.session_id.clone(),
-        turns,
+        turns: turns_from_lines(&content),
         parent: None,
         place: super::super::place::from_claude_transcript(&content),
     })
@@ -466,32 +458,6 @@ fn session_title(content: &str, session_id: &str) -> Option<String> {
         }
     }
     custom.or(generated)
-}
-
-/// Longest title taken from a prompt, in characters.
-const PROMPT_TITLE_CHARS: usize = 80;
-
-/// Whether Claude Code ran this session through its SDK (`claude -p`, the Agent SDK): it writes no
-/// `ai-title` for those. An interactive session's records say `"entrypoint":"cli"`.
-fn is_sdk_session(content: &str) -> bool {
-    content.lines().any(|line| {
-        serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|r| r["entrypoint"].as_str().map(|e| e.starts_with("sdk")))
-            .unwrap_or(false)
-    })
-}
-
-/// A title from a prompt: its first line that says something, whitespace collapsed, cut at
-/// [`PROMPT_TITLE_CHARS`] with an ellipsis.
-fn prompt_title(prompt: &str) -> Option<String> {
-    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= PROMPT_TITLE_CHARS {
-        return Some(line);
-    }
-    let cut: String = line.chars().take(PROMPT_TITLE_CHARS - 1).collect();
-    Some(format!("{}…", cut.trim_end()))
 }
 
 /// The turns in a transcript, each tool linked exactly only to an LLM call its turn has: a tool whose
@@ -1539,52 +1505,6 @@ mod tests {
         assert_eq!(snapshot.turns.len(), 1);
         assert_eq!(snapshot.turns[0].uuid, "u");
         assert_eq!(snapshot.turns[0].response.as_deref(), Some("done"));
-    }
-
-    /// A transcript of one turn whose records carry `entrypoint`, plus `extra` records.
-    fn one_turn(entrypoint: &str, prompt: &str, extra: &str) -> String {
-        let user = json!({"type": "user", "uuid": "u", "entrypoint": entrypoint,
-            "timestamp": "2026-01-01T00:00:00Z", "message": {"content": prompt}});
-        let assistant = json!({"type": "assistant", "uuid": "a", "parentUuid": "u",
-            "entrypoint": entrypoint, "timestamp": "2026-01-01T00:00:01Z",
-            "message": {"model": "test", "content": "done", "stop_reason": "end_turn",
-                "usage": {"input_tokens": 1, "output_tokens": 2}}});
-        format!("{user}\n{assistant}\n{extra}")
-    }
-
-    fn title_of(records: &str) -> Option<String> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        std::fs::write(&path, records).unwrap();
-        let payload = json!({"session_id": "s", "transcript_path": path}).to_string();
-        snapshot(&payload, Instant::now()).unwrap().title
-    }
-
-    #[test]
-    fn an_sdk_session_without_a_title_is_named_by_its_first_prompt() {
-        let prompt = "\n  Add a   running_balance column\nto the ledger report.";
-        assert_eq!(
-            title_of(&one_turn("sdk-cli", prompt, "")).as_deref(),
-            Some("Add a running_balance column")
-        );
-        // Claude Code's own title still wins.
-        let titled = one_turn(
-            "sdk-cli",
-            prompt,
-            "{\"type\":\"ai-title\",\"aiTitle\":\"Running balance\",\"sessionId\":\"s\"}\n",
-        );
-        assert_eq!(title_of(&titled).as_deref(), Some("Running balance"));
-        // An interactive session waits for Claude Code's title: the server keeps the first one it gets.
-        assert_eq!(title_of(&one_turn("cli", prompt, "")), None);
-    }
-
-    #[test]
-    fn a_long_prompt_title_is_cut_with_an_ellipsis() {
-        let long = "word ".repeat(40);
-        let title = prompt_title(&long).unwrap();
-        assert_eq!(title.chars().count(), PROMPT_TITLE_CHARS);
-        assert!(title.ends_with("word…"), "{title}");
-        assert_eq!(prompt_title("  \n \n"), None);
     }
 
     #[test]

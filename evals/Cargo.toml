@@ -2,13 +2,10 @@
 name = "nasiko-evals"
 edition.workspace = true
 version.workspace = true
-publish = false
 
 [dependencies]
 chrono = { workspace = true }
 diffy = { workspace = true }
-# pytest's JUnit report; the workspace's one XML reader (also llm-router's).
-quick-xml = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

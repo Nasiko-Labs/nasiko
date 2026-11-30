@@ -228,10 +228,10 @@ Rules:
 
 /// Prompt P4: the replayed agent's task (the user message; opencode adds its own system prompt).
 pub fn agent_task_prompt(task: &TaskInstance, spec: &EnvSpec) -> String {
-    let scope = crate::lang::agent_scope(spec, task);
+    let scope = &task.x_nasiko.test_scope;
     P4.replace("{problem_statement}", &task.problem_statement)
-        .replace("{build_cmd}", &spec::with_scope(&spec.build_cmd, &scope))
-        .replace("{test_cmd}", &spec::with_scope(&spec.test_cmd, &scope))
+        .replace("{build_cmd}", &spec::with_scope(&spec.build_cmd, scope))
+        .replace("{test_cmd}", &spec::with_scope(&spec.test_cmd, scope))
 }
 
 /// The first `{ … }` object in a reply, also when wrapped in a code fence or prose.
@@ -247,114 +247,6 @@ fn from_reply<T: for<'de> Deserialize<'de>>(reply: &str) -> Result<T, PromptErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cost::TokenUsage;
-    use crate::instance::{NasikoExtras, OriginalRun, SessionSource, TaskStatus, TestSource};
-    use crate::lang::RepoFiles;
-    use crate::{agent, images, patch};
-
-    const HIDDEN_PATH: &str = "tests/test_secret_feature.py";
-    const HIDDEN_TEST: &str = "test_secret_marker_7f3a";
-    const HIDDEN_FIXTURE: &str = "tests/data/secret_case_9b1c.json";
-
-    /// A task whose hidden test patch adds a test file and a fixture, and whose grader runs
-    /// that file: the scope the gate fills in.
-    fn task_with_hidden_tests() -> TaskInstance {
-        let test_patch = [
-            patch::diff_texts(
-                HIDDEN_PATH,
-                None,
-                &format!("def {HIDDEN_TEST}():\n    assert pkg.answer() == 42\n"),
-            ),
-            patch::diff_texts(HIDDEN_FIXTURE, None, "{\"secret\": 42}\n"),
-        ]
-        .concat();
-        TaskInstance {
-            instance_id: "p__1".into(),
-            repo: "o/p".into(),
-            base_commit: "a".into(),
-            environment_setup_commit: "a".into(),
-            version: "1".into(),
-            created_at: chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch"),
-            problem_statement: "answer() returns the wrong value.".into(),
-            hints_text: String::new(),
-            patch: patch::diff_texts("src/pkg/core.py", Some("A = 1\n"), "A = 42\n"),
-            test_patch,
-            fail_to_pass: vec![format!("{HIDDEN_PATH}::{HIDDEN_TEST}")],
-            pass_to_pass: vec![],
-            image: String::new(),
-            eval_script: String::new(),
-            log_parser: "parse_log_pytest".into(),
-            eval_type: String::new(),
-            difficulty: None,
-            x_nasiko: NasikoExtras {
-                status: TaskStatus::Verified,
-                source: SessionSource::ClaudeCode,
-                source_session_id: "1".into(),
-                gold_commit: "b".into(),
-                link_score: 1.0,
-                test_source: TestSource::Commit,
-                orig: OriginalRun {
-                    model: "m".into(),
-                    usage: TokenUsage::default(),
-                    user_turns: 1,
-                },
-                mixed_files: vec![],
-                reject_reason: None,
-                statement_rewritten: true,
-                test_scope: vec![HIDDEN_PATH.into()],
-            },
-        }
-    }
-
-    /// Everything the replayed agent's container is given: its prompt and script (its only
-    /// inputs, see `server/src/evals/attempt.rs` and `cli/src/commands/eval/run.rs`), and the
-    /// recipes of the image it runs in.
-    fn what_the_agent_sees(task: &TaskInstance, spec: &EnvSpec) -> Vec<String> {
-        let scope = &task.x_nasiko.test_scope;
-        vec![
-            agent_task_prompt(task, spec),
-            agent::script(2700),
-            images::env_dockerfile(spec),
-            images::task_dockerfile("env", spec, scope, &task.test_patch),
-        ]
-    }
-
-    fn python_spec() -> EnvSpec {
-        let files = RepoFiles {
-            paths: vec!["pyproject.toml".into()],
-            texts: [("pyproject.toml".into(), "[project]\nname = \"p\"\n".into())].into(),
-        };
-        crate::lang::detect("o/p", &files).expect("python")
-    }
-
-    #[test]
-    fn the_agent_never_sees_hidden_python_tests_or_their_paths() {
-        let task = task_with_hidden_tests();
-        assert!(task.test_patch.contains(HIDDEN_TEST), "the fixture is real");
-        for text in what_the_agent_sees(&task, &python_spec()) {
-            for secret in [
-                HIDDEN_PATH,
-                "test_secret_feature",
-                HIDDEN_TEST,
-                HIDDEN_FIXTURE,
-                "secret_case",
-            ] {
-                assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_agent_never_sees_hidden_rust_test_content() {
-        let mut task = task_with_hidden_tests();
-        task.x_nasiko.test_scope = vec!["-p pkg".into()];
-        let rust = crate::spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
-        for text in what_the_agent_sees(&task, &rust) {
-            for secret in [HIDDEN_PATH, HIDDEN_TEST, HIDDEN_FIXTURE] {
-                assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
-            }
-        }
-    }
 
     #[test]
     fn distill_prompt_drops_workflow_instructions() {

@@ -41,17 +41,10 @@ const MAX_PARAM_FIXES: usize = 4;
 /// because a repair is allowed to revisit a param but never to repeat a value.
 type ParamFix = (String, Value);
 
-/// The Chat Completions name for the output cap, and the newer name [`OpenAiProvider`]
-/// sends it under by default. A strict server accepts one or the other, never both.
-///
-/// [`OpenAiProvider`]: super::OpenAiProvider
-const MAX_TOKENS: &str = "max_tokens";
-const MAX_COMPLETION_TOKENS: &str = "max_completion_tokens";
-
 /// Run a non-streaming chat with ordered fallbacks. Returns the response and the
 /// effective `(provider, model)`. The whole chain shares one deadline
 /// ([`within_provider_deadline`]), and each attempt gets a fair share of what is left of it
-/// ([`attempt_deadline`]).
+/// ([`attempt_budget`]).
 pub async fn execute_chat(
     http: &reqwest::Client,
     cfg: &GatewayConfig,
@@ -122,16 +115,10 @@ pub async fn execute_chat_stream(
     .await
 }
 
-/// How long the backstop waits past the deadline. The last attempt's share ends exactly at the
-/// deadline, so without it the two timers fire together and either error may win; the attempt's
-/// names the model, so it should.
-const BACKSTOP_GRACE: Duration = Duration::from_millis(100);
-
 /// Bound a whole attempt chain — every fallback and parameter-fix retry — by `deadline`.
-/// Each attempt is already held to its share ([`attempt_deadline`]); this is the backstop, so a
+/// Each attempt is already held to its share ([`attempt_budget`]); this is the backstop, so a
 /// chain can never outlast the calling agent's own timeout and have the agent retry while the
-/// router still waits. It fires [`BACKSTOP_GRACE`] after the deadline, leaving the last
-/// attempt's own timeout to report a stall at the deadline.
+/// router still waits.
 async fn within_provider_deadline<T>(
     cfg: &GatewayConfig,
     deadline: Instant,
@@ -149,48 +136,39 @@ async fn within_provider_deadline<T>(
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
-    tokio::time::timeout_at(deadline + BACKSTOP_GRACE, attempts)
+    tokio::time::timeout_at(deadline, attempts)
         .await
         .unwrap_or_else(|_| Err(timed_out()))
 }
 
-/// When the attempt about to run must have answered: a fair share of what is left before
-/// `deadline`, with `attempts_left` attempts (this one included) still to go. Recomputed per
-/// attempt, so a model that fails fast leaves its unused time to the next, and a stalled one
-/// is cut off before it can starve the fallbacks.
-///
-/// An instant, not a duration, and never after `deadline`. The last attempt's share is all
-/// that is left, so it ends on `deadline` itself. A duration would be counted from wherever
-/// its timer started, a moment after this clock reading, and so end just past the chain's
-/// backstop ([`within_provider_deadline`]), which would then report the stall without naming
-/// the model.
-fn attempt_deadline(deadline: Instant, attempts_left: usize) -> Instant {
-    let now = Instant::now();
+/// A fair share of what is left before `deadline` for the attempt about to run, with
+/// `attempts_left` attempts (this one included) still to go. Recomputed per attempt, so a
+/// model that fails fast leaves its unused time to the next, and a stalled one is cut off
+/// before it can starve the fallbacks.
+fn attempt_budget(deadline: Instant, attempts_left: usize) -> Duration {
     let left = u32::try_from(attempts_left.max(1)).unwrap_or(u32::MAX);
-    (now + deadline.saturating_duration_since(now) / left).min(deadline)
+    deadline.saturating_duration_since(Instant::now()) / left
 }
 
-/// Run one provider call, giving up on it at `ends` ([`attempt_deadline`]).
+/// Run one provider call, giving up on it once `budget` has passed.
 ///
-/// The last attempt ends with the chain deadline and, often, with the client's read timeout.
-/// The chain's backstop polls the attempts before its own timer, so an attempt ending on the
-/// same instant is the one that reports. A read timeout surfaces as a bare transport error; a
-/// transport error that arrives only once the attempt's time is spent is that same stall, so
-/// it is reported as the timeout.
+/// The last attempt's budget can equal the client's read timeout, and the two timers then
+/// race: a read timeout surfaces as a bare transport error. A transport error that arrives
+/// only once the budget is spent is that same stall, so it is reported as the timeout.
 async fn within_attempt_budget<T>(
     model: &str,
-    ends: Instant,
+    budget: Duration,
     call: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
-    let budget = ends.saturating_duration_since(Instant::now());
     let timed_out = || {
         ProviderError::TimedOut(format!(
             "model {model} did not answer within {:.1}s",
             budget.as_secs_f64()
         ))
     };
-    match tokio::time::timeout_at(ends, call).await {
-        Ok(Err(ProviderError::Transport(_))) if Instant::now() >= ends => Err(timed_out()),
+    let started = Instant::now();
+    match tokio::time::timeout(budget, call).await {
+        Ok(Err(ProviderError::Transport(_))) if started.elapsed() >= budget => Err(timed_out()),
         Ok(result) => result,
         Err(_) => Err(timed_out()),
     }
@@ -227,8 +205,8 @@ async fn chat_attempts(
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
             log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
-            let ends = attempt_deadline(deadline, total - i);
-            match within_attempt_budget(&attempt.model, ends, provider.chat(&work_req, &work_cfg))
+            let budget = attempt_budget(deadline, total - i);
+            match within_attempt_budget(&attempt.model, budget, provider.chat(&work_req, &work_cfg))
                 .await
             {
                 Ok(resp) => {
@@ -374,10 +352,10 @@ async fn chat_stream_attempts(
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
             log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
-            let ends = attempt_deadline(deadline, total - i);
+            let budget = attempt_budget(deadline, total - i);
             match within_attempt_budget(
                 &attempt.model,
-                ends,
+                budget,
                 provider.chat_stream(&work_req, &work_cfg),
             )
             .await
@@ -464,10 +442,8 @@ fn warn_attempt(attempt: &ResolvedConfig, err: &ProviderError, i: usize, total: 
 /// Try to recover from `err` by adjusting a rejected parameter and retrying the *same*
 /// model. Two repairs, in order: drop a param the provider says it doesn't accept, or
 /// set one it says it needs at a specific value. Either way the param is recorded in
-/// `applied`, which caps the total and guards the loop. The one param a drop would be
-/// wrong for is the output cap under its newer name: a refused `max_completion_tokens`
-/// is renamed to `max_tokens` so the caller's limit survives the retry. Returns `true`
-/// when the caller should retry.
+/// `applied`, which caps the total and guards the loop. Returns `true` when the caller
+/// should retry.
 pub(crate) fn try_fix_param(
     provider: &dyn ProviderClient,
     err: &ProviderError,
@@ -481,15 +457,7 @@ pub(crate) fn try_fix_param(
     // Guard against a provider that re-reports the same param: if we already adjusted it
     // (or the adjustment is a no-op), retrying would just fail identically — give up.
     if let Some(param) = provider.droppable_param(err) {
-        if applied.iter().any(|(p, _)| p == &param) {
-            return false;
-        }
-        let fixed = if param == MAX_COMPLETION_TOKENS {
-            rename_cap_to_max_tokens(req, cfg)
-        } else {
-            strip_param(req, cfg, &param)
-        };
-        if !fixed {
+        if applied.iter().any(|(p, _)| p == &param) || !strip_param(req, cfg, &param) {
             return false;
         }
         applied.push((param, Value::Null));
@@ -517,8 +485,7 @@ pub(crate) fn try_fix_param(
 /// Remove `param` from both the request and the resolved config so the retry omits it.
 /// Named params (`temperature`, `max_tokens`) live on both structs; anything else is a
 /// passthrough field in the request's `extra` map. `max_completion_tokens` is the wire
-/// alias OpenAI uses for `max_tokens`, and both names strip the one output cap wherever it
-/// rides (see [`take_token_cap`]). Returns whether anything was actually removed.
+/// alias OpenAI uses for `max_tokens`. Returns whether anything was actually removed.
 fn strip_param(req: &mut ChatRequest, cfg: &mut ResolvedConfig, param: &str) -> bool {
     match param {
         "temperature" => {
@@ -527,7 +494,12 @@ fn strip_param(req: &mut ChatRequest, cfg: &mut ResolvedConfig, param: &str) -> 
             cfg.temperature = None;
             had
         }
-        MAX_TOKENS | MAX_COMPLETION_TOKENS => take_token_cap(req, cfg).is_some(),
+        "max_tokens" | "max_completion_tokens" => {
+            let had = req.max_tokens.is_some() || cfg.max_tokens.is_some();
+            req.max_tokens = None;
+            cfg.max_tokens = None;
+            had
+        }
         // The provider adds a cache key from `cfg.agent_id` (`TOKEN_CACHE_MARKERS`), so the
         // key is not in `extra` to remove; clearing the id stops the retry adding it again.
         "prompt_cache_key" | "session_id" => {
@@ -537,38 +509,6 @@ fn strip_param(req: &mut ChatRequest, cfg: &mut ResolvedConfig, param: &str) -> 
         }
         other => req.extra.remove(other).is_some(),
     }
-}
-
-/// Remove the output cap from every place it can ride and return its value. The cap has
-/// more than one spelling in flight: the named `max_tokens` on both structs (the resolved
-/// one wins, as on the wire), the `max_completion_tokens` a client may have sent through
-/// `extra`, and the `max_tokens` that [`rename_cap_to_max_tokens`] parks in `extra`.
-/// Clearing all of them is what keeps a retry from carrying two cap fields.
-fn take_token_cap(req: &mut ChatRequest, cfg: &mut ResolvedConfig) -> Option<i64> {
-    let named = cfg.max_tokens.take().or(req.max_tokens.take());
-    let renamed = req.extra.remove(MAX_TOKENS).and_then(|cap| cap.as_i64());
-    let alias = req
-        .extra
-        .remove(MAX_COMPLETION_TOKENS)
-        .and_then(|cap| cap.as_i64());
-    named.or(renamed).or(alias)
-}
-
-/// Answer a refusal of `max_completion_tokens` by sending the same cap as `max_tokens`.
-///
-/// Stripping it, as any other rejected field is, would also delete the caller's output
-/// limit and the retry would run uncapped. `max_tokens` is the name a strict
-/// OpenAI-compatible server (Mistral, an older Azure api-version) does accept. The cap
-/// moves into `extra` with the named fields cleared: `OpenAiProvider` rebuilds
-/// `max_completion_tokens` from the named fields on every attempt, so leaving the cap there
-/// would send the refused name again. `extra` is flattened onto the wire, so it goes out as
-/// `max_tokens`. Returns whether there was a cap to move.
-fn rename_cap_to_max_tokens(req: &mut ChatRequest, cfg: &mut ResolvedConfig) -> bool {
-    let Some(cap) = take_token_cap(req, cfg) else {
-        return false;
-    };
-    req.extra.insert(MAX_TOKENS.to_string(), Value::from(cap));
-    true
 }
 
 /// Set `param` so the retry carries it — the mirror of [`strip_param`], and it has to be
@@ -589,16 +529,10 @@ fn apply_param(req: &mut ChatRequest, cfg: &mut ResolvedConfig, param: &str, val
             cfg.temperature = Some(t);
             changed
         }
-        MAX_TOKENS | MAX_COMPLETION_TOKENS => {
+        "max_tokens" | "max_completion_tokens" => {
             let Some(n) = value.as_i64() else {
                 return false;
             };
-            // After a rename the cap rides in `extra`; writing the named fields would have
-            // the provider send the refused `max_completion_tokens` beside it.
-            if req.extra.contains_key(MAX_TOKENS) {
-                let previous = req.extra.insert(MAX_TOKENS.to_string(), Value::from(n));
-                return previous != Some(Value::from(n));
-            }
             let changed = cfg.max_tokens != Some(n) || req.max_tokens != Some(n);
             req.max_tokens = Some(n);
             cfg.max_tokens = Some(n);
@@ -688,7 +622,7 @@ pub(crate) fn build_attempts(primary: &ResolvedConfig, cfg: &GatewayConfig) -> V
 }
 
 /// Split a `"provider/model"` id; an unprefixed entry inherits the primary provider.
-pub(crate) fn split_prefixed(entry: &str, default_provider: &str) -> (String, String) {
+fn split_prefixed(entry: &str, default_provider: &str) -> (String, String) {
     match entry.split_once('/') {
         Some((p, m)) => (p.to_string(), m.to_string()),
         None => (default_provider.to_string(), entry.to_string()),
@@ -698,9 +632,6 @@ pub(crate) fn split_prefixed(entry: &str, default_provider: &str) -> (String, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::test_support::{
-        MISTRAL_BOTH_CAP_FIELDS, MISTRAL_UNKNOWN_FIELD, carries_only_cap, ok_completion,
-    };
     use serde_json::json;
 
     fn cfg(platform_key: &str) -> GatewayConfig {
@@ -943,19 +874,6 @@ mod tests {
         assert_eq!(attempts[2].max_tokens, Some(100));
         // The same agent, so OpenAI keys its prompt cache as on a direct call.
         assert_eq!(attempts[2].agent_id, "agent-1");
-    }
-
-    #[test]
-    fn a_prefixed_fallback_keeps_the_slashes_of_its_model_id() {
-        // The router queues the configured model behind its own pick as
-        // `<provider>/<model>`; a Novita id such as `openai/gpt-oss-120b` must stay whole
-        // and on Novita, not be read as an OpenAI model.
-        let p = primary("novita-demo", vec!["novita-demo/openai/gpt-oss-120b"]);
-        let attempts = build_attempts(&p, &cfg("sk-platform"));
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[1].provider, "novita-demo");
-        assert_eq!(attempts[1].model, "openai/gpt-oss-120b");
-        assert_eq!(attempts[1].api_key, "primary-key");
     }
 
     #[test]
@@ -1594,451 +1512,6 @@ mod tests {
         assert_eq!(err.status(), axum::http::StatusCode::BAD_GATEWAY);
     }
 
-    fn plain_provider() -> crate::providers::OpenAiProvider {
-        crate::providers::OpenAiProvider::new(reqwest::Client::new(), "http://x".into())
-    }
-
-    fn rejected(status: u16, body: &str) -> ProviderError {
-        ProviderError::Status {
-            status,
-            message: body.into(),
-            retryable: false,
-        }
-    }
-
-    /// The OpenAI-shaped refusal of a cap sent as `max_tokens`, named by the new spelling.
-    fn max_tokens_refused() -> ProviderError {
-        rejected(
-            400,
-            &json!({
-                "error": {
-                    "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
-                    "type": "invalid_request_error",
-                    "param": "max_tokens",
-                    "code": "unsupported_parameter"
-                }
-            })
-            .to_string(),
-        )
-    }
-
-    #[test]
-    fn a_refused_max_completion_tokens_moves_the_cap_to_max_tokens() {
-        let mut req = chat_req();
-        let mut cfg = primary("mistral", vec![]); // resolved cap: 100
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(try_fix_param(
-            &plain_provider(),
-            &rejected(422, MISTRAL_BOTH_CAP_FIELDS),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        // The limit survives under the other name, and the refused name is gone from
-        // every place the provider would rebuild it from.
-        assert_eq!(req.extra.get("max_tokens"), Some(&json!(100)));
-        assert_eq!(req.max_tokens, None);
-        assert_eq!(cfg.max_tokens, None);
-        assert!(!req.extra.contains_key("max_completion_tokens"));
-        assert_eq!(
-            applied,
-            vec![("max_completion_tokens".to_string(), Value::Null)]
-        );
-    }
-
-    #[test]
-    fn the_rename_keeps_the_resolved_cap_over_the_requests() {
-        let mut req = chat_req();
-        req.max_tokens = Some(7);
-        let mut cfg = primary("mistral", vec![]); // resolved cap: 100, which wins on the wire
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(try_fix_param(
-            &plain_provider(),
-            &rejected(422, MISTRAL_BOTH_CAP_FIELDS),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert_eq!(req.extra.get("max_tokens"), Some(&json!(100)));
-        assert_eq!(req.max_tokens, None);
-    }
-
-    #[test]
-    fn a_cap_the_client_sent_as_the_alias_survives_the_rename() {
-        let mut req = chat_req();
-        req.extra
-            .insert("max_completion_tokens".to_string(), json!(77));
-        let mut cfg = primary("mistral", vec![]);
-        cfg.max_tokens = None;
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(try_fix_param(
-            &plain_provider(),
-            &rejected(422, MISTRAL_BOTH_CAP_FIELDS),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert_eq!(req.extra.get("max_tokens"), Some(&json!(77)));
-        assert!(!req.extra.contains_key("max_completion_tokens"));
-    }
-
-    #[test]
-    fn a_refused_cap_with_no_cap_to_move_is_not_fixed() {
-        let mut req = chat_req();
-        let mut cfg = primary("mistral", vec![]);
-        cfg.max_tokens = None;
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(!try_fix_param(
-            &plain_provider(),
-            &rejected(422, MISTRAL_BOTH_CAP_FIELDS),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert!(applied.is_empty());
-        assert!(!req.extra.contains_key("max_tokens"));
-    }
-
-    #[test]
-    fn an_unknown_field_is_stripped_and_the_cap_is_left_alone() {
-        let mut req = chat_req();
-        req.extra
-            .insert("definitely_not_a_param".to_string(), json!(1));
-        let mut cfg = primary("mistral", vec![]);
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(try_fix_param(
-            &plain_provider(),
-            &rejected(422, MISTRAL_UNKNOWN_FIELD),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert!(!req.extra.contains_key("definitely_not_a_param"));
-        assert_eq!(cfg.max_tokens, Some(100)); // untouched
-        assert!(!req.extra.contains_key("max_tokens"));
-    }
-
-    #[test]
-    fn a_nested_extra_forbidden_is_not_fixed() {
-        let nested = r#"{"object":"error","message":{"detail":[{"type":"extra_forbidden","loc":["body","messages",0,"unknown"],"msg":"Extra inputs are not permitted"}]}}"#;
-        let mut req = chat_req();
-        let mut cfg = primary("mistral", vec![]);
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(!try_fix_param(
-            &plain_provider(),
-            &rejected(422, nested),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert!(applied.is_empty());
-        assert!(req.messages[0].role == "user" && req.tools.is_some());
-    }
-
-    #[test]
-    fn azure_refusing_max_completion_tokens_keeps_the_cap_as_max_tokens() {
-        // An older Azure api-version answers the new spelling with a bare message. That
-        // used to strip the cap and run the retry uncapped.
-        let azure = crate::providers::OpenAiProvider::with_dialect(
-            reqwest::Client::new(),
-            "https://acme.openai.azure.com".into(),
-            crate::providers::ProviderDialect::AzureOpenAi {
-                api_version: "2023-05-15".into(),
-            },
-        );
-        let err = rejected(
-            400,
-            r#"{"error":{"code":"BadRequest","message":"Unrecognized request argument supplied: max_completion_tokens"}}"#,
-        );
-        let mut req = chat_req();
-        let mut cfg = primary("azure-prod", vec![]);
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(try_fix_param(
-            &azure,
-            &err,
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert_eq!(req.extra.get("max_tokens"), Some(&json!(100)));
-        assert_eq!(cfg.max_tokens, None);
-    }
-
-    #[test]
-    fn azure_refusing_any_other_param_still_strips_it() {
-        let azure = crate::providers::OpenAiProvider::with_dialect(
-            reqwest::Client::new(),
-            "https://acme.openai.azure.com".into(),
-            crate::providers::ProviderDialect::AzureOpenAi {
-                api_version: "2023-05-15".into(),
-            },
-        );
-        let err = rejected(
-            400,
-            r#"{"error":{"code":"BadRequest","message":"Unrecognized request argument supplied: stream_options"}}"#,
-        );
-        let mut req = chat_req();
-        req.extra.insert(
-            "stream_options".to_string(),
-            json!({ "include_usage": true }),
-        );
-        let mut cfg = primary("azure-prod", vec![]);
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(try_fix_param(
-            &azure,
-            &err,
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert!(!req.extra.contains_key("stream_options"));
-        assert_eq!(cfg.max_tokens, Some(100)); // the cap is not collateral
-    }
-
-    #[test]
-    fn a_cap_refused_under_both_names_is_dropped_as_the_last_resort() {
-        // Neither spelling is accepted, so there is nothing left to preserve the limit
-        // with: the rename is followed by a drop, and each step is recorded.
-        let provider = plain_provider();
-        let mut req = chat_req();
-        let mut cfg = primary("mistral", vec![]);
-        let mut applied: Vec<ParamFix> = Vec::new();
-
-        assert!(try_fix_param(
-            &provider,
-            &rejected(422, MISTRAL_BOTH_CAP_FIELDS),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert!(try_fix_param(
-            &provider,
-            &max_tokens_refused(),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert!(!req.extra.contains_key("max_tokens"));
-        assert!(!req.extra.contains_key("max_completion_tokens"));
-        assert_eq!((req.max_tokens, cfg.max_tokens), (None, None));
-        assert_eq!(
-            applied,
-            vec![
-                ("max_completion_tokens".to_string(), Value::Null),
-                ("max_tokens".to_string(), Value::Null),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_clamp_after_the_rename_updates_the_renamed_cap_only() {
-        // After the rename the cap rides in `extra`. A ceiling the model then states must
-        // land there, not in the named fields — which would bring `max_completion_tokens`
-        // back onto the wire beside it.
-        let provider = plain_provider();
-        let mut req = chat_req();
-        let mut cfg = primary("mistral", vec![]);
-        cfg.max_tokens = Some(64000);
-        let mut applied: Vec<ParamFix> = Vec::new();
-        assert!(try_fix_param(
-            &provider,
-            &rejected(422, MISTRAL_BOTH_CAP_FIELDS),
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-
-        let too_large = rejected(
-            400,
-            &json!({
-                "error": {
-                    "message": "max_tokens is too large: 64000. This model supports at most 16384 completion tokens, whereas you provided 64000.",
-                    "type": "invalid_request_error",
-                    "param": "max_tokens",
-                    "code": "invalid_value"
-                }
-            })
-            .to_string(),
-        );
-        assert!(try_fix_param(
-            &provider,
-            &too_large,
-            &mut req,
-            &mut cfg,
-            &mut applied
-        ));
-        assert_eq!(req.extra.get("max_tokens"), Some(&json!(16384)));
-        assert_eq!((req.max_tokens, cfg.max_tokens), (None, None));
-        assert!(!req.extra.contains_key("max_completion_tokens"));
-    }
-
-    /// A Mistral-like custom provider: OpenAI-shaped bodies at `base_url`, resolved cap 100.
-    fn mistral_primary(base_url: &str) -> ResolvedConfig {
-        let mut p = primary("mistral", vec![]);
-        p.model = "ministral-3b-latest".into();
-        p.temperature = None;
-        p.custom_endpoint = Some(crate::resolver::CustomEndpoint {
-            base_url: base_url.into(),
-            dialect: crate::providers::ProviderDialect::OpenAi,
-            public_only: false,
-        });
-        p
-    }
-
-    #[tokio::test]
-    async fn a_strict_endpoint_refusing_max_completion_tokens_is_retried_with_the_cap_as_max_tokens()
-     {
-        // The endpoint refuses the name the provider sends by default, in Mistral's 422
-        // shape. The retry must carry the same limit under the other name — and only that
-        // name, since a strict server rejects the pair.
-        let mut server = mockito::Server::new_async().await;
-        let refused = server
-            .mock("POST", "/chat/completions")
-            .match_body(mockito::Matcher::Regex("max_completion_tokens".into()))
-            .with_status(422)
-            .with_header("content-type", "application/json")
-            .with_body(MISTRAL_BOTH_CAP_FIELDS)
-            .expect(1)
-            .create_async()
-            .await;
-        let accepted = server
-            .mock("POST", "/chat/completions")
-            .match_request(|r| carries_only_cap(r, "max_tokens", 100))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(ok_completion())
-            .expect(1)
-            .create_async()
-            .await;
-
-        let (resp, (provider, model)) = execute_chat(
-            &reqwest::Client::new(),
-            &GatewayConfig::default(),
-            &mistral_primary(&server.url()),
-            &chat_req(),
-        )
-        .await
-        .unwrap();
-        refused.assert_async().await;
-        accepted.assert_async().await;
-        assert_eq!(
-            (provider.as_str(), model.as_str()),
-            ("mistral", "ministral-3b-latest")
-        );
-        assert_eq!(resp.choices[0].message.text().as_deref(), Some("ok"));
-    }
-
-    #[tokio::test]
-    async fn a_strict_endpoint_refusing_max_completion_tokens_is_retried_when_streaming_too() {
-        let mut server = mockito::Server::new_async().await;
-        let refused = server
-            .mock("POST", "/chat/completions")
-            .match_body(mockito::Matcher::Regex("max_completion_tokens".into()))
-            .with_status(422)
-            .with_header("content-type", "application/json")
-            .with_body(MISTRAL_BOTH_CAP_FIELDS)
-            .expect(1)
-            .create_async()
-            .await;
-        let accepted = server
-            .mock("POST", "/chat/completions")
-            .match_request(|r| carries_only_cap(r, "max_tokens", 100))
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body("data: [DONE]\n\n")
-            .expect(1)
-            .create_async()
-            .await;
-
-        let (_stream, (provider, _)) = execute_chat_stream(
-            &reqwest::Client::new(),
-            &GatewayConfig::default(),
-            &mistral_primary(&server.url()),
-            &chat_req(),
-            &mut AttemptLog::default(),
-        )
-        .await
-        .unwrap();
-        refused.assert_async().await;
-        accepted.assert_async().await;
-        assert_eq!(provider, "mistral");
-    }
-
-    #[tokio::test]
-    async fn an_unknown_field_is_dropped_and_retried_without_touching_the_default_cap() {
-        let mut server = mockito::Server::new_async().await;
-        let refused = server
-            .mock("POST", "/chat/completions")
-            .match_body(mockito::Matcher::PartialJson(
-                json!({ "definitely_not_a_param": 1 }),
-            ))
-            .with_status(422)
-            .with_header("content-type", "application/json")
-            .with_body(MISTRAL_UNKNOWN_FIELD)
-            .expect(1)
-            .create_async()
-            .await;
-        let accepted = server
-            .mock("POST", "/chat/completions")
-            .match_request(|r| {
-                carries_only_cap(r, "max_completion_tokens", 100)
-                    && r.utf8_lossy_body()
-                        .is_ok_and(|body| !body.contains("definitely_not_a_param"))
-            })
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(ok_completion())
-            .expect(1)
-            .create_async()
-            .await;
-
-        let mut req = chat_req();
-        req.extra
-            .insert("definitely_not_a_param".to_string(), json!(1));
-        execute_chat(
-            &reqwest::Client::new(),
-            &GatewayConfig::default(),
-            &mistral_primary(&server.url()),
-            &req,
-        )
-        .await
-        .unwrap();
-        refused.assert_async().await;
-        accepted.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn a_nested_extra_forbidden_is_surfaced_without_a_retry() {
-        let nested = r#"{"object":"error","message":{"detail":[{"type":"extra_forbidden","loc":["body","messages",0,"unknown"],"msg":"Extra inputs are not permitted"}]},"type":"invalid_request_error","param":null,"code":null,"raw_status_code":422}"#;
-        let mut server = mockito::Server::new_async().await;
-        let only_call = server
-            .mock("POST", "/chat/completions")
-            .with_status(422)
-            .with_header("content-type", "application/json")
-            .with_body(nested)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let result = execute_chat(
-            &reqwest::Client::new(),
-            &GatewayConfig::default(),
-            &mistral_primary(&server.url()),
-            &chat_req(),
-        )
-        .await;
-        only_call.assert_async().await; // exactly one request: nothing was dropped and retried
-        assert!(result.is_err());
-    }
-
     fn openai_chain(base: String, fallbacks: Vec<&str>) -> (GatewayConfig, ResolvedConfig) {
         let cfg = GatewayConfig {
             openai_api_base: base,
@@ -2455,54 +1928,6 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("did not answer within"), "{err}");
-    }
-
-    /// The last attempt ends on the chain deadline itself, however long the chain took to
-    /// reach it. Its own timeout is the one reported: the backstop's cannot name the model.
-    #[tokio::test]
-    async fn the_last_attempt_reports_its_own_timeout_not_the_chain_deadline() {
-        let cfg = GatewayConfig::default();
-        for _ in 0..20 {
-            let deadline = Instant::now() + Duration::from_millis(40);
-            let err = within_provider_deadline(&cfg, deadline, async {
-                let ends = attempt_deadline(deadline, 1);
-                assert_eq!(ends, deadline);
-                // Work between reading the clock and starting the call.
-                tokio::time::sleep(Duration::from_millis(3)).await;
-                let stalled = std::future::pending::<Result<(), ProviderError>>();
-                within_attempt_budget("gpt-4o", ends, stalled)
-                    .await
-                    .map_err(GatewayError::from)
-            })
-            .await
-            .unwrap_err();
-
-            assert_eq!(
-                err.status(),
-                axum::http::StatusCode::GATEWAY_TIMEOUT,
-                "{err}"
-            );
-            assert!(
-                err.to_string()
-                    .contains("model gpt-4o did not answer within"),
-                "{err}"
-            );
-        }
-    }
-
-    /// A share never reaches past the chain deadline, and a spent deadline leaves none.
-    #[tokio::test]
-    async fn an_attempts_share_never_outlasts_the_chain_deadline() {
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(3);
-        let first_of_three = attempt_deadline(deadline, 3);
-        assert!(first_of_three > now && first_of_three < deadline);
-        assert!(first_of_three <= now + Duration::from_millis(1100));
-        assert_eq!(attempt_deadline(deadline, 1), deadline);
-        assert_eq!(attempt_deadline(deadline, 0), deadline);
-
-        let spent = now - Duration::from_millis(5);
-        assert_eq!(attempt_deadline(spent, 2), spent);
     }
 
     /// A stalled primary is cut off at its share, and the healthy fallback answers well

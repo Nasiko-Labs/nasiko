@@ -39,9 +39,9 @@ pub use stats::{
 pub use stdio::{SessionAttach, StdioHandle};
 pub use types::validate_build_inputs;
 pub use types::{
-    BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, RegistryAuth,
-    ResourceLimits, RuntimeState, Shutdown, WorkloadKind, WorkloadOverrides, WorkspaceEntry,
-    WorkspaceFile, WorkspaceRef,
+    BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, ResourceLimits,
+    RuntimeState, Shutdown, WorkloadKind, WorkloadOverrides, WorkspaceEntry, WorkspaceFile,
+    WorkspaceRef,
 };
 pub use types::{
     WORKSPACE_CAT_SCRIPT, WORKSPACE_LIST_SCRIPT, WORKSPACE_SETUP_SCRIPT, WORKSPACE_STAT_SCRIPT,
@@ -246,19 +246,6 @@ pub trait ContainerRuntime: Send + Sync {
         self.endpoint(container_id).await.map(Into::into)
     }
 
-    /// [`forwarding_endpoint`](ContainerRuntime::forwarding_endpoint) for an agent with no
-    /// workload here, reached at an address stored for it (`stored`: that address and the headers
-    /// it is called with, such as an external agent's credential). Defaults to `stored` itself;
-    /// a decorator that routes every forward through a hop of its own overrides both methods, and
-    /// that hop then reaches the agent at its stored address. Decorators must forward it.
-    async fn forwarding_endpoint_for_stored(
-        &self,
-        _container_id: &ContainerId,
-        stored: ForwardTarget,
-    ) -> ForwardTarget {
-        stored
-    }
-
     /// Return the last `tail` lines of stdout+stderr from the agent's container(s).
     ///
     /// `tail` is clamped to 10 000 to prevent OOM. For Kubernetes backends with
@@ -310,30 +297,6 @@ pub trait ContainerRuntime: Send + Sync {
     ///   and pushing the image to the registry. The build pod's log is returned in
     ///   `logs`. Timeout is `KubeRuntimeConfig::build_timeout` (default 30 min).
     async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport>;
-
-    /// [`build`](ContainerRuntime::build), with registry logins for pulling the
-    /// context's base images — a `FROM` naming a private image.
-    ///
-    /// The logins serve this one build and are never stored. With none it is
-    /// exactly `build()`. A backend that cannot hand logins to its builder
-    /// refuses rather than building without them: a silently dropped login
-    /// surfaces much later as an unexplained "access denied".
-    ///
-    /// Default: `build()` when `pull_auth` is empty, otherwise refused.
-    /// Decorators MUST forward it explicitly (RUN-1).
-    async fn build_with_pull_auth(
-        &self,
-        tar_context: &[u8],
-        image_tag: &str,
-        pull_auth: &[RegistryAuth],
-    ) -> Result<BuildReport> {
-        if pull_auth.is_empty() {
-            return self.build(tar_context, image_tag).await;
-        }
-        Err(RuntimeError::Internal(
-            "this runtime cannot use registry logins for a build".to_owned(),
-        ))
-    }
 
     /// Whether this runtime can scale an agent between replica bounds on its own.
     ///
@@ -499,63 +462,6 @@ pub trait ContainerRuntime: Send + Sync {
                 Err(_) => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Implements only what the trait requires, so every provided method is
-    /// its default.
-    struct Bare;
-
-    #[async_trait]
-    impl ContainerRuntime for Bare {
-        async fn deploy(&self, _s: &DeploymentSpec) -> Result<DeploymentStatus> {
-            unimplemented!()
-        }
-        async fn destroy(&self, _id: &ContainerId) -> Result<()> {
-            unimplemented!()
-        }
-        async fn scale(&self, _id: &ContainerId, _r: u32) -> Result<()> {
-            unimplemented!()
-        }
-        async fn restart(&self, _id: &ContainerId) -> Result<()> {
-            unimplemented!()
-        }
-        async fn status(&self, _id: &ContainerId) -> Result<DeploymentStatus> {
-            unimplemented!()
-        }
-        async fn list(&self) -> Result<Vec<DeploymentStatus>> {
-            unimplemented!()
-        }
-        async fn endpoint(&self, _id: &ContainerId) -> Result<String> {
-            unimplemented!()
-        }
-        async fn logs(&self, _id: &ContainerId, _t: u32) -> Result<Vec<String>> {
-            unimplemented!()
-        }
-        async fn build(&self, _c: &[u8], tag: &str) -> Result<BuildReport> {
-            Ok(BuildReport::image_only(tag))
-        }
-    }
-
-    #[tokio::test]
-    async fn a_build_without_logins_is_a_plain_build() {
-        let built = Bare.build_with_pull_auth(b"ctx", "r/a:1", &[]).await;
-        assert_eq!(built.unwrap().image_tag, "r/a:1");
-    }
-
-    #[tokio::test]
-    async fn a_backend_that_cannot_use_logins_refuses_them() {
-        let auth = RegistryAuth {
-            host: "registry.example.com".to_owned(),
-            username: "maya".to_owned(),
-            password: "token".to_owned(),
-        };
-        let built = Bare.build_with_pull_auth(b"ctx", "r/a:1", &[auth]).await;
-        assert!(built.is_err(), "must not build without the login");
     }
 }
 

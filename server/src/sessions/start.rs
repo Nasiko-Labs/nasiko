@@ -199,11 +199,6 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
-            desired_mode: None,
-            current_agent_mode_id: None,
-            available_modes: None,
-            ask_posture: false,
-            sandbox_posture: None,
             created_at: chrono::Utc::now(),
         }
     }
