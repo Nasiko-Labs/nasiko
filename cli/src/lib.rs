@@ -1332,6 +1332,24 @@ pub enum EvalLocalCommands {
         #[arg(long)]
         redo: bool,
     },
+    /// Turn a repo's own commit history into candidate tasks (no sessions needed)
+    HarvestCommits {
+        /// The repository (any folder inside it)
+        #[arg(long, default_value = ".")]
+        repo: std::path::PathBuf,
+        /// Only commits made on or after this date (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<chrono::NaiveDate>,
+        /// Stop going back once this many commits, newest first, are tasks (rejected ones aside)
+        #[arg(long)]
+        max: Option<usize>,
+        /// Look again at commits an earlier harvest already looked at
+        #[arg(long)]
+        redo: bool,
+        /// Print what each commit would become without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Build and test settings per repository
     Spec {
         #[command(subcommand)]
@@ -1388,6 +1406,19 @@ pub enum EvalLocalCommands {
         /// text, json or md
         #[arg(long, default_value = "text")]
         format: String,
+    },
+    /// Check a model switch against a run: exits 0 if not worse, 4 if worse, 3 if it cannot tell
+    CheckSwitch {
+        run: String,
+        /// The model to switch to (a model of the run)
+        #[arg(long)]
+        to: String,
+        /// The current model (default: the run's control)
+        #[arg(long)]
+        from: Option<String>,
+        /// The drop in pass rate the switch may cost, in percentage points
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MAX_DROP_POINTS)]
+        max_drop: f64,
     },
     /// Re-read a run's costs from the Nasiko router (e.g. after adding a missing price)
     Costs { run: String },
@@ -2141,6 +2172,29 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
                 eval::Redo::Skip
             },
         }),
+        EvalLocalCommands::HarvestCommits {
+            repo,
+            since,
+            max,
+            redo,
+            dry_run,
+        } => eval::harvest_commits(&eval::HarvestCommitsArgs {
+            repo,
+            since: since
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|t| t.and_utc()),
+            max_tasks: max,
+            redo: if redo {
+                eval::Redo::All
+            } else {
+                eval::Redo::Skip
+            },
+            writes: if dry_run {
+                eval::Writes::DryRun
+            } else {
+                eval::Writes::Save
+            },
+        }),
         EvalLocalCommands::Tasks { status, json } => eval::tasks(status, json),
         EvalLocalCommands::Spec {
             command: EvalSpecCommands::Detect { repo },
@@ -2178,6 +2232,19 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
             };
             eval::report_run(&run, format)
         }
+        EvalLocalCommands::CheckSwitch {
+            run,
+            to,
+            from,
+            max_drop,
+        } => eval::check_switch(
+            &run,
+            &eval::report::SwitchArgs {
+                to,
+                from,
+                max_drop_points: max_drop,
+            },
+        ),
         EvalLocalCommands::Costs { run } => eval::costs(&run),
     }
 }

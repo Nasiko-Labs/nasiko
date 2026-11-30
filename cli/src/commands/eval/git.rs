@@ -6,6 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use nasiko_evals::harvest::HistoryCommit;
 use nasiko_evals::remote::{RepoRef, owner_and_name, package_name, trailers};
 use nasiko_evals::{CommitFacts, diff};
 
@@ -97,6 +98,56 @@ impl Repo {
             .collect())
     }
 
+    /// The commits reachable from `HEAD`, newest first, each with its parents and whole
+    /// message; only those committed at or after `since`, when given. Not `--all`: other
+    /// branches hold backports and unmerged work, which would turn one fix into several tasks.
+    /// Merges are listed too, so a caller can count what it leaves out.
+    pub fn history(&self, since: Option<DateTime<Utc>>) -> Result<Vec<HistoryCommit>> {
+        let format = format!("--format={RECORD}%H{SEP}%P{SEP}%cI{SEP}%B");
+        let out = self
+            .git(&["log", &format, "HEAD"])
+            .context("could not list the commits of HEAD; does the repository have any?")?;
+        let commits: Vec<HistoryCommit> = out
+            .split(RECORD)
+            .filter(|record| !record.trim().is_empty())
+            .map(history_commit)
+            .collect::<Result<_>>()?;
+        // Not `git log --since`: it stops at the first commit older than the date, and so
+        // hides every newer commit behind one (commit dates are not ordered in a rebased or
+        // imported history, or under clock skew).
+        Ok(commits
+            .into_iter()
+            .filter(|commit| since.is_none_or(|since| commit.committed_at >= since))
+            .collect())
+    }
+
+    /// The commits a change from `base` to `tip` is made of: every commit reachable from `tip`
+    /// and not from `base`, `tip` among them.
+    pub fn commits_between(&self, base: &str, tip: &str) -> Result<Vec<String>> {
+        // git reads a range with an end left out as one that ends at `HEAD`.
+        if base.is_empty() || tip.is_empty() {
+            bail!("a commit range needs both of its ends");
+        }
+        let range = format!("{base}..{tip}");
+        Ok(self
+            .git(&["rev-list", &range])?
+            .lines()
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Whether the repository holds this commit.
+    pub fn has_commit(&self, sha: &str) -> bool {
+        let commit = format!("{sha}^{{commit}}");
+        !sha.is_empty() && self.git(&["cat-file", "-e", &commit]).is_ok()
+    }
+
+    /// Whether the clone was cut off at some depth (`git clone --depth`). The oldest commits of
+    /// such a clone look like root commits, and nothing older is there to list.
+    pub fn is_shallow(&self) -> Result<bool> {
+        Ok(self.git(&["rev-parse", "--is-shallow-repository"])?.trim() == "true")
+    }
+
     /// What linking needs to know about one commit.
     pub fn commit_facts(&self, sha: &str) -> Result<CommitFacts> {
         let format = format!("--format=%H{SEP}%P{SEP}%cI{SEP}%s{SEP}%B");
@@ -145,8 +196,13 @@ impl Repo {
     }
 
     /// The full diff between two commits, as `git apply` takes it.
+    ///
+    /// Renames are always detected (`--find-renames`, git's own default), whatever the user's
+    /// `diff.renames` says. Without it a moved file is one file removed and one added, so the
+    /// same commit would count twice its lines on one machine and none on another, and the
+    /// size limit of a commit task would depend on who ran the harvest.
     pub fn diff(&self, from: &str, to: &str) -> Result<String> {
-        self.git(&["diff", "--no-color", "--binary", from, to])
+        self.git(&["diff", "--no-color", "--binary", "--find-renames", from, to])
     }
 
     /// Names of the files and folders at the repo root at a commit.
@@ -212,9 +268,68 @@ fn slug_from_remote(url: &str) -> Option<String> {
     RepoRef::parse(url).map(|r| r.name)
 }
 
+/// One record of [`Repo::history`]'s `git log` output.
+fn history_commit(record: &str) -> Result<HistoryCommit> {
+    let mut parts = record.splitn(4, SEP);
+    let mut next = || parts.next().unwrap_or_default().trim();
+    let (sha, parents, date, message) = (next(), next(), next(), next());
+    let committed_at = DateTime::parse_from_rfc3339(date)
+        .with_context(|| format!("bad commit date {date:?} on {sha}"))?
+        .with_timezone(&Utc);
+    Ok(HistoryCommit {
+        sha: sha.to_string(),
+        parents: parents.split_whitespace().map(str::to_string).collect(),
+        committed_at,
+        message: message.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(identity)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {stderr}");
+    }
+
+    /// A user's `diff.renames = false` must not turn a moved file into one file removed and
+    /// one added: the size of the same commit would then differ from machine to machine.
+    #[test]
+    fn a_moved_file_is_a_rename_whatever_the_users_git_config_says() {
+        let dir = tempfile::tempdir().expect("repo folder");
+        let root = dir.path();
+        let body: String = (0..300).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        git_in(root, &["init", "-q"]);
+        git_in(root, &["config", "diff.renames", "false"]);
+        std::fs::write(root.join("old.rs"), &body).expect("writes");
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-q", "-m", "add"]);
+        git_in(root, &["mv", "old.rs", "new.rs"]);
+        let changed = body.replace("pub fn f7()", "pub fn seven()");
+        std::fs::write(root.join("new.rs"), changed).expect("writes");
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-q", "-m", "move"]);
+
+        let repo = Repo::open(root).expect("opens");
+        let diff = repo.diff("HEAD~1", "HEAD").expect("diffs");
+        assert!(diff.contains("rename from old.rs"), "{diff}");
+        assert!(diff.contains("rename to new.rs"), "{diff}");
+        let changed_lines = diff
+            .lines()
+            .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++"))
+            .filter(|l| !l.starts_with("---"))
+            .count();
+        assert_eq!(changed_lines, 2, "one line removed, one added");
+    }
 
     #[test]
     fn slugs_come_from_ssh_and_https_remotes() {
