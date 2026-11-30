@@ -218,12 +218,16 @@ async fn embed_updated_agent(
             )
             .await
         }
-        (None, None) => match std::env::var("OPENAI_API_KEY") {
-            Ok(key) => {
+        // A blank key is no key (an install with no platform key writes "").
+        (None, None) => match std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+        {
+            Some(key) => {
                 nasiko_orchestrator::embed_and_store_agent(db, &agent, &key, &base_url, &model)
                     .await
             }
-            Err(_) => return,
+            None => return,
         },
     };
     if let Err(e) = result {
