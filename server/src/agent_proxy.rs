@@ -244,17 +244,13 @@ pub async fn agent_proxy(
     } else {
         // Wake a parked agent before resolving where the call goes: until its workload is back
         // there is nowhere to resolve to.
-        if let Err(msg) = state
+        if let Err(refused) = state
             .agent_wake
-            .before_forward(agent_id, Some(&flow_ctx.flow_id))
+            .before_forward_or_decline(agent_id, Some(&flow_ctx.flow_id))
             .await
         {
-            tracing::warn!(%agent_id, %msg, "agent proxy: before_forward refused");
-            // Still a 503: a wrapping runtime may translate one it recorded a refusal for.
-            return Ok(axum::response::IntoResponse::into_response((
-                StatusCode::SERVICE_UNAVAILABLE,
-                msg,
-            )));
+            tracing::warn!(%agent_id, msg = %refused.message, declined = refused.declined, "agent proxy: before_forward refused");
+            return Ok(wake_refusal(&refused));
         }
         let caller = Caller {
             flow_id: Some(flow_ctx.flow_id.clone()),
@@ -828,6 +824,29 @@ fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
 
 /// A refusal in the one error shape (`{"error", "code"}`), with `Retry-After` when a retry can
 /// get past it.
+/// The `Retry-After` a call is told when its agent could not be started now. A failed wake scales
+/// the workload back down, so the retry wakes it again; by then a queue of wakes has moved.
+const WAKE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
+
+/// The answer to a call whose agent was not prepared (a parked agent that did not wake): the
+/// refusal's own message in the one error shape, `agent_start_declined` when the runtime declined
+/// the start (a reason the user can act on, which a retry does not get past) and
+/// `agent_unavailable` otherwise, with `Retry-After` only then. Still a 503 either way: a wrapping
+/// runtime may translate one it recorded a refusal for. Admin Start answers the same.
+pub(crate) fn wake_refusal(refused: &crate::agent_wake::WakeRefusal) -> Response {
+    let (code, retry_after) = if refused.declined {
+        ("agent_start_declined", None)
+    } else {
+        ("agent_unavailable", Some(WAKE_UNAVAILABLE_RETRY_AFTER_SECS))
+    };
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &refused.message,
+        code,
+        retry_after,
+    )
+}
+
 fn refusal(status: StatusCode, message: &str, code: &str, retry_after: Option<u64>) -> Response {
     use axum::response::IntoResponse;
     let body = axum::Json(serde_json::json!({ "error": message, "code": code }));
@@ -1970,6 +1989,51 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[RETRY_AFTER], "2");
         assert_eq!(json_body(refused).await["error"], reason);
+    }
+
+    async fn refusal_body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read the body");
+        serde_json::from_slice(&bytes).expect("a JSON body")
+    }
+
+    /// A wake that failed (no wake slot, no answer in time) says why, and when to try again.
+    #[tokio::test]
+    async fn a_failed_wake_says_why_and_when_to_try_again() {
+        let refused = super::wake_refusal(&crate::agent_wake::WakeRefusal::from(
+            "the agent did not start in time, try again shortly".to_owned(),
+        ));
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[RETRY_AFTER], "5");
+        assert_eq!(
+            refusal_body(refused).await,
+            serde_json::json!({
+                "error": "the agent did not start in time, try again shortly",
+                "code": "agent_unavailable",
+            })
+        );
+    }
+
+    /// A start the runtime declined says why in the declining layer's words, and promises no
+    /// retry: a retry does not get past it until the user acts.
+    #[tokio::test]
+    async fn a_declined_wake_says_why_and_promises_no_retry() {
+        let refused = super::wake_refusal(&crate::agent_wake::WakeRefusal {
+            message: "This workspace cannot start more agents right now.".to_owned(),
+            declined: true,
+        });
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.headers().get(RETRY_AFTER).is_none());
+        assert_eq!(
+            refusal_body(refused).await,
+            serde_json::json!({
+                "error": "This workspace cannot start more agents right now.",
+                "code": "agent_start_declined",
+            })
+        );
     }
 
     #[test]
