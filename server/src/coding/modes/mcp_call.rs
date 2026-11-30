@@ -12,10 +12,12 @@
 //! recognised and stays an unknown tool, which asks below `auto` as before. A tool reached through
 //! the gateway's `nasiko_call_tool` is the tool its `name` argument names.
 
+use std::sync::LazyLock;
+
 use async_trait::async_trait;
 use nasiko_acp_client::RequestPermissionRequest;
 use nasiko_types::session_mode::Action;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// The name Nasiko gives the gateway in the session's MCP servers (`coding::turn`).
@@ -67,20 +69,50 @@ pub fn read_only_tool(name: &str) -> Option<McpTool> {
 /// The gateway tool `request` asks to call, as the gateway lists it; `None` when it is not a
 /// gateway tool (or the harness's naming is not one this recognises).
 pub fn gateway_tool_name(request: &RequestPermissionRequest) -> Option<String> {
-    let fields = &request.tool_call.fields;
-    let claude = request
-        .tool_call
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.get("claudeCode")?.get("toolName")?.as_str());
-    let named = claude
-        .into_iter()
-        .chain(fields.title.as_deref())
-        .find_map(strip_gateway_prefix)?;
-    if named == CALL_TOOL {
-        return called_through(fields.raw_input.as_ref());
+    let call = &request.tool_call;
+    GatewayCall::of(
+        call.meta.as_ref(),
+        call.fields.title.as_deref(),
+        call.fields.raw_input.as_ref(),
+    )?
+    .tool
+    .map(str::to_owned)
+}
+
+/// A tool call to one of the gateway's tools, read from the three fields a permission request and
+/// the event stream's `ToolCall` both carry. The gate and the stream read a call through this one
+/// function, so they cannot disagree on which calls are the gateway's.
+pub struct GatewayCall<'a> {
+    /// The tool it runs, as the gateway lists it; `None` for a `nasiko_call_tool` that names none.
+    pub tool: Option<&'a str>,
+    /// Whether the call went through `nasiko_call_tool`, whose input wraps the tool's own.
+    pub via_call_tool: bool,
+}
+
+impl<'a> GatewayCall<'a> {
+    /// The gateway call the fields describe; `None` when they describe another tool, or a name this
+    /// does not recognise.
+    pub fn of(
+        meta: Option<&'a Map<String, Value>>,
+        title: Option<&'a str>,
+        raw_input: Option<&'a Value>,
+    ) -> Option<Self> {
+        let claude = meta.and_then(|meta| meta.get("claudeCode")?.get("toolName")?.as_str());
+        let named = claude
+            .into_iter()
+            .chain(title)
+            .find_map(strip_gateway_prefix)?;
+        if named == CALL_TOOL {
+            return Some(Self {
+                tool: called_through(raw_input),
+                via_call_tool: true,
+            });
+        }
+        Some(Self {
+            tool: Some(named),
+            via_call_tool: false,
+        })
     }
-    Some(named.to_owned())
 }
 
 /// `name` without the harness's prefix for the gateway's tools.
@@ -92,12 +124,24 @@ fn strip_gateway_prefix(name: &str) -> Option<&str> {
 }
 
 /// The tool a `nasiko_call_tool` call runs: its `name` argument.
-fn called_through(raw_input: Option<&Value>) -> Option<String> {
+fn called_through(raw_input: Option<&Value>) -> Option<&str> {
     raw_input?
         .get("name")?
         .as_str()
         .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+}
+
+/// What `nasiko_call_tool` hands the tool it runs: its `arguments`, an empty object when it sends
+/// none (as the gateway reads it). Arguments that are not an object are refused by the gateway, so
+/// the call is left as sent.
+pub fn call_tool_arguments(raw_input: Option<&Value>) -> Option<&Value> {
+    static NONE: LazyLock<Value> = LazyLock::new(|| Value::Object(Map::new()));
+    let input = raw_input?;
+    match input.get("arguments") {
+        Some(arguments @ Value::Object(_)) => Some(arguments),
+        None | Some(Value::Null) => Some(&NONE),
+        Some(_) => Some(input),
+    }
 }
 
 /// The connector prefix and the tool of a gateway tool name, `{prefix}__{tool}` (the gateway's

@@ -19,8 +19,14 @@ mod diff_surfaces_tests;
 pub mod entry;
 mod event_mask;
 pub mod events;
+mod facts_pool;
 pub mod files;
 pub mod lifecycle;
+pub mod mcp_facts;
+#[cfg(test)]
+mod mcp_render_tests;
+#[cfg(test)]
+mod mcp_stream_tests;
 pub mod modes;
 pub mod permission;
 pub mod proxy;

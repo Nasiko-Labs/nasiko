@@ -26,7 +26,9 @@ use uuid::Uuid;
 use super::approval_guard::ApprovalGuard;
 use super::args;
 use super::events::{self, EventStream, PlanEntry};
+use super::facts_pool::{FactsPool, Looked};
 use super::files::SessionFiles;
+use super::mcp_facts::McpCatalog;
 use super::modes::event::{ModeActor, ModeEvent};
 use super::turn::CodingTurnEvent;
 use super::workspace_pool::{Finished, WorkspacePool};
@@ -47,6 +49,9 @@ pub struct StreamIds {
     /// What each approval card was shown with, which the permission delegate holds the person's
     /// answer to. `None` for a turn nobody asks.
     pub approvals: Option<std::sync::Arc<ApprovalGuard>>,
+    /// Where a call to an MCP gateway tool is looked up. `None` answers every such lookup "could
+    /// not be looked up" at once, so the call is shown as one Nasiko could not describe.
+    pub mcp: Option<std::sync::Arc<dyn McpCatalog>>,
 }
 
 /// Stream a running turn's events back as A2A `message/stream` SSE.
@@ -79,12 +84,17 @@ pub fn frames(
         agent,
         files,
         approvals,
+        mcp,
     } = ids;
     async_stream::stream! {
         let mut stream = EventStream::new(context_id.clone(), task_id.clone(), agent);
         // Reads of the workspace run beside this loop, never in it: a slow sandbox delays what
-        // they decorate, not the turn's text, its tool events or its approval cards.
+        // they decorate, not the turn's text, its tool events or its approval cards. So do the
+        // lookups of an MCP call's tool, which are bounded in number and in time.
         let mut pool = WorkspacePool::new(files);
+        let mut lookups = FactsPool::new(mcp);
+        // An approval card waits for the facts of its call, at most the lookup's budget.
+        let mut held = HeldCards::default();
         // Accumulate the reply so the terminal COMPLETED can carry the full text.
         // The streamed chunks ride `working` status-updates, which a consuming UI
         // treats as live *activity*, not the reply; only text on the terminal
@@ -97,11 +107,28 @@ pub fn frames(
             let wake = tokio::select! {
                 event = events.recv() => Wake::Event(event),
                 Some(done) = pool.next(), if !pool.is_idle() => Wake::Work(done),
+                Some(looked) = lookups.next(), if !lookups.is_idle() => Wake::Looked(looked),
             };
             let event = match wake {
                 Wake::Work(done) => {
                     for e in settle(&mut stream, approvals.as_deref(), done) {
                         yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                    continue;
+                }
+                Wake::Looked(looked) => {
+                    let tool_id = looked.tool_id.clone();
+                    if let Some(e) = stream.facts_found(&looked.tool_id, &looked.name, looked.facts) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                    // The call's cards wait no longer, unless a later name put it back to waiting.
+                    if !stream.facts_pending(&tool_id) {
+                        for card in held.release(Some(&tool_id)) {
+                            for frame in card_frames(&mut stream, &task_id, &context_id, card) {
+                                yield frame;
+                            }
+                            pool.push(stream.take_work());
+                        }
                     }
                     continue;
                 }
@@ -117,6 +144,7 @@ pub fn frames(
                         yield frame;
                     }
                     pool.push(stream.take_work());
+                    lookups.push(stream.take_lookups());
                 }
                 CodingTurnEvent::Turn(TurnEvent::Finished(_)) => break Ending::Finished,
                 CodingTurnEvent::Turn(TurnEvent::Failed(err)) => break Ending::Failed(err),
@@ -126,15 +154,29 @@ pub fn frames(
                 // `hitl` data frame so the chat UI renders the inline approve/reject
                 // card live, then keep streaming — the turn resumes on its own once
                 // the delegate is answered. The card does not wait on the workspace: what its
-                // files hold is read after it is out.
+                // files hold is read after it is out. It does wait, for at most the lookup's
+                // budget, for the facts of an MCP call whose lookup is still out, so that it
+                // does not appear without what could be had.
                 CodingTurnEvent::AwaitingApproval { hitl_id, question, expires_at } => {
-                    for e in stream.approval_pending(hitl_id, &question, expires_at) {
-                        yield event_sse(&task_id, &context_id, &e, None);
+                    let card = HeldCard { hitl_id, question, expires_at };
+                    if stream.facts_pending(events::approval_tool_id(&card.question)) {
+                        held.hold(card);
+                    } else {
+                        for frame in card_frames(&mut stream, &task_id, &context_id, card) {
+                            yield frame;
+                        }
+                        pool.push(stream.take_work());
                     }
-                    yield hitl_frame_sse(&task_id, &context_id, hitl_id, &question);
-                    pool.push(stream.take_work());
                 }
                 CodingTurnEvent::ApprovalSettled(settled) => {
+                    // An answer never waits for facts, and follows the card it answers; the cards
+                    // of other calls go on waiting for theirs.
+                    for card in held.release(Some(&settled.tool_id)) {
+                        for frame in card_frames(&mut stream, &task_id, &context_id, card) {
+                            yield frame;
+                        }
+                        pool.push(stream.take_work());
+                    }
                     for e in stream.approval_settled(settled) {
                         yield event_sse(&task_id, &context_id, &e, None);
                     }
@@ -165,6 +207,15 @@ pub fn frames(
                 }
             }
         };
+
+        // However the turn ended, a card still waiting for facts goes out as it is (it is a real
+        // question, whatever was found), and lookups still out are dropped: they only decorate.
+        for card in held.release(None) {
+            for frame in card_frames(&mut stream, &task_id, &context_id, card) {
+                yield frame;
+            }
+        }
+        lookups.finish();
 
         // However the turn ended, its reads are dropped and its git diffs are given a moment, so
         // the "Changes" panel ends on the files' last state.
@@ -217,6 +268,56 @@ enum Wake {
     Event(Option<CodingTurnEvent>),
     /// A read of the workspace finished.
     Work(Finished),
+    /// The lookup of an MCP call's tool ended.
+    Looked(Looked),
+}
+
+/// An approval card, as the permission delegate asked for it.
+struct HeldCard {
+    hitl_id: Uuid,
+    question: serde_json::Value,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The approval cards waiting for the facts of their calls, in the order they came.
+#[derive(Default)]
+struct HeldCards(Vec<HeldCard>);
+
+impl HeldCards {
+    fn hold(&mut self, card: HeldCard) {
+        self.0.push(card);
+    }
+
+    /// The cards of the call `tool_id`, or of every call when `None`, oldest first; they are no
+    /// longer held.
+    fn release(&mut self, tool_id: Option<&str>) -> Vec<HeldCard> {
+        let (released, kept) = std::mem::take(&mut self.0).into_iter().partition(|card| {
+            tool_id.is_none_or(|id| events::approval_tool_id(&card.question) == id)
+        });
+        self.0 = kept;
+        released
+    }
+}
+
+/// The frames of an approval card: its events, then the `hitl` frame the chat UI draws it from.
+fn card_frames(
+    stream: &mut EventStream,
+    task_id: &str,
+    context_id: &str,
+    card: HeldCard,
+) -> Vec<String> {
+    let events = stream.approval_pending(card.hitl_id, &card.question, card.expires_at);
+    let mut frames: Vec<String> = events
+        .iter()
+        .map(|e| event_sse(task_id, context_id, e, None))
+        .collect();
+    frames.push(hitl_frame_sse(
+        task_id,
+        context_id,
+        card.hitl_id,
+        &card.question,
+    ));
+    frames
 }
 
 /// How a turn's stream ended.
@@ -471,6 +572,7 @@ mod tests {
                 files,
                 // A harness turn always has one: it is what remembers what a diff was made from.
                 approvals: Some(ApprovalGuard::new()),
+                mcp: None,
             };
             let frames: Vec<String> = futures::StreamExt::collect(frames(rx, ids)).await;
             frames

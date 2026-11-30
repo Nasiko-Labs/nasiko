@@ -8,8 +8,13 @@
 //! 2. a git patch (Codex v2 `patch`, or `_meta.diff_git_patch`) (`patch_in_input`, `patch_in_meta`),
 //! 3. a parser for a known agent's tool input (`agent_parser`),
 //! 4. a guess from the input's shape (`shape_guess`),
-//! 5. the command, path, fetch and form views, by the call's kind and keys,
+//! 5. the command, path and fetch views, by the call's kind and keys,
 //! 6. the raw input, secrets masked.
+//!
+//! A call to one of the MCP gateway's tools ([`CallInput::mcp`]) is none of 2 to 5: its arguments
+//! are the tool's own, run on its server and not in the sandbox, so they are a form from the
+//! tool's schema when that is known, else the raw input, and the call asks for nothing
+//! [`risk`] could judge from them (`mcp_view`).
 //!
 //! A call that is a command (an `execute` call, or an `other` one with a `command`) is never
 //! read as a patch from its text: the loose detectors of 2 and 4 find patch-looking lines in any
@@ -24,6 +29,7 @@ mod bound;
 mod diff;
 mod exact;
 mod mask;
+mod mcp;
 mod parsers;
 mod risk;
 mod shell;
@@ -38,7 +44,8 @@ use super::events::Location;
 pub(crate) use bound::{DiffLink, bounded};
 pub use exact::{FileRead, base_hash, upgrade};
 pub(crate) use mask::{mask_files, mask_json, mask_text, mask_title};
-pub use risk::{Asked, McpFacts, Risk, risk};
+pub use mcp::{McpFacts, McpInfo};
+pub use risk::{Asked, Risk, risk};
 
 /// What replaces a masked value.
 pub const MASK: &str = "••••";
@@ -65,7 +72,15 @@ pub struct CallInput<'a> {
     /// The call's ACP `_meta`.
     pub meta: Option<&'a Value>,
     pub locations: &'a [Location],
-    /// The MCP tool's `inputSchema`, when the call is to a known MCP tool.
+    /// Set when the call is to one of the MCP gateway's tools. Whether the tool's schema is known
+    /// is a separate matter, and a call is an MCP call either way.
+    pub mcp: Option<McpInput<'a>>,
+}
+
+/// What is known of the MCP tool a call goes to, for drawing its arguments.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpInput<'a> {
+    /// The tool's `inputSchema`; `None` while it is not known (or was too large to keep).
     pub schema: Option<&'a Value>,
 }
 
@@ -279,6 +294,11 @@ pub struct FormView {
     pub raw_fallback: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub redacted: Vec<String>,
+    /// Set when the form was cut to keep the event small: fields left out (it lists at most
+    /// [`LIST_CAP`]), or a value, title, choice or `raw_fallback` shortened. A cut `raw_fallback`
+    /// is then the cut JSON text, as a raw view's input is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -326,9 +346,12 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
         return Some(diff_view(call, DiffSource::AcpDiff, files));
     }
     let input = call.raw_input?;
+    if let Some(mcp) = &call.mcp {
+        return Some(mcp_view(mcp, input));
+    }
     // Read once, before the sources that scan text for a patch: a command is not one. An `execute`
     // call counts as a command whatever its keys: the agent said it runs something.
-    let command = parsers::command(call.kind, input, call.schema.is_some());
+    let command = parsers::command(call.kind, input);
     let scans_text = command.is_none() && call.kind != "execute";
     let input_patch = patch_in_input(call).filter(|_| scans_text);
     if let Some(files) = input_patch
@@ -356,17 +379,24 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
             "execute",
         ));
     }
-    if let Some((view, asked)) = parsers::fetch(call.kind, input, call.schema.is_some()) {
+    if let Some((view, asked)) = parsers::fetch(call.kind, input) {
         return Some(reclassified(call, ArgsView::Fetch(view), asked, "fetch"));
     }
     if let Some((view, asked)) = parsers::paths(call.kind, input, call.locations) {
         let kind = view.op.kind();
         return Some(reclassified(call, ArgsView::Paths(view), asked, kind));
     }
-    if let Some(view) = call.schema.and_then(|s| parsers::form(s, input)) {
-        return Some(plain(ArgsView::Form(view)));
-    }
     Some(plain(raw(input, raw_note(call.kind))))
+}
+
+/// An MCP tool's arguments, drawn as the tool's own: a form when its schema is known, else the raw
+/// input. They are not a harness operation (the tool runs on its server, not in the sandbox), so
+/// none of the sources that read a patch, a command, a URL or a path out of an input is asked,
+/// and the call asks for nothing [`risk`] could judge from them: only what Nasiko holds of the
+/// tool's server counts ([`McpFacts`]).
+fn mcp_view(mcp: &McpInput<'_>, input: &Value) -> Rendered {
+    let form = mcp.schema.and_then(|schema| parsers::form(schema, input));
+    plain(form.map_or_else(|| raw(input, None), ArgsView::Form))
 }
 
 /// The files of a call's ACP diffs, none taken for a whole file (see [`diff::from_acp_diffs`]).
@@ -420,7 +450,7 @@ fn reclassified(
 ) -> Rendered {
     Rendered {
         view,
-        kind: (call.kind == "other" && call.schema.is_none()).then_some(kind),
+        kind: (call.kind == "other" && call.mcp.is_none()).then_some(kind),
         asked,
     }
 }

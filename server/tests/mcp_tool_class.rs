@@ -329,3 +329,242 @@ async fn the_gateway_holds_a_session_to_the_mode_its_turn_recorded() {
     );
     server.cleanup().await;
 }
+
+/// The name the gateway lists `tool` of connector `cid` under.
+fn gateway_name(cid: Uuid, tool: &str) -> String {
+    format!("{}__{tool}", &cid.simple().to_string()[..16])
+}
+
+/// The class the permission gate holds `tool` of connector `cid` to, loaded the way it loads it.
+async fn gate_class(
+    db: &sqlx::PgPool,
+    cid: Uuid,
+    tool: &str,
+) -> nasiko_types::mcp_class::ToolClass {
+    load_limits(db, SessionMode::Ask, &[cid])
+        .await
+        .unwrap()
+        .class_of(cid, tool)
+}
+
+/// A connector tool, as the event stream is told of it, comes from the rows the gate classes it
+/// from: the same connector lookup (enabled for the agent, one match), the same reading of the
+/// tool's annotations and override, so a card shows the class the call was held to.
+#[tokio::test]
+#[serial]
+async fn the_stream_describes_a_connector_tool_from_the_rows_the_gate_classes_it_from() {
+    use nasiko_mcp_gateway::tool_class::{set_class_override, set_hints_trusted};
+    use nasiko_server::coding::mcp_facts::McpCatalog as _;
+    use nasiko_server::sessions::mcp_catalog::{GatewayCatalog, SCHEMA_CAP};
+
+    let (server, _admin, agent) = harness_world().await;
+    let cid = connector_with_tools(&server).await;
+    let catalog = GatewayCatalog {
+        db: server.db.clone(),
+        agent_id: agent,
+    };
+    let search = gateway_name(cid, "search");
+    let schema = json!({"type": "object", "properties": {"q": {"type": "string"}}});
+    store_annotations(
+        &server.db,
+        cid,
+        &[(
+            "search".into(),
+            Some(json!({"readOnlyHint": true, "openWorldHint": false})),
+        )],
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE mcp_connector_tools SET input_schema = $2 WHERE connector_id = $1 AND tool_name = 'search'")
+        .bind(cid)
+        .bind(&schema)
+        .execute(&server.db)
+        .await
+        .unwrap();
+
+    // Not enabled for the agent: no connector to describe the tool from.
+    assert!(catalog.describe(&search).await.is_none());
+
+    sqlx::query("INSERT INTO mcp_agent_connector_access (agent_id, connector_id) VALUES ($1, $2)")
+        .bind(agent)
+        .bind(cid)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let found = catalog
+        .describe(&search)
+        .await
+        .expect("an enabled connector's tool");
+    assert_eq!(found.facts.server, "db");
+    assert!(
+        !found.facts.trusted,
+        "a server is untrusted until an administrator says so"
+    );
+    assert_eq!(found.facts.hints.read_only, Some(true));
+    assert_eq!(found.schema.as_ref(), Some(&schema));
+    // The class a card shows is the class the gate holds the call to, trust and override included.
+    assert_eq!(
+        found.facts.tool_class(),
+        gate_class(&server.db, cid, "search").await
+    );
+    assert_eq!(found.facts.tool_class().class, McpClass::Destructive);
+
+    set_hints_trusted(&server.db, cid, true).await.unwrap();
+    let found = catalog.describe(&search).await.unwrap();
+    assert!(found.facts.trusted);
+    assert_eq!(
+        found.facts.tool_class(),
+        gate_class(&server.db, cid, "search").await
+    );
+    assert_eq!(found.facts.tool_class().class, McpClass::Read);
+
+    set_class_override(&server.db, cid, "search", Some(McpClass::Destructive))
+        .await
+        .unwrap();
+    let found = catalog.describe(&search).await.unwrap();
+    assert_eq!(found.facts.class_override, Some(McpClass::Destructive));
+    assert_eq!(
+        found.facts.tool_class(),
+        gate_class(&server.db, cid, "search").await
+    );
+
+    // A person-facing name wins over the label, and a tool its server never listed is still
+    // described (by its connector), without a schema or hints.
+    sqlx::query("UPDATE mcp_connectors SET display_name = 'Database' WHERE id = $1")
+        .bind(cid)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let unlisted = catalog
+        .describe(&gateway_name(cid, "never_listed"))
+        .await
+        .unwrap();
+    assert_eq!(unlisted.facts.server, "Database");
+    assert_eq!(unlisted.schema, None);
+    assert_eq!(
+        unlisted.facts.hints,
+        nasiko_types::mcp_class::ToolHints::default()
+    );
+
+    // A schema over the cap is read as none; the rest is still described.
+    sqlx::query("UPDATE mcp_connector_tools SET input_schema = to_jsonb(repeat('x', $2)) WHERE connector_id = $1 AND tool_name = 'search'")
+        .bind(cid)
+        .bind(i32::try_from(SCHEMA_CAP).unwrap() + 1)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let oversized = catalog.describe(&search).await.unwrap();
+    assert_eq!(oversized.schema, None);
+    assert_eq!(oversized.facts.server, "Database");
+
+    // A name that is not a connector's tool, or a connector with a second match, is not described.
+    assert!(catalog.describe("GMAIL_SEND_EMAIL").await.is_none());
+    let twin = Uuid::from_u128(cid.as_u128() ^ 1);
+    sqlx::query("INSERT INTO mcp_connectors (id, provider_type, name, url, transport, auth_type) VALUES ($1, 'mcp_server', 'twin', 'https://twin.example.com/mcp', 'streamable_http', 'none')")
+        .bind(twin)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mcp_agent_connector_access (agent_id, connector_id) VALUES ($1, $2)")
+        .bind(agent)
+        .bind(twin)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert!(
+        catalog.describe(&search).await.is_none(),
+        "two enabled connectors share the prefix, so it cannot be told which is meant"
+    );
+
+    // Disabled for the agent again (the twin gone): not described either.
+    sqlx::query("DELETE FROM mcp_connectors WHERE id = $1")
+        .bind(twin)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert!(catalog.describe(&search).await.is_some());
+    sqlx::query("UPDATE mcp_agent_connector_access SET enabled = false WHERE connector_id = $1")
+        .bind(cid)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert!(catalog.describe(&search).await.is_none());
+    server.cleanup().await;
+}
+
+/// A harness turn's stream, with the catalog the server gives it, shows a call to a gateway tool
+/// with its server's facts: the lookup, the upgrade event and the badge all work against rows.
+#[tokio::test]
+#[serial]
+async fn a_gateway_call_in_a_turn_stream_gets_its_facts_from_the_database() {
+    use agent_client_protocol::schema::v1::{SessionUpdate, ToolCall, ToolCallStatus, ToolKind};
+    use futures::StreamExt as _;
+    use nasiko_acp_client::{StopReason, TurnEvent};
+    use nasiko_server::coding::sse::{StreamIds, frames};
+    use nasiko_server::coding::turn::CodingTurnEvent;
+    use nasiko_server::sessions::mcp_catalog::GatewayCatalog;
+
+    let (server, _admin, agent) = harness_world().await;
+    let cid = connector_with_tools(&server).await;
+    sqlx::query("INSERT INTO mcp_agent_connector_access (agent_id, connector_id) VALUES ($1, $2)")
+        .bind(agent)
+        .bind(cid)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    set_hints_trusted_for(&server, cid).await;
+
+    let name = format!("mcp__nasiko-gateway__{}", gateway_name(cid, "search"));
+    let meta = json!({"claudeCode": {"toolName": name}});
+    let serde_json::Value::Object(meta) = meta else {
+        unreachable!("a JSON object")
+    };
+    let call = ToolCall::new("t1", name)
+        .kind(ToolKind::Other)
+        .status(ToolCallStatus::Pending)
+        .meta(meta)
+        .raw_input(json!({"q": "rows"}));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let ids = StreamIds {
+        task_id: "task-1".into(),
+        context_id: "ctx-1".into(),
+        agent: "claude-code".into(),
+        files: None,
+        approvals: None,
+        mcp: Some(std::sync::Arc::new(GatewayCatalog {
+            db: server.db.clone(),
+            agent_id: agent,
+        })),
+    };
+    // The stream is lazy: it is consumed from here on, as a client does, while the turn's events
+    // come in. (Polled only after the turn ended, it would meet the call and the end at once and
+    // drop the lookup, which only decorates.)
+    let stream = frames(rx, ids);
+    let collected = tokio::spawn(async move { stream.collect::<Vec<String>>().await });
+    tx.send(CodingTurnEvent::Turn(TurnEvent::Update(Box::new(
+        SessionUpdate::ToolCall(call),
+    ))))
+    .unwrap();
+    // Time for the lookup to run beside the stream, then the turn ends.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tx.send(CodingTurnEvent::Turn(TurnEvent::Finished(
+        StopReason::EndTurn,
+    )))
+    .unwrap();
+    drop(tx);
+    let sent = collected.await.expect("the stream ended");
+    let facts = sent
+        .iter()
+        .find(|frame| frame.contains("\"mcp\""))
+        .expect("the call was shown again with its server's facts");
+    assert!(facts.contains("\"server\":\"db\""), "{facts}");
+    assert!(facts.contains("\"tool\":\"search\""), "{facts}");
+    server.cleanup().await;
+}
+
+/// Trust `cid`'s server, as an administrator does.
+async fn set_hints_trusted_for(server: &common::TestServer, cid: Uuid) {
+    nasiko_mcp_gateway::tool_class::set_hints_trusted(&server.db, cid, true)
+        .await
+        .unwrap();
+}

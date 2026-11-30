@@ -135,10 +135,11 @@ fn ids(files: Option<Arc<dyn SessionFiles>>) -> StreamIds {
         agent: "claude-code".into(),
         files,
         approvals: None,
+        mcp: None,
     }
 }
 
-fn update(u: SessionUpdate) -> CodingTurnEvent {
+pub(super) fn update(u: SessionUpdate) -> CodingTurnEvent {
     CodingTurnEvent::Turn(TurnEvent::Update(Box::new(u)))
 }
 
@@ -172,35 +173,35 @@ fn finished_edit(id: &str, path: &str) -> Vec<CodingTurnEvent> {
     ]
 }
 
-fn text(chunk: &str) -> CodingTurnEvent {
+pub(super) fn text(chunk: &str) -> CodingTurnEvent {
     use agent_client_protocol::schema::v1::ContentChunk;
     update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
         chunk.into(),
     )))
 }
 
-fn finished() -> CodingTurnEvent {
+pub(super) fn finished() -> CodingTurnEvent {
     CodingTurnEvent::Turn(TurnEvent::Finished(nasiko_acp_client::StopReason::EndTurn))
 }
 
 /// One frame as the stream sent it, and when (time since the test began, on the paused clock).
-struct Sent {
-    at: Duration,
-    kind: Option<String>,
-    data: Value,
+pub(super) struct Sent {
+    pub(super) at: Duration,
+    pub(super) kind: Option<String>,
+    pub(super) data: Value,
 }
 
 impl Sent {
-    fn event(&self) -> Option<&str> {
+    pub(super) fn event(&self) -> Option<&str> {
         self.data.get("event").and_then(Value::as_str)
     }
 
-    fn seq(&self) -> Option<u64> {
+    pub(super) fn seq(&self) -> Option<u64> {
         self.data.get("seq").and_then(Value::as_u64)
     }
 }
 
-fn parse(frame: &str, at: Duration) -> Sent {
+pub(super) fn parse(frame: &str, at: Duration) -> Sent {
     let frame: Value = serde_json::from_str(frame).unwrap();
     let update = frame
         .get("statusUpdate")
@@ -224,12 +225,12 @@ fn parse(frame: &str, at: Duration) -> Sent {
 }
 
 /// What the turn does, and when: an event, or a pause before the next one.
-enum Step {
+pub(super) enum Step {
     Event(Box<CodingTurnEvent>),
     Wait(Duration),
 }
 
-fn at_once(events: Vec<CodingTurnEvent>) -> Vec<Step> {
+pub(super) fn at_once(events: Vec<CodingTurnEvent>) -> Vec<Step> {
     events
         .into_iter()
         .map(|e| Step::Event(Box::new(e)))
@@ -239,6 +240,12 @@ fn at_once(events: Vec<CodingTurnEvent>) -> Vec<Step> {
 /// Feed `steps` to the stream and collect every frame with its time. A stream that is still
 /// waiting after ten minutes of paused time is a failure.
 async fn run(steps: Vec<Step>, files: Arc<Workspace>) -> Vec<Sent> {
+    let files: Arc<dyn SessionFiles> = files;
+    run_with_ids(steps, ids(Some(files))).await
+}
+
+/// [`run`] over `ids`, whatever it holds.
+pub(super) async fn run_with_ids(steps: Vec<Step>, ids: StreamIds) -> Vec<Sent> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         for step in steps {
@@ -251,10 +258,9 @@ async fn run(steps: Vec<Step>, files: Arc<Workspace>) -> Vec<Sent> {
         }
     });
     let started = Instant::now();
-    let files: Arc<dyn SessionFiles> = files;
     let collect = async {
         let mut sent = Vec::new();
-        let mut stream = Box::pin(frames(rx, ids(Some(files))));
+        let mut stream = Box::pin(frames(rx, ids));
         while let Some(frame) = stream.next().await {
             sent.push(parse(&frame, started.elapsed()));
         }

@@ -23,15 +23,26 @@ use uuid::Uuid;
 
 use crate::error::Result;
 
+/// What a tool's class is decided from, as its catalog row holds it: the hints its server sent, and
+/// an administrator's override. The one reading of those two columns, for [`class_from_row`] and
+/// for whoever shows a tool the way it was classed.
+pub fn tool_inputs(
+    annotations: Option<&Value>,
+    class_override: Option<&str>,
+) -> (ToolHints, Option<McpClass>) {
+    let hints = annotations.map_or_else(ToolHints::default, ToolHints::from_annotations);
+    // The column's CHECK keeps an override readable; an unreadable one is no override.
+    let class_override = class_override.and_then(|c| c.parse::<McpClass>().ok());
+    (hints, class_override)
+}
+
 /// A tool's class from what its catalog row holds.
 pub fn class_from_row(
     hints_trusted: bool,
     annotations: Option<&Value>,
     class_override: Option<&str>,
 ) -> ToolClass {
-    let hints = annotations.map_or_else(ToolHints::default, ToolHints::from_annotations);
-    // The column's CHECK keeps an override readable; an unreadable one is no override.
-    let class_override = class_override.and_then(|c| c.parse::<McpClass>().ok());
+    let (hints, class_override) = tool_inputs(annotations, class_override);
     classify(&hints, hints_trusted, class_override)
 }
 
@@ -252,5 +263,28 @@ mod tests {
         assert_eq!(l.class_of(cid, "unknown").class, McpClass::Destructive);
         assert!(l.class_of(cid, "unknown").external);
         assert_eq!(l.verdict(cid, "unknown"), Verdict::Ask);
+    }
+
+    #[test]
+    fn a_rows_inputs_are_what_its_class_is_decided_from() {
+        let annotations = json!({"readOnlyHint": true, "openWorldHint": "yes"});
+        let (hints, class_override) = tool_inputs(Some(&annotations), Some("write"));
+        assert_eq!(hints.read_only, Some(true));
+        assert_eq!(
+            hints.open_world, None,
+            "a hint that is not a boolean did not say"
+        );
+        assert_eq!(class_override, Some(McpClass::Write));
+        // The class of a row is the class of its inputs.
+        assert_eq!(
+            class_from_row(true, Some(&annotations), Some("write")),
+            classify(&hints, true, class_override)
+        );
+        let (hints, class_override) = tool_inputs(None, Some("no-such-class"));
+        assert_eq!(hints, ToolHints::default());
+        assert_eq!(
+            class_override, None,
+            "an unreadable override is no override"
+        );
     }
 }

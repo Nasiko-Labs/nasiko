@@ -110,6 +110,13 @@ pub async fn run_coding_turn_sse(
             // as the agent sends them.
             files: None,
             approvals: None,
+            // The gateway is the same one a harness session reaches, with the same catalog.
+            mcp: Some(std::sync::Arc::new(
+                crate::sessions::mcp_catalog::GatewayCatalog {
+                    db: state.db.clone(),
+                    agent_id,
+                },
+            )),
         },
     ))
 }

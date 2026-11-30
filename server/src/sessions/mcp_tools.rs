@@ -87,7 +87,7 @@ impl McpTools for GatewayMcpTools {
 
 /// The connector enabled for `agent_id` whose id starts with `prefix` (the gateway's namespacing
 /// of its tools); `None` when there is none, or more than one could be meant.
-async fn enabled_connector(
+pub(super) async fn enabled_connector(
     db: &PgPool,
     agent_id: Uuid,
     prefix: &str,

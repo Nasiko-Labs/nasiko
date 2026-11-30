@@ -20,8 +20,11 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::args::{self, AcpDiff, ArgsView, CallInput, DiffView, FileDiff, FileRead, Risk};
+use super::args::{
+    self, AcpDiff, ArgsView, CallInput, DiffView, FileDiff, FileRead, McpInfo, Risk,
+};
 use super::files::{GIT_DIFF_PATH_LIMIT, GitDiff};
+use super::mcp_facts::{McpCall, ToolFacts, ToolLookup};
 
 /// The contract's version. A client that sees a newer major version knows it may miss fields.
 pub const SCHEMA_VERSION: &str = "1.0";
@@ -135,6 +138,11 @@ pub struct ToolEvent {
     /// cut for display; sent with every new `args`, and alone when only the risk changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk: Option<Risk>,
+    /// For a call to an MCP gateway tool whose server Nasiko found: the standing facts a client
+    /// draws beside `risk` (the class the call is held to, the network badge). Sent when they are
+    /// first known, and again only if they change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpInfo>,
     /// Who decided the call could run, and whether Nasiko could actually stop it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization: Option<Authorization>,
@@ -518,6 +526,10 @@ struct ToolRecord {
     /// Whether git's diff of the call has been asked for: once per call.
     git_asked: bool,
     authorization: Option<Authorization>,
+    /// The MCP gateway tool the call is, once something in it has said so.
+    mcp: Option<McpCall>,
+    /// The MCP facts last sent.
+    sent_mcp: Option<McpInfo>,
 }
 
 /// Builds a turn's events in order, numbering them and keeping one record per tool call.
@@ -531,6 +543,8 @@ pub struct EventStream {
     tail: String,
     /// Reads waiting for [`Self::take_work`].
     work: Vec<FileWork>,
+    /// MCP lookups waiting for [`Self::take_lookups`].
+    lookups: Vec<ToolLookup>,
     /// The "Changes" panel: each file the turn's edits left differing from `HEAD`, by git's path.
     changes: std::collections::BTreeMap<String, FileDiff>,
     /// What is known of each terminal, whether or not a tool call shows it yet.
@@ -558,6 +572,7 @@ impl EventStream {
             tools: HashMap::new(),
             tail: String::new(),
             work: Vec::new(),
+            lookups: Vec::new(),
             changes: std::collections::BTreeMap::new(),
             terminals: HashMap::new(),
             order: Vec::new(),
@@ -814,6 +829,49 @@ impl EventStream {
     /// Reads the stream wants done, oldest first. Each is asked for once.
     pub fn take_work(&mut self) -> Vec<FileWork> {
         std::mem::take(&mut self.work)
+    }
+
+    /// The MCP tools the stream wants looked up, oldest first. Each is asked for once.
+    pub fn take_lookups(&mut self) -> Vec<ToolLookup> {
+        std::mem::take(&mut self.lookups)
+    }
+
+    /// Whether a call's MCP lookup is asked for and not answered yet.
+    pub fn facts_pending(&self, tool_id: &str) -> bool {
+        self.tools
+            .get(tool_id)
+            .and_then(|record| record.mcp.as_ref())
+            .is_some_and(McpCall::is_pending)
+    }
+
+    /// The answer to a [`ToolLookup`] for the tool `name`: what is known of it and its server, or
+    /// `None` when it could not be looked up. The call is shown again with it: its arguments as a
+    /// form, its risk, its facts; `None` when that changes nothing a client shows, or when the call
+    /// no longer goes to a tool of that name.
+    pub fn facts_found(
+        &mut self,
+        tool_id: &str,
+        name: &str,
+        found: Option<ToolFacts>,
+    ) -> Option<Event> {
+        let record = self.tools.get_mut(tool_id)?;
+        if !record.mcp.as_mut()?.answer(name, found) {
+            return None;
+        }
+        let mut tool = ToolEvent::default_for(tool_id);
+        let mut queued = Vec::new();
+        let scope = RenderScope {
+            agent: &self.agent,
+            session_id: &self.session_id,
+            tool_id,
+            finished: record.status == Some(ToolStatus::Completed),
+        };
+        render_call(record, &scope, &mut tool, &mut queued);
+        self.work.extend(queued);
+        // Not `tool_event`: this decorates an earlier call, it is not a new one ending the run of
+        // text before it, and the agent may already be writing its closing answer.
+        (tool != ToolEvent::default_for(tool_id))
+            .then(|| self.event(EventBody::Tool(Box::new(tool))))
     }
 
     /// The files a call's diff changes (where each is now, a move's old path), each once: what an
@@ -1078,64 +1136,27 @@ impl EventStream {
                     .collect();
             }
         }
+        inputs_changed |= McpCall::read(
+            &mut record.mcp,
+            record.meta.as_ref(),
+            record.title.as_deref(),
+            record.raw_input.as_ref(),
+        );
+        if let Some(name) = record.mcp.as_mut().and_then(McpCall::lookup_wanted) {
+            self.lookups.push(ToolLookup {
+                tool_id: tool_id.clone(),
+                name,
+            });
+        }
         if inputs_changed {
-            let acp_kind = record
-                .acp_kind
-                .clone()
-                .unwrap_or_else(|| "other".to_owned());
-            let call = CallInput {
-                kind: &acp_kind,
-                name: record.name.as_deref(),
-                title: record.title.as_deref(),
-                raw_input: record.raw_input.as_ref(),
-                diffs: &record.proposed,
-                meta: record.meta.as_ref(),
-                locations: &record.locations,
-                schema: None,
+            let scope = RenderScope {
+                agent: &agent,
+                session_id: &session_id,
+                tool_id: &tool_id,
+                finished: fields.status == Some(ToolStatus::Completed)
+                    || record.status == Some(ToolStatus::Completed),
             };
-            let rendered = args::render_args(&call);
-            let kind = rendered
-                .as_ref()
-                .and_then(|r| r.kind)
-                .map_or_else(|| acp_kind.clone(), str::to_owned);
-            if let Some(rendered) = rendered {
-                let risk = args::risk(&rendered.asked, None);
-                let view = rendered.view;
-                let view_changed = record.sent_args.as_ref() != Some(&view);
-                if view_changed {
-                    if let ArgsView::Diff(diff) = &view {
-                        let paths: Vec<String> = diff
-                            .files
-                            .iter()
-                            .filter(|f| f.wants_read())
-                            .map(|f| f.base_path().to_owned())
-                            .collect();
-                        if !paths.is_empty() {
-                            queued.push(FileWork::Read {
-                                tool_id: tool_id.clone(),
-                                paths,
-                            });
-                        }
-                    }
-                    // Only a call that has finished is in the workspace to fetch whole.
-                    let finished = fields.status == Some(ToolStatus::Completed)
-                        || record.status == Some(ToolStatus::Completed);
-                    let link = finished.then_some(args::DiffLink {
-                        session_id: &session_id,
-                        tool_id: &tool_id,
-                    });
-                    tool.args = Some(shown_args(&view, link));
-                    record.sent_args = Some(view);
-                }
-                if view_changed || record.sent_risk.as_ref() != Some(&risk) {
-                    tool.risk = Some(risk.clone());
-                    record.sent_risk = Some(risk);
-                }
-            }
-            tool.tool_kind = changed(&mut record.kind, Some(kind));
-            if let Some(kind) = &tool.tool_kind {
-                tool.source = Some(ToolSource::new(&agent, &acp_kind, kind));
-            }
+            render_call(record, &scope, &mut tool, &mut queued);
         }
 
         if let Some(status) = fields.status
@@ -1240,6 +1261,128 @@ impl EventStream {
         }
         self.work.extend(queued);
         tool
+    }
+}
+
+/// Where a call is rendered, for what its view depends on beside the call itself.
+struct RenderScope<'a> {
+    agent: &'a str,
+    session_id: &'a str,
+    tool_id: &'a str,
+    /// Whether the call has finished: only then is its change in the workspace to fetch whole.
+    finished: bool,
+}
+
+/// Render the call again, an input to its view or what is known of its MCP tool having changed,
+/// and put on `tool` what a client has not been sent: `args`, `risk`, the kind, the MCP facts.
+/// Files a diff wants read go on `queued`.
+fn render_call(
+    record: &mut ToolRecord,
+    scope: &RenderScope<'_>,
+    tool: &mut ToolEvent,
+    queued: &mut Vec<FileWork>,
+) {
+    let acp_kind = record
+        .acp_kind
+        .clone()
+        .unwrap_or_else(|| "other".to_owned());
+    let call = CallInput {
+        kind: &acp_kind,
+        name: record.name.as_deref(),
+        title: record.title.as_deref(),
+        raw_input: match &record.mcp {
+            Some(mcp) => mcp.arguments(record.raw_input.as_ref()),
+            None => record.raw_input.as_ref(),
+        },
+        diffs: &record.proposed,
+        meta: record.meta.as_ref(),
+        locations: &record.locations,
+        mcp: record.mcp.as_ref().map(McpCall::input),
+    };
+    let rendered = args::render_args(&call);
+    let kind = rendered
+        .as_ref()
+        .and_then(|r| r.kind)
+        .map_or_else(|| acp_kind.clone(), str::to_owned);
+    let mut view_changed = false;
+    let asked = match rendered {
+        Some(rendered) => {
+            view_changed = send_view(record, scope, rendered.view, tool, queued);
+            Some(rendered.asked)
+        }
+        // An MCP call's risk rests on what is known of its tool, not on its input.
+        None => record.mcp.as_ref().map(|_| args::Asked::Nothing),
+    };
+    if let Some(asked) = asked {
+        send_risk(record, &asked, view_changed, tool);
+    }
+    send_mcp_info(record, tool);
+    tool.tool_kind = changed(&mut record.kind, Some(kind));
+    if let Some(kind) = &tool.tool_kind {
+        tool.source = Some(ToolSource::new(scope.agent, &acp_kind, kind));
+    }
+}
+
+/// Send `view` when it differs from what was sent, and queue the files its diff wants read.
+/// Whether it was sent.
+fn send_view(
+    record: &mut ToolRecord,
+    scope: &RenderScope<'_>,
+    view: ArgsView,
+    tool: &mut ToolEvent,
+    queued: &mut Vec<FileWork>,
+) -> bool {
+    if record.sent_args.as_ref() == Some(&view) {
+        return false;
+    }
+    if let ArgsView::Diff(diff) = &view {
+        let paths: Vec<String> = diff
+            .files
+            .iter()
+            .filter(|f| f.wants_read())
+            .map(|f| f.base_path().to_owned())
+            .collect();
+        if !paths.is_empty() {
+            queued.push(FileWork::Read {
+                tool_id: scope.tool_id.to_owned(),
+                paths,
+            });
+        }
+    }
+    let link = scope.finished.then_some(args::DiffLink {
+        session_id: scope.session_id,
+        tool_id: scope.tool_id,
+    });
+    tool.args = Some(shown_args(&view, link));
+    record.sent_args = Some(view);
+    true
+}
+
+/// Send the call's risk when it is new, or whenever its view was just sent. A call to an MCP tool
+/// is judged on what is known of the tool (its server's facts, or that none could be found).
+fn send_risk(
+    record: &mut ToolRecord,
+    asked: &args::Asked,
+    view_changed: bool,
+    tool: &mut ToolEvent,
+) {
+    let risk = match &record.mcp {
+        Some(mcp) if mcp.is_unresolved() => args::risk(&args::Asked::McpToolUnknown, None),
+        Some(mcp) => args::risk(asked, mcp.found().map(|found| &found.facts)),
+        None => args::risk(asked, None),
+    };
+    if view_changed || record.sent_risk.as_ref() != Some(&risk) {
+        tool.risk = Some(risk.clone());
+        record.sent_risk = Some(risk);
+    }
+}
+
+/// Send an MCP call's facts when they are new.
+fn send_mcp_info(record: &mut ToolRecord, tool: &mut ToolEvent) {
+    let info = record.mcp.as_ref().and_then(McpCall::info);
+    if info.is_some() && record.sent_mcp != info {
+        tool.mcp.clone_from(&info);
+        record.sent_mcp = info;
     }
 }
 

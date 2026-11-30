@@ -16,10 +16,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use nasiko_types::mcp_class::{McpClass, ToolClass};
 use nasiko_types::session_mode::PathScope;
 use serde::Serialize;
 
-use super::{FileDiff, FileOp, MASK, PathsOp, cut, mask_text};
+use super::{FileDiff, FileOp, MASK, McpFacts, PathsOp, cut, mask_text};
 
 mod command;
 mod directory;
@@ -56,16 +57,6 @@ pub enum Origin {
     Heuristic,
     McpClass,
     Annotation,
-}
-
-/// What Nasiko knows of the MCP tool a call goes to (its class comes from M4).
-#[derive(Debug, Clone, Copy)]
-pub struct McpFacts<'a> {
-    pub server: &'a str,
-    pub destructive: bool,
-    pub external: bool,
-    /// A trusted server's own hints are believed; an untrusted one's are ignored.
-    pub trusted: bool,
 }
 
 /// Where a call may work without a warning: the session's workspace, its scratch space, tmp.
@@ -106,6 +97,8 @@ pub enum Asked {
     },
     /// A web request.
     Fetch { domain: Option<String> },
+    /// A call to an MCP gateway tool Nasiko could not look up: it cannot say what the tool does.
+    McpToolUnknown,
 }
 
 impl Asked {
@@ -137,7 +130,7 @@ impl Asked {
     }
 }
 
-pub fn risk(asked: &Asked, mcp: Option<&McpFacts<'_>>) -> Risk {
+pub fn risk(asked: &Asked, mcp: Option<&McpFacts>) -> Risk {
     let mut found = Found::default();
     match asked {
         Asked::Nothing => {}
@@ -168,6 +161,14 @@ pub fn risk(asked: &Asked, mcp: Option<&McpFacts<'_>>) -> Risk {
             ),
             Origin::Heuristic,
         ),
+        // The tool's server could not be found, which the mode gate meets by asking a person: this
+        // says why the card is not more specific. Medium, since nothing is known against the tool.
+        Asked::McpToolUnknown => found.add(
+            Severity::Medium,
+            "unknown_mcp_tool",
+            "Nasiko could not look this MCP tool up, so it can't say what it does".to_owned(),
+            Origin::McpClass,
+        ),
     }
     if let Some(mcp) = mcp {
         found.mcp(mcp);
@@ -176,7 +177,7 @@ pub fn risk(asked: &Asked, mcp: Option<&McpFacts<'_>>) -> Risk {
 }
 
 /// `text` as a reason may show it: masked by value, and capped.
-fn echo(text: &str) -> String {
+pub(super) fn echo(text: &str) -> String {
     cut(&mask_text(text), ECHO_CAP)
 }
 
@@ -276,32 +277,34 @@ impl Found {
         )
     }
 
-    fn mcp(&mut self, mcp: &McpFacts<'_>) {
-        // An untrusted server's hints are ignored: Nasiko's class decides, and the call counts
-        // as destructive, which the untrusted reason already says.
-        let origin = if mcp.trusted {
-            Origin::Annotation
-        } else {
-            Origin::McpClass
-        };
-        let server = echo(mcp.server);
-        if !mcp.trusted {
+    /// What the facts of an MCP tool's server make of a call. The class is the one the mode gate
+    /// holds the call to ([`McpFacts::tool_class`]); a reason says whose word it rests on.
+    ///
+    /// Severity follows who answers for the class, not the server's trust alone: an administrator's
+    /// override, like a trusted server, takes the tool out of Nasiko's default, so the "untrusted"
+    /// reason (and its High) is only for a tool nobody vouches for. Read and write classes are not
+    /// reasons by themselves; the class is on the event for a client to show.
+    fn mcp(&mut self, mcp: &McpFacts) {
+        let server = echo(&mcp.server);
+        let ToolClass { class, external } = mcp.tool_class();
+        if !mcp.vouched() {
+            // The tool counts as destructive by default, and the reason says why.
             self.add(
                 Severity::High,
                 "untrusted_mcp",
-                format!("{server} isn't trusted, so its own safety hints are ignored"),
+                format!("{server} isn't trusted, so Nasiko treats its tools as destructive"),
                 Origin::McpClass,
             );
-        } else if mcp.destructive {
+        } else if class == McpClass::Destructive {
             self.add(
                 Severity::High,
                 "destructive_mcp",
-                format!("Can delete or overwrite data on {server}"),
-                origin,
+                format!("May delete or overwrite data on {server}"),
+                destructive_origin(mcp),
             );
         }
-        if mcp.external {
-            let severity = if mcp.trusted {
+        if external {
+            let severity = if mcp.vouched() {
                 Severity::Low
             } else {
                 Severity::Medium
@@ -310,9 +313,29 @@ impl Found {
                 severity,
                 "external_network",
                 format!("Reaches {server}"),
-                origin,
+                external_origin(mcp),
             );
         }
+    }
+}
+
+/// Whose word a destructive class rests on: the server's, when it said so and is believed; else
+/// Nasiko's own (an administrator's override, or the default for a tool its server said nothing of).
+fn destructive_origin(mcp: &McpFacts) -> Origin {
+    if mcp.class_override.is_none() && mcp.hints.destructive == Some(true) {
+        Origin::Annotation
+    } else {
+        Origin::McpClass
+    }
+}
+
+/// Whose word a tool's reach rests on: the server's, when it said open and is believed; else
+/// Nasiko's default, which is that a tool may reach out unless a trusted server says it does not.
+fn external_origin(mcp: &McpFacts) -> Origin {
+    if mcp.trusted && mcp.hints.open_world == Some(true) {
+        Origin::Annotation
+    } else {
+        Origin::McpClass
     }
 }
 
@@ -394,6 +417,7 @@ fn sensitive(path: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nasiko_types::mcp_class::{McpClass, ToolHints};
 
     fn command(cmd: &str) -> Risk {
         risk(
@@ -542,28 +566,155 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mcp_reasons_say_whether_they_came_from_the_server_or_nasiko() {
-        let raw = Asked::Nothing;
-        let trusted = McpFacts {
-            server: "linear",
-            destructive: false,
-            external: true,
-            trusted: true,
-        };
-        let r = risk(&raw, Some(&trusted));
-        assert_eq!(r.severity, Severity::Low);
-        assert_eq!(r.reasons[0].origin, Origin::Annotation);
+    // --- An MCP tool: what the facts of its server make of a call -------------------------------
 
-        let untrusted = McpFacts {
-            server: "acme-tools",
-            destructive: true,
-            external: true,
-            trusted: false,
-        };
-        let r = risk(&raw, Some(&untrusted));
+    fn hints(read_only: Option<bool>, destructive: Option<bool>, open: Option<bool>) -> ToolHints {
+        ToolHints {
+            read_only,
+            destructive,
+            open_world: open,
+        }
+    }
+
+    fn facts(trusted: bool, hints: ToolHints, class_override: Option<McpClass>) -> McpFacts {
+        McpFacts {
+            server: "linear".to_owned(),
+            trusted,
+            hints,
+            class_override,
+        }
+    }
+
+    fn judged(facts: &McpFacts) -> Risk {
+        risk(&Asked::Nothing, Some(facts))
+    }
+
+    fn origins(r: &Risk) -> Vec<Origin> {
+        r.reasons.iter().map(|r| r.origin).collect()
+    }
+
+    /// What a server that vouches for a read-only tool says.
+    fn read_only(open: Option<bool>) -> ToolHints {
+        hints(Some(true), None, open)
+    }
+
+    #[test]
+    fn a_tool_nobody_vouches_for_is_high_because_nasiko_counts_it_destructive() {
+        // Whatever an untrusted server says of its tool is ignored.
+        let r = judged(&facts(false, read_only(Some(false)), None));
         assert_eq!(r.severity, Severity::High);
         assert_eq!(codes(&r), ["untrusted_mcp", "external_network"]);
-        assert!(r.reasons.iter().all(|r| r.origin == Origin::McpClass));
+        assert_eq!(origins(&r), [Origin::McpClass, Origin::McpClass]);
+    }
+
+    #[test]
+    fn an_administrators_override_answers_for_the_tool_even_on_an_untrusted_server() {
+        // The override decided the class, so the "untrusted, so destructive" reason has nothing to
+        // say; only the tool's reach (an untrusted server is assumed open) remains, at Low.
+        for class in [McpClass::Read, McpClass::Write] {
+            let r = judged(&facts(false, ToolHints::default(), Some(class)));
+            assert_eq!(codes(&r), ["external_network"], "{class}");
+            assert_eq!(r.severity, Severity::Low, "{class}");
+            assert_eq!(origins(&r), [Origin::McpClass], "{class}");
+        }
+    }
+
+    #[test]
+    fn an_override_to_destructive_is_destructive_on_any_server() {
+        for trusted in [false, true] {
+            let r = judged(&facts(
+                trusted,
+                read_only(Some(false)),
+                Some(McpClass::Destructive),
+            ));
+            assert_eq!(r.severity, Severity::High, "trusted: {trusted}");
+            assert_eq!(codes(&r)[0], "destructive_mcp", "trusted: {trusted}");
+            assert_eq!(
+                r.reasons[0].origin,
+                Origin::McpClass,
+                "Nasiko's class, not a hint"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trusted_server_that_says_destructive_is_believed_and_quoted() {
+        let r = judged(&facts(
+            true,
+            hints(Some(false), Some(true), Some(false)),
+            None,
+        ));
+        assert_eq!(r.severity, Severity::High);
+        assert_eq!(codes(&r), ["destructive_mcp"]);
+        assert_eq!(origins(&r), [Origin::Annotation]);
+    }
+
+    #[test]
+    fn a_trusted_server_that_says_nothing_is_not_quoted_as_having_said_destructive() {
+        // No annotations at all: destructive is Nasiko's default, and so is the tool's reach.
+        let r = judged(&facts(true, ToolHints::default(), None));
+        assert_eq!(codes(&r), ["destructive_mcp", "external_network"]);
+        assert_eq!(origins(&r), [Origin::McpClass, Origin::McpClass]);
+    }
+
+    #[test]
+    fn a_trusted_read_only_tool_that_stays_inside_the_platform_carries_no_risk() {
+        let r = judged(&facts(true, read_only(Some(false)), None));
+        assert_eq!(r.severity, Severity::None);
+        assert!(r.reasons.is_empty(), "{:?}", r.reasons);
+        // Writing, by a server that says it only adds, is not a warning either.
+        let r = judged(&facts(
+            true,
+            hints(Some(false), Some(false), Some(false)),
+            None,
+        ));
+        assert_eq!(r.severity, Severity::None);
+    }
+
+    #[test]
+    fn the_network_reason_is_the_servers_word_when_it_said_open_and_nasikos_default_when_it_did_not()
+     {
+        let said = judged(&facts(true, read_only(Some(true)), None));
+        assert_eq!(codes(&said), ["external_network"]);
+        assert_eq!(said.severity, Severity::Low);
+        assert_eq!(origins(&said), [Origin::Annotation]);
+        let silent = judged(&facts(true, read_only(None), None));
+        assert_eq!(codes(&silent), ["external_network"]);
+        assert_eq!(origins(&silent), [Origin::McpClass]);
+    }
+
+    #[test]
+    fn an_administrators_override_beats_the_hints_of_a_trusted_server_too() {
+        let r = judged(&facts(
+            true,
+            hints(Some(false), Some(true), Some(false)),
+            Some(McpClass::Read),
+        ));
+        assert_eq!(r.severity, Severity::None, "{:?}", r.reasons);
+    }
+
+    #[test]
+    fn a_tool_that_could_not_be_looked_up_is_a_medium_unknown_not_a_silent_pass() {
+        let r = risk(&Asked::McpToolUnknown, None);
+        assert_eq!(r.severity, Severity::Medium);
+        assert_eq!(codes(&r), ["unknown_mcp_tool"]);
+        assert_eq!(origins(&r), [Origin::McpClass]);
+    }
+
+    #[test]
+    fn a_server_name_is_masked_and_capped_in_every_reason() {
+        let key = "sk-proj-abcdefghijklmnopqrstuvwx";
+        let mut f = facts(false, ToolHints::default(), None);
+        f.server = format!("db {key} {}", "x".repeat(10_000));
+        let r = judged(&f);
+        for reason in &r.reasons {
+            assert!(!reason.message.contains(key), "{}", reason.message);
+            assert!(
+                reason.message.len() <= 2 * ECHO_CAP,
+                "{}",
+                reason.message.len()
+            );
+        }
+        assert!(!r.reasons.is_empty());
     }
 }
