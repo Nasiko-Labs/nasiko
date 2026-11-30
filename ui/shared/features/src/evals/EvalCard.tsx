@@ -22,7 +22,7 @@ export function EvalCard({ ev, role }: { ev: EvalSummary; role: Role }) {
       : [
           `${ev.tasks} ${ev.tasks === 1 ? 'task' : 'tasks'}`,
           role !== 'engineer' && ev.team ? ev.team : null,
-          `Nasiko-Labs/${ev.repo}`,
+          ev.repo,
           base
             ? copy.home.against(others, base.name)
             : ev.models.length

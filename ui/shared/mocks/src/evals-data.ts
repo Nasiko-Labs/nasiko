@@ -47,6 +47,7 @@ export const MODELS: ModelOption[] = [
     input: 1.4,
     output: 4.4,
     per_task: 0.2,
+    suggested: true,
   },
   {
     id: 'glm-5.3-flash',
@@ -56,6 +57,7 @@ export const MODELS: ModelOption[] = [
     input: 0.15,
     output: 0.5,
     per_task: 0.03,
+    suggested: true,
   },
   {
     id: 'kimi-k3',
@@ -100,10 +102,10 @@ export const providerOf = (name: string) => PROVIDER_SHORT[name] ?? 'Other'
 
 export const TEAMS = ['Platform', 'Payments', 'Desktop', 'Infra', 'Data', 'Growth'] as const
 export const REPO_TEAM: Record<string, string> = {
-  'nasiko-cloud-rs': 'Platform',
-  'payments-api': 'Payments',
-  'nasiko-desktop': 'Desktop',
-  'nasiko-infra': 'Infra',
+  'Nasiko-Labs/nasiko-cloud-rs': 'Platform',
+  'Nasiko-Labs/payments-api': 'Payments',
+  'Nasiko-Labs/nasiko-desktop': 'Desktop',
+  'Nasiko-Labs/nasiko-infra': 'Infra',
 }
 export const REPOS = Object.keys(REPO_TEAM)
 const PEOPLE = [
@@ -134,7 +136,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's1',
     title: 'Token and cost discrepancy between Codex, Claude Code and router',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 34.4,
     turns: 13,
     cost: 11.44,
@@ -144,7 +146,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's2',
     title: 'Recovery call drops the original request',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 5.6,
     turns: 9,
     cost: 0.91,
@@ -154,7 +156,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's3',
     title: 'Nasiko workspace store environment variables',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 30.2,
     turns: 10,
     cost: 6.9,
@@ -164,7 +166,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's4',
     title: 'Server build failure after merge',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 30.3,
     turns: 9,
     cost: 6.19,
@@ -174,7 +176,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's5',
     title: 'Uninstall app data removal',
-    repo: 'nasiko-desktop',
+    repo: 'Nasiko-Labs/nasiko-desktop',
     ago: 35.3,
     turns: 6,
     cost: 10.44,
@@ -184,7 +186,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's6',
     title: 'Assessment form to S3 integration',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 35.1,
     turns: 31,
     cost: 11.22,
@@ -194,7 +196,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's7',
     title: 'Memory layer scale tests with Lance',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 28.6,
     turns: 131,
     cost: 20.33,
@@ -204,7 +206,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's8',
     title: 'Nasiko server horizontal scaling',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 7.5,
     turns: 62,
     cost: 77.69,
@@ -214,7 +216,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's9',
     title: 'LLM config attachment in desktop app UI',
-    repo: 'nasiko-desktop',
+    repo: 'Nasiko-Labs/nasiko-desktop',
     ago: 35.4,
     turns: 18,
     cost: 23.56,
@@ -224,7 +226,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's10',
     title: 'Enhance uninstall and reset function',
-    repo: 'nasiko-desktop',
+    repo: 'Nasiko-Labs/nasiko-desktop',
     ago: 14.4,
     turns: 11,
     cost: 8.12,
@@ -234,7 +236,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's11',
     title: 'PR 646 multimodal support testing',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 28.4,
     turns: 22,
     cost: 9.65,
@@ -244,7 +246,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's12',
     title: 'PR 12009',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 2.5,
     turns: 8,
     cost: 4,
@@ -254,7 +256,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's13',
     title: 'Luma hackathon participants audience split',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 1.4,
     turns: 2,
     cost: 0.67,
@@ -264,7 +266,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's14',
     title: 'Agent scaling architecture',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 27.5,
     turns: 7,
     cost: 0.76,
@@ -274,7 +276,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's15',
     title: 'Scim provisioning troubleshooting',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 30.3,
     turns: 13,
     cost: 2.63,
@@ -284,7 +286,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's16',
     title: 'Codex pricing branch status',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 30.5,
     turns: 1,
     cost: 0.43,
@@ -294,7 +296,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's17',
     title: 'PR 806 severity review',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 23.5,
     turns: 3,
     cost: 3.17,
@@ -304,7 +306,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's18',
     title: 'PR 834 review',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 22.4,
     turns: 9,
     cost: 6.98,
@@ -314,7 +316,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's19',
     title: 'PR 1192 SSRF vulnerability review',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 2.6,
     turns: 14,
     cost: 10.26,
@@ -324,7 +326,7 @@ const MOCKUP_SESSIONS: SeedSession[] = [
   {
     id: 's20',
     title: 'Nasiko Kubernetes deployment on AWS EKS',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     ago: 30.5,
     turns: 78,
     cost: 28.35,
@@ -1003,7 +1005,7 @@ export const RUN_PLATFORM = {
 export const ORG_TEAMS: TeamRow[] = [
   {
     team: 'Platform',
-    repo: 'nasiko-cloud-rs',
+    repo: 'Nasiko-Labs/nasiko-cloud-rs',
     tasks: 10,
     base_solved: 10,
     matched: 10,
@@ -1013,7 +1015,7 @@ export const ORG_TEAMS: TeamRow[] = [
   },
   {
     team: 'Payments',
-    repo: 'payments-api',
+    repo: 'Nasiko-Labs/payments-api',
     tasks: 7,
     base_solved: 7,
     matched: 6,
@@ -1023,7 +1025,7 @@ export const ORG_TEAMS: TeamRow[] = [
   },
   {
     team: 'Desktop',
-    repo: 'nasiko-desktop',
+    repo: 'Nasiko-Labs/nasiko-desktop',
     tasks: 5,
     base_solved: 4,
     matched: 3,
@@ -1033,7 +1035,7 @@ export const ORG_TEAMS: TeamRow[] = [
   },
   {
     team: 'Infra',
-    repo: 'nasiko-infra',
+    repo: 'Nasiko-Labs/nasiko-infra',
     tasks: 4,
     base_solved: 3,
     matched: 3,
@@ -1123,19 +1125,19 @@ export const SETTINGS: EvalSettings = {
   visibility: 'scoped',
   providers: [
     {
-      repo: 'nasiko-cloud-rs',
+      repo: 'Nasiko-Labs/nasiko-cloud-rs',
       allowed: { anthropic: true, nebius: true, openai: true, local: true },
     },
     {
-      repo: 'payments-api',
+      repo: 'Nasiko-Labs/payments-api',
       allowed: { anthropic: true, nebius: true, openai: false, local: true },
     },
     {
-      repo: 'nasiko-desktop',
+      repo: 'Nasiko-Labs/nasiko-desktop',
       allowed: { anthropic: true, nebius: true, openai: true, local: false },
     },
     {
-      repo: 'nasiko-infra',
+      repo: 'Nasiko-Labs/nasiko-infra',
       allowed: { anthropic: true, nebius: false, openai: false, local: true },
     },
   ],

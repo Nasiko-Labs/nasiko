@@ -22,7 +22,7 @@ import { useEval, useEvalsContext, useModels, useRetryTask, useRunEval, useUpdat
 import { copy } from './copy'
 import { minutes, runEstimate, usdRough } from './logic'
 import { ModelsPanel } from './ModelsPanel'
-import { DEFAULT_PICKS, runModels, type ModelPicks } from './picks'
+import { defaultPicks, runModels, type ModelPicks } from './picks'
 import {
   ActionBar,
   Callout,
@@ -49,7 +49,10 @@ export function EvalPage({
 }) {
   const ev = useEval(id)
   const ctx = useEvalsContext()
-  const [picks, setPicks] = useState<ModelPicks>(DEFAULT_PICKS)
+  const models = useModels(id)
+  // Until the person picks, the server's suggestions are the picks.
+  const [picked, setPicks] = useState<ModelPicks | null>(null)
+  const picks = picked ?? defaultPicks(models.data)
   const [justRan, setJustRan] = useState(false)
   useReadyToast(ev.data)
 
@@ -193,13 +196,13 @@ function Building({
         <Panel title={copy.build.tasks} hint={copy.build.stagesHint}>
           <ul aria-live="polite">
             {rows.map((r) => (
-              <BuildRowItem key={r.session_id} r={r} />
+              <BuildRowItem key={r.task_id ?? r.session_id} r={r} />
             ))}
           </ul>
         </Panel>
         <div>
           <p className="mb-1.5 text-xs text-muted-foreground">{copy.build.pickWhile}</p>
-          <ModelsPanel picks={picks} setPicks={setPicks} builders={ev.builders} />
+          <ModelsPanel evalId={ev.id} picks={picks} setPicks={setPicks} builders={ev.builders} />
         </div>
       </div>
 
@@ -279,7 +282,7 @@ function Ready({
   setPicks: (p: ModelPicks) => void
   onRan: () => void
 }) {
-  const models = useModels()
+  const models = useModels(ev.id)
   const run = useRunEval(ev.id)
   const retry = useRetryTask(ev.id)
   const update = useUpdateEval(ev.id)
@@ -457,7 +460,7 @@ function Ready({
             </Collapsible>
           ) : null}
         </Panel>
-        <ModelsPanel picks={picks} setPicks={setPicks} builders={ev.builders} />
+        <ModelsPanel evalId={ev.id} picks={picks} setPicks={setPicks} builders={ev.builders} />
       </div>
 
       <ActionBar
@@ -508,7 +511,7 @@ function ReadyTask({
         <div className="mt-2 text-xs text-muted-foreground">{copy.ready.requestLabel}</div>
         <p className="mt-0.5 line-clamp-2 text-sm">{t.request}</p>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <Chip>{copy.difficulty[t.difficulty]}</Chip>
+          {t.difficulty ? <Chip>{copy.difficulty[t.difficulty]}</Chip> : null}
           <Chip>{copy.ready.tests(t.new_tests, t.keep_tests)}</Chip>
           <Link to="/sessions" className="text-xs font-medium underline underline-offset-2">
             {copy.ready.fromSession(t.session_title)}

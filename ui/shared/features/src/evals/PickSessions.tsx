@@ -25,6 +25,7 @@ import { Choice } from './Choice'
 import { copy } from './copy'
 import { buildEstimate, dateTime, minutes, usd } from './logic'
 import { ActionBar, Callout, Chip, EvalSteps } from './parts'
+import { SetupNotices } from './Setup'
 import type { EvalSession } from './types'
 
 const PAGE = 10
@@ -139,6 +140,7 @@ export function PickSessions({
         <h2 className="text-lg font-semibold">{copy.pick.title}</h2>
         <p className="text-sm text-muted-foreground">{copy.pick.hint}</p>
       </div>
+      <SetupNotices />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -238,7 +240,7 @@ export function PickSessions({
                       </div>
                     ) : null}
                   </TableCell>
-                  <TableCell className="text-muted-foreground">Nasiko-Labs/{s.repo}</TableCell>
+                  <TableCell className="text-muted-foreground">{s.repo}</TableCell>
                   <TableCell className="text-muted-foreground">{dateTime(s.started_at)}</TableCell>
                   <TableCell className="text-right tabular-nums">{s.turns}</TableCell>
                   <TableCell className="text-right tabular-nums">{usd(s.cost)}</TableCell>

@@ -9,10 +9,13 @@ export interface ModelPicks {
   attempts: 1 | 3
 }
 
-export const DEFAULT_PICKS: ModelPicks = {
-  models: new Set(['glm-5.3', 'glm-5.3-flash']),
-  baseline: 'rerun',
-  attempts: 1,
+/** What a first run picks: the models the server suggests (the cheapest priced ones). */
+export function defaultPicks(list: ModelsList | undefined): ModelPicks {
+  return {
+    models: new Set(list?.models.filter((m) => m.suggested).map((m) => m.id) ?? []),
+    baseline: 'rerun',
+    attempts: 1,
+  }
 }
 
 /** The models a run sends, by name: the baseline first when it is re-run. */

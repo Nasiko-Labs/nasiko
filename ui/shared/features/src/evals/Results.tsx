@@ -7,6 +7,7 @@
 import { Link } from '@tanstack/react-router'
 import {
   CheckCircle2,
+  Clock,
   Copy,
   DollarSign,
   Download,
@@ -63,7 +64,7 @@ import {
   usd,
   usdWhole,
 } from './logic'
-import { ActionBar, Chip, EvalSteps } from './parts'
+import { ActionBar, Callout, Chip, EvalSteps } from './parts'
 import type { EvalSearch } from './search'
 import { TaskDrawer } from './TaskDrawer'
 import { CompareModels } from './CompareModels'
@@ -130,9 +131,15 @@ export function Results({
             ? role === 'team_lead' && ev.team
               ? copy.admin.resultsSubTeam(run.tasks, ev.team, ev.repo)
               : copy.admin.resultsSub(run.tasks, ev.sessions, ev.teams)
-            : `${run.tasks} ${run.tasks === 1 ? 'task' : 'tasks'} from Nasiko-Labs/${ev.repo}.`}
+            : `${run.tasks} ${run.tasks === 1 ? 'task' : 'tasks'} from ${ev.repo}.`}
         </p>
       )}
+
+      {run.status === 'running' ? (
+        <Callout icon={Clock} tone="info">
+          {copy.results.running(run.progress?.done ?? 0, run.progress?.total ?? 0)}
+        </Callout>
+      ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">

@@ -22,15 +22,17 @@ import { Callout, Chip, Panel, SectionLabel } from './parts'
 import type { ModelPicks } from './picks'
 
 export function ModelsPanel({
+  evalId,
   picks,
   setPicks,
   builders,
 }: {
+  evalId: string
   picks: ModelPicks
   setPicks: (p: ModelPicks) => void
   builders: readonly string[]
 }) {
-  const models = useModels()
+  const models = useModels(evalId)
   const [advanced, setAdvanced] = useState(false)
   if (!models.data)
     return (
