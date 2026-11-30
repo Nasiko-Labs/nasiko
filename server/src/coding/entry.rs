@@ -109,6 +109,7 @@ pub async fn run_coding_turn_sse(
             // A deployed coding agent has no shim to read its workspace through: its diffs stay
             // as the agent sends them.
             files: None,
+            approvals: None,
         },
     ))
 }

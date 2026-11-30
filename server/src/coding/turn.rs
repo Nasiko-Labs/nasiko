@@ -139,6 +139,12 @@ pub enum CodingTurnError {
     /// answered as `503` with the message, never as an internal error.
     #[error("{0}")]
     NotConfigured(String),
+    /// The session's mode cannot be enforced on its agent right now (the agent could not be put in
+    /// its mapped mode, or is known to sit in a looser one), so the turn does not run ungated.
+    /// The message names the mode and the reason and is safe to show the caller, so it is answered
+    /// as `503` with the message, like [`NotConfigured`](Self::NotConfigured).
+    #[error("{0}")]
+    ModeNotEnforceable(String),
     #[error(transparent)]
     Runtime(#[from] nasiko_runtime::RuntimeError),
     #[error(transparent)]
@@ -324,7 +330,6 @@ async fn start_turn(
             keep_alive: None,
             shim_restart: None,
             questions,
-            terminals: None,
         }
         .run(),
     );
@@ -506,15 +511,6 @@ pub(crate) struct DriveTurn {
     pub shim_restart: Option<ShimRestart>,
     /// The questions the turn asked a person; the ones still open are closed when it ends.
     pub questions: TurnQuestions,
-    /// The terminals the turn's agent opened through Nasiko; the ones still open are released
-    /// when it ends. `None` when the agent was offered no terminals.
-    pub terminals: Option<OpenTerminals>,
-}
-
-/// The terminals a turn's agent has open, and the sandbox they run in.
-pub struct OpenTerminals {
-    pub terminals: super::client_methods::TurnTerminals,
-    pub commands: Arc<dyn super::files::SessionCommands>,
 }
 
 /// The shim's restart endpoint (`POST /control/restart`) and what it needs.
@@ -569,7 +565,6 @@ impl DriveTurn {
             keep_alive,
             shim_restart,
             questions,
-            terminals,
         } = self;
         let mut outcome = lifecycle::TurnOutcome::Failed;
         let mut cancelling = false;
@@ -748,11 +743,6 @@ impl DriveTurn {
         // exits on stdin EOF while the container stays up for other sessions. Then
         // release the lease (which stamps `last_turn_at` for idle tracking).
         drop(conn);
-        // Nor does a terminal: with the connection gone, the agent can no longer read or release
-        // it, and every one left open counts against the sandbox's terminal limit.
-        if let Some(open) = &terminals {
-            release_open_terminals(&lease, open).await;
-        }
         // A question lives no longer than its turn: nothing delivers an answer given after this.
         close_open_questions(&db, &lease, &questions).await;
         // Outcome before release: release clears the live turn id, and `tasks/get` must always
@@ -798,14 +788,6 @@ fn begin_cancel(
     }
     let _ = conn.cancel(session.clone());
     deadline.reset(tokio::time::Instant::now() + CANCEL_GRACE);
-}
-
-/// Release the terminals the turn's agent left open, stopping what still runs in them.
-async fn release_open_terminals(lease: &TurnLease, open: &OpenTerminals) {
-    let released = open.terminals.release_all(open.commands.as_ref()).await;
-    if released > 0 {
-        tracing::info!(session_id = %lease.session_id, released, "released the terminals the turn left open");
-    }
 }
 
 /// Close the questions the turn asked that nobody answered (`coding::questions`). Best effort: a
@@ -955,7 +937,8 @@ fn policy_input(req: &CodingTurnRequest, questions: TurnQuestions) -> HitlPolicy
         questions,
         // The exec path has no session modes: it keeps its HITL-or-approve-all rule.
         mode: None,
-        mcp: None,
+        // The exec path reads no workspace, so it has no card to hold an answer to.
+        approvals: None,
     }
 }
 
@@ -974,9 +957,8 @@ pub(crate) struct HitlPolicyInput<'a> {
     /// The session mode to hold the agent to. `None` keeps the legacy rule (HITL, else approve all)
     /// exactly as it was, so a session that never picked a mode changes nothing.
     pub mode: Option<GateSpec>,
-    /// Classes the MCP gateway's tools for the gate, and hands a person's approval of one on to
-    /// the gateway; `None` leaves every MCP call an unknown tool.
-    pub mcp: Option<Arc<dyn super::modes::mcp_call::McpTools>>,
+    /// What each approval card was shown with, which an answer is held to (harness sessions only).
+    pub approvals: Option<Arc<super::approval_guard::ApprovalGuard>>,
 }
 
 /// How a turn answers the agent's permission requests, over plain values so the exec path
@@ -1029,9 +1011,6 @@ fn gated_policy(
     notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
 ) -> PermissionPolicy {
     let mut gate = ModeGate::from_spec(spec).with_notices(notice_tx.clone());
-    if let Some(mcp) = input.mcp.clone() {
-        gate = gate.with_mcp(mcp);
-    }
     match (input.agent_id, input.user_id) {
         (Some(agent_id), Some(user_id)) => {
             let person = hitl_delegate(state, input, agent_id, user_id, notice_tx);
@@ -1071,6 +1050,9 @@ fn hitl_delegate(
     }
     if let Some(cancel) = input.cancel {
         delegate = delegate.with_cancel(cancel);
+    }
+    if let Some(approvals) = input.approvals {
+        delegate = delegate.with_approval_guard(approvals);
     }
     delegate.with_questions(input.questions)
 }

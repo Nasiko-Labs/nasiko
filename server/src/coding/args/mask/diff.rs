@@ -30,12 +30,12 @@ fn mask_file(file: &FileDiff) -> FileDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coding::args::{AcpDiff, acp_file, base_hash};
+    use crate::coding::args::{AcpDiff, base_hash, whole_file};
 
     const KEY: &str = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx";
 
     fn env_diff() -> FileDiff {
-        acp_file(&AcpDiff {
+        whole_file(&AcpDiff {
             path: "/w/.env".to_owned(),
             old_text: Some("HOST=localhost\nPORT=8080\n".to_owned()),
             new_text: format!("HOST=localhost\nAPI_KEY={KEY}\nDB_PASSWORD=hunter2\nPORT=8080\n"),
@@ -112,7 +112,7 @@ mod tests {
         );
         let old = format!("a\n{begin}\nOLDBODY1\nOLDBODY2\n{end}\nz\n");
         let new = format!("a\n{begin}\nNEWBODY1\nNEWBODY2\nNEWBODY3\n{end}\nz\n");
-        let file = acp_file(&AcpDiff {
+        let file = whole_file(&AcpDiff {
             path: "/w/key.pem".to_owned(),
             old_text: Some(old.clone()),
             new_text: new.clone(),

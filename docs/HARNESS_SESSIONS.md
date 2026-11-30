@@ -135,11 +135,7 @@ both shim modes:
 | `GOMODCACHE` | `go-mod` |
 
 `UV_LINK_MODE=copy` is set as well: uv hard-links packages from its cache into a project's `.venv`,
-which cannot cross from the scratch area to the workspace. `HARNESS_SESSION_SCRATCH` names the
-session's directory itself, `/scratch/<sandbox key>`, always the session's own whatever the profile
-sets: the shim lets the agent's file reads, writes and command folders reach it by absolute path, as
-well as the workspace (a relative path is always the workspace's), so a write the permission gate
-counts as the session's own is never refused by the shim.
+which cannot cross from the scratch area to the workspace.
 
 A variable the session's profile sets keeps the profile's value. An `env`-mode sandbox created before
 the scratch area existed keeps the env it was created with, and so its caches in `HOME`, until it is
@@ -210,6 +206,9 @@ standing options are never offered; see [session modes](#session-modes)). A codi
 alias of `once`, which older clients send: it is recorded as `once`, so the settled `approval`
 event reports `once`, and no standing grant is stored. Any other scope, `turn` included, is `400`.
 
+A yes is held to the files its diff was shown for, so "I approved this diff" stays true however long the
+card waited: see [Holding an approval to the files it was shown for](#holding-an-approval-to-the-files-it-was-shown-for).
+
 Only users drive harness sessions. An agent calling through the proxy cannot start a turn on one
 (the request is refused with a JSON-RPC invalid-request error).
 
@@ -219,8 +218,10 @@ What a session sends to clients and stores is a masked copy. These carry no secr
 recognizes: a tool call's output (text blocks, embedded text resources, raw output), a terminal's command,
 working directory and output, a tool call's title (for Codex the title of a command is the command line),
 the text of a diff (its hunk lines and its whole old and new text, in a call's `args`, in the applied-change
-block, in the "Changes" panel and in `GET /api/sessions/{id}/tools/{tool_id}/diff`), and the approval question
-(its tool call, its `action`, the names of its options, and the `tool_name` stored with it). Masking changes
+block, in the "Changes" panel and in `GET /api/sessions/{id}/tools/{tool_id}/diff`), the reasons of a tool
+call's `risk` (see [Risk of a tool call](#risk-of-a-tool-call)), and the approval question
+(its tool call, its `action`, the names of its options, and the `tool_name` stored with it). A diff cut to its [caps](#diffs-in-the-stream) is masked after the cut; a line the cut falls inside is masked first and then
+cut, so no half of a key is left readable. Masking changes
 only the copy that leaves the server. It never touches what is written to the workspace, what the agent
 receives or is answered with, or the hashes a diff is checked against. A masked diff keeps its structure: the
 same lines, counts, line numbers and `exact`, with only the text of a line replaced.
@@ -241,6 +242,177 @@ Masking is best-effort, not a guarantee. It finds the forms above and nothing el
 arriving in a terminal's streamed output is shown as far as it has come until enough of it is there to be
 recognized; the block is then sent again, masked. The agent's reply and thought text are not masked, and neither
 is the reply stored in the session's history.
+
+### Diffs in the stream
+
+A diff leaves the server in four places, each a list of files with their hunks: a tool call's `args` (the change it
+proposes), the applied-change `diff` block of a `tool` event, the git-built `diff` block of a call that sent none, and the
+`changes` event. Each is cut to the same caps, so a diff stays small however large the change (text, resource and raw-output
+blocks of a tool call are not capped yet; see section 9):
+
+| Cap | Value | What it bounds |
+|-----|-------|----------------|
+| Hunk text per file | 64 KB | the text of a file's hunk lines, each line counting its newline (so an empty line costs one byte) |
+| Per event | 512 KB | the hunk text and the whole `old_text` / `new_text` of all the event's files together |
+| Files per event | 200 | files named in one event |
+
+**What an agent's diff is.** The ACP schema says a diff holds the whole file before and after; the adapters send what they have,
+so no diff from an agent is taken for a whole file. Claude Code sends an `Edit`'s `old_string` and `new_string`, and a `Write` as a
+new file (`oldText: null`) whether or not it exists; Codex sends one diff per hunk of an update (the hunk's own lines), and for a
+delete made through `apply_patch` the text `[file deleted]`; OpenCode sends an `edit`'s `oldString` and `newString`. So a diff with
+old text goes out as a snippet (`exact: false`, `exact_reason: "snippet_only"`, no line numbers, no `base_hash`), one without a
+write whose base is unread (`exact_reason: "base_unread"`), and a delete as a delete to read; diffs of one path become one file with
+a hunk each. The stream then reads the file, and a second `tool` event carries the diff made exact: real line numbers, the file's
+real `base_hash`, `exact_upgraded_from` (`snippet`, `write` or `delete`); a `Write` over a file that exists becomes a `modify`, over
+one that does not an exact `add`. A diff that was in fact the whole file reads back as the same change. If the file cannot be read
+the diff stays as it came, and says so. The applied-change `diff` block, which is not read, stays as sent.
+
+A diff within the caps goes out unchanged. A file that is cut keeps the start of its change (a prefix of its hunks and
+lines, with their line numbers) and says so: `truncated: true`, plus a `full_url` where the change can be fetched whole (below).
+A file past the event's budget keeps its entry, with its facts and no hunks. What does not change when a diff is cut:
+`added` and `removed` are the whole change's counts, and `exact`, `exact_reason` and `base_hash` are what they are for the
+whole change, because the cut is made on the copy that leaves the server, after those were worked out from the real file. A call's
+`risk` is judged on all of it. A file whose whole `old_text` / `new_text` would not fit has neither, as before. Past 200 files
+the last file shown is marked `truncated`, and the files after it are not named. A file that git itself cut (the sandbox
+returns at most 1 MB of patch) is marked `truncated` too.
+
+The approval question (`question.tool_call`, and the `action` built from it, stored with the approval and sent in the `hitl`
+frame) carries a diff's text too, and cuts any string past 64 KB, after masking, with an ellipsis; the agent is answered from
+its own request, never from the question.
+
+**`full_url`** is `GET /api/sessions/{id}/tools/{tool_id}/diff?path=…` (and `&old_path=…` for a move). It is set on a cut file only
+where the session's workspace holds the change: a file of the `changes` event or of a diff block built from git, an applied
+diff, and the `args` of a call that has finished. A proposal that has not run yet (waiting on an approval, say) is not in the
+workspace and is stored nowhere else, so its cut `args` have no `full_url`: the approver has the counts and the start of it,
+and once the call is applied its files come in a `changes` event with a link.
+
+**The route** answers with the workspace's change now, not with a record of the call: the server keeps nothing of a past call, so
+`tool_id` is not looked up (an id the server never saw is answered like any other) and only names the event the link came from.
+`{"data": {"tool_id", "basis": "workspace", "as_of", "turn_running", "files"}}`: `basis` says the files are git's diff against
+`HEAD` as they are now, so they include what later calls and earlier turns did to the file, and `turn_running` that more may
+still land. It is owner-only (someone else's session, a superuser's too, is `404`) and masked like every other diff.
+It is not cut to the caps above (it exists to give more); the sandbox's own 1 MB cap bounds it, and a file cut there is `truncated`
+with no link, since that is all there is. What it can honestly say in each state:
+
+| State | Answer |
+|-------|--------|
+| A turn is running, or has just ended, and the sandbox is up | the workspace's change now (`turn_running` tells which) |
+| The call's edit was applied and edited again since | the net change, the later edits included; nothing marks which lines are the call's |
+| The call has not run yet (a pending approval) | the file as it is: the proposal is not in it |
+| The session is suspended (idle) | `409` `sandbox_not_running`: a suspended session is not woken to read a diff (a `GET` that started a sandbox would cost compute and keep an idle session up); send the session a message, then ask again |
+| No git repository in the workspace | `409` `no_git_repo` |
+| The sandbox does not answer | `502` `sandbox_error` |
+
+So a `full_url` can be unavailable exactly when the session is idle. Making a cut diff fetchable after that, and as the call
+made it, takes the turn's events being stored, which they are not.
+
+**The stream does not wait on the workspace.** What the stream reads of the sandbox (the files of a diff, to make it exact; the files
+an approval card names; git's diff of an edit that finished) runs beside the stream, never in it: a slow or hung sandbox delays
+the exact diff or the `changes` entry it decorates, not the reply text, the other tool events or the approval card. At most four
+file reads and one git diff are in flight per turn. Git diffs run one at a time in the order they were asked, because each replaces
+the panel's entries for its files with git's view at that moment. An answer is sent as an event when it arrives, so a call's
+exact diff or its `changes` always come after the call's own event, and `seq` counts in sending order. When the turn ends, however
+it ends (completed, failed, cancelled, or its connection lost), reads still waiting are dropped, since they only refine a call's own
+view, and the git diffs still waiting are given up to 10 seconds, so the `changes` panel ends on the files' last state. If the
+sandbox does not answer in that time, the stream sends a `warning` event with code `changes_incomplete` before the terminal
+update, and the panel can be refreshed from the route above. The same warning follows a `changes` event whose list may be missing
+files: the call touched more than 200 files (git is asked about at most 200 paths per call, 20 to a request to the shim, so that a
+file past the limit is neither shown nor said to be unchanged), or the diff was cut at the sandbox's 1 MB limit. A path git was not
+asked about, or whose output was cut off, is never reported as no longer differing from `HEAD`. A client that disconnects does not stop the turn, and the reads
+belong to the turn's stream, not to a client.
+
+### Holding an approval to the files it was shown for
+
+An approval's diff names files. The card is shown when the agent asks, and the person may answer minutes later, up to the turn's
+deadline; in that time the agent's other calls, an earlier approved edit of the same file, or anything else in the sandbox can change the
+file. So the stream remembers what each file held when the diff was made and when the card was shown, and:
+
+- **On the card.** Right after the card goes out (the card does not wait for this) the files are read. If one differs from what the
+  diff was made from, a second `approval` event for the same `hitl_id`, carrying only `warnings`, follows, a client merging it into
+  the card by `hitl_id`: `file_changed_since_preview`, with the `path`. A person who then approves has judged the file as it is
+  now, which is what later changes are measured from.
+- **At the answer.** When the person's yes arrives, and before the agent hears it, the files are read again. If one now differs
+  from what the person was shown (it was edited, deleted, or created where there was none), the approval is **not applied**: the
+  agent is answered with its reject option, and the settled `approval` event is `rejected` (`chosen: "reject"`) with `warnings`
+  of code `approval_not_applied`, one per file, so the card can say the answer was not used and why. The agent sees an ordinary
+  rejection (ACP has no text on a permission response) and can ask again, which shows the new diff. `POST /api/hitl/{id}/resolve`
+  still answers as it did, and the `hitl_requests` row still records the person's yes, which is what they did.
+
+What a file is compared with is what a read of it found. The diff's own `base_hash` comes from a read too (an agent's old text is a
+snippet, never hashed; see [Diffs in the stream](#diffs-in-the-stream)), and the check keeps its own reads, taken when the card is shown.
+
+**Unreadable fails open; a difference fails closed.** The yes is withheld only when the check sees the file differ. A file that
+cannot be read (the sandbox did not answer within 10 seconds, binary, over 1 MB, or a shim from before these reads) says nothing,
+and the person's answer stands: making an answer depend on the sandbox's health would be worse, and the person's decision is the
+authority. The check only keeps that decision from being applied to a different change than the one they judged. It covers files
+the stream read for the card; if the person answers before that read finished, or the card named no readable file, there is nothing
+to compare and the answer stands. It is not atomic with the agent's write: a file changed in the moments between the check and the
+write is not seen.
+
+### Risk of a tool call
+
+A tool event carries a `risk`: a `severity` (`none`, `low`, `medium`, `high`) and the `reasons` for it, each a
+`code`, a `message` and an `origin`. It is advisory: it allows and denies nothing, and the approval card shows it
+to the person deciding. The `args` of a call are cut to keep an event small (a command to 4 KB, a list of paths
+to its first 20, with `count` the total), but `risk` is judged on what the call asked for **whole**, so a danger
+past a cut is still reported; it is sent again whenever it changes, even when the cut `args` did not.
+
+- **Paths.** `outside_workspace` is a path outside `/workspace`, `/scratch` and `/tmp`, or one that names no
+  place (`~`, `~user`, `$HOME/x`, as for the [session modes](#session-modes)); `sensitive_path` a path that
+  holds credentials, SSH keys, a private key, git's own data or a CI definition. A path is read where it leads: `.` and `..` are resolved on the text, by the same code the
+  [session modes](#session-modes) use to place a path against the workspace, so `/workspace/../etc/passwd`
+  and a relative `../../x` are outside, and `/workspace/a/../b` is not. A relative path is read from the
+  command's working directory when it gives one, else from the workspace, moved by the `cd`s the command line
+  makes (below). Nothing touches a filesystem, so a symbolic link out of the workspace is not seen.
+- **Commands.** The command line is read for what it runs, not just its first word:
+  - It is split into commands on `;`, newlines, `&&`, `||`, `&`, `|` and parentheses, outside quotes (`echo "a; b"`
+    is one command; `2>&1` and `&>file` are redirects, not separators). `sudo`, `doas`, `env`, `exec`, `time`,
+    `nohup` and `command` (with their options), and the keywords a command follows (`then`, `do`, `else`, `{`, `!`),
+    are looked through to the command they run, so `if x; then rm -rf ~; fi` is read as `rm -rf ~`.
+  - A script handed to a shell (`bash -c '…'`, `sh -lc …`), `eval`, `$(…)`, backticks, `<(…)`, `xargs` and
+    `find -exec` is read as a command line of its own, up to four levels deep; deeper is reported as
+    `unreadable_command` (medium) rather than skipped.
+  - `recursive_delete` (`rm -r`), `sudo`, `force_push`, and `destructive_command` (high) for what throws work
+    away: `git clean` with `-f` (not a dry run), `git reset --hard`, `find -delete`, `shred`.
+    `recursive_permissions` (medium) is `chmod`, `chown` or `chgrp` with `-R`.
+  - `pipe_to_shell` (high) is running what the network gave: `curl … | sh`, `bash -c "$(curl …)"`,
+    `source <(curl …)`, and a file an earlier step of the same line downloaded and then runs, with an
+    interpreter, with `source` or `.`, or as a program (`curl -o i.sh … && sh i.sh`, `… && . ./i.sh`).
+  - `cd` is followed through the line, so `cd sub && make && cd ..` does not report the last `..`, while
+    `cd sub && cd ../.. && ls` does. A `cd` moves the directory only when it stands alone in the shell the
+    line runs in and follows the line's order (`;`, a newline, `&&`, the `{ }` and `if` bodies). One in a
+    pipeline (`cd sub | cat`), in the background (`cd sub &`), inside `( … )` or `$(…)`, or in a `bash -c`
+    script ends with that subshell and moves nothing outside it; a script starts where its caller is.
+  - The paths a command names (a word starting `/` or `~`, a sensitive name, one with a `..` segment, the file of
+    `curl -d @file` / `-F f=@file`, the target of `dd of=`).
+- **Network.** `external_network` (medium): a fetch call, and a command that runs `curl`, `wget`, `nc`, `ncat`,
+  `netcat`, `socat`, `telnet`, `ssh`, `scp`, `sftp`, `ftp`, or `rsync` to another machine. A request to this machine
+  (`localhost`, a loopback address) is not one; a target that cannot be read (`curl $URL`) is. `git push`,
+  `git pull` and package managers are not reported. The reasons for an MCP server (`untrusted_mcp`,
+  `destructive_mcp`) are defined but not yet produced: no call passes the server's class in.
+
+What the command parser does not read: variables (`$HOME`, `$URL`), functions and aliases, the script of a heredoc
+(its lines are read as commands), what a command not named above does, `docker exec` / `kubectl exec` (they run
+elsewhere), and an option written `--flag=value`.
+
+How far `cd` is followed, and where it stops:
+- Each `cd` is taken to succeed, so a `cd` to a directory that is not there is followed as if it were.
+- Where the text does not say where the shell ends up, the directory is **unknown**, and a relative path that
+  climbs with `..` or names a sensitive file is then read as outside the workspace: a bare `cd`, `cd -`,
+  `cd ~`, a variable or a glob (`cd $DIR`, `cd src/*`), and a `cd` that may not have run (`cd x || exit 1`,
+  `false || cd x`). So `for d in a b; do cd $d && make; cd ..; done` reports the `..`. An absolute `cd`
+  (`cd /workspace/x`) says where the shell is again.
+- `pushd` and `popd` are not followed, nor are `env -C dir` and `sudo -D dir`, nor `eval 'cd x'`: the directory is
+  left where it was.
+- A relative word that is not a path by the rules above (`cat shadow` after `cd /etc`) is not judged; the `cd`
+  into the outside directory is what is reported.
+
+A call that is a command (an `execute` call, or an `other` one with a `command`) is shown as that command, never
+as a diff of a patch its text happens to contain.
+
+A reason names the path or word it is about, masked as above and cut to 256 bytes. A word of a command that
+masking hid (the value after `--password`) is shown as `••••` in a reason too, though the command is still
+judged on it.
 
 ### Tasks
 
@@ -299,7 +471,7 @@ failure.
 | `GET /api/sessions/{id}` | Read your session | `200` | `404` `session_not_found` |
 | `DELETE /api/sessions/{id}` | Release the sandbox, revoke its token, remove the session (owner or superuser) | `204` | `404` `session_not_found`, `409` `session_busy`, `500` |
 | `POST /api/sessions/{id}/suspend` | Suspend its sandbox | `204`, or `202` while another suspend is finishing | `404`, `409` `session_busy`, `502` `sandbox_error`, `500` |
-| `GET /api/sessions/{id}/tools/{tool_id}/diff` | Git's diff against `HEAD` in the running sandbox: of `?path=` (and `&old_path=` for a move), or of every changed file without it. `{tool_id, files}` | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
+| `GET /api/sessions/{id}/tools/{tool_id}/diff` | The whole of a cut diff (a `full_url`): git's diff against `HEAD` in the running sandbox, as it is now, of `?path=` (and `&old_path=` for a move), or of every changed file without it. `tool_id` is not looked up. `{tool_id, basis: "workspace", as_of, turn_running, files}`; [what it can say in each state](#diffs-in-the-stream) | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
 | `GET /api/sessions/{id}/modes` | The session's [mode](#session-modes), the cap on it, which modes can be picked, and the agent's own modes | `200` | `404` `session_not_found`, `500` |
 | `PUT /api/sessions/{id}/mode` | Pick the session's mode `{mode}`: `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`; takes effect at the next turn | `200` | `400` `unknown_mode` `unknown_agent_mode` `agent_mode_not_selectable` `mode_unsupported_harness`, `403` `mode_above_ceiling`, `404` `session_not_found`, `409` `agent_modes_unknown`, `500` |
 
@@ -329,9 +501,10 @@ Suspend answers `204` when there is nothing to do (no sandbox, or already parked
 
 During a turn, every edit, delete or move that finishes is followed by `git diff HEAD` of its files
 in the sandbox, and the turn's stream sends a `changes` event: the files that now differ from `HEAD`
-(`op`, `added` / `removed`, hunks) and the paths that no longer do. A client merges them by `path` into
+(`op`, `added` / `removed`, hunks, cut to the [caps](#diffs-in-the-stream)) and the paths that no longer do (only when git's answer
+covered every path asked and was not cut; otherwise a `changes_incomplete` warning says the list may be missing files). A client merges them by `path` into
 its "Changes" panel, one entry per file however often it was edited. Nothing is stored; after a
-reload the route above gives the same view while the sandbox runs.
+reload the route above gives the workspace's change as it is then, while the sandbox runs.
 
 **Files and commands the agent asks Nasiko to handle** (TECH-2026-019 §4, §7;
 `server/src/coding/client_methods.rs`). ACP lets the client offer to write files and run commands for
@@ -348,17 +521,13 @@ the same turn. The approval is bound to the request's `rawInput` (the adapters s
 locations on a permission request): an approved `{file_path, content}` write covers one write of that
 content to that file, an approved `{file_path, old_string, new_string, replace_all?}` edit covers one
 write whose content is the file as it is now with that replacement applied, and an approved
-`{command, cwd?, env?}` covers one command with exactly that command line, run in the folder the
-person was shown (the request's `cwd`, else the session's working directory) and with the
-environment they were shown (the request's `env`, else nothing beyond the `CLAUDECODE` marker Claude
-Code's adapter sets on every command): the same line in another folder, or with a variable such as
-`LD_PRELOAD` the person never saw, is refused. A rejection, a cancellation (how a
+`{command}` covers one command with exactly that command line. A rejection, a cancellation (how a
 timed-out or abandoned approval ends), an option the agent never offered, or no one to ask records
 nothing; each approval is spent by the call it lets through, and nothing carries over to the next
 turn (`server/src/coding/modes/approvals.rs`). Without one the agent gets error `-32000` "<mode> mode needs
 a person's approval for <action>; ask for permission first", so an agent that skips the question, or
 sits in a native mode that never asks, cannot write or run anything a person did not approve. A
-session that picked no mode runs in `ask`. The tool call that embeds the terminal gets its `terminal` block filled (`command`,
+session that picked no mode is not held to one. The tool call that embeds the terminal gets its `terminal` block filled (`command`,
 `cwd`, `output` as one stream with `stderr_lines`, `exit_code` or `signal`, `truncated`; a later `tool`
 event replaces the block with the same `terminal_id`), and the call a decision applied to gets
 `authorization {decision, mode, decided_by, enforced: true}`, where `decided_by` is `"person"` when an
@@ -470,7 +639,9 @@ everything that enforces a mode agrees.
 
 The *workspace* is the session's working directory and its scratch area. Paths are compared as
 text (`.` and `..` are resolved, symlinks are not), so this decides when a person is asked; the
-sandbox is what contains an agent.
+sandbox is what contains an agent. A path written as a home directory (`~`, `~/x`, `~user`) or a variable
+(`$HOME/x`) names no place that can be checked, so it counts as outside the workspace: an edit of
+`~/.bashrc` is asked about in `auto_edit`, never allowed as if it were a file named `~` in the workspace.
 
 **Picking a mode.**
 
@@ -487,14 +658,6 @@ Content-Type: application/json
 
 The pick is stored and takes effect at the session's next turn; a turn already running keeps the
 mode it started in. Picking never touches the session's lease, so it is allowed at any time.
-This holds for the session's MCP tool calls too: each turn records the mode it runs in
-(`chat_sessions.turn_mode`, migration `0120_session_modes.sql`) after taking its lease, and the
-MCP gateway holds the agent's MCP calls to that recorded mode, so the agent's own tools and its MCP
-tools are always held to the same mode, and a pick reaches both at the next turn. A session no turn
-has recorded a mode for yet (one from before the record existed) is held to what its pick resolves
-to. When the gateway cannot work out a harness session's mode (its session or harness agent is
-gone, the agent was deleted, or the database cannot be read) it refuses the call rather than run it
-with no mode.
 `mode` is one of the four names, or `agent:<id>` (below).
 
 ```http
@@ -523,16 +686,17 @@ GET /api/sessions/4f0c6c1e-…/modes
 }
 ```
 
-`effective` is what Nasiko enforces: the pick, or `ask` while nothing was picked, held under the cap. Nasiko's gate runs for every session. A mode above the cap has
+`effective` is what Nasiko enforces: the pick (or the legacy level, below), held under the cap.
+`managed` says whether Nasiko's gate runs for the session at all. A mode above the cap has
 `"enabled": false, "reason": "above_ceiling"`. `agent_modes` are the agent's own modes as it last
 advertised them, so it is empty until a turn has opened the session; `counts_as` is the Nasiko mode
 each one counts as against the cap. `warnings` explains a result that is not exactly what was asked for.
 
-**A session that never picked** (`desired_mode` is `null`; every session opened from the web chat
-or over A2A, which carry no mode) runs in `ask` (`plan` if an administrator capped the agent there).
-An agent runs unrestricted only in a session picked into `auto`. A harness Nasiko has no way to make
-ask (one that is not Claude Code, Codex or OpenCode) therefore runs only in a session picked into
-`auto`.
+**A session that never picked** (`desired_mode` is `null`) behaves exactly as it did before modes
+existed: the agent's `hitl_enabled` flag decides, so with HITL off every request is approved (the
+equivalent of `auto`) and with it on every request goes to a person (stricter than `ask`). No gate
+runs for it, and its sandbox is not touched. The one exception is an administrator's cap that is
+below what that behaviour amounts to: then the session is held to the cap.
 
 **The cap.** An administrator can limit the highest mode a session on an agent may use:
 `PUT /api/agents/{id}` with `"max_session_mode": "plan" | "ask" | "auto_edit" | "auto"`, or `null` to
@@ -542,7 +706,7 @@ one; an update that leaves the field out keeps it). With no cap, `auto` is off b
 own configuration already allows, so `ask` while the agent's HITL flag is on. A harness agent is its
 user's own and so is its HITL flag, which is why the flag alone does not decide: only a superuser's
 cap lets `auto` in. A HITL agent stays at `ask` until an administrator raises its cap (to `auto_edit`
-or `auto`). A pick above the ceiling is `403 mode_above_ceiling`; a cap lowered
+or `auto`). The default is about picks only: a session that never picked keeps running as before. A pick above the ceiling is `403 mode_above_ceiling`; a cap lowered
 afterwards holds the session down at its next turn, with a warning, and an `agent:<id>` pick the cap
 no longer allows runs as the cap through the harness's map instead of switching the agent into its own
 looser mode.
@@ -552,35 +716,17 @@ together:
 
 1. *The agent is forced to ask.* A session held to a mode below `auto` (or by HITL) has its
    sandbox created with the agent in its ask-everything posture (the profile's OpenCode
-   `permission` rules, Codex's approval flags, Claude Code's default). The posture is the same for
-   every mode below `auto`, so switching between them (`ask` to `auto_edit`, say) never restarts the
-   harness. Opening a session starts its sandbox, so a session opened with `mode`
-   (`POST /api/sessions`) has the posture from the outset. A sandbox made before the session needed
-   it (an unpicked session, or one in `auto`, that is then held below `auto`) gets it on the first
-   turn that needs it, without losing its files (`chat_sessions.ask_posture` records which sandboxes
-   have it; it starts `false`, so a sandbox that existed before modes gets the posture applied on its
-   next such turn):
-   - a running shim configured over the handshake (the `harness-agent` provider) is sent the
-     posture's settings and restarts only the harness on them; the sandbox stays up;
-   - a stopped sandbox on a provider that applies a new env on resume (`pod`, `harness-agent`) is
-     resumed on them;
-   - anything else (a Docker container, a running bare pod, a shim whose mode cannot be read) is
-     stopped and created again with them.
-
-   Leaving the posture (back to `auto`) stops nothing: a handshake shim restarts the harness without
-   it at the next turn, a stopped sandbox resumes without it where the provider applies a new env,
-   and anywhere else the agent keeps asking until its sandbox is next created, while the gate allows
-   whatever `auto` allows.
+   `permission` rules, Codex's approval flags, Claude Code's default). The posture does not depend on
+   the mode, so switching modes never restarts the harness. Opening a session starts its sandbox,
+   so a session opened with `mode` (`POST /api/sessions`) has the posture from the outset; a sandbox
+   made before the session needed it (a mode picked after opening, say) is stopped and created again
+   on the first turn that needs it; its files stay (`chat_sessions.ask_posture` records which
+   sandboxes have it).
 2. *Nasiko's gate decides.* Each permission request the agent sends is answered by the table above.
 3. *The agent is put in its own matching mode*, so it behaves accordingly (Claude's plan mode, say).
-   This is done at the start of every turn. It is alignment, not enforcement, so a switch that
-   fails or does not take (or an agent that sits in a looser mode with nowhere stricter to go)
-   never stops the turn (TECH-2026-019 §11): the turn runs under the gate for the session's mode,
-   and the `applied` mode event carries a `warning` saying the agent was not switched and that
-   Nasiko holds the session to its mode itself. The gate still answers every permission request,
-   Claude Code's writes and commands still need an approval at Nasiko's own client methods whatever
-   its native mode, and OpenCode's and Codex's ask-before-acting settings come from how their
-   sandbox was started, which no native mode undoes.
+   This is done at the start of every turn and is checked: below `auto`, a switch that fails (or an
+   agent known to sit in a looser mode with nowhere stricter to go) stops the turn before it is
+   prompted, with `503` and `{"error": …}` naming the mode, instead of running it ungated.
 
 **Approval enforcement per harness** (`server/src/coding/modes/{gate,operation,approvals}.rs`). The
 three adapters ask differently, and the gate reads each in its own shape (checked against their
@@ -620,56 +766,31 @@ warns. The seeds:
 |--------|-------------|-------|----------|
 | `plan` | `plan` | no switch | `plan` |
 | `ask` | `default` | no switch | `build` |
-| `auto_edit` | `acceptEdits` | no switch | `auto-edit` |
+| `auto_edit` | `default` | no switch | `build` |
 | `auto` | `bypassPermissions` | no switch | `build` |
 
-Claude's `auto_edit` is its own `acceptEdits`, as TECH-2026-019 §4 maps it: edits inside the
-workspace go through without anyone being asked, and commands still ask. `acceptEdits` does not ask
-before a write outside the workspace either, so that write never reaches a person: Nasiko's client
-methods refuse it, and the agent is told it needs an approval. Codex's presets each bundle an approval policy that
+Claude's `acceptEdits` is not used for `auto_edit`: it suppresses the ask, so Nasiko could no
+longer enforce the workspace boundary itself. Codex's presets each bundle an approval policy that
 would loosen the posture, so Nasiko does not switch them.
 
-OpenCode's `auto_edit` is `build` with edits allowed (TECH-2026-019 §4). One agent cannot hold both
-`edit: ask` (for `ask`) and `edit: allow`, so the ask posture adds a second primary agent,
-`auto-edit` (`coding::proxy::opencode_ask_agents`): `build` with `edit: allow` and
-`external_directory: ask`. OpenCode switches to it like any of its modes, with no restart. In it:
+**These seeds have been checked against the shipped adapters only in part.** The ids come from the
+adapters' public documentation and source (`@zed-industries/claude-code-acp` 0.16.2, `codex-acp`
+0.16.0, `opencode-ai` 1.19.5). OpenCode 1.19.5 was run live, without a model: it advertises `build` and
+`plan`, and a session moved to `plan` ended up in OpenCode's `plan` agent. The rest needs a real model
+key, one image at a time, before you rely on it:
 
-| Action | What happens |
-|---|---|
-| Read a file in the workspace | Allowed |
-| Edit a file in the workspace | Allowed by OpenCode, no one is asked |
-| Run a shell command | `bash: ask`; Nasiko's gate asks a person |
-| Edit a file outside the workspace, `/tmp` included | OpenCode asks for the outside directory first (`external_directory`, an "other" request), and the gate asks a person |
-
-`external_directory: ask` is there because OpenCode otherwise allows `/tmp` without asking. The
-card for an outside edit names the directory OpenCode wants to reach, not the diff. A sandbox
-started before the posture carried this agent does not advertise it, so `auto_edit` falls back to
-`build` with a warning, where the gate asks before every edit instead.
-
-**These seeds are checked against the real adapters** (`server/tests/real_adapter_approvals.rs`, run
-with `--ignored`: each harness image in Docker, its model a scripted fake on the host, so no model key
-is needed). For each of Claude Code, Codex and OpenCode:
-
-- the seeded `mode_map` is applied for all four modes through the same `apply_session_mode` a turn
-  uses, and the adapter ends up where the map says: Claude Code `plan`, `default`, `acceptEdits`,
-  `bypassPermissions` (or `acceptEdits` with a warning, without failing, where the image runs as root and does
-  not advertise it); OpenCode `plan`, `build`, `auto-edit`, `build`; Codex is never switched and every mode is accepted;
-- the gate holds each mode on the agent's real requests: `plan` refuses a command without asking
-  anyone, `ask` runs it only after a person approves (a rejection or a cancellation runs nothing),
-  `auto_edit` still asks before a command, `auto` asks for nothing, and an "always" answer is turned
-  into a one-time approval, so the agent asks again;
-- Claude Code in `acceptEdits` under `auto_edit` writes inside the workspace without asking, still
-  asks before a command, and does not ask before a write outside the workspace, which Nasiko's
-  client methods refuse;
-- OpenCode in `auto-edit` under `auto_edit`, in `/workspace`, writes there without asking, still asks
-  before a command, and asks before writing to `/etc` or `/tmp`;
-- Claude Code left in `acceptEdits` under `ask` still cannot write anything a person did not
-  approve: its write reaches Nasiko's client methods and is refused.
-
-Still unchecked live: what Claude Code's `ExitPlanMode` offers; how a call to an MCP gateway tool is named in a permission request (the names
-the gate recognises come from the adapters' source); and that the web approval flow copes with several
-approvals in one stream. The CLI's does: after an approval it keeps reading the stream the request
-arrived on, and handled two approvals in one turn in a live check.
+- Claude Code: the `session/new` mode list names `default`, `plan` and `bypassPermissions` (the last
+  only when the image runs as a non-root user); `set_mode` to `plan` really refuses an edit; what
+  `ExitPlanMode` offers; whether `acceptEdits` still asks for a path outside the workspace.
+- Codex: the modes and config options it reports under Nasiko's `approval_policy="untrusted"` and
+  `sandbox_mode="workspace-write"` flags, and that `apply_patch` and shell commands still ask.
+- OpenCode: which call carries the switch (the switch itself works) and that
+  `session/set_config_option` for its mode answers with the resulting options; that its `plan` agent
+  refuses an edit.
+- All three: how a call to an MCP gateway tool is named in a permission request, and that the web
+  approval flow copes with several approvals in one stream (`ask` makes that normal). The CLI's does:
+  after an approval it keeps reading the stream the request arrived on, and handled two approvals in
+  one turn in a live check.
 
 A seed that proves wrong is a data fix in `harness_catalog.mode_map`, with no release.
 
@@ -692,7 +813,7 @@ not selectable.
 { "event": "denied", "tool_call_id": "call-1", "tool_kind": "edit", "reason": "plan mode does not allow edit" }
 ```
 
-`applied` opens a turn (`by` is `user` for a pick, `nasiko` for the `ask` default or a cap; a
+`applied` opens a turn (`by` is `user` for a pick, `nasiko` for the legacy level or a cap; a
 `warning` appears when the result is not what was asked for). `switched` is the agent changing its own
 mode, which can mean it now asks for less than the session's mode expects: the session's mode is
 applied again at the next turn. `denied` is the gate refusing a call. An approval card gains a
@@ -884,7 +1005,7 @@ for every control call.
 | `GET /control/stats` | `200` with `processes` (`null` when `/proc` cannot be read, never `0`), `cpu_millicores`, `memory_bytes`, `sampled_at` and `evicting`, taken from the sandbox's own `/proc` for the shim's process tree. Works in both modes. On Linux the shim is a child subreaper, so a process whose parent exited (a backgrounded job whose shell exited, a server that daemonized itself) is re-parented to the shim and still counted. |
 | `POST /control/restart` | Replaces the harness child, for a turn that ended while the child was blocked and may not answer the next prompt. `200` `{"child_generation": n}` once the new child is up; `409` while no child has been started yet; `500` `{"error": ...}` when the spawn failed (a handshake shim keeps serving); `503` while shutting down. |
 | `POST /control/file` | `{"path"}`: one file's text, for exact diffs. `200` `{"state": "text", "text"}`, or `missing`, `binary {size}`, `too_large {size}` (over 1 MB). `400` for a path outside the workspace. |
-| `POST /control/git-diff` | `{"paths"?}`: git's diff against `HEAD` (`-M`, untracked files as additions) of up to 20 paths, or of every changed file when `paths` is empty or absent. `200` `{"state": "patch", "patch", "truncated"}` (1 MB cap) or `{"state": "no_repo"}`. |
+| `POST /control/git-diff` | `{"paths"?}`: git's diff against `HEAD` (`-M`, untracked files as additions) of up to 20 paths (the control plane asks in requests of 20, up to 200 paths per call), or of every changed file when `paths` is empty or absent. `200` `{"state": "patch", "patch", "truncated"}` (1 MB cap) or `{"state": "no_repo"}`. |
 | `POST /control/write-file` | `{"path", "content"}`: writes a file the agent asked Nasiko to write, creating its directories. `204`; `400` outside the workspace; `413` over 8 MB. |
 | `POST /control/terminal/create` | `{"command", "args"?, "env"?: [{"name", "value"}], "cwd"?, "output_byte_limit"?}`: runs a command the agent asked Nasiko to run, with the harness's environment, in its own process group. A `command` with `args` runs as that program; one without is a shell line and runs under `sh -c` (Claude Code's adapter sends its `Bash` tool's whole command line that way). `200` `{"terminal_id"}`; `400` for a `cwd` outside the workspace; `429` past 32 terminals. |
 | `POST /control/terminal/output` | `{"terminal_id"}`: `200` `{"output", "truncated", "stderr_lines", "exit_status": {"exit_code", "signal"} \| null}`. `output` is one stream in the order written, cut from the front past the limit (1 MB by default); `stderr_lines` are its 1-based lines that came from stderr. `404` for an unknown id. |
@@ -965,19 +1086,25 @@ server's idle reaper suspends an `evicting` session at once, busy or not, unless
   trusts a tool's kind and the paths it names, and compares paths as text. An agent that lies, or
   runs a tool it never asks about, is held by the sandbox, not by the mode. Forcing the agent to ask
   is what makes the gate see its actions at all.
-- An MCP gateway tool is recognised in a permission request only by the name the harness gives it:
-  Claude Code's `mcp__nasiko-gateway__<tool>` (its `_meta.claudeCode.toolName` or title) and OpenCode's
-  `nasiko-gateway_<tool>`, plus whatever tool a `nasiko_call_tool` call names. Such a call is held to
-  the tool's class (`server/src/coding/modes/mcp_call.rs`, `server/src/sessions/mcp_tools.rs`), the
-  same class and mode the gateway applies: a read-only tool runs without asking, `plan` refuses a
-  write or destructive tool, and where the mode asks, the person's approval in the permission request
-  is handed to the gateway as a one-call approval (`nasiko_hitl::repo::grant_tool_approval_once`), so
-  the gateway runs that call without asking again; an approval the gateway never used is retired when
-  the turn ends. These names come from the adapters' source and have not been checked live (see the
-  checklist above). A call named any other way (Codex's MCP calls, a Composio or system tool, which
-  names no connector) is still an unknown tool: it asks a person below `auto`, and the gateway, which
-  knows the session's mode, may ask again.
+- MCP tool calls are not classified yet. `nasiko_types::mcp_class::classify` is the rule as a
+  function (a tool's `ToolAnnotations` hints, its server's trust flag and an administrator's override
+  in; `read`, `write` or `destructive` out, each standing in for an ACP kind in `decide`), and a hint a
+  server left out is never assumed. Nothing feeds it: the gateway keeps no tool annotations and has no
+  trust flag or override, and an ACP permission request does not name the gateway tool it is for. So
+  below `auto` every call through the MCP gateway counts as an unclassified tool and asks a person,
+  which keeps a destructive tool from running unasked; but nothing refuses one in `plan` (the gateway
+  does not know a session's mode), and nothing lets a read-only tool through unasked.
 - Claude Code's adapter implements only the legacy `session/set_mode`, whose reply is empty, so a
   switch there is confirmed only by the request succeeding.
-- A rejection's note is not carried to the agent: ACP has no text channel on a permission response.
+- A rejection's note is not carried to the agent: ACP has no text channel on a permission response; nor is the reason an
+  approval was [not applied](#holding-an-approval-to-the-files-it-was-shown-for).
+- A cut diff's `full_url` serves the workspace's change now, and only while the session's sandbox runs; the call's own change
+  and a proposal not yet applied are not stored anywhere (section 3, [Diffs in the stream](#diffs-in-the-stream)).
+- Text, resource and raw-output blocks of a tool call (a file's contents a harness reads back, say) and a tool call's title and
+  error message are not capped; only diffs, terminals and the approval question are. The broadcast behind `message/stream` and
+  `tasks/resubscribe` keeps the last 256 frames whatever their size, so a lagging subscriber can hold a turn's worth of large frames in
+  memory; it is bounded by frame size only once every surface is capped.
+- A `Write` over an existing file whose new content is over 64 KB cannot be rebuilt as a `modify` from a read (it has no whole
+  new text to rebuild from), so it stays an addition with an unread base. A move split across two of the shim's 20-path requests
+  shows as a delete and an add.
 - Only OpenCode, Claude Code and Codex ship.

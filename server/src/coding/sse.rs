@@ -23,11 +23,17 @@ use nasiko_types::a2a::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::args::{self, FileRead};
-use super::events::{self, ApprovalWarning, EventStream, FileWork, PlanEntry};
+use super::approval_guard::ApprovalGuard;
+use super::args;
+use super::events::{self, EventStream, PlanEntry};
 use super::files::SessionFiles;
 use super::modes::event::{ModeActor, ModeEvent};
 use super::turn::CodingTurnEvent;
+use super::workspace_pool::{Finished, WorkspacePool};
+
+/// How long the end of a turn waits for the "Changes" panel's last git diffs. Past it the turn
+/// ends anyway and says the panel may be out of date.
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Which turn a stream belongs to, and which agent runs it.
 pub struct StreamIds {
@@ -38,6 +44,9 @@ pub struct StreamIds {
     /// The session's workspace, read to make diffs exact and to diff an edit that came without
     /// one. `None` keeps diffs as the agent sent them.
     pub files: Option<std::sync::Arc<dyn SessionFiles>>,
+    /// What each approval card was shown with, which the permission delegate holds the person's
+    /// answer to. `None` for a turn nobody asks.
+    pub approvals: Option<std::sync::Arc<ApprovalGuard>>,
 }
 
 /// Stream a running turn's events back as A2A `message/stream` SSE.
@@ -69,10 +78,13 @@ pub fn frames(
         context_id,
         agent,
         files,
+        approvals,
     } = ids;
     async_stream::stream! {
         let mut stream = EventStream::new(context_id.clone(), task_id.clone(), agent);
-        let mut saw_terminal = false;
+        // Reads of the workspace run beside this loop, never in it: a slow sandbox delays what
+        // they decorate, not the turn's text, its tool events or its approval cards.
+        let mut pool = WorkspacePool::new(files);
         // Accumulate the reply so the terminal COMPLETED can carry the full text.
         // The streamed chunks ride `working` status-updates, which a consuming UI
         // treats as live *activity*, not the reply; only text on the terminal
@@ -80,7 +92,22 @@ pub fn frames(
         // it the turn settles as "no reply" and the UI warns the turn may still be
         // running on the next send, even though it completed.
         let mut reply = String::new();
-        while let Some(event) = events.recv().await {
+        let ending = loop {
+            // Not `biased`: with events always ready (a burst) the pool still gets its turns.
+            let wake = tokio::select! {
+                event = events.recv() => Wake::Event(event),
+                Some(done) = pool.next(), if !pool.is_idle() => Wake::Work(done),
+            };
+            let event = match wake {
+                Wake::Work(done) => {
+                    for e in settle(&mut stream, approvals.as_deref(), done) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                    continue;
+                }
+                Wake::Event(None) => break Ending::Dropped,
+                Wake::Event(Some(event)) => event,
+            };
             match event {
                 CodingTurnEvent::Turn(TurnEvent::Update(update)) => {
                     if let Some(text) = agent_text(&update) {
@@ -89,43 +116,23 @@ pub fn frames(
                     for frame in update_frames(&mut stream, &task_id, &context_id, &update) {
                         yield frame;
                     }
-                    for e in file_events(&mut stream, files.as_deref()).await {
-                        yield event_sse(&task_id, &context_id, &e, None);
-                    }
+                    pool.push(stream.take_work());
                 }
-                CodingTurnEvent::Turn(TurnEvent::Finished(_)) => {
-                    saw_terminal = true;
-                    if let Some(last) = stream.final_message() {
-                        yield event_sse(&task_id, &context_id, &last, None);
-                    }
-                    yield completed_sse(&task_id, &context_id, &reply);
-                    break;
-                }
-                CodingTurnEvent::Turn(TurnEvent::Failed(err)) => {
-                    saw_terminal = true;
-                    let (code, retryable) = events::error_code(&err);
-                    let message = err.to_string();
-                    let error = stream.error(code, &message, retryable);
-                    yield event_sse(&task_id, &context_id, &error, None);
-                    yield failed_sse(&task_id, &context_id, &message);
-                    break;
-                }
+                CodingTurnEvent::Turn(TurnEvent::Finished(_)) => break Ending::Finished,
+                CodingTurnEvent::Turn(TurnEvent::Failed(err)) => break Ending::Failed(err),
                 // The caller cancelled the task (`tasks/cancel`).
-                CodingTurnEvent::Canceled => {
-                    saw_terminal = true;
-                    yield canceled_sse(&task_id, &context_id);
-                    break;
-                }
+                CodingTurnEvent::Canceled => break Ending::Canceled,
                 // Non-terminal: a tool call is paused for human approval. Emit the
                 // `hitl` data frame so the chat UI renders the inline approve/reject
                 // card live, then keep streaming — the turn resumes on its own once
-                // the delegate is answered.
+                // the delegate is answered. The card does not wait on the workspace: what its
+                // files hold is read after it is out.
                 CodingTurnEvent::AwaitingApproval { hitl_id, question, expires_at } => {
-                    let warnings = approval_warnings(&stream, files.as_deref(), &question).await;
-                    for e in stream.approval_pending(hitl_id, &question, expires_at, warnings) {
+                    for e in stream.approval_pending(hitl_id, &question, expires_at) {
                         yield event_sse(&task_id, &context_id, &e, None);
                     }
                     yield hitl_frame_sse(&task_id, &context_id, hitl_id, &question);
+                    pool.push(stream.take_work());
                 }
                 CodingTurnEvent::ApprovalSettled(settled) => {
                     for e in stream.approval_settled(settled) {
@@ -157,71 +164,102 @@ pub fn frames(
                     yield mode_sse(&task_id, &context_id, &switched);
                 }
             }
-        }
-        // The engine dropped the stream without a terminal event (e.g. the turn's
-        // connection was lost mid-flight). Close with a `failed` so the client
-        // isn't left waiting on a stream that will never complete.
-        if !saw_terminal {
-            let message = "coding-agent turn ended without completing";
-            let error = stream.error("turn_incomplete", message, true);
-            yield event_sse(&task_id, &context_id, &error, None);
-            yield failed_sse(&task_id, &context_id, message);
-        }
-    }
-}
-
-/// Do the workspace reads the stream asked for, and return what they let it say: an exact diff,
-/// or git's diff of an edit that came without one. Without a workspace the reads are dropped.
-async fn file_events(
-    stream: &mut EventStream,
-    files: Option<&dyn SessionFiles>,
-) -> Vec<events::Event> {
-    let work = stream.take_work();
-    let Some(files) = files else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in work {
-        match item {
-            FileWork::Read { tool_id, paths } => {
-                let mut reads = std::collections::HashMap::new();
-                for path in paths {
-                    let read = files.read(&path).await;
-                    reads.insert(path, read);
-                }
-                out.extend(stream.upgraded(&tool_id, &reads));
-            }
-            FileWork::GitDiff { tool_id, paths } => {
-                let diff = files.git_diff(&paths).await;
-                out.extend(stream.git_diffed(&tool_id, &paths, diff));
-            }
-        }
-    }
-    out
-}
-
-/// A warning for each file an approval's diff was made from that no longer holds what it did at
-/// the preview. A file that can't be read is not reported as changed.
-async fn approval_warnings(
-    stream: &EventStream,
-    files: Option<&dyn SessionFiles>,
-    question: &serde_json::Value,
-) -> Vec<ApprovalWarning> {
-    let Some(files) = files else {
-        return Vec::new();
-    };
-    let mut warnings = Vec::new();
-    for (path, hash) in stream.preview_hashes(events::approval_tool_id(question)) {
-        let changed = match files.read(&path).await {
-            FileRead::Text(text) => args::base_hash(&text) != hash,
-            FileRead::Missing => true,
-            FileRead::Unreadable => false,
         };
-        if changed {
-            warnings.push(ApprovalWarning::changed_since_preview(&path));
+
+        // However the turn ended, its reads are dropped and its git diffs are given a moment, so
+        // the "Changes" panel ends on the files' last state.
+        let (finished, incomplete) = pool.finish(DRAIN_GRACE).await;
+        for done in finished {
+            for e in settle(&mut stream, approvals.as_deref(), done) {
+                yield event_sse(&task_id, &context_id, &e, None);
+            }
+        }
+        if incomplete {
+            let warning = stream.warning(
+                "changes_incomplete",
+                "The sandbox did not answer in time, so the list of changed files may be out of date. \
+                 Fetch it from the session's diff route.",
+            );
+            yield event_sse(&task_id, &context_id, &warning, None);
+        }
+
+        match ending {
+            Ending::Finished => {
+                if let Some(last) = stream.final_message() {
+                    yield event_sse(&task_id, &context_id, &last, None);
+                }
+                yield completed_sse(&task_id, &context_id, &reply);
+            }
+            Ending::Failed(err) => {
+                let (code, retryable) = events::error_code(&err);
+                let message = err.to_string();
+                let error = stream.error(code, &message, retryable);
+                yield event_sse(&task_id, &context_id, &error, None);
+                yield failed_sse(&task_id, &context_id, &message);
+            }
+            Ending::Canceled => yield canceled_sse(&task_id, &context_id),
+            // The engine dropped the stream without a terminal event (e.g. the turn's
+            // connection was lost mid-flight). Close with a `failed` so the client
+            // isn't left waiting on a stream that will never complete.
+            Ending::Dropped => {
+                let message = "coding-agent turn ended without completing";
+                let error = stream.error("turn_incomplete", message, true);
+                yield event_sse(&task_id, &context_id, &error, None);
+                yield failed_sse(&task_id, &context_id, message);
+            }
         }
     }
-    warnings
+}
+
+/// What the stream's loop woke for.
+enum Wake {
+    /// The turn's next event, or its channel closing.
+    Event(Option<CodingTurnEvent>),
+    /// A read of the workspace finished.
+    Work(Finished),
+}
+
+/// How a turn's stream ended.
+enum Ending {
+    Finished,
+    Failed(nasiko_acp_client::AcpError),
+    Canceled,
+    /// The turn's channel closed with no terminal event.
+    Dropped,
+}
+
+/// What a finished read of the workspace lets the stream say: an exact diff, what an approval's
+/// files held when its card was shown, or git's diff of an edit.
+fn settle(
+    stream: &mut EventStream,
+    approvals: Option<&ApprovalGuard>,
+    done: Finished,
+) -> Vec<events::Event> {
+    match done {
+        Finished::Read { tool_id, reads } => {
+            if let Some(guard) = approvals {
+                guard.made_from(&tool_id, &reads);
+            }
+            stream.upgraded(&tool_id, &reads).into_iter().collect()
+        }
+        Finished::Check {
+            tool_id,
+            hitl_id,
+            reads,
+        } => {
+            let changed =
+                approvals.map_or_else(Vec::new, |guard| guard.shown_with(&tool_id, &reads));
+            stream
+                .approval_checked(hitl_id, &tool_id, &changed)
+                .into_iter()
+                .collect()
+        }
+        Finished::GitDiff {
+            tool_id,
+            paths,
+            diff,
+        } => stream.git_diffed(&tool_id, &paths, diff),
+    }
 }
 
 /// The frames one agent update produces: its normalized event, and for a tool call the
@@ -397,6 +435,7 @@ fn hitl_frame_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coding::files::FileRead;
     use agent_client_protocol::schema::v1::ContentChunk;
     use nasiko_types::a2a::{completed, failed, status_event, to_sse_data};
 
@@ -410,23 +449,35 @@ mod tests {
         events: Vec<CodingTurnEvent>,
         files: Option<std::sync::Arc<dyn SessionFiles>>,
     ) -> Vec<serde_json::Value> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        for e in events {
-            tx.send(e).unwrap();
-        }
-        drop(tx);
-        let ids = StreamIds {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            agent: "opencode".into(),
-            files,
-        };
-        let frames: Vec<String> =
-            futures::executor::block_on(futures::StreamExt::collect(frames(rx, ids)));
-        frames
-            .iter()
-            .map(|f| serde_json::from_str(f).unwrap())
-            .collect()
+        // Events arrive a moment apart, as a turn's do, on a clock that is paused so the moment
+        // costs nothing: reads of the workspace run in between.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                for e in events {
+                    tx.send(e).unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            });
+            let ids = StreamIds {
+                task_id: "t1".into(),
+                context_id: "c1".into(),
+                agent: "opencode".into(),
+                files,
+                // A harness turn always has one: it is what remembers what a diff was made from.
+                approvals: Some(ApprovalGuard::new()),
+            };
+            let frames: Vec<String> = futures::StreamExt::collect(frames(rx, ids)).await;
+            frames
+                .iter()
+                .map(|f| serde_json::from_str(f).unwrap())
+                .collect()
+        })
     }
 
     fn update(u: SessionUpdate) -> CodingTurnEvent {
@@ -533,6 +584,7 @@ mod tests {
                 status: events::ApprovalStatus::Approved,
                 scope: Some("once".into()),
                 note: None,
+                warnings: Vec::new(),
             }),
         ]);
         let kinds: Vec<_> = frames.iter().map(|f| tagged(f).0).collect();
@@ -824,12 +876,25 @@ mod tests {
         assert_eq!(tool_events(&frames).len(), 1);
     }
 
+    /// The pending `approval` events of the stream, in order.
+    fn approvals(frames: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        frames
+            .iter()
+            .filter_map(|f| match tagged(f) {
+                (Some("approval"), Some(data)) => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn an_approval_warns_when_the_file_changed_since_the_preview() {
         let question = serde_json::json!({
             "tool_call": {"toolCallId": "t_edit"},
             "options": [{"optionId": "a", "name": "Allow", "kind": "allow_once"}]
         });
+        // The diff is made from the first read; the file has changed by the time the card's own
+        // read is done.
         let changed = AUTH_RS.replace("verify", "verify_v2");
         let files = FakeFiles::workspace(
             &[("/workspace/auth.rs", &[AUTH_RS, &changed])],
@@ -846,18 +911,99 @@ mod tests {
             ],
             Some(files),
         );
-        let approval = frames
-            .iter()
-            .find_map(|f| match tagged(f) {
-                (Some("approval"), Some(data)) => Some(data.clone()),
-                _ => None,
-            })
-            .unwrap();
+        let approvals = approvals(&frames);
         assert_eq!(
-            approval["warnings"][0]["code"], "file_changed_since_preview",
-            "{approval}"
+            approvals.len(),
+            2,
+            "the card, then what is new about it: {approvals:?}"
         );
-        assert_eq!(approval["warnings"][0]["path"], "/workspace/auth.rs");
+        assert!(
+            approvals[0].get("warnings").is_none(),
+            "the card does not wait for the check"
+        );
+        assert!(approvals[0].get("options").is_some());
+        let news = &approvals[1];
+        assert_eq!(
+            news["hitl_id"], approvals[0]["hitl_id"],
+            "merged by hitl_id"
+        );
+        assert_eq!(news["status"], "pending");
+        assert_eq!(
+            news["warnings"][0]["code"], "file_changed_since_preview",
+            "{news}"
+        );
+        assert_eq!(news["warnings"][0]["path"], "/workspace/auth.rs");
+        assert!(news.get("options").is_none(), "only what changed is sent");
+    }
+
+    /// The diff Claude Code's adapter sends for an `Edit` (`@zed-industries/claude-code-acp`
+    /// `tools.js`): ACP content `oldText: input.old_string, newText: input.new_string`, the
+    /// snippet, not the file; the raw input rides beside it.
+    fn claude_edit_as_the_adapter_sends_it() -> agent_client_protocol::schema::v1::ToolCall {
+        use agent_client_protocol::schema::v1::{
+            Diff, ToolCall, ToolCallContent, ToolCallStatus, ToolKind,
+        };
+        ToolCall::new("t_edit", "Edit `/workspace/auth.rs`")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Pending)
+            .content(vec![ToolCallContent::Diff(
+                Diff::new("/workspace/auth.rs", "find()?").old_text("find().unwrap()".to_owned()),
+            )])
+            .raw_input(serde_json::json!({
+                "file_path": "/workspace/auth.rs",
+                "old_string": "find().unwrap()",
+                "new_string": "find()?"
+            }))
+    }
+
+    #[test]
+    fn a_diff_the_adapter_sent_as_a_snippet_does_not_warn_that_the_file_changed() {
+        let question = serde_json::json!({"tool_call": {"toolCallId": "t_edit"}, "options": []});
+        let files = FakeFiles::workspace(
+            &[("/workspace/auth.rs", &[AUTH_RS])],
+            crate::coding::files::GitDiff::Unavailable,
+        );
+        let frames = run_with(
+            vec![
+                update(SessionUpdate::ToolCall(
+                    claude_edit_as_the_adapter_sends_it(),
+                )),
+                CodingTurnEvent::AwaitingApproval {
+                    hitl_id: Uuid::from_u128(1),
+                    question,
+                    expires_at: None,
+                },
+            ],
+            Some(files),
+        );
+        let warned: Vec<_> = approvals(&frames)
+            .into_iter()
+            .filter(|a| a.get("warnings").is_some())
+            .collect();
+        assert!(warned.is_empty(), "the file never changed: {warned:?}");
+    }
+
+    #[test]
+    fn a_claude_edit_as_the_adapter_sends_it_is_made_exact_from_the_workspace() {
+        let files = FakeFiles::workspace(
+            &[("/workspace/auth.rs", &[AUTH_RS])],
+            crate::coding::files::GitDiff::Unavailable,
+        );
+        let frames = run_with(
+            vec![update(SessionUpdate::ToolCall(
+                claude_edit_as_the_adapter_sends_it(),
+            ))],
+            Some(files),
+        );
+        let tools = tool_events(&frames);
+        assert_eq!(
+            tools[0]["args"]["files"][0]["exact"], false,
+            "it goes out as the snippet it is"
+        );
+        let exact = &tools[1]["args"]["files"][0];
+        assert_eq!(exact["exact"], true, "{exact}");
+        assert_eq!(exact["base_hash"], crate::coding::args::base_hash(AUTH_RS));
+        assert_eq!(exact["hunks"][0]["old_start"], 1);
     }
 
     #[test]
@@ -878,14 +1024,13 @@ mod tests {
             ],
             Some(files),
         );
-        let approval = frames
-            .iter()
-            .find_map(|f| match tagged(f) {
-                (Some("approval"), Some(data)) => Some(data.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert!(approval.get("warnings").is_none(), "{approval}");
+        let approvals = approvals(&frames);
+        assert_eq!(
+            approvals.len(),
+            1,
+            "nothing to add to the card: {approvals:?}"
+        );
+        assert!(approvals[0].get("warnings").is_none());
     }
 
     #[test]

@@ -54,8 +54,75 @@ impl FileDiff {
     }
 }
 
-/// An ACP diff: whole texts, so exact, with line numbers.
-pub(super) fn from_acp(d: &AcpDiff) -> FileDiff {
+/// Codex's old text for a file it deletes through `apply_patch`: a marker, not a line of the file.
+const DELETED_MARKER: &str = "[file deleted]";
+
+/// The files an agent's ACP diffs describe, none of them taken for a whole file. Adapters send
+/// what they have: Claude Code an `Edit`'s `old_string` and `new_string` and a `Write` as a new
+/// file (`oldText: null`) whether or not it exists, Codex one diff per hunk of an update, OpenCode
+/// an `edit`'s `oldString` and `newString`. So a diff with old text is a snippet, and one without a
+/// write whose base is unread: the line numbers, and whether the file existed, are what reading the
+/// file settles (`exact`), which is also where a hash of the file comes from. A diff that is in
+/// fact the whole file reads back as the same change.
+///
+/// Diffs of one path are one file with a hunk each (Codex's per-hunk updates). One that removes
+/// everything is a delete when the agent says so, by Codex's marker or by the call's `kind`.
+pub(super) fn from_acp_diffs(diffs: &[AcpDiff], call_kind: &str) -> Vec<FileDiff> {
+    let mut files: Vec<FileDiff> = Vec::new();
+    for diff in diffs {
+        match diff.old_text.as_deref() {
+            None => files.push(written(&diff.path, &diff.new_text)),
+            Some(old)
+                if diff.new_text.is_empty() && (old == DELETED_MARKER || call_kind == "delete") =>
+            {
+                files.push(deleted(&diff.path, old));
+            }
+            Some(old) => add_snippet(
+                &mut files,
+                &diff.path,
+                line_hunks(old, &diff.new_text, false),
+            ),
+        }
+    }
+    files
+}
+
+/// A file the agent removes, with the lines it says it removes (none, for Codex's marker).
+fn deleted(path: &str, old: &str) -> FileDiff {
+    let removed = if old == DELETED_MARKER {
+        Vec::new()
+    } else {
+        line_hunks(old, "", false)
+    };
+    FileDiff::new(FileOp::Delete, path)
+        .with_hunks(removed)
+        .inexact(ExactReason::BaseUnread)
+}
+
+/// `hunks` as a change to `path` of an unknown place: a new entry, or one more hunk of the snippet
+/// edit of that path already in `files`.
+fn add_snippet(files: &mut Vec<FileDiff>, path: &str, hunks: Vec<Hunk>) {
+    let same_path = files.iter_mut().find(|f| {
+        f.path == path && f.op == FileOp::Modify && f.exact_reason == Some(ExactReason::SnippetOnly)
+    });
+    match same_path {
+        Some(file) => {
+            file.hunks.extend(hunks);
+            file.count();
+        }
+        None => files.push(
+            FileDiff::new(FileOp::Modify, path)
+                .with_hunks(hunks)
+                .inexact(ExactReason::SnippetOnly),
+        ),
+    }
+}
+
+/// An ACP diff taken for what the ACP schema says it is: the whole file before and after, exact,
+/// with line numbers and the hash of the old text. No adapter Nasiko runs sends that; this is the
+/// shape the tests of what is built on a whole file (the caps, the masking) start from.
+#[cfg(test)]
+pub(super) fn whole_file(d: &AcpDiff) -> FileDiff {
     let old = d.old_text.as_deref();
     let op = if old.is_some() {
         FileOp::Modify
@@ -67,7 +134,6 @@ pub(super) fn from_acp(d: &AcpDiff) -> FileDiff {
         &d.new_text,
         true,
     ));
-    // The agent sent the text it changes, so its hash needs no read.
     file.base_hash = old.map(super::base_hash);
     if old.map_or(0, str::len) <= TEXT_CAP && d.new_text.len() <= TEXT_CAP {
         file.old_text = old.map(str::to_owned);

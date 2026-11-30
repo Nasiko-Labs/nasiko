@@ -11,8 +11,11 @@ use std::time::Duration;
 
 use crate::state::AppState;
 
+pub mod approval_guard;
 pub mod args;
 pub mod client_methods;
+#[cfg(test)]
+mod diff_surfaces_tests;
 pub mod entry;
 mod event_mask;
 pub mod events;
@@ -24,7 +27,10 @@ pub mod proxy;
 pub mod questions;
 pub mod revocation;
 pub mod sse;
+#[cfg(test)]
+mod stream_workspace_tests;
 pub mod turn;
+mod workspace_pool;
 
 /// How often the control plane re-reconciles coding-agent session rows against
 /// the containers that actually exist.

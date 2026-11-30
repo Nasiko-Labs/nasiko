@@ -26,8 +26,9 @@ use nasiko_hitl::{HitlError, HitlStatus, HitlStore, NewHitlRequest};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::approval_guard::ApprovalGuard;
 use super::args;
-use super::events::{ApprovalSettled, ApprovalStatus};
+use super::events::{ApprovalSettled, ApprovalStatus, ApprovalWarning};
 use super::modes::gate::{AskPerson, AskReason};
 use super::turn::CodingTurnEvent;
 
@@ -106,6 +107,8 @@ pub struct HitlPermissionDelegate {
     questions: Option<super::questions::TurnQuestions>,
     /// When the turn's own deadline ends a wait: shown on the approval card as its expiry.
     turn_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    /// What each card was shown with. A yes is held to it: see [`Self::approved`].
+    approvals: Option<Arc<ApprovalGuard>>,
 }
 
 impl HitlPermissionDelegate {
@@ -126,7 +129,14 @@ impl HitlPermissionDelegate {
             cancel: None,
             questions: None,
             turn_deadline: None,
+            approvals: None,
         }
+    }
+
+    /// Hold each yes to the files its diff was shown for, as `approvals` knows them.
+    pub fn with_approval_guard(mut self, approvals: Arc<ApprovalGuard>) -> Self {
+        self.approvals = Some(approvals);
+        self
     }
 
     /// Show `deadline`, the turn's end, as each approval's expiry.
@@ -213,6 +223,7 @@ impl HitlPermissionDelegate {
                 status: settled.status,
                 scope: settled.scope,
                 note: settled.note,
+                warnings: settled.warnings,
             }));
         }
         Ok(response)
@@ -231,10 +242,7 @@ impl HitlPermissionDelegate {
             let answer = row.as_ref().and_then(|r| r.human_response.as_ref());
             match row.as_ref().map(|r| r.status) {
                 Some(HitlStatus::Resolved) => {
-                    return Ok((
-                        approve(request),
-                        Settlement::answered(ApprovalStatus::Approved, answer),
-                    ));
+                    return Ok(self.approved(request, answer).await);
                 }
                 // Any other terminal status (rejected/expired/canceled) is a denial.
                 Some(HitlStatus::Rejected) => {
@@ -280,6 +288,53 @@ impl HitlPermissionDelegate {
     }
 }
 
+impl HitlPermissionDelegate {
+    /// A person said yes: see [`answer_yes`].
+    async fn approved(
+        &self,
+        request: &RequestPermissionRequest,
+        answer: Option<&serde_json::Value>,
+    ) -> (RequestPermissionResponse, Settlement) {
+        let (response, settlement) = answer_yes(self.approvals.as_deref(), request, answer).await;
+        if !settlement.warnings.is_empty() {
+            tracing::warn!(
+                agent_id = %self.agent_id, session_id = %self.session_id,
+                tool_id = %request.tool_call.tool_call_id.0,
+                "coding HITL: a file changed after its approval card was shown; the approval was not applied"
+            );
+        }
+        (response, settlement)
+    }
+}
+
+/// What the agent is answered, and what the approval reports, when a person said yes. The agent
+/// hears yes only if the files the diff was shown for still hold what they did: otherwise the
+/// answer is no, and the person is told why on the settled approval, because what they approved is
+/// no longer the change that would be made. A file that cannot be read does not count as changed
+/// (see [`ApprovalGuard`]); without a guard nothing is held to anything.
+async fn answer_yes(
+    approvals: Option<&ApprovalGuard>,
+    request: &RequestPermissionRequest,
+    answer: Option<&serde_json::Value>,
+) -> (RequestPermissionResponse, Settlement) {
+    let tool_id = request.tool_call.tool_call_id.0.to_string();
+    let changed = match approvals {
+        Some(approvals) => {
+            let changed = approvals.changed_since_shown(&tool_id).await;
+            approvals.forget(&tool_id);
+            changed
+        }
+        None => Vec::new(),
+    };
+    if changed.is_empty() {
+        return (
+            approve(request),
+            Settlement::answered(ApprovalStatus::Approved, answer),
+        );
+    }
+    (deny(request), Settlement::not_applied(&changed))
+}
+
 #[async_trait]
 impl PermissionDelegate for HitlPermissionDelegate {
     async fn decide(&self, request: &RequestPermissionRequest) -> RequestPermissionResponse {
@@ -318,6 +373,7 @@ struct Settlement {
     status: ApprovalStatus,
     scope: Option<String>,
     note: Option<String>,
+    warnings: Vec<ApprovalWarning>,
 }
 
 impl Settlement {
@@ -333,6 +389,7 @@ impl Settlement {
             status,
             scope: field("scope"),
             note: field("note"),
+            warnings: Vec::new(),
         }
     }
 
@@ -342,6 +399,19 @@ impl Settlement {
             status,
             scope: None,
             note: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// A yes that was not applied, because `changed` files differ from what the person was shown.
+    /// It reaches the agent as the reject it is, and the person as the reason.
+    fn not_applied(changed: &[String]) -> Self {
+        Self {
+            warnings: changed
+                .iter()
+                .map(|path| ApprovalWarning::approval_not_applied(path))
+                .collect(),
+            ..Self::ended(ApprovalStatus::Rejected)
         }
     }
 }
@@ -399,10 +469,13 @@ const TOOL_CALL_IDENTITY: [&str; 3] = ["toolCallId", "kind", "status"];
 
 /// The request's tool call as JSON with secrets masked (by field name and by value, in the input,
 /// the content's diffs and text, the output and `_meta`), and its title masked as a command line.
+/// A text longer than a diff's whole text rides is cut, after masking: the question is stored and
+/// streamed, and a large write would otherwise put the file in it three times over.
 fn masked_tool_call(request: &RequestPermissionRequest) -> serde_json::Value {
     let original = serde_json::to_value(&request.tool_call).unwrap_or(serde_json::Value::Null);
     let mut masked = original.clone();
     args::mask_json(&mut masked, &mut Vec::new());
+    args::cut_long_strings(&mut masked);
     if let (Some(masked), Some(original)) = (masked.as_object_mut(), original.as_object()) {
         for key in TOOL_CALL_IDENTITY {
             if let Some(value) = original.get(key) {
@@ -761,6 +834,166 @@ mod tests {
             command["action"]["command"],
             "curl -u admin:•••• https://x.test/api"
         );
+    }
+
+    /// A write of `bytes` of text, that the agent also gave as its raw input.
+    fn huge_write_request(bytes: usize) -> RequestPermissionRequest {
+        use nasiko_acp_client::sdk::schema::v1::{Diff, ToolCallContent, ToolKind};
+        let text = "w".repeat(bytes);
+        let mut fields = ToolCallUpdateFields::default();
+        fields.title = Some("Write /w/big.txt".to_owned());
+        fields.kind = Some(ToolKind::Edit);
+        fields.raw_input = Some(serde_json::json!({"file_path": "/w/big.txt", "content": text}));
+        fields.content = Some(vec![ToolCallContent::Diff(Diff::new("/w/big.txt", text))]);
+        RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields),
+            vec![opt("once", PermissionOptionKind::AllowOnce)],
+        )
+    }
+
+    #[test]
+    fn a_huge_write_does_not_make_a_huge_question() {
+        let question = permission_question(&huge_write_request(20 * 1024 * 1024), None);
+        let weight = serde_json::to_string(&question).unwrap().len();
+        assert!(weight < 400 * 1024, "{weight} bytes stored and streamed");
+        // What the card shows is the start of the text, with its marker.
+        let shown = question["action"]["newText"].as_str().unwrap();
+        assert!(shown.starts_with("www") && shown.ends_with('…'));
+        assert_eq!(question["tool_call"]["toolCallId"], "call_1");
+    }
+
+    #[test]
+    fn a_secret_across_the_questions_cut_is_masked_before_it() {
+        // `KEY=` names the secret; the long value, secret first, is masked whole, then cut.
+        let mut req = huge_write_request(10);
+        let text = format!("API_KEY={KEY}{}", "w".repeat(200 * 1024));
+        req.tool_call.fields.raw_input =
+            Some(serde_json::json!({"file_path": "/w/.env", "content": text}));
+        let question = permission_question(&req, None);
+        let sent = serde_json::to_string(&question).unwrap();
+        assert!(!sent.contains("AbCdEf"), "no part of the key");
+    }
+
+    mod held_to_the_card {
+        use super::*;
+        use crate::coding::approval_guard::changing_files::Files;
+        use crate::coding::args::FileRead;
+
+        fn edit_request() -> RequestPermissionRequest {
+            request(
+                Some("Edit a.rs"),
+                vec![
+                    opt("once", PermissionOptionKind::AllowOnce),
+                    opt("no", PermissionOptionKind::RejectOnce),
+                ],
+            )
+        }
+
+        fn chosen(response: RequestPermissionResponse) -> String {
+            match response.outcome {
+                RequestPermissionOutcome::Selected(sel) => sel.option_id.to_string(),
+                other => panic!("expected an option, got {other:?}"),
+            }
+        }
+
+        /// A guard that remembers `a.rs` holding `one` for the request's call (`call_1`).
+        fn guard_over(files: &Arc<Files>) -> Arc<ApprovalGuard> {
+            files.set("a.rs", FileRead::Text("one".into()));
+            let guard = ApprovalGuard::new();
+            guard.bind(files.clone());
+            let seen = std::collections::HashMap::from([(
+                "a.rs".to_owned(),
+                FileRead::Text("one".into()),
+            )]);
+            guard.shown_with("call_1", &seen);
+            guard
+        }
+
+        #[tokio::test]
+        async fn an_unchanged_file_lets_the_yes_through() {
+            let files = Arc::new(Files::default());
+            let guard = guard_over(&files);
+            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            assert_eq!(chosen(response), "once");
+            assert_eq!(settlement.status, ApprovalStatus::Approved);
+            assert!(settlement.warnings.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_file_that_changed_since_the_card_makes_the_yes_a_no_and_says_which() {
+            let files = Arc::new(Files::default());
+            let guard = guard_over(&files);
+            files.set("a.rs", FileRead::Text("two".into()));
+            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            assert_eq!(chosen(response), "no", "the agent is told no");
+            assert_eq!(settlement.status, ApprovalStatus::Rejected);
+            assert_eq!(settlement.warnings.len(), 1);
+            assert_eq!(settlement.warnings[0].code, "approval_not_applied");
+            assert_eq!(settlement.warnings[0].path.as_deref(), Some("a.rs"));
+            assert_eq!(settlement.scope, None);
+        }
+
+        #[tokio::test]
+        async fn a_file_that_is_gone_makes_the_yes_a_no() {
+            let files = Arc::new(Files::default());
+            let guard = guard_over(&files);
+            files.set("a.rs", FileRead::Missing);
+            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            assert_eq!(chosen(response), "no");
+            assert_eq!(settlement.status, ApprovalStatus::Rejected);
+        }
+
+        #[tokio::test]
+        async fn a_file_that_cannot_be_read_does_not_stop_the_yes() {
+            let files = Arc::new(Files::default());
+            let guard = guard_over(&files);
+            files.set("a.rs", FileRead::Unreadable);
+            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            assert_eq!(
+                chosen(response),
+                "once",
+                "fails open: the person's answer stands"
+            );
+            assert_eq!(settlement.status, ApprovalStatus::Approved);
+        }
+
+        #[tokio::test]
+        async fn with_no_guard_the_yes_goes_through_as_it_always_did() {
+            let answer = serde_json::json!({"scope": "once", "note": "ok"});
+            let (response, settlement) = answer_yes(None, &edit_request(), Some(&answer)).await;
+            assert_eq!(chosen(response), "once");
+            assert_eq!(settlement.scope.as_deref(), Some("once"));
+        }
+
+        #[tokio::test]
+        async fn a_refused_yes_reports_as_a_rejection_the_stream_can_show() {
+            let files = Arc::new(Files::default());
+            let guard = guard_over(&files);
+            files.set("a.rs", FileRead::Text("two".into()));
+            let (_, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            let settled = ApprovalSettled {
+                hitl_id: Uuid::from_u128(5),
+                tool_id: "call_1".into(),
+                status: settlement.status,
+                scope: settlement.scope,
+                note: settlement.note,
+                warnings: settlement.warnings,
+            };
+            let mut stream =
+                crate::coding::events::EventStream::new("s".into(), "t".into(), "a".into());
+            let events = stream.approval_settled(settled);
+            let approval = serde_json::to_value(&events[0]).unwrap();
+            assert_eq!(approval["status"], "rejected");
+            assert_eq!(approval["chosen"], "reject");
+            assert_eq!(approval["warnings"][0]["code"], "approval_not_applied");
+            assert!(
+                approval["warnings"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not applied")
+            );
+        }
     }
 
     #[test]

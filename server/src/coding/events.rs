@@ -20,11 +20,16 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::args::{self, AcpDiff, ArgsView, CallInput, FileDiff, FileRead, Risk};
-use super::files::GitDiff;
+use super::args::{self, AcpDiff, ArgsView, CallInput, DiffView, FileDiff, FileRead, Risk};
+use super::files::{GIT_DIFF_PATH_LIMIT, GitDiff};
 
 /// The contract's version. A client that sees a newer major version knows it may miss fields.
 pub const SCHEMA_VERSION: &str = "1.0";
+
+/// What the stream says when the list of changed files may not hold every changed file: git was
+/// asked about more paths than it answers for, or its output was cut.
+const CHANGES_MAY_BE_INCOMPLETE: &str = "The list of changed files may be incomplete: this call touched more files than \
+     can be listed, or the diff was cut at the sandbox's size limit. Fetch the whole list from the session's diff route.";
 
 /// The approval scopes Nasiko offers: this call only. Every answer reaches the agent as one
 /// allow-once, so there is no standing scope for a client to pick.
@@ -387,17 +392,34 @@ pub struct ApprovalWarning {
 }
 
 impl ApprovalWarning {
-    /// `path` no longer holds what the call's diff was made from.
+    /// `path` no longer holds what the call's diff was made from. On the pending card.
     pub fn changed_since_preview(path: &str) -> Self {
-        let name = path.rsplit('/').next().unwrap_or(path);
         Self {
             code: "file_changed_since_preview",
             message: format!(
-                "{name} changed after this diff was made. Check the file before approving."
+                "{} changed after this diff was made. Check the file before approving.",
+                file_name(path)
             ),
             path: Some(path.to_owned()),
         }
     }
+
+    /// `path` changed after the card was shown, so the approval was not applied. On the settled
+    /// approval, which was answered no.
+    pub fn approval_not_applied(path: &str) -> Self {
+        Self {
+            code: "approval_not_applied",
+            message: format!(
+                "{} changed after this diff was shown, so your approval was not applied and the agent was told no. Ask it to make the change again to see the new diff.",
+                file_name(path)
+            ),
+            path: Some(path.to_owned()),
+        }
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// What changed in the "Changes" panel: `files` replace the entries with the same `path` (or are
@@ -415,6 +437,13 @@ pub struct ChangesEvent {
 pub enum FileWork {
     /// Read these files to make the call's diff exact ([`EventStream::upgraded`]).
     Read { tool_id: String, paths: Vec<String> },
+    /// Read these files, the ones an approval's diff is about, now that its card is shown
+    /// ([`EventStream::approval_checked`]).
+    Check {
+        tool_id: String,
+        hitl_id: Uuid,
+        paths: Vec<String>,
+    },
     /// Take git's diff of these paths against `HEAD`: an edit finished
     /// ([`EventStream::git_diffed`]).
     GitDiff { tool_id: String, paths: Vec<String> },
@@ -461,6 +490,8 @@ pub struct ApprovalSettled {
     pub status: ApprovalStatus,
     pub scope: Option<String>,
     pub note: Option<String>,
+    /// Why an approval the person gave was not applied: the files that changed under it.
+    pub warnings: Vec<ApprovalWarning>,
 }
 
 /// What is known of a tool call so far, to tell what a later update changed.
@@ -506,6 +537,8 @@ pub struct EventStream {
     terminals: HashMap<String, KnownTerminal>,
     /// Tool ids in the order they first appeared, newest last.
     order: Vec<String>,
+    /// Approvals that have ended: a late check of their files has nothing left to warn.
+    settled: std::collections::HashSet<Uuid>,
 }
 
 /// A terminal as far as the stream knows it.
@@ -528,6 +561,7 @@ impl EventStream {
             changes: std::collections::BTreeMap::new(),
             terminals: HashMap::new(),
             order: Vec::new(),
+            settled: std::collections::HashSet::new(),
         }
     }
 
@@ -633,6 +667,14 @@ impl EventStream {
         self.event(EventBody::Plan { entries })
     }
 
+    /// A fact about the turn itself, not about one call.
+    pub fn warning(&mut self, code: &str, message: &str) -> Event {
+        self.event(EventBody::Warning {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        })
+    }
+
     pub fn error(&mut self, code: &str, message: &str, retryable: bool) -> Event {
         self.event(EventBody::Error {
             code: code.to_owned(),
@@ -677,13 +719,14 @@ impl EventStream {
         (tool != ToolEvent::default_for(&tool.tool_id)).then(|| self.tool_event(tool))
     }
 
-    /// A tool call now waits on a human: its new status, then the approval that points at it.
+    /// A tool call now waits on a human: its new status, then the approval that points at it. The
+    /// card does not wait on the workspace: the files its diff names are read afterwards
+    /// ([`FileWork::Check`]), and [`Self::approval_checked`] reports what changed.
     pub fn approval_pending(
         &mut self,
         hitl_id: Uuid,
         question: &serde_json::Value,
         expires_at: Option<DateTime<Utc>>,
-        warnings: Vec<ApprovalWarning>,
     ) -> Vec<Event> {
         let tool_id = approval_tool_id(question).to_owned();
         let mut events = Vec::with_capacity(2);
@@ -694,6 +737,14 @@ impl EventStream {
             .get("options")
             .and_then(|o| o.as_array())
             .map(|options| options.iter().filter_map(approval_option).collect());
+        let paths = self.diff_files(&tool_id);
+        if !paths.is_empty() {
+            self.work.push(FileWork::Check {
+                tool_id: tool_id.clone(),
+                hitl_id,
+                paths,
+            });
+        }
         events.push(self.event(EventBody::Approval(ApprovalEvent {
             hitl_id,
             tool_id,
@@ -701,10 +752,34 @@ impl EventStream {
             options,
             scopes: Some(APPROVAL_SCOPES.to_vec()),
             expires_at,
-            warnings: (!warnings.is_empty()).then_some(warnings),
             ..ApprovalEvent::default()
         })));
         events
+    }
+
+    /// The files of a [`FileWork::Check`] were read: a pending approval that carries only what is
+    /// new about it, the `warnings`, for a client to merge by `hitl_id`. `None` when no file
+    /// changed since the diff was made.
+    pub fn approval_checked(
+        &mut self,
+        hitl_id: Uuid,
+        tool_id: &str,
+        changed: &[String],
+    ) -> Option<Event> {
+        if changed.is_empty() || self.settled.contains(&hitl_id) {
+            return None;
+        }
+        let warnings = changed
+            .iter()
+            .map(|path| ApprovalWarning::changed_since_preview(path))
+            .collect();
+        Some(self.event(EventBody::Approval(ApprovalEvent {
+            hitl_id,
+            tool_id: tool_id.to_owned(),
+            status: ApprovalStatus::Pending,
+            warnings: Some(warnings),
+            ..ApprovalEvent::default()
+        })))
     }
 
     /// A pending approval ended: the approval's outcome, then the call's new status. An
@@ -718,6 +793,7 @@ impl EventStream {
             ApprovalStatus::Pending => return Vec::new(),
         };
         let approved = settled.status == ApprovalStatus::Approved;
+        self.settled.insert(settled.hitl_id);
         let approval = self.event(EventBody::Approval(ApprovalEvent {
             hitl_id: settled.hitl_id,
             tool_id: settled.tool_id.clone(),
@@ -725,6 +801,7 @@ impl EventStream {
             chosen,
             scope: settled.scope.filter(|_| approved),
             note: settled.note.filter(|n| !approved && !n.trim().is_empty()),
+            warnings: (!settled.warnings.is_empty()).then_some(settled.warnings),
             ..ApprovalEvent::default()
         }));
         let mut events = vec![approval];
@@ -739,16 +816,19 @@ impl EventStream {
         std::mem::take(&mut self.work)
     }
 
-    /// The files a call's diff was made from, and their content's hash at the preview: what an
-    /// approval checks the workspace against.
-    pub fn preview_hashes(&self, tool_id: &str) -> Vec<(String, String)> {
+    /// The files a call's diff changes (where each is now, a move's old path), each once: what an
+    /// approval's card is checked against the workspace for.
+    fn diff_files(&self, tool_id: &str) -> Vec<String> {
         let Some(ArgsView::Diff(view)) = self.tools.get(tool_id).and_then(|r| r.sent_args.as_ref())
         else {
             return Vec::new();
         };
+        let mut seen = std::collections::HashSet::new();
         view.files
             .iter()
-            .filter_map(|f| Some((f.base_path().to_owned(), f.base_hash.clone()?)))
+            .map(|f| f.base_path())
+            .filter(|path| !path.is_empty() && seen.insert(*path))
+            .map(str::to_owned)
             .collect()
     }
 
@@ -773,7 +853,12 @@ impl EventStream {
         let mut tool = ToolEvent::default_for(tool_id);
         tool.risk = Some(risk.clone());
         record.sent_risk = Some(risk);
-        tool.args = Some(view.clone());
+        let finished = record.status == Some(ToolStatus::Completed);
+        let link = finished.then_some(args::DiffLink {
+            session_id: &self.session_id,
+            tool_id,
+        });
+        tool.args = Some(shown_args(&view, link));
         record.sent_args = Some(view);
         Some(self.tool_event(tool))
     }
@@ -792,20 +877,45 @@ impl EventStream {
             }
             GitDiff::NoRepo | GitDiff::Unavailable => None,
         };
+        // Git's answer says what it was asked about only if it was asked about every path and its
+        // output was not cut: otherwise a path it does not show is unknown, not unchanged.
+        let complete = paths.len() <= GIT_DIFF_PATH_LIMIT
+            && matches!(
+                &diff,
+                GitDiff::Patch {
+                    truncated: false,
+                    ..
+                }
+            );
         let mut out = Vec::new();
         if let Some(files) = &files
-            && let Some(changes) = self.update_changes(paths, files)
+            && let Some(mut changes) = self.update_changes(paths, files, complete)
         {
+            let link = args::DiffLink {
+                session_id: &self.session_id,
+                tool_id,
+            };
+            changes.files = args::bounded(&changes.files, Some(link));
             out.push(self.event(EventBody::Changes(changes)));
         }
+        let answered = files.is_some();
         out.extend(self.git_block(tool_id, files, &diff));
+        if answered && !complete {
+            out.push(self.warning("changes_incomplete", CHANGES_MAY_BE_INCOMPLETE));
+        }
         out
     }
 
     /// Fold git's `files` for `paths` into the panel: each replaces its entry, a moved file's old
-    /// entry goes, and a path git no longer shows (reverted, or created then deleted) leaves.
-    /// `None` when the panel didn't change.
-    fn update_changes(&mut self, paths: &[String], files: &[FileDiff]) -> Option<ChangesEvent> {
+    /// entry goes, and, when git's answer was `complete`, a path it no longer shows (reverted, or
+    /// created then deleted) leaves. An answer that was not complete says nothing of a path it did
+    /// not show, so none leaves. `None` when the panel didn't change.
+    fn update_changes(
+        &mut self,
+        paths: &[String],
+        files: &[FileDiff],
+        complete: bool,
+    ) -> Option<ChangesEvent> {
         let mut changed = Vec::new();
         let mut removed = Vec::new();
         let mut forget = |changes: &mut std::collections::BTreeMap<String, FileDiff>,
@@ -829,7 +939,7 @@ impl EventStream {
                 changed.push(file.clone());
             }
         }
-        for path in paths {
+        for path in paths.iter().filter(|_| complete) {
             let shown = files.iter().any(|f| {
                 same_path(&f.path, path)
                     || f.old_path.as_deref().is_some_and(|o| same_path(o, path))
@@ -867,7 +977,13 @@ impl EventStream {
                 if files.is_empty() || shown {
                     return None;
                 }
-                Block::Diff { files }
+                let link = args::DiffLink {
+                    session_id: &self.session_id,
+                    tool_id,
+                };
+                Block::Diff {
+                    files: args::bounded(&files, Some(link)),
+                }
             }
             (None, GitDiff::NoRepo) if record.sent_blocks.is_empty() => Block::Raw {
                 output: None,
@@ -911,6 +1027,7 @@ impl EventStream {
     fn apply(&mut self, tool_id: String, fields: ToolFields<'_>) -> ToolEvent {
         let now = Utc::now();
         let agent = self.agent.clone();
+        let session_id = self.session_id.clone();
         let mut queued = Vec::new();
         if !self.tools.contains_key(&tool_id) {
             self.order.push(tool_id.clone());
@@ -1000,7 +1117,14 @@ impl EventStream {
                             });
                         }
                     }
-                    tool.args = Some(view.clone());
+                    // Only a call that has finished is in the workspace to fetch whole.
+                    let finished = fields.status == Some(ToolStatus::Completed)
+                        || record.status == Some(ToolStatus::Completed);
+                    let link = finished.then_some(args::DiffLink {
+                        session_id: &session_id,
+                        tool_id: &tool_id,
+                    });
+                    tool.args = Some(shown_args(&view, link));
                     record.sent_args = Some(view);
                 }
                 if view_changed || record.sent_risk.as_ref() != Some(&risk) {
@@ -1048,6 +1172,7 @@ impl EventStream {
             _ => None,
         };
         let mut authorization = None;
+        let applied_kind = record.acp_kind.clone().unwrap_or_default();
         let mut new_blocks: Vec<Block> = fields
             .content
             .into_iter()
@@ -1072,8 +1197,15 @@ impl EventStream {
                 }
                 other => other,
             })
-            .chain((!applied.is_empty()).then(|| Block::Diff {
-                files: applied.iter().map(args::acp_file).collect(),
+            .chain((!applied.is_empty()).then(|| {
+                let files: Vec<FileDiff> = args::acp_files(&applied, &applied_kind);
+                let link = args::DiffLink {
+                    session_id: &session_id,
+                    tool_id: &tool_id,
+                };
+                Block::Diff {
+                    files: args::bounded(&files, Some(link)),
+                }
             }))
             .filter(|b| !record.sent_blocks.contains(b))
             .collect();
@@ -1108,6 +1240,19 @@ impl EventStream {
         }
         self.work.extend(queued);
         tool
+    }
+}
+
+/// `view` as a client receives it: a diff is cut to the caps (`link` says where its whole is,
+/// when the workspace holds it). The stream's own copy stays whole.
+fn shown_args(view: &ArgsView, link: Option<args::DiffLink<'_>>) -> ArgsView {
+    match view {
+        ArgsView::Diff(diff) => ArgsView::Diff(DiffView {
+            diff_source: diff.diff_source,
+            files: args::bounded(&diff.files, link),
+            redacted: diff.redacted.clone(),
+        }),
+        other => other.clone(),
     }
 }
 
@@ -1609,7 +1754,13 @@ mod tests {
             &s.tool_update(&update("t1", |f| f.content = Some(vec![applied])))
                 .unwrap(),
         );
-        assert_eq!(changed["blocks"][0]["files"][0]["new_text"], "newer");
+        let applied: Vec<(&str, &str)> = changed["blocks"][0]["files"][0]["hunks"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["t"].as_str().unwrap(), l["s"].as_str().unwrap()))
+            .collect();
+        assert_eq!(applied, [("del", "old"), ("add", "newer")]);
     }
 
     #[test]
@@ -1658,7 +1809,7 @@ mod tests {
         let mut s = stream();
         s.tool_call(&ToolCall::new("t1", "Edit auth.rs"));
         let hitl = Uuid::from_u128(7);
-        let events = s.approval_pending(hitl, &question(), None, Vec::new());
+        let events = s.approval_pending(hitl, &question(), None);
         assert_eq!(events.len(), 2);
         let tool = json(&events[0]);
         assert_eq!(tool["event"], "tool");
@@ -1678,17 +1829,367 @@ mod tests {
         assert_eq!(kinds, ["allow_once", "reject_once"]);
     }
 
+    const VERIFY_RS: &str = "fn verify() {\n    let claims = decode()?;\n    let user = find().unwrap();\n    Ok(user)\n}\n";
+
+    /// The one file read the stream asks for after a call, answered as `read` says: the event that
+    /// carries the diff made exact from it.
+    fn made_exact(s: &mut EventStream, tool_id: &str, read: FileRead) -> serde_json::Value {
+        let paths = s
+            .take_work()
+            .into_iter()
+            .find_map(|w| match w {
+                FileWork::Read { paths, .. } => Some(paths),
+                _ => None,
+            })
+            .expect("the stream asks to read the file to make the diff exact");
+        let reads = paths.into_iter().map(|p| (p, read.clone())).collect();
+        json(
+            &s.upgraded(tool_id, &reads)
+                .expect("the read changed the diff"),
+        )
+    }
+
+    fn edit_with(diffs: Vec<(&str, Option<&str>, &str)>, kind: ToolKind) -> ToolCall {
+        ToolCall::new("t1", "Edit")
+            .kind(kind)
+            .status(ToolCallStatus::Pending)
+            .content(
+                diffs
+                    .into_iter()
+                    .map(|(path, old, new)| {
+                        let diff = Diff::new(path, new);
+                        ToolCallContent::Diff(match old {
+                            Some(old) => diff.old_text(old.to_owned()),
+                            None => diff,
+                        })
+                    })
+                    .collect(),
+            )
+    }
+
+    #[test]
+    fn a_claude_edit_goes_out_as_a_snippet_and_is_made_exact_from_the_file() {
+        let mut s = stream();
+        let first = json(&s.tool_call(&edit_with(
+            vec![("/w/auth.rs", Some("find().unwrap()"), "find()?")],
+            ToolKind::Edit,
+        )));
+        let sent = &first["args"]["files"][0];
+        assert_eq!(sent["exact"], false, "{sent}");
+        assert!(sent.get("base_hash").is_none());
+
+        let exact = made_exact(&mut s, "t1", FileRead::Text(VERIFY_RS.to_owned()));
+        let file = &exact["args"]["files"][0];
+        assert_eq!(file["exact"], true, "{file}");
+        assert_eq!(file["exact_upgraded_from"], "snippet");
+        assert_eq!(
+            file["base_hash"],
+            args::base_hash(VERIFY_RS),
+            "the file's hash, not the snippet's"
+        );
+        assert_eq!(file["hunks"][0]["old_start"], 1);
+        let lines: Vec<(&str, &str)> = file["hunks"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["t"] != "ctx")
+            .map(|l| (l["t"].as_str().unwrap(), l["s"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("del", "    let user = find().unwrap();"),
+                ("add", "    let user = find()?;")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_claude_write_over_a_file_that_exists_is_a_modify_and_over_one_that_does_not_an_add() {
+        let write = || edit_with(vec![("/w/a.rs", None, "fn main() {}\n")], ToolKind::Edit);
+
+        let mut s = stream();
+        s.tool_call(&write());
+        let over = made_exact(&mut s, "t1", FileRead::Text(VERIFY_RS.to_owned()));
+        let file = &over["args"]["files"][0];
+        assert_eq!(file["op"], "modify", "{file}");
+        assert_eq!(file["exact"], true);
+        assert_eq!(file["exact_upgraded_from"], "write");
+        assert_eq!(file["base_hash"], args::base_hash(VERIFY_RS));
+
+        let mut s = stream();
+        s.tool_call(&write());
+        let new = made_exact(&mut s, "t1", FileRead::Missing);
+        let file = &new["args"]["files"][0];
+        assert_eq!(file["op"], "add");
+        assert_eq!(file["exact"], true);
+        assert!(file.get("base_hash").is_none(), "a new file has no base");
+    }
+
+    #[test]
+    fn a_diff_that_really_is_the_whole_file_reads_back_the_same_change_with_the_files_hash() {
+        // OpenCode's permission-time diff: the file as read, and the file with the patch applied.
+        let new = VERIFY_RS.replace("find().unwrap()", "find()?");
+        let mut s = stream();
+        s.tool_call(&edit_with(
+            vec![("/w/a.rs", Some(VERIFY_RS), new.as_str())],
+            ToolKind::Edit,
+        ));
+        let exact = made_exact(&mut s, "t1", FileRead::Text(VERIFY_RS.to_owned()));
+        let file = &exact["args"]["files"][0];
+        assert_eq!(file["exact"], true);
+        assert_eq!(
+            (file["added"].as_u64(), file["removed"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(file["base_hash"], args::base_hash(VERIFY_RS));
+    }
+
+    #[test]
+    fn codex_hunks_of_one_update_are_made_exact_together() {
+        let file: String = (1..=30).map(|i| format!("line-{i:02}\n")).collect();
+        let mut s = stream();
+        s.tool_call(&edit_with(
+            vec![
+                ("/w/a.rs", Some("line-02"), "LINE-02"),
+                ("/w/a.rs", Some("line-15"), "LINE-15"),
+                ("/w/a.rs", Some("line-28"), "LINE-28"),
+            ],
+            ToolKind::Edit,
+        ));
+        let exact = made_exact(&mut s, "t1", FileRead::Text(file.clone()));
+        let files = exact["args"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{exact}");
+        assert_eq!(files[0]["exact"], true);
+        assert_eq!(
+            files[0]["hunks"].as_array().unwrap().len(),
+            3,
+            "three distant changes"
+        );
+        assert_eq!(
+            (files[0]["added"].as_u64(), files[0]["removed"].as_u64()),
+            (Some(3), Some(3))
+        );
+        assert_eq!(files[0]["base_hash"], args::base_hash(&file));
+    }
+
+    #[test]
+    fn a_codex_delete_is_made_exact_and_shows_what_it_removed() {
+        let mut s = stream();
+        s.tool_call(&edit_with(
+            vec![("/w/old.rs", Some("[file deleted]"), "")],
+            ToolKind::Delete,
+        ));
+        let exact = made_exact(&mut s, "t1", FileRead::Text("a\nb\n".to_owned()));
+        let file = &exact["args"]["files"][0];
+        assert_eq!(file["op"], "delete");
+        assert_eq!(file["exact"], true, "{file}");
+        assert_eq!(
+            (file["added"].as_u64(), file["removed"].as_u64()),
+            (Some(0), Some(2))
+        );
+    }
+
+    /// A stream whose "Changes" panel already lists `a.rs` and `b.rs`.
+    fn panel_with_a_and_b() -> EventStream {
+        let mut s = stream();
+        let both = format!(
+            "{}{}",
+            patch("a.rs", &["a"], &["a1"]),
+            patch("b.rs", &["b"], &["b1"])
+        );
+        s.git_diffed(
+            "t0",
+            &["a.rs".to_owned(), "b.rs".to_owned()],
+            GitDiff::Patch {
+                patch: both,
+                truncated: false,
+            },
+        );
+        s
+    }
+
+    /// The paths a stream's events say no longer differ from `HEAD`.
+    fn removed(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .map(json)
+            .filter(|e| e["event"] == "changes")
+            .flat_map(|e| e["removed"].as_array().cloned().unwrap_or_default())
+            .filter_map(|p| p.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn incomplete_warnings(events: &[Event]) -> usize {
+        events
+            .iter()
+            .map(json)
+            .filter(|e| e["event"] == "warning" && e["code"] == "changes_incomplete")
+            .count()
+    }
+
+    #[test]
+    fn a_complete_answer_still_removes_a_file_that_no_longer_differs() {
+        let mut s = panel_with_a_and_b();
+        let events = s.git_diffed(
+            "t1",
+            &["a.rs".to_owned()],
+            GitDiff::Patch {
+                patch: String::new(),
+                truncated: false,
+            },
+        );
+        assert_eq!(
+            removed(&events),
+            ["a.rs"],
+            "reverted: git says nothing differs"
+        );
+        assert_eq!(incomplete_warnings(&events), 0);
+    }
+
+    #[test]
+    fn an_answer_that_was_cut_does_not_say_a_file_it_never_showed_no_longer_differs() {
+        let mut s = panel_with_a_and_b();
+        let asked: Vec<String> = ["a.rs", "b.rs", "c.rs"].map(str::to_owned).to_vec();
+        // Git's output stopped after a.rs: b.rs and c.rs are unknown, not unchanged.
+        let events = s.git_diffed(
+            "t1",
+            &asked,
+            GitDiff::Patch {
+                patch: patch("a.rs", &["a"], &["a2"]),
+                truncated: true,
+            },
+        );
+        assert_eq!(removed(&events), Vec::<String>::new(), "{events:?}");
+        assert_eq!(
+            incomplete_warnings(&events),
+            1,
+            "and the panel says it may be incomplete"
+        );
+        let changed = events
+            .iter()
+            .map(json)
+            .find(|e| e["event"] == "changes")
+            .unwrap();
+        assert_eq!(
+            changed["files"][0]["path"], "a.rs",
+            "what git did show is still applied"
+        );
+    }
+
+    #[test]
+    fn paths_past_what_git_is_asked_about_are_not_forgotten() {
+        let mut s = panel_with_a_and_b();
+        let mut asked: Vec<String> = (0..crate::coding::files::GIT_DIFF_PATH_LIMIT)
+            .map(|i| format!("n{i}.rs"))
+            .collect();
+        asked.push("b.rs".to_owned());
+        // A complete answer for the paths it was asked about, which did not include b.rs.
+        let events = s.git_diffed(
+            "t1",
+            &asked,
+            GitDiff::Patch {
+                patch: String::new(),
+                truncated: false,
+            },
+        );
+        assert!(!removed(&events).contains(&"b.rs".to_owned()), "{events:?}");
+        assert_eq!(incomplete_warnings(&events), 1);
+    }
+
+    #[test]
+    fn an_answer_for_exactly_the_limit_is_complete() {
+        let mut s = panel_with_a_and_b();
+        let asked: Vec<String> = (0..crate::coding::files::GIT_DIFF_PATH_LIMIT)
+            .map(|i| format!("n{i}.rs"))
+            .collect();
+        let events = s.git_diffed(
+            "t1",
+            &asked,
+            GitDiff::Patch {
+                patch: String::new(),
+                truncated: false,
+            },
+        );
+        assert_eq!(incomplete_warnings(&events), 0);
+    }
+
+    #[test]
+    fn a_check_that_finishes_after_the_approval_ended_has_nothing_to_add() {
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "Edit auth.rs"));
+        let hitl = Uuid::from_u128(7);
+        s.approval_pending(hitl, &question(), None);
+        let changed = ["/w/auth.rs".to_owned()];
+        let news = json(
+            &s.approval_checked(hitl, "t1", &changed)
+                .expect("while pending"),
+        );
+        assert_eq!(news["status"], "pending");
+        assert_eq!(news["warnings"][0]["code"], "file_changed_since_preview");
+        assert!(news.get("options").is_none(), "only what is new");
+
+        s.approval_settled(ApprovalSettled {
+            hitl_id: hitl,
+            tool_id: "t1".into(),
+            status: ApprovalStatus::Approved,
+            scope: Some("once".into()),
+            note: None,
+            warnings: Vec::new(),
+        });
+        assert!(s.approval_checked(hitl, "t1", &changed).is_none());
+        assert!(
+            s.approval_checked(hitl, "t1", &[]).is_none(),
+            "nothing changed, nothing sent"
+        );
+    }
+
+    #[test]
+    fn a_card_asks_for_a_check_of_the_files_its_diff_names_and_a_call_without_a_diff_does_not() {
+        let mut s = stream();
+        s.tool_call(
+            &ToolCall::new("t1", "Edit a.rs")
+                .kind(ToolKind::Edit)
+                .content(vec![
+                    ToolCallContent::Diff(Diff::new("/w/a.rs", "new").old_text("old".to_owned())),
+                    ToolCallContent::Diff(Diff::new("/w/b.rs", "new")),
+                ]),
+        );
+        s.approval_pending(Uuid::from_u128(1), &question(), None);
+        let work = s.take_work();
+        let checks: Vec<_> = work
+            .iter()
+            .filter_map(|w| match w {
+                FileWork::Check { tool_id, paths, .. } => Some((tool_id.as_str(), paths.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [("t1", vec!["/w/a.rs".to_owned(), "/w/b.rs".to_owned()])]
+        );
+
+        let mut s = stream();
+        s.tool_call(&ToolCall::new("t1", "run tests").kind(ToolKind::Execute));
+        s.approval_pending(Uuid::from_u128(2), &question(), None);
+        assert!(
+            s.take_work().is_empty(),
+            "a command has no files to hold an answer to"
+        );
+    }
+
     #[test]
     fn a_settled_approval_reports_the_choice_then_the_tool_status() {
         let mut s = stream();
         s.tool_call(&ToolCall::new("t1", "Edit auth.rs"));
-        s.approval_pending(Uuid::from_u128(7), &question(), None, Vec::new());
+        s.approval_pending(Uuid::from_u128(7), &question(), None);
         let events = s.approval_settled(ApprovalSettled {
             hitl_id: Uuid::from_u128(7),
             tool_id: "t1".into(),
             status: ApprovalStatus::Rejected,
             scope: None,
             note: Some("Use a typed error.".into()),
+            warnings: Vec::new(),
         });
         let approval = json(&events[0]);
         assert_eq!(approval["status"], "rejected");
@@ -1707,13 +2208,14 @@ mod tests {
     fn an_approved_call_keeps_its_scope_and_runs_later() {
         let mut s = stream();
         s.tool_call(&ToolCall::new("t1", "x").status(ToolCallStatus::Pending));
-        s.approval_pending(Uuid::from_u128(7), &question(), None, Vec::new());
+        s.approval_pending(Uuid::from_u128(7), &question(), None);
         let events = s.approval_settled(ApprovalSettled {
             hitl_id: Uuid::from_u128(7),
             tool_id: "t1".into(),
             status: ApprovalStatus::Approved,
             scope: Some("once".into()),
             note: Some("ignored on approve".into()),
+            warnings: Vec::new(),
         });
         let approval = json(&events[0]);
         assert_eq!(approval["chosen"], "allow");
@@ -1925,7 +2427,7 @@ mod tests {
             .iter()
             .find_map(|w| match w {
                 FileWork::GitDiff { paths, .. } => Some(paths.clone()),
-                FileWork::Read { .. } => None,
+                FileWork::Read { .. } | FileWork::Check { .. } => None,
             })
             .expect("git is asked after every edit");
         let events: Vec<_> = s
@@ -2233,44 +2735,58 @@ mod tests {
     fn a_diff_of_an_env_file_is_masked_with_counts_and_hash_unchanged() {
         let old = "HOST=h\n";
         let new = format!("HOST=h\nAPI_KEY={SECRET}\nDB_PASSWORD=hunter2\n");
+        let masked_lines = |file: &serde_json::Value| -> Vec<String> {
+            file["hunks"][0]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["s"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // A `Write` of the whole file, as the adapter sends it.
         let mut s = stream();
-        let proposed =
-            ToolCallContent::Diff(Diff::new("/w/.env", new.clone()).old_text(old.to_owned()));
+        let proposed = ToolCallContent::Diff(Diff::new("/w/.env", new.clone()));
         let e = json(&s.tool_call(&ToolCall::new("t1", "edit").content(vec![proposed])));
 
         let file = &e["args"]["files"][0];
-        let lines: Vec<&str> = file["hunks"][0]["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| l["s"].as_str().unwrap())
-            .collect();
-        assert_eq!(lines, ["HOST=h", "API_KEY=••••", "DB_PASSWORD=••••"]);
+        assert_eq!(
+            masked_lines(file),
+            ["HOST=h", "API_KEY=••••", "DB_PASSWORD=••••"]
+        );
         assert_eq!(file["new_text"], "HOST=h\nAPI_KEY=••••\nDB_PASSWORD=••••\n");
-        assert_eq!(file["old_text"], old);
-        assert_eq!(
-            (file["added"].as_u64(), file["removed"].as_u64()),
-            (Some(2), Some(0))
-        );
-        assert_eq!(file["exact"], true);
-        assert!(file.get("exact_reason").is_none());
-        assert_eq!(
-            file["base_hash"],
-            args::base_hash(old),
-            "the hash is of the real file"
-        );
+        assert_eq!(file["added"], 3, "counts are of the real change");
+        assert_eq!(file["exact"], false);
+        assert_eq!(file["exact_reason"], "base_unread");
         for secret in [SECRET, "hunter2"] {
             assert_no_secret(&e, secret);
         }
-        // The stream keeps the real diff: its preview hash and the text it would rebuild from.
-        assert_eq!(
-            s.preview_hashes("t1"),
-            [("/w/.env".to_owned(), args::base_hash(old))]
-        );
+        // The stream keeps the real diff: the files it names and the text it would rebuild from.
+        assert_eq!(s.diff_files("t1"), ["/w/.env"]);
         let Some(ArgsView::Diff(kept)) = s.tools["t1"].sent_args.as_ref() else {
             panic!("a diff view");
         };
         assert_eq!(kept.files[0].new_text.as_deref(), Some(new.as_str()));
+
+        // The file exists: the read makes the diff exact, still masked, its hash the real file's.
+        let exact = made_exact(&mut s, "t1", FileRead::Text(old.to_owned()));
+        let file = &exact["args"]["files"][0];
+        assert_eq!(file["exact"], true);
+        assert_eq!(
+            (file["added"].as_u64(), file["removed"].as_u64()),
+            (Some(2), Some(0))
+        );
+        assert_eq!(
+            masked_lines(file),
+            ["HOST=h", "API_KEY=••••", "DB_PASSWORD=••••"]
+        );
+        assert_eq!(
+            file["base_hash"],
+            args::base_hash(old),
+            "the hash is of the real file, not of masked text"
+        );
+        for secret in [SECRET, "hunter2"] {
+            assert_no_secret(&exact, secret);
+        }
     }
 
     #[test]
@@ -2325,7 +2841,7 @@ mod tests {
             .into_iter()
             .find_map(|w| match w {
                 FileWork::GitDiff { paths, .. } => Some(paths),
-                FileWork::Read { .. } => None,
+                FileWork::Read { .. } | FileWork::Check { .. } => None,
             })
             .expect("a finished edit asks git");
         let events = s.git_diffed(

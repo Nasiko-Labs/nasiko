@@ -33,7 +33,6 @@ nasiko-flow.workspace = true
 nasiko-hitl.workspace = true
 nasiko-mcp-gateway.workspace = true
 nasiko-secrets.workspace = true
-nasiko-evals = { workspace = true }
 nasiko-github = { workspace = true }
 nasiko-oci.workspace = true
 nasiko-pricing.workspace = true
@@ -117,7 +116,8 @@ serial_test = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 reqwest = { workspace = true, features = ["multipart"] }
 uuid = { workspace = true }
-tokio = { workspace = true }
+# `test-util` for `tokio::time::pause` in the stream's workspace tests.
+tokio = { workspace = true, features = ["test-util"] }
 async-trait = { workspace = true }
 jsonwebtoken = { workspace = true }
 sha2 = { workspace = true }

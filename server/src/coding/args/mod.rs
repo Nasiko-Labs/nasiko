@@ -20,6 +20,7 @@
 //! is by field name and by value ([`mask`]); a diff view is the exception, masked on the way out of
 //! the event stream so the server keeps the real text it compares and hashes.
 
+mod bound;
 mod diff;
 mod exact;
 mod mask;
@@ -34,6 +35,7 @@ use serde_json::Value;
 
 use super::events::Location;
 
+pub(crate) use bound::{DiffLink, bounded};
 pub use exact::{FileRead, base_hash, upgrade};
 pub(crate) use mask::{mask_files, mask_json, mask_text, mask_title};
 pub use risk::{Asked, McpFacts, Risk, risk};
@@ -67,7 +69,8 @@ pub struct CallInput<'a> {
     pub schema: Option<&'a Value>,
 }
 
-/// An ACP `diff` content item: the whole file before (absent for a new file) and after.
+/// An ACP `diff` content item as an agent sent it: the text before (absent for a new file) and
+/// after. The ACP schema says whole files; the adapters send snippets (see `diff::from_acp_diffs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpDiff {
     pub path: String,
@@ -319,7 +322,7 @@ pub struct Binary {
 /// The view for a call, or `None` when it carries nothing to show (no input and no diff).
 pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
     if !call.diffs.is_empty() {
-        let files = call.diffs.iter().map(acp_file).collect();
+        let files = acp_files(call.diffs, call.kind);
         return Some(diff_view(call, DiffSource::AcpDiff, files));
     }
     let input = call.raw_input?;
@@ -366,9 +369,15 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
     Some(plain(raw(input, raw_note(call.kind))))
 }
 
-/// An ACP diff as one file of a diff view or block.
-pub fn acp_file(diff: &AcpDiff) -> FileDiff {
-    diff::from_acp(diff)
+/// The files of a call's ACP diffs, none taken for a whole file (see [`diff::from_acp_diffs`]).
+pub fn acp_files(diffs: &[AcpDiff], call_kind: &str) -> Vec<FileDiff> {
+    diff::from_acp_diffs(diffs, call_kind)
+}
+
+/// An ACP diff as the whole file the ACP schema says it is, for tests of what is built on one.
+#[cfg(test)]
+pub(crate) fn whole_file(diff: &AcpDiff) -> FileDiff {
+    diff::whole_file(diff)
 }
 
 /// The files of a unified or git patch, as git's own diff gives them.
@@ -483,6 +492,17 @@ fn take_binary(input: &mut Value) -> Option<Binary> {
         size_bytes: len / 4 * 3,
         mime,
     })
+}
+
+/// `value` with every string longer than a diff's whole text may be ([`TEXT_CAP`]) cut, as
+/// [`cut`] does. Call it after masking: a secret the cut runs through is then already hidden.
+pub(crate) fn cut_long_strings(value: &mut Value) {
+    match value {
+        Value::String(text) if text.len() > TEXT_CAP => *text = cut(text, TEXT_CAP),
+        Value::Array(items) => items.iter_mut().for_each(cut_long_strings),
+        Value::Object(fields) => fields.values_mut().for_each(cut_long_strings),
+        _ => {}
+    }
 }
 
 /// `text` cut to at most `max` bytes on a character boundary, with an ellipsis when cut.

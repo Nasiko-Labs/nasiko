@@ -48,30 +48,25 @@ fn line(t: &str, s: &str) -> (String, String) {
 // --- 1. ACP diff -------------------------------------------------------------------------------
 
 #[test]
-fn an_acp_diff_is_exact_with_line_numbers_and_both_texts() {
-    let diffs = [AcpDiff {
-        path: "src/a.rs".into(),
-        old_text: Some("a\nb\nc\n".into()),
-        new_text: "a\nB\nc\n".into(),
-    }];
-    let input = json!({"anything": 1});
-    let mut c = call("edit", &input);
-    c.diffs = &diffs;
-    let v = render(&c);
-    assert_eq!(v["view"], "diff");
-    assert_eq!(v["diff_source"], "acp_diff");
-    let f = &v["files"][0];
-    assert_eq!(f["op"], "modify");
-    assert_eq!(f["exact"], true);
-    assert!(f.get("exact_reason").is_none());
+fn an_acp_diff_read_against_its_file_is_exact_with_line_numbers_and_both_texts() {
+    // The snippet an adapter sent, placed in the file it was read from.
+    let file = "a\nb\nc\n";
+    let diffs = [acp_diff("src/a.rs", Some("b"), "B")];
+    let sent = &acp_files(&diffs, "edit")[0];
+    assert!(!sent.exact && sent.wants_read());
+    let exact = serde_json::to_value(upgrade(sent, &FileRead::Text(file.into()))).unwrap();
+    assert_eq!(exact["op"], "modify");
+    assert_eq!(exact["exact"], true);
+    assert!(exact.get("exact_reason").is_none());
+    assert_eq!(exact["exact_upgraded_from"], "snippet");
     assert_eq!(
-        (f["added"].as_u64(), f["removed"].as_u64()),
+        (exact["added"].as_u64(), exact["removed"].as_u64()),
         (Some(1), Some(1))
     );
-    assert_eq!(f["hunks"][0]["old_start"], 1);
-    assert_eq!(f["hunks"][0]["new_start"], 1);
+    assert_eq!(exact["hunks"][0]["old_start"], 1);
+    assert_eq!(exact["hunks"][0]["new_start"], 1);
     assert_eq!(
-        lines(&f["hunks"][0]),
+        lines(&exact["hunks"][0]),
         [
             line("ctx", "a"),
             line("del", "b"),
@@ -79,8 +74,9 @@ fn an_acp_diff_is_exact_with_line_numbers_and_both_texts() {
             line("ctx", "c")
         ]
     );
-    assert_eq!(f["old_text"], "a\nb\nc\n");
-    assert_eq!(f["new_text"], "a\nB\nc\n");
+    assert_eq!(exact["old_text"], file);
+    assert_eq!(exact["new_text"], "a\nB\nc\n");
+    assert_eq!(exact["base_hash"], base_hash(file));
 }
 
 #[test]
@@ -1727,4 +1723,123 @@ fn sourcing_a_downloaded_file_runs_a_script_from_the_network() {
         ". ./env.sh",
         "source .venv/bin/activate && pytest",
     ]);
+}
+
+// --- ACP diffs are not whole files -------------------------------------------------------------
+//
+// What each adapter sends as a diff, read from its pinned source: Claude Code (claude-code-acp
+// 0.16.2 `tools.js`) sends an `Edit`'s `old_string` and `new_string`, and a `Write` as `oldText:
+// null`; Codex (codex-acp v0.16.0 `thread.rs`) sends one diff per hunk of an update (the hunk's
+// own lines) and, for a delete made through `apply_patch`, the old text `[file deleted]`;
+// OpenCode (1.19.5 `acp/tool.ts`) sends an `edit`'s `oldString` and `newString`. None is the file,
+// so none says where it applies, and none has a hash of the file to give.
+
+fn acp_diff(path: &str, old: Option<&str>, new: &str) -> AcpDiff {
+    AcpDiff {
+        path: path.into(),
+        old_text: old.map(str::to_owned),
+        new_text: new.into(),
+    }
+}
+
+fn acp_view(kind: &str, diffs: &[AcpDiff]) -> Value {
+    let input = Value::Null;
+    let mut c = call(kind, &input);
+    c.raw_input = None;
+    c.diffs = diffs;
+    render(&c)
+}
+
+#[test]
+fn an_acp_diff_with_old_text_is_a_snippet_until_the_file_is_read() {
+    // Claude Code's `Edit`: the snippet it replaces, not the file.
+    let v = acp_view(
+        "edit",
+        &[acp_diff("/w/auth.rs", Some("find().unwrap()"), "find()?")],
+    );
+    let f = &v["files"][0];
+    assert_eq!(v["diff_source"], "acp_diff");
+    assert_eq!(f["op"], "modify");
+    assert_eq!(f["exact"], false);
+    assert_eq!(f["exact_reason"], "snippet_only");
+    assert!(
+        f.get("base_hash").is_none(),
+        "a hash of a snippet is not the file's: {f}"
+    );
+    assert!(
+        f.get("old_text").is_none() && f.get("new_text").is_none(),
+        "{f}"
+    );
+    assert!(
+        f["hunks"][0]["old_start"].is_null(),
+        "no line numbers are known: {f}"
+    );
+    assert_eq!(
+        (f["added"].as_u64(), f["removed"].as_u64()),
+        (Some(1), Some(1))
+    );
+}
+
+#[test]
+fn an_acp_diff_without_old_text_is_an_add_whose_base_is_unread() {
+    // Claude Code's `Write` sends `oldText: null` whether or not the file exists.
+    let v = acp_view("edit", &[acp_diff("/w/new.rs", None, "fn main() {}\n")]);
+    let f = &v["files"][0];
+    assert_eq!(f["op"], "add");
+    assert_eq!(f["exact"], false);
+    assert_eq!(f["exact_reason"], "base_unread");
+    assert_eq!(f["new_text"], "fn main() {}\n");
+    assert!(f.get("base_hash").is_none());
+}
+
+#[test]
+fn codex_update_hunks_of_one_path_are_one_file_with_a_hunk_each() {
+    let v = acp_view(
+        "edit",
+        &[
+            acp_diff("/w/a.rs", Some("one"), "ONE"),
+            acp_diff("/w/b.rs", Some("x"), "y"),
+            acp_diff("/w/a.rs", Some("two"), "TWO"),
+            acp_diff("/w/a.rs", Some("three"), "THREE"),
+        ],
+    );
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(
+        files.len(),
+        2,
+        "one entry per path, in the order first seen: {v}"
+    );
+    assert_eq!(files[0]["path"], "/w/a.rs");
+    assert_eq!(files[0]["hunks"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        (files[0]["added"].as_u64(), files[0]["removed"].as_u64()),
+        (Some(3), Some(3))
+    );
+    assert_eq!(files[1]["path"], "/w/b.rs");
+    assert_eq!(files[0]["exact_reason"], "snippet_only");
+}
+
+#[test]
+fn a_delete_is_a_delete_to_read_by_codexs_marker_and_by_the_calls_kind() {
+    let marker = acp_view("edit", &[acp_diff("/w/old.rs", Some("[file deleted]"), "")]);
+    let f = &marker["files"][0];
+    assert_eq!(f["op"], "delete");
+    assert_eq!(f["exact_reason"], "base_unread");
+    assert_eq!(f["removed"], 0, "the marker is not a line of the file: {f}");
+
+    // Codex's `FileChange::Delete`: the whole old content, on a call of kind `delete`.
+    let by_kind = acp_view("delete", &[acp_diff("/w/old.rs", Some("a\nb\n"), "")]);
+    let f = &by_kind["files"][0];
+    assert_eq!(f["op"], "delete");
+    assert_eq!(f["exact_reason"], "base_unread");
+    assert_eq!(
+        f["removed"], 2,
+        "what the agent said it removes is kept until the file is read"
+    );
+}
+
+#[test]
+fn an_edit_that_replaces_a_snippet_with_nothing_is_still_an_edit() {
+    let v = acp_view("edit", &[acp_diff("/w/a.rs", Some("let unused = 1;"), "")]);
+    assert_eq!(v["files"][0]["op"], "modify");
 }

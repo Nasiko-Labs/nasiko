@@ -22,6 +22,10 @@ pub enum GitDiff {
     Unavailable,
 }
 
+/// Most paths one [`SessionFiles::git_diff`] answers for. A caller that asks about more is told
+/// nothing about the rest, and must not read their absence as "unchanged".
+pub const GIT_DIFF_PATH_LIMIT: usize = 200;
+
 /// Read-only access to the session's workspace. Never fails: what can't be read is
 /// [`FileRead::Unreadable`] or [`GitDiff::Unavailable`], and the stream carries on without it.
 pub trait SessionFiles: Send + Sync {

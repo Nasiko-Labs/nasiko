@@ -20,7 +20,8 @@ use super::handshake::{control_http, control_url, sanitize_routing, upgrade_head
 use super::identity::shim_token;
 use super::model::SessionRow;
 use crate::coding::files::{
-    FileRead, GitDiff, SessionCommands, SessionFiles, TerminalExit, TerminalOutput, TerminalSpec,
+    FileRead, GIT_DIFF_PATH_LIMIT, GitDiff, SessionCommands, SessionFiles, TerminalExit,
+    TerminalOutput, TerminalSpec,
 };
 use crate::state::AppState;
 
@@ -28,6 +29,12 @@ use crate::state::AppState;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a git diff may take; the shim gives each git command 10 s.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(25);
+/// Paths one `/control/git-diff` request carries: the shim takes no more (its `MAX_PATHS`) and
+/// ignores the rest without saying so.
+const SHIM_PATHS_PER_REQUEST: usize = 20;
+/// Patch text after which no further request is made. The shim cuts each answer at 1 MB; asking
+/// for many chunks of it would put megabytes of patch in memory for one edit.
+const PATCH_BUDGET: usize = 1024 * 1024;
 /// How long a write or a terminal call may take.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long one terminal wait may take; the shim holds each for 20 s.
@@ -271,11 +278,50 @@ impl SessionFiles for ShimFiles {
     }
 
     fn git_diff<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, GitDiff> {
-        Box::pin(async move {
-            self.post("git-diff", json!({ "paths": paths }), DIFF_TIMEOUT)
-                .await
-                .map_or(GitDiff::Unavailable, |answer| git_diff(&answer))
-        })
+        Box::pin(self.git_diff_in_chunks(paths))
+    }
+}
+
+impl ShimFiles {
+    /// Git's diff of `paths` (at most [`GIT_DIFF_PATH_LIMIT`]), asked of the shim a request's worth
+    /// at a time and put together in order. No paths is the whole workspace, one request. The answer
+    /// is `truncated` when the patch filled [`PATCH_BUDGET`] before every chunk was asked for;
+    /// there is no repository if a chunk says so; and a chunk that cannot be answered makes the
+    /// whole answer unavailable, so a partial patch is never taken for the whole.
+    async fn git_diff_in_chunks(&self, paths: &[String]) -> GitDiff {
+        if paths.is_empty() {
+            return self.git_diff_request(paths).await;
+        }
+        let asked = &paths[..paths.len().min(GIT_DIFF_PATH_LIMIT)];
+        let mut chunks = asked.chunks(SHIM_PATHS_PER_REQUEST).peekable();
+        let (mut patch, mut truncated) = (String::new(), false);
+        while let Some(chunk) = chunks.next() {
+            match self.git_diff_request(chunk).await {
+                GitDiff::Patch {
+                    patch: more,
+                    truncated: cut,
+                } => {
+                    if !patch.is_empty() && !patch.ends_with('\n') {
+                        patch.push('\n');
+                    }
+                    patch.push_str(&more);
+                    truncated |= cut;
+                }
+                other => return other,
+            }
+            if patch.len() >= PATCH_BUDGET && chunks.peek().is_some() {
+                truncated = true;
+                break;
+            }
+        }
+        GitDiff::Patch { patch, truncated }
+    }
+
+    /// One `/control/git-diff` request.
+    async fn git_diff_request(&self, paths: &[String]) -> GitDiff {
+        self.post("git-diff", json!({ "paths": paths }), DIFF_TIMEOUT)
+            .await
+            .map_or(GitDiff::Unavailable, |answer| git_diff(&answer))
     }
 }
 
@@ -401,6 +447,153 @@ mod tests {
         let killed =
             terminal_exit(&json!({"exited": true, "exit_code": null, "signal": "SIGKILL"}));
         assert_eq!(killed.signal.as_deref(), Some("SIGKILL"));
+    }
+
+    /// Every request a fake shim got at `/control/git-diff`, as the paths it named.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// A shim that answers each `/control/git-diff` with `answer(index, paths)` and records the
+    /// paths of every request.
+    async fn git_shim(
+        answer: impl Fn(usize, &[String]) -> Value + Send + Sync + 'static,
+    ) -> (ShimFiles, Requests) {
+        use axum::{Json, Router, routing::post};
+        let requests: Requests = Default::default();
+        let (recorded, answer) = (requests.clone(), std::sync::Arc::new(answer));
+        let app = Router::new().route(
+            "/control/git-diff",
+            post(move |Json(body): Json<Value>| {
+                let (recorded, answer) = (recorded.clone(), answer.clone());
+                async move {
+                    let paths: Vec<String> = body["paths"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|p| p.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let index = {
+                        let mut seen = recorded.lock().unwrap();
+                        seen.push(paths.clone());
+                        seen.len() - 1
+                    };
+                    Json(answer(index, &paths))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let files = ShimFiles::new(
+            reqwest::Client::new(),
+            format!("ws://{addr}/acp"),
+            Vec::new(),
+            "tok".into(),
+        );
+        (files, requests)
+    }
+
+    fn names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("p{i:03}.rs")).collect()
+    }
+
+    /// A one-line change to each of `paths`, as git writes it.
+    fn patch_of(paths: &[String]) -> String {
+        paths
+            .iter()
+            .map(|p| {
+                format!("diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,1 @@\n-x\n+y\n")
+            })
+            .collect()
+    }
+
+    fn patch_answer(patch: String) -> Value {
+        json!({"state": "patch", "patch": patch, "truncated": false})
+    }
+
+    fn sizes(requests: &Requests) -> Vec<usize> {
+        requests.lock().unwrap().iter().map(Vec::len).collect()
+    }
+
+    #[tokio::test]
+    async fn more_paths_than_the_shim_takes_go_in_requests_of_at_most_twenty_and_come_back_as_one_patch()
+     {
+        let (files, requests) = git_shim(|_, paths| patch_answer(patch_of(paths))).await;
+        let asked = names(45);
+        let GitDiff::Patch { patch, truncated } = files.git_diff(&asked).await else {
+            panic!("a patch");
+        };
+        assert_eq!(sizes(&requests), [20, 20, 5]);
+        assert!(!truncated);
+        let got: Vec<String> = crate::coding::args::parse_patch(&patch)
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(got, asked, "every path, in the order asked");
+    }
+
+    #[tokio::test]
+    async fn a_few_paths_or_none_are_one_request_as_before() {
+        let (files, requests) = git_shim(|_, paths| patch_answer(patch_of(paths))).await;
+        files.git_diff(&names(3)).await;
+        files.git_diff(&[]).await;
+        assert_eq!(
+            sizes(&requests),
+            [3, 0],
+            "no paths is the whole workspace, still one request"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_more_than_the_limit_is_asked() {
+        let (files, requests) = git_shim(|_, paths| patch_answer(patch_of(paths))).await;
+        files.git_diff(&names(250)).await;
+        let asked: usize = sizes(&requests).iter().sum();
+        assert_eq!(asked, crate::coding::files::GIT_DIFF_PATH_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn no_repository_in_a_chunk_is_no_repository() {
+        let (files, requests) = git_shim(|_, _| json!({"state": "no_repo"})).await;
+        assert_eq!(files.git_diff(&names(45)).await, GitDiff::NoRepo);
+        assert_eq!(
+            sizes(&requests),
+            [20],
+            "nothing more is asked once there is no repository"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_fails_makes_the_whole_answer_unavailable() {
+        let (files, _) = git_shim(|i, paths| {
+            if i == 1 {
+                json!({})
+            } else {
+                patch_answer(patch_of(paths))
+            }
+        })
+        .await;
+        assert_eq!(
+            files.git_diff(&names(45)).await,
+            GitDiff::Unavailable,
+            "a partial patch is never passed on as the answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_patch_past_the_budget_stops_the_asking_and_says_it_was_cut() {
+        let big = format!("{}\n", "z".repeat(600 * 1024));
+        let (files, requests) = git_shim(move |_, _| patch_answer(big.clone())).await;
+        let GitDiff::Patch { truncated, .. } = files.git_diff(&names(60)).await else {
+            panic!("a patch");
+        };
+        assert!(truncated);
+        assert_eq!(
+            sizes(&requests).len(),
+            2,
+            "two answers filled the budget; the third was not asked for"
+        );
     }
 
     #[tokio::test]
