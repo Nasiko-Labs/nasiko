@@ -36,6 +36,12 @@ pub enum RuntimeError {
     #[error("sandbox not running: {0}")]
     SandboxNotRunning(String),
 
+    /// The sandbox cannot start because what hosts it already runs as many sandboxes as it may
+    /// (a user's harness agent at its session limit). Another of them must stop first; the caller
+    /// may suspend an idle one and try again. Carries what the host reported, for the log.
+    #[error("sandbox host is full: {0}")]
+    SandboxHostFull(String),
+
     /// The caller provided a `DeploymentSpec` or `SandboxSpec` that is invalid (e.g. empty ports,
     /// empty image).
     #[error("invalid deployment spec: {0}")]

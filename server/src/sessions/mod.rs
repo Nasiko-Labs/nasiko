@@ -11,19 +11,18 @@
 
 pub mod admission;
 pub mod catalog;
-mod files;
+pub mod delete;
 pub(crate) mod handshake;
 pub mod identity;
 pub mod keys;
 pub mod live;
-mod mcp_tools;
 pub mod model;
-pub mod modes;
 pub mod own_agent;
 pub mod pending;
 pub mod profile;
 pub mod readiness;
 pub mod reaper;
+pub mod room;
 pub mod routes;
 pub mod scratch;
 pub mod start;

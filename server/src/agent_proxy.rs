@@ -512,6 +512,10 @@ pub async fn agent_proxy(
                 tracing::warn!(%agent_id, %message, "coding-agent turn refused: server not configured");
                 Ok(not_configured_answer(&message))
             }
+            Err(e @ crate::coding::turn::CodingTurnError::SessionLimit) => {
+                tracing::info!(%agent_id, "harness turn refused: every running session is in use");
+                Ok(session_limit_answer(&e.to_string()))
+            }
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
                 Err(match e {
@@ -814,28 +818,15 @@ pub async fn agent_proxy(
 /// The answer to a request whose agent could not be resolved: its status, and a `Retry-After`
 /// when a retry can get past it (the agent was parked as the request reached it).
 fn resolve_refusal(e: &crate::agent_resolver::ResolveError) -> Response {
-    refusal(
-        e.http_status(),
-        &e.client_message(),
-        e.code(),
-        e.retry_after_secs(),
-    )
-}
-
-/// A refusal in the one error shape (`{"error", "code"}`), with `Retry-After` when a retry can
-/// get past it.
-fn refusal(status: StatusCode, message: &str, code: &str, retry_after: Option<u64>) -> Response {
-    use axum::response::IntoResponse;
-    let body = axum::Json(serde_json::json!({ "error": message, "code": code }));
-    match retry_after {
-        Some(secs) => (
-            status,
-            [(axum::http::header::RETRY_AFTER, secs.to_string())],
-            body,
-        )
-            .into_response(),
-        None => (status, body).into_response(),
+    let mut response = Response::new(Body::from(e.client_message()));
+    *response.status_mut() = e.http_status();
+    if let Some(secs) = e.retry_after_secs() {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(secs),
+        );
     }
+    response
 }
 
 /// Resolves the path segment to append to `agent_base` for this forward. A bare `/` (the chat
@@ -985,6 +976,17 @@ fn not_configured_answer(message: &str) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         axum::Json(error),
     ))
+}
+
+/// A harness turn refused because every running session of the caller's harness agent is in use
+/// (`sessions::room`): a `409` JSON-RPC error with `SESSION_LIMIT_RPC_CODE`, as dispatch answers it.
+fn session_limit_answer(message: &str) -> Response {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": crate::sessions::room::SESSION_LIMIT_RPC_CODE, "message": message },
+    });
+    axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
 }
 
 /// What [`answer_harness_task`] decided.
@@ -1286,7 +1288,6 @@ async fn ensure_chat_session(
             .filter(|s| !s.is_empty());
         if let Some(context_id) = context_id
             && let Some((owner, _)) = session_binding(state, context_id).await?
-            && !claims.is_superuser
             && owner != user_id
         {
             return Err(StatusCode::FORBIDDEN);
@@ -1361,18 +1362,19 @@ async fn ensure_chat_session(
     })?;
 
     // Session already existed — look up who owns it and which agent it was
-    // opened against. It must belong to the caller (checked for everyone but
-    // superusers), otherwise any authenticated user could graft messages onto
+    // opened against. It must belong to the caller, superusers included (a message reads the
+    // session's history, and a superuser sees other users' spend, never their conversations),
+    // otherwise any authenticated user could graft messages onto
     // someone else's session by guessing/replaying its contextId. The bound
     // agent_id also gates history injection below: `contextId` is
     // caller-supplied and not scoped to an agent, so resuming the same
     // session against a *different* agent must not leak the first agent's
-    // conversation into the second agent's prompt — checked regardless of
-    // superuser status, since this is about context isolation, not access.
+    // conversation into the second agent's prompt — this is about context
+    // isolation, not access.
     let same_agent_session = if inserted.rows_affected() == 0 {
         match session_binding(state, &session_id).await? {
             Some((owner, bound_agent)) => {
-                if !claims.is_superuser && owner != user_id {
+                if owner != user_id {
                     return Err(StatusCode::FORBIDDEN);
                 }
                 bound_agent == agent_id
@@ -1906,10 +1908,7 @@ impl Drop for SseReplyTap {
 mod tests {
     use super::{SseReplyText, message_send_context_id, resolve_forwarded_path, resolve_refusal};
     use crate::agent_resolver::ResolveError;
-    use axum::http::{
-        StatusCode,
-        header::{CONTENT_TYPE, RETRY_AFTER},
-    };
+    use axum::http::{StatusCode, header::RETRY_AFTER};
 
     #[test]
     fn a_request_that_met_a_park_is_told_when_to_try_again() {
@@ -1922,31 +1921,6 @@ mod tests {
         assert!(gone.headers().get(RETRY_AFTER).is_none());
     }
 
-    async fn json_body(response: axum::response::Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read the body");
-        serde_json::from_slice(&bytes).expect("a JSON body")
-    }
-
-    #[tokio::test]
-    async fn a_refused_resolve_says_why_in_the_error_shape() {
-        let parked = resolve_refusal(&ResolveError::ParkedMidRequest(
-            "the agent was parked as this request reached it; try again shortly".to_owned(),
-        ));
-        assert_eq!(parked.headers()[CONTENT_TYPE], "application/json");
-
-        let body = json_body(parked).await;
-
-        assert_eq!(body["code"], "agent_parked_mid_request");
-        assert!(
-            body["error"].as_str().unwrap().contains("try again"),
-            "{body}"
-        );
-    }
-
-    /// A request whose second wake was declined is told the refusing layer's reason, in the error
-    /// shape, and when to try again.
     #[tokio::test]
     async fn a_request_refused_after_a_declined_wake_is_told_why_and_when_to_try_again() {
         let reason = "This workspace cannot start more agents.";
@@ -1954,7 +1928,10 @@ mod tests {
 
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[RETRY_AFTER], "2");
-        assert_eq!(json_body(refused).await["error"], reason);
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body, reason);
     }
 
     #[test]
