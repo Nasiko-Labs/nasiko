@@ -230,9 +230,9 @@ pub(crate) async fn upsert_rows(
     session_resolver: &dyn SessionIdResolver,
     rows: &[TraceUsageRow],
 ) -> Result<(), String> {
-    let mut merged: Vec<(Option<uuid::Uuid>, TraceUsageRow)> = Vec::new();
+    let mut merged: Vec<(Resolved, TraceUsageRow)> = Vec::new();
     for row in rows {
-        let (agent_id, agent_name) = resolve_agent(db, &row.agent_name, row.agent_uuid).await;
+        let (resolved, agent_name) = resolve_agent(db, &row.agent_name, row.agent_uuid).await;
         let row = TraceUsageRow {
             agent_name,
             ..row.clone()
@@ -241,15 +241,24 @@ pub(crate) async fn upsert_rows(
             .iter_mut()
             .find(|(_, m)| m.trace_id == row.trace_id && m.agent_name == row.agent_name)
         {
-            Some((id, existing)) => {
-                *id = id.or(agent_id);
+            Some((kept, existing)) => {
+                *kept = kept.or(resolved);
                 merge_usage_rows(existing, &row);
             }
-            None => merged.push((agent_id, row)),
+            None => merged.push((resolved, row)),
         }
     }
-    for (agent_id, row) in &merged {
-        write_resolved_row(db, session_resolver, row, *agent_id).await?;
+    for (resolved, row) in &merged {
+        let agent_id = match resolved {
+            Resolved::Vouched(id) => Some(*id),
+            // A guess never moves a row off the agent it already has: that id
+            // came from the router or from the agent's own spans, and a name
+            // can name another agent by now (one deleted, another given its
+            // name). Taken here, before anything is written, so the row, its
+            // tool calls and its router netting all agree on one agent.
+            Resolved::Guessed(guess) => recorded_agent(db, row).await.or(*guess),
+        };
+        write_resolved_row(db, session_resolver, row, agent_id).await?;
     }
     Ok(())
 }
@@ -277,24 +286,46 @@ fn merge_usage_rows(into: &mut TraceUsageRow, other: &TraceUsageRow) {
     into.session_id = into.session_id.take().or_else(|| other.session_id.clone());
 }
 
+/// The agent a trace row resolves to, and how much to trust it.
+#[derive(Clone, Copy)]
+enum Resolved {
+    /// The trace named the agent by id: the UUID its own spans carry, or the
+    /// one the router stamps. It names the agent that made the call, deleted
+    /// since or not, and corrects whatever the row had.
+    Vouched(uuid::Uuid),
+    /// Found by name, or not found. Only fills a row that has no agent yet.
+    Guessed(Option<uuid::Uuid>),
+}
+
+impl Resolved {
+    /// The better of two answers for one merged row.
+    fn or(self, other: Resolved) -> Resolved {
+        match (self, other) {
+            (Resolved::Vouched(_), _) => self,
+            (_, Resolved::Vouched(_)) => other,
+            (Resolved::Guessed(a), Resolved::Guessed(b)) => Resolved::Guessed(a.or(b)),
+        }
+    }
+}
+
 /// Resolve what the provider called the agent (a name, or the UUID the router
 /// stamps) to its id and name.
 ///
 /// `vouched` is the UUID the agent's own spans carried (`TraceUsageRow::agent_uuid`), and wins
-/// when it names a live agent. Without it, a name resolves only when exactly one live agent has
-/// it: names are unique per owner, not per deployment, and picking one of several booked a
-/// user's calls to another user's private agent of the same name (bug found 2026-11-18, a Free
-/// plane user's spend vanished from his own TokenOps). An ambiguous name keeps its name and no
-/// id — spend still counts for the user and the workspace, just against no agent.
+/// whenever it names an agent, deleted or not. Without it, a name resolves only when exactly one
+/// live agent has it: names are unique per owner, not per deployment, and picking one of several
+/// booked a user's calls to another user's private agent of the same name (bug found 2026-11-18,
+/// a Free plane user's spend vanished from his own TokenOps). An ambiguous name keeps its name and
+/// no id — spend still counts for the user and the workspace, just against no agent.
 async fn resolve_agent(
     db: &PgPool,
     reported: &str,
     vouched: Option<uuid::Uuid>,
-) -> (Option<uuid::Uuid>, String) {
+) -> (Resolved, String) {
     if let Some(id) = vouched
-        && let Some(name) = live_agent_name(db, id).await
+        && let Some(name) = agent_name(db, id).await
     {
-        return (Some(id), name);
+        return (Resolved::Vouched(id), name);
     }
     let by_name: Vec<uuid::Uuid> =
         sqlx::query_scalar("SELECT id FROM agents WHERE name = $1 AND deleted_at IS NULL LIMIT 2")
@@ -303,26 +334,39 @@ async fn resolve_agent(
             .await
             .unwrap_or_default();
     match by_name.as_slice() {
-        [id] => return (Some(*id), reported.to_string()),
-        [_, _] => return (None, reported.to_string()),
+        [id] => return (Resolved::Guessed(Some(*id)), reported.to_string()),
+        [_, _] => return (Resolved::Guessed(None), reported.to_string()),
         _ => {}
     }
     let Ok(uuid) = uuid::Uuid::parse_str(reported) else {
-        return (None, reported.to_string());
+        return (Resolved::Guessed(None), reported.to_string());
     };
-    match live_agent_name(db, uuid).await {
-        Some(name) => (Some(uuid), name),
-        None => (None, reported.to_string()),
+    match agent_name(db, uuid).await {
+        Some(name) => (Resolved::Vouched(uuid), name),
+        None => (Resolved::Guessed(None), reported.to_string()),
     }
 }
 
-/// The name of the live agent with this id, if there is one.
-async fn live_agent_name(db: &PgPool, id: uuid::Uuid) -> Option<String> {
-    sqlx::query_scalar("SELECT name FROM agents WHERE id = $1 AND deleted_at IS NULL LIMIT 1")
+/// The name of the agent with this id, deleted or not: a call it made before
+/// it was deleted is still its call.
+async fn agent_name(db: &PgPool, id: uuid::Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT name FROM agents WHERE id = $1")
         .bind(id)
         .fetch_optional(db)
         .await
         .ok()
+        .flatten()
+}
+
+/// The agent a row already written for this trace and agent name carries.
+async fn recorded_agent(db: &PgPool, row: &TraceUsageRow) -> Option<uuid::Uuid> {
+    sqlx::query_scalar("SELECT agent_id FROM trace_usage WHERE trace_id = $1 AND agent_name = $2")
+        .bind(&row.trace_id)
+        .bind(&row.agent_name)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
         .flatten()
 }
 
@@ -542,6 +586,8 @@ pub async fn write_usage_row(
                    -- and adds the own-key remainder once Tempo has seen more.
                    source = CASE WHEN EXCLUDED.source = 'agent' THEN trace_usage.source ELSE EXCLUDED.source END,
                    session_id = COALESCE(EXCLUDED.session_id, trace_usage.session_id),
+                   -- `upsert_rows` already kept the row's own agent over a name
+                   -- guess, so what arrives here is either vouched or the same.
                    agent_id = COALESCE(EXCLUDED.agent_id, trace_usage.agent_id),
                    user_id = COALESCE(EXCLUDED.user_id, trace_usage.user_id),
                    model = CASE WHEN trace_usage.priced_by = 'router' THEN trace_usage.model ELSE EXCLUDED.model END,
