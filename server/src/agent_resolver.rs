@@ -350,13 +350,49 @@ fn stored_endpoint(row: &AgentRow) -> Result<Endpoint, ResolveError> {
 /// An external agent runs somewhere else (`catalog/external.rs`): it has no workload to look up,
 /// wake or park, so it is always reached at its stored URL. Its idle clock is still stamped, so
 /// `last_request_at` reads the same for every agent.
+/// An external agent's address, through whatever the runtime routes forwards through
+/// ([`ContainerRuntime::forwarding_endpoint_for_stored`]; the EE injection proxy, when memory is
+/// enabled, which reaches the agent through [`external_base`]).
+///
+/// [`ContainerRuntime::forwarding_endpoint_for_stored`]: nasiko_runtime::ContainerRuntime::forwarding_endpoint_for_stored
 async fn external_target(state: &AppState, row: &AgentRow) -> Result<Endpoint, ResolveError> {
     let mut endpoint = stored_endpoint(row)?;
     if let Some(header) = external_credential_header(state, row.id).await? {
         endpoint.base.headers.push(header);
     }
+    endpoint.base = state
+        .runtime
+        .forwarding_endpoint_for_stored(&ContainerId::from_uuid(row.id), endpoint.base)
+        .await;
     stamp_last_request(state, row.id).await;
     Ok(endpoint)
+}
+
+/// Where an external agent really is: its stored address (without the mount path) and the
+/// credential header its card asks for. `None` when `agent_id` is not a live external agent. For a
+/// hop that `forwarding_endpoint_for_stored` sent a forward to, to relay it on.
+pub async fn external_base(
+    state: &AppState,
+    agent_id: Uuid,
+) -> Result<Option<ForwardTarget>, ResolveError> {
+    let url: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT url FROM agents \
+         WHERE id = $1 AND workload_kind = $2 AND deleted_at IS NULL",
+    )
+    .bind(agent_id)
+    .bind(EXTERNAL_KIND)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let url = url
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| ResolveError::NoEndpoint(agent_id.to_string()))?;
+    let mut base = ForwardTarget::from(url.trim_end_matches('/').to_owned());
+    base.headers
+        .extend(external_credential_header(state, agent_id).await?);
+    Ok(Some(base))
 }
 
 /// The credential an external agent's card asks callers for, as the header to send
