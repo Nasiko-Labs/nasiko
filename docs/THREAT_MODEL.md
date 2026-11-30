@@ -65,7 +65,7 @@ MCP server; supply-chain attacker via PR or dependency.
 | Control | Where |
 |---|---|
 | Single ingress; agents never publicly exposed; all A2A traffic proxied | `server/` |
-| Session JWT auth; fixed-window rate limits (A2A 30/min, login 30/min, OCI 300/min, password change 10/min) | `server/` |
+| Session JWT auth; fixed-window rate limits (A2A 30/min, login 30/min per account (600/min for the server), OCI 300/min, password change 10/min) | `server/` |
 | User→agent ACL (`agent_grants`) + agent→agent allowlist (`agent_acl`) | `server/src/acl.rs` |
 | FlowGuard cascade limits (depth, fan-out, token budget, timeout, cycles), Redis-backed, **fails closed** | `flow/` |
 | Proxy strips `Authorization`/`Cookie` before forwarding to agents | `server/src/agent_proxy.rs` |

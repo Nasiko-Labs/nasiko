@@ -158,12 +158,6 @@ where
     F: Handler<T, ()> + Clone + Send + 'static,
     T: 'static,
 {
-    let login_limiter = RateLimiter::new(
-        &RateLimitStore::Redis(state.redis.clone()),
-        "login",
-        30,
-        Duration::from_secs(60),
-    );
     // Agent grants/visibility API (list grants, public toggle, user and
     // agent-agent shares, ownership transfer). Mounted HERE and not in
     // `agents::router()` so a caller composing its own app can replace it
@@ -179,7 +173,12 @@ where
         ));
     build_app_with_user_router(state.clone(), fallback, users::router())
         .nest("/api", grant_routes.with_state(state.clone()))
-        .merge(auth::login::public_router(login_limiter).with_state(state))
+        .merge(
+            auth::login::public_router(rate_limit::SignInLimiter::per_minute(
+                &RateLimitStore::Redis(state.redis.clone()),
+            ))
+            .with_state(state),
+        )
 }
 
 /// Build the full control plane Axum application with a custom user orchestrator.
