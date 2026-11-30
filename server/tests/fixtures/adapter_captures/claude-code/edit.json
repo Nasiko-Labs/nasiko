@@ -1,0 +1,149 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@zed-industries/claude-code-acp@0.16.2",
+    "agent_info": {
+      "name": "@zed-industries/claude-code-acp",
+      "title": "Claude Code",
+      "version": "0.16.2"
+    },
+    "image": null,
+    "image_id": null,
+    "host_install": "run on the recording machine, not in an image: `npm install --omit=optional @zed-industries/claude-code-acp@0.16.2` in a clean directory, node v24.22.1. The adapter spawns the Claude Code CLI bundled with its dependency @anthropic-ai/claude-agent-sdk (0.2.44, CLI 2.1.44), not the separately installed @anthropic-ai/claude-code of the harness image.",
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "(cd <dir> && npm install --omit=optional @zed-industries/claude-code-acp@0.16.2) && NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_ACP_DIR=<dir> cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 claude_code_edit_and_write_frames",
+    "model": "scripted"
+  },
+  "scenario": "edit",
+  "tool_call_id": "call_edit",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "mcp__acp__Edit"
+        }
+      },
+      "toolCallId": "call_edit",
+      "sessionUpdate": "tool_call",
+      "rawInput": {},
+      "status": "pending",
+      "title": "Edit",
+      "kind": "edit",
+      "content": []
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "mcp__acp__Edit"
+        }
+      },
+      "toolCallId": "call_edit",
+      "sessionUpdate": "tool_call",
+      "rawInput": {
+        "file_path": "/tmp/capture-ws/edit.txt",
+        "old_string": "line two",
+        "new_string": "line 2 (edited)"
+      },
+      "status": "pending",
+      "title": "Edit `/tmp/capture-ws/edit.txt`",
+      "kind": "edit",
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/edit.txt",
+          "oldText": "line two",
+          "newText": "line 2 (edited)"
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/edit.txt"
+        }
+      ]
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolResponse": [
+            {
+              "type": "text",
+              "text": "Index: /tmp/capture-ws/edit.txt\n===================================================================\n--- /tmp/capture-ws/edit.txt\n+++ /tmp/capture-ws/edit.txt\n@@ -1,3 +1,3 @@\n line one\n-line two\n+line 2 (edited)\n line three\n"
+            }
+          ],
+          "toolName": "mcp__acp__Edit"
+        }
+      },
+      "toolCallId": "call_edit",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "mcp__acp__Edit"
+        }
+      },
+      "toolCallId": "call_edit",
+      "sessionUpdate": "tool_call_update",
+      "status": "completed",
+      "rawOutput": [
+        {
+          "type": "text",
+          "text": "Index: /tmp/capture-ws/edit.txt\n===================================================================\n--- /tmp/capture-ws/edit.txt\n+++ /tmp/capture-ws/edit.txt\n@@ -1,3 +1,3 @@\n line one\n-line two\n+line 2 (edited)\n line three\n"
+        }
+      ],
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/edit.txt",
+          "oldText": "line one\nline two\nline three",
+          "newText": "line one\nline 2 (edited)\nline three"
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/edit.txt",
+          "line": 1
+        }
+      ]
+    }
+  ],
+  "permission_requests": [
+    {
+      "options": [
+        {
+          "kind": "allow_always",
+          "name": "Always Allow",
+          "optionId": "allow_always"
+        },
+        {
+          "kind": "allow_once",
+          "name": "Allow",
+          "optionId": "allow"
+        },
+        {
+          "kind": "reject_once",
+          "name": "Reject",
+          "optionId": "reject"
+        }
+      ],
+      "sessionId": "7dd2ac2f-63e2-4bc4-acff-7f9977621eeb",
+      "toolCall": {
+        "toolCallId": "call_edit",
+        "rawInput": {
+          "file_path": "/tmp/capture-ws/edit.txt",
+          "old_string": "line two",
+          "new_string": "line 2 (edited)"
+        },
+        "title": "Edit `/tmp/capture-ws/edit.txt`"
+      }
+    }
+  ]
+}

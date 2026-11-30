@@ -1,7 +1,7 @@
 //! Diffs: from two texts, from a unified or git patch, and from the `*** Begin Patch` format
 //! Codex and OpenCode use.
 
-use super::{AcpDiff, ExactReason, FileDiff, FileOp, Hunk, HunkLine, LineKind, TEXT_CAP};
+use super::{AcpDiff, ExactReason, FileDiff, FileOp, Hunk, HunkLine, LineKind, Snippet, TEXT_CAP};
 
 /// Unchanged lines kept around each change.
 const CONTEXT: usize = 3;
@@ -23,10 +23,12 @@ impl FileDiff {
             exact_upgraded_from: None,
             base_hash: None,
             hunks: Vec::new(),
+            replace_all: false,
             old_text: None,
             new_text: None,
             truncated: None,
             full_url: None,
+            snippets: Vec::new(),
         }
     }
 
@@ -34,6 +36,27 @@ impl FileDiff {
         self.exact = false;
         self.exact_reason = Some(reason);
         self
+    }
+
+    /// The search-and-replace edits the hunks were made from, as the agent sent them.
+    pub(super) fn with_snippets(mut self, snippets: Vec<Snippet>) -> Self {
+        self.snippets = snippets;
+        self
+    }
+
+    /// The edits to place in the file: the agent's own texts when they were kept, else the old and
+    /// new side of each hunk.
+    pub(super) fn edits(&self) -> Vec<Snippet> {
+        if !self.snippets.is_empty() {
+            return self.snippets.clone();
+        }
+        self.hunks
+            .iter()
+            .map(|hunk| Snippet {
+                old: side(hunk, LineKind::Add),
+                new: side(hunk, LineKind::Del),
+            })
+            .collect()
     }
 
     pub(super) fn with_hunks(mut self, hunks: Vec<Hunk>) -> Self {
@@ -77,14 +100,21 @@ pub(super) fn from_acp_diffs(diffs: &[AcpDiff], call_kind: &str) -> Vec<FileDiff
             {
                 files.push(deleted(&diff.path, old));
             }
-            Some(old) => add_snippet(
-                &mut files,
-                &diff.path,
-                line_hunks(old, &diff.new_text, false),
-            ),
+            Some(old) => add_snippet(&mut files, &diff.path, old, &diff.new_text),
         }
     }
     files
+}
+
+/// One side of a snippet hunk: its lines without those of kind `skip`, so `Add` gives the old text
+/// and `Del` the new.
+fn side(hunk: &Hunk, skip: LineKind) -> String {
+    hunk.lines
+        .iter()
+        .filter(|l| l.t != skip)
+        .map(|l| l.s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A file the agent removes, with the lines it says it removes (none, for Codex's marker).
@@ -99,20 +129,27 @@ fn deleted(path: &str, old: &str) -> FileDiff {
         .inexact(ExactReason::BaseUnread)
 }
 
-/// `hunks` as a change to `path` of an unknown place: a new entry, or one more hunk of the snippet
-/// edit of that path already in `files`.
-fn add_snippet(files: &mut Vec<FileDiff>, path: &str, hunks: Vec<Hunk>) {
+/// The replacement of `old` by `new` as a change to `path` of an unknown place: a new entry, or one
+/// more hunk of the snippet edit of that path already in `files`.
+fn add_snippet(files: &mut Vec<FileDiff>, path: &str, old: &str, new: &str) {
+    let hunks = line_hunks(old, new, false);
+    let snippet = Snippet {
+        old: old.to_owned(),
+        new: new.to_owned(),
+    };
     let same_path = files.iter_mut().find(|f| {
         f.path == path && f.op == FileOp::Modify && f.exact_reason == Some(ExactReason::SnippetOnly)
     });
     match same_path {
         Some(file) => {
             file.hunks.extend(hunks);
+            file.snippets.push(snippet);
             file.count();
         }
         None => files.push(
             FileDiff::new(FileOp::Modify, path)
                 .with_hunks(hunks)
+                .with_snippets(vec![snippet])
                 .inexact(ExactReason::SnippetOnly),
         ),
     }

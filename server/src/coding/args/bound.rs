@@ -105,10 +105,13 @@ fn shell(file: &FileDiff, hunks: Vec<Hunk>, keep_texts: bool) -> FileDiff {
         exact_upgraded_from: file.exact_upgraded_from.clone(),
         base_hash: file.base_hash.clone(),
         hunks,
+        replace_all: file.replace_all,
         old_text: file.old_text.clone().filter(|_| keep_texts),
         new_text: file.new_text.clone().filter(|_| keep_texts),
         truncated: file.truncated,
         full_url: file.full_url.clone(),
+        // Server-side only: what a client is sent never carries the agent's raw edit texts.
+        snippets: Vec::new(),
     }
 }
 

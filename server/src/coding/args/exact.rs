@@ -9,7 +9,7 @@
 use sha2::{Digest, Sha256};
 
 use super::diff::line_hunks;
-use super::{ExactReason, FileDiff, FileOp, Hunk, LineKind, TEXT_CAP};
+use super::{ExactReason, FileDiff, FileOp, Snippet, TEXT_CAP};
 
 /// What reading a file gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +64,7 @@ pub fn upgrade(file: &FileDiff, read: &FileRead) -> FileDiff {
             out
         }
         (FileOp::Modify | FileOp::Move, Some(ExactReason::SnippetOnly)) => {
-            match apply_snippets(text, &file.hunks) {
+            match apply_snippets(text, &file.edits(), file.replace_all) {
                 Some(new) => rebuilt(out, text, &new, "snippet"),
                 // Not in the file as written: the agent's own loose matching would place it.
                 None => {
@@ -114,41 +114,41 @@ fn rebuilt(out: FileDiff, old: &str, new: &str, from: &str) -> FileDiff {
     out
 }
 
-/// `text` with each hunk's old snippet replaced by its new one, in order; `None` when a snippet
-/// isn't in the file as written. Snippets are matched as text, so an edit inside a line places.
-fn apply_snippets(text: &str, hunks: &[Hunk]) -> Option<String> {
+/// `text` with each edit's old text replaced by its new one, in order; `None` when an old text
+/// isn't in the file as written. Texts are matched as text, so an edit inside a line places.
+///
+/// With `all`, every occurrence is replaced, as the agents' own tools do (Claude Code's
+/// `replace_all`, OpenCode's `replaceAll`): replacing only the first would show one change where
+/// the file changes in several places, and call that exact.
+fn apply_snippets(text: &str, edits: &[Snippet], all: bool) -> Option<String> {
     let mut out = text.to_owned();
     let mut from = 0;
-    for hunk in hunks {
-        let old = side(hunk, LineKind::Add);
-        let new = side(hunk, LineKind::Del);
+    for Snippet { old, new } in edits {
         if old.is_empty() {
             // An insertion with no text around it has nothing to place it by.
             return None;
         }
+        if all {
+            if !out.contains(old.as_str()) {
+                return None;
+            }
+            out = out.replace(old.as_str(), new);
+            continue;
+        }
         let at = out[from..]
-            .find(&old)
+            .find(old.as_str())
             .map(|i| i + from)
-            .or_else(|| out.find(&old))?;
-        out.replace_range(at..at + old.len(), &new);
+            .or_else(|| out.find(old.as_str()))?;
+        out.replace_range(at..at + old.len(), new);
         from = at + new.len();
     }
     Some(out)
 }
 
-/// One side of a snippet hunk: its lines without those of kind `skip`.
-fn side(hunk: &Hunk, skip: LineKind) -> String {
-    hunk.lines
-        .iter()
-        .filter(|l| l.t != skip)
-        .map(|l| l.s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coding::args::LineKind;
     use crate::coding::args::diff::{line_hunks, written};
 
     fn snippet(path: &str, old: &str, new: &str) -> FileDiff {

@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 
 /// The `rawInput` keys a single file path comes under: Claude Code's `file_path`, OpenCode's
 /// `filepath` / `filePath`, and the plain `path` some use.
-const PATH_KEYS: [&str; 4] = ["file_path", "filepath", "filePath", "path"];
+pub(crate) const PATH_KEYS: [&str; 4] = ["file_path", "filepath", "filePath", "path"];
 
 /// What a request does, whichever harness sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]

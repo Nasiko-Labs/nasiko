@@ -1,0 +1,148 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@zed-industries/claude-code-acp@0.16.2",
+    "agent_info": {
+      "name": "@zed-industries/claude-code-acp",
+      "title": "Claude Code",
+      "version": "0.16.2"
+    },
+    "image": null,
+    "image_id": null,
+    "host_install": "run on the recording machine, not in an image: `npm install --omit=optional @zed-industries/claude-code-acp@0.16.2` in a clean directory, node v24.22.1. The adapter spawns the Claude Code CLI bundled with its dependency @anthropic-ai/claude-agent-sdk (0.2.44, CLI 2.1.44), not the separately installed @anthropic-ai/claude-code of the harness image.",
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "(cd <dir> && npm install --omit=optional @zed-industries/claude-code-acp@0.16.2) && NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_ACP_DIR=<dir> cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 claude_code_edit_and_write_frames",
+    "model": "scripted"
+  },
+  "scenario": "builtin_edit",
+  "tool_call_id": "call_builtin_edit",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "Edit"
+        }
+      },
+      "toolCallId": "call_builtin_edit",
+      "sessionUpdate": "tool_call",
+      "rawInput": {},
+      "status": "pending",
+      "title": "Edit",
+      "kind": "edit",
+      "content": []
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "Edit"
+        }
+      },
+      "toolCallId": "call_builtin_edit",
+      "sessionUpdate": "tool_call",
+      "rawInput": {
+        "replace_all": false,
+        "file_path": "/tmp/capture-ws/builtin_edit.txt",
+        "old_string": "line two",
+        "new_string": "line 2 (edited)"
+      },
+      "status": "pending",
+      "title": "Edit `/tmp/capture-ws/builtin_edit.txt`",
+      "kind": "edit",
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/builtin_edit.txt",
+          "oldText": "line two",
+          "newText": "line 2 (edited)"
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/builtin_edit.txt"
+        }
+      ]
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolResponse": {
+            "filePath": "/tmp/capture-ws/builtin_edit.txt",
+            "oldString": "line two",
+            "newString": "line 2 (edited)",
+            "originalFile": "line one\nline two\nline three\n",
+            "structuredPatch": [
+              {
+                "oldStart": 1,
+                "oldLines": 3,
+                "newStart": 1,
+                "newLines": 3,
+                "lines": [
+                  " line one",
+                  "-line two",
+                  "+line 2 (edited)",
+                  " line three"
+                ]
+              }
+            ],
+            "userModified": false,
+            "replaceAll": false
+          },
+          "toolName": "Edit"
+        }
+      },
+      "toolCallId": "call_builtin_edit",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "Edit"
+        }
+      },
+      "toolCallId": "call_builtin_edit",
+      "sessionUpdate": "tool_call_update",
+      "status": "completed",
+      "rawOutput": "The file /tmp/capture-ws/builtin_edit.txt has been updated successfully."
+    }
+  ],
+  "permission_requests": [
+    {
+      "options": [
+        {
+          "kind": "allow_always",
+          "name": "Always Allow",
+          "optionId": "allow_always"
+        },
+        {
+          "kind": "allow_once",
+          "name": "Allow",
+          "optionId": "allow"
+        },
+        {
+          "kind": "reject_once",
+          "name": "Reject",
+          "optionId": "reject"
+        }
+      ],
+      "sessionId": "fbb73f5e-21f9-4629-aa91-1a39c802e0b9",
+      "toolCall": {
+        "toolCallId": "call_builtin_edit",
+        "rawInput": {
+          "file_path": "/tmp/capture-ws/builtin_edit.txt",
+          "old_string": "line two",
+          "new_string": "line 2 (edited)",
+          "replace_all": false
+        },
+        "title": "Edit `/tmp/capture-ws/builtin_edit.txt`"
+      }
+    }
+  ]
+}

@@ -1,0 +1,130 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@zed-industries/claude-code-acp@0.16.2",
+    "agent_info": {
+      "name": "@zed-industries/claude-code-acp",
+      "title": "Claude Code",
+      "version": "0.16.2"
+    },
+    "image": null,
+    "image_id": null,
+    "host_install": "run on the recording machine, not in an image: `npm install --omit=optional @zed-industries/claude-code-acp@0.16.2` in a clean directory, node v24.22.1. The adapter spawns the Claude Code CLI bundled with its dependency @anthropic-ai/claude-agent-sdk (0.2.44, CLI 2.1.44), not the separately installed @anthropic-ai/claude-code of the harness image.",
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "(cd <dir> && npm install --omit=optional @zed-industries/claude-code-acp@0.16.2) && NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_ACP_DIR=<dir> cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 claude_code_edit_and_write_frames",
+    "model": "scripted"
+  },
+  "scenario": "builtin_write_new",
+  "tool_call_id": "call_builtin_write_new",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "Write"
+        }
+      },
+      "toolCallId": "call_builtin_write_new",
+      "sessionUpdate": "tool_call",
+      "rawInput": {},
+      "status": "pending",
+      "title": "Write",
+      "kind": "edit",
+      "content": [],
+      "locations": []
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "Write"
+        }
+      },
+      "toolCallId": "call_builtin_write_new",
+      "sessionUpdate": "tool_call",
+      "rawInput": {
+        "file_path": "/tmp/capture-ws/builtin_write_new.txt",
+        "content": "alpha\nbeta\n"
+      },
+      "status": "pending",
+      "title": "Write /tmp/capture-ws/builtin_write_new.txt",
+      "kind": "edit",
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/builtin_write_new.txt",
+          "oldText": null,
+          "newText": "alpha\nbeta\n"
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/builtin_write_new.txt"
+        }
+      ]
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolResponse": {
+            "type": "create",
+            "filePath": "/tmp/capture-ws/builtin_write_new.txt",
+            "content": "alpha\nbeta\n",
+            "structuredPatch": [],
+            "originalFile": null
+          },
+          "toolName": "Write"
+        }
+      },
+      "toolCallId": "call_builtin_write_new",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "Write"
+        }
+      },
+      "toolCallId": "call_builtin_write_new",
+      "sessionUpdate": "tool_call_update",
+      "status": "completed",
+      "rawOutput": "File created successfully at: /tmp/capture-ws/builtin_write_new.txt"
+    }
+  ],
+  "permission_requests": [
+    {
+      "options": [
+        {
+          "kind": "allow_always",
+          "name": "Always Allow",
+          "optionId": "allow_always"
+        },
+        {
+          "kind": "allow_once",
+          "name": "Allow",
+          "optionId": "allow"
+        },
+        {
+          "kind": "reject_once",
+          "name": "Reject",
+          "optionId": "reject"
+        }
+      ],
+      "sessionId": "fbb73f5e-21f9-4629-aa91-1a39c802e0b9",
+      "toolCall": {
+        "toolCallId": "call_builtin_write_new",
+        "rawInput": {
+          "file_path": "/tmp/capture-ws/builtin_write_new.txt",
+          "content": "alpha\nbeta\n"
+        },
+        "title": "Write /tmp/capture-ws/builtin_write_new.txt"
+      }
+    }
+  ]
+}

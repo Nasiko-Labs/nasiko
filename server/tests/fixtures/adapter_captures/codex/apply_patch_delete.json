@@ -1,0 +1,138 @@
+{
+  "provenance": {
+    "adapter": "codex",
+    "adapter_package": "@zed-industries/codex-acp@0.16.0",
+    "agent_info": {
+      "name": "codex-acp",
+      "title": "Codex",
+      "version": "0.16.0"
+    },
+    "image": null,
+    "image_id": null,
+    "host_install": "run on the recording machine (macOS arm64), not in an image: `npm install @zed-industries/codex-acp@0.16.0` in a clean directory runs its codex-acp-darwin-arm64 binary, which embeds Codex's core (codex rust-v0.137.0) and needs no separate @openai/codex. approval_policy = untrusted, as Nasiko's ask posture; sandbox_mode = danger-full-access, where Nasiko's is workspace-write.",
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "(cd <dir> && npm install @zed-industries/codex-acp@0.16.0) && NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CODEX_ACP_DIR=<dir> cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 codex_patch_frames",
+    "model": "scripted"
+  },
+  "scenario": "apply_patch_delete",
+  "tool_call_id": "call_apply_patch_delete",
+  "wire_order": [
+    "update",
+    "permission_request",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_apply_patch_delete",
+      "title": "Edit /tmp/capture-ws/codex_patch_delete.txt",
+      "kind": "edit",
+      "status": "in_progress",
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/codex_patch_delete.txt",
+          "oldText": "going\naway\n",
+          "newText": ""
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/codex_patch_delete.txt"
+        }
+      ],
+      "rawInput": {
+        "call_id": "call_apply_patch_delete",
+        "turn_id": "01a22c7f-94e2-7a42-89f1-a637ca99d16b",
+        "auto_approved": false,
+        "changes": {
+          "/tmp/capture-ws/codex_patch_delete.txt": {
+            "type": "delete",
+            "content": "going\naway\n"
+          }
+        }
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_apply_patch_delete",
+      "status": "completed",
+      "title": "Edit /tmp/capture-ws/codex_patch_delete.txt",
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/codex_patch_delete.txt",
+          "oldText": "going\naway\n",
+          "newText": ""
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/codex_patch_delete.txt"
+        }
+      ],
+      "rawOutput": {
+        "call_id": "call_apply_patch_delete",
+        "turn_id": "01a22c7f-94e2-7a42-89f1-a637ca99d16b",
+        "stdout": "Success. Updated the following files:\nD codex_patch_delete.txt\n",
+        "stderr": "",
+        "success": true,
+        "changes": {
+          "/tmp/capture-ws/codex_patch_delete.txt": {
+            "type": "delete",
+            "content": "going\naway\n"
+          }
+        },
+        "status": "completed"
+      }
+    }
+  ],
+  "permission_requests": [
+    {
+      "sessionId": "01a22c7f-94d5-7163-ae05-06e001d28d7c",
+      "toolCall": {
+        "toolCallId": "call_apply_patch_delete",
+        "kind": "edit",
+        "status": "pending",
+        "title": "Edit /tmp/capture-ws/codex_patch_delete.txt",
+        "content": [
+          {
+            "type": "diff",
+            "path": "/tmp/capture-ws/codex_patch_delete.txt",
+            "oldText": "going\naway\n",
+            "newText": ""
+          }
+        ],
+        "locations": [
+          {
+            "path": "/tmp/capture-ws/codex_patch_delete.txt"
+          }
+        ],
+        "rawInput": {
+          "call_id": "call_apply_patch_delete",
+          "turn_id": "01a22c7f-94e2-7a42-89f1-a637ca99d16b",
+          "started_at_ms": 1796042888550,
+          "changes": {
+            "/tmp/capture-ws/codex_patch_delete.txt": {
+              "type": "delete",
+              "content": "going\naway\n"
+            }
+          }
+        }
+      },
+      "options": [
+        {
+          "optionId": "approved",
+          "name": "Yes",
+          "kind": "allow_once"
+        },
+        {
+          "optionId": "abort",
+          "name": "No, provide feedback",
+          "kind": "reject_once"
+        }
+      ]
+    }
+  ]
+}

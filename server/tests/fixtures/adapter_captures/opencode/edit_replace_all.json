@@ -1,0 +1,153 @@
+{
+  "provenance": {
+    "adapter": "opencode",
+    "adapter_package": "opencode-ai@1.19.5",
+    "agent_info": {
+      "name": "OpenCode",
+      "version": "1.19.5"
+    },
+    "image": "nasiko/harness-opencode:0.1.0",
+    "image_id": "sha256:88ba8e462282c6df22e3cfb3cc2ee58303f43c13dd2889edfa14325818d740f1",
+    "host_install": null,
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_OPENCODE_IMAGE=nasiko/harness-opencode:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 opencode_edit_and_write_frames",
+    "model": "scripted"
+  },
+  "scenario": "edit_replace_all",
+  "tool_call_id": "call_edit_replace_all",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_edit_replace_all",
+      "title": "edit",
+      "kind": "edit",
+      "status": "pending",
+      "locations": [],
+      "rawInput": {}
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_edit_replace_all",
+      "status": "in_progress",
+      "kind": "edit",
+      "title": "edit",
+      "locations": [
+        {
+          "path": "/tmp/capture_edit_all.txt"
+        }
+      ],
+      "rawInput": {
+        "filePath": "/tmp/capture_edit_all.txt",
+        "oldString": "foo",
+        "newString": "bar",
+        "replaceAll": true
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_edit_replace_all",
+      "status": "in_progress",
+      "kind": "edit",
+      "title": "edit",
+      "locations": [
+        {
+          "path": "/tmp/capture_edit_all.txt"
+        }
+      ],
+      "rawInput": {
+        "filePath": "/tmp/capture_edit_all.txt",
+        "oldString": "foo",
+        "newString": "bar",
+        "replaceAll": true
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_edit_replace_all",
+      "status": "completed",
+      "title": "tmp/capture_edit_all.txt",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "Edit applied successfully."
+          }
+        },
+        {
+          "type": "diff",
+          "path": "/tmp/capture_edit_all.txt",
+          "oldText": "foo",
+          "newText": "bar"
+        }
+      ],
+      "rawOutput": {
+        "output": "Edit applied successfully.",
+        "metadata": {
+          "diagnostics": {},
+          "diff": "Index: /tmp/capture_edit_all.txt\n===================================================================\n--- /tmp/capture_edit_all.txt\n+++ /tmp/capture_edit_all.txt\n@@ -1,5 +1,5 @@\n-foo a\n+bar a\n keep\n-foo b\n+bar b\n keep\n-foo c\n+bar c\n",
+          "filediff": {
+            "file": "/tmp/capture_edit_all.txt",
+            "patch": "Index: /tmp/capture_edit_all.txt\n===================================================================\n--- /tmp/capture_edit_all.txt\n+++ /tmp/capture_edit_all.txt\n@@ -1,5 +1,5 @@\n-foo a\n+bar a\n keep\n-foo b\n+bar b\n keep\n-foo c\n+bar c\n",
+            "additions": 3,
+            "deletions": 3
+          },
+          "truncated": false
+        }
+      }
+    }
+  ],
+  "permission_requests": [
+    {
+      "sessionId": "ses_dd380398cffea8pjTGsCdtOV75",
+      "toolCall": {
+        "toolCallId": "call_edit_replace_all",
+        "title": "/tmp/capture_edit_all.txt",
+        "kind": "edit",
+        "status": "pending",
+        "locations": [
+          {
+            "path": "/tmp/capture_edit_all.txt"
+          }
+        ],
+        "rawInput": {
+          "filepath": "/tmp/capture_edit_all.txt",
+          "diff": "Index: /tmp/capture_edit_all.txt\n===================================================================\n--- /tmp/capture_edit_all.txt\n+++ /tmp/capture_edit_all.txt\n@@ -1,5 +1,5 @@\n-foo a\n+bar a\n keep\n-foo b\n+bar b\n keep\n-foo c\n+bar c\n"
+        },
+        "content": [
+          {
+            "type": "diff",
+            "path": "/tmp/capture_edit_all.txt",
+            "oldText": "foo a\nkeep\nfoo b\nkeep\nfoo c\n",
+            "newText": "bar a\nkeep\nbar b\nkeep\nbar c\n"
+          }
+        ]
+      },
+      "options": [
+        {
+          "optionId": "once",
+          "kind": "allow_once",
+          "name": "Allow once"
+        },
+        {
+          "optionId": "always",
+          "kind": "allow_always",
+          "name": "Always allow"
+        },
+        {
+          "optionId": "reject",
+          "kind": "reject_once",
+          "name": "Reject"
+        }
+      ]
+    }
+  ]
+}

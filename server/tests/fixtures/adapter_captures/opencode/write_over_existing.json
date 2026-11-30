@@ -1,0 +1,121 @@
+{
+  "provenance": {
+    "adapter": "opencode",
+    "adapter_package": "opencode-ai@1.19.5",
+    "agent_info": {
+      "name": "OpenCode",
+      "version": "1.19.5"
+    },
+    "image": "nasiko/harness-opencode:0.1.0",
+    "image_id": "sha256:88ba8e462282c6df22e3cfb3cc2ee58303f43c13dd2889edfa14325818d740f1",
+    "host_install": null,
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_OPENCODE_IMAGE=nasiko/harness-opencode:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 opencode_edit_and_write_frames",
+    "model": "scripted"
+  },
+  "scenario": "write_over_existing",
+  "tool_call_id": "call_write_over_existing",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_write_over_existing",
+      "title": "write",
+      "kind": "edit",
+      "status": "pending",
+      "locations": [],
+      "rawInput": {}
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_write_over_existing",
+      "status": "in_progress",
+      "kind": "edit",
+      "title": "write",
+      "locations": [
+        {
+          "path": "/tmp/capture_write_over.txt"
+        }
+      ],
+      "rawInput": {
+        "filePath": "/tmp/capture_write_over.txt",
+        "content": "new one\nnew two\nnew three\n"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_write_over_existing",
+      "status": "completed",
+      "title": "tmp/capture_write_over.txt",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "Wrote file successfully."
+          }
+        }
+      ],
+      "rawOutput": {
+        "output": "Wrote file successfully.",
+        "metadata": {
+          "diagnostics": {},
+          "filepath": "/tmp/capture_write_over.txt",
+          "exists": true,
+          "truncated": false
+        }
+      }
+    }
+  ],
+  "permission_requests": [
+    {
+      "sessionId": "ses_dd380398cffea8pjTGsCdtOV75",
+      "toolCall": {
+        "toolCallId": "call_write_over_existing",
+        "title": "/tmp/capture_write_over.txt",
+        "kind": "edit",
+        "status": "pending",
+        "locations": [
+          {
+            "path": "/tmp/capture_write_over.txt"
+          }
+        ],
+        "rawInput": {
+          "filepath": "/tmp/capture_write_over.txt",
+          "diff": "Index: /tmp/capture_write_over.txt\n===================================================================\n--- /tmp/capture_write_over.txt\n+++ /tmp/capture_write_over.txt\n@@ -1,2 +1,3 @@\n-old one\n-old two\n+new one\n+new two\n+new three\n"
+        },
+        "content": [
+          {
+            "type": "diff",
+            "path": "/tmp/capture_write_over.txt",
+            "oldText": "old one\nold two\n",
+            "newText": "new one\nnew two\nnew three\n"
+          }
+        ]
+      },
+      "options": [
+        {
+          "optionId": "once",
+          "kind": "allow_once",
+          "name": "Allow once"
+        },
+        {
+          "optionId": "always",
+          "kind": "allow_always",
+          "name": "Always allow"
+        },
+        {
+          "optionId": "reject",
+          "kind": "reject_once",
+          "name": "Reject"
+        }
+      ]
+    }
+  ]
+}

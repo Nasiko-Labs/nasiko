@@ -1,0 +1,135 @@
+{
+  "provenance": {
+    "adapter": "opencode",
+    "adapter_package": "opencode-ai@1.19.5",
+    "agent_info": {
+      "name": "OpenCode",
+      "version": "1.19.5"
+    },
+    "image": "nasiko/harness-opencode:0.1.0",
+    "image_id": "sha256:88ba8e462282c6df22e3cfb3cc2ee58303f43c13dd2889edfa14325818d740f1",
+    "host_install": null,
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_OPENCODE_IMAGE=nasiko/harness-opencode:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 opencode_apply_patch_frames",
+    "model": "scripted"
+  },
+  "scenario": "apply_patch_add",
+  "tool_call_id": "call_apply_patch_add",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_apply_patch_add",
+      "title": "apply_patch",
+      "kind": "edit",
+      "status": "pending",
+      "locations": [],
+      "rawInput": {}
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_apply_patch_add",
+      "status": "in_progress",
+      "kind": "edit",
+      "title": "apply_patch",
+      "locations": [],
+      "rawInput": {
+        "patchText": "*** Begin Patch\n*** Add File: capture_patch_add.txt\n+hello\n+patch\n*** End Patch"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_apply_patch_add",
+      "status": "completed",
+      "title": "Success. Updated the following files:\nA tmp/capture_patch_add.txt",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "Success. Updated the following files:\nA tmp/capture_patch_add.txt"
+          }
+        }
+      ],
+      "rawOutput": {
+        "output": "Success. Updated the following files:\nA tmp/capture_patch_add.txt",
+        "metadata": {
+          "diff": "Index: /tmp/capture_patch_add.txt\n===================================================================\n--- /tmp/capture_patch_add.txt\n+++ /tmp/capture_patch_add.txt\n@@ -0,0 +1,2 @@\n+hello\n+patch\n\n",
+          "files": [
+            {
+              "filePath": "/tmp/capture_patch_add.txt",
+              "relativePath": "tmp/capture_patch_add.txt",
+              "type": "add",
+              "patch": "Index: /tmp/capture_patch_add.txt\n===================================================================\n--- /tmp/capture_patch_add.txt\n+++ /tmp/capture_patch_add.txt\n@@ -0,0 +1,2 @@\n+hello\n+patch\n",
+              "additions": 2,
+              "deletions": 0
+            }
+          ],
+          "diagnostics": {},
+          "truncated": false
+        }
+      }
+    }
+  ],
+  "permission_requests": [
+    {
+      "sessionId": "ses_dd380552dffeYgrYgK3lEFllwl",
+      "toolCall": {
+        "toolCallId": "call_apply_patch_add",
+        "title": "tmp/capture_patch_add.txt",
+        "kind": "edit",
+        "status": "pending",
+        "locations": [
+          {
+            "path": "/tmp/capture_patch_add.txt"
+          }
+        ],
+        "rawInput": {
+          "filepath": "tmp/capture_patch_add.txt",
+          "diff": "Index: /tmp/capture_patch_add.txt\n===================================================================\n--- /tmp/capture_patch_add.txt\n+++ /tmp/capture_patch_add.txt\n@@ -0,0 +1,2 @@\n+hello\n+patch\n\n",
+          "files": [
+            {
+              "filePath": "/tmp/capture_patch_add.txt",
+              "relativePath": "tmp/capture_patch_add.txt",
+              "type": "add",
+              "patch": "Index: /tmp/capture_patch_add.txt\n===================================================================\n--- /tmp/capture_patch_add.txt\n+++ /tmp/capture_patch_add.txt\n@@ -0,0 +1,2 @@\n+hello\n+patch\n",
+              "additions": 2,
+              "deletions": 0
+            }
+          ]
+        },
+        "content": [
+          {
+            "type": "diff",
+            "path": "/tmp/capture_patch_add.txt",
+            "oldText": "",
+            "newText": "hello\npatch\n"
+          }
+        ]
+      },
+      "options": [
+        {
+          "optionId": "once",
+          "kind": "allow_once",
+          "name": "Allow once"
+        },
+        {
+          "optionId": "always",
+          "kind": "allow_always",
+          "name": "Always allow"
+        },
+        {
+          "optionId": "reject",
+          "kind": "reject_once",
+          "name": "Reject"
+        }
+      ]
+    }
+  ]
+}

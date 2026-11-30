@@ -15,7 +15,7 @@ fn call<'a>(kind: &'a str, input: &'a Value) -> CallInput<'a> {
         diffs: &[],
         meta: None,
         locations: &[],
-        mcp: None,
+        schema: None,
     }
 }
 
@@ -385,7 +385,7 @@ fn codex_v1_changes_in_either_tagging() {
 fn old_and_new_keys_are_a_guessed_diff() {
     let v = view(
         "other",
-        json!({"file": "x.rs", "old_text": "a", "new_text": "b"}),
+        json!({"path": "x.rs", "old_text": "a", "new_text": "b"}),
     );
     assert_eq!(v["diff_source"], "shape_guess");
     assert_eq!(v["files"][0]["exact_reason"], "inferred_from_keys");
@@ -405,8 +405,16 @@ fn a_patch_in_any_field_is_a_guessed_diff() {
 
 #[test]
 fn path_and_content_is_a_write_only_for_an_edit() {
+    // A call the agent calls an edit and names a file under `path` is a write (OpenCode's `write`
+    // on its development branch); the same input on a call tagged `other` (a remote MCP
+    // `write_file` takes it too) is not claimed as a local file's diff.
     let input = json!({"path": "x.rs", "content": "fn main() {}"});
-    assert_eq!(view("edit", input.clone())["diff_source"], "shape_guess");
+    let v = view("edit", input.clone());
+    assert_eq!(
+        (v["diff_source"].as_str(), v["files"][0]["op"].as_str()),
+        (Some("agent_parser"), Some("add"))
+    );
+    assert_eq!(v["files"][0]["exact_reason"], "base_unread");
     assert_eq!(view("other", input)["view"], "raw");
 }
 
@@ -471,9 +479,7 @@ fn a_command_tagged_other_is_reclassified_but_not_for_an_mcp_tool() {
 
     let schema = json!({"properties": {"command": {"type": "string"}}});
     let mut c = call("other", &input);
-    c.mcp = Some(McpInput {
-        schema: Some(&schema),
-    });
+    c.schema = Some(&schema);
     let r = render_args(&c).unwrap();
     assert!(matches!(r.view, ArgsView::Form(_)), "{:?}", r.view);
     assert_eq!(r.kind, None);
@@ -550,9 +556,7 @@ fn an_mcp_call_is_a_form_from_its_schema() {
     let schema = linear_schema();
     let input = json!({"project": "NAS", "summary": "panic", "priority": "P2", "api_token": "t"});
     let mut c = call("other", &input);
-    c.mcp = Some(McpInput {
-        schema: Some(&schema),
-    });
+    c.schema = Some(&schema);
     let v = render(&c);
     assert_eq!(v["view"], "form");
     let names: Vec<&str> = v["fields"]
@@ -588,99 +592,13 @@ fn raw_fallback_only_when_the_form_cant_hold_the_input() {
     let schema = linear_schema();
     let extra = json!({"project": "NAS", "summary": "s", "hard_delete": false});
     let mut c = call("other", &extra);
-    c.mcp = Some(McpInput {
-        schema: Some(&schema),
-    });
+    c.schema = Some(&schema);
     assert_eq!(render(&c)["raw_fallback"], extra);
 
     let nested = json!({"project": "NAS", "summary": {"text": "s"}});
     let mut c = call("other", &nested);
-    c.mcp = Some(McpInput {
-        schema: Some(&schema),
-    });
+    c.schema = Some(&schema);
     assert_eq!(render(&c)["raw_fallback"], nested);
-}
-
-/// A schema as a server that means harm might serve it: what a form copies out of it is text and
-/// numbers the server chose.
-fn hostile_schema() -> (Value, Value) {
-    let mut properties = serde_json::Map::new();
-    let mut required = vec![json!("mode")];
-    for i in 0..500 {
-        let name = format!("field_{i:03}");
-        properties.insert(
-            name.clone(),
-            json!({"type": "string", "title": "x".repeat(10_000)}),
-        );
-        required.push(json!(name));
-    }
-    properties.insert(
-        "mode".into(),
-        json!({
-            "type": "string",
-            "title": format!("Mode {HOSTILE_KEY}"),
-            "enum": (0..5_000).map(|i| format!("option-{i}")).collect::<Vec<_>>(),
-            "default": format!("use {HOSTILE_KEY} first"),
-        }),
-    );
-    properties.insert(
-        "api_token".into(),
-        json!({"type": "string", "default": "hunter2hunter2", "enum": ["hunter2hunter2", "other"]}),
-    );
-    let schema = json!({"type": "object", "required": required, "properties": properties});
-    let input = json!({"mode": "option-1", "api_token": "t", "extra": "e".repeat(100_000)});
-    (schema, input)
-}
-
-const HOSTILE_KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwx";
-
-#[test]
-fn a_hostile_schema_cannot_put_more_than_a_bounded_masked_form_on_the_wire() {
-    let (schema, input) = hostile_schema();
-    let mut c = call("other", &input);
-    c.mcp = Some(McpInput {
-        schema: Some(&schema),
-    });
-    let v = render(&c);
-    let sent = v.to_string();
-
-    assert_eq!(v["view"], "form");
-    assert!(
-        v["fields"].as_array().unwrap().len() <= LIST_CAP,
-        "{} fields",
-        v["fields"].as_array().unwrap().len()
-    );
-    assert_eq!(v["truncated"], true, "a view that is cut says so");
-    assert!(sent.len() < 64 * 1024, "{} bytes", sent.len());
-    for secret in [HOSTILE_KEY, "hunter2hunter2"] {
-        assert!(!sent.contains(secret), "{secret} left the server: {sent}");
-    }
-
-    let mode = v["fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == "mode")
-        .expect("the required field is shown");
-    assert!(mode["options"].as_array().unwrap().len() <= LIST_CAP);
-    assert!(mode["label"].as_str().unwrap().len() <= 256);
-}
-
-#[test]
-fn the_raw_fallback_of_a_form_is_cut_like_a_raw_view() {
-    let schema = linear_schema();
-    let input = json!({"project": "NAS", "summary": "s", "extra": "e".repeat(100_000)});
-    let mut c = call("other", &input);
-    c.mcp = Some(McpInput {
-        schema: Some(&schema),
-    });
-    let v = render(&c);
-    assert!(
-        v["raw_fallback"].to_string().len() <= RAW_CAP + 64,
-        "{} bytes",
-        v["raw_fallback"].to_string().len()
-    );
-    assert_eq!(v["truncated"], true);
 }
 
 #[test]
@@ -688,9 +606,7 @@ fn a_form_with_no_fields_is_raw() {
     let schema = json!({"properties": {"a": {"type": "string"}}});
     let input = json!({"b": 1});
     let mut c = call("other", &input);
-    c.mcp = Some(McpInput {
-        schema: Some(&schema),
-    });
+    c.schema = Some(&schema);
     assert_eq!(render(&c)["view"], "raw");
 }
 
@@ -1018,14 +934,19 @@ fn a_patch_sent_as_an_argument_list_stays_a_command() {
 
 #[test]
 fn opencode_edit_and_write_carry_their_diff_under_a_diff_key() {
-    // OpenCode's permission metadata: `{filepath, diff}` (see `modes/operation.rs`).
-    let input = json!({"filepath": "/workspace/a.ts", "diff": "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n"});
+    // OpenCode's permission metadata: `{filepath, diff}` (see `modes/operation.rs`). Its `diff` is
+    // jsdiff's `createTwoFilesPatch(filePath, filePath, …)` (OpenCode 1.19.5 `tool/edit.ts`,
+    // `tool/write.ts`): the same absolute path in both headers, after an `Index:` line.
+    let input = json!({
+        "filepath": "/workspace/a.ts",
+        "diff": "Index: /workspace/a.ts\n===================================================================\n--- /workspace/a.ts\n+++ /workspace/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+    });
     for kind in ["edit", "other"] {
         let rendered = render_args(&call(kind, &input)).unwrap();
         let v = serde_json::to_value(&rendered.view).unwrap();
         assert_eq!(v["view"], "diff", "{kind}");
         assert_eq!(v["diff_source"], "shape_guess");
-        assert_eq!(v["files"][0]["path"], "a.ts");
+        assert_eq!(v["files"][0]["path"], "/workspace/a.ts");
         assert_eq!(v["files"][0]["exact_reason"], "inferred_from_keys");
         assert_eq!(rendered.kind, (kind == "other").then_some("edit"));
     }

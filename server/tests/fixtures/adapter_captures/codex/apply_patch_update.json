@@ -1,0 +1,141 @@
+{
+  "provenance": {
+    "adapter": "codex",
+    "adapter_package": "@zed-industries/codex-acp@0.16.0",
+    "agent_info": {
+      "name": "codex-acp",
+      "title": "Codex",
+      "version": "0.16.0"
+    },
+    "image": null,
+    "image_id": null,
+    "host_install": "run on the recording machine (macOS arm64), not in an image: `npm install @zed-industries/codex-acp@0.16.0` in a clean directory runs its codex-acp-darwin-arm64 binary, which embeds Codex's core (codex rust-v0.137.0) and needs no separate @openai/codex. approval_policy = untrusted, as Nasiko's ask posture; sandbox_mode = danger-full-access, where Nasiko's is workspace-write.",
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "(cd <dir> && npm install @zed-industries/codex-acp@0.16.0) && NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CODEX_ACP_DIR=<dir> cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 codex_patch_frames",
+    "model": "scripted"
+  },
+  "scenario": "apply_patch_update",
+  "tool_call_id": "call_apply_patch_update",
+  "wire_order": [
+    "update",
+    "permission_request",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_apply_patch_update",
+      "title": "Edit /tmp/capture-ws/codex_patch_update.txt",
+      "kind": "edit",
+      "status": "in_progress",
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/codex_patch_update.txt",
+          "oldText": "line one\nline two\nline three\n",
+          "newText": "line one\nline 2 (patched)\nline three\n"
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/codex_patch_update.txt"
+        }
+      ],
+      "rawInput": {
+        "call_id": "call_apply_patch_update",
+        "turn_id": "01a22c7f-94e2-7a42-89f1-a637ca99d16b",
+        "auto_approved": false,
+        "changes": {
+          "/tmp/capture-ws/codex_patch_update.txt": {
+            "type": "update",
+            "unified_diff": "@@ -1,3 +1,3 @@\n line one\n-line two\n+line 2 (patched)\n line three\n",
+            "move_path": null
+          }
+        }
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_apply_patch_update",
+      "status": "completed",
+      "title": "Edit /tmp/capture-ws/codex_patch_update.txt",
+      "content": [
+        {
+          "type": "diff",
+          "path": "/tmp/capture-ws/codex_patch_update.txt",
+          "oldText": "line one\nline two\nline three\n",
+          "newText": "line one\nline 2 (patched)\nline three\n"
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/codex_patch_update.txt"
+        }
+      ],
+      "rawOutput": {
+        "call_id": "call_apply_patch_update",
+        "turn_id": "01a22c7f-94e2-7a42-89f1-a637ca99d16b",
+        "stdout": "Success. Updated the following files:\nM codex_patch_update.txt\n",
+        "stderr": "",
+        "success": true,
+        "changes": {
+          "/tmp/capture-ws/codex_patch_update.txt": {
+            "type": "update",
+            "unified_diff": "@@ -1,3 +1,3 @@\n line one\n-line two\n+line 2 (patched)\n line three\n",
+            "move_path": null
+          }
+        },
+        "status": "completed"
+      }
+    }
+  ],
+  "permission_requests": [
+    {
+      "sessionId": "01a22c7f-94d5-7163-ae05-06e001d28d7c",
+      "toolCall": {
+        "toolCallId": "call_apply_patch_update",
+        "kind": "edit",
+        "status": "pending",
+        "title": "Edit /tmp/capture-ws/codex_patch_update.txt",
+        "content": [
+          {
+            "type": "diff",
+            "path": "/tmp/capture-ws/codex_patch_update.txt",
+            "oldText": "line one\nline two\nline three\n",
+            "newText": "line one\nline 2 (patched)\nline three\n"
+          }
+        ],
+        "locations": [
+          {
+            "path": "/tmp/capture-ws/codex_patch_update.txt"
+          }
+        ],
+        "rawInput": {
+          "call_id": "call_apply_patch_update",
+          "turn_id": "01a22c7f-94e2-7a42-89f1-a637ca99d16b",
+          "started_at_ms": 1796042888476,
+          "changes": {
+            "/tmp/capture-ws/codex_patch_update.txt": {
+              "type": "update",
+              "unified_diff": "@@ -1,3 +1,3 @@\n line one\n-line two\n+line 2 (patched)\n line three\n",
+              "move_path": null
+            }
+          }
+        }
+      },
+      "options": [
+        {
+          "optionId": "approved",
+          "name": "Yes",
+          "kind": "allow_once"
+        },
+        {
+          "optionId": "abort",
+          "name": "No, provide feedback",
+          "kind": "reject_once"
+        }
+      ]
+    }
+  ]
+}

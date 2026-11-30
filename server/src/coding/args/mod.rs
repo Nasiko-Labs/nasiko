@@ -5,17 +5,19 @@
 //!
 //! A view comes from the first source that recognizes the call:
 //! 1. the agent's ACP diff (`acp_diff`),
-//! 2. a git patch (Codex v2 `patch`, or `_meta.diff_git_patch`) (`patch_in_input`, `patch_in_meta`),
+//! 2. a git patch in the call's input or `_meta` (`patch_in_input`, `patch_in_meta`),
 //! 3. a parser for a known agent's tool input (`agent_parser`),
 //! 4. a guess from the input's shape (`shape_guess`),
-//! 5. the command, path and fetch views, by the call's kind and keys,
+//! 5. the command, path, fetch and form views, by the call's kind and keys,
 //! 6. the raw input, secrets masked.
 //!
-//! A call to one of the MCP gateway's tools ([`CallInput::mcp`]) is none of 2 to 5: its arguments
-//! are the tool's own, run on its server and not in the sandbox, so they are a form from the
-//! tool's schema when that is known, else the raw input, and the call asks for nothing
-//! [`risk`] could judge from them (`mcp_view`).
+//! No adapter Nasiko pins sends source 2 (Codex `codex-acp` 0.16.0 sends a `changes` map, read by
+//! source 3); it is for a newer adapter's `patch` text, and costs nothing while none does.
 //!
+//! The person approves what the view shows, so a diff view is never built for a call that names a
+//! file the diff leaves out (two path keys that differ, or a path beside a patch for another
+//! file): it is shown raw, with every path it names judged for risk. The keys that name a file are
+//! the ones the mode gate reads (`parsers::PATH_KEYS`), held equal to the gate's by a test.
 //! A call that is a command (an `execute` call, or an `other` one with a `command`) is never
 //! read as a patch from its text: the loose detectors of 2 and 4 find patch-looking lines in any
 //! string, and a command that carries a heredoc, a `.diff` it writes or an `apply_patch` block
@@ -26,11 +28,14 @@
 //! the event stream so the server keeps the real text it compares and hashes.
 
 mod bound;
+#[cfg(test)]
+mod capture_tests;
 mod diff;
 mod exact;
 mod mask;
-mod mcp;
 mod parsers;
+#[cfg(test)]
+mod path_tests;
 mod risk;
 mod shell;
 #[cfg(test)]
@@ -44,8 +49,8 @@ use super::events::Location;
 pub(crate) use bound::{DiffLink, bounded};
 pub use exact::{FileRead, base_hash, upgrade};
 pub(crate) use mask::{mask_files, mask_json, mask_text, mask_title};
-pub use mcp::{McpFacts, McpInfo};
-pub use risk::{Asked, Risk, risk};
+use risk::Touch;
+pub use risk::{Asked, McpFacts, Risk, risk};
 
 /// What replaces a masked value.
 pub const MASK: &str = "••••";
@@ -72,15 +77,7 @@ pub struct CallInput<'a> {
     /// The call's ACP `_meta`.
     pub meta: Option<&'a Value>,
     pub locations: &'a [Location],
-    /// Set when the call is to one of the MCP gateway's tools. Whether the tool's schema is known
-    /// is a separate matter, and a call is an MCP call either way.
-    pub mcp: Option<McpInput<'a>>,
-}
-
-/// What is known of the MCP tool a call goes to, for drawing its arguments.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct McpInput<'a> {
-    /// The tool's `inputSchema`; `None` while it is not known (or was too large to keep).
+    /// The MCP tool's `inputSchema`, when the call is to a known MCP tool.
     pub schema: Option<&'a Value>,
 }
 
@@ -141,7 +138,8 @@ pub struct FileDiff {
     pub old_path: Option<String>,
     pub added: usize,
     pub removed: usize,
-    /// Whether the hunks are the real change at real line numbers.
+    /// Whether the hunks are the whole change the file will undergo, at real line numbers: for an
+    /// edit that replaces every occurrence, every place it lands.
     pub exact: bool,
     /// Why not, whenever `exact` is false.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +152,11 @@ pub struct FileDiff {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_hash: Option<String>,
     pub hunks: Vec<Hunk>,
+    /// The edit replaces every occurrence of its old text in the file, not only the first (Claude
+    /// Code's `replace_all`, OpenCode's `replaceAll`). Until the file is read the hunks show the
+    /// old and new text once and `exact` is false; read, they show every place.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replace_all: bool,
     /// The whole old text, only when the source carried it and both texts fit the cap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
@@ -165,6 +168,18 @@ pub struct FileDiff {
     /// Where the whole diff can be fetched when it was cut (R4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_url: Option<String>,
+    /// A snippet edit's old and new text exactly as the agent sent them, which the hunks (one line
+    /// at a time) do not keep: where the edit lands in the file has to match where the agent's own
+    /// tool matches it. Never sent.
+    #[serde(skip)]
+    snippets: Vec<Snippet>,
+}
+
+/// One search-and-replace: the text an agent replaces and the text it puts in its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snippet {
+    old: String,
+    new: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -294,11 +309,6 @@ pub struct FormView {
     pub raw_fallback: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub redacted: Vec<String>,
-    /// Set when the form was cut to keep the event small: fields left out (it lists at most
-    /// [`LIST_CAP`]), or a value, title, choice or `raw_fallback` shortened. A cut `raw_fallback`
-    /// is then the cut JSON text, as a raw view's input is.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -342,16 +352,17 @@ pub struct Binary {
 /// The view for a call, or `None` when it carries nothing to show (no input and no diff).
 pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
     if !call.diffs.is_empty() {
+        // Codex's own `changes` first: it carries what its ACP diffs leave out (see the parser).
+        if let Some(files) = call.raw_input.and_then(parsers::codex_changes) {
+            return Some(diff_view(call, DiffSource::AgentParser, files));
+        }
         let files = acp_files(call.diffs, call.kind);
         return Some(diff_view(call, DiffSource::AcpDiff, files));
     }
     let input = call.raw_input?;
-    if let Some(mcp) = &call.mcp {
-        return Some(mcp_view(mcp, input));
-    }
     // Read once, before the sources that scan text for a patch: a command is not one. An `execute`
     // call counts as a command whatever its keys: the agent said it runs something.
-    let command = parsers::command(call.kind, input);
+    let command = parsers::command(call.kind, input, call.schema.is_some());
     let scans_text = command.is_none() && call.kind != "execute";
     let input_patch = patch_in_input(call).filter(|_| scans_text);
     if let Some(files) = input_patch
@@ -366,6 +377,7 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
             return Some(diff_view(call, DiffSource::AgentParser, files));
         }
         Some(parsers::Parsed::Raw(note)) => return Some(plain(raw(input, Some(note)))),
+        Some(parsers::Parsed::Ambiguous(note)) => return Some(ambiguous(input, note)),
         None => {}
     }
     if scans_text && let Some(files) = parsers::shape_guess(call.kind, input) {
@@ -379,24 +391,17 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
             "execute",
         ));
     }
-    if let Some((view, asked)) = parsers::fetch(call.kind, input) {
+    if let Some((view, asked)) = parsers::fetch(call.kind, input, call.schema.is_some()) {
         return Some(reclassified(call, ArgsView::Fetch(view), asked, "fetch"));
     }
     if let Some((view, asked)) = parsers::paths(call.kind, input, call.locations) {
         let kind = view.op.kind();
         return Some(reclassified(call, ArgsView::Paths(view), asked, kind));
     }
+    if let Some(view) = call.schema.and_then(|s| parsers::form(s, input)) {
+        return Some(plain(ArgsView::Form(view)));
+    }
     Some(plain(raw(input, raw_note(call.kind))))
-}
-
-/// An MCP tool's arguments, drawn as the tool's own: a form when its schema is known, else the raw
-/// input. They are not a harness operation (the tool runs on its server, not in the sandbox), so
-/// none of the sources that read a patch, a command, a URL or a path out of an input is asked,
-/// and the call asks for nothing [`risk`] could judge from them: only what Nasiko holds of the
-/// tool's server counts ([`McpFacts`]).
-fn mcp_view(mcp: &McpInput<'_>, input: &Value) -> Rendered {
-    let form = mcp.schema.and_then(|schema| parsers::form(schema, input));
-    plain(form.map_or_else(|| raw(input, None), ArgsView::Form))
 }
 
 /// The files of a call's ACP diffs, none taken for a whole file (see [`diff::from_acp_diffs`]).
@@ -415,8 +420,9 @@ pub fn parse_patch(patch: &str) -> Vec<FileDiff> {
     diff::parse_unified(patch, None)
 }
 
-/// Codex v2's `patch`: text the agent wrote in the call's input, taken for a patch when it reads
-/// like one.
+/// A `patch` text in the call's input, taken for a patch when it reads like one. No adapter Nasiko
+/// pins sends it. A newer Codex adapter's patch is an object on an ACP v2 diff
+/// (`patch: {format, text}`), which this protocol-v1 client never receives, so only a string is read.
 fn patch_in_input<'a>(call: &CallInput<'a>) -> Option<&'a str> {
     call.raw_input
         .and_then(|input| input.get("patch"))
@@ -424,14 +430,25 @@ fn patch_in_input<'a>(call: &CallInput<'a>) -> Option<&'a str> {
         .filter(|patch| diff::looks_unified(patch))
 }
 
-/// `_meta.diff_git_patch`: the agent's own structured claim about what the call changes.
+/// The call's own `_meta.diff_git_patch`, the agent's structured claim about what it changes. No
+/// adapter Nasiko pins sends it: Codex 2.x puts that key on the `_meta` of a diff content item
+/// (which [`AcpDiff`] does not carry), not on the tool call.
 fn patch_in_meta<'a>(call: &CallInput<'a>) -> Option<&'a str> {
     call.meta
         .and_then(|meta| meta.get("diff_git_patch"))
         .and_then(Value::as_str)
 }
 
-fn diff_view(call: &CallInput<'_>, source: DiffSource, files: Vec<FileDiff>) -> Rendered {
+/// Why a call is shown raw when its input names a file the diff would leave out.
+const MORE_THAN_ONE_FILE: &str = "The call names more than one file, so no single diff is shown.";
+
+fn diff_view(call: &CallInput<'_>, source: DiffSource, mut files: Vec<FileDiff>) -> Rendered {
+    if let Some(input) = call.raw_input {
+        if parsers::names_a_path_the_diff_leaves_out(input, &files) {
+            return ambiguous(input, MORE_THAN_ONE_FILE);
+        }
+        mark_replace_all(&mut files, input);
+    }
     let asked = Asked::diff(&files);
     let view = ArgsView::Diff(DiffView {
         diff_source: source,
@@ -439,6 +456,37 @@ fn diff_view(call: &CallInput<'_>, source: DiffSource, files: Vec<FileDiff>) -> 
         redacted: Vec::new(),
     });
     reclassified(call, view, asked, "edit")
+}
+
+/// Flag the edit of `files` as replacing every occurrence, when the call's input says so. Only a
+/// single search-and-replace is flagged: what a flag would mean for several is not known.
+fn mark_replace_all(files: &mut [FileDiff], input: &Value) {
+    if !parsers::replaces_all(input) {
+        return;
+    }
+    if let [file] = files
+        && file.op == FileOp::Modify
+        && file.exact_reason == Some(ExactReason::SnippetOnly)
+        && file.snippets.len() <= 1
+    {
+        file.replace_all = true;
+    }
+}
+
+/// The raw view of a call whose input cannot be read one way, with every file it names still
+/// judged for risk.
+fn ambiguous(input: &Value, note: &'static str) -> Rendered {
+    let named = parsers::named_paths_of(input);
+    let asked = if named.is_empty() {
+        Asked::Nothing
+    } else {
+        Asked::Paths(named.into_iter().map(|p| (p, Touch::Write)).collect())
+    };
+    Rendered {
+        view: raw(input, Some(note)),
+        kind: None,
+        asked,
+    }
 }
 
 /// `view`, with Nasiko's `kind` for it when the agent tagged the call only `other`.
@@ -450,7 +498,7 @@ fn reclassified(
 ) -> Rendered {
     Rendered {
         view,
-        kind: (call.kind == "other" && call.mcp.is_none()).then_some(kind),
+        kind: (call.kind == "other" && call.schema.is_none()).then_some(kind),
         asked,
     }
 }

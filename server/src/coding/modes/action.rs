@@ -14,7 +14,7 @@ use serde_json::Value;
 
 /// The `rawInput` keys the harnesses carry a file path under: OpenCode's `filepath`, Claude Code's
 /// `file_path` / `notebook_path`, a patch's `movePath`, and the plain `path` several use.
-const RAW_INPUT_PATH_KEYS: [&str; 6] = [
+pub(crate) const RAW_INPUT_PATH_KEYS: [&str; 6] = [
     "filepath",
     "filePath",
     "file_path",
