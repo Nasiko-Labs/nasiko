@@ -395,6 +395,78 @@ describe('providers', () => {
     expect(within(providers).getByText(copy.registryWayOut)).toBeInTheDocument()
   })
 
+  it('explains a price-gated provider: hidden models, a failed price update, a model without tools', async () => {
+    const together = {
+      id: '00000000-0000-4000-8000-0000000000aa',
+      label: 'together',
+      display_name: 'Together AI',
+      base_url: 'https://api.together.xyz/v1',
+      default_model: null,
+      catalog_sync_enabled: true,
+      api_key_set: true,
+      last_sync_at: null,
+      last_sync_status: null,
+      last_sync_error: null,
+      last_pricing_sync_at: new Date(now()).toISOString(),
+      last_pricing_sync_status: 'failed',
+      last_pricing_sync_error: 'price book unreachable',
+      last_pricing_success_at: null,
+      last_pricing_success_models: null,
+      created_at: new Date(now()).toISOString(),
+    }
+    const entry = (model: string, supports_tools?: boolean) => ({
+      model,
+      input_price_per_1m: 1,
+      output_price_per_1m: 2,
+      pricing_available: true,
+      supports_tools,
+    })
+    server.use(
+      http.get('/api/custom-providers', () =>
+        HttpResponse.json({ data: [together], status_code: 200, message: 'ok' }),
+      ),
+      http.get('/api/llm-router/providers', () =>
+        HttpResponse.json({
+          data: [
+            {
+              provider: 'together',
+              provider_id: together.id,
+              display_name: 'Together AI',
+              price_gated: true,
+              hidden_models: 74,
+              models: [entry('with-tools', true), entry('chat-only', false)],
+            },
+          ],
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp('/router')
+    await ready()
+    await showTab(copy.anchors.providers)
+    const row = (await screen.findByText('Together AI')).closest('tr')!
+    expect(row).toHaveTextContent(copy.hiddenModels(2, 74))
+    expect(row).toHaveTextContent(copy.prices.failedNone('price book unreachable'))
+    expect(within(row).getAllByText(copy.noTools)).toHaveLength(1)
+  })
+
+  it('a preset fills the name and the base URL the server recognises', async () => {
+    renderApp('/router')
+    await ready()
+    await showTab(copy.anchors.providers)
+    await userEvent.click(screen.getByRole('button', { name: copy.addCustom }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Fireworks' }))
+    expect(screen.getByLabelText(copy.cpBaseUrl)).toHaveValue(
+      'https://api.fireworks.ai/inference/v1',
+    )
+    expect(screen.getByLabelText(copy.cpName)).toHaveValue('Fireworks')
+    // Other is the blank form: it clears what the preset filled.
+    await userEvent.click(screen.getByRole('button', { name: copy.cpPresetOther }))
+    expect(screen.getByLabelText(copy.cpBaseUrl)).toHaveValue('')
+    expect(screen.getByLabelText(copy.cpName)).toHaveValue('')
+  })
+
   it('a failed catalog read shows its error without breaking the page', async () => {
     configureMocks({ routerVariants: ['router-catalog-fail'] })
     renderApp('/router')

@@ -1,6 +1,6 @@
 /**
- * Providers (plan §4.1, §4.6): the catalog with prices, custom providers (sync status; anyone adds one, its creator
- * or a superuser gets its actions inline) and the read-only tier registry. A provider the router can't call (not built in, not a registered custom
+ * Providers (plan §4.1, §4.6): the catalog with prices, custom providers (sync status; superuser actions inline)
+ * and the read-only tier registry. A provider the router can't call (not built in, not a registered custom
  * provider) says so instead of looking usable.
  */
 import { AlertTriangle, MoreHorizontal } from 'lucide-react'
@@ -56,7 +56,6 @@ export function ProvidersSection({
   custom,
   registry,
   superuser,
-  viewer,
   onAdd,
   onEdit,
 }: {
@@ -64,12 +63,9 @@ export function ProvidersSection({
   custom: Q<CustomProvider[]>
   registry: Q<ModelMapping[]>
   superuser: boolean
-  /** The signed-in user's id: a provider they registered gets its actions. */
-  viewer?: string
   onAdd: () => void
   onEdit: (p: CustomProvider) => void
 }) {
-  const canManage = (p: CustomProvider) => superuser || (!!viewer && p.created_by === viewer)
   const customs = custom.data ?? []
   const labels = customs.map((c) => c.label)
   const byLabel = new Map(customs.map((c) => [c.label, c]))
@@ -81,6 +77,8 @@ export function ProvidersSection({
         provider: c.label,
         provider_id: c.id,
         display_name: c.display_name,
+        price_gated: false,
+        hidden_models: 0,
         models: [],
       })
   return (
@@ -98,9 +96,11 @@ export function ProvidersSection({
           <span className="text-sm text-muted-foreground">
             {catalog.data ? copy.providersCount(groups.length) : null}
           </span>
-          <Button size="sm" onClick={onAdd} className="ml-auto pointer-coarse:min-h-11">
-            {copy.addCustom}
-          </Button>
+          {superuser ? (
+            <Button size="sm" onClick={onAdd} className="ml-auto pointer-coarse:min-h-11">
+              {copy.addCustom}
+            </Button>
+          ) : null}
         </div>
         {catalog.isPending ? (
           <div className="p-2">
@@ -129,22 +129,19 @@ export function ProvidersSection({
                 </TableRow>
               </TableHeader>
               <TableBody className="max-sm:block">
-                {groups.map((g) => {
-                  const c = byLabel.get(g.provider)
-                  return (
-                    <ProviderRow
-                      key={g.provider}
-                      group={g}
-                      custom={c}
-                      routable={isRoutable(g.provider, labels)}
-                      manage={!!c && canManage(c)}
-                      onEdit={onEdit}
-                    />
-                  )
-                })}
+                {groups.map((g) => (
+                  <ProviderRow
+                    key={g.provider}
+                    group={g}
+                    custom={byLabel.get(g.provider)}
+                    routable={isRoutable(g.provider, labels)}
+                    superuser={superuser}
+                    onEdit={onEdit}
+                  />
+                ))}
               </TableBody>
             </Table>
-            {!customs.length && custom.data ? (
+            {superuser && !customs.length && custom.data ? (
               <p className="border-t border-border px-4 py-2 text-xs text-muted-foreground">
                 {copy.noCustom}
               </p>
@@ -170,13 +167,13 @@ function ProviderRow({
   group,
   custom,
   routable,
-  manage,
+  superuser,
   onEdit,
 }: {
   group: ProviderCatalog
   custom?: CustomProvider
   routable: boolean
-  manage: boolean
+  superuser: boolean
   onEdit: (p: CustomProvider) => void
 }) {
   return (
@@ -188,6 +185,7 @@ function ProviderRow({
         </div>
         {custom ? <p className="font-mono text-xs text-muted-foreground">{custom.label}</p> : null}
         {custom ? <SyncStatus p={custom} /> : null}
+        {custom ? <PriceStatus p={custom} /> : null}
         {!routable ? (
           <p className="flex items-start gap-1 text-xs text-warning">
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />{' '}
@@ -206,15 +204,28 @@ function ProviderRow({
                     ? `${price(m.input_price_per_1m)} / ${price(m.output_price_per_1m)}`
                     : copy.noPrice}
                 </span>
+                {m.supports_tools === false ? (
+                  <>
+                    {' '}
+                    <Badge variant="outline" className="font-sans text-warning">
+                      {copy.noTools}
+                    </Badge>
+                  </>
+                ) : null}
               </li>
             ))}
           </ul>
-        ) : (
+        ) : group.hidden_models ? null : (
           <span className="text-xs text-muted-foreground">{copy.noModels}</span>
         )}
+        {group.hidden_models ? (
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            {copy.hiddenModels(group.models.length, group.hidden_models)}
+          </p>
+        ) : null}
       </TableCell>
       <TableCell className={cn(CELL, 'sm:text-right')}>
-        {custom && manage ? <CustomMenu p={custom} onEdit={onEdit} /> : null}
+        {custom && superuser ? <CustomMenu p={custom} onEdit={onEdit} /> : null}
       </TableCell>
     </TableRow>
   )
@@ -232,6 +243,21 @@ function SyncStatus({ p }: { p: CustomProvider }) {
       {text}
     </p>
   )
+}
+
+/** The price update's outcome; nothing on a server that doesn't report one. */
+function PriceStatus({ p }: { p: CustomProvider }) {
+  if (p.last_pricing_sync_status === undefined) return null
+  const failed = p.last_pricing_sync_status === 'failed'
+  const err = p.last_pricing_sync_error ?? 'unknown error'
+  const text = failed
+    ? p.last_pricing_success_at
+      ? copy.prices.failedStale(err, relTime(p.last_pricing_success_at))
+      : copy.prices.failedNone(err)
+    : p.last_pricing_success_at
+      ? copy.prices.updated(relTime(p.last_pricing_success_at), p.last_pricing_success_models)
+      : copy.prices.never
+  return <p className={`text-xs ${failed ? 'text-warning' : 'text-muted-foreground'}`}>{text}</p>
 }
 
 function CustomMenu({ p, onEdit }: { p: CustomProvider; onEdit: (p: CustomProvider) => void }) {

@@ -642,10 +642,12 @@ describe('dedupeCatalog (step 0 drift 1: overlapping open pricing rows)', () => 
     effective_until: null,
     pricing_available: true,
   })
+  const ungated = { price_gated: false, hidden_models: 0 }
   it('keeps one entry per model, the row with the latest effective_from', () => {
     const [g] = dedupeCatalog([
       {
         provider: 'gemini',
+        ...ungated,
         models: [
           m('gemini-2.5-flash', 'boot seed (static list)', '2026-09-16T17:53:14.750837Z', 0.15),
           m('gemini-2.5-pro', 'boot seed (static list)', '2026-09-16T17:53:14.750360Z'),
@@ -660,10 +662,10 @@ describe('dedupeCatalog (step 0 drift 1: overlapping open pricing rows)', () => 
     ])
   })
   it('keeps the first row on a tie or with no dates, and leaves unique groups untouched', () => {
-    const unique = { provider: 'openai', models: [m('gpt-4o', 'a', null)] }
+    const unique = { provider: 'openai', ...ungated, models: [m('gpt-4o', 'a', null)] }
     const [a, b] = dedupeCatalog([
       unique,
-      { provider: 'x', models: [m('m', 'first', null), m('m', 'second', null)] },
+      { provider: 'x', ...ungated, models: [m('m', 'first', null), m('m', 'second', null)] },
     ])
     expect(a).toBe(unique)
     expect(b!.models.map((x) => x.notes)).toEqual(['first'])

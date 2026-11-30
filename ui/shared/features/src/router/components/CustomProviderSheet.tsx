@@ -1,12 +1,10 @@
 /**
- * Add (anyone) or edit (its creator or a superuser) a custom provider (plan §4.6). Test posts the typed base URL and key (the server's test
+ * Add or edit a custom provider (plan §4.6, superuser). Test posts the typed base URL and key (the server's test
  * endpoint takes them, not a provider id), so testing a saved provider needs its key typed again. The key is
  * write-only; the base URL must be http(s); test output renders as text only (eng #12). The endpoint type (`kind`) is
  * chosen on a create only: the server can't change it later. Azure also needs its `api-version`.
  */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useQuery } from '@tanstack/react-query'
-import { meQuery } from '@nasiko/data-access/auth'
 import { useEffect, useId, useState } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { z } from 'zod'
@@ -48,6 +46,14 @@ const URL_PLACEHOLDER: Record<ProviderKind, string> = {
   'azure-openai': 'https://my-resource.openai.azure.com',
   'bedrock-converse': 'https://bedrock-runtime.us-west-2.amazonaws.com',
 }
+
+/** The providers the server prices from their own model list; the host is how it recognises them. */
+const PRESETS = [
+  { name: 'Together AI', url: 'https://api.together.xyz/v1' },
+  { name: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1' },
+  { name: 'Novita', url: 'https://api.novita.ai/openai/v1' },
+  { name: 'Mistral', url: 'https://api.mistral.ai/v1' },
+]
 
 const origin = (v: string) => safeHttpUrl(v.trim()) && new URL(v.trim()).origin
 
@@ -117,8 +123,6 @@ export function CustomProviderSheet({
 }
 
 function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
-  // A superuser's provider is shared with everyone; a member's is theirs alone (custom_providers.rs).
-  const shared = !!useQuery(meQuery).data?.is_superuser
   const ids = useId()
   const announce = useAnnounce()
   const save = useSaveCustomProvider()
@@ -149,6 +153,7 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
   const [saveError, setSaveError] = useState<unknown>(null)
   const errs = fieldErrors(schema, { name, kind, apiVersion, baseUrl, key, defaultModel, sync })
   const azure = kind === 'azure-openai'
+  const preset = PRESETS.find((p) => p.url === baseUrl)
   // Sent only for Azure: the server ignores it elsewhere, and keeps its column null there.
   const version = azure ? { api_version: apiVersion.trim() } : {}
   const urlBad = !!baseUrl && !safeHttpUrl(baseUrl.trim())
@@ -217,7 +222,7 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
         <SheetTitle>
           {mode.kind === 'create' ? copy.cpNew : copy.cpEdit(mode.provider.display_name)}
         </SheetTitle>
-        <SheetDescription>{copy.cpDescription(shared)}</SheetDescription>
+        <SheetDescription>{copy.cpDescription}</SheetDescription>
       </SheetHeader>
       <form
         className="flex min-h-0 flex-1 flex-col"
@@ -229,6 +234,45 @@ function Body({ mode, onClose }: { mode: CustomMode; onClose: () => void }) {
       >
         <LeaveGuard when={isDirty && !busy} />
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-sm">
+          {src ? null : (
+            <div role="group" aria-label={copy.cpPresets} className="space-y-1">
+              <p className="text-sm font-medium">{copy.cpPresets}</p>
+              <div className="flex flex-wrap gap-1.5">
+                {PRESETS.map((preset) => (
+                  <Button
+                    key={preset.name}
+                    type="button"
+                    size="sm"
+                    variant={baseUrl === preset.url ? 'secondary' : 'outline'}
+                    aria-pressed={baseUrl === preset.url}
+                    className="pointer-coarse:min-h-11"
+                    onClick={() => {
+                      setValue('name', preset.name, { shouldDirty: true })
+                      setValue('kind', 'openai', { shouldDirty: true })
+                      setValue('baseUrl', preset.url, { shouldDirty: true })
+                    }}
+                  >
+                    {preset.name}
+                  </Button>
+                ))}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={preset ? 'outline' : 'secondary'}
+                  aria-pressed={!preset}
+                  className="pointer-coarse:min-h-11"
+                  onClick={() => {
+                    if (!preset) return
+                    setValue('name', '', { shouldDirty: true })
+                    setValue('baseUrl', '', { shouldDirty: true })
+                  }}
+                >
+                  {copy.cpPresetOther}
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">{copy.cpPresetsHint}</p>
+            </div>
+          )}
           <Field className="gap-1">
             <FieldLabel htmlFor={`${ids}-n`}>{copy.cpName}</FieldLabel>
             <Input

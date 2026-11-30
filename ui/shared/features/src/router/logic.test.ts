@@ -70,12 +70,19 @@ const ok = (r: AgentRouting): RowRead => ({ state: 'ok', routing: r })
 const catalog: ProviderCatalog[] = [
   {
     provider: 'openai',
+    price_gated: false,
+    hidden_models: 0,
     models: [
       { model: 'gpt-4o', pricing_available: true },
       { model: 'gpt-4o-mini', pricing_available: true },
     ],
   },
-  { provider: 'anthropic', models: [{ model: 'claude-sonnet-4', pricing_available: true }] },
+  {
+    provider: 'anthropic',
+    price_gated: false,
+    hidden_models: 0,
+    models: [{ model: 'claude-sonnet-4', pricing_available: true }],
+  },
 ]
 const idx = catalogIndex(catalog)
 
@@ -460,9 +467,9 @@ describe('errors (plan §4.9)', () => {
   })
 
   it('shows anything unmapped verbatim with its status', () => {
-    expect(routerError(e(418, 'teapot')).problem).toBe('Open Runtime said: teapot (HTTP 418)')
+    expect(routerError(e(418, 'teapot')).problem).toBe('OpenRuntime said: teapot (HTTP 418)')
     expect(routerError(e(500, 'internal error')).problem).toBe(
-      'Open Runtime said: internal error (HTTP 500)',
+      'OpenRuntime said: internal error (HTTP 500)',
     )
   })
 

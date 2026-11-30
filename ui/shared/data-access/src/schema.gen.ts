@@ -3322,6 +3322,11 @@ export interface components {
              *     served but its cost is not tracked (shown as "cost not tracked" in the UI, not $0).
              */
             pricing_available: boolean;
+            /**
+             * @description Whether the model can call tools, as the provider's own listing states it. Absent
+             *     when the listing says nothing (most providers), which is not a "no".
+             */
+            supports_tools?: boolean | null;
         };
         /** @description A single `(provider, tier)` → model row. */
         ModelMapping: {
@@ -3411,7 +3416,14 @@ export interface components {
         ProviderCatalog: {
             /** @description Human-friendly name of the custom provider, if this is a DB-registered custom endpoint. */
             display_name?: string | null;
+            /**
+             * Format: int32
+             * @description How many models the provider serves that the price gate left out of `models`.
+             */
+            hidden_models: number;
             models: components["schemas"]["ModelEntry"][];
+            /** @description Whether the price gate is narrowing this provider to the models a trusted source prices. */
+            price_gated: boolean;
             provider: string;
             /**
              * Format: uuid

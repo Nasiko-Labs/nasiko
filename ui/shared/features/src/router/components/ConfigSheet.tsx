@@ -416,6 +416,18 @@ function EditorForm({
   )
   const offCatalog = (m: string) =>
     !!m && !!catalog.data && isRoutable(form.provider, customLabels) && !idx.has(form.provider, m)
+  /** What to say under a model field: off the catalog (and why, where the price gate hides models), or no tools. */
+  const modelWarn = (m: string) => {
+    const group = catalog.data?.find((g) => g.provider === form.provider)
+    const text = offCatalog(m)
+      ? group?.hidden_models
+        ? copy.notOffered
+        : copy.notInCatalog
+      : group?.models.find((e) => e.model === m)?.supports_tools === false
+        ? copy.noToolsWarn
+        : null
+    return text ? <Warn>{text}</Warn> : null
+  }
 
   return (
     <>
@@ -500,7 +512,7 @@ function EditorForm({
                 />
               )}
             />
-            {offCatalog(form.model) ? <Warn>{copy.notInCatalog}</Warn> : null}
+            {modelWarn(form.model)}
             {blockedNote('model')}
             {fieldError('model')}
           </FormField>
@@ -558,7 +570,7 @@ function EditorForm({
                       />
                     )}
                   />
-                  {offCatalog(form.tiers[i]) ? <Warn>{copy.notInCatalog}</Warn> : null}
+                  {modelWarn(form.tiers[i])}
                   {blockedNote(TIER_FIELDS[i])}
                 </FormField>
               ))}
