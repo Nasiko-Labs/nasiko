@@ -1,14 +1,20 @@
 //! What a tool call will do, as one view a client can draw without knowing the agent: a diff, a
 //! command, a list of paths, a fetch, a form or the raw input. Carried as the tool event's
-//! `args`; [`risk`] judges the same view.
+//! `args`. The view is cut and masked to fit an event, so [`risk`] does not judge it: it judges
+//! the [`Asked`] built beside it from the whole input.
 //!
 //! A view comes from the first source that recognizes the call:
 //! 1. the agent's ACP diff (`acp_diff`),
-//! 2. a git patch (Codex v2 `patch`, or `_meta.diff_git_patch`) (`git_patch`),
+//! 2. a git patch (Codex v2 `patch`, or `_meta.diff_git_patch`) (`patch_in_input`, `patch_in_meta`),
 //! 3. a parser for a known agent's tool input (`agent_parser`),
 //! 4. a guess from the input's shape (`shape_guess`),
 //! 5. the command, path, fetch and form views, by the call's kind and keys,
 //! 6. the raw input, secrets masked.
+//!
+//! A call that is a command (an `execute` call, or an `other` one with a `command`) is never
+//! read as a patch from its text: the loose detectors of 2 and 4 find patch-looking lines in any
+//! string, and a command that carries a heredoc, a `.diff` it writes or an `apply_patch` block
+//! would show as a diff of that patch with the command itself gone. It is shown as the command.
 //!
 //! Secrets are masked before a view is built, and every view names the fields it masked. Masking
 //! is by field name and by value ([`mask`]); a diff view is the exception, masked on the way out of
@@ -19,6 +25,7 @@ mod exact;
 mod mask;
 mod parsers;
 mod risk;
+mod shell;
 #[cfg(test)]
 mod tests;
 
@@ -29,7 +36,7 @@ use super::events::Location;
 
 pub use exact::{FileRead, base_hash, upgrade};
 pub(crate) use mask::{mask_files, mask_json, mask_text, mask_title};
-pub use risk::{McpFacts, Risk, risk};
+pub use risk::{Asked, McpFacts, Risk, risk};
 
 /// What replaces a masked value.
 pub const MASK: &str = "••••";
@@ -74,6 +81,8 @@ pub struct Rendered {
     pub view: ArgsView,
     /// Set only when the agent tagged the call `other` and a parser knows better.
     pub kind: Option<&'static str>,
+    /// What the call asks for, whole: what [`risk`] judges. `view` is its shortened copy.
+    pub asked: Asked,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -314,7 +323,14 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
         return Some(diff_view(call, DiffSource::AcpDiff, files));
     }
     let input = call.raw_input?;
-    if let Some(files) = git_patch(call).map(|p| diff::parse_unified(p, None))
+    // Read once, before the sources that scan text for a patch: a command is not one. An `execute`
+    // call counts as a command whatever its keys: the agent said it runs something.
+    let command = parsers::command(call.kind, input, call.schema.is_some());
+    let scans_text = command.is_none() && call.kind != "execute";
+    let input_patch = patch_in_input(call).filter(|_| scans_text);
+    if let Some(files) = input_patch
+        .or_else(|| patch_in_meta(call))
+        .map(|p| diff::parse_unified(p, None))
         && !files.is_empty()
     {
         return Some(diff_view(call, DiffSource::GitPatch, files));
@@ -326,18 +342,23 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
         Some(parsers::Parsed::Raw(note)) => return Some(plain(raw(input, Some(note)))),
         None => {}
     }
-    if let Some(files) = parsers::shape_guess(call.kind, input) {
+    if scans_text && let Some(files) = parsers::shape_guess(call.kind, input) {
         return Some(diff_view(call, DiffSource::ShapeGuess, files));
     }
-    if let Some(view) = parsers::command(call.kind, input, call.schema.is_some()) {
-        return Some(reclassified(call, ArgsView::Command(view), "execute"));
+    if let Some((view, asked)) = command {
+        return Some(reclassified(
+            call,
+            ArgsView::Command(view),
+            asked,
+            "execute",
+        ));
     }
-    if let Some(view) = parsers::fetch(call.kind, input, call.schema.is_some()) {
-        return Some(reclassified(call, ArgsView::Fetch(view), "fetch"));
+    if let Some((view, asked)) = parsers::fetch(call.kind, input, call.schema.is_some()) {
+        return Some(reclassified(call, ArgsView::Fetch(view), asked, "fetch"));
     }
-    if let Some(view) = parsers::paths(call.kind, input, call.locations) {
+    if let Some((view, asked)) = parsers::paths(call.kind, input, call.locations) {
         let kind = view.op.kind();
-        return Some(reclassified(call, ArgsView::Paths(view), kind));
+        return Some(reclassified(call, ArgsView::Paths(view), asked, kind));
     }
     if let Some(view) = call.schema.and_then(|s| parsers::form(s, input)) {
         return Some(plain(ArgsView::Form(view)));
@@ -355,39 +376,53 @@ pub fn parse_patch(patch: &str) -> Vec<FileDiff> {
     diff::parse_unified(patch, None)
 }
 
-/// A git patch the agent attached: Codex v2's `patch`, or `_meta.diff_git_patch`.
-fn git_patch<'a>(call: &CallInput<'a>) -> Option<&'a str> {
-    let in_input = call
-        .raw_input
-        .and_then(|i| i.get("patch"))
+/// Codex v2's `patch`: text the agent wrote in the call's input, taken for a patch when it reads
+/// like one.
+fn patch_in_input<'a>(call: &CallInput<'a>) -> Option<&'a str> {
+    call.raw_input
+        .and_then(|input| input.get("patch"))
         .and_then(Value::as_str)
-        .filter(|p| diff::looks_unified(p));
-    in_input.or_else(|| {
-        call.meta
-            .and_then(|m| m.get("diff_git_patch"))
-            .and_then(Value::as_str)
-    })
+        .filter(|patch| diff::looks_unified(patch))
+}
+
+/// `_meta.diff_git_patch`: the agent's own structured claim about what the call changes.
+fn patch_in_meta<'a>(call: &CallInput<'a>) -> Option<&'a str> {
+    call.meta
+        .and_then(|meta| meta.get("diff_git_patch"))
+        .and_then(Value::as_str)
 }
 
 fn diff_view(call: &CallInput<'_>, source: DiffSource, files: Vec<FileDiff>) -> Rendered {
+    let asked = Asked::diff(&files);
     let view = ArgsView::Diff(DiffView {
         diff_source: source,
         files,
         redacted: Vec::new(),
     });
-    reclassified(call, view, "edit")
+    reclassified(call, view, asked, "edit")
 }
 
 /// `view`, with Nasiko's `kind` for it when the agent tagged the call only `other`.
-fn reclassified(call: &CallInput<'_>, view: ArgsView, kind: &'static str) -> Rendered {
+fn reclassified(
+    call: &CallInput<'_>,
+    view: ArgsView,
+    asked: Asked,
+    kind: &'static str,
+) -> Rendered {
     Rendered {
         view,
         kind: (call.kind == "other" && call.schema.is_none()).then_some(kind),
+        asked,
     }
 }
 
+/// A view that says nothing of risk: a form or raw input.
 fn plain(view: ArgsView) -> Rendered {
-    Rendered { view, kind: None }
+    Rendered {
+        view,
+        kind: None,
+        asked: Asked::Nothing,
+    }
 }
 
 /// Why a call shows as raw input: said only where a better view was expected.

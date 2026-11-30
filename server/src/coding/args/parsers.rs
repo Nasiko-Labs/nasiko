@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 use super::diff::{self, line_hunks, written};
 use super::mask::{self, is_secret_name, note};
 use super::{
-    ARG_CAP, CommandView, EnvChange, ExactReason, FetchView, FileDiff, FileOp, FormField, FormView,
-    LIST_CAP, MASK, PREVIEW_CHARS, PathsOp, PathsView, TEXT_CAP, cut,
+    ARG_CAP, Asked, CommandView, EnvChange, ExactReason, FetchView, FileDiff, FileOp, FormField,
+    FormView, LIST_CAP, MASK, PREVIEW_CHARS, PathsOp, PathsView, TEXT_CAP, cut,
 };
 use crate::coding::events::Location;
 
@@ -166,6 +166,9 @@ fn snippet(path: &str, old: &str, new: &str) -> FileDiff {
 
 /// A diff guessed from the input's shape: a patch in any string field, an `old*`/`new*` pair,
 /// or (for an edit) a path and its new content. Never exact: the keys only suggest a diff.
+///
+/// Its detectors are loose (a `+++ ` line and a `@@ ` line anywhere in a string), so it is not
+/// asked of a call that is a command: see `render_args`.
 pub(super) fn shape_guess(kind: &str, input: &Value) -> Option<Vec<FileDiff>> {
     let obj = input.as_object()?;
     let guessed = |files: Vec<FileDiff>| {
@@ -199,8 +202,9 @@ pub(super) fn shape_guess(kind: &str, input: &Value) -> Option<Vec<FileDiff>> {
     }
 }
 
-/// A shell command: an `execute` call, or an `other` one (not an MCP tool) with a `command`.
-pub(super) fn command(kind: &str, input: &Value, is_mcp: bool) -> Option<CommandView> {
+/// A shell command: an `execute` call, or an `other` one (not an MCP tool) with a `command`. The
+/// view is masked and cut to fit an event; what the call asks for is the whole command.
+pub(super) fn command(kind: &str, input: &Value, is_mcp: bool) -> Option<(CommandView, Asked)> {
     if kind != "execute" && (kind != "other" || is_mcp) {
         return None;
     }
@@ -219,7 +223,7 @@ pub(super) fn command(kind: &str, input: &Value, is_mcp: bool) -> Option<Command
         _ => return None,
     };
     let mut redacted = Vec::new();
-    let cmd = cut(&mask::mask_command(&cmd, &mut redacted), ARG_CAP);
+    let shown = mask::mask_command(&cmd, &mut redacted);
     let argv = argv.map(|argv| {
         mask::mask_argv(argv, &mut redacted)
             .into_iter()
@@ -243,18 +247,20 @@ pub(super) fn command(kind: &str, input: &Value, is_mcp: bool) -> Option<Command
                 .collect()
         })
         .unwrap_or_default();
-    Some(CommandView {
-        cmd,
+    let cwd = text(
+        obj,
+        &["cwd", "workdir", "working_directory", "workingDirectory"],
+    )
+    .map(str::to_owned);
+    let view = CommandView {
+        cmd: cut(&shown, ARG_CAP),
         argv,
-        cwd: text(
-            obj,
-            &["cwd", "workdir", "working_directory", "workingDirectory"],
-        )
-        .map(str::to_owned),
+        cwd: cwd.clone(),
         shell: shell.or_else(|| text(obj, &["shell"]).map(str::to_owned)),
         env_changes,
         redacted,
-    })
+    };
+    Some((view, Asked::Command { cmd, shown, cwd }))
 }
 
 /// `["bash", "-lc", "script"]` is `script` run by bash.
@@ -283,7 +289,7 @@ fn join(argv: &[String]) -> String {
 }
 
 /// A web request: a `fetch` call, or an `other` one (not an MCP tool) with an http(s) `url`.
-pub(super) fn fetch(kind: &str, input: &Value, is_mcp: bool) -> Option<FetchView> {
+pub(super) fn fetch(kind: &str, input: &Value, is_mcp: bool) -> Option<(FetchView, Asked)> {
     if kind != "fetch" && (kind != "other" || is_mcp) {
         return None;
     }
@@ -304,13 +310,15 @@ pub(super) fn fetch(kind: &str, input: &Value, is_mcp: bool) -> Option<FetchView
                 .map_or_else(|| body.to_string(), str::to_owned);
             body.chars().take(PREVIEW_CHARS).collect()
         });
-    Some(FetchView {
+    let domain = domain(&url);
+    let view = FetchView {
         method: text(obj, &["method"]).unwrap_or("GET").to_ascii_uppercase(),
-        domain: domain(&url),
+        domain: domain.clone(),
         url: cut(&url, ARG_CAP),
         body_preview,
         redacted,
-    })
+    };
+    Some((view, Asked::Fetch { domain }))
 }
 
 /// `url` with a `user:password@` part and secret query values masked.
@@ -359,7 +367,12 @@ fn domain(url: &str) -> Option<String> {
 }
 
 /// The files a read, search, delete or move works on, from the call's locations or its input.
-pub(super) fn paths(kind: &str, input: &Value, locations: &[Location]) -> Option<PathsView> {
+/// The view lists the first [`LIST_CAP`]; what the call asks for is all of them.
+pub(super) fn paths(
+    kind: &str,
+    input: &Value,
+    locations: &[Location],
+) -> Option<(PathsView, Asked)> {
     let op = match kind {
         "read" => PathsOp::Read,
         "search" => PathsOp::Search,
@@ -381,15 +394,17 @@ pub(super) fn paths(kind: &str, input: &Value, locations: &[Location]) -> Option
         return None;
     }
     let count = list.len();
+    let asked = Asked::paths(op, list.iter().map(|l| l.path.as_str()));
     list.truncate(LIST_CAP);
-    Some(PathsView {
+    let view = PathsView {
         op,
         paths: list,
         count,
         query,
         matches: None,
         redacted: Vec::new(),
-    })
+    };
+    Some((view, asked))
 }
 
 fn paths_in(obj: &Map<String, Value>, op: PathsOp) -> Vec<Location> {

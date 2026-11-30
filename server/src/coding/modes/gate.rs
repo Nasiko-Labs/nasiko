@@ -688,4 +688,15 @@ mod tests {
         assert_eq!(answer(&plan, &call).await.as_deref(), Some("reject"));
         assert!(!refused.take_command("make"));
     }
+
+    #[tokio::test]
+    async fn auto_edit_asks_before_changing_a_path_it_cannot_place() {
+        let person = Scripted::new(false);
+        let auto_edit = gate(SessionMode::AutoEdit, &person);
+        for path in ["~/.bashrc", "~/.ssh/authorized_keys", "$HOME/.profile"] {
+            let got = answer(&auto_edit, &request(Some(ToolKind::Edit), &[path])).await;
+            assert_eq!(got.as_deref(), Some("reject"), "{path}: asked, and refused");
+        }
+        assert_eq!(person.asked().len(), 3, "every one was put to the person");
+    }
 }

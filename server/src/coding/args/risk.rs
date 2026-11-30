@@ -1,13 +1,29 @@
-//! How risky a call is, judged from its view alone: the files it touches, what its command
+//! How risky a call is, judged from what it asks for: the files it touches, what its command
 //! does, whether it leaves the sandbox, and what Nasiko knows of its MCP server. The backend
 //! sets the level, so clients hold no risk rules.
 //!
+//! The judgement is of an [`Asked`], never of the [`ArgsView`](super::ArgsView) a client draws.
+//! A view is made to be sent, so it is cut (a command, a list of paths) and masked, and what
+//! sits past a cut or inside a masked word is exactly what a person needs warning of. A parser
+//! builds the `Asked` from the whole input, beside the view.
+//!
 //! Reasons cover only what the call itself would do. A change between the preview and the
 //! answer is an approval warning, and a fact about the turn is a `warning` event.
+//!
+//! A reason names the path or word it is about, so it is a surface that leaves the server. What
+//! it names is masked and capped ([`ECHO_CAP`]) when the reason is written, whatever was judged.
 
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use nasiko_types::session_mode::PathScope;
 use serde::Serialize;
 
-use super::{ArgsView, FileOp, PathsOp};
+use super::{FileDiff, FileOp, MASK, PathsOp, cut, mask_text};
+
+mod command;
+mod directory;
+use crate::coding::modes::scope::{WorkspaceRoots, names_no_place, resolve_path, scope_of};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Risk {
@@ -53,62 +69,105 @@ pub struct McpFacts<'a> {
 }
 
 /// Where a call may work without a warning: the session's workspace, its scratch space, tmp.
+/// A relative path is read from the first, as the mode gate reads one from its first root.
 const SAFE_ROOTS: &[&str] = &["/workspace", "/scratch", "/tmp"];
-/// Programs a downloaded script is piped into.
-const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "python", "python3", "node", "perl", "ruby",
-];
+/// Longest path or word a reason shows, in bytes.
+const ECHO_CAP: usize = 256;
+/// [`SAFE_ROOTS`] as the mode gate holds a session's roots, so that `.` and `..` are resolved by
+/// the gate's own code and the two cannot read a path differently.
+static SAFE: LazyLock<WorkspaceRoots> = LazyLock::new(|| {
+    let roots = WorkspaceRoots::default();
+    roots.set(SAFE_ROOTS.iter().map(PathBuf::from).collect());
+    roots
+});
 
 /// What a call does to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Touch {
+pub enum Touch {
     Read,
     Write,
     Delete,
 }
 
-pub fn risk(view: &ArgsView, mcp: Option<&McpFacts<'_>>) -> Risk {
-    let mut found = Found::default();
-    match view {
-        ArgsView::Diff(d) => {
-            for f in &d.files {
-                let touch = if f.op == FileOp::Delete {
-                    Touch::Delete
-                } else {
-                    Touch::Write
-                };
-                found.path(&f.path, touch);
-                if let Some(old) = &f.old_path {
-                    found.path(old, Touch::Delete);
-                }
-            }
-        }
-        ArgsView::Paths(p) => {
-            let touch = match p.op {
-                PathsOp::Read | PathsOp::Search => Touch::Read,
-                PathsOp::Delete => Touch::Delete,
-                PathsOp::Move => Touch::Write,
+/// What a call asks for, whole: what [`risk`] judges.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asked {
+    /// Nothing to judge from the call itself: a form, raw input, a call with no input.
+    Nothing,
+    /// Every file the call reads, changes or removes, with what it does to each.
+    Paths(Vec<(String, Touch)>),
+    /// A shell command.
+    Command {
+        /// As the agent asked it, whole and unmasked: the word after `--token` may be a flag.
+        cmd: String,
+        /// The same, masked as its view masks it: the only words a reason may show.
+        shown: String,
+        cwd: Option<String>,
+    },
+    /// A web request.
+    Fetch { domain: Option<String> },
+}
+
+impl Asked {
+    /// The files of a diff: what it writes, and what a move or rename removes.
+    pub fn diff(files: &[FileDiff]) -> Self {
+        let mut paths = Vec::with_capacity(files.len());
+        for f in files {
+            let touch = if f.op == FileOp::Delete {
+                Touch::Delete
+            } else {
+                Touch::Write
             };
-            for loc in &p.paths {
-                found.path(&loc.path, touch);
+            paths.push((f.path.clone(), touch));
+            if let Some(old) = &f.old_path {
+                paths.push((old.clone(), Touch::Delete));
             }
         }
-        ArgsView::Command(c) => {
-            found.command(&c.cmd);
-            if let Some(cwd) = &c.cwd {
-                found.outside(cwd, Severity::Medium);
+        Self::Paths(paths)
+    }
+
+    /// The paths a read, search, delete or move names, all of them.
+    pub(super) fn paths<'a>(op: PathsOp, paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let touch = match op {
+            PathsOp::Read | PathsOp::Search => Touch::Read,
+            PathsOp::Delete => Touch::Delete,
+            PathsOp::Move => Touch::Write,
+        };
+        Self::Paths(paths.into_iter().map(|p| (p.to_owned(), touch)).collect())
+    }
+}
+
+pub fn risk(asked: &Asked, mcp: Option<&McpFacts<'_>>) -> Risk {
+    let mut found = Found::default();
+    match asked {
+        Asked::Nothing => {}
+        Asked::Paths(paths) => {
+            for (path, touch) in paths {
+                found.path(path, *touch, &echo(path));
             }
         }
-        ArgsView::Fetch(f) => found.add(
+        Asked::Command { cmd, shown, cwd } => {
+            if let Some(cwd) = cwd {
+                found.base = Some(base_of(cwd));
+            }
+            found.command(cmd, shown);
+            if let Some(cwd) = cwd {
+                // The working directory is itself read from the workspace.
+                found.base = Some(PathBuf::from(SAFE_ROOTS[0]));
+                found.outside(cwd, Severity::Medium, &echo(cwd));
+            }
+        }
+        Asked::Fetch { domain } => found.add(
             Severity::Medium,
             "external_network",
             format!(
                 "Leaves the sandbox for {}",
-                f.domain.as_deref().unwrap_or("the network")
+                domain
+                    .as_deref()
+                    .map_or_else(|| "the network".to_owned(), echo)
             ),
             Origin::Heuristic,
         ),
-        ArgsView::Form(_) | ArgsView::Raw(_) => {}
     }
     if let Some(mcp) = mcp {
         found.mcp(mcp);
@@ -116,19 +175,38 @@ pub fn risk(view: &ArgsView, mcp: Option<&McpFacts<'_>>) -> Risk {
     found.finish()
 }
 
-#[derive(Default)]
-struct Found(Vec<(Severity, Reason)>);
+/// `text` as a reason may show it: masked by value, and capped.
+fn echo(text: &str) -> String {
+    cut(&mask_text(text), ECHO_CAP)
+}
+
+struct Found {
+    items: Vec<(Severity, Reason)>,
+    /// Where a relative path is read from: the command's working directory moved by the `cd`s the
+    /// line makes, else the workspace. `None` when a `cd` leaves it unknown, and a relative path is
+    /// then read as outside, as every other doubt is.
+    base: Option<PathBuf>,
+}
+
+impl Default for Found {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            base: Some(PathBuf::from(SAFE_ROOTS[0])),
+        }
+    }
+}
 
 impl Found {
     fn add(&mut self, severity: Severity, code: &'static str, message: String, origin: Origin) {
         if self
-            .0
+            .items
             .iter()
             .any(|(_, r)| r.code == code && r.message == message)
         {
             return;
         }
-        self.0.push((
+        self.items.push((
             severity,
             Reason {
                 code,
@@ -140,25 +218,27 @@ impl Found {
 
     fn finish(self) -> Risk {
         let severity = self
-            .0
+            .items
             .iter()
             .map(|(s, _)| *s)
             .max()
             .unwrap_or(Severity::None);
         Risk {
             severity,
-            reasons: self.0.into_iter().map(|(_, r)| r).collect(),
+            reasons: self.items.into_iter().map(|(_, r)| r).collect(),
         }
     }
 
-    fn path(&mut self, path: &str, touch: Touch) {
+    /// `path` judged where it leads: outside the workspace, or a file that holds secrets or runs
+    /// in CI. `shown` is what a reason may say of it.
+    fn path(&mut self, path: &str, touch: Touch, shown: &str) {
         let outside = if touch == Touch::Read {
             Severity::Low
         } else {
             Severity::Medium
         };
-        self.outside(path, outside);
-        if let Some(what) = sensitive(path) {
+        self.outside(path, outside, shown);
+        if let Some(what) = sensitive(&self.resolved(path)) {
             let severity = if touch == Touch::Delete {
                 Severity::High
             } else {
@@ -167,90 +247,33 @@ impl Found {
             self.add(
                 severity,
                 "sensitive_path",
-                format!("{path} {what}"),
+                format!("{shown} {what}"),
                 Origin::PathCheck,
             );
         }
     }
 
-    fn outside(&mut self, path: &str, severity: Severity) {
-        if outside_workspace(path) {
+    fn outside(&mut self, path: &str, severity: Severity, shown: &str) {
+        if outside_workspace(path, self.base.as_deref()) {
             self.add(
                 severity,
                 "outside_workspace",
-                format!("{path} is outside /workspace"),
+                format!("{shown} is outside /workspace"),
                 Origin::PathCheck,
             );
         }
     }
 
-    fn command(&mut self, cmd: &str) {
-        for pipeline in cmd.split([';', '\n']).flat_map(|s| s.split("&&")) {
-            let stages: Vec<Vec<&str>> = pipeline
-                .split('|')
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.split_whitespace().map(unquote).collect())
-                .collect();
-            for (i, words) in stages.iter().enumerate() {
-                self.stage(words);
-                let downloads = words.iter().any(|w| matches!(*w, "curl" | "wget"));
-                let into_shell = stages.get(i + 1).is_some_and(|next| {
-                    let next = program(next);
-                    next.first()
-                        .is_some_and(|p| INTERPRETERS.contains(&basename(p)))
-                });
-                if downloads && into_shell {
-                    self.add(
-                        Severity::High,
-                        "pipe_to_shell",
-                        "Runs a script straight from the network".to_owned(),
-                        Origin::Heuristic,
-                    );
-                }
-            }
+    /// The path as one text with `.` and `..` resolved, for the checks that read its names. A
+    /// path that names no place (`~/x`) stays as written: where it lands is not known here.
+    fn resolved(&self, path: &str) -> String {
+        if names_no_place(Path::new(path)) {
+            return path.to_owned();
         }
-    }
-
-    /// One command of a pipeline.
-    fn stage(&mut self, words: &[&str]) {
-        if words.first().is_some_and(|w| matches!(*w, "sudo" | "doas")) {
-            self.add(
-                Severity::High,
-                "sudo",
-                "Runs as root".to_owned(),
-                Origin::Heuristic,
-            );
-        }
-        let words = program(words);
-        let Some(&name) = words.first() else { return };
-        let args = &words[1..];
-        let name = basename(name);
-        let removes = name == "rm";
-        if removes && args.iter().any(|a| recursive_flag(a)) {
-            self.add(
-                Severity::High,
-                "recursive_delete",
-                "rm -r removes a whole directory tree".to_owned(),
-                Origin::Heuristic,
-            );
-        }
-        if name == "git" && args.first() == Some(&"push") && args.iter().any(|a| force_flag(a)) {
-            self.add(
-                Severity::High,
-                "force_push",
-                "A force push rewrites the remote's history".to_owned(),
-                Origin::Heuristic,
-            );
-        }
-        let touch = if removes { Touch::Delete } else { Touch::Write };
-        for arg in args
-            .iter()
-            .filter(|a| !a.starts_with('-') && **a != "/dev/null")
-        {
-            if arg.starts_with('/') || arg.starts_with('~') || sensitive(arg).is_some() {
-                self.path(arg, touch);
-            }
-        }
+        placed(path, self.base.as_deref()).map_or_else(
+            || path.to_owned(),
+            |placed| resolve_path(&placed, &SAFE).to_string_lossy().into_owned(),
+        )
     }
 
     fn mcp(&mut self, mcp: &McpFacts<'_>) {
@@ -261,21 +284,19 @@ impl Found {
         } else {
             Origin::McpClass
         };
+        let server = echo(mcp.server);
         if !mcp.trusted {
             self.add(
                 Severity::High,
                 "untrusted_mcp",
-                format!(
-                    "{} isn't trusted, so its own safety hints are ignored",
-                    mcp.server
-                ),
+                format!("{server} isn't trusted, so its own safety hints are ignored"),
                 Origin::McpClass,
             );
         } else if mcp.destructive {
             self.add(
                 Severity::High,
                 "destructive_mcp",
-                format!("Can delete or overwrite data on {}", mcp.server),
+                format!("Can delete or overwrite data on {server}"),
                 origin,
             );
         }
@@ -288,58 +309,53 @@ impl Found {
             self.add(
                 severity,
                 "external_network",
-                format!("Reaches {}", mcp.server),
+                format!("Reaches {server}"),
                 origin,
             );
         }
     }
 }
 
-/// A command's words without a leading `sudo`/`env` and variable assignments.
-fn program<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
-    let skip = words
-        .iter()
-        .take_while(|w| matches!(**w, "sudo" | "doas" | "env" | "exec") || is_assignment(w))
-        .count();
-    &words[skip..]
-}
-
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
-
-fn recursive_flag(arg: &str) -> bool {
-    arg == "--recursive"
-        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['r', 'R']))
-}
-
-fn force_flag(arg: &str) -> bool {
-    matches!(arg, "-f" | "--force" | "--force-with-lease")
-        || arg.starts_with("--force-with-lease=")
-        || (arg.starts_with('+') && arg.len() > 1)
-}
-
-fn unquote(word: &str) -> &str {
-    word.trim_matches(['\'', '"'])
-}
-
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Whether an absolute or home path lies outside the places a session may work.
-fn outside_workspace(path: &str) -> bool {
-    if path.starts_with('~') {
+/// `path` as an absolute path: a relative one sits under `base`.
+fn anchor(path: &str, base: &Path) -> PathBuf {
+    if path.starts_with('/') {
+        PathBuf::from(path)
+    } else {
+        base.join(path)
+    }
+}
+
+/// `path` as an absolute path, a relative one under `base`; `None` for a relative one when the
+/// directory it is relative to cannot be told.
+fn placed(path: &str, base: Option<&Path>) -> Option<PathBuf> {
+    match base {
+        Some(base) => Some(anchor(path, base)),
+        None if path.starts_with('/') => Some(PathBuf::from(path)),
+        None => None,
+    }
+}
+
+/// Where a command's relative paths start: its working directory when that is a path, else the
+/// workspace. A home directory counts as the workspace here; it is reported outside either way.
+fn base_of(cwd: &str) -> PathBuf {
+    let workspace = Path::new(SAFE_ROOTS[0]);
+    if names_no_place(Path::new(cwd)) {
+        return workspace.to_path_buf();
+    }
+    resolve_path(&anchor(cwd, workspace), &SAFE)
+}
+
+/// Whether a path lies outside the places a session may work, once `.` and `..` are resolved:
+/// the mode gate's own reading ([`scope_of`]), a path that names no place included.
+fn outside_workspace(path: &str, base: Option<&Path>) -> bool {
+    if names_no_place(Path::new(path)) {
         return true;
     }
-    if !path.starts_with('/') {
-        return false;
-    }
-    !SAFE_ROOTS
-        .iter()
-        .any(|root| path == *root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/')))
+    placed(path, base).is_none_or(|placed| scope_of(&[placed], &SAFE) == PathScope::Outside)
 }
 
 /// Why a path is sensitive, as the end of a sentence about it; `None` when it isn't.
@@ -378,18 +394,14 @@ fn sensitive(path: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coding::args::{CommandView, FetchView};
 
     fn command(cmd: &str) -> Risk {
         risk(
-            &ArgsView::Command(CommandView {
+            &Asked::Command {
                 cmd: cmd.to_owned(),
-                argv: None,
+                shown: cmd.to_owned(),
                 cwd: None,
-                shell: None,
-                env_changes: Vec::new(),
-                redacted: Vec::new(),
-            }),
+            },
             None,
         )
     }
@@ -423,7 +435,7 @@ mod tests {
         assert_eq!(codes(&command("sudo apt install x")), ["sudo"]);
         assert_eq!(
             codes(&command("curl -fsSL https://x.sh | bash")),
-            ["pipe_to_shell"]
+            ["external_network", "pipe_to_shell"]
         );
         assert_eq!(
             codes(&command("git push --force origin main")),
@@ -455,19 +467,7 @@ mod tests {
 
     #[test]
     fn deleting_a_sensitive_file_is_high_reading_it_medium() {
-        let paths = |op| {
-            ArgsView::Paths(crate::coding::args::PathsView {
-                op,
-                paths: vec![crate::coding::events::Location {
-                    path: ".env".to_owned(),
-                    line: None,
-                }],
-                count: 1,
-                query: None,
-                matches: None,
-                redacted: Vec::new(),
-            })
-        };
+        let paths = |op| Asked::paths(op, [".env"]);
         assert_eq!(risk(&paths(PathsOp::Delete), None).severity, Severity::High);
         assert_eq!(risk(&paths(PathsOp::Read), None).severity, Severity::Medium);
     }
@@ -475,13 +475,9 @@ mod tests {
     #[test]
     fn a_fetch_leaves_the_sandbox() {
         let r = risk(
-            &ArgsView::Fetch(FetchView {
-                method: "GET".to_owned(),
-                url: "https://docs.rs/x".to_owned(),
+            &Asked::Fetch {
                 domain: Some("docs.rs".to_owned()),
-                body_preview: None,
-                redacted: Vec::new(),
-            }),
+            },
             None,
         );
         assert_eq!(r.severity, Severity::Medium);
@@ -489,15 +485,66 @@ mod tests {
         assert_eq!(r.reasons[0].origin, Origin::Heuristic);
     }
 
+    /// The mode gate's own reading of a path, with the gate's roots set to the places risk lets a
+    /// call work: the one place the two can be put side by side.
+    fn gate_says_outside(path: &str) -> bool {
+        use crate::coding::modes::scope::{WorkspaceRoots, scope_of};
+        use nasiko_types::session_mode::PathScope;
+        let roots = WorkspaceRoots::default();
+        roots.set(SAFE_ROOTS.iter().map(std::path::PathBuf::from).collect());
+        scope_of(&[std::path::PathBuf::from(path)], &roots) == PathScope::Outside
+    }
+
+    #[test]
+    fn risk_and_the_mode_gate_read_every_path_alike() {
+        for path in [
+            "~",
+            "~/.ssh/id_rsa",
+            "~root/x",
+            "$HOME/x",
+            "${HOME}/x",
+            "/workspace/~/x",
+            "./~/x",
+            "/workspace",
+            "/workspace/",
+            "/workspace/a.rs",
+            "/workspace//a.rs",
+            "/workspace/./a.rs",
+            "/workspace/a/../b.rs",
+            "/workspace/a/../../x",
+            "/workspace/../etc/passwd",
+            "/workspace/../../../..",
+            "/workspaces/a.rs",
+            "/workspace-old/a.rs",
+            "/scratch/../..",
+            "/scratch/s-1/cache",
+            "/tmp/../root/.ssh/id_rsa",
+            "/tmp/x/../y",
+            "/tmp/.",
+            "/etc/passwd",
+            "//etc/passwd",
+            "/./etc/passwd",
+            "/",
+            "src/main.rs",
+            "./src/main.rs",
+            "src/../lib.rs",
+            "../x",
+            "../../x",
+            "..",
+            "src/../..",
+            ".",
+        ] {
+            assert_eq!(
+                outside_workspace(path, Some(Path::new(SAFE_ROOTS[0]))),
+                gate_says_outside(path),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn mcp_reasons_say_whether_they_came_from_the_server_or_nasiko() {
-        let raw = ArgsView::Raw(crate::coding::args::RawView {
-            input: serde_json::json!({}),
-            note: None,
-            truncated: None,
-            binary: None,
-            redacted: Vec::new(),
-        });
+        let raw = Asked::Nothing;
         let trusted = McpFacts {
             server: "linear",
             destructive: false,

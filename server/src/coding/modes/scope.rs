@@ -5,7 +5,8 @@
 //! the workspace — the sandbox is the boundary, this only decides when a person is asked.
 //!
 //! Every doubt resolves to [`PathScope::Outside`], the answer that asks: an unknown workspace, an
-//! empty list of roots, and a path that climbs out of one all count as outside.
+//! empty list of roots, a path that climbs out of one, and a path that names no place at all
+//! (`~/x`, `$HOME/x`, see [`names_no_place`]) all count as outside.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -57,15 +58,28 @@ pub fn scope_of(paths: &[PathBuf], roots: &WorkspaceRoots) -> PathScope {
     let Some(base) = roots.first() else {
         return PathScope::Outside;
     };
-    let all_inside = paths.iter().all(|path| {
-        let path = normalize(path, base);
-        roots.iter().any(|root| path.starts_with(root))
-    });
+    let all_inside = paths
+        .iter()
+        .all(|path| !names_no_place(path) && is_under_a_root(path, base, roots));
     if all_inside {
         PathScope::Within
     } else {
         PathScope::Outside
     }
+}
+
+/// Whether `path` is written as a home directory (`~`, `~/x`, `~user`) or a variable (`$HOME/x`).
+/// A shell expands these, and a file API may or may not; either way where they land is unknown
+/// here, and reading one as a name inside the workspace would let `~/.ssh/authorized_keys` through
+/// unasked. A `~` or `$` that is not the first character, or comes after `./`, is just a name.
+pub fn names_no_place(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|path| path.starts_with('~') || path.starts_with('$'))
+}
+
+fn is_under_a_root(path: &Path, base: &Path, roots: &[PathBuf]) -> bool {
+    let path = normalize(path, base);
+    roots.iter().any(|root| path.starts_with(root))
 }
 
 /// `path` made absolute against `base` with `.` and `..` resolved, without touching a filesystem.
@@ -193,5 +207,33 @@ mod tests {
         assert_eq!(scope(&["/workspace/a.rs"], &roots), PathScope::Within);
         assert_eq!(scope(&["/tmp/scratch/a"], &roots), PathScope::Within);
         assert_eq!(scope(&["/tmp/x/a"], &roots), PathScope::Outside);
+    }
+
+    #[test]
+    fn a_home_or_variable_path_is_outside_whatever_the_roots() {
+        let roots = roots(&["/workspace"]);
+        for path in [
+            "~",
+            "~/.ssh/id_rsa",
+            "~root/x",
+            "$HOME/x",
+            "${HOME}/x",
+            "$PWD",
+        ] {
+            assert_eq!(scope(&[path], &roots), PathScope::Outside, "{path}");
+        }
+        // One such path makes the whole call outside.
+        assert_eq!(
+            scope(&["/workspace/a.rs", "~/.bashrc"], &roots),
+            PathScope::Outside
+        );
+    }
+
+    #[test]
+    fn a_tilde_that_is_only_a_name_inside_the_workspace_is_inside() {
+        let roots = roots(&["/workspace"]);
+        for path in ["/workspace/~/x", "./~/x", "src/~backup", "/workspace/$HOME"] {
+            assert_eq!(scope(&[path], &roots), PathScope::Within, "{path}");
+        }
     }
 }
