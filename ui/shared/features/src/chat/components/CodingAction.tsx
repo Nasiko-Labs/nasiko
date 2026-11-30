@@ -14,7 +14,8 @@ import { ToolArgs } from './ToolArgs'
 
 const CLASS_VARIANT = { read: 'info', write: 'warning', destructive: 'destructive' } as const
 
-function McpFacts({ mcp }: { mcp: McpInfo }) {
+/** The MCP tool a call goes to: its server, what it can do, where it reaches, and whether it is trusted. */
+export function McpFacts({ mcp }: { mcp: McpInfo }) {
   return (
     <div className="flex flex-wrap items-center gap-1.5" data-testid="mcp-facts">
       <Badge variant="muted">

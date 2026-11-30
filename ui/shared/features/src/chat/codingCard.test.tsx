@@ -3,18 +3,21 @@
  * the approval's warnings and MCP facts, and the checklist. Fixtures go through the same schemas the
  * reducer uses, so they are also the shapes the server sends.
  */
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import {
   argsViewSchema,
   mcpInfoSchema,
   riskSchema,
   type CodingApprovalView,
+  type CodingTool,
   type PlanEntry,
 } from './codingEvents'
 import { CodingAction } from './components/CodingAction'
 import { PlanChecklist } from './components/PlanChecklist'
 import { RiskBanner } from './components/RiskBanner'
+import { ToolCallList } from './components/ToolCallList'
 import { ToolArgs } from './components/ToolArgs'
 
 const args = (value: unknown) => argsViewSchema.parse(value)
@@ -331,5 +334,171 @@ describe('the plan checklist', () => {
       />,
     )
     expect(screen.getAllByText('Run tests')).toHaveLength(2)
+  })
+})
+
+describe('every tool call, whether or not anyone was asked', () => {
+  const full = (over: Partial<CodingTool> = {}): CodingTool => ({
+    id: 'c1',
+    kind: 'edit',
+    name: 'Edit',
+    title: 'Edit /workspace/a.txt',
+    status: 'in_progress',
+    history: ['pending', 'awaiting_approval', 'approved', 'in_progress'],
+    locations: [{ path: '/workspace/a.txt', line: 12 }],
+    args: args({ view: 'command', cmd: 'make deploy', cwd: '/workspace/app' }),
+    risk: riskSchema.parse({
+      severity: 'high',
+      reasons: [{ code: 'rm_rf', message: 'It deletes recursively.' }],
+    }),
+    mcp: mcpInfoSchema.parse({
+      server: 'Mail',
+      tool: 'send_email',
+      class: 'destructive',
+      external: true,
+      trusted: false,
+    }),
+    authorization: {
+      decision: 'allow',
+      mode: 'auto_edit',
+      decided_by: 'mode_gate',
+      enforced: true,
+    },
+    ...over,
+  })
+
+  it('names the call, its kind, where it stands and how risky it is', () => {
+    render(<ToolCallList tools={[full()]} />)
+    const row = screen.getByTestId('tool-call')
+    expect(within(row).getByText('Edit /workspace/a.txt')).toBeInTheDocument()
+    expect(within(row).getByText('Edit', { selector: 'span' })).toBeInTheDocument()
+    expect(within(row).getAllByText('In progress').length).toBeGreaterThan(0)
+    expect(within(row).getAllByText('High risk').length).toBeGreaterThan(0)
+  })
+
+  it('shows the statuses it has been through, the files it touches and what it will do', () => {
+    render(<ToolCallList tools={[full()]} />)
+    expect(
+      screen.getByText('Pending → Awaiting approval → Approved → In progress'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('/workspace/a.txt:12')).toBeInTheDocument()
+    expect(screen.getByText('make deploy')).toBeInTheDocument()
+    expect(screen.getByText('in /workspace/app')).toBeInTheDocument()
+  })
+
+  it('shows why it is risky, the MCP tool it goes to, and who decided it could run', () => {
+    render(<ToolCallList tools={[full()]} />)
+    expect(screen.getByText('It deletes recursively.')).toBeInTheDocument()
+    expect(screen.getByText('from Mail · send_email')).toBeInTheDocument()
+    expect(screen.getByText('Can destroy data')).toBeInTheDocument()
+    expect(screen.getByText('Reaches outside the platform')).toBeInTheDocument()
+    expect(screen.getByText('Server not trusted')).toBeInTheDocument()
+    expect(screen.getByTestId('tool-decision')).toHaveTextContent(
+      'Allowed in auto_edit mode by the mode gate. Nasiko enforces this.',
+    )
+  })
+
+  it('says when Nasiko could not have stopped a call, and when it was denied', () => {
+    render(
+      <ToolCallList
+        tools={[
+          full({
+            authorization: {
+              decision: 'deny',
+              mode: 'plan',
+              decided_by: 'mode_gate',
+              enforced: false,
+            },
+          }),
+        ]}
+      />,
+    )
+    expect(screen.getByTestId('tool-decision')).toHaveTextContent(
+      "Denied in plan mode by the mode gate. Nasiko can't enforce this: the agent runs it itself.",
+    )
+  })
+
+  it('says every status in words', () => {
+    const statuses = [
+      ['pending', 'Pending'],
+      ['awaiting_approval', 'Awaiting approval'],
+      ['approved', 'Approved'],
+      ['in_progress', 'In progress'],
+      ['completed', 'Completed'],
+      ['failed', 'Failed'],
+      ['rejected', 'Rejected'],
+      ['expired', 'Expired'],
+      ['canceled', 'Canceled'],
+    ] as const
+    render(
+      <ToolCallList
+        tools={statuses.map(([status], i) => full({ id: `c${i}`, status, history: [status] }))}
+      />,
+    )
+    const rows = screen.getAllByTestId('tool-call')
+    statuses.forEach(([, word], i) => {
+      expect(within(rows[i]).getAllByText(word).length).toBeGreaterThan(0)
+    })
+  })
+
+  it('says a call has no risk, rather than leaving it out', () => {
+    render(
+      <ToolCallList
+        tools={[full({ risk: riskSchema.parse({ severity: 'none', reasons: [] }) })]}
+      />,
+    )
+    expect(screen.getByText('No risk found')).toBeInTheDocument()
+    expect(screen.queryByTestId('risk-banner')).not.toBeInTheDocument()
+  })
+
+  it('keeps going when the stream has said little: a name is enough', () => {
+    render(<ToolCallList tools={[{ id: 'c1' }]} />)
+    expect(screen.getByText('Tool call')).toBeInTheDocument()
+    expect(screen.queryByText('Where')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('tool-decision')).not.toBeInTheDocument()
+  })
+
+  it('opens a call that is still going and closes a settled one, and either can be toggled', async () => {
+    render(
+      <ToolCallList
+        tools={[
+          full({ id: 'live', title: 'Still going', status: 'in_progress' }),
+          full({ id: 'done', title: 'All done', status: 'completed', history: ['completed'] }),
+        ]}
+      />,
+    )
+    const [live, done] = screen.getAllByTestId('tool-call')
+    const open = (row: HTMLElement) => within(row).getByRole('button').getAttribute('aria-expanded')
+    expect(open(live)).toBe('true')
+    expect(open(done)).toBe('false')
+    await userEvent.click(within(done).getByRole('button'))
+    expect(open(done)).toBe('true')
+    await userEvent.click(within(live).getByRole('button'))
+    expect(open(live)).toBe('false')
+  })
+
+  it('starts a call that waits for an answer closed, because its approval card shows the same details', () => {
+    render(<ToolCallList tools={[full({ status: 'awaiting_approval' })]} />)
+    const row = screen.getByTestId('tool-call')
+    expect(within(row).getByRole('button')).toHaveAttribute('aria-expanded', 'false')
+    expect(within(row).getAllByText('Awaiting approval').length).toBeGreaterThan(0)
+    expect(within(row).queryByText('make deploy')).not.toBeInTheDocument()
+  })
+
+  it('lists the calls in the order given, and counts them', () => {
+    render(
+      <ToolCallList
+        tools={[full({ id: 'a', title: 'First' }), full({ id: 'b', title: 'Second' })]}
+      />,
+    )
+    const titles = screen.getAllByTestId('tool-call').map((row) => row.textContent ?? '')
+    expect(titles[0]).toContain('First')
+    expect(titles[1]).toContain('Second')
+    expect(screen.getByRole('region', { name: 'Tool calls' })).toHaveTextContent('2')
+  })
+
+  it('draws nothing when there are no calls', () => {
+    const { container } = render(<ToolCallList tools={[]} />)
+    expect(container).toBeEmptyDOMElement()
   })
 })

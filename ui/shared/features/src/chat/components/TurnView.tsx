@@ -30,7 +30,8 @@ import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
 import { RequestCard, type RequestActions } from './RequestCard'
 import { PlanChecklist } from './PlanChecklist'
-import { codingApprovalFor, type CodingApprovalView } from '../codingEvents'
+import { ToolCallList } from './ToolCallList'
+import { codingApprovalFor, codingTools, type CodingApprovalView } from '../codingEvents'
 import { ReplyConnect } from './AgentApps'
 import { useNow } from '../hooks'
 
@@ -584,6 +585,7 @@ function TurnViewBody({
           {live.state.coding.plan?.length ? (
             <PlanChecklist entries={live.state.coding.plan} />
           ) : null}
+          <ToolCallList tools={codingTools(live.state.coding)} />
           {live.state.steps.length ? <StepChips steps={live.state.steps} live={liveNow} /> : null}
           {liveText ? <Markdown text={liveText} live={liveNow} /> : null}
           {liveNow && !liveText ? <Waiting live={live} agentName={agentName} now={now} /> : null}

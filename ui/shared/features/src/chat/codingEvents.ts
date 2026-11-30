@@ -123,6 +123,19 @@ export const mcpInfoSchema = z.looseObject({
 })
 export type McpInfo = z.infer<typeof mcpInfoSchema>
 
+/** Who decided a call could run, in which mode, and whether Nasiko could have stopped it. */
+const authorizationSchema = z.looseObject({
+  /** `allow` or `deny`. */
+  decision: z.string(),
+  mode: z.string(),
+  /** `mode_gate`. */
+  decided_by: z.string(),
+  /** True only where Nasiko does the work itself (files and commands an agent asks it to handle). */
+  enforced: z.boolean(),
+})
+export type Authorization = z.infer<typeof authorizationSchema>
+export type Location = z.infer<typeof locationSchema>
+
 const toolEventSchema = z.looseObject({
   event: z.literal('tool'),
   seq: lenient(z.number()),
@@ -132,9 +145,12 @@ const toolEventSchema = z.looseObject({
   title: lenient(z.string()),
   /** pending, awaiting_approval, approved, in_progress, completed, failed, rejected, expired, canceled. */
   status: lenient(z.string()),
+  /** The files the call touches. */
+  locations: lenient(z.array(locationSchema)),
   args: lenient(argsViewSchema),
   risk: lenient(riskSchema),
   mcp: lenient(mcpInfoSchema),
+  authorization: lenient(authorizationSchema),
 })
 
 const approvalOptionSchema = z.looseObject({
@@ -184,15 +200,19 @@ const planEventSchema = z.looseObject({
 })
 
 /** A call, as far as the stream has said. */
-interface CodingTool {
+export interface CodingTool {
   id: string
   kind?: string
   name?: string
   title?: string
   status?: string
+  /** The statuses it has had, in order, without repeats of the one before. */
+  history?: string[]
+  locations?: Location[]
   args?: ArgsView
   risk?: Risk
   mcp?: McpInfo
+  authorization?: Authorization
 }
 
 /** The question about a call. */
@@ -218,6 +238,8 @@ export interface CodingState {
   /** The highest `seq` folded in: the server orders a turn's events and a client drops one it has seen. */
   lastSeq: number
   tools: Record<string, CodingTool>
+  /** The calls' ids in the order they first appeared (an object's key order is not that for numeric ids). */
+  order: string[]
   approvals: Record<string, CodingApproval>
   /** The latest checklist, or `null` before the agent sent one. */
   plan: PlanEntry[] | null
@@ -226,6 +248,7 @@ export interface CodingState {
 export const emptyCoding = (): CodingState => ({
   lastSeq: -1,
   tools: {},
+  order: [],
   approvals: {},
   plan: null,
 })
@@ -236,11 +259,22 @@ export function parseCodingEvent(d: Record<string, unknown>): CodingEvent | null
     case 'tool': {
       const r = toolEventSchema.safeParse(d)
       if (!r.success) return null
-      const { tool_id, tool_kind, tool_name, title, status, args, risk, mcp } = r.data
+      const t = r.data
       return {
         kind: 'tool',
-        seq: r.data.seq,
-        tool: { id: tool_id, kind: tool_kind, name: tool_name, title, status, args, risk, mcp },
+        seq: t.seq,
+        tool: {
+          id: t.tool_id,
+          kind: t.tool_kind,
+          name: t.tool_name,
+          title: t.title,
+          status: t.status,
+          locations: t.locations,
+          args: t.args,
+          risk: t.risk,
+          mcp: t.mcp,
+          authorization: t.authorization,
+        },
       }
     }
     case 'approval': {
@@ -283,6 +317,9 @@ function merge<T extends object>(prev: T | undefined, next: T): T {
   return { ...prev, ...Object.fromEntries(carried) } as T
 }
 
+/** Statuses kept per call: a call has nine at most, and repeats of the one before are not kept. */
+const HISTORY_MAX = 20
+
 /** Fold one event in. Returns a new object; the input is never mutated. */
 export function applyCoding(s: CodingState, e: CodingEvent): CodingState {
   if (e.seq !== undefined && e.seq <= s.lastSeq) return s
@@ -291,8 +328,17 @@ export function applyCoding(s: CodingState, e: CodingEvent): CodingState {
     case 'tool': {
       const prev = next.tools[e.tool.id]
       // A flood of calls: stop tracking new ones rather than grow without bound.
-      if (!prev && Object.keys(next.tools).length >= tuning.MAX_CODING_TOOLS) return next
-      return { ...next, tools: { ...next.tools, [e.tool.id]: merge(prev, e.tool) } }
+      if (!prev && next.order.length >= tuning.MAX_CODING_TOOLS) return next
+      const status = e.tool.status
+      const history =
+        status && status !== prev?.history?.at(-1)
+          ? [...(prev?.history ?? []), status].slice(-HISTORY_MAX)
+          : prev?.history
+      return {
+        ...next,
+        tools: { ...next.tools, [e.tool.id]: { ...merge(prev, e.tool), history } },
+        order: prev ? next.order : [...next.order, e.tool.id],
+      }
     }
     case 'approval': {
       const prev = next.approvals[e.approval.hitlId]
@@ -304,6 +350,11 @@ export function applyCoding(s: CodingState, e: CodingEvent): CodingState {
     case 'plan':
       return { ...next, plan: e.entries.slice(0, tuning.MAX_PLAN_ENTRIES) }
   }
+}
+
+/** The calls, in the order they first appeared. */
+export function codingTools(s: CodingState): CodingTool[] {
+  return s.order.flatMap((id) => (s.tools[id] ? [s.tools[id]] : []))
 }
 
 /** An approval and the call it is about, which may not have arrived (or been tracked) yet. */

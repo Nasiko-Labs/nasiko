@@ -10,7 +10,7 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -787,6 +787,7 @@ describe('a live harness turn', () => {
         event: 'tool',
         tool_id: 'c1',
         status: 'awaiting_approval',
+        locations: [{ path: '/workspace/parser.rs', line: 1 }],
         args: {
           view: 'diff',
           files: [
@@ -854,6 +855,10 @@ describe('a live harness turn', () => {
       />,
     )
     expect(screen.getByRole('region', { name: 'Plan' })).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Tool calls' })).toBeInTheDocument()
+    const call = screen.getByTestId('tool-call')
+    expect(call).toHaveAttribute('data-status', 'awaiting_approval')
+    expect(within(call).getByText('Awaiting approval', { selector: 'span' })).toBeInTheDocument()
     expect(screen.getByText('Fix the parser')).toBeInTheDocument()
     expect(screen.getByText('/workspace/parser.rs')).toBeInTheDocument()
     expect(screen.getByText('+let x = 1;')).toBeInTheDocument()

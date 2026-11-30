@@ -5,6 +5,7 @@ pub mod hitl;
 pub mod oci;
 pub mod session_store;
 pub mod skill;
+pub mod tool_calls;
 pub mod util;
 pub mod version_prompt;
 
@@ -364,6 +365,10 @@ pub enum AgentOpsCommands {
         /// It also becomes the current conversation for that agent.
         #[arg(long, conflicts_with_all = ["agent", "session_id", "new", "tui", "resume", "coding_agent"])]
         session: Option<String>,
+        /// With `--session`: pick the session's mode before chatting (plan, ask, auto_edit, auto,
+        /// or agent:<id>). It takes effect for this turn, and stays for the ones after.
+        #[arg(long, requires = "session")]
+        mode: Option<String>,
     },
     /// List the coding-agent harnesses a session can run on
     Harnesses,
@@ -953,7 +958,22 @@ pub enum SessionCommands {
         /// Git URL to clone into the session workspace
         #[arg(long)]
         repo: Option<String>,
+        /// Start in this mode: plan, ask, auto_edit or auto (see `nasiko session mode`)
+        #[arg(long)]
+        mode: Option<String>,
         /// Print the raw session object as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a session's mode, or pick one (it takes effect at the next turn)
+    #[command(after_help = "Examples:\n  nasiko session mode <id>\n  \
+        nasiko session mode <id> plan\n  nasiko session mode <id> agent:acceptEdits")]
+    Mode {
+        /// Session id
+        id: String,
+        /// plan, ask, auto_edit, auto, or agent:<id>; omit to show the current mode
+        mode: Option<String>,
+        /// Print the raw object as JSON
         #[arg(long)]
         json: bool,
     },
@@ -1665,9 +1685,10 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             new,
             coding_agent,
             session,
+            mode,
         } => {
             if let Some(session) = session {
-                return commands::session::chat(session.as_str(), url, message);
+                return commands::session::chat(session.as_str(), mode.as_deref(), url, message);
             }
             // `nasiko chat "some message"` — a lone positional *containing
             // whitespace* is a natural-language message for the orchestrator,
@@ -1745,8 +1766,12 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             SessionCommands::New {
                 harness,
                 repo,
+                mode,
                 json,
-            } => commands::session::new(&harness, repo.as_deref(), json),
+            } => commands::session::new(&harness, repo.as_deref(), mode.as_deref(), json),
+            SessionCommands::Mode { id, mode, json } => {
+                commands::session::mode(&id, mode.as_deref(), json)
+            }
             SessionCommands::Show { id, json } => commands::session::show(&id, json),
             SessionCommands::Suspend { id } => commands::session::suspend(&id),
             SessionCommands::Ls {

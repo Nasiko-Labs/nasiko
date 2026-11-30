@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { emptyTurn, reduceSseEvent, type TurnState } from './a2aReducer'
-import { codingApprovalFor } from './codingEvents'
+import { codingApprovalFor, codingTools } from './codingEvents'
 import { tuning } from './tuning'
 
 type Json = Record<string, unknown>
@@ -150,6 +150,78 @@ describe('a harness session’s tool events', () => {
     s = feed([tool(1000, { tool_id: 'c0', status: 'completed' })], s)
     expect(s.coding.tools.c0.status).toBe('completed')
     expect(s.coding.tools[`c${tuning.MAX_CODING_TOOLS + 1}`]).toBeUndefined()
+  })
+})
+
+describe('everything a call carries', () => {
+  it('keeps the files it touches and who decided it could run', () => {
+    const s = feed([
+      tool(1, {
+        tool_kind: 'edit',
+        locations: [{ path: '/workspace/a.txt', line: 12 }, { path: '/workspace/b.txt' }],
+      }),
+      tool(2, {
+        authorization: {
+          decision: 'allow',
+          mode: 'auto_edit',
+          decided_by: 'mode_gate',
+          enforced: true,
+        },
+      }),
+    ])
+    const call = s.coding.tools['call-1']
+    expect(call.locations).toEqual([
+      { path: '/workspace/a.txt', line: 12 },
+      { path: '/workspace/b.txt' },
+    ])
+    expect(call.authorization).toMatchObject({
+      decision: 'allow',
+      mode: 'auto_edit',
+      enforced: true,
+    })
+  })
+
+  it('remembers the statuses a call has been through, without repeating one', () => {
+    const s = feed([
+      tool(1, { status: 'pending' }),
+      tool(2, { status: 'awaiting_approval' }),
+      tool(3, { status: 'awaiting_approval' }),
+      tool(4, { title: 'only a title changed' }),
+      tool(5, { status: 'approved' }),
+      tool(6, { status: 'in_progress' }),
+      tool(7, { status: 'completed' }),
+    ])
+    expect(s.coding.tools['call-1'].history).toEqual([
+      'pending',
+      'awaiting_approval',
+      'approved',
+      'in_progress',
+      'completed',
+    ])
+    expect(s.coding.tools['call-1'].status).toBe('completed')
+  })
+
+  it('lists the calls in the order they first appeared, whatever their ids look like', () => {
+    const s = feed([
+      tool(1, { tool_id: '20' }),
+      tool(2, { tool_id: '3' }),
+      tool(3, { tool_id: 'call-x' }),
+      tool(4, { tool_id: '20', status: 'completed' }),
+    ])
+    expect(codingTools(s.coding).map((t) => t.id)).toEqual(['20', '3', 'call-x'])
+  })
+
+  it('drops a decision or a list of files it cannot read, and keeps the call', () => {
+    const s = feed([
+      tool(1, {
+        status: 'pending',
+        locations: 'nowhere',
+        authorization: { decision: 'allow' },
+      }),
+    ])
+    expect(s.coding.tools['call-1'].status).toBe('pending')
+    expect(s.coding.tools['call-1'].locations).toBeUndefined()
+    expect(s.coding.tools['call-1'].authorization).toBeUndefined()
   })
 })
 
