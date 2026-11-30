@@ -1,11 +1,10 @@
 //! `nasiko eval …`: replay evals the cluster runs, over `/api/evals/*`, the same API the Evals
-//! section of the UI uses. An eval is built from your Claude Code sessions (the cluster links each
-//! to its commit through your connected GitHub account, then builds and checks a task from it), and
-//! runs replay its tasks on your models.
+//! section of the UI uses. The cluster reads your sessions, links them to commits through your
+//! connected GitHub account, builds and tests the tasks, and replays them on your LLM configs.
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use nasiko_utils::display::trunc;
 use serde_json::{Value, json};
 use tabled::settings::{Alignment, Style};
@@ -15,8 +14,6 @@ use crate::api::Client;
 
 /// How often `--wait` asks again.
 const POLL: Duration = Duration::from_secs(5);
-/// Sessions `nasiko eval new --limit` picks from.
-const SESSIONS_READ: usize = 100;
 
 fn client() -> Result<Client> {
     Client::from_active_cluster()
@@ -29,10 +26,6 @@ fn data(mut reply: Value) -> Value {
 
 fn get(path: &str) -> Result<Value> {
     Ok(data(client()?.get_json(path)?))
-}
-
-fn post(path: &str, body: &Value) -> Result<Value> {
-    Ok(data(client()?.post_json::<Value, _>(path, body)?))
 }
 
 fn print_table<T: Tabled>(rows: Vec<T>) {
@@ -54,24 +47,82 @@ fn text(v: &Value) -> String {
 
 fn money(v: &Value) -> String {
     v.as_f64()
-        .map(|c| format!("${c:.2}"))
+        .map(|c| format!("${c:.4}"))
         .unwrap_or_else(|| "-".into())
 }
 
-fn list(v: &Value) -> Vec<Value> {
-    v.as_array().cloned().unwrap_or_default()
+/// `nasiko eval harnesses`.
+pub fn harnesses(json_out: bool) -> Result<()> {
+    let list = get("/evals/harnesses")?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    #[derive(Tabled)]
+    struct Row {
+        #[tabled(rename = "HARNESS")]
+        id: String,
+        #[tabled(rename = "SESSIONS")]
+        sessions: String,
+        #[tabled(rename = "LAST ACTIVE")]
+        last: String,
+        #[tabled(rename = "EVALS")]
+        supported: String,
+    }
+    let rows: Vec<Row> = list["harnesses"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|h| Row {
+            id: text(&h["id"]),
+            sessions: text(&h["sessions"]),
+            last: text(&h["last_active_at"]),
+            supported: if h["supported"] == true {
+                "yes".into()
+            } else {
+                "not yet".into()
+            },
+        })
+        .collect();
+    if rows.is_empty() {
+        println!("No coding harness is connected. Connect one with `nasiko connect claude`.");
+    } else {
+        print_table(rows);
+    }
+    let flag = |key: &str, off: &str| {
+        if list[key] != true {
+            println!("note: {off}");
+        }
+    };
+    flag(
+        "github_connected",
+        "GitHub is not connected (`nasiko github login`); sessions' repositories are read through it",
+    );
+    flag(
+        "chat_history",
+        "this cluster keeps no chat history, which tasks are built from",
+    );
+    flag(
+        "runner_available",
+        "this cluster does not run evals (EVAL_ENABLED is off)",
+    );
+    Ok(())
 }
 
-fn eval_path(id: &str) -> String {
-    format!("/evals/{}", encode(id))
+fn fetch_sessions(harness: &str, limit: i64) -> Result<Vec<Value>> {
+    let page = get(&format!(
+        "/evals/harnesses/{}/sessions?limit={limit}",
+        encode(harness)
+    ))?;
+    Ok(page["sessions"].as_array().cloned().unwrap_or_default())
 }
 
 /// `nasiko eval sessions`.
-pub fn sessions(limit: usize, json_out: bool) -> Result<()> {
-    let all = list(&get("/evals/sessions")?["sessions"]);
-    let shown: Vec<Value> = all.into_iter().take(limit).collect();
+pub fn sessions(harness: &str, limit: i64, json_out: bool) -> Result<()> {
+    let list = fetch_sessions(harness, limit)?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&shown)?);
+        println!("{}", serde_json::to_string_pretty(&list)?);
         return Ok(());
     }
     #[derive(Tabled)]
@@ -80,29 +131,29 @@ pub fn sessions(limit: usize, json_out: bool) -> Result<()> {
         id: String,
         #[tabled(rename = "STARTED")]
         started: String,
+        #[tabled(rename = "TURNS")]
+        turns: String,
         #[tabled(rename = "COST")]
         cost: String,
         #[tabled(rename = "REPO")]
         repo: String,
-        #[tabled(rename = "TASK?")]
-        label: String,
-        #[tabled(rename = "STATUS")]
-        status: String,
+        #[tabled(rename = "USABLE")]
+        usable: String,
         #[tabled(rename = "TITLE")]
         title: String,
     }
     print_table(
-        shown
-            .iter()
+        list.iter()
             .map(|s| Row {
-                id: text(&s["id"]),
+                id: text(&s["session_id"]),
                 started: text(&s["started_at"]),
-                cost: money(&s["cost"]),
+                turns: text(&s["turns"]),
+                cost: money(&s["cost_usd"]),
                 repo: text(&s["repo"]),
-                label: text(&s["label"]),
-                status: match s["eval_name"].as_str() {
-                    Some(name) => format!("in {name}"),
-                    None => text(&s["status"]),
+                usable: if s["eligible"] == true {
+                    "yes".into()
+                } else {
+                    text(&s["ineligible_reason"])
                 },
                 title: trunc(&text(&s["title"]), 50),
             })
@@ -111,66 +162,98 @@ pub fn sessions(limit: usize, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// What `nasiko eval new` asks for.
-pub struct NewEval {
+/// What `nasiko eval datasets create` asks for.
+pub struct NewDataset {
+    pub harness: String,
     pub sessions: Vec<String>,
     pub limit: usize,
-    pub name: Option<String>,
     pub rewriter: Option<String>,
     pub reviewers: Vec<String>,
     pub gate_runs: Option<i32>,
     pub wait: bool,
 }
 
-/// `nasiko eval new`.
-pub fn create(args: &NewEval) -> Result<()> {
+/// Your LLM configs, `(id, name)`.
+fn configs() -> Result<Vec<(String, String)>> {
+    let list = get("/llm-configs")?;
+    Ok(list
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| (text(&c["id"]), text(&c["name"])))
+        .collect())
+}
+
+/// An LLM config's id from its name or id.
+fn config_id(configs: &[(String, String)], wanted: &str) -> Result<String> {
+    configs
+        .iter()
+        .find(|(id, name)| id == wanted || name == wanted)
+        .map(|(id, _)| id.clone())
+        .with_context(|| {
+            let names: Vec<&str> = configs.iter().map(|(_, n)| n.as_str()).collect();
+            format!("no LLM config named {wanted:?}; yours: {names:?}")
+        })
+}
+
+/// `nasiko eval datasets create`.
+pub fn create_dataset(args: &NewDataset) -> Result<()> {
     let session_ids = if args.sessions.is_empty() {
-        let ready: Vec<String> = list(&get("/evals/sessions")?["sessions"])
+        let usable: Vec<String> = fetch_sessions(&args.harness, 100)?
             .iter()
-            .take(SESSIONS_READ)
-            .filter(|s| s["label"] == "ready" && s["status"] == "not_tried")
+            .filter(|s| s["eligible"] == true)
             .take(args.limit)
-            .map(|s| text(&s["id"]))
+            .map(|s| text(&s["session_id"]))
             .collect();
-        if ready.is_empty() {
-            bail!("no session is ready to become a task: see `nasiko eval sessions`");
+        if usable.is_empty() {
+            bail!(
+                "no usable sessions: see `nasiko eval sessions --harness {}`",
+                args.harness
+            );
         }
-        ready
+        usable
     } else {
         args.sessions.clone()
     };
-    let mut body = json!({ "session_ids": session_ids });
-    if let Some(name) = &args.name {
-        body["name"] = json!(name);
-    }
-    if let Some(r) = &args.rewriter {
-        body["rewriter"] = json!(r);
-    }
-    if !args.reviewers.is_empty() {
-        body["reviewers"] = json!(args.reviewers);
+    let mut body = json!({"harness": args.harness, "session_ids": session_ids});
+    if args.rewriter.is_some() || !args.reviewers.is_empty() {
+        let configs = configs()?;
+        if let Some(r) = &args.rewriter {
+            body["rewriter_id"] = json!(config_id(&configs, r)?);
+        }
+        if !args.reviewers.is_empty() {
+            let ids: Vec<String> = args
+                .reviewers
+                .iter()
+                .map(|r| config_id(&configs, r))
+                .collect::<Result<_>>()?;
+            body["reviewer_ids"] = json!(ids);
+        }
     }
     if let Some(g) = args.gate_runs {
         body["gate_runs"] = json!(g);
     }
-    let id = text(&post("/evals", &body)?["id"]);
+    let created = data(client()?.post_json::<Value, _>("/evals/datasets", &body)?);
+    let id = text(&created["id"]);
     nasiko_utils::term::print_success(&format!(
-        "Eval {id} is being built from {} sessions",
+        "Dataset {id} is being built from {} sessions",
         session_ids.len()
     ));
     if !args.wait {
-        println!("Follow it with `nasiko eval show {id}`.");
+        println!("Follow it with `nasiko eval datasets show {id}`.");
         return Ok(());
     }
-    let done = wait_until(&eval_path(&id), |e| {
+    let done = wait_until(&format!("/evals/datasets/{id}"), |d| {
+        let status = text(&d["status"]);
         let line = format!(
-            "building: {}/{} done, about {} min left",
-            text(&e["build"]["done"]),
-            text(&e["build"]["total"]),
-            text(&e["build"]["minutes_left"])
+            "{status}: {}/{} tasks prepared",
+            text(&d["progress"]["done"]),
+            text(&d["progress"]["total"])
         );
-        (e["status"] != "building", line)
+        (matches!(status.as_str(), "ready" | "failed"), line)
     })?;
-    print_eval(&done);
+    print_dataset(&done);
     Ok(())
 }
 
@@ -188,38 +271,248 @@ fn wait_until(path: &str, done: impl Fn(&Value) -> (bool, String)) -> Result<Val
     }
 }
 
-/// `nasiko eval ls`.
-pub fn list_evals() -> Result<()> {
+/// `nasiko eval datasets ls`.
+pub fn list_datasets() -> Result<()> {
     #[derive(Tabled)]
     struct Row {
         #[tabled(rename = "ID")]
         id: String,
-        #[tabled(rename = "NAME")]
-        name: String,
+        #[tabled(rename = "HARNESS")]
+        harness: String,
         #[tabled(rename = "STATUS")]
         status: String,
-        #[tabled(rename = "TASKS")]
-        tasks: String,
+        #[tabled(rename = "SESSIONS")]
+        sessions: String,
+        #[tabled(rename = "CREATED")]
+        created: String,
+    }
+    let list = get("/evals/datasets")?;
+    print_table(
+        list.as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|d| Row {
+                id: text(&d["id"]),
+                harness: text(&d["harness"]),
+                status: text(&d["status"]),
+                sessions: text(&d["sessions"]),
+                created: text(&d["created_at"]),
+            })
+            .collect(),
+    );
+    Ok(())
+}
+
+/// `nasiko eval datasets show` / `nasiko eval tasks`.
+pub fn show_dataset(id: &str, json_out: bool) -> Result<()> {
+    let dataset = get(&format!("/evals/datasets/{}", encode(id)))?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&dataset)?);
+    } else {
+        print_dataset(&dataset);
+    }
+    Ok(())
+}
+
+fn print_dataset(d: &Value) {
+    println!(
+        "Dataset {} ({}): {}, repositories {}",
+        text(&d["id"]),
+        text(&d["harness"]),
+        text(&d["status"]),
+        text(&d["repos"])
+    );
+    if let Some(error) = d["error"].as_str() {
+        println!("error: {error}");
+    }
+    if let Some(outcomes) = d["outcomes"].as_object() {
+        let mut counts: std::collections::BTreeMap<&str, u32> = Default::default();
+        for o in outcomes.values().filter_map(Value::as_str) {
+            *counts.entry(o).or_default() += 1;
+        }
+        println!("sessions: {counts:?}");
+    }
+    #[derive(Tabled)]
+    struct Row {
+        #[tabled(rename = "TASK")]
+        id: String,
+        #[tabled(rename = "STATUS")]
+        status: String,
+        #[tabled(rename = "STAGE")]
+        stage: String,
+        #[tabled(rename = "F2P/P2P")]
+        tests: String,
+        #[tabled(rename = "DIFFICULTY")]
+        difficulty: String,
+        #[tabled(rename = "ORIGINAL")]
+        original: String,
+        #[tabled(rename = "TITLE")]
+        title: String,
+    }
+    let tasks = d["tasks"].as_array().cloned().unwrap_or_default();
+    if tasks.is_empty() {
+        println!("No tasks yet.");
+    } else {
+        print_table(
+            tasks
+                .iter()
+                .map(|t| Row {
+                    id: text(&t["id"]),
+                    status: match t["reject_reason"].as_str() {
+                        Some(reason) => format!("{} ({})", text(&t["status"]), trunc(reason, 40)),
+                        None => text(&t["status"]),
+                    },
+                    stage: text(&t["stage"]),
+                    tests: format!("{}/{}", text(&t["fail_to_pass"]), text(&t["pass_to_pass"])),
+                    difficulty: text(&t["difficulty"]),
+                    original: format!(
+                        "{} {}",
+                        text(&t["original"]["model"]),
+                        money(&t["original"]["cost_usd"])
+                    ),
+                    title: trunc(&text(&t["title"]), 50),
+                })
+                .collect(),
+        );
+    }
+    let models: Vec<String> = d["models"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let used = if m["used"] == true { " (original)" } else { "" };
+            format!(
+                "{} = {}/{}{used}",
+                text(&m["name"]),
+                text(&m["provider"]),
+                text(&m["model"])
+            )
+        })
+        .collect();
+    println!("models you can test: {}", models.join(", "));
+}
+
+/// `nasiko eval datasets rm`.
+pub fn delete_dataset(id: &str) -> Result<()> {
+    client()?.delete(&format!("/evals/datasets/{}", encode(id)))?;
+    nasiko_utils::term::print_success(&format!("Deleted dataset {id}"));
+    Ok(())
+}
+
+/// `nasiko eval review`.
+pub fn review(
+    task: &str,
+    clarity: u8,
+    validity: u8,
+    effort: &str,
+    problems: Vec<String>,
+) -> Result<()> {
+    let task_view = data(client()?.post_json::<Value, _>(
+        &format!("/evals/tasks/{}/review", encode(task)),
+        &json!({"clarity": clarity, "test_validity": validity, "effort": effort, "other_problems": problems}),
+    )?);
+    println!("Task {task}: {}", text(&task_view["status"]));
+    Ok(())
+}
+
+/// `nasiko eval runs create`.
+pub fn create_run(
+    dataset: &str,
+    tasks: &[String],
+    models: &[String],
+    attempts: i32,
+    wait: bool,
+) -> Result<()> {
+    let view = get(&format!("/evals/datasets/{}", encode(dataset)))?;
+    let offered: Vec<(String, String)> = view["models"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| (text(&m["id"]), text(&m["name"])))
+        .collect();
+    let model_ids: Vec<String> = models
+        .iter()
+        .map(|m| config_id(&offered, m))
+        .collect::<Result<_>>()?;
+    let task_ids: Vec<String> = if tasks.is_empty() {
+        view["tasks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| t["status"] == "verified")
+            .map(|t| text(&t["id"]))
+            .collect()
+    } else {
+        tasks.to_vec()
+    };
+    if task_ids.is_empty() {
+        bail!("the dataset has no verified task yet: see `nasiko eval tasks {dataset}`");
+    }
+    let run = data(client()?.post_json::<Value, _>(
+        &format!("/evals/datasets/{}/runs", encode(dataset)),
+        &json!({"task_ids": task_ids, "model_ids": model_ids, "attempts": attempts}),
+    )?);
+    let id = text(&run["id"]);
+    nasiko_utils::term::print_success(&format!(
+        "Run {id}: {} attempts queued",
+        text(&run["progress"]["total"])
+    ));
+    if !wait {
+        println!(
+            "Follow it with `nasiko eval runs show {id}`; read it with `nasiko eval report {id}`."
+        );
+        return Ok(());
+    }
+    wait_until(&format!("/evals/runs/{id}"), |r| {
+        let status = text(&r["status"]);
+        let line = format!(
+            "{status}: {}/{} attempts ended",
+            text(&r["progress"]["done"]),
+            text(&r["progress"]["total"])
+        );
+        (
+            matches!(status.as_str(), "done" | "failed" | "cancelled"),
+            line,
+        )
+    })?;
+    report(&id, "text")
+}
+
+/// `nasiko eval runs ls`.
+pub fn list_runs(dataset: Option<&str>) -> Result<()> {
+    let path = match dataset {
+        Some(d) => format!("/evals/runs?dataset_id={}", encode(d)),
+        None => "/evals/runs".to_string(),
+    };
+    #[derive(Tabled)]
+    struct Row {
+        #[tabled(rename = "RUN")]
+        id: String,
+        #[tabled(rename = "DATASET")]
+        dataset: String,
+        #[tabled(rename = "STATUS")]
+        status: String,
         #[tabled(rename = "MODELS")]
         models: String,
         #[tabled(rename = "CREATED")]
         created: String,
     }
-    let evals = list(&get("/evals")?["evals"]);
-    if evals.is_empty() {
-        println!("No evals yet. Start one with `nasiko eval new`.");
-        return Ok(());
-    }
+    let list = get(&path)?;
     print_table(
-        evals
+        list.as_array()
+            .cloned()
+            .unwrap_or_default()
             .iter()
-            .map(|e| Row {
-                id: text(&e["id"]),
-                name: trunc(&text(&e["name"]), 40),
-                status: text(&e["status"]),
-                tasks: text(&e["tasks"]),
-                models: model_names(&e["models"]).join(", "),
-                created: text(&e["created_at"]),
+            .map(|r| Row {
+                id: text(&r["id"]),
+                dataset: text(&r["dataset_id"]),
+                status: text(&r["status"]),
+                models: model_names(&r["models"]).join(", "),
+                created: text(&r["created_at"]),
             })
             .collect(),
     );
@@ -227,146 +520,114 @@ pub fn list_evals() -> Result<()> {
 }
 
 fn model_names(models: &Value) -> Vec<String> {
-    list(models).iter().map(|m| text(&m["name"])).collect()
+    models
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| text(&m["name"]))
+        .collect()
 }
 
-/// `nasiko eval show`.
-pub fn show(id: &str, json_out: bool) -> Result<()> {
-    let eval = get(&eval_path(id))?;
+/// `nasiko eval runs show`.
+pub fn show_run(id: &str, json_out: bool) -> Result<()> {
+    let run = get(&format!("/evals/runs/{}", encode(id)))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&eval)?);
-    } else {
-        print_eval(&eval);
+        println!("{}", serde_json::to_string_pretty(&run)?);
+        return Ok(());
     }
-    Ok(())
-}
-
-fn print_eval(e: &Value) {
+    let names: std::collections::BTreeMap<String, String> = run["models"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| (text(&m["id"]), text(&m["name"])))
+        .collect();
     println!(
-        "Eval {} \"{}\" ({}): {}",
-        text(&e["id"]),
-        text(&e["name"]),
-        text(&e["repo"]),
-        text(&e["status"])
-    );
-    if let Some(error) = e["error"].as_str() {
-        println!("error: {error}");
-    }
-    let f = &e["funnel"];
-    println!(
-        "{} sessions → {} gave a task → {} ready to run",
-        text(&f["sessions"]),
-        text(&f["became"]),
-        text(&f["ready"])
+        "Run {}: {}, {}/{} attempts ended",
+        text(&run["id"]),
+        text(&run["status"]),
+        text(&run["progress"]["done"]),
+        text(&run["progress"]["total"])
     );
     #[derive(Tabled)]
     struct Row {
         #[tabled(rename = "TASK")]
         task: String,
-        #[tabled(rename = "STAGE")]
-        stage: String,
-        #[tabled(rename = "STATE")]
-        state: String,
-        #[tabled(rename = "TITLE")]
-        title: String,
+        #[tabled(rename = "MODEL")]
+        model: String,
+        #[tabled(rename = "#")]
+        attempt: String,
+        #[tabled(rename = "STATUS")]
+        status: String,
+        #[tabled(rename = "SCORE")]
+        score: String,
+        #[tabled(rename = "COST")]
+        cost: String,
+        #[tabled(rename = "TIME")]
+        time: String,
+        #[tabled(rename = "WHY")]
+        why: String,
     }
     print_table(
-        list(&e["build_rows"])
+        run["results"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
             .iter()
-            .map(|r| Row {
-                task: r["task_id"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("(session {})", trunc(&text(&r["session_id"]), 8))),
-                stage: format!("{}/5", text(&r["stage"])),
-                state: match r["reason"].as_str() {
-                    Some(reason) => format!("{} ({reason})", text(&r["state"])),
-                    None => text(&r["state"]),
-                },
-                title: trunc(
-                    &r["task_title"]
+            .map(|r| {
+                let model = text(&r["model_id"]);
+                let builder = if r["builder"] == true { " *" } else { "" };
+                Row {
+                    task: trunc(&text(&r["task_id"]), 8),
+                    model: format!("{}{builder}", names.get(&model).unwrap_or(&model)),
+                    attempt: text(&r["attempt"]),
+                    status: text(&r["status"]),
+                    score: text(&r["score"]),
+                    cost: money(&r["cost_usd"]),
+                    time: r["latency_ms"]
+                        .as_u64()
+                        .map(|ms| format!("{}s", ms / 1000))
+                        .unwrap_or_else(|| "-".into()),
+                    why: r["failure"]
                         .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| text(&r["session_title"])),
-                    50,
-                ),
+                        .or(r["error"].as_str())
+                        .map(|why| trunc(why, 40))
+                        .unwrap_or_default(),
+                }
             })
             .collect(),
     );
-    for run in list(&e["runs"]) {
-        println!(
-            "run {} ({}, {}/{} attempts): {}",
-            text(&run["id"]),
-            text(&run["status"]),
-            text(&run["progress"]["done"]),
-            text(&run["progress"]["total"]),
-            list(&run["models"])
-                .iter()
-                .map(|m| format!("{} solved {}", text(&m["name"]), text(&m["solved"])))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    if run["results"]
+        .as_array()
+        .is_some_and(|r| r.iter().any(|r| r["builder"] == true))
+    {
+        println!("* also rewrote or screened the tasks: its scores are optimistic");
     }
+    Ok(())
 }
 
-/// `nasiko eval run`.
-pub fn run(id: &str, tasks: &[String], models: &[String], attempts: i32, wait: bool) -> Result<()> {
-    let task_ids: Vec<String> = if tasks.is_empty() {
-        list(&get(&eval_path(id))?["tasks_list"])
-            .iter()
-            .filter(|t| t["usable"] == true)
-            .map(|t| text(&t["id"]))
-            .collect()
-    } else {
-        tasks.to_vec()
-    };
-    if task_ids.is_empty() {
-        bail!("the eval has no task ready to run yet: see `nasiko eval show {id}`");
-    }
-    let eval = post(
-        &format!("{}/runs", eval_path(id)),
-        &json!({"task_ids": task_ids, "models": models, "attempts": attempts}),
-    )?;
-    let run = &eval["runs"][0];
-    let run_id = text(&run["id"]);
-    nasiko_utils::term::print_success(&format!(
-        "Run {run_id}: {} attempts queued",
-        text(&run["progress"]["total"])
-    ));
-    if !wait {
-        println!("Follow it with `nasiko eval show {id}`; read it with `nasiko eval report {id}`.");
-        return Ok(());
-    }
-    wait_until(&eval_path(id), |e| {
-        let r = list(&e["runs"])
-            .into_iter()
-            .find(|r| r["id"] == run["id"])
-            .unwrap_or_default();
-        let line = format!(
-            "running: {}/{} attempts ended",
-            text(&r["progress"]["done"]),
-            text(&r["progress"]["total"])
-        );
-        (r["status"] != "running", line)
-    })?;
-    report(id, Some(&run_id), "text")
+/// `nasiko eval runs cancel`.
+pub fn cancel_run(id: &str) -> Result<()> {
+    client()?.post_void(&format!("/evals/runs/{}/cancel", encode(id)))?;
+    nasiko_utils::term::print_success(&format!("Cancelled run {id}"));
+    Ok(())
 }
 
-/// `nasiko eval report`: the newest run's, or `run`'s.
-pub fn report(id: &str, run: Option<&str>, format: &str) -> Result<()> {
-    let eval = get(&eval_path(id))?;
-    let runs = list(&eval["runs"]);
-    let Some(chosen) = (match run {
-        Some(r) => runs.iter().find(|x| x["id"] == r),
-        None => runs.first(),
-    }) else {
-        bail!("eval {id} has no such run: start one with `nasiko eval run {id} --model <name>`");
-    };
-    let Some(report) = chosen.get("report").filter(|r| !r.is_null()) else {
+/// `nasiko eval runs rm`.
+pub fn delete_run(id: &str) -> Result<()> {
+    client()?.delete(&format!("/evals/runs/{}", encode(id)))?;
+    nasiko_utils::term::print_success(&format!("Deleted run {id}"));
+    Ok(())
+}
+
+/// `nasiko eval report`.
+pub fn report(id: &str, format: &str) -> Result<()> {
+    let run = get(&format!("/evals/runs/{}", encode(id)))?;
+    let Some(report) = run.get("report").filter(|r| !r.is_null()) else {
         bail!(
-            "run {} has no report yet ({}): wait for it to end",
-            text(&chosen["id"]),
-            text(&chosen["status"])
+            "run {id} has no report yet ({}): wait for it to end",
+            text(&run["status"])
         );
     };
     match format {
@@ -374,116 +635,6 @@ pub fn report(id: &str, run: Option<&str>, format: &str) -> Result<()> {
         "text" | "md" | "markdown" => print!("{}", render(report, format != "text")),
         other => bail!("unknown format {other:?}: use text, json or md"),
     }
-    Ok(())
-}
-
-/// `nasiko eval task`: the request, then each model's attempt and what it did.
-pub fn task(id: &str, task: &str, run: Option<&str>, json_out: bool) -> Result<()> {
-    let mut path = format!("{}/tasks/{}", eval_path(id), encode(task));
-    if let Some(run) = run {
-        path.push_str(&format!("?run={}", encode(run)));
-    }
-    let t = get(&path)?;
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&t)?);
-        return Ok(());
-    }
-    println!("{} ({})\n", text(&t["title"]), text(&t["difficulty"]));
-    println!("{}\n", text(&t["request"]));
-    for a in list(&t["attempts"]) {
-        let verdict = if a["solved"] == true {
-            "solved".to_string()
-        } else {
-            format!("not solved ({})", text(&a["outcome"]))
-        };
-        println!(
-            "{}: {verdict}; new tests {}/{}, existing {}/{}; {} in {}",
-            text(&a["model"]),
-            text(&a["new_tests"]["passed"]),
-            text(&a["new_tests"]["total"]),
-            text(&a["existing"]["passed"]),
-            text(&a["existing"]["total"]),
-            money(&a["cost"]),
-            text(&a["time"])
-        );
-        for step in list(&a["steps"]).iter().skip(1) {
-            let depth = step["depth"].as_u64().unwrap_or(1) as usize;
-            let extra: Vec<String> = [&step["time"], &step["tokens"]]
-                .into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
-            println!(
-                "{}{}{}",
-                "  ".repeat(depth),
-                text(&step["text"]),
-                if extra.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ({})", extra.join(", "))
-                }
-            );
-        }
-        println!();
-    }
-    Ok(())
-}
-
-/// `nasiko eval rename`.
-pub fn rename(id: &str, name: &str) -> Result<()> {
-    let eval = data(client()?.patch_json::<Value, _>(&eval_path(id), &json!({ "name": name }))?);
-    nasiko_utils::term::print_success(&format!("Renamed to \"{}\"", text(&eval["name"])));
-    Ok(())
-}
-
-/// `nasiko eval retry`: a task (or a session that gave none) that failed for a reason that may
-/// pass.
-pub fn retry(id: &str, task: &str) -> Result<()> {
-    post(
-        &format!("{}/tasks/{}/retry", eval_path(id), encode(task)),
-        &json!({}),
-    )?;
-    nasiko_utils::term::print_success(&format!("Building {task} again"));
-    Ok(())
-}
-
-/// `nasiko eval review`.
-pub fn review(
-    id: &str,
-    task: &str,
-    clarity: u8,
-    validity: u8,
-    effort: &str,
-    problems: Vec<String>,
-) -> Result<()> {
-    let eval = post(
-        &format!("{}/tasks/{}/review", eval_path(id), encode(task)),
-        &json!({"clarity": clarity, "test_validity": validity, "effort": effort, "other_problems": problems}),
-    )?;
-    let usable = list(&eval["tasks_list"])
-        .iter()
-        .find(|t| t["id"] == task)
-        .is_some_and(|t| t["usable"] == true);
-    println!(
-        "Task {task}: {}",
-        if usable { "ready to run" } else { "not used" }
-    );
-    Ok(())
-}
-
-/// `nasiko eval cancel`: stop a run; no new attempt starts.
-pub fn cancel(id: &str, run: &str) -> Result<()> {
-    post(
-        &format!("{}/runs/{}/cancel", eval_path(id), encode(run)),
-        &json!({}),
-    )?;
-    nasiko_utils::term::print_success(&format!("Cancelled run {run}"));
-    Ok(())
-}
-
-/// `nasiko eval rm`.
-pub fn delete(id: &str) -> Result<()> {
-    client()?.delete(&eval_path(id))?;
-    nasiko_utils::term::print_success(&format!("Deleted eval {id}"));
     Ok(())
 }
 
@@ -514,7 +665,7 @@ fn render(report: &Value, markdown: bool) -> String {
         "saving vs control".into(),
         "attempts".into(),
     ]];
-    for m in list(&report["summary"]) {
+    for m in report["summary"].as_array().cloned().unwrap_or_default() {
         let control = if m["is_control"] == true {
             " (control)"
         } else {
@@ -553,7 +704,7 @@ fn render(report: &Value, markdown: bool) -> String {
     out
 }
 
-/// A value for a URL path or query: ids are plain, but never trust input.
+/// A value for a URL path or query: ids and harness names are plain, but never trust input.
 fn encode(value: &str) -> String {
     value
         .bytes()
@@ -572,6 +723,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configs_are_found_by_name_or_id() {
+        let configs = vec![("id-1".to_string(), "opus".to_string())];
+        assert_eq!(config_id(&configs, "opus").unwrap(), "id-1");
+        assert_eq!(config_id(&configs, "id-1").unwrap(), "id-1");
+        assert!(
+            config_id(&configs, "gpt")
+                .unwrap_err()
+                .to_string()
+                .contains("opus")
+        );
+    }
+
+    #[test]
     fn reports_render_a_row_per_model_and_the_headlines() {
         let report = json!({
             "summary": [{
@@ -584,7 +748,7 @@ mod tests {
         });
         let md = render(&report, true);
         assert!(
-            md.contains("| haiku | 50% (25%–75%) | - | $0.12 | 40% | - | 4 |"),
+            md.contains("| haiku | 50% (25%–75%) | - | $0.1200 | 40% | - | 4 |"),
             "{md}"
         );
         assert!(md.contains("- haiku matched"));
@@ -594,7 +758,6 @@ mod tests {
     #[test]
     fn path_values_are_encoded() {
         assert_eq!(encode("a b/c"), "a%20b%2Fc");
-        assert_eq!(eval_path("e:1"), "/evals/e%3A1");
         assert_eq!(data(json!({"data": [1]})), json!([1]));
         assert_eq!(data(json!([1])), json!([1]));
     }

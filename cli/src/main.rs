@@ -81,7 +81,7 @@ const HELP_TEXT: &str = "\
   registry   Connect to and browse the artifact registry
 
 \x1b[33mEvals:\x1b[0m
-  eval       Replay finished coding tasks on other models (sessions/new/show/run/report; `local` on this machine)
+  eval       Replay finished coding tasks on other models (sessions/datasets/runs/report; `local` on this machine)
 
 \x1b[33mMCP:\x1b[0m
   mcp        MCP Gateway — connectors, connections, sharing, credentials, oauth, agent-tools
@@ -547,8 +547,10 @@ mod tests {
         let cli = Cli::try_parse_from([
             "nasiko",
             "eval",
-            "run",
-            "e1",
+            "runs",
+            "create",
+            "--dataset",
+            "d1",
             "--model",
             "opus",
             "--model",
@@ -560,42 +562,31 @@ mod tests {
         .unwrap();
         let Commands::Eval(EvalCommands::Eval {
             command:
-                EvalSubCommands::Run {
-                    id,
-                    models,
-                    attempts,
-                    wait,
-                    tasks,
+                EvalSubCommands::Runs {
+                    command:
+                        nasiko::EvalRunCommands::Create {
+                            dataset,
+                            models,
+                            attempts,
+                            wait,
+                            tasks,
+                        },
                 },
         }) = cli.command
         else {
-            panic!("expected eval run");
+            panic!("expected eval runs create");
         };
-        assert_eq!(id, "e1");
+        assert_eq!(dataset, "d1");
         assert_eq!(models, vec!["opus", "haiku"]);
         assert_eq!((attempts, wait, tasks.len()), (2, true, 0));
         assert!(
-            Cli::try_parse_from(["nasiko", "eval", "run", "e1"]).is_err(),
+            Cli::try_parse_from(["nasiko", "eval", "runs", "create", "--dataset", "d1"]).is_err(),
             "a run names at least one model"
         );
-        for ok in [
-            vec!["nasiko", "eval", "new", "--limit", "5", "--name", "first"],
-            vec!["nasiko", "eval", "show", "e1"],
-            vec!["nasiko", "eval", "task", "e1", "t1"],
-            vec![
-                "nasiko", "eval", "report", "e1", "--run", "r1", "--format", "md",
-            ],
-            vec!["nasiko", "eval", "cancel", "e1", "r1"],
-            vec!["nasiko", "eval", "retry", "e1", "s1"],
-        ] {
-            assert!(Cli::try_parse_from(&ok).is_ok(), "{ok:?}");
-        }
-        for gone in [
-            ["nasiko", "eval", "datasets"],
-            ["nasiko", "eval", "harnesses"],
-        ] {
-            assert!(Cli::try_parse_from(gone).is_err(), "{gone:?}");
-        }
+        assert!(
+            Cli::try_parse_from(["nasiko", "eval", "datasets", "create", "--limit", "5"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["nasiko", "eval", "tasks", "d1"]).is_ok());
     }
 
     #[test]
