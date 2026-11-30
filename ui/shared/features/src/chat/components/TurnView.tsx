@@ -29,6 +29,8 @@ import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
 import { RequestCard, type RequestActions } from './RequestCard'
+import { PlanChecklist } from './PlanChecklist'
+import { codingApprovalFor, type CodingApprovalView } from '../codingEvents'
 import { ReplyConnect } from './AgentApps'
 import { useNow } from '../hooks'
 
@@ -239,11 +241,14 @@ function PendingRequests({
   agentName,
   actions,
   focusRequestId,
+  codingFor,
 }: {
   requests: HitlDto[]
   agentName: (r: HitlDto) => string
   actions: RequestActions
   focusRequestId?: string
+  /** A harness session's approval joined to its call, by request id, when the live stream has it. */
+  codingFor?: (id: string) => CodingApprovalView | undefined
 }) {
   const [index, setIndex] = useState(0)
   // A Waiting row asked for this request (v1c E5): the pager shows it.
@@ -292,6 +297,7 @@ function PendingRequests({
         agentName={agentName(r)}
         actions={actions}
         label={requests.length > 1 ? copy.request.pager(i + 1, requests.length) : undefined}
+        coding={codingFor?.(r.id)}
       />
     </div>
   )
@@ -343,6 +349,9 @@ function TurnViewBody({
   const liveFrame =
     liveRequest && !turn.requests.some((r) => r.id === liveRequest.id) ? liveRequest : undefined
   const liveText = live ? replyText(live.state) : ''
+  // A harness session's approval joined to the call it is about, from the live stream (`codingEvents.ts`).
+  const codingFor = (requestId: string): CodingApprovalView | undefined =>
+    (live && codingApprovalFor(live.state.coding, requestId)) || undefined
   const liveUsage = live ? usageFromMeta(live.state.usage) : null
   // no_reply has nothing to show but its notice (E5), which lives in this block too.
   const showLive =
@@ -557,6 +566,7 @@ function TurnViewBody({
         agentName={requestAgent}
         actions={handlers.requests}
         focusRequestId={focusRequestId}
+        codingFor={codingFor}
       />
       {/* A request history doesn't have yet; Go to request targets the first card only. */}
       {liveFrame ? (
@@ -565,11 +575,15 @@ function TurnViewBody({
           frame={liveFrame}
           agentName={frameAgent}
           actions={handlers.requests}
+          coding={codingFor(liveFrame.id)}
         />
       ) : null}
 
       {showLive && live ? (
         <div className="space-y-2">
+          {live.state.coding.plan?.length ? (
+            <PlanChecklist entries={live.state.coding.plan} />
+          ) : null}
           {live.state.steps.length ? <StepChips steps={live.state.steps} live={liveNow} /> : null}
           {liveText ? <Markdown text={liveText} live={liveNow} /> : null}
           {liveNow && !liveText ? <Waiting live={live} agentName={agentName} now={now} /> : null}

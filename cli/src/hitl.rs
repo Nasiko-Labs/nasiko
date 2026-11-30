@@ -125,6 +125,8 @@ enum ApprovalChoice {
     AllowOnce,
     AlwaysAllow,
     Deny,
+    /// A coding agent's rejection with a reason, which the agent reads with the next message.
+    DenyWithFeedback,
 }
 
 const TOOL_APPROVAL_CHOICES: [ApprovalChoice; 3] = [
@@ -132,7 +134,11 @@ const TOOL_APPROVAL_CHOICES: [ApprovalChoice; 3] = [
     ApprovalChoice::AlwaysAllow,
     ApprovalChoice::Deny,
 ];
-const CODING_AGENT_CHOICES: [ApprovalChoice; 2] = [ApprovalChoice::AllowOnce, ApprovalChoice::Deny];
+const CODING_AGENT_CHOICES: [ApprovalChoice; 3] = [
+    ApprovalChoice::AllowOnce,
+    ApprovalChoice::Deny,
+    ApprovalChoice::DenyWithFeedback,
+];
 
 impl ApprovalChoice {
     fn label(self) -> &'static str {
@@ -140,6 +146,7 @@ impl ApprovalChoice {
             Self::AllowOnce => "Allow once",
             Self::AlwaysAllow => "Always allow",
             Self::Deny => "Deny",
+            Self::DenyWithFeedback => "Deny, and tell the agent why",
         }
     }
 
@@ -148,9 +155,30 @@ impl ApprovalChoice {
         match self {
             Self::AllowOnce => ("approve", "once"),
             Self::AlwaysAllow => ("approve", "session"),
-            Self::Deny => ("reject", "once"),
+            Self::Deny | Self::DenyWithFeedback => ("reject", "once"),
         }
     }
+}
+
+/// The body `POST /hitl/{id}/resolve` takes for `choice`, with the person's reason when they gave
+/// one (a blank reason is none, as on the server).
+fn approval_body(choice: ApprovalChoice, note: Option<&str>) -> serde_json::Value {
+    let (decision, scope) = choice.resolution();
+    let mut body = serde_json::json!({ "decision": decision, "scope": scope });
+    if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
+        body["note"] = note.into();
+    }
+    body
+}
+
+/// Ask why a tool call is being rejected. A prompt that cannot be answered (Ctrl+C, no terminal)
+/// leaves the rejection without a reason: the person already said no, so that stands.
+fn ask_rejection_reason() -> Option<String> {
+    term::read_text_line(&colorize(
+        "1;36",
+        "❯ why (the agent reads this with your next message)",
+    ))
+    .ok()
 }
 
 /// The answer behind the selected menu row. An interrupted or unreadable prompt, or a row the menu
@@ -274,8 +302,11 @@ pub fn prompt_and_resolve_hitl(pause: &HitlPause) -> Result<()> {
                 .default(0)
                 .interact()
                 .ok();
-            let (decision, scope) = chosen(choices, selected).resolution();
-            serde_json::json!({ "decision": decision, "scope": scope })
+            let choice = chosen(choices, selected);
+            let reason = (choice == ApprovalChoice::DenyWithFeedback)
+                .then(ask_rejection_reason)
+                .flatten();
+            approval_body(choice, reason.as_deref())
         }
         "auth_required" => {
             let msg = message("message");
@@ -912,7 +943,7 @@ mod approval_preview_tests {
 
 #[cfg(test)]
 mod approval_choice_tests {
-    use super::{ApprovalChoice, HitlPause, chosen};
+    use super::{ApprovalChoice, HitlPause, approval_body, chosen};
     use serde_json::json;
 
     fn pause(question: serde_json::Value) -> HitlPause {
@@ -925,11 +956,15 @@ mod approval_choice_tests {
     }
 
     #[test]
-    fn a_coding_agents_permission_offers_only_allow_once_and_deny() {
+    fn a_coding_agents_permission_offers_allow_once_deny_and_deny_with_a_reason() {
         let coding = pause(json!({ "kind": "acp_tool_permission" }));
         assert_eq!(
             coding.approval_choices(),
-            [ApprovalChoice::AllowOnce, ApprovalChoice::Deny]
+            [
+                ApprovalChoice::AllowOnce,
+                ApprovalChoice::Deny,
+                ApprovalChoice::DenyWithFeedback
+            ]
         );
     }
 
@@ -954,14 +989,38 @@ mod approval_choice_tests {
             ("approve", "session")
         );
         assert_eq!(ApprovalChoice::Deny.resolution(), ("reject", "once"));
+        assert_eq!(
+            ApprovalChoice::DenyWithFeedback.resolution(),
+            ("reject", "once")
+        );
 
         // The menu rows a person can pick resolve through `chosen` the same way.
         let coding = pause(json!({ "kind": "acp_tool_permission" })).approval_choices();
         assert_eq!(chosen(coding, Some(0)).resolution(), ("approve", "once"));
         assert_eq!(chosen(coding, Some(1)).resolution(), ("reject", "once"));
+        assert_eq!(chosen(coding, Some(2)).resolution(), ("reject", "once"));
         let mcp = pause(json!({ "tool_name": "send_email" })).approval_choices();
         assert_eq!(chosen(mcp, Some(1)).resolution(), ("approve", "session"));
         assert_eq!(chosen(mcp, Some(2)).resolution(), ("reject", "once"));
+    }
+
+    #[test]
+    fn a_rejection_carries_its_reason_only_when_there_is_one() {
+        assert_eq!(
+            approval_body(ApprovalChoice::DenyWithFeedback, Some("  use staging ")),
+            json!({ "decision": "reject", "scope": "once", "note": "use staging" })
+        );
+        for blank in [None, Some(""), Some("  \t")] {
+            assert_eq!(
+                approval_body(ApprovalChoice::DenyWithFeedback, blank),
+                json!({ "decision": "reject", "scope": "once" }),
+                "{blank:?}"
+            );
+        }
+        assert_eq!(
+            approval_body(ApprovalChoice::AllowOnce, None),
+            json!({ "decision": "approve", "scope": "once" })
+        );
     }
 
     #[test]

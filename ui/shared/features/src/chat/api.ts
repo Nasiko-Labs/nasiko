@@ -264,7 +264,12 @@ export function useDeleteChat(sessionId: string) {
 
 export type ResolveBody =
   | { answer: string | string[]; custom_answer?: string }
-  | { decision: 'approve' | 'reject'; scope?: 'once' | 'session' }
+  | {
+      decision: 'approve' | 'reject'
+      scope?: 'once' | 'session'
+      /** A coding agent approval's rejection only: why, which the agent reads with the next message. */
+      note?: string
+    }
   | { auth_action: 'start' | 'confirm' }
 
 export function useResolveRequest(sessionId: string) {

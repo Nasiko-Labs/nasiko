@@ -15,6 +15,13 @@
  */
 import { toNumber } from './normalize'
 import { foldAgentName } from './agentName'
+import {
+  applyCoding,
+  emptyCoding,
+  parseCodingEvent,
+  type CodingEvent,
+  type CodingState,
+} from './codingEvents'
 import { isTruncationMarker } from './serverContract'
 import { tuning } from './tuning'
 import type { HitlFrame, HitlKind, UsageMeta } from './types'
@@ -72,6 +79,7 @@ export type TypedEvent =
   | { type: 'awaiting'; agent?: string; message?: string }
   | { type: 'agentNote'; agent: string; field: 'status' | 'content'; text: string }
   | { type: 'activity'; text: string }
+  | { type: 'coding'; event: CodingEvent }
   | { type: 'error'; message: string; code?: number }
 
 export interface TurnState {
@@ -106,6 +114,11 @@ export interface TurnState {
    * Open Runtime's reply.
    */
   replyArtifactsFrom: number | null
+  /**
+   * A harness session's calls, the approvals about them and its plan (`codingEvents.ts`). Empty for
+   * every other turn.
+   */
+  coding: CodingState
 }
 
 export const emptyTurn = (): TurnState => ({
@@ -125,6 +138,7 @@ export const emptyTurn = (): TurnState => ({
   calls: {},
   agentNotes: {},
   replyArtifactsFrom: null,
+  coding: emptyCoding(),
 })
 
 /**
@@ -203,6 +217,12 @@ const HITL_KINDS: readonly HitlKind[] = ['input_required', 'auth_required', 'too
 
 /** Nasiko data parts → events. Unknown types are ignored. */
 function dataEvents(d: Json): TypedEvent[] {
+  // A harness session's normalized events are tagged by `event` and carry `schema_version`; none of
+  // Nasiko's other data parts has either.
+  if (typeof d.event === 'string' && typeof d.schema_version === 'string') {
+    const event = parseCodingEvent(d)
+    return event ? [{ type: 'coding', event }] : []
+  }
   const type = str(d.type)
   switch (type) {
     case 'trace_meta': {
@@ -492,6 +512,8 @@ export function applyEvent(s: TurnState, e: TypedEvent): TurnState {
     }
     case 'activity':
       return { ...s, activity: [...s.activity, e.text].slice(-tuning.MAX_ACTIVITY) }
+    case 'coding':
+      return { ...s, coding: applyCoding(s.coding, e.event) }
     case 'awaiting':
       return { ...s, awaiting: { agent: e.agent, message: e.message } }
     case 'agentNote': {

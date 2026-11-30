@@ -24,7 +24,7 @@ import { TurnView } from './components/TurnView'
 import { ModalAnnouncer, StatusAnnouncer } from './components/StatusAnnouncer'
 import { announce } from './announce'
 import { ChatError } from './errors'
-import { emptyTurn } from './a2aReducer'
+import { emptyTurn, reduceSseEvent } from './a2aReducer'
 import { clearDrafts, readDraft, writeDraft } from './drafts'
 import { announcement, chatKind, downloadName } from './format'
 import { CHAT_SCENARIO_KEYS } from './scenarioKeys'
@@ -176,6 +176,80 @@ describe('RequestCard', () => {
     expect(screen.getByRole('button', { name: 'Tell the agent no' })).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Approve once' }))
     expect(a.resolve).toHaveBeenCalledWith('h1', { decision: 'approve', scope: 'once' })
+  })
+
+  it('a coding agent approval can be rejected with a reason, which is sent as the note', async () => {
+    const a = actions()
+    await renderInApp(
+      <RequestCard
+        request={request({
+          kind: 'tool_approval',
+          question: { kind: 'acp_tool_permission', tool_name: 'bash' },
+          execution: { ...request().execution, origin: 'coding_agent' },
+          allowed_actions: ['approve', 'reject', 'cancel'],
+        })}
+        agentName="opencode"
+        actions={a}
+      />,
+    )
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Reject with feedback' }))
+
+    // Nothing to send until the person has said something.
+    const send = screen.getByRole('button', { name: 'Reject and send feedback' })
+    expect(send).toBeDisabled()
+    await userEvent.type(
+      screen.getByRole('textbox', { name: 'Why are you rejecting this?' }),
+      '  use cargo clean instead ',
+    )
+    expect(
+      screen.getByText('Sent to the agent with your next message in this chat.'),
+    ).toBeInTheDocument()
+    await userEvent.click(send)
+
+    expect(a.resolve).toHaveBeenCalledWith('h1', {
+      decision: 'reject',
+      note: 'use cargo clean instead',
+    })
+    await waitFor(() => expect(a.onDone).toHaveBeenCalled())
+  })
+
+  it('the feedback box can be closed without answering, and a plain reject sends no note', async () => {
+    const a = actions()
+    await renderInApp(
+      <RequestCard
+        request={request({
+          kind: 'tool_approval',
+          question: { kind: 'acp_tool_permission', tool_name: 'bash' },
+          execution: { ...request().execution, origin: 'coding_agent' },
+          allowed_actions: ['approve', 'reject', 'cancel'],
+        })}
+        agentName="opencode"
+        actions={a}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Reject with feedback' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(a.resolve).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Tell the agent no' }))
+    expect(a.resolve).toHaveBeenCalledWith('h1', { decision: 'reject' })
+  })
+
+  it("an MCP tool approval has no reason to give: the server only hands a coding agent's to the agent", async () => {
+    await renderInApp(
+      <RequestCard
+        request={request({
+          kind: 'tool_approval',
+          question: { tool_name: 'send_email' },
+          allowed_actions: ['approve', 'reject', 'cancel'],
+        })}
+        agentName="ops"
+        actions={actions()}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Reject with feedback' })).not.toBeInTheDocument()
   })
 
   it('a live frame is a coding agent approval by its question kind, before history has the row', async () => {
@@ -611,6 +685,179 @@ describe('pending request pager', () => {
     expect(screen.queryByText('Second?')).toBeNull()
     await userEvent.click(screen.getByRole('button', { name: 'Next' }))
     expect(screen.getByText('Second?')).toBeInTheDocument()
+  })
+})
+
+describe('a harness session’s approval card', () => {
+  const codingRequest = (over: Partial<HitlDto> = {}) =>
+    request({
+      kind: 'tool_approval',
+      question: {
+        kind: 'acp_tool_permission',
+        tool_name: 'Edit a.txt',
+        action: { type: 'raw', value: { legacy: 'summary' } },
+      },
+      execution: { ...request().execution, origin: 'coding_agent' },
+      allowed_actions: ['approve', 'reject', 'cancel'],
+      ...over,
+    })
+
+  const joined = (tool: Record<string, unknown>) => ({
+    approval: { hitlId: 'h1', toolId: 'c1', status: 'pending' },
+    tool: { id: 'c1', ...tool },
+  })
+
+  it('shows what the call will change and how risky it is, in place of the question’s own summary', async () => {
+    await renderInApp(
+      <RequestCard
+        request={codingRequest()}
+        agentName="opencode"
+        actions={actions()}
+        coding={joined({
+          args: {
+            view: 'command',
+            cmd: 'rm -rf build',
+            cwd: '/workspace',
+          },
+          risk: {
+            severity: 'high',
+            reasons: [{ code: 'rm_rf', message: 'It deletes recursively.' }],
+          },
+        })}
+      />,
+    )
+    expect(screen.getByText('rm -rf build')).toBeInTheDocument()
+    expect(screen.getByText('High risk')).toBeInTheDocument()
+    expect(screen.getByText('It deletes recursively.')).toBeInTheDocument()
+    expect(screen.queryByText(/legacy/)).not.toBeInTheDocument()
+    // The answer buttons are the same ones.
+    expect(screen.getByRole('button', { name: 'Approve once' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reject with feedback' })).toBeInTheDocument()
+  })
+
+  it('keeps the question’s own summary until the stream has said what the call asks for', async () => {
+    await renderInApp(
+      <RequestCard
+        request={codingRequest()}
+        agentName="opencode"
+        actions={actions()}
+        coding={joined({ status: 'awaiting_approval' })}
+      />,
+    )
+    expect(screen.getByText(/legacy/)).toBeInTheDocument()
+    expect(screen.queryByTestId('coding-action')).not.toBeInTheDocument()
+  })
+
+  it('shows a risk the stream sent even before it has the arguments', async () => {
+    await renderInApp(
+      <RequestCard
+        request={codingRequest()}
+        agentName="opencode"
+        actions={actions()}
+        coding={joined({ risk: { severity: 'medium', reasons: [] } })}
+      />,
+    )
+    expect(screen.getByText('Medium risk')).toBeInTheDocument()
+    expect(screen.getByText(/legacy/)).toBeInTheDocument()
+  })
+})
+
+describe('a live harness turn', () => {
+  const frame = (data: Record<string, unknown>) => ({
+    jsonrpc: '2.0',
+    id: '1',
+    result: {
+      kind: 'status-update',
+      status: { state: 'working', message: { parts: [{ data }] } },
+    },
+  })
+  const wire = (seq: number, body: Record<string, unknown>) =>
+    frame({ schema_version: '1.0', seq, ts: 't', session_id: 's', turn_id: 'k', ...body })
+
+  it('shows its plan, and the approval card with the change it asks to make', async () => {
+    const frames = [
+      wire(1, {
+        event: 'plan',
+        entries: [
+          { content: 'Fix the parser', status: 'in_progress', priority: 'high' },
+          { content: 'Run the suite', status: 'pending', priority: 'medium' },
+        ],
+      }),
+      wire(2, {
+        event: 'tool',
+        tool_id: 'c1',
+        status: 'awaiting_approval',
+        args: {
+          view: 'diff',
+          files: [
+            {
+              op: 'modify',
+              path: '/workspace/parser.rs',
+              added: 1,
+              removed: 0,
+              exact: true,
+              hunks: [{ old_start: 1, new_start: 1, lines: [{ t: 'add', s: 'let x = 1;' }] }],
+            },
+          ],
+        },
+      }),
+      wire(3, { event: 'approval', hitl_id: 'h9', tool_id: 'c1', status: 'pending' }),
+      frame({
+        type: 'hitl',
+        id: 'h9',
+        kind: 'tool_approval',
+        question: { kind: 'acp_tool_permission', tool_name: 'Edit parser.rs' },
+      }),
+    ]
+    const state = frames.reduce(
+      (s, f) => reduceSseEvent(s, { event: 'update', data: JSON.stringify(f) }).state,
+      emptyTurn(),
+    )
+    const live: LiveTurn = {
+      id: 't',
+      sessionId: 's',
+      agentId: 'a',
+      userText: 'fix it',
+      phase: 'streaming',
+      state,
+      startedAt: 0,
+      idle: false,
+      stopped: false,
+      finalized: false,
+      error: null,
+      saved: null,
+      pendingSave: null,
+      frames: [],
+      chatMode: 'direct',
+      operation: 'send',
+      attempt: 'send',
+    }
+    await renderInApp(
+      <TurnView
+        turn={{ key: 't', user: null, replies: [], requests: [], live }}
+        latest
+        agentName="opencode"
+        agentId={null}
+        sessionId="s"
+        now={0}
+        status={null}
+        handlers={{
+          viewTrace: vi.fn(),
+          refresh: vi.fn(),
+          runAgain: vi.fn(),
+          saveAgain: vi.fn(),
+          discard: vi.fn(),
+          tryAgain: vi.fn(),
+          editMessage: vi.fn(),
+          requests: actions(),
+        }}
+      />,
+    )
+    expect(screen.getByRole('region', { name: 'Plan' })).toBeInTheDocument()
+    expect(screen.getByText('Fix the parser')).toBeInTheDocument()
+    expect(screen.getByText('/workspace/parser.rs')).toBeInTheDocument()
+    expect(screen.getByText('+let x = 1;')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Approve once' })).toBeInTheDocument()
   })
 })
 
