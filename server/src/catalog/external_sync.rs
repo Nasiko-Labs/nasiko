@@ -24,7 +24,7 @@ use utoipa::ToSchema;
 
 use super::external::{
     ExternalAgentResponse, Identity, card_hash, db_error, endpoint_key, find, owned_external_agent,
-    parse_http_url, probe, read_card, refresh, status_for,
+    parse_http_url, probe, read_card, refresh, status_for, store_transport_path,
 };
 use crate::agents::utils::apply_agent_card;
 use crate::auth::Claims;
@@ -160,6 +160,9 @@ async fn sync(
         _ => db_error(error),
     })?;
     apply_agent_card(&state.db, agent.id, &read.card).await;
+    store_transport_path(&state.db, agent.id, &read.endpoint)
+        .await
+        .map_err(db_error)?;
     Ok(read.response(
         Some((agent.id, agent.name)),
         false,

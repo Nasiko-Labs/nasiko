@@ -156,7 +156,10 @@ fn supported_scheme(name: &str, scheme: &Value) -> Option<AuthScheme> {
     if let Some(api_key) = scheme.get("apiKeySecurityScheme") {
         let location = str_field(api_key, "location").or_else(|| str_field(api_key, "in"));
         return match location.as_deref().map(str::to_ascii_lowercase).as_deref() {
-            Some("header") => make(AuthKind::ApiKey, str_field(api_key, "name")?),
+            Some("header") => make(
+                AuthKind::ApiKey,
+                sendable_header(str_field(api_key, "name")?)?,
+            ),
             _ => None,
         };
     }
@@ -167,7 +170,10 @@ fn supported_scheme(name: &str, scheme: &Value) -> Option<AuthScheme> {
     }
     match str_field(scheme, "type").as_deref() {
         Some("apiKey") => match str_field(scheme, "in").as_deref() {
-            Some("header") => make(AuthKind::ApiKey, str_field(scheme, "name")?),
+            Some("header") => make(
+                AuthKind::ApiKey,
+                sendable_header(str_field(scheme, "name")?)?,
+            ),
             _ => None,
         },
         Some("http") => is_bearer(str_field(scheme, "scheme"))
@@ -175,6 +181,41 @@ fn supported_scheme(name: &str, scheme: &Value) -> Option<AuthScheme> {
             .flatten(),
         _ => None,
     }
+}
+
+/// Headers the platform sets on a forward itself, or that describe the request rather than the
+/// caller. A card cannot ask for its credential under one of these.
+const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-type",
+    "content-length",
+    "content-encoding",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "accept",
+    "accept-encoding",
+    "user-agent",
+    "cookie",
+    "proxy-authorization",
+    "forwarded",
+    "traceparent",
+    "tracestate",
+    "baggage",
+];
+
+/// The card's API-key header name, when it is a valid header name that is not one of
+/// [`RESERVED_HEADERS`]. Otherwise the scheme is one Nasiko cannot send, and the card's response
+/// lists it as unsupported.
+fn sendable_header(name: String) -> Option<String> {
+    let parsed = axum::http::HeaderName::from_bytes(name.as_bytes()).ok()?;
+    let reserved = RESERVED_HEADERS.contains(&parsed.as_str())
+        || parsed.as_str().starts_with("x-forwarded-")
+        || parsed.as_str().starts_with("x-nasiko-");
+    (!reserved).then_some(name)
 }
 
 fn is_bearer(scheme: Option<String>) -> bool {
@@ -354,6 +395,31 @@ mod tests {
             CardAuth::Supported(scheme) => scheme,
             other => panic!("expected a supported scheme, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_header_name_that_cannot_or_must_not_be_sent_is_unsupported() {
+        for name in [
+            "X Api Key",
+            "traceparent",
+            "Host",
+            "Content-Type",
+            "X-Forwarded-For",
+        ] {
+            let card = json!({
+                "securitySchemes": { "key": { "type": "apiKey", "in": "header", "name": name } }
+            });
+            assert!(
+                matches!(card_auth(&card), CardAuth::Unsupported(ref s) if s == &["key"]),
+                "{name}"
+            );
+        }
+        let card = json!({
+            "securitySchemes": {
+                "key": { "apiKeySecurityScheme": { "location": "header", "name": "tracestate" } }
+            }
+        });
+        assert!(matches!(card_auth(&card), CardAuth::Unsupported(_)));
     }
 
     #[test]

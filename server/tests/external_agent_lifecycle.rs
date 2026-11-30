@@ -337,6 +337,16 @@ async fn an_endpoint_that_does_not_answer_is_unreachable_until_a_sync_finds_it()
     card["url"] = json!(format!("{}/a2a", dead_address().await));
     let agent = Agent::start(card).await;
 
+    // The preview of a new agent already says it does not answer.
+    let (status, preview) = call(
+        user.sign(server.client.post(server.url("/api/agents/external")))
+            .json(&json!({"url": agent.base, "dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert!(preview["agent_id"].is_null());
+    assert_eq!(preview["status"], "unreachable");
+
     let (status, registered) = register(&server, &user, &agent.base).await;
     assert_eq!(status, 201, "{registered}");
     assert_eq!(registered["status"], "unreachable");
@@ -359,6 +369,35 @@ async fn an_endpoint_that_does_not_answer_is_unreachable_until_a_sync_finds_it()
         200
     );
     assert!(agent.auth_for("awake now").is_some());
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_relative_card_url_is_called_where_it_was_probed() {
+    let server = common::TestServer::start().await;
+    let user = User::seed(&server, "relative-owner").await;
+    // Relative to the card at `/.well-known/agent-card.json`: the agent's `/a2a`.
+    let mut card = weather_card("Relative");
+    card["url"] = json!("../a2a");
+    let agent = Agent::start(card).await;
+
+    let (status, registered) = register(&server, &user, &agent.base).await;
+    assert_eq!(status, 201, "{registered}");
+    assert_eq!(registered["status"], "running");
+    let agent_id = registered["agent_id"].as_str().unwrap().to_owned();
+    let path: Option<String> =
+        sqlx::query_scalar("SELECT transport_path FROM agents WHERE id = $1::uuid")
+            .bind(&agent_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(path.as_deref(), Some("/a2a"));
+    assert_eq!(
+        message_via_proxy(&server, &user, &agent_id, "relative hello").await,
+        200
+    );
+    assert!(agent.auth_for("relative hello").is_some());
     server.cleanup().await;
 }
 

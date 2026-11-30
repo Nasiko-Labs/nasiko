@@ -535,6 +535,8 @@ async fn an_external_agent_uses_the_router_the_gateway_and_otel_with_the_connect
     );
     assert_eq!(env["OTEL_EXPORTER_OTLP_PROTOCOL"], "http/protobuf");
     assert_eq!(env["OTEL_SERVICE_NAME"], agent_name);
+    // The ingest takes traces and logs only: metrics export is off.
+    assert_eq!(env["OTEL_METRICS_EXPORTER"], "none");
     assert!(
         connect["data"]["env_file"]
             .as_str()

@@ -38,6 +38,9 @@ pub(crate) const OTLP_INGEST_PATH: &str = "/api/otlp";
 const OTLP_PROTOCOL: &str = "http/protobuf";
 /// The env var the OTel SDKs read extra export headers from (`key=value`, URL-encoded).
 const OTLP_HEADERS_VAR: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+/// The ingest takes traces and logs only; the OTel SDKs export metrics by default, which would
+/// post to `/api/otlp/v1/metrics` and log a 404 on every export interval.
+const METRICS_EXPORTER_VAR: &str = "OTEL_METRICS_EXPORTER";
 const GATEWAY_TOKEN_VAR: &str = "MCP_GATEWAY_TOKEN";
 
 pub fn router() -> Router<AppState> {
@@ -128,6 +131,7 @@ async fn connect(
     .inject(&mut env, &ctx);
     OtelInjector.inject(&mut env, &ctx);
     env.insert(OTLP_HEADERS_VAR.into(), otlp_headers(&token));
+    env.insert(METRICS_EXPORTER_VAR.into(), "none".into());
 
     let env: BTreeMap<String, String> = env.into_iter().collect();
     let env_file = env

@@ -123,6 +123,7 @@ pub(crate) struct ExternalAgentResponse {
         (status = 201, description = "External agent added", body = ExternalAgentEnvelope),
         (status = 200, description = "Already registered (card refreshed), or a dry run", body = ExternalAgentEnvelope),
         (status = 400, description = "`invalid_url`, `private_address`, `invalid_card` (no usable name or endpoint) or `unsupported_protocol`"),
+        (status = 402, description = "The distribution's agent limit refuses a new agent (re-registering an existing one is allowed)"),
         (status = 409, description = "`name_unavailable`: no free catalog name for the agent"),
         (status = 422, description = "`invalid_body`: the request is not the expected JSON"),
         (status = 502, description = "`card_unreachable`: no card could be read from the URL"),
@@ -235,11 +236,33 @@ pub(super) fn status_for(reachable: bool) -> &'static str {
     if reachable { "running" } else { UNREACHABLE }
 }
 
+/// Why registering stopped: a refusal of ours, or the agent admission's own answer (the
+/// distribution's agent limit), passed on as it is.
+enum Refused {
+    Refusal(Refusal),
+    Admission(Response),
+}
+
+impl From<Refusal> for Refused {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refusal(refusal)
+    }
+}
+
+impl IntoResponse for Refused {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Refusal(refusal) => refusal.into_response(),
+            Self::Admission(response) => response,
+        }
+    }
+}
+
 async fn register(
     state: &AppState,
     owner_id: Uuid,
     body: &RegisterExternalRequest,
-) -> Result<(StatusCode, ExternalAgentResponse), Refusal> {
+) -> Result<(StatusCode, ExternalAgentResponse), Refused> {
     let given = parse_http_url(body.url.trim(), "invalid_url")?;
     let read = read_card(state, &given).await?;
     let identity = Identity {
@@ -256,7 +279,7 @@ async fn register(
     if body.dry_run {
         let credential_set = existing.as_ref().is_some_and(|f| f.credential_set);
         let agent = existing.map(|found| (found.id, found.name));
-        let reachable = agent.is_none() || probe(&read.endpoint).await;
+        let reachable = probe(&read.endpoint).await;
         return Ok((
             StatusCode::OK,
             read.response(agent, false, reachable, card_changed, credential_set),
@@ -274,8 +297,7 @@ async fn register(
         status,
         existing,
     )
-    .await
-    .map_err(db_error)?
+    .await?
     .ok_or_else(|| {
         Refusal::new(
             StatusCode::CONFLICT,
@@ -291,6 +313,9 @@ async fn register(
     // Card fields go through the same path as a deployed agent's card. A failure is logged
     // there and leaves the previous card, which registering again retries.
     apply_agent_card(&state.db, saved.id, &read.card).await;
+    store_transport_path(&state.db, saved.id, &read.endpoint)
+        .await
+        .map_err(db_error)?;
 
     let http_status = if saved.created {
         StatusCode::CREATED
@@ -601,12 +626,42 @@ fn card_endpoint(card: &serde_json::Value, card_url: &Url) -> Result<Url, Refusa
     let endpoint = parse_http_url(endpoint.as_str(), INVALID_CARD)?;
     if is_loopback_host(&endpoint) && !is_loopback_host(card_url) {
         let mut rebased = card_url.clone();
-        rebased.set_path(endpoint.path());
+        rebased.set_path(&format!("{}{}", card_prefix(card_url), endpoint.path()));
         rebased.set_query(None);
         rebased.set_fragment(None);
         return Ok(rebased);
     }
     Ok(endpoint)
+}
+
+/// Where the agent is mounted, from its card's address: the path before `/.well-known/`, else the
+/// card file's folder, without a trailing `/`. Two agents behind one proxy (`/a/…`, `/b/…`) whose
+/// cards both say `http://localhost:8000/` are then at `/a/` and `/b/`.
+fn card_prefix(card_url: &Url) -> &str {
+    let path = card_url.path();
+    let folder = match path.find("/.well-known/") {
+        Some(at) => &path[..at],
+        None => path.rsplit_once('/').map_or("", |(folder, _)| folder),
+    };
+    folder.trim_end_matches('/')
+}
+
+/// The path calls go to: the resolved endpoint's, so a relative card `url` and a rebased loopback
+/// one are called where they were probed. Stored after the card is applied, which derives its own
+/// from the raw card and cannot resolve either.
+pub(super) async fn store_transport_path(
+    db: &sqlx::PgPool,
+    id: Uuid,
+    endpoint: &Url,
+) -> sqlx::Result<()> {
+    let trimmed = endpoint.path().trim_end_matches('/');
+    let path = if trimmed.is_empty() { "/" } else { trimmed };
+    sqlx::query("UPDATE agents SET transport_path = $2 WHERE id = $1")
+        .bind(id)
+        .bind(path)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 // ─── Catalog ─────────────────────────────────────────────────────────────────
@@ -650,7 +705,8 @@ struct Saved {
 }
 
 /// The saved agent. `None` when every candidate name is taken. A known agent is pointed at the
-/// endpoint again with the card's metadata and the probe's status.
+/// endpoint again with the card's metadata and the probe's status; a new one is first put to the
+/// agent admission (the distribution's agent limit), in the transaction that inserts it.
 async fn upsert(
     state: &AppState,
     identity: &Identity,
@@ -658,9 +714,11 @@ async fn upsert(
     metadata: &serde_json::Value,
     status: &str,
     existing: Option<Found>,
-) -> sqlx::Result<Option<Saved>> {
+) -> Result<Option<Saved>, Refused> {
     if let Some(found) = existing {
-        let credential_set = refresh(&state.db, found.id, endpoint, metadata, status).await?;
+        let credential_set = refresh(&state.db, found.id, endpoint, metadata, status)
+            .await
+            .map_err(db_error)?;
         return Ok(Some(Saved {
             id: found.id,
             name: found.name,
@@ -670,6 +728,12 @@ async fn upsert(
     }
     let host = endpoint.host_str().unwrap_or_default();
     for name in candidate_names(&identity.card_name, host, None, false) {
+        let mut tx = state.db.begin().await.map_err(db_error)?;
+        state
+            .agent_admission
+            .admit(&mut tx, identity.owner_id, &name)
+            .await
+            .map_err(|refusal| Refused::Admission(refusal.into_response()))?;
         let inserted: Option<(Uuid, String)> = sqlx::query_as(
             "INSERT INTO agents (name, display_name, owner_id, url, status, workload_kind, \
                                  tags, metadata) \
@@ -685,8 +749,10 @@ async fn upsert(
         .bind(EXTERNAL_KIND)
         .bind(vec!["external", "a2a"])
         .bind(metadata)
-        .fetch_optional(&state.db)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
         if let Some((id, name)) = inserted {
             return Ok(Some(Saved {
                 id,
@@ -697,9 +763,11 @@ async fn upsert(
         }
     }
     // A concurrent registration of the same agent took the identity first: that row is this one.
-    match find(&state.db, identity).await? {
+    match find(&state.db, identity).await.map_err(db_error)? {
         Some(found) => {
-            let credential_set = refresh(&state.db, found.id, endpoint, metadata, status).await?;
+            let credential_set = refresh(&state.db, found.id, endpoint, metadata, status)
+                .await
+                .map_err(db_error)?;
             Ok(Some(Saved {
                 id: found.id,
                 name: found.name,
@@ -809,6 +877,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(endpoint.as_str(), "https://a.example.com/rpc");
+    }
+
+    #[test]
+    fn a_rebased_loopback_endpoint_keeps_the_path_the_card_is_served_under() {
+        let card = json!({"name": "a", "url": "http://localhost:8000/"});
+        let at = |card_url: &str| card_endpoint(&card, &url(card_url)).unwrap();
+        let a = at("https://host.example.com/a/.well-known/agent-card.json");
+        let b = at("https://host.example.com/b/.well-known/agent-card.json");
+        assert_eq!(a.as_str(), "https://host.example.com/a/");
+        assert_eq!(b.as_str(), "https://host.example.com/b/");
+        assert_ne!(endpoint_key(&a), endpoint_key(&b));
+        assert_eq!(
+            at("https://host.example.com/c/card.json").as_str(),
+            "https://host.example.com/c/"
+        );
+        assert_eq!(
+            at("https://host.example.com/.well-known/agent.json").as_str(),
+            "https://host.example.com/"
+        );
     }
 
     #[test]
