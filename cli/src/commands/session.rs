@@ -631,13 +631,14 @@ mod tests {
     #[test]
     fn a_session_that_never_picked_says_so() {
         let view = modes_view(
-            r#"{"desired":null,"effective":"auto","managed":false,"ceiling":"auto",
-            "canonical":[{"mode":"plan","enabled":true},{"mode":"auto","enabled":true}],
+            r#"{"desired":null,"effective":"auto_edit","ceiling":"auto_edit",
+            "canonical":[{"mode":"plan","enabled":true},{"mode":"auto_edit","enabled":true},
+                         {"mode":"auto","enabled":false,"reason":"above_ceiling"}],
             "agent_modes":[],"current_agent_mode_id":null,"warnings":[]}"#,
         );
         let out = render_modes(&view);
-        assert!(out.contains("auto (you have not picked one)"), "{out}");
-        assert!(out.contains("Can pick:   plan, auto"), "{out}");
+        assert!(out.contains("auto_edit (you have not picked one)"), "{out}");
+        assert!(out.contains("Can pick:   plan, auto_edit"), "{out}");
         assert!(
             !out.contains("Agent mode:"),
             "nothing is known of the agent yet: {out}"
@@ -647,7 +648,7 @@ mod tests {
     #[test]
     fn a_pick_held_down_by_the_cap_and_the_modes_above_it_are_shown() {
         let view = modes_view(
-            r#"{"desired":"auto","effective":"ask","managed":true,"ceiling":"ask",
+            r#"{"desired":"auto","effective":"ask","ceiling":"ask",
             "canonical":[{"mode":"plan","enabled":true},{"mode":"ask","enabled":true},
                          {"mode":"auto_edit","enabled":false,"reason":"above_ceiling"}],
             "agent_modes":[

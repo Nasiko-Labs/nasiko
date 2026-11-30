@@ -7,11 +7,10 @@ import type { UserEvent } from '@testing-library/user-event'
 import { copy } from './copy'
 import { SESSION_MODES, type SessionMode, type SessionModes } from './types'
 
-/** A session that never picked a mode, on an agent with no cap and no HITL: the legacy level is `auto`. */
+/** A session that never picked a mode, on an agent an administrator allows `auto`: it runs in `ask`. */
 export const freshModes: SessionModes = {
   desired: null,
-  effective: 'auto',
-  managed: false,
+  effective: 'ask',
   ceiling: 'auto',
   canonical: SESSION_MODES.map((mode) => ({ mode, enabled: true })),
   agent_modes: [],

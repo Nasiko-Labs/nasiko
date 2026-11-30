@@ -6,7 +6,8 @@
 //! ACP kind, [`operation`] what its `rawInput` will do in each harness's own shape, [`scope`] places its paths against the session's workspace, [`mapping`] picks the agent-side mode
 //! that stands for a Nasiko mode, [`gate`] answers permission requests by the mode, [`apply`] puts
 //! the agent in its mapped mode, [`approvals`] lets a write or a command the agent hands Nasiko
-//! run only after a person approved it, and [`event`] is what the client is told.
+//! run only after a person approved it, [`mcp_call`] recognises a call of one of the MCP gateway's
+//! tools so it is held to that tool's class, and [`event`] is what the client is told.
 
 pub mod action;
 pub mod apply;
@@ -16,5 +17,6 @@ pub mod gate;
 #[cfg(test)]
 mod gate_agents_tests;
 pub mod mapping;
+pub mod mcp_call;
 pub mod operation;
 pub mod scope;

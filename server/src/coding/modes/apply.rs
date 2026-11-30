@@ -1,11 +1,14 @@
 //! Aligning the agent with the session's mode.
 //!
 //! Once the ACP session is open, the agent is put in the native mode that stands for the session's
-//! Nasiko mode (the harness's `mode_map`). That is alignment, not enforcement — the gate is what
-//! holds an agent to a mode — but it matters for safety in one way: an agent left in a native mode
-//! that never asks (`bypassPermissions`, `acceptEdits`) cannot be gated. So below `auto`, a switch
-//! that fails, or an agent known to sit in a looser mode with nowhere stricter to go, stops the turn
-//! rather than run it ungated. At `auto` nothing is held back, so a failed switch only warns.
+//! Nasiko mode (the harness's `mode_map`). That is alignment, not enforcement: Nasiko's gate is what
+//! holds an agent to a mode (TECH-2026-019 §4). So a switch that fails or does not take, or an
+//! agent that sits in a looser mode with nowhere stricter to go, never stops the turn (§11): it runs
+//! under the gate for the session's mode, with a warning saying the agent is not where it was asked
+//! to be. What the gate still holds then: every permission request the agent sends, the writes and
+//! commands it hands Nasiko to carry out (Claude Code's, refused without an approval whatever its
+//! native mode), and the ask-before-acting settings the sandbox was started with (OpenCode's
+//! permission rules, Codex's approval flags), which a native mode does not undo.
 //!
 //! The switch is made every turn, even when the agent already reports the right mode: what it
 //! reports can lag (a legacy `set_mode` reply is empty and confirms nothing), and one cheap request
@@ -69,27 +72,20 @@ pub struct Applied {
     pub warning: Option<String>,
 }
 
-/// The agent cannot be held to the session's mode, so the turn must not run.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the session's {wanted} mode cannot be enforced on this agent right now: {reason}")]
-pub struct NotEnforceable {
-    pub wanted: SessionMode,
-    pub reason: String,
-}
-
-/// Put the agent in the native mode that stands for `wanted`, or say why that cannot be done.
+/// Put the agent in the native mode that stands for `wanted`, as far as it goes: what does not go
+/// as asked is said in the result's warning, and the turn runs under the gate either way.
 pub async fn apply_session_mode(
     agent: &dyn ModeAgent,
     session: &SessionId,
     wanted: &Wanted<'_>,
-) -> Result<Applied, NotEnforceable> {
+) -> Applied {
     let Some(modes) = agent.modes(session) else {
         // An agent with no modes has nothing to switch and nothing to be stuck in.
-        return Ok(Applied {
+        return Applied {
             agent_mode_id: None,
             modes: None,
             warning: None,
-        });
+        };
     };
     let target = target_for(wanted, &modes);
     match target.native {
@@ -127,19 +123,19 @@ async fn switch(
     modes: SessionModes,
     id: String,
     warning: Option<String>,
-) -> Result<Applied, NotEnforceable> {
+) -> Applied {
     match agent.set_mode(session, &id).await {
-        Ok(outcome) if took_effect(&outcome) => Ok(Applied {
+        Ok(outcome) if took_effect(&outcome) => Applied {
             agent_mode_id: Some(id),
             modes: Some(outcome.modes),
             warning,
-        }),
-        Ok(_) => refuse_below_auto(
+        },
+        Ok(_) => left_as_is(
             effective,
             modes,
             join(warning, format!("the agent did not switch to {id}")),
         ),
-        Err(error) => refuse_below_auto(
+        Err(error) => left_as_is(
             effective,
             modes,
             join(
@@ -156,52 +152,46 @@ fn took_effect(outcome: &SetModeOutcome) -> bool {
     outcome.confirmed || outcome.modes.surface == ModeSurface::Legacy
 }
 
-/// A switch did not happen. Below `auto` that stops the turn; at `auto` nothing is held back, and
-/// the agent only stays in the mode it was in.
-fn refuse_below_auto(
-    effective: SessionMode,
-    modes: SessionModes,
-    reason: String,
-) -> Result<Applied, NotEnforceable> {
-    if effective < SessionMode::Auto {
-        return Err(NotEnforceable {
-            wanted: effective,
-            reason,
-        });
-    }
-    Ok(Applied {
+/// A switch did not happen: the agent stays in the mode it was in. Below `auto` the warning says
+/// the gate holds the session for its mode anyway.
+fn left_as_is(effective: SessionMode, modes: SessionModes, reason: String) -> Applied {
+    let warning = if effective < SessionMode::Auto {
+        format!("{reason}; Nasiko holds the session to {effective} itself")
+    } else {
+        reason
+    };
+    Applied {
         agent_mode_id: modes.current.clone(),
         modes: Some(modes),
-        warning: Some(reason),
-    })
+        warning: Some(warning),
+    }
 }
 
-/// No switch to make. That is only safe if the agent is not already in a mode known to allow more
-/// than the session's: with no switch available it would stay there, ungated.
-fn stay(
-    wanted: &Wanted<'_>,
-    modes: SessionModes,
-    warning: Option<String>,
-) -> Result<Applied, NotEnforceable> {
-    if let Some(current) = modes.current.as_deref()
-        && wanted
+/// No switch to make: the agent stays where it is. An agent already in a mode known to allow more
+/// than the session's is said so; the gate holds the session for its mode anyway.
+fn stay(wanted: &Wanted<'_>, modes: SessionModes, warning: Option<String>) -> Applied {
+    let looser = modes.current.as_deref().filter(|current| {
+        wanted
             .map
             .known_mode_of(current)
             .is_some_and(|known| known > wanted.effective)
-    {
-        return Err(NotEnforceable {
-            wanted: wanted.effective,
-            reason: format!(
-                "the agent is in {current}, which allows more than {}, and there is no mode to switch it to",
-                wanted.effective
+    });
+    let warning = match looser {
+        Some(current) => Some(join(
+            warning,
+            format!(
+                "the agent is in {current}, which allows more than {}, and there is no mode to \
+                 switch it to; Nasiko holds the session to {} itself",
+                wanted.effective, wanted.effective
             ),
-        });
-    }
-    Ok(Applied {
+        )),
+        None => warning,
+    };
+    Applied {
         agent_mode_id: modes.current.clone(),
         modes: Some(modes),
         warning,
-    })
+    }
 }
 
 fn join(warning: Option<String>, addition: String) -> String {
@@ -318,7 +308,7 @@ mod tests {
                 config_id: "mode".to_owned(),
             },
             current,
-            &["build", "plan"],
+            &["build", "plan", "auto-edit"],
         )
     }
 
@@ -328,12 +318,12 @@ mod tests {
 
     fn claude_map() -> ModeMap {
         map(
-            json!({ "plan": "plan", "ask": "default", "auto_edit": "default", "auto": "bypassPermissions" }),
+            json!({ "plan": "plan", "ask": "default", "auto_edit": "acceptEdits", "auto": "bypassPermissions" }),
         )
     }
 
     fn opencode_map() -> ModeMap {
-        map(json!({ "plan": "plan", "ask": "build", "auto_edit": "build", "auto": "build" }))
+        map(json!({ "plan": "plan", "ask": "build", "auto_edit": "auto-edit", "auto": "build" }))
     }
 
     fn codex_map() -> ModeMap {
@@ -349,7 +339,7 @@ mod tests {
         effective: SessionMode,
         requested: Option<&ModeSelection>,
         map: &ModeMap,
-    ) -> Result<Applied, NotEnforceable> {
+    ) -> Applied {
         apply_session_mode(
             agent,
             &session(),
@@ -365,9 +355,7 @@ mod tests {
     #[tokio::test]
     async fn an_agent_with_no_modes_is_left_alone() {
         let agent = FakeAgent::new(None, Reply::Accepts);
-        let applied = run(&agent, SessionMode::Plan, None, &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Plan, None, &claude_map()).await;
         assert_eq!(
             applied,
             Applied {
@@ -382,9 +370,7 @@ mod tests {
     #[tokio::test]
     async fn the_mapped_mode_is_switched_to_even_when_the_agent_already_reports_it() {
         let agent = FakeAgent::new(Some(claude_modes("default")), Reply::Accepts);
-        let applied = run(&agent, SessionMode::Ask, None, &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Ask, None, &claude_map()).await;
         assert_eq!(
             agent.calls(),
             ["default"],
@@ -397,66 +383,67 @@ mod tests {
     #[tokio::test]
     async fn an_agent_left_in_a_looser_mode_by_an_earlier_turn_is_switched_back() {
         let agent = FakeAgent::new(Some(claude_modes("bypassPermissions")), Reply::Accepts);
-        let applied = run(&agent, SessionMode::Plan, None, &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Plan, None, &claude_map()).await;
         assert_eq!(agent.calls(), ["plan"]);
         assert_eq!(applied.agent_mode_id.as_deref(), Some("plan"));
         assert_eq!(applied.modes.unwrap().current.as_deref(), Some("plan"));
     }
 
     #[tokio::test]
-    async fn a_failed_switch_below_auto_stops_the_turn_with_the_reason() {
+    async fn a_failed_switch_below_auto_runs_under_the_gate_and_says_so() {
         for effective in [SessionMode::Plan, SessionMode::Ask, SessionMode::AutoEdit] {
             let agent = FakeAgent::new(Some(claude_modes("bypassPermissions")), Reply::Rejects);
-            let refused = run(&agent, effective, None, &claude_map())
-                .await
-                .unwrap_err();
-            assert_eq!(refused.wanted, effective);
-            assert!(refused.reason.contains("failed"), "{}", refused.reason);
+            let applied = run(&agent, effective, None, &claude_map()).await;
+            // The agent stays where it was; the warning says why and that the gate holds the mode.
+            assert_eq!(applied.agent_mode_id.as_deref(), Some("bypassPermissions"));
+            let warning = applied.warning.unwrap();
+            assert!(warning.contains("failed"), "{warning}");
+            assert!(
+                warning.contains(&format!("holds the session to {effective}")),
+                "{warning}"
+            );
         }
     }
 
     #[tokio::test]
     async fn a_failed_switch_at_auto_only_warns() {
         let agent = FakeAgent::new(Some(claude_modes("default")), Reply::Rejects);
-        let applied = run(&agent, SessionMode::Auto, None, &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Auto, None, &claude_map()).await;
         assert_eq!(applied.agent_mode_id.as_deref(), Some("default"));
         assert!(applied.warning.unwrap().contains("failed"));
     }
 
     #[tokio::test]
-    async fn a_config_option_reply_that_did_not_take_counts_as_failed_below_auto() {
+    async fn a_config_option_reply_that_did_not_take_counts_as_failed() {
         let agent = FakeAgent::new(Some(opencode_modes("build")), Reply::IgnoresIt);
-        let refused = run(&agent, SessionMode::Plan, None, &opencode_map())
-            .await
-            .unwrap_err();
-        assert!(
-            refused.reason.contains("did not switch"),
-            "{}",
-            refused.reason
-        );
+        let applied = run(&agent, SessionMode::Plan, None, &opencode_map()).await;
+        let warning = applied.warning.unwrap();
+        assert!(warning.contains("did not switch"), "{warning}");
+        assert!(warning.contains("holds the session to plan"), "{warning}");
     }
 
     #[tokio::test]
     async fn a_confirmed_config_option_switch_succeeds() {
         let agent = FakeAgent::new(Some(opencode_modes("build")), Reply::Accepts);
-        let applied = run(&agent, SessionMode::Plan, None, &opencode_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Plan, None, &opencode_map()).await;
         assert_eq!(agent.calls(), ["plan"]);
         assert_eq!(applied.agent_mode_id.as_deref(), Some("plan"));
+    }
+
+    #[tokio::test]
+    async fn opencode_in_auto_edit_switches_to_its_auto_edit_agent() {
+        let agent = FakeAgent::new(Some(opencode_modes("build")), Reply::Accepts);
+        let applied = run(&agent, SessionMode::AutoEdit, None, &opencode_map()).await;
+        assert_eq!(agent.calls(), ["auto-edit"]);
+        assert_eq!(applied.agent_mode_id.as_deref(), Some("auto-edit"));
+        assert_eq!(applied.warning, None);
     }
 
     #[tokio::test]
     async fn a_legacy_switch_that_was_accepted_succeeds_though_it_confirms_nothing() {
         let agent = FakeAgent::new(Some(claude_modes("default")), Reply::Accepts);
         // The fake confirms only config-option replies, like a real legacy reply.
-        let applied = run(&agent, SessionMode::Plan, None, &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Plan, None, &claude_map()).await;
         assert_eq!(applied.agent_mode_id.as_deref(), Some("plan"));
     }
 
@@ -471,32 +458,29 @@ mod tests {
             Reply::Accepts,
         );
         for effective in SessionMode::ALL {
-            let applied = run(&agent, effective, None, &codex_map()).await.unwrap();
+            let applied = run(&agent, effective, None, &codex_map()).await;
             assert_eq!(applied.agent_mode_id.as_deref(), Some("read-only"));
         }
         assert!(agent.calls().is_empty());
     }
 
     #[tokio::test]
-    async fn an_agent_known_to_be_looser_with_nowhere_to_go_stops_the_turn() {
+    async fn an_agent_known_to_be_looser_with_nowhere_to_go_runs_under_the_gate_and_says_so() {
         // A map that names `bypassPermissions` for `auto` but nothing for the stricter modes, and an
         // agent that is in it: below auto there is no way down.
         let only_auto = map(json!({ "auto": "bypassPermissions" }));
         let agent = FakeAgent::new(Some(claude_modes("bypassPermissions")), Reply::Accepts);
-        let refused = run(&agent, SessionMode::Ask, None, &only_auto)
-            .await
-            .unwrap_err();
-        assert!(
-            refused.reason.contains("bypassPermissions"),
-            "{}",
-            refused.reason
-        );
+        let applied = run(&agent, SessionMode::Ask, None, &only_auto).await;
+        let warning = applied.warning.unwrap();
+        assert!(warning.contains("bypassPermissions"), "{warning}");
+        assert!(warning.contains("holds the session to ask"), "{warning}");
         assert!(agent.calls().is_empty());
-        // At auto it is exactly where the session wants it.
-        assert!(
+        // At auto it is exactly where the session wants it, and nothing is said.
+        assert_eq!(
             run(&agent, SessionMode::Auto, None, &only_auto)
                 .await
-                .is_ok()
+                .warning,
+            None
         );
     }
 
@@ -504,9 +488,7 @@ mod tests {
     async fn a_pick_of_the_agents_own_mode_is_switched_to_whatever_the_map_says() {
         let agent = FakeAgent::new(Some(claude_modes("default")), Reply::Accepts);
         let pick = ModeSelection::Agent("plan".to_owned());
-        let applied = run(&agent, SessionMode::Plan, Some(&pick), &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Plan, Some(&pick), &claude_map()).await;
         assert_eq!(agent.calls(), ["plan"]);
         assert_eq!(applied.agent_mode_id.as_deref(), Some("plan"));
     }
@@ -524,9 +506,7 @@ mod tests {
             Reply::Accepts,
         );
         let pick = ModeSelection::Agent("dontAsk".to_owned());
-        let applied = run(&agent, SessionMode::Auto, Some(&pick), &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Auto, Some(&pick), &claude_map()).await;
         assert!(agent.calls().is_empty());
         assert_eq!(applied.agent_mode_id.as_deref(), Some("default"));
         assert!(applied.warning.unwrap().contains("dontAsk"));
@@ -538,16 +518,15 @@ mod tests {
             Some(modes(ModeSurface::Legacy, "weird", &["weird"])),
             Reply::Accepts,
         );
-        let applied = run(&agent, SessionMode::Plan, None, &claude_map())
-            .await
-            .unwrap();
+        let applied = run(&agent, SessionMode::Plan, None, &claude_map()).await;
         assert!(agent.calls().is_empty());
         assert!(applied.warning.is_some());
     }
 
     #[tokio::test]
     async fn an_unadvertised_mapped_mode_falls_back_to_a_stricter_one_and_says_so() {
-        // The image does not advertise bypassPermissions (it runs as root): auto uses `default`.
+        // The image does not advertise bypassPermissions (it runs as root): auto uses auto_edit's
+        // `acceptEdits`.
         let agent = FakeAgent::new(
             Some(modes(
                 ModeSurface::Legacy,
@@ -556,10 +535,8 @@ mod tests {
             )),
             Reply::Accepts,
         );
-        let applied = run(&agent, SessionMode::Auto, None, &claude_map())
-            .await
-            .unwrap();
-        assert_eq!(agent.calls(), ["default"]);
+        let applied = run(&agent, SessionMode::Auto, None, &claude_map()).await;
+        assert_eq!(agent.calls(), ["acceptEdits"]);
         assert!(applied.warning.unwrap().contains("stricter"));
     }
 }

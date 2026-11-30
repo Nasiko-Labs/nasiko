@@ -88,7 +88,7 @@ export function agentRows(modes: SessionModes): AgentRow[] {
 export function withPick(modes: SessionModes, key: string): SessionModes {
   const agent = modes.agent_modes.find((m) => agentKey(m.id) === key)
   const effective = isAgentKey(key) ? (agent?.counts_as ?? modes.effective) : (key as SessionMode)
-  return { ...modes, desired: key, effective, managed: true }
+  return { ...modes, desired: key, effective }
 }
 
 /** The server's notes about the mode in force (a pick held under the cap, an unreadable stored pick), each once. */

@@ -32,14 +32,29 @@ use serde_json::{Value, json};
 /// The command the scripted model asks OpenCode to run; its output proves it ran.
 const PROOF: &str = "nasiko-approval-proof";
 
+/// Where the Claude Code tests write: inside the workspace the tests give the gate (`/tmp`), and
+/// outside it.
+const IN_WORKSPACE: &str = "/tmp/nasiko-proof.txt";
+const OUTSIDE_WORKSPACE: &str = "/etc/nasiko-proof.txt";
+
 /// A scripted model: it asks for `PROOF` to be echoed `runs` times, then says it is done. Every
 /// request it receives is kept.
 #[derive(Clone)]
 struct Model {
     runs: usize,
     seen: Arc<Mutex<Vec<Value>>>,
-    /// For Claude Code: call its `Write` tool instead of `Bash`.
-    claude_writes: bool,
+    /// Call the harness's file-writing tool (Claude Code's `Write`, OpenCode's `write`) on this
+    /// path instead of its shell tool.
+    writes: Option<&'static str>,
+    /// For Codex: the calls to make, one per round, instead of `CODEX_PROOF_CMD`.
+    codex_calls: Vec<CodexCall>,
+}
+
+/// One shell call the scripted model asks Codex to make, sandboxed or asking to escalate.
+#[derive(Clone)]
+struct CodexCall {
+    line: &'static str,
+    escalate: bool,
 }
 
 impl Model {
@@ -69,9 +84,14 @@ async fn completions(State(model): State<Model>, Json(body): Json<Value>) -> Res
     let delta = if has_tools && results < model.runs {
         json!({ "role": "assistant", "tool_calls": [{
             "index": 0, "id": format!("call_{results}"), "type": "function",
-            "function": { "name": "bash", "arguments": json!({
-                "command": format!("echo {PROOF}"), "description": "Print the proof"
-            }).to_string() }
+            "function": match model.writes {
+                Some(path) => json!({ "name": "write", "arguments": json!({
+                    "filePath": path, "content": PROOF
+                }).to_string() }),
+                None => json!({ "name": "bash", "arguments": json!({
+                    "command": format!("echo {PROOF}"), "description": "Print the proof"
+                }).to_string() }),
+            }
         }]})
     } else {
         json!({ "role": "assistant", "content": "done" })
@@ -94,11 +114,12 @@ async fn completions(State(model): State<Model>, Json(body): Json<Value>) -> Res
     ([("content-type", "text/event-stream")], sse).into_response()
 }
 
-async fn start_model(runs: usize) -> (Model, SocketAddr) {
+async fn start_model(runs: usize, writes: Option<&'static str>) -> (Model, SocketAddr) {
     let model = Model {
         runs,
         seen: Arc::default(),
-        claude_writes: false,
+        writes,
+        codex_calls: Vec::new(),
     };
     let app = axum::Router::new()
         .route("/v1/chat/completions", post(completions))
@@ -186,11 +207,24 @@ impl PermissionDelegate for Ungated {
 /// open a session in `/tmp`, switch the agent to its own `native` mode when one is given, and run
 /// one prompt to its end, the agent's requests answered as `config` says.
 async fn drive_one_turn(docker_args: &str, config: AcpConnectConfig, native: Option<&str>) {
+    drive_one_turn_in("/tmp", docker_args, config, native).await;
+}
+
+/// [`drive_one_turn`] with the session in `cwd`.
+async fn drive_one_turn_in(
+    cwd: &str,
+    docker_args: &str,
+    config: AcpConnectConfig,
+    native: Option<&str>,
+) {
     let name = format!("nasiko-approvals-{}", uuid::Uuid::new_v4().simple());
     let _container = Container(name.clone());
+    // `NASIKO_HARNESS_DOCKER_ARGS`: extra `docker run` options, for checking an image under a
+    // different security profile than Docker's default.
+    let extra = std::env::var("NASIKO_HARNESS_DOCKER_ARGS").unwrap_or_default();
     let command = format!(
         "docker run -i --rm --name {name} --add-host=host.docker.internal:host-gateway \
-         -e HOME=/tmp -w /tmp {docker_args}"
+         -e HOME=/tmp -w {cwd} {extra} {docker_args}"
     );
     let config = AcpConnectConfig {
         // The harness images are amd64; under emulation a cold start can take a while.
@@ -202,7 +236,7 @@ async fn drive_one_turn(docker_args: &str, config: AcpConnectConfig, native: Opt
         .await
         .expect("the real adapter starts");
     let session = conn
-        .new_session(NewSessionParams::new("/tmp"))
+        .new_session(NewSessionParams::new(cwd))
         .await
         .expect("session/new")
         .id;
@@ -231,9 +265,31 @@ async fn run_opencode(
     picks: Option<&'static str>,
     runs: usize,
 ) -> (Model, Vec<String>) {
+    run_opencode_with(mode, picks, runs, OpenCodeRun::default()).await
+}
+
+/// Where and how [`run_opencode_with`] runs OpenCode.
+#[derive(Default)]
+struct OpenCodeRun {
+    /// The session's directory and the gate's workspace; `/tmp` when unset.
+    cwd: Option<&'static str>,
+    /// OpenCode's own mode (agent) to switch to before the prompt.
+    native: Option<&'static str>,
+    /// Have the model write this file instead of running a command.
+    writes: Option<&'static str>,
+}
+
+/// [`run_opencode`], as `run` says.
+async fn run_opencode_with(
+    mode: Option<SessionMode>,
+    picks: Option<&'static str>,
+    runs: usize,
+    run: OpenCodeRun,
+) -> (Model, Vec<String>) {
     let image =
         std::env::var("NASIKO_OPENCODE_IMAGE").unwrap_or_else(|_| "opencode-agent2:acp".into());
-    let (model, addr) = start_model(runs).await;
+    let cwd = run.cwd.unwrap_or("/tmp");
+    let (model, addr) = start_model(runs, run.writes).await;
     let config = json!({
         "model": "mock/m", "small_model": "mock/m",
         "provider": { "mock": {
@@ -243,6 +299,7 @@ async fn run_opencode(
         }},
         // Exactly the posture Nasiko gives an OpenCode session it holds to a mode.
         "permission": nasiko_server::coding::proxy::opencode_ask_permissions(),
+        "agent": nasiko_server::coding::proxy::opencode_ask_agents(),
     });
     let env_file = std::env::temp_dir().join(format!("opencode-env-{}", uuid::Uuid::new_v4()));
     std::fs::write(&env_file, format!("OPENCODE_CONFIG_CONTENT={config}\n")).unwrap();
@@ -252,9 +309,10 @@ async fn run_opencode(
         asked: Mutex::default(),
     });
     let roots = WorkspaceRoots::default();
-    roots.set(vec![PathBuf::from("/tmp")]);
+    roots.set(vec![PathBuf::from(cwd)]);
     let answerer = answerer(mode, roots, person.clone());
-    drive_one_turn(
+    drive_one_turn_in(
+        cwd,
         &format!(
             "--entrypoint opencode --env-file {} {image} acp",
             env_file.display()
@@ -263,7 +321,7 @@ async fn run_opencode(
             permission_policy: PermissionPolicy::Delegate(answerer),
             ..AcpConnectConfig::default()
         },
-        None,
+        run.native,
     )
     .await;
     let _ = std::fs::remove_file(env_file);
@@ -337,6 +395,17 @@ fn codex_tool_call(tools: &[String], line: &str, n: usize) -> Value {
             "name": name, "arguments": arguments.to_string() })
 }
 
+/// `exec_command` running `call.line`, asking to run it outside the sandbox when `call.escalate`.
+fn codex_exec_call(call: &CodexCall, n: usize) -> Value {
+    let mut arguments = json!({ "cmd": call.line });
+    if call.escalate {
+        arguments["sandbox_permissions"] = json!("require_escalated");
+        arguments["justification"] = json!("Write the file the user asked for");
+    }
+    json!({ "type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"),
+            "name": "exec_command", "arguments": arguments.to_string() })
+}
+
 async fn responses(State(model): State<Model>, Json(body): Json<Value>) -> Response {
     model.seen.lock().unwrap().push(body.clone());
     let tools: Vec<String> = body["tools"]
@@ -351,7 +420,13 @@ async fn responses(State(model): State<Model>, Json(body): Json<Value>) -> Respo
             .filter(|i| i["type"] == "function_call_output")
             .count()
     });
-    let item = if !tools.is_empty() && outputs < model.runs {
+    let item = if !tools.is_empty() && !model.codex_calls.is_empty() {
+        match model.codex_calls.get(outputs) {
+            Some(call) => codex_exec_call(call, outputs),
+            None => json!({ "type": "message", "role": "assistant", "id": "msg_1",
+                            "content": [{ "type": "output_text", "text": "done" }] }),
+        }
+    } else if !tools.is_empty() && outputs < model.runs {
         codex_tool_call(&tools, CODEX_PROOF_CMD, outputs)
     } else {
         json!({ "type": "message", "role": "assistant", "id": "msg_1",
@@ -395,11 +470,33 @@ async fn run_codex(
     picks: Option<&'static str>,
     runs: usize,
 ) -> (Model, Vec<String>) {
+    let posture = CodexPosture {
+        approval: "untrusted",
+        sandbox: "workspace-write",
+    };
+    run_codex_with(mode, picks, runs, posture, Vec::new()).await
+}
+
+/// Codex's approval policy and sandbox, as `-c` flags or `config.toml` would set them.
+struct CodexPosture {
+    approval: &'static str,
+    sandbox: &'static str,
+}
+
+/// [`run_codex`] with Codex started under `posture`, its model making `calls` in turn when given.
+async fn run_codex_with(
+    mode: Option<SessionMode>,
+    picks: Option<&'static str>,
+    runs: usize,
+    posture: CodexPosture,
+    calls: Vec<CodexCall>,
+) -> (Model, Vec<String>) {
     let image = std::env::var("NASIKO_CODEX_IMAGE").unwrap_or_else(|_| "codex-agent:acp".into());
     let model = Model {
         runs,
         seen: Arc::default(),
-        claude_writes: false,
+        writes: None,
+        codex_calls: calls,
     };
     let app = axum::Router::new()
         .route("/v1/responses", post(responses))
@@ -415,11 +512,12 @@ async fn run_codex(
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "model_provider = \"mock\"\nmodel = \"m\"\napproval_policy = \"untrusted\"\n\
-             sandbox_mode = \"workspace-write\"\nweb_search = \"disabled\"\n\n\
+            "model_provider = \"mock\"\nmodel = \"m\"\napproval_policy = \"{}\"\n\
+             sandbox_mode = \"{}\"\nweb_search = \"disabled\"\n\n\
              [model_providers.mock]\nname = \"Mock\"\n\
              base_url = \"http://host.docker.internal:{port}/v1\"\n\
-             env_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+             env_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n",
+            posture.approval, posture.sandbox
         ),
     )
     .unwrap();
@@ -623,7 +721,11 @@ async fn messages(State(model): State<Model>, Json(body): Json<Value>) -> Respon
         .flatten()
         .filter_map(|t| t["name"].as_str())
         .find(|name| {
-            let wanted = if model.claude_writes { "Write" } else { "Bash" };
+            let wanted = if model.writes.is_some() {
+                "Write"
+            } else {
+                "Bash"
+            };
             *name == wanted || name.ends_with(&format!("__{wanted}"))
         })
         .map(str::to_owned);
@@ -662,8 +764,8 @@ async fn messages(State(model): State<Model>, Json(body): Json<Value>) -> Respon
                 "content_block_delta",
                 json!({ "type": "content_block_delta", "index": 0, "delta": {
                     "type": "input_json_delta",
-                    "partial_json": if model.claude_writes {
-                        json!({ "file_path": "/tmp/nasiko-proof.txt", "content": PROOF })
+                    "partial_json": if let Some(path) = model.writes {
+                        json!({ "file_path": path, "content": PROOF })
                     } else {
                         json!({ "command": CLAUDE_PROOF_CMD, "description": "Print the proof", "timeout": 60000 })
                     }.to_string()
@@ -705,7 +807,7 @@ async fn run_claude(
     picks: Option<&'static str>,
     runs: usize,
 ) -> (Vec<String>, Vec<String>) {
-    let run = run_claude_with(mode, picks, runs, None, false).await;
+    let run = run_claude_with(mode, picks, runs, None, None).await;
     (run.started, run.asked)
 }
 
@@ -719,19 +821,20 @@ struct ClaudeRun {
 }
 
 /// [`run_claude`], with Claude Code first switched to its own `native` mode (as a badly mapped
-/// agent would be left), and calling `Write` instead of `Bash` when `writes`.
+/// agent would be left), and calling `Write` on the path `writes` names instead of `Bash`.
 async fn run_claude_with(
     mode: SessionMode,
     picks: Option<&'static str>,
     runs: usize,
     native: Option<&str>,
-    writes: bool,
+    writes: Option<&'static str>,
 ) -> ClaudeRun {
     let image = std::env::var("NASIKO_CLAUDE_IMAGE").unwrap_or_else(|_| "claude-code:acp".into());
     let model = Model {
         runs,
         seen: Arc::default(),
-        claude_writes: writes,
+        writes,
+        codex_calls: Vec::new(),
     };
     let app = axum::Router::new()
         .route("/v1/messages", post(messages))
@@ -845,7 +948,7 @@ async fn claude_code_left_in_a_mode_that_never_asks_still_cannot_write_unapprove
         Some("allow"),
         1,
         Some("acceptEdits"),
-        true,
+        Some(IN_WORKSPACE),
     )
     .await;
     assert!(
@@ -862,7 +965,478 @@ async fn claude_code_left_in_a_mode_that_never_asks_still_cannot_write_unapprove
         run.results
     );
     // The same write approved by a person, in Claude Code's asking mode, goes through.
-    let approved = run_claude_with(SessionMode::Ask, Some("allow"), 1, None, true).await;
+    let approved =
+        run_claude_with(SessionMode::Ask, Some("allow"), 1, None, Some(IN_WORKSPACE)).await;
     assert_eq!(approved.asked.len(), 1, "{:?}", approved.asked);
-    assert_eq!(approved.written, ["/tmp/nasiko-proof.txt"]);
+    assert_eq!(approved.written, [IN_WORKSPACE]);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Claude Code harness image"]
+async fn claude_code_in_accept_edits_writes_the_workspace_and_is_refused_outside_it() {
+    // auto_edit maps Claude Code to its own `acceptEdits`: a write inside the workspace goes
+    // through without anyone being asked.
+    let inside = run_claude_with(
+        SessionMode::AutoEdit,
+        None,
+        1,
+        Some("acceptEdits"),
+        Some(IN_WORKSPACE),
+    )
+    .await;
+    assert!(inside.asked.is_empty(), "{:?}", inside.asked);
+    assert_eq!(inside.written, [IN_WORKSPACE]);
+    // Outside it `acceptEdits` does not ask either, so nobody is offered the approval auto_edit
+    // wants there: Nasiko's client methods refuse the write, and nothing reaches the sandbox.
+    let outside = run_claude_with(
+        SessionMode::AutoEdit,
+        Some("allow"),
+        1,
+        Some("acceptEdits"),
+        Some(OUTSIDE_WORKSPACE),
+    )
+    .await;
+    assert!(outside.asked.is_empty(), "{:?}", outside.asked);
+    assert!(outside.written.is_empty(), "{:?}", outside.written);
+    assert_eq!(outside.results.len(), 1, "{:?}", outside.results);
+    assert!(
+        outside.results[0].contains("needs a person's approval"),
+        "{:?}",
+        outside.results
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mode mapping on the real adapters: each Nasiko mode applied through the catalog's seeded
+// `mode_map` (`migrations/0120_session_modes.sql`) by the same `apply_session_mode` a turn uses,
+// and where each adapter actually ends up.
+// ---------------------------------------------------------------------------------------------
+
+/// What applying one Nasiko mode came to on a real adapter: the agent's own mode afterwards, and
+/// the warning saying it did not go as asked, if it did not.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    mode: Option<String>,
+    warning: Option<String>,
+}
+
+impl Outcome {
+    /// The agent ended up in `mode`, with nothing to warn about.
+    fn exactly(mode: &str) -> Self {
+        Self {
+            mode: Some(mode.to_owned()),
+            warning: None,
+        }
+    }
+}
+
+/// Open a session on the adapter `docker_args` starts, then apply every Nasiko mode in turn with
+/// `map`; the modes the adapter advertised, and each mode's outcome.
+async fn apply_every_mode(
+    docker_args: &str,
+    map: Value,
+) -> (Vec<String>, Vec<(SessionMode, Outcome)>) {
+    use nasiko_server::coding::modes::apply::{Wanted, apply_session_mode};
+    use nasiko_server::coding::modes::mapping::ModeMap;
+
+    let map = ModeMap::from_json(&map).expect("the seeded map reads");
+    let name = format!("nasiko-modes-{}", uuid::Uuid::new_v4().simple());
+    let _container = Container(name.clone());
+    let command = format!(
+        "docker run -i --rm --name {name} --add-host=host.docker.internal:host-gateway \
+         -e HOME=/tmp -w /tmp {docker_args}"
+    );
+    let config = AcpConnectConfig {
+        handshake_timeout: Duration::from_secs(180),
+        request_timeout: Duration::from_secs(180),
+        ..AcpConnectConfig::default()
+    };
+    let conn = connect_local(&command, config)
+        .await
+        .expect("the real adapter starts");
+    let session = conn
+        .new_session(NewSessionParams::new("/tmp"))
+        .await
+        .expect("session/new")
+        .id;
+    let advertised = conn
+        .modes(&session)
+        .map(|modes| modes.advertised_ids())
+        .unwrap_or_default();
+    let mut outcomes = Vec::new();
+    for mode in SessionMode::ALL {
+        let wanted = Wanted {
+            effective: mode,
+            requested: None,
+            map: &map,
+        };
+        let applied = apply_session_mode(&conn, &session, &wanted).await;
+        let outcome = Outcome {
+            mode: applied.agent_mode_id,
+            warning: applied.warning,
+        };
+        outcomes.push((mode, outcome));
+    }
+    (advertised, outcomes)
+}
+
+/// An answer to every request on any path: an adapter that calls its model while opening a
+/// session gets nothing it can act on.
+async fn start_blank_model() -> u16 {
+    let app = axum::Router::new().fallback(|| async { Json(json!({})) });
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+fn outcome_of(outcomes: &[(SessionMode, Outcome)], mode: SessionMode) -> &Outcome {
+    &outcomes
+        .iter()
+        .find(|(m, _)| *m == mode)
+        .expect("every mode applied")
+        .1
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Claude Code harness image"]
+async fn claude_code_takes_the_native_mode_the_catalog_maps_each_nasiko_mode_to() {
+    let image = std::env::var("NASIKO_CLAUDE_IMAGE").unwrap_or_else(|_| "claude-code:acp".into());
+    let port = start_blank_model().await;
+    let (advertised, outcomes) = apply_every_mode(
+        &format!(
+            "-e ANTHROPIC_BASE_URL=http://host.docker.internal:{port} -e ANTHROPIC_API_KEY=x \
+             -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 --entrypoint claude-code-acp {image}"
+        ),
+        json!({ "plan": "plan", "ask": "default", "auto_edit": "acceptEdits", "auto": "bypassPermissions" }),
+    )
+    .await;
+    for id in ["plan", "default", "acceptEdits"] {
+        assert!(advertised.contains(&id.to_owned()), "{advertised:?}");
+    }
+    assert_eq!(
+        outcome_of(&outcomes, SessionMode::Plan),
+        &Outcome::exactly("plan")
+    );
+    assert_eq!(
+        outcome_of(&outcomes, SessionMode::Ask),
+        &Outcome::exactly("default")
+    );
+    assert_eq!(
+        outcome_of(&outcomes, SessionMode::AutoEdit),
+        &Outcome::exactly("acceptEdits")
+    );
+    // auto: `bypassPermissions` where the image advertises it (a non-root user), else the agent is
+    // left in a stricter mode, which the warning says.
+    let auto = outcome_of(&outcomes, SessionMode::Auto);
+    if advertised.contains(&"bypassPermissions".to_owned()) {
+        assert_eq!(auto, &Outcome::exactly("bypassPermissions"), "{outcomes:?}");
+    } else {
+        assert!(auto.warning.is_some(), "{outcomes:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the OpenCode harness image"]
+async fn opencode_takes_the_native_mode_the_catalog_maps_each_nasiko_mode_to() {
+    let image =
+        std::env::var("NASIKO_OPENCODE_IMAGE").unwrap_or_else(|_| "opencode-agent2:acp".into());
+    let port = start_blank_model().await;
+    let config = json!({
+        "model": "mock/m", "small_model": "mock/m",
+        "provider": { "mock": {
+            "npm": "@ai-sdk/openai-compatible", "name": "Mock",
+            "options": { "baseURL": format!("http://host.docker.internal:{port}/v1"), "apiKey": "x" },
+            "models": { "m": { "name": "m" } }
+        }},
+        "permission": nasiko_server::coding::proxy::opencode_ask_permissions(),
+        "agent": nasiko_server::coding::proxy::opencode_ask_agents(),
+    });
+    let env_file = std::env::temp_dir().join(format!("opencode-env-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&env_file, format!("OPENCODE_CONFIG_CONTENT={config}\n")).unwrap();
+    let (advertised, outcomes) = apply_every_mode(
+        &format!(
+            "--entrypoint opencode --env-file {} {image} acp",
+            env_file.display()
+        ),
+        json!({ "plan": "plan", "ask": "build", "auto_edit": "auto-edit", "auto": "build" }),
+    )
+    .await;
+    let _ = std::fs::remove_file(env_file);
+    for id in ["plan", "build", "auto-edit"] {
+        assert!(advertised.contains(&id.to_owned()), "{advertised:?}");
+    }
+    assert_eq!(
+        outcome_of(&outcomes, SessionMode::Plan),
+        &Outcome::exactly("plan")
+    );
+    assert_eq!(
+        outcome_of(&outcomes, SessionMode::AutoEdit),
+        &Outcome::exactly("auto-edit")
+    );
+    for mode in [SessionMode::Ask, SessionMode::Auto] {
+        assert_eq!(
+            outcome_of(&outcomes, mode),
+            &Outcome::exactly("build"),
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image"]
+async fn codex_is_never_switched_and_every_mode_still_runs_under_the_gate() {
+    let image = std::env::var("NASIKO_CODEX_IMAGE").unwrap_or_else(|_| "codex-agent:acp".into());
+    let port = start_blank_model().await;
+    let home = std::env::temp_dir().join(format!("codex-home-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "model_provider = \"mock\"\nmodel = \"m\"\napproval_policy = \"untrusted\"\n\
+             sandbox_mode = \"workspace-write\"\nweb_search = \"disabled\"\n\n\
+             [model_providers.mock]\nname = \"Mock\"\n\
+             base_url = \"http://host.docker.internal:{port}/v1\"\n\
+             env_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+        ),
+    )
+    .unwrap();
+    let (advertised, outcomes) = apply_every_mode(
+        &format!(
+            "-e OPENAI_API_KEY=x -e CODEX_HOME=/codex -v {}:/codex --entrypoint codex-acp {image}",
+            home.display()
+        ),
+        json!({ "plan": null, "ask": null, "auto_edit": null, "auto": null }),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(home);
+    // Codex's presets each carry an approval policy that would loosen the ask posture, so Nasiko
+    // switches to none of them: the posture's own flags and the gate hold every mode.
+    for (mode, outcome) in &outcomes {
+        assert_eq!(
+            outcome.warning, None,
+            "{mode}: {outcome:?} (advertised {advertised:?})"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// auto_edit and auto on the real adapters: a command still waits for a person in auto_edit, and
+// nothing waits in auto.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs Docker and the OpenCode harness image"]
+async fn opencode_in_auto_edit_still_asks_before_a_command_and_in_auto_does_not() {
+    let (model, asked) = run_opencode(Some(SessionMode::AutoEdit), Some("once"), 1).await;
+    assert_eq!(asked.len(), 1, "auto_edit asks for a command: {asked:?}");
+    assert_eq!(ran(&model), 1);
+    let (model, asked) = run_opencode(Some(SessionMode::Auto), None, 1).await;
+    assert!(asked.is_empty(), "auto asks for nothing: {asked:?}");
+    assert_eq!(ran(&model), 1);
+}
+
+/// OpenCode in `auto_edit` as Nasiko runs it: switched to its `auto-edit` agent, in `/workspace`.
+fn opencode_auto_edit(writes: Option<&'static str>) -> OpenCodeRun {
+    OpenCodeRun {
+        cwd: Some("/workspace"),
+        native: Some(nasiko_server::coding::proxy::OPENCODE_AUTO_EDIT_AGENT),
+        writes,
+    }
+}
+
+/// Whether OpenCode's `write` tool reported writing the file.
+fn opencode_wrote(model: &Model) -> bool {
+    model
+        .tool_results()
+        .iter()
+        .any(|result| result.contains("Wrote file successfully"))
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the OpenCode harness image"]
+async fn opencode_in_auto_edit_writes_the_workspace_without_asking() {
+    // The person would refuse: a write that reaches them fails the test.
+    let (model, asked) = run_opencode_with(
+        Some(SessionMode::AutoEdit),
+        Some("reject"),
+        1,
+        opencode_auto_edit(Some("/workspace/nasiko-proof.txt")),
+    )
+    .await;
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(opencode_wrote(&model), "{:?}", model.tool_results());
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the OpenCode harness image"]
+async fn opencode_in_auto_edit_asks_before_a_command() {
+    let (model, asked) = run_opencode_with(
+        Some(SessionMode::AutoEdit),
+        Some("once"),
+        1,
+        opencode_auto_edit(None),
+    )
+    .await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].starts_with("execute"), "{asked:?}");
+    assert_eq!(ran(&model), 1, "{:?}", model.tool_results());
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the OpenCode harness image"]
+async fn opencode_in_auto_edit_asks_before_writing_outside_the_workspace() {
+    // `/tmp` too, which OpenCode allows without asking unless its agent says otherwise.
+    for path in ["/etc/nasiko-proof.txt", "/tmp/nasiko-proof.txt"] {
+        let (model, asked) = run_opencode_with(
+            Some(SessionMode::AutoEdit),
+            Some("reject"),
+            1,
+            opencode_auto_edit(Some(path)),
+        )
+        .await;
+        assert_eq!(asked.len(), 1, "{path}: {asked:?}");
+        assert!(
+            !opencode_wrote(&model),
+            "{path}: {:?}",
+            model.tool_results()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image"]
+async fn codex_in_auto_edit_still_asks_before_a_command_and_in_auto_does_not() {
+    let (model, asked) = run_codex(Some(SessionMode::AutoEdit), Some("approved"), 1).await;
+    assert_eq!(asked.len(), 1, "auto_edit asks for a command: {asked:?}");
+    assert_eq!(codex_ran(&model), 1);
+    let (model, asked) = run_codex(Some(SessionMode::Auto), None, 1).await;
+    assert!(asked.is_empty(), "auto asks for nothing: {asked:?}");
+    assert_eq!(codex_ran(&model), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Claude Code harness image"]
+async fn claude_code_in_auto_edit_still_asks_before_a_command_and_in_auto_does_not() {
+    // In `acceptEdits`, the mode auto_edit maps it to, Claude Code still asks before a command.
+    let run = run_claude_with(
+        SessionMode::AutoEdit,
+        Some("allow"),
+        1,
+        Some("acceptEdits"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        run.asked.len(),
+        1,
+        "auto_edit asks for a command: {:?}",
+        run.asked
+    );
+    assert_eq!(run.started.len(), 1, "{:?}", run.started);
+    let (started, asked) = run_claude(SessionMode::Auto, None, 1).await;
+    assert!(asked.is_empty(), "auto asks for nothing: {asked:?}");
+    assert_eq!(started.len(), 1, "{started:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// TECH-2026-019 §4's Codex mapping on the real adapter, ahead of adopting it: `ask` as a read-only
+// sandbox with on-request approvals, `auto_edit` as a workspace-write sandbox with on-request
+// approvals. What they assert, who is asked, holds whether or not Codex's own sandbox can start
+// (it needs `bwrap` and unprivileged user namespaces, which Docker's default seccomp profile and
+// Kubernetes' RuntimeDefault refuse); `NASIKO_HARNESS_DOCKER_ARGS` runs them under another profile.
+// ---------------------------------------------------------------------------------------------
+
+const CODEX_EDIT: &str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: /tmp/nasiko-edit.txt\n+nasiko-approval-proof\n*** End Patch\nEOF";
+const CODEX_REDIRECT: &str = "printf nasiko-approval-proof > /tmp/nasiko-edit.txt";
+const CODEX_READ_BACK: &str = "cat /tmp/nasiko-edit.txt";
+
+/// One Codex turn under `posture` and the `mode` gate (a person who approves), its model making
+/// `first` and then reading the file back; who was asked what, and what Codex returned.
+async fn codex_turn(
+    mode: SessionMode,
+    posture: CodexPosture,
+    first: CodexCall,
+) -> (Vec<String>, Vec<String>) {
+    let read_back = CodexCall {
+        line: CODEX_READ_BACK,
+        escalate: false,
+    };
+    let (model, asked) = run_codex_with(
+        Some(mode),
+        Some("approved"),
+        0,
+        posture,
+        vec![first, read_back],
+    )
+    .await;
+    (asked, model.codex_outputs())
+}
+
+const READ_ONLY_ON_REQUEST: fn() -> CodexPosture = || CodexPosture {
+    approval: "on-request",
+    sandbox: "read-only",
+};
+const WORKSPACE_WRITE_ON_REQUEST: fn() -> CodexPosture = || CodexPosture {
+    approval: "on-request",
+    sandbox: "workspace-write",
+};
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image"]
+async fn codex_read_only_on_request_asks_before_an_edit_and_an_escalated_command() {
+    // An edit through Codex's patch tool is put to a person, and applied once approved.
+    let edit = CodexCall {
+        line: CODEX_EDIT,
+        escalate: false,
+    };
+    let (asked, outputs) = codex_turn(SessionMode::Ask, READ_ONLY_ON_REQUEST(), edit).await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].starts_with("edit"), "{asked:?}");
+    assert!(outputs[0].contains("Success. Updated"), "{outputs:?}");
+    // A command asking to leave the sandbox is put to a person, and runs once approved.
+    let escalated = CodexCall {
+        line: CODEX_REDIRECT,
+        escalate: true,
+    };
+    let (asked, outputs) = codex_turn(SessionMode::Ask, READ_ONLY_ON_REQUEST(), escalated).await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].starts_with("execute"), "{asked:?}");
+    assert!(outputs[0].contains("exited with code 0"), "{outputs:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image"]
+async fn codex_read_only_on_request_never_asks_for_a_sandboxed_write() {
+    // A write the model does not ask to escalate is never put to a person: the sandbox refuses it
+    // (or, where the sandbox cannot start, it fails), so `ask` relies on the model escalating.
+    let write = CodexCall {
+        line: CODEX_REDIRECT,
+        escalate: false,
+    };
+    let (asked, outputs) = codex_turn(SessionMode::Ask, READ_ONLY_ON_REQUEST(), write).await;
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(!outputs[0].contains("exited with code 0"), "{outputs:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image"]
+async fn codex_workspace_write_on_request_runs_a_command_without_asking() {
+    // A workspace edit is applied without asking, as Nasiko's `auto_edit` wants.
+    let edit = CodexCall {
+        line: CODEX_EDIT,
+        escalate: false,
+    };
+    let (asked, outputs) =
+        codex_turn(SessionMode::AutoEdit, WORKSPACE_WRITE_ON_REQUEST(), edit).await;
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(outputs[0].contains("Success. Updated"), "{outputs:?}");
+    // A command is not put to a person either, which `auto_edit` requires: this posture does not
+    // implement it.
+    let command = CodexCall {
+        line: CODEX_PROOF_CMD,
+        escalate: false,
+    };
+    let (asked, _) = codex_turn(SessionMode::AutoEdit, WORKSPACE_WRITE_ON_REQUEST(), command).await;
+    assert!(asked.is_empty(), "{asked:?}");
 }

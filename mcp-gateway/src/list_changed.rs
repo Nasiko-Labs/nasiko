@@ -23,7 +23,7 @@
 //! user has not touched the connector for [`IDLE_TTL`] closes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -140,11 +140,15 @@ impl ListChangedWatcher {
             return;
         }
         let key = (user_id, connector_id);
-        let mut listeners = self.inner.listeners.lock().unwrap();
+        let mut listeners = self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(l) = listeners.get(&key)
             && !l.task.is_finished()
         {
-            *l.last_used.lock().unwrap() = Instant::now();
+            *l.last_used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
             return;
         }
         listeners.retain(|_, l| !l.task.is_finished());
@@ -173,7 +177,11 @@ impl ListChangedWatcher {
     }
 
     fn recently_unsupported(&self, connector_id: Uuid) -> bool {
-        let mut unsupported = self.inner.unsupported.lock().unwrap();
+        let mut unsupported = self
+            .inner
+            .unsupported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match unsupported.get(&connector_id) {
             Some(at) if at.elapsed() < UNSUPPORTED_RETRY => true,
             Some(_) => {
@@ -188,7 +196,7 @@ impl ListChangedWatcher {
         self.inner
             .unsupported
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(connector_id, Instant::now());
     }
 
@@ -197,7 +205,7 @@ impl ListChangedWatcher {
         self.inner
             .listeners
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter(|l| !l.task.is_finished())
             .count()
@@ -216,7 +224,12 @@ async fn listen_loop(
 ) {
     let mut backoff = MIN_BACKOFF;
     loop {
-        if last_used.lock().unwrap().elapsed() >= IDLE_TTL {
+        if last_used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+            >= IDLE_TTL
+        {
             tracing::debug!(%connector_id, "tools/list_changed listener idle — closing");
             return;
         }
@@ -283,7 +296,12 @@ async fn read_stream(
     let mut events = SseEvents::default();
     let mut delivered = false;
     loop {
-        if last_used.lock().unwrap().elapsed() >= IDLE_TTL {
+        if last_used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+            >= IDLE_TTL
+        {
             return delivered;
         }
         let chunk = match tokio::time::timeout(IDLE_CHECK, resp.chunk()).await {
@@ -419,6 +437,28 @@ mod tests {
             out.extend(p.push(part).ok().unwrap());
         }
         out
+    }
+
+    /// A panic elsewhere while a lock was held leaves it poisoned; the watcher's maps hold plain
+    /// data, so later calls take the lock over and carry on instead of panicking every request
+    /// that touches it.
+    #[test]
+    fn a_poisoned_lock_does_not_take_the_watcher_down() {
+        let (watcher, _rx) = ListChangedWatcher::new(4);
+        let inner = watcher.inner.clone();
+        let poisoner = std::thread::spawn(move || {
+            let _held = inner.listeners.lock().unwrap();
+            let _also = inner.unsupported.lock().unwrap();
+            panic!("a panic while the locks are held");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(watcher.inner.listeners.is_poisoned());
+        assert!(watcher.inner.unsupported.is_poisoned());
+
+        let connector = Uuid::new_v4();
+        assert_eq!(watcher.listener_count(), 0);
+        watcher.mark_unsupported(connector);
+        assert!(watcher.recently_unsupported(connector));
     }
 
     #[test]

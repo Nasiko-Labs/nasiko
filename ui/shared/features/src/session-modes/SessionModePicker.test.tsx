@@ -41,7 +41,7 @@ describe('a session that never picked a mode', () => {
     const recorded = recordRequestBodies()
     try {
       const { user } = renderPicker(SESSION_MODE_IDS.fresh)
-      await user.click(await trigger('Auto (default)'))
+      await user.click(await trigger('Ask (default)'))
       await user.click(await row('plan'))
 
       expect(await trigger('Plan')).toBeInTheDocument()
@@ -70,7 +70,7 @@ describe('a session that never picked a mode', () => {
       }),
     )
     const { user } = renderPicker(SESSION_MODE_IDS.fresh)
-    await user.click(await trigger('Auto (default)'))
+    await user.click(await trigger('Ask (default)'))
     await user.click(await row('plan'))
 
     const saving = await trigger('Plan')
@@ -80,7 +80,7 @@ describe('a session that never picked a mode', () => {
     expect(
       await screen.findByText("Couldn't change the mode. This agent does not allow that mode."),
     ).toBeInTheDocument()
-    expect(await trigger('Auto (default)')).toHaveAttribute('aria-busy', 'false')
+    expect(await trigger('Ask (default)')).toHaveAttribute('aria-busy', 'false')
     expect(stored(SESSION_MODE_IDS.fresh).desired).toBeNull()
   })
 })
@@ -106,9 +106,9 @@ describe("the coding agent's own modes", () => {
     const { user } = renderPicker(SESSION_MODE_IDS.planned)
     await user.click(await trigger('Plan'))
     await openAgentModes(user)
-    // Claude's `default` is what Ask and Auto-edit both map to: it counts as the more permissive, Auto-edit.
+    // Claude's `default` is what Ask maps to, so it counts as Ask.
     const standard = await row('agent:default')
-    expect(within(standard).getByText(copy.countsAs('Auto-edit'))).toBeInTheDocument()
+    expect(within(standard).getByText(copy.countsAs('Ask'))).toBeInTheDocument()
     await chooseByKeyboard(user, standard)
 
     expect(await trigger('Default')).toBeInTheDocument()
@@ -117,7 +117,7 @@ describe("the coding agent's own modes", () => {
 
   it('are listed but not selectable on a harness that cannot be reset natively', async () => {
     const { user } = renderPicker(SESSION_MODE_IDS.codex)
-    await user.click(await trigger('Auto (default)'))
+    await user.click(await trigger('Ask (default)'))
     await openAgentModes(user)
     for (const id of ['read-only', 'auto', 'full-access']) {
       const displayOnly = await row(`agent:${id}`)
@@ -152,7 +152,7 @@ describe('when the server cannot say', () => {
     const { user } = renderPicker(SESSION_MODE_IDS.fresh)
     expect(await screen.findByText(copy.loadFailed)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: copy.retry }))
-    expect(await trigger('Auto (default)')).toBeInTheDocument()
+    expect(await trigger('Ask (default)')).toBeInTheDocument()
     expect(screen.queryByText(copy.loadFailed)).toBeNull()
   })
 })

@@ -249,8 +249,9 @@ fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
     if inputs.hitl {
         config.insert(
             "permission".into(),
-            serde_json::json!({ "edit": "ask", "bash": "ask", "webfetch": "ask" }),
+            crate::coding::proxy::opencode_ask_permissions(),
         );
+        config.insert("agent".into(), crate::coding::proxy::opencode_ask_agents());
     }
     HarnessProfile {
         env: HashMap::from([(
@@ -398,7 +399,21 @@ mod tests {
         assert_eq!(config["permission"]["edit"], "ask");
         assert_eq!(config["permission"]["bash"], "ask");
         assert_eq!(config["permission"]["webfetch"], "ask");
+        assert_eq!(config["permission"]["websearch"], "ask");
         assert_eq!(config["model"], "openai-chat/gpt-4o");
+        // The agent `auto_edit` maps to: edits allowed, any outside directory asked about.
+        let auto_edit = &config["agent"]["auto-edit"];
+        assert_eq!(auto_edit["mode"], "primary");
+        assert_eq!(auto_edit["permission"]["edit"], "allow");
+        assert_eq!(auto_edit["permission"]["external_directory"], "ask");
+        assert!(auto_edit["permission"].get("bash").is_none());
+    }
+
+    #[test]
+    fn opencode_without_the_posture_adds_no_agent() {
+        let user = choice("openai", "gpt-4o", ModelSource::Configured);
+        let profile = render(inputs(CodingAgentKind::OpenCode, &user, &platform(), false));
+        assert!(opencode_config(&profile).get("agent").is_none());
     }
 
     #[test]

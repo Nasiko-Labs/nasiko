@@ -828,7 +828,7 @@ A call made with a harness session's sandbox token (the ACP MCP header, the same
 session) names its chat session; the server resolves the
 session's enforced mode (`sessions::routes::enforced_mode`: the mode the session's current or last
 turn runs in, as the turn recorded it in `chat_sessions.turn_mode`, so a pick made mid-turn holds MCP
-calls from the next turn, like the agent's own tools; a session that picked none is not held to one;
+calls from the next turn, like the agent's own tools; a session that picked none runs in `ask`;
 an unreadable mode, a deleted harness agent, or a harness agent's token whose session was deleted,
 fails the request closed with `403`) and passes it to `handle_request`, which loads the classes of the agent's enabled
 connectors once. `EffectiveAccess::decide` then joins

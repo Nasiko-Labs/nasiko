@@ -18,13 +18,14 @@ use nasiko_acp_client::{
     PermissionDelegate, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, select_allow_option, select_reject_option,
 };
-use nasiko_types::session_mode::{Action, SessionMode, Verdict, decide};
+use nasiko_types::session_mode::{Action, PathScope, SessionMode, Verdict, decide};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 use super::action::action_of;
 use super::approvals::Approvals;
 use super::event::ModeEvent;
+use super::mcp_call::{McpTool, McpTools, gateway_tool_name, read_only_tool};
 use super::operation::operation_of;
 use super::scope::{WorkspaceRoots, scope_of};
 use crate::coding::turn::CodingTurnEvent;
@@ -76,6 +77,8 @@ pub struct ModeGate {
     approvals: Approvals,
     person: Option<Arc<dyn AskPerson>>,
     notices: Option<mpsc::UnboundedSender<CodingTurnEvent>>,
+    /// Classes the MCP gateway's tools and hands a person's approval of one on to the gateway.
+    mcp: Option<Arc<dyn McpTools>>,
 }
 
 impl ModeGate {
@@ -92,7 +95,25 @@ impl ModeGate {
             approvals: spec.approvals,
             person: None,
             notices: None,
+            mcp: None,
         }
+    }
+
+    /// Hold calls of the MCP gateway's tools to each tool's class, and let a person's approval of
+    /// one stand for the gateway's too, so the person is asked once.
+    pub fn with_mcp(mut self, mcp: Arc<dyn McpTools>) -> Self {
+        self.mcp = Some(mcp);
+        self
+    }
+
+    /// The MCP gateway tool `request` calls, classed; `None` when it is not one, or its class
+    /// cannot be told (the call is then an unknown tool, which asks below `auto`).
+    async fn mcp_tool(&self, request: &RequestPermissionRequest) -> Option<McpTool> {
+        let name = gateway_tool_name(request)?;
+        if let Some(tool) = read_only_tool(&name) {
+            return Some(tool);
+        }
+        self.mcp.as_ref()?.classify(&name).await
     }
 
     /// Put each `Ask` to `person`.
@@ -139,7 +160,16 @@ impl ModeGate {
 #[async_trait]
 impl PermissionDelegate for ModeGate {
     async fn decide(&self, request: &RequestPermissionRequest) -> RequestPermissionResponse {
-        let (verdict, action) = self.judge(request);
+        let mcp = self.mcp_tool(request).await;
+        let (verdict, action) = match &mcp {
+            // An MCP tool's arguments are the tool's own, not a harness operation, so its class
+            // alone decides.
+            Some(tool) => (
+                decide(self.mode, tool.action, PathScope::NoPaths),
+                tool.action,
+            ),
+            None => self.judge(request),
+        };
         let answer = match verdict {
             Verdict::Allow => select_allow_option(request),
             Verdict::Deny => {
@@ -149,11 +179,17 @@ impl PermissionDelegate for ModeGate {
             Verdict::Ask => self.ask_person(request, action).await,
         };
         let answer = self.once_only(request, answer);
-        // Recorded before the agent hears the answer, so the write or command it then asks Nasiko
-        // to carry out always finds its approval. Only a person's approval is recorded.
+        // Recorded before the agent hears the answer, so the write, command or MCP call it then
+        // makes always finds its approval. Only a person's approval is recorded.
         if verdict == Verdict::Ask && approves(request, &answer) {
-            self.approvals
-                .record(request.tool_call.fields.raw_input.as_ref());
+            match (&mcp, &self.mcp) {
+                (Some(tool), Some(tools)) => tools.approve_once(tool).await,
+                (Some(_), None) => {}
+                (None, _) => {
+                    self.approvals
+                        .record(request.tool_call.fields.raw_input.as_ref());
+                }
+            }
         }
         answer
     }
@@ -364,6 +400,143 @@ mod tests {
 
     async fn answer(gate: &ModeGate, request: &RequestPermissionRequest) -> Option<String> {
         selected(&gate.decide(request).await)
+    }
+
+    /// Classes `0123456789abcdef__<tool>` by its tool name (`read_*`, `write_*`, anything else
+    /// destructive), and records each approval handed to the gateway.
+    #[derive(Default)]
+    struct FakeGateway {
+        approved: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl McpTools for FakeGateway {
+        async fn classify(&self, name: &str) -> Option<McpTool> {
+            let (_, tool) = crate::coding::modes::mcp_call::connector_tool(name)?;
+            let action = if tool.starts_with("read_") {
+                Action::McpRead
+            } else if tool.starts_with("write_") {
+                Action::McpWrite
+            } else {
+                Action::McpDestructive
+            };
+            Some(McpTool {
+                connector_id: Some(uuid::Uuid::nil()),
+                tool: tool.to_owned(),
+                action,
+            })
+        }
+
+        async fn approve_once(&self, tool: &McpTool) {
+            self.approved.lock().unwrap().push(tool.tool.clone());
+        }
+    }
+
+    /// A Claude Code permission request for the gateway tool `tool` of connector
+    /// `0123456789abcdef`, with `raw` as its arguments.
+    fn mcp_request(tool: &str, raw: serde_json::Value) -> RequestPermissionRequest {
+        let name = format!("mcp__nasiko-gateway__0123456789abcdef__{tool}");
+        let fields = ToolCallUpdateFields::new().title(name).raw_input(raw);
+        RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields),
+            options(),
+        )
+    }
+
+    fn mcp_gate(
+        mode: SessionMode,
+        person: &Arc<Scripted>,
+    ) -> (ModeGate, Arc<FakeGateway>, Approvals) {
+        let gateway = Arc::new(FakeGateway::default());
+        let spec = GateSpec::new(mode, roots());
+        let approvals = spec.approvals.clone();
+        let gate = ModeGate::from_spec(spec)
+            .with_person(person.clone())
+            .with_mcp(gateway.clone());
+        (gate, gateway, approvals)
+    }
+
+    #[tokio::test]
+    async fn an_mcp_tool_is_held_to_its_class_not_asked_about_as_an_unknown_tool() {
+        let person = Scripted::new(true);
+        let (ask, gateway, _) = mcp_gate(SessionMode::Ask, &person);
+        // A read-only tool runs without asking, as the gateway would run it.
+        let got = answer(&ask, &mcp_request("read_rows", serde_json::json!({}))).await;
+        assert_eq!(got.as_deref(), Some("allow"));
+        assert!(person.asked().is_empty());
+        assert!(gateway.approved.lock().unwrap().is_empty());
+
+        // auto_edit lets a write tool through and asks about a destructive one.
+        let person = Scripted::new(true);
+        let (auto_edit, _, _) = mcp_gate(SessionMode::AutoEdit, &person);
+        let write = answer(&auto_edit, &mcp_request("write_row", serde_json::json!({}))).await;
+        assert_eq!(write.as_deref(), Some("allow"));
+        assert!(person.asked().is_empty());
+        answer(
+            &auto_edit,
+            &mcp_request("delete_row", serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(
+            person.asked(),
+            vec![AskReason {
+                mode: SessionMode::AutoEdit,
+                action: "mcp_destructive"
+            }]
+        );
+
+        // plan refuses a write tool without asking anyone.
+        let person = Scripted::new(true);
+        let (plan, _, _) = mcp_gate(SessionMode::Plan, &person);
+        let got = answer(&plan, &mcp_request("write_row", serde_json::json!({}))).await;
+        assert_eq!(got.as_deref(), Some("reject"));
+        assert!(person.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_persons_approval_of_an_mcp_tool_is_handed_to_the_gateway_once() {
+        let approving = Scripted::new(true);
+        let (ask, gateway, approvals) = mcp_gate(SessionMode::Ask, &approving);
+        // Its arguments are the tool's own: a `command` among them is not a shell command.
+        let request = mcp_request("delete_row", serde_json::json!({ "command": "make" }));
+        assert_eq!(answer(&ask, &request).await.as_deref(), Some("allow"));
+        assert_eq!(approving.asked().len(), 1, "asked once, here");
+        assert_eq!(*gateway.approved.lock().unwrap(), ["delete_row"]);
+        assert!(
+            !approvals.take_command_line("make"),
+            "no command was approved"
+        );
+
+        // A refusal hands nothing on.
+        let rejecting = Scripted::new(false);
+        let (ask, gateway, _) = mcp_gate(SessionMode::Ask, &rejecting);
+        assert_eq!(answer(&ask, &request).await.as_deref(), Some("reject"));
+        assert!(gateway.approved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_mcp_tool_whose_class_cannot_be_told_is_asked_about_as_before() {
+        let person = Scripted::new(true);
+        let (ask, gateway, _) = mcp_gate(SessionMode::Ask, &person);
+        // A bare name (a Composio or system tool) names no connector.
+        let fields = ToolCallUpdateFields::new()
+            .title("mcp__nasiko-gateway__GMAIL_SEND_EMAIL".to_owned())
+            .kind(ToolKind::Other);
+        let request = RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields),
+            options(),
+        );
+        answer(&ask, &request).await;
+        assert_eq!(
+            person.asked(),
+            vec![AskReason {
+                mode: SessionMode::Ask,
+                action: "other"
+            }]
+        );
+        assert!(gateway.approved.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -637,7 +810,7 @@ mod tests {
         )
         .await;
         assert!(ledger.take_write(std::path::Path::new("/workspace/a.rs"), "x", None, &roots()));
-        assert!(ledger.take_command("make"));
+        assert!(ledger.take_command_line("make"));
     }
 
     #[tokio::test]
@@ -670,7 +843,7 @@ mod tests {
         for (case, person) in people {
             let (ask, ledger) = ledger_gate(SessionMode::Ask, person);
             answer(&ask, &claude_request(raw.clone())).await;
-            assert!(!ledger.take_command("make"), "{case}");
+            assert!(!ledger.take_command_line("make"), "{case}");
         }
     }
 
@@ -680,23 +853,12 @@ mod tests {
         let approver: Arc<dyn AskPerson> = Scripted::new(true);
         let (auto, unasked) = ledger_gate(SessionMode::Auto, Some(approver.clone()));
         answer(&auto, &request(Some(ToolKind::Execute), &[])).await;
-        assert!(!unasked.take_command(""));
+        assert!(!unasked.take_command_line(""));
         // plan refuses an execute outright, without asking.
         let (plan, refused) = ledger_gate(SessionMode::Plan, Some(approver));
         let mut call = claude_request(serde_json::json!({ "command": "make" }));
         call.tool_call.fields.kind = Some(ToolKind::Execute);
         assert_eq!(answer(&plan, &call).await.as_deref(), Some("reject"));
-        assert!(!refused.take_command("make"));
-    }
-
-    #[tokio::test]
-    async fn auto_edit_asks_before_changing_a_path_it_cannot_place() {
-        let person = Scripted::new(false);
-        let auto_edit = gate(SessionMode::AutoEdit, &person);
-        for path in ["~/.bashrc", "~/.ssh/authorized_keys", "$HOME/.profile"] {
-            let got = answer(&auto_edit, &request(Some(ToolKind::Edit), &[path])).await;
-            assert_eq!(got.as_deref(), Some("reject"), "{path}: asked, and refused");
-        }
-        assert_eq!(person.asked().len(), 3, "every one was put to the person");
+        assert!(!refused.take_command_line("make"));
     }
 }

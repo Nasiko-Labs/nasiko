@@ -17,10 +17,10 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::chain::{self, ChainDecision, DecisionProvenance};
 use crate::store::{HitlError, HitlRequestRow};
 use crate::types::{
-    AUTH_OUTCOME_CONFIRMED, DECISION_APPROVE, HitlRequest, HitlStatus, ResumeStatus,
+    AUTH_OUTCOME_CONFIRMED, DECISION_APPROVE, GRANT_SCOPE_ONCE, HitlRequest, HitlStatus,
+    ResumeStatus,
 };
 
 type Result<T> = std::result::Result<T, HitlError>;
@@ -234,6 +234,46 @@ pub async fn create_pending_tool_approval_with_ttl(
     upserted.into_request_observing_pause()
 }
 
+/// Record that `approved_by` already approved one call of a tool, as a resolved, unconsumed
+/// `tool_approval` that the MCP gateway's next call of that tool in `req.context_id` claims
+/// ([`claim_resolved_tool_approval`]) instead of asking again. Used when a person approved the call
+/// before it reached the gateway (a harness agent's permission request, held to a session mode),
+/// so they are asked once. Nothing is waiting on a resume, so the dispatcher is told to skip it.
+/// Returns the row's id, so the caller can retire it if the call never comes.
+pub async fn grant_tool_approval_once(
+    db: &PgPool,
+    req: NewToolApproval,
+    approved_by: Uuid,
+    ttl_days: i64,
+) -> Result<Uuid> {
+    let expires_at = Utc::now() + Duration::days(ttl_days);
+    let response = serde_json::json!({ "decision": DECISION_APPROVE, "scope": GRANT_SCOPE_ONCE });
+    let id = sqlx::query_scalar(
+        r#"
+        INSERT INTO hitl_requests
+            (kind, origin, agent_id, owner_user_id, connector_id, tool_name, context_id, question,
+             expires_at, status, human_response, resolved_by, resolved_at, resume_status)
+        VALUES
+            ('tool_approval', 'mcp_tool', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11)
+        RETURNING id
+        "#,
+    )
+    .bind(req.agent_id)
+    .bind(req.owner_user_id)
+    .bind(req.connector_id)
+    .bind(&req.tool_name)
+    .bind(&req.context_id)
+    .bind(req.question)
+    .bind(expires_at)
+    .bind(HitlStatus::Resolved.as_str())
+    .bind(response)
+    .bind(approved_by)
+    .bind(ResumeStatus::Skipped.as_str())
+    .fetch_one(db)
+    .await?;
+    Ok(id)
+}
+
 /// Look up a request by id — read-only, used by the tests below and by
 /// whichever future caller (a resolve endpoint, the dispatcher) needs to
 /// re-fetch a row it already knows the id of.
@@ -369,10 +409,6 @@ pub async fn resolve(
     resolved_by: Uuid,
     human_response: Value,
 ) -> Result<Option<HitlRequest>> {
-    // Every caller of this function is the platform acting on a person's decision made
-    // elsewhere (a mirrored twin row, a bulk re-auth), so its chain row is `System`; the
-    // person's own decision has its own row on the row they actually decided.
-    let mut tx = db.begin().await?;
     let row = sqlx::query_as::<_, HitlRequestRow>(
         r#"
         UPDATE hitl_requests
@@ -385,24 +421,9 @@ pub async fn resolve(
     .bind(decision.target_status().as_str())
     .bind(human_response)
     .bind(resolved_by)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(db)
     .await?;
-    let Some(row) = row else {
-        tx.rollback().await?;
-        return Ok(None);
-    };
-    let row = HitlRequest::try_from(row)?;
-    let kind = ChainDecision::for_resolve(row.kind, decision.target_status());
-    chain::append(
-        &mut tx,
-        &row,
-        kind,
-        resolved_by,
-        &DecisionProvenance::system(),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Some(row))
+    row.map(HitlRequest::try_from).transpose()
 }
 
 /// Auto-resolve every pending `auth_required`/`mcp_tool` row for this
@@ -433,7 +454,6 @@ pub async fn resolve_pending_auth_required_for_connector(
 ) -> Result<Vec<HitlRequest>> {
     let human_response =
         serde_json::json!({"decision": DECISION_APPROVE, "auth_outcome": AUTH_OUTCOME_CONFIRMED});
-    let mut tx = db.begin().await?;
     let rows = sqlx::query_as::<_, HitlRequestRow>(
         r#"
         UPDATE hitl_requests
@@ -446,23 +466,12 @@ pub async fn resolve_pending_auth_required_for_connector(
     .bind(owner_user_id)
     .bind(connector_id)
     .bind(human_response)
-    .fetch_all(&mut *tx)
+    .fetch_all(db)
     .await?;
     let resolved: Vec<HitlRequest> = rows
         .into_iter()
         .map(HitlRequest::try_from)
         .collect::<Result<_>>()?;
-    for row in &resolved {
-        chain::append(
-            &mut tx,
-            row,
-            ChainDecision::Auth,
-            owner_user_id,
-            &DecisionProvenance::system(),
-        )
-        .await?;
-    }
-    tx.commit().await?;
     for row in &resolved {
         if let Err(e) =
             resolve_linked_direct_chat_mirror(db, row.id, owner_user_id, row.agent_id).await

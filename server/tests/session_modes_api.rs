@@ -167,20 +167,17 @@ async fn code_of(resp: reqwest::Response) -> String {
 
 #[tokio::test]
 #[serial]
-async fn a_session_that_never_picked_reports_the_legacy_mode_with_auto_off_for_picks() {
+async fn a_session_that_never_picked_runs_in_ask_and_auto_is_off_for_picks() {
     let (server, admin) = server_with_admin().await;
     let sid = create_session(&server, &admin, "claude-code").await;
 
     let modes = get_modes(&server, &admin, &sid).await;
     assert!(modes["desired"].is_null());
-    assert_eq!(
-        modes["managed"], false,
-        "no pick and no cap: the legacy path, untouched"
+    assert!(
+        modes.get("managed").is_none(),
+        "every session is held to a mode"
     );
-    assert_eq!(
-        modes["effective"], "auto",
-        "a harness with HITL off already runs unasked"
-    );
+    assert_eq!(modes["effective"], "ask", "no pick: ask");
     assert_eq!(
         modes["ceiling"], "auto_edit",
         "auto is off until an administrator allows it"
@@ -232,7 +229,6 @@ async fn picking_a_mode_applies_at_the_next_turn_and_leaves_the_lease_alone() {
 
     let modes = get_modes(&server, &admin, &sid).await;
     assert_eq!(modes["desired"], "ask");
-    assert_eq!(modes["managed"], true);
     assert_eq!(modes["effective"], "ask");
 
     let session: Value = common::as_superuser(
@@ -287,15 +283,31 @@ async fn a_mode_above_the_agents_cap_is_refused_and_shown_as_disabled() {
 
 #[tokio::test]
 #[serial]
-async fn a_cap_below_the_legacy_level_holds_a_session_that_never_picked() {
+async fn a_cap_below_the_default_holds_a_session_that_never_picked() {
     let (server, admin) = server_with_admin().await;
     set_cap(&server, &admin, "claude-code", "plan").await;
     let sid = create_session(&server, &admin, "claude-code").await;
 
     let modes = get_modes(&server, &admin, &sid).await;
     assert!(modes["desired"].is_null());
-    assert_eq!(modes["managed"], true, "the cap makes the session managed");
     assert_eq!(modes["effective"], "plan");
+    server.cleanup().await;
+}
+
+/// An administrator allowing `auto` lets a user pick it; a session that picked nothing still runs
+/// below it.
+#[tokio::test]
+#[serial]
+async fn allowing_auto_does_not_put_a_session_that_never_picked_into_it() {
+    let (server, admin) = server_with_admin().await;
+    set_cap(&server, &admin, "claude-code", "auto").await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    assert_eq!(modes["ceiling"], "auto");
+    assert_eq!(modes["effective"], "ask");
+    assert_eq!(put_mode(&server, &admin, &sid, "auto").await.status(), 200);
+    assert_eq!(get_modes(&server, &admin, &sid).await["effective"], "auto");
     server.cleanup().await;
 }
 
@@ -701,11 +713,11 @@ async fn a_session_opened_in_a_mode_starts_its_sandbox_set_up_for_it() {
     );
     let modes = get_modes(&server, &admin, &sid).await;
     assert_eq!(modes["effective"], "plan");
-    assert_eq!(modes["managed"], true);
 
-    // Opened without a mode, a session on an agent that does not ask stays as it always was.
+    // Opened without a mode, a session runs in ask, so its sandbox is
+    // set up with the agent forced to ask too.
     let plain = create_session(&server, &admin, "opencode").await;
-    assert_eq!(after_the_start(&server, &plain).await, (None, false));
+    assert_eq!(after_the_start(&server, &plain).await, (None, true));
     server.cleanup().await;
 }
 

@@ -139,12 +139,6 @@ pub enum CodingTurnError {
     /// answered as `503` with the message, never as an internal error.
     #[error("{0}")]
     NotConfigured(String),
-    /// The session's mode cannot be enforced on its agent right now (the agent could not be put in
-    /// its mapped mode, or is known to sit in a looser one), so the turn does not run ungated.
-    /// The message names the mode and the reason and is safe to show the caller, so it is answered
-    /// as `503` with the message, like [`NotConfigured`](Self::NotConfigured).
-    #[error("{0}")]
-    ModeNotEnforceable(String),
     #[error(transparent)]
     Runtime(#[from] nasiko_runtime::RuntimeError),
     #[error(transparent)]
@@ -961,6 +955,7 @@ fn policy_input(req: &CodingTurnRequest, questions: TurnQuestions) -> HitlPolicy
         questions,
         // The exec path has no session modes: it keeps its HITL-or-approve-all rule.
         mode: None,
+        mcp: None,
     }
 }
 
@@ -979,6 +974,9 @@ pub(crate) struct HitlPolicyInput<'a> {
     /// The session mode to hold the agent to. `None` keeps the legacy rule (HITL, else approve all)
     /// exactly as it was, so a session that never picked a mode changes nothing.
     pub mode: Option<GateSpec>,
+    /// Classes the MCP gateway's tools for the gate, and hands a person's approval of one on to
+    /// the gateway; `None` leaves every MCP call an unknown tool.
+    pub mcp: Option<Arc<dyn super::modes::mcp_call::McpTools>>,
 }
 
 /// How a turn answers the agent's permission requests, over plain values so the exec path
@@ -1031,6 +1029,9 @@ fn gated_policy(
     notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
 ) -> PermissionPolicy {
     let mut gate = ModeGate::from_spec(spec).with_notices(notice_tx.clone());
+    if let Some(mcp) = input.mcp.clone() {
+        gate = gate.with_mcp(mcp);
+    }
     match (input.agent_id, input.user_id) {
         (Some(agent_id), Some(user_id)) => {
             let person = hitl_delegate(state, input, agent_id, user_id, notice_tx);

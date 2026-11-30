@@ -29,7 +29,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::inspect::confine;
+use crate::inspect::confine_any;
 use crate::reaper::OwnChild;
 use crate::server::{Relay, authorized};
 
@@ -73,7 +73,7 @@ async fn write_file(
     if req.content.len() > WRITE_CAP {
         return (StatusCode::PAYLOAD_TOO_LARGE, "file is too large").into_response();
     }
-    let Some(path) = confine(relay.handshake().mount(), &req.path) else {
+    let Some(path) = confine_any(&relay.handshake().roots(), &req.path) else {
         return (StatusCode::BAD_REQUEST, "path is outside the workspace").into_response();
     };
     match write(&path, &req.content).await {
@@ -122,7 +122,7 @@ async fn create(
     }
     let mount = relay.handshake().mount().to_path_buf();
     let cwd = match req.cwd.as_deref() {
-        Some(cwd) => match confine(&mount, cwd) {
+        Some(cwd) => match confine_any(&relay.handshake().roots(), cwd) {
             Some(cwd) => cwd,
             None => {
                 return (StatusCode::BAD_REQUEST, "cwd is outside the workspace").into_response();

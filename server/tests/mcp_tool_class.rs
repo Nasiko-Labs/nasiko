@@ -293,15 +293,12 @@ async fn the_gateway_holds_a_session_to_the_mode_its_turn_recorded() {
     let record = |mode: Option<&'static str>| {
         let db = server.db.clone();
         async move {
-            sqlx::query(
-                "UPDATE chat_sessions SET turn_mode = $2, turn_mode_at = now() \
-                 WHERE session_id = $1",
-            )
-            .bind("ses-turn")
-            .bind(mode)
-            .execute(&db)
-            .await
-            .unwrap();
+            sqlx::query("UPDATE chat_sessions SET turn_mode = $2 WHERE session_id = $1")
+                .bind("ses-turn")
+                .bind(mode)
+                .execute(&db)
+                .await
+                .unwrap();
         }
     };
 
@@ -323,11 +320,12 @@ async fn the_gateway_holds_a_session_to_the_mode_its_turn_recorded() {
         list_as_session(&server, admin, agent, "ses-turn").await,
         200
     );
-    // A turn recorded that it holds the session to no mode: the same.
+    // No mode on record again: it is never read as "unheld"; the mode is worked out again, which
+    // here cannot be done, so refused.
     record(None).await;
     assert_eq!(
         list_as_session(&server, admin, agent, "ses-turn").await,
-        200
+        403
     );
     server.cleanup().await;
 }

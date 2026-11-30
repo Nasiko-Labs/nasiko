@@ -495,6 +495,51 @@ async fn claim_resolved_tool_approval_claims_an_approved_once_row() {
     );
 }
 
+/// An approval a person already gave (in a harness agent's own permission request) is one the
+/// gateway's next call of that tool in that context claims, once, without asking again; nothing
+/// is waiting on a resume, so the dispatcher never picks it up.
+#[tokio::test]
+async fn a_granted_approval_is_claimed_once_by_the_gateway_and_never_resumed() {
+    let db = TestDb::new("hitl_test").await;
+    let connector_id = Uuid::new_v4();
+    let id = repo::grant_tool_approval_once(
+        &db.pool,
+        db.new_tool_approval(connector_id, "delete_row", "ses-1"),
+        db.owner_user_id,
+        7,
+    )
+    .await
+    .expect("grant");
+
+    assert!(
+        repo::claim_for_resume(&db.pool)
+            .await
+            .expect("claim for resume")
+            .is_none(),
+        "nothing to resume"
+    );
+    let claim = || {
+        repo::claim_resolved_tool_approval(
+            &db.pool,
+            db.owner_user_id,
+            db.agent_id,
+            connector_id,
+            "delete_row",
+            "ses-1",
+        )
+    };
+    let claimed = claim()
+        .await
+        .expect("claim must not error")
+        .expect("the granted approval is claimable");
+    assert_eq!(claimed.id, id);
+    assert_eq!(
+        claimed.human_response.unwrap()["decision"],
+        serde_json::json!("approve")
+    );
+    assert!(claim().await.expect("second claim").is_none(), "used once");
+}
+
 #[tokio::test]
 async fn claim_resolved_tool_approval_is_single_use() {
     let db = TestDb::new("hitl_test").await;

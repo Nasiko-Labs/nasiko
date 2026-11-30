@@ -20,6 +20,10 @@ use crate::workspace::{CloneSpec, DEFAULT_TIMEOUT};
 /// The key (process env in env mode, configure `env` in handshake mode) naming the harness command.
 pub const HARNESS_CMD: &str = "HARNESS_CMD";
 
+/// The env key naming the session's scratch folder (`<scratch>/<sandbox key>`), which the server
+/// sets on every harness session (`sessions::scratch` in the server) and the agent may write in.
+pub const SESSION_SCRATCH: &str = "HARNESS_SESSION_SCRATCH";
+
 /// What to say when no command can be found anywhere.
 pub const NO_COMMAND_MESSAGE: &str =
     "no harness command: pass `-- <cmd> [args...]` or set HARNESS_CMD";
@@ -260,6 +264,30 @@ impl Handshake {
     /// The directory the session works in; reported so the server can use it as the ACP cwd.
     pub(crate) fn mount(&self) -> &std::path::Path {
         &self.mount
+    }
+
+    /// The session's scratch folder, where its package caches and build output go: the
+    /// configuration's [`SESSION_SCRATCH`], else the shim's own (env mode). `None` when the
+    /// session has none, or names a relative path.
+    pub(crate) fn scratch(&self) -> Option<PathBuf> {
+        let configured = self
+            .lock()
+            .config
+            .as_ref()
+            .and_then(|c| c.env.get(SESSION_SCRATCH).cloned());
+        configured
+            .or_else(|| std::env::var(SESSION_SCRATCH).ok())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    }
+
+    /// Where the agent's file and command requests may reach: the workspace first (a relative
+    /// path is the workspace's), then the scratch folder. The server's permission gate counts both
+    /// as the session's own (`sessions::turn::session_roots`), so the two never disagree.
+    pub(crate) fn roots(&self) -> Vec<PathBuf> {
+        std::iter::once(self.mount.clone())
+            .chain(self.scratch())
+            .collect()
     }
 
     /// The child's `HOME`: the configuration's, else the shim's own, else `home` under the

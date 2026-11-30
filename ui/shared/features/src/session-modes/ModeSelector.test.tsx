@@ -29,12 +29,12 @@ const row = (value: string) => screen.findByTestId(`mode-row-${value}`)
 describe('the trigger', () => {
   it('names the mode in force, and says default until one is picked', () => {
     setup(freshModes)
-    const trigger = screen.getByRole('button', { name: 'Session mode: Auto (default)' })
-    expect(trigger).toHaveTextContent('Auto (default)')
+    const trigger = screen.getByRole('button', { name: 'Session mode: Ask (default)' })
+    expect(trigger).toHaveTextContent('Ask (default)')
   })
 
   it('names the mode that was picked', () => {
-    setup(modesView({ desired: 'ask', effective: 'ask', managed: true }))
+    setup(modesView({ desired: 'ask', effective: 'ask' }))
     expect(screen.getByRole('button', { name: 'Session mode: Ask' })).toBeInTheDocument()
   })
 
@@ -43,7 +43,6 @@ describe('the trigger', () => {
       modesView({
         desired: 'agent:plan',
         effective: 'plan',
-        managed: true,
         agent_modes: agentModes,
       }),
     )
@@ -69,11 +68,11 @@ describe('the four modes', () => {
     ])
     expect(rows.map((r) => r.getAttribute('aria-checked'))).toEqual([
       'false',
-      'false',
-      'false',
       'true',
+      'false',
+      'false',
     ])
-    expect(within(rows[3]!).getByText(copy.defaultTag)).toBeInTheDocument()
+    expect(within(rows[1]!).getByText(copy.defaultTag)).toBeInTheDocument()
     expect(within(rows[0]!).queryByText(copy.defaultTag)).toBeNull()
   })
 
@@ -85,7 +84,7 @@ describe('the four modes', () => {
   })
 
   it('drop the default tag once a mode is picked', async () => {
-    const { open } = setup(modesView({ desired: 'auto', effective: 'auto', managed: true }))
+    const { open } = setup(modesView({ desired: 'auto', effective: 'auto' }))
     await open()
     await screen.findAllByRole('menuitemradio')
     expect(screen.queryByText(copy.defaultTag)).toBeNull()
@@ -130,7 +129,6 @@ describe("above the agent's ceiling", () => {
   const capped = modesView({
     desired: null,
     effective: 'ask',
-    managed: true,
     ceiling: 'ask',
     canonical: cappedAt('ask'),
   })
@@ -201,7 +199,6 @@ describe("the agent's own modes", () => {
       modesView({
         desired: 'agent:plan',
         effective: 'plan',
-        managed: true,
         agent_modes: agentModes,
       }),
     )

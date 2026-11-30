@@ -48,10 +48,10 @@ interface MockSession {
   currentAgentModeId: string | null
 }
 
-/** `harness_catalog.mode_map` as migration 0112 seeds it: a canonical mode to the agent's own id, or null for none. */
+/** `harness_catalog.mode_map` as migration 0120 seeds it: a canonical mode to the agent's own id, or null for none. */
 const MODE_MAPS: Record<Harness, Record<SessionMode, string | null>> = {
-  'claude-code': { plan: 'plan', ask: 'default', auto_edit: 'default', auto: 'bypassPermissions' },
-  opencode: { plan: 'plan', ask: 'build', auto_edit: 'build', auto: 'build' },
+  'claude-code': { plan: 'plan', ask: 'default', auto_edit: 'acceptEdits', auto: 'bypassPermissions' },
+  opencode: { plan: 'plan', ask: 'build', auto_edit: 'auto-edit', auto: 'build' },
   codex: { plan: null, ask: null, auto_edit: null, auto: null },
 }
 
@@ -69,6 +69,11 @@ const CLAUDE_MODES: AdvertisedMode[] = [
 const OPENCODE_MODES: AdvertisedMode[] = [
   { id: 'build', name: 'build', description: 'The default agent, with every tool' },
   { id: 'plan', name: 'plan', description: 'A read-only agent for planning' },
+  {
+    id: 'auto-edit',
+    name: 'auto-edit',
+    description: 'Edits the workspace without asking; commands still ask',
+  },
 ]
 const CODEX_MODES: AdvertisedMode[] = [
   { id: 'read-only', name: 'Read Only', description: 'Reads files; asks before anything else' },
@@ -132,9 +137,15 @@ export const sessionModesMockState = () => sessions
 
 const rank = (mode: SessionMode) => SESSION_MODES.indexOf(mode)
 const min = (a: SessionMode, b: SessionMode) => (rank(a) <= rank(b) ? a : b)
-const ceilingOf = (s: MockSession): SessionMode => s.cap ?? 'auto'
-/** The level a session has before it picks anything: what `hitl_enabled` made of it before modes existed. */
+/** What the agent's own HITL flag amounts to (`modes::legacy_level`). */
 const legacyLevel = (s: MockSession): SessionMode => (s.hitl ? 'ask' : 'auto')
+/** `DEFAULT_PICK_CEILING`: everything but `auto`, which an administrator has to allow and a user has to pick. */
+const DEFAULT_PICK_CEILING: SessionMode = 'auto_edit'
+/** `ModeContext::ceiling`: the administrator's cap, else the default ceiling held to the HITL level. */
+const ceilingOf = (s: MockSession): SessionMode =>
+  s.cap ?? min(DEFAULT_PICK_CEILING, legacyLevel(s))
+/** `DEFAULT_MODE`: what a session that never picked runs in. */
+const DEFAULT_MODE: SessionMode = 'ask'
 
 /** Every canonical mode maps to a real agent id, so the agent can always be put back where a mode wants it. */
 const resetsNatively = (s: MockSession) =>
@@ -156,7 +167,7 @@ function parseSelection(raw: string): Selection | null {
   return null
 }
 
-/** `modes::resolve`: the pick (or the legacy level) held under the ceiling. */
+/** `modes::resolve`: the pick held under the ceiling, or with none the default mode. */
 function resolve(s: MockSession) {
   const warnings: string[] = []
   let requested: Selection | null = null
@@ -169,23 +180,18 @@ function resolve(s: MockSession) {
   }
   const ceiling = ceilingOf(s)
   const base: SessionMode = !requested
-    ? legacyLevel(s)
+    ? DEFAULT_MODE
     : requested.kind === 'canonical'
       ? requested.mode
       : countsAs(s, requested.id)
   const effective = min(base, ceiling)
   if (effective !== base)
     warnings.push(`this agent allows at most ${ceiling}, so ${base} runs as ${effective}`)
-  return {
-    effective,
-    ceiling,
-    managed: requested !== null || rank(ceiling) < rank(legacyLevel(s)),
-    warnings,
-  }
+  return { effective, ceiling, warnings }
 }
 
 function viewOf(s: MockSession): SessionModes {
-  const { effective, ceiling, managed, warnings } = resolve(s)
+  const { effective, ceiling, warnings } = resolve(s)
   const canonical: CanonicalChoice[] = SESSION_MODES.map((mode) =>
     rank(mode) <= rank(ceiling)
       ? { mode, enabled: true }
@@ -210,7 +216,6 @@ function viewOf(s: MockSession): SessionModes {
   return {
     desired: s.desired,
     effective,
-    managed,
     ceiling,
     canonical,
     agent_modes: agentModes,

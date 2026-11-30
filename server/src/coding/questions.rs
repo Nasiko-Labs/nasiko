@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
-use nasiko_hitl::{HitlOrigin, HitlStatus};
+use nasiko_hitl::{HitlKind, HitlOrigin, HitlStatus};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -38,9 +38,11 @@ impl TurnQuestions {
             .clone()
     }
 
-    /// Close every question this turn asked that is still open, as `expired`. One statement, and
-    /// a no-op once done: an answered, rejected, cancelled or already expired question is left
-    /// as it is. Returns how many it closed.
+    /// Close every question this turn asked that is still open, as `expired`, and retire every
+    /// MCP tool approval it handed the gateway that the gateway has not used: a person approved
+    /// one call in this turn, and a call in a later turn must ask again. A no-op once done: an
+    /// answered, rejected, cancelled or already expired question, or a used approval, is left as
+    /// it is. Returns how many questions it closed.
     pub async fn close_open(&self, db: &PgPool) -> sqlx::Result<u64> {
         let asked = self.asked();
         if asked.is_empty() {
@@ -53,6 +55,15 @@ impl TurnQuestions {
                 .bind(HitlStatus::Pending.as_str())
                 .execute(db)
                 .await?;
+        sqlx::query(
+            "UPDATE hitl_requests SET consumed_at = now() \
+             WHERE id = ANY($1) AND kind = $2 AND origin = $3 AND consumed_at IS NULL",
+        )
+        .bind(&asked)
+        .bind(HitlKind::ToolApproval.as_str())
+        .bind(HitlOrigin::McpTool.as_str())
+        .execute(db)
+        .await?;
         Ok(done.rows_affected())
     }
 }

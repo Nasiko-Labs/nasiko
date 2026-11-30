@@ -6,9 +6,10 @@
 //! when the agent sent no diff of its own (TECH-2026-019 §7, §8). Neither writes anything: git
 //! runs without optional locks, so it never takes the index lock from the harness.
 //!
-//! Every path is confined to the workspace: an absolute path must lie under it, `..` is refused,
+//! Every path is confined to the workspace, or to the session's scratch folder for an absolute
+//! path under it ([`confine_any`]): an absolute path must lie under one of them, `..` is refused,
 //! and a symlink that leads out of it is refused, including one a not-yet-existing path would be
-//! created through.
+//! created through. Git's diff stays within the workspace.
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -68,7 +69,7 @@ async fn read_file(
     if !authorized(&relay, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(path) = confine(relay.handshake().mount(), &req.path) else {
+    let Some(path) = confine_any(&relay.handshake().roots(), &req.path) else {
         return (StatusCode::BAD_REQUEST, "path is outside the workspace").into_response();
     };
     match read_text(&path).await {
@@ -233,6 +234,20 @@ async fn git(dir: &Path, args: &[&str]) -> Option<GitOutput> {
     tokio::time::timeout(GIT_TIMEOUT, run).await.ok().flatten()
 }
 
+/// `path` inside one of `roots`, or `None` when it would leave them all. A relative path is the
+/// first root's (the workspace); an absolute one may lie under any of them (the session's scratch
+/// folder, say). Each root is checked as [`confine`] checks the workspace.
+pub(crate) fn confine_any(roots: &[PathBuf], path: &str) -> Option<PathBuf> {
+    let (workspace, others) = roots.split_first()?;
+    if let Some(inside) = confine(workspace, path) {
+        return Some(inside);
+    }
+    if !Path::new(path).is_absolute() {
+        return None;
+    }
+    others.iter().find_map(|root| confine(root, path))
+}
+
 /// `path` inside the workspace `mount`, or `None` when it would leave it.
 pub(crate) fn confine(mount: &Path, path: &str) -> Option<PathBuf> {
     let given = Path::new(path);
@@ -357,6 +372,39 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn an_absolute_path_in_the_scratch_folder_is_allowed_and_a_relative_one_is_the_workspaces() {
+        let base = std::env::temp_dir().join(format!("confine-any-{}", std::process::id()));
+        let mount = base.join("workspace");
+        let scratch = base.join("scratch");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let mount = mount.canonicalize().unwrap();
+        let scratch = scratch.canonicalize().unwrap();
+        let roots = [mount.clone(), scratch.clone()];
+
+        let in_scratch = scratch.join("cargo-target/debug/build.log");
+        assert_eq!(
+            confine_any(&roots, in_scratch.to_str().unwrap()),
+            Some(in_scratch.clone())
+        );
+        // A relative path is the workspace's, never the scratch folder's.
+        assert_eq!(
+            confine_any(&roots, "cargo-target/x"),
+            Some(mount.join("cargo-target/x"))
+        );
+        // Outside both, or climbing out of the scratch folder: refused.
+        assert_eq!(confine_any(&roots, "/etc/passwd"), None);
+        let climb = format!("{}/../etc", scratch.display());
+        assert_eq!(confine_any(&roots, &climb), None);
+        // With no scratch folder, only the workspace counts.
+        assert_eq!(
+            confine_any(std::slice::from_ref(&mount), in_scratch.to_str().unwrap()),
+            None
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn a_new_file_through_a_symlink_inside_the_workspace_is_allowed() {
         let dir = tempfile::tempdir().unwrap();

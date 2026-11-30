@@ -267,12 +267,12 @@ mod tests {
 
     fn claude() -> ModeMap {
         map(json!({
-            "plan": "plan", "ask": "default", "auto_edit": "default", "auto": "bypassPermissions"
+            "plan": "plan", "ask": "default", "auto_edit": "acceptEdits", "auto": "bypassPermissions"
         }))
     }
 
     fn opencode() -> ModeMap {
-        map(json!({ "plan": "plan", "ask": "build", "auto_edit": "build", "auto": "build" }))
+        map(json!({ "plan": "plan", "ask": "build", "auto_edit": "auto-edit", "auto": "build" }))
     }
 
     fn codex() -> ModeMap {
@@ -343,7 +343,7 @@ mod tests {
         // looser, and says what it used instead.
         let advertised = ids(&["default", "acceptEdits", "plan", "dontAsk"]);
         let resolved = resolve(SessionMode::Auto, &claude(), &advertised);
-        assert_eq!(resolved.native, switch("default"));
+        assert_eq!(resolved.native, switch("acceptEdits"));
         let warning = resolved.warning.expect("a fallback warns");
         assert!(
             warning.contains("auto") && warning.contains("auto_edit"),
@@ -378,18 +378,29 @@ mod tests {
     }
 
     #[test]
-    fn opencode_maps_three_modes_onto_build() {
-        let advertised = ids(&["build", "plan"]);
-        for mode in [SessionMode::Ask, SessionMode::AutoEdit, SessionMode::Auto] {
+    fn opencode_maps_ask_and_auto_onto_build_and_auto_edit_onto_its_own_agent() {
+        let advertised = ids(&["build", "plan", "auto-edit"]);
+        for mode in [SessionMode::Ask, SessionMode::Auto] {
             assert_eq!(
                 resolve(mode, &opencode(), &advertised).native,
                 switch("build")
             );
         }
+        let auto_edit = resolve(SessionMode::AutoEdit, &opencode(), &advertised);
+        assert_eq!(auto_edit.native, switch("auto-edit"));
+        assert_eq!(auto_edit.warning, None);
         assert_eq!(
             resolve(SessionMode::Plan, &opencode(), &advertised).native,
             switch("plan")
         );
+    }
+
+    #[test]
+    fn opencode_without_the_auto_edit_agent_falls_back_to_build_and_says_so() {
+        // A sandbox started before the posture defined `auto-edit` does not advertise it.
+        let resolved = resolve(SessionMode::AutoEdit, &opencode(), &ids(&["build", "plan"]));
+        assert_eq!(resolved.native, switch("build"));
+        assert!(resolved.warning.is_some());
     }
 
     #[test]
@@ -426,9 +437,10 @@ mod tests {
     fn an_id_shared_by_several_modes_counts_as_the_loosest() {
         assert_eq!(opencode().known_mode_of("build"), Some(SessionMode::Auto));
         assert_eq!(
-            claude().known_mode_of("default"),
+            opencode().known_mode_of("auto-edit"),
             Some(SessionMode::AutoEdit)
         );
+        assert_eq!(claude().known_mode_of("default"), Some(SessionMode::Ask));
         assert_eq!(claude().known_mode_of("plan"), Some(SessionMode::Plan));
     }
 
@@ -444,6 +456,7 @@ mod tests {
     fn the_gate_holds_a_shared_id_to_its_strictest_mode() {
         assert_eq!(claude().gate_mode_of("default"), SessionMode::Ask);
         assert_eq!(opencode().gate_mode_of("build"), SessionMode::Ask);
+        assert_eq!(opencode().gate_mode_of("auto-edit"), SessionMode::AutoEdit);
         assert_eq!(claude().gate_mode_of("plan"), SessionMode::Plan);
         assert_eq!(
             claude().gate_mode_of("bypassPermissions"),

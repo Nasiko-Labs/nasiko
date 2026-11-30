@@ -15,7 +15,7 @@ pub enum ModeActor {
     User,
     /// The agent changed its own mode mid-turn.
     Agent,
-    /// Nasiko chose it: the legacy level, or an administrator's ceiling.
+    /// Nasiko chose it: the `ask` default, or an administrator's ceiling.
     Nasiko,
 }
 

@@ -5,14 +5,18 @@
 //! without a database. Where a stored value cannot be read, the reading is the stricter one: a
 //! mode that cannot be trusted must not widen what an agent may do.
 //!
-//! A session that never picked a mode keeps today's behaviour exactly (the agent's `hitl_enabled`
-//! flag decides), unless an administrator's cap is below what that behaviour amounts to.
+//! `auto` is off by default (TECH-2026-019 §3), and an agent runs unrestricted only in a session
+//! picked into `auto`:
+//! - a pick is held to the agent's ceiling: an administrator's cap, or with none
+//!   [`DEFAULT_PICK_CEILING`] and what the agent's own configuration already allows
+//!   ([`legacy_level`]), whichever is lower. A harness agent is its user's own, and so is its HITL
+//!   flag, so the flag alone cannot keep `auto` off; only a superuser's cap can let it in. An agent
+//!   that makes a person approve every tool call stays at `ask` until an administrator raises its
+//!   cap;
+//! - a session that never picked a mode (every session opened from the web chat or over A2A, which
+//!   carry none) runs in [`DEFAULT_MODE`], `ask`, held under the ceiling like a pick.
 //!
-//! `auto` is off by default (TECH-2026-019 §3): with no administrator cap, a pick is held to
-//! [`DEFAULT_PICK_CEILING`] and to what the agent's own configuration already allows
-//! ([`legacy_level`]), whichever is lower. A harness agent is its user's own, and so is its HITL
-//! flag, so the flag alone cannot keep `auto` off; only a superuser's cap can let it in. An agent
-//! that makes a person approve every tool call stays at `ask` until an administrator raises its cap.
+//! Every harness session is therefore held to a mode, and Nasiko's gate runs for every turn.
 
 use nasiko_types::session_mode::{ModeSelection, SessionMode, ceiling_for};
 use serde::{Deserialize, Serialize};
@@ -22,8 +26,8 @@ use crate::coding::proxy::{CodingAgentKind, HarnessTarget};
 
 use super::catalog::Harness;
 
-/// The mode a session that never picked one amounts to: with HITL on every request goes to a
-/// person (`ask`); with it off every request is approved (`auto`).
+/// The mode the agent's own HITL flag amounts to: with it on every request goes to a person
+/// (`ask`); with it off nothing does (`auto`). What the agent's owner allows it, before any cap.
 pub fn legacy_level(hitl_enabled: bool) -> SessionMode {
     if hitl_enabled {
         SessionMode::Ask
@@ -82,31 +86,24 @@ impl ModeContext {
             DEFAULT_PICK_CEILING.min(legacy_level(self.hitl_enabled)),
         )
     }
-
-    /// What a session that never picked a mode is held to: only an administrator's cap. The default
-    /// pick ceiling is about what may be picked, and must not change a session that picked nothing.
-    fn unpicked_ceiling(&self) -> SessionMode {
-        ceiling_for(self.max_session_mode, legacy_level(self.hitl_enabled))
-    }
 }
 
 /// The highest mode a session may be picked into on an agent with no administrator cap: everything
 /// but `auto`, which an administrator has to allow (TECH-2026-019 §3).
 pub const DEFAULT_PICK_CEILING: SessionMode = SessionMode::AutoEdit;
 
+/// The mode a session that never picked one runs in.
+pub const DEFAULT_MODE: SessionMode = SessionMode::Ask;
+
 /// What a session's mode comes to for one turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMode {
     /// What the user picked, when they did.
     pub requested: Option<ModeSelection>,
-    /// The mode Nasiko enforces: the pick (or the legacy level) held under the ceiling.
+    /// The mode Nasiko enforces: the pick, or [`DEFAULT_MODE`], held under the ceiling.
     pub effective: SessionMode,
     /// The highest mode the agent allows.
     pub ceiling: SessionMode,
-    /// Whether Nasiko's gate runs for this session. False only for a session that never picked a
-    /// mode and whose ceiling does not reach below its legacy level: that session behaves exactly
-    /// as it did before modes existed.
-    pub managed: bool,
     /// Things worth telling the user: a pick held down by the ceiling, an unreadable stored mode.
     pub warnings: Vec<String>,
 }
@@ -117,21 +114,19 @@ pub fn resolve(stored_pick: Option<&str>, context: &ModeContext) -> ResolvedMode
     let ceiling = context.ceiling();
     let requested = read_pick(stored_pick, &mut warnings)
         .map(|pick| hold_agent_pick(pick, context, ceiling, &mut warnings));
-    let legacy = legacy_level(context.hitl_enabled);
-    let (base, held_to) = match &requested {
-        Some(ModeSelection::Canonical(mode)) => (*mode, ceiling),
+    let base = match &requested {
+        Some(ModeSelection::Canonical(mode)) => *mode,
         // The gate holds an agent mode to the strictest reading of it, never the loosest.
-        Some(ModeSelection::Agent(id)) => (context.map.gate_mode_of(id), ceiling),
-        None => (legacy, context.unpicked_ceiling()),
+        Some(ModeSelection::Agent(id)) => context.map.gate_mode_of(id),
+        None => DEFAULT_MODE,
     };
-    let effective = base.min(held_to);
+    let effective = base.min(ceiling);
     if effective < base {
         warnings.push(format!(
-            "this agent allows at most {held_to}, so {base} runs as {effective}"
+            "this agent allows at most {ceiling}, so {base} runs as {effective}"
         ));
     }
     ResolvedMode {
-        managed: requested.is_some() || effective < legacy,
         requested,
         effective,
         ceiling,
@@ -160,7 +155,7 @@ fn hold_agent_pick(
 }
 
 /// The stored pick, or the strictest mode when it cannot be read: an unreadable value must not
-/// fall back to the permissive legacy level.
+/// fall back to `ask`.
 fn read_pick(stored: Option<&str>, warnings: &mut Vec<String>) -> Option<ModeSelection> {
     let stored = stored?;
     match stored.parse() {
@@ -174,10 +169,10 @@ fn read_pick(stored: Option<&str>, warnings: &mut Vec<String>) -> Option<ModeSel
 }
 
 /// Whether the session's sandbox must start with the agent forced to ask before it acts: HITL does
-/// it already, and any managed mode below `auto` needs it, since Nasiko can only gate what an agent
-/// asks about.
+/// it already, and any mode below `auto` needs it, since Nasiko can only gate what an agent asks
+/// about.
 pub fn needs_ask_posture(hitl_enabled: bool, mode: &ResolvedMode) -> bool {
-    hitl_enabled || (mode.managed && mode.effective < SessionMode::Auto)
+    hitl_enabled || mode.effective < SessionMode::Auto
 }
 
 /// Whether an existing sandbox must be recreated before this turn: the session needs the ask
@@ -297,7 +292,6 @@ pub fn stored_agent_modes(stored: Option<&serde_json::Value>) -> Vec<StoredAgent
 pub struct ModesView {
     pub desired: Option<String>,
     pub effective: SessionMode,
-    pub managed: bool,
     pub ceiling: SessionMode,
     pub canonical: Vec<CanonicalChoice>,
     pub agent_modes: Vec<AgentModeChoice>,
@@ -342,7 +336,6 @@ pub fn view(inputs: &ViewInputs<'_>, context: &ModeContext) -> ModesView {
     ModesView {
         desired: inputs.stored_pick.map(str::to_owned),
         effective: resolved.effective,
-        managed: resolved.managed,
         ceiling: resolved.ceiling,
         canonical: SessionMode::ALL
             .map(|mode| canonical_choice(mode, resolved.ceiling))
@@ -400,7 +393,7 @@ mod tests {
 
     fn claude() -> ModeMap {
         map(json!({
-            "plan": "plan", "ask": "default", "auto_edit": "default", "auto": "bypassPermissions"
+            "plan": "plan", "ask": "default", "auto_edit": "acceptEdits", "auto": "bypassPermissions"
         }))
     }
 
@@ -418,25 +411,21 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_never_picked_keeps_the_legacy_behaviour_untouched() {
-        let hitl_off = resolve(None, &context(false, None, claude()));
-        assert!(!hitl_off.managed, "no gate: the old ApproveAll path");
-        assert_eq!(hitl_off.effective, SessionMode::Auto);
-        let hitl_on = resolve(None, &context(true, None, claude()));
-        assert!(!hitl_on.managed, "no gate: the old HITL-everything path");
-        assert_eq!(hitl_on.effective, SessionMode::Ask);
-        assert!(hitl_off.warnings.is_empty() && hitl_on.warnings.is_empty());
-    }
-
-    #[test]
-    fn a_ceiling_below_the_legacy_level_makes_the_session_managed_at_the_ceiling() {
-        let resolved = resolve(None, &context(false, Some(SessionMode::AutoEdit), claude()));
-        assert!(resolved.managed);
-        assert_eq!(resolved.effective, SessionMode::AutoEdit);
-        // A ceiling at or above the legacy level changes nothing.
-        let untouched = resolve(None, &context(true, Some(SessionMode::Ask), claude()));
-        assert!(!untouched.managed);
-        assert_eq!(untouched.effective, SessionMode::Ask);
+    fn a_session_that_never_picked_runs_in_ask() {
+        for hitl in [false, true] {
+            for cap in [None, Some(SessionMode::Auto)] {
+                let resolved = resolve(None, &context(hitl, cap, claude()));
+                assert_eq!(
+                    resolved.effective,
+                    SessionMode::Ask,
+                    "hitl {hitl}, cap {cap:?}"
+                );
+                assert_eq!(resolved.requested, None);
+            }
+        }
+        // Held under the ceiling like a pick.
+        let capped = resolve(None, &context(false, Some(SessionMode::Plan), claude()));
+        assert_eq!(capped.effective, SessionMode::Plan);
     }
 
     #[test]
@@ -444,7 +433,6 @@ mod tests {
         for mode in SessionMode::ALL {
             let allowed = context(false, Some(SessionMode::Auto), claude());
             let resolved = resolve(Some(mode.as_str()), &allowed);
-            assert!(resolved.managed);
             assert_eq!(resolved.effective, mode);
             assert!(resolved.warnings.is_empty());
         }
@@ -532,10 +520,8 @@ mod tests {
         let held = resolve(Some("auto"), &own);
         assert_eq!(held.effective, SessionMode::AutoEdit);
         assert!(held.warnings[0].contains("at most auto_edit"));
-        // A session that never picked is untouched: the default is about picks only.
-        let unpicked = resolve(None, &own);
-        assert!(!unpicked.managed);
-        assert_eq!(unpicked.effective, SessionMode::Auto);
+        // A session that never picked runs in ask.
+        assert_eq!(resolve(None, &own).effective, SessionMode::Ask);
     }
 
     #[test]
@@ -572,18 +558,20 @@ mod tests {
     fn an_unreadable_stored_pick_is_the_strictest_mode_never_the_legacy_one() {
         let resolved = resolve(Some("garbage"), &context(false, None, claude()));
         assert_eq!(resolved.effective, SessionMode::Plan);
-        assert!(resolved.managed);
         assert!(!resolved.warnings.is_empty());
     }
 
     #[test]
-    fn the_ask_posture_is_needed_for_hitl_or_any_managed_mode_below_auto() {
+    fn the_ask_posture_is_needed_for_hitl_or_any_mode_below_auto() {
         let posture = |pick: Option<&str>, hitl: bool| {
             let ctx = context(hitl, Some(SessionMode::Auto), claude());
             needs_ask_posture(hitl, &resolve(pick, &ctx))
         };
         assert!(posture(None, true), "HITL already forced it");
-        assert!(!posture(None, false), "legacy auto needs nothing");
+        assert!(
+            posture(None, false),
+            "a session that picked nothing runs below auto"
+        );
         assert!(posture(Some("plan"), false));
         assert!(posture(Some("auto_edit"), false));
         assert!(!posture(Some("auto"), false), "auto asks for nothing");

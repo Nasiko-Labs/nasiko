@@ -31,30 +31,31 @@ describe('GET /api/sessions/{id}/modes', () => {
     }
   })
 
-  it('reports a session that never picked a mode as unmanaged, at its legacy level', async () => {
+  it('runs a session that never picked a mode in ask', async () => {
     const view = sessionModesSchema.parse(await data(await modes(SESSION_MODE_IDS.fresh)))
     expect(view).toMatchObject({
       desired: null,
-      effective: 'auto',
-      managed: false,
-      ceiling: 'auto',
+      effective: 'ask',
+      ceiling: 'auto_edit',
     })
     expect(view.agent_modes).toEqual([])
-    expect(view.canonical.map((c) => c.enabled)).toEqual([true, true, true, true])
+    expect(view.canonical.map((c) => c.enabled)).toEqual([true, true, true, false])
   })
 
   it('holds a pick under the agent’s ceiling and says so', async () => {
     const view = sessionModesSchema.parse(await data(await modes(SESSION_MODE_IDS.capped)))
-    expect(view).toMatchObject({ desired: 'auto', effective: 'ask', managed: true, ceiling: 'ask' })
+    expect(view).toMatchObject({ desired: 'auto', effective: 'ask', ceiling: 'ask' })
     expect(view.warnings).toEqual(['this agent allows at most ask, so auto runs as ask'])
     expect(view.canonical.filter((c) => !c.enabled).map((c) => [c.mode, c.reason])).toEqual([
       ['auto_edit', 'above_ceiling'],
       ['auto', 'above_ceiling'],
     ])
-    // OpenCode's `build` is what Ask, Auto-edit and Auto all map to, so it counts as Auto: over the cap.
+    // OpenCode's `build` is what Ask and Auto map to, so it counts as Auto: over the cap, as is
+    // `auto-edit`, Auto-edit's own agent.
     expect(view.agent_modes.map((m) => [m.id, m.counts_as, m.selectable, m.reason])).toEqual([
       ['build', 'auto', false, 'above_ceiling'],
       ['plan', 'plan', true, undefined],
+      ['auto-edit', 'auto_edit', false, 'above_ceiling'],
     ])
   })
 
@@ -95,7 +96,6 @@ describe('PUT /api/sessions/{id}/mode', () => {
     expect(sessionModesSchema.parse(await data(await modes(SESSION_MODE_IDS.fresh)))).toMatchObject(
       {
         desired: 'ask',
-        managed: true,
       },
     )
   })
@@ -104,7 +104,7 @@ describe('PUT /api/sessions/{id}/mode', () => {
     const res = await pick(SESSION_MODE_IDS.planned, { mode: 'agent:default' })
     expect(pickedSchema.parse(await data(res))).toMatchObject({
       desired: 'agent:default',
-      effective: 'auto_edit',
+      effective: 'ask',
     })
   })
 

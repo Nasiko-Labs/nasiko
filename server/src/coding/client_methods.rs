@@ -34,6 +34,7 @@ use super::events::{Authorization, TerminalBlock};
 use super::files::{
     FileRead, SessionCommands, SessionFiles, TerminalExit, TerminalOutput, TerminalSpec,
 };
+use super::modes::approvals::CommandRun;
 use super::modes::gate::GateSpec;
 use super::modes::scope::scope_of;
 use super::turn::CodingTurnEvent;
@@ -311,8 +312,20 @@ impl ClientMethods for NasikoClientMethods {
         } else {
             command_line(&req.command, &req.args)
         };
+        let env: Vec<(String, String)> = req
+            .env
+            .iter()
+            .map(|v| (v.name.clone(), v.value.clone()))
+            .collect();
+        // An approval covers the command where and how the person was shown it would run, so the
+        // same line in another folder or with other variables is not approved by it.
+        let run = CommandRun {
+            line: &line,
+            cwd: req.cwd.as_deref(),
+            env: &env,
+        };
         let judged = self.judge(Action::Execute, &cwd, |gate| {
-            gate.approvals.take_command(&line)
+            gate.approvals.take_command(&run, &gate.roots)
         });
         if let Some(Judged { allowed: false, .. }) = judged {
             return Err(self.refused(Action::Execute));
@@ -320,11 +333,7 @@ impl ClientMethods for NasikoClientMethods {
         let spec = TerminalSpec {
             command: req.command.clone(),
             args: req.args.clone(),
-            env: req
-                .env
-                .iter()
-                .map(|v| (v.name.clone(), v.value.clone()))
-                .collect(),
+            env,
             cwd: req.cwd.as_ref().map(|c| c.display().to_string()),
             output_byte_limit: req.output_byte_limit,
         };
@@ -682,6 +691,26 @@ mod tests {
         assert!(sandbox.started.lock().unwrap().is_empty());
         // The approved command, sent the way Claude Code's adapter sends it, still runs.
         m.create_terminal(command("cargo test")).await.unwrap();
+        assert_eq!(sandbox.started.lock().unwrap().len(), 1);
+    }
+
+    /// The approved command run in another folder, or with a variable the person never saw, is not
+    /// what they approved; run as shown (with the adapter's own marker), it is.
+    #[tokio::test]
+    async fn an_approved_command_runs_only_where_and_how_it_was_shown() {
+        use nasiko_acp_client::sdk::schema::v1::EnvVariable;
+        let (m, sandbox, _rx) = methods(Some(SessionMode::Ask));
+        approve(&m, serde_json::json!({ "command": "make" }));
+        let elsewhere = command("make").cwd(PathBuf::from("/workspace/project-b"));
+        let err = m.create_terminal(elsewhere).await.unwrap_err();
+        assert_eq!(i32::from(err.code), MODE_REFUSED);
+        let preloaded = command("make").env(vec![EnvVariable::new("LD_PRELOAD", "/tmp/evil.so")]);
+        let err = m.create_terminal(preloaded).await.unwrap_err();
+        assert_eq!(i32::from(err.code), MODE_REFUSED);
+        assert!(sandbox.started.lock().unwrap().is_empty());
+
+        let as_shown = command("make").env(vec![EnvVariable::new("CLAUDECODE", "1")]);
+        m.create_terminal(as_shown).await.unwrap();
         assert_eq!(sandbox.started.lock().unwrap().len(), 1);
     }
 

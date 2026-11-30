@@ -34,9 +34,8 @@ const agentModeChoice = z.looseObject({
 export const sessionModesSchema = z.looseObject({
   /** What the user picked (`plan`…`auto`, or `agent:<id>`); null until they pick one. */
   desired: z.string().nullable(),
-  /** What Nasiko enforces: the pick (or the legacy level), held under the cap. */
+  /** What Nasiko enforces: the pick held under the cap, or with none the agent's default mode (never `auto`). */
   effective: sessionMode,
-  managed: z.boolean(),
   /** The highest mode an administrator allows on this agent. */
   ceiling: sessionMode,
   canonical: z.array(canonicalChoice),

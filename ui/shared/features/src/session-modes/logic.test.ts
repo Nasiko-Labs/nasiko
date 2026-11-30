@@ -22,9 +22,9 @@ import {
 import { SESSION_MODES, sessionModesSchema } from './types'
 
 describe('which row is chosen', () => {
-  it('is the mode in force: the legacy level before any pick, the pick held under the ceiling after it', () => {
-    expect(selectedKey(fresh)).toBe('auto')
-    expect(selectedKey(view({ desired: 'plan', effective: 'plan', managed: true }))).toBe('plan')
+  it('is the mode in force: ask before any pick, the pick held under the ceiling after it', () => {
+    expect(selectedKey(fresh)).toBe('ask')
+    expect(selectedKey(view({ desired: 'plan', effective: 'plan' }))).toBe('plan')
     // Picked auto, held to ask by the ceiling: ask is what runs, so ask is what shows.
     expect(selectedKey(view({ desired: 'auto', effective: 'ask', ceiling: 'ask' }))).toBe('ask')
   })
@@ -43,7 +43,7 @@ describe('which row is chosen', () => {
 
 describe('what the trigger says', () => {
   it('names the mode, and says default while nothing was picked', () => {
-    expect(triggerText(fresh)).toBe(`${MODE_COPY.auto.name} (${copy.defaultSuffix})`)
+    expect(triggerText(fresh)).toBe(`${MODE_COPY.ask.name} (${copy.defaultSuffix})`)
     expect(triggerText(view({ desired: 'auto_edit', effective: 'auto_edit' }))).toBe('Auto-edit')
   })
 
@@ -64,8 +64,8 @@ describe('the four modes', () => {
       canonicalRows(fresh)
         .filter((r) => r.isDefault)
         .map((r) => r.mode),
-    ).toEqual(['auto'])
-    const picked = view({ desired: 'auto', effective: 'auto', managed: true })
+    ).toEqual(['ask'])
+    const picked = view({ desired: 'auto', effective: 'auto' })
     expect(canonicalRows(picked).some((r) => r.isDefault)).toBe(false)
   })
 
@@ -127,7 +127,6 @@ describe('a pick shown while it is saved', () => {
     expect(withPick(fresh, 'plan')).toMatchObject({
       desired: 'plan',
       effective: 'plan',
-      managed: true,
     })
   })
 
@@ -138,7 +137,7 @@ describe('a pick shown while it is saved', () => {
   })
 
   it('keeps the level in force for an agent mode it does not know', () => {
-    expect(withPick(fresh, 'agent:unknown').effective).toBe('auto')
+    expect(withPick(fresh, 'agent:unknown').effective).toBe('ask')
   })
 
   it('leaves the view it started from alone', () => {
