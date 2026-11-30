@@ -30,7 +30,7 @@ fn call<'a>(kind: &'a str, input: &'a Value) -> CallInput<'a> {
         diffs: &[],
         meta: None,
         locations: &[],
-        schema: None,
+        mcp: None,
     }
 }
 

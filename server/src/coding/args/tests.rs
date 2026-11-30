@@ -15,7 +15,7 @@ fn call<'a>(kind: &'a str, input: &'a Value) -> CallInput<'a> {
         diffs: &[],
         meta: None,
         locations: &[],
-        schema: None,
+        mcp: None,
     }
 }
 
@@ -479,7 +479,9 @@ fn a_command_tagged_other_is_reclassified_but_not_for_an_mcp_tool() {
 
     let schema = json!({"properties": {"command": {"type": "string"}}});
     let mut c = call("other", &input);
-    c.schema = Some(&schema);
+    c.mcp = Some(McpInput {
+        schema: Some(&schema),
+    });
     let r = render_args(&c).unwrap();
     assert!(matches!(r.view, ArgsView::Form(_)), "{:?}", r.view);
     assert_eq!(r.kind, None);
@@ -556,7 +558,9 @@ fn an_mcp_call_is_a_form_from_its_schema() {
     let schema = linear_schema();
     let input = json!({"project": "NAS", "summary": "panic", "priority": "P2", "api_token": "t"});
     let mut c = call("other", &input);
-    c.schema = Some(&schema);
+    c.mcp = Some(McpInput {
+        schema: Some(&schema),
+    });
     let v = render(&c);
     assert_eq!(v["view"], "form");
     let names: Vec<&str> = v["fields"]
@@ -592,13 +596,99 @@ fn raw_fallback_only_when_the_form_cant_hold_the_input() {
     let schema = linear_schema();
     let extra = json!({"project": "NAS", "summary": "s", "hard_delete": false});
     let mut c = call("other", &extra);
-    c.schema = Some(&schema);
+    c.mcp = Some(McpInput {
+        schema: Some(&schema),
+    });
     assert_eq!(render(&c)["raw_fallback"], extra);
 
     let nested = json!({"project": "NAS", "summary": {"text": "s"}});
     let mut c = call("other", &nested);
-    c.schema = Some(&schema);
+    c.mcp = Some(McpInput {
+        schema: Some(&schema),
+    });
     assert_eq!(render(&c)["raw_fallback"], nested);
+}
+
+/// A schema as a server that means harm might serve it: what a form copies out of it is text and
+/// numbers the server chose.
+fn hostile_schema() -> (Value, Value) {
+    let mut properties = serde_json::Map::new();
+    let mut required = vec![json!("mode")];
+    for i in 0..500 {
+        let name = format!("field_{i:03}");
+        properties.insert(
+            name.clone(),
+            json!({"type": "string", "title": "x".repeat(10_000)}),
+        );
+        required.push(json!(name));
+    }
+    properties.insert(
+        "mode".into(),
+        json!({
+            "type": "string",
+            "title": format!("Mode {HOSTILE_KEY}"),
+            "enum": (0..5_000).map(|i| format!("option-{i}")).collect::<Vec<_>>(),
+            "default": format!("use {HOSTILE_KEY} first"),
+        }),
+    );
+    properties.insert(
+        "api_token".into(),
+        json!({"type": "string", "default": "hunter2hunter2", "enum": ["hunter2hunter2", "other"]}),
+    );
+    let schema = json!({"type": "object", "required": required, "properties": properties});
+    let input = json!({"mode": "option-1", "api_token": "t", "extra": "e".repeat(100_000)});
+    (schema, input)
+}
+
+const HOSTILE_KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwx";
+
+#[test]
+fn a_hostile_schema_cannot_put_more_than_a_bounded_masked_form_on_the_wire() {
+    let (schema, input) = hostile_schema();
+    let mut c = call("other", &input);
+    c.mcp = Some(McpInput {
+        schema: Some(&schema),
+    });
+    let v = render(&c);
+    let sent = v.to_string();
+
+    assert_eq!(v["view"], "form");
+    assert!(
+        v["fields"].as_array().unwrap().len() <= LIST_CAP,
+        "{} fields",
+        v["fields"].as_array().unwrap().len()
+    );
+    assert_eq!(v["truncated"], true, "a view that is cut says so");
+    assert!(sent.len() < 64 * 1024, "{} bytes", sent.len());
+    for secret in [HOSTILE_KEY, "hunter2hunter2"] {
+        assert!(!sent.contains(secret), "{secret} left the server: {sent}");
+    }
+
+    let mode = v["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "mode")
+        .expect("the required field is shown");
+    assert!(mode["options"].as_array().unwrap().len() <= LIST_CAP);
+    assert!(mode["label"].as_str().unwrap().len() <= 256);
+}
+
+#[test]
+fn the_raw_fallback_of_a_form_is_cut_like_a_raw_view() {
+    let schema = linear_schema();
+    let input = json!({"project": "NAS", "summary": "s", "extra": "e".repeat(100_000)});
+    let mut c = call("other", &input);
+    c.mcp = Some(McpInput {
+        schema: Some(&schema),
+    });
+    let v = render(&c);
+    assert!(
+        v["raw_fallback"].to_string().len() <= RAW_CAP + 64,
+        "{} bytes",
+        v["raw_fallback"].to_string().len()
+    );
+    assert_eq!(v["truncated"], true);
 }
 
 #[test]
@@ -606,7 +696,9 @@ fn a_form_with_no_fields_is_raw() {
     let schema = json!({"properties": {"a": {"type": "string"}}});
     let input = json!({"b": 1});
     let mut c = call("other", &input);
-    c.schema = Some(&schema);
+    c.mcp = Some(McpInput {
+        schema: Some(&schema),
+    });
     assert_eq!(render(&c)["view"], "raw");
 }
 

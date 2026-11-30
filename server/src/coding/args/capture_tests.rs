@@ -353,8 +353,7 @@ fn final_raw_input(capture: &Capture) -> Value {
         .unwrap()
         .iter()
         .filter_map(|u| u.get("rawInput"))
-        .filter(|raw| raw.as_object().is_some_and(|o| !o.is_empty()))
-        .next_back()
+        .rfind(|raw| raw.as_object().is_some_and(|o| !o.is_empty()))
         .cloned()
         .expect("a call with an input")
 }
@@ -382,7 +381,7 @@ fn reading_the_file_gives_the_diff_opencode_computed_for_a_replace_all() {
         diffs: &[],
         meta: None,
         locations: &[],
-        schema: None,
+        mcp: None,
     };
     let Some(Rendered {
         view: ArgsView::Diff(diff),

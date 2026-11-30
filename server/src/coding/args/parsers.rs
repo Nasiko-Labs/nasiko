@@ -6,13 +6,15 @@
 //! `filePath`/`oldString`/`replaceAll`, Codex (`codex-acp` 0.16.0) a `changes` map. OpenCode's
 //! development branch names the file `path`; the gate reads that key too (see [`PATH_KEYS`]).
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
 use super::diff::{self, line_hunks, written};
 use super::mask::{self, is_secret_name, note};
 use super::{
     ARG_CAP, Asked, CommandView, EnvChange, ExactReason, FetchView, FileDiff, FileOp, FormField,
-    FormView, LIST_CAP, MASK, PREVIEW_CHARS, PathsOp, PathsView, Snippet, TEXT_CAP, cut,
+    FormView, LIST_CAP, MASK, PREVIEW_CHARS, PathsOp, PathsView, RAW_CAP, Snippet, TEXT_CAP, cut,
 };
 use crate::coding::events::Location;
 
@@ -298,10 +300,11 @@ pub(super) fn shape_guess(kind: &str, input: &Value) -> Option<Vec<FileDiff>> {
     }
 }
 
-/// A shell command: an `execute` call, or an `other` one (not an MCP tool) with a `command`. The
-/// view is masked and cut to fit an event; what the call asks for is the whole command.
-pub(super) fn command(kind: &str, input: &Value, is_mcp: bool) -> Option<(CommandView, Asked)> {
-    if kind != "execute" && (kind != "other" || is_mcp) {
+/// A shell command: an `execute` call, or an `other` one with a `command`. The view is masked and
+/// cut to fit an event; what the call asks for is the whole command. (An MCP tool's arguments are
+/// never read as one: `render_args` does not ask.)
+pub(super) fn command(kind: &str, input: &Value) -> Option<(CommandView, Asked)> {
+    if kind != "execute" && kind != "other" {
         return None;
     }
     let obj = input.as_object()?;
@@ -384,9 +387,10 @@ fn join(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// A web request: a `fetch` call, or an `other` one (not an MCP tool) with an http(s) `url`.
-pub(super) fn fetch(kind: &str, input: &Value, is_mcp: bool) -> Option<(FetchView, Asked)> {
-    if kind != "fetch" && (kind != "other" || is_mcp) {
+/// A web request: a `fetch` call, or an `other` one with an http(s) `url`. (An MCP tool's
+/// arguments are never read as one: `render_args` does not ask.)
+pub(super) fn fetch(kind: &str, input: &Value) -> Option<(FetchView, Asked)> {
+    if kind != "fetch" && kind != "other" {
         return None;
     }
     let obj = input.as_object()?;
@@ -535,78 +539,201 @@ fn paths_in(obj: &Map<String, Value>, op: PathsOp) -> Vec<Location> {
     found
 }
 
+/// Most fields a form lists (TECH-2026-019 §8 caps a list at 20); [`FormView::truncated`] says
+/// when it left some out.
+const FORM_FIELDS: usize = LIST_CAP;
+/// Longest text the schema itself supplies (a title, a type, an `enum` value, a default), in
+/// bytes. It is written by an MCP server, possibly an untrusted one, so it is held far below the
+/// cap on what the agent sent.
+const SCHEMA_TEXT_CAP: usize = 256;
+
 /// An MCP tool's input as a form built from its `inputSchema`: required fields first, then the
-/// rest given. `raw_fallback` keeps the exact input when the form can't hold it all (a key the
-/// schema doesn't list, or a nested object). `None` when no field can be built.
+/// rest given, at most [`FORM_FIELDS`] of them. The schema is server-supplied text, so what a form
+/// copies out of it (names, titles, `enum` values, defaults) is masked and bounded as the agent's
+/// own values are; a form that was cut says so. `raw_fallback` keeps the exact input, masked and
+/// cut like a raw view, when the form can't hold all of it (a key the schema doesn't list, a
+/// nested object, a field left out). `None` when no field can be built.
 pub(super) fn form(schema: &Value, input: &Value) -> Option<FormView> {
     let props = schema.get("properties")?.as_object()?;
-    let obj = input.as_object()?;
+    let given = input.as_object()?;
     let required: Vec<&str> = schema
         .get("required")
         .and_then(Value::as_array)
         .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut names: Vec<&str> = required
-        .iter()
-        .copied()
-        .filter(|n| props.contains_key(*n))
-        .collect();
-    names.extend(
-        obj.keys()
-            .map(String::as_str)
-            .filter(|n| props.contains_key(*n) && !required.contains(n)),
-    );
+    let (names, left_out) = field_names(props, &required, given);
 
-    let mut redacted = Vec::new();
-    let mut fits = obj.keys().all(|k| props.contains_key(k));
+    let required_names: HashSet<&str> = required.iter().copied().collect();
+    let mut notes = Notes {
+        trimmed: left_out,
+        ..Notes::default()
+    };
+    let mut fits = !left_out && given.keys().all(|k| props.contains_key(k));
     let mut fields = Vec::with_capacity(names.len());
     for name in names {
-        let prop = &props[name];
-        let mut value = obj.get(name).cloned().unwrap_or(Value::Null);
-        if nested(&value) {
-            fits = false;
-        }
-        if is_secret_name(name) && !value.is_null() {
-            note(&mut redacted, name);
-            value = Value::String(MASK.to_owned());
-        } else {
-            mask::mask_json(&mut value, &mut redacted);
-            if let Value::String(s) = &value {
-                value = Value::String(cut(s, ARG_CAP));
-            }
-        }
-        let options = prop.get("enum").and_then(Value::as_array).cloned();
-        let field_type = if options.is_some() {
-            "enum".to_owned()
-        } else {
-            schema_type(prop)
-        };
-        fields.push(FormField {
-            name: name.to_owned(),
-            label: prop
-                .get("title")
-                .and_then(Value::as_str)
-                .map_or_else(|| label(name), str::to_owned),
-            field_type,
+        let value = given.get(name);
+        fits &= !value.is_some_and(nested);
+        let required = required_names.contains(name);
+        fields.push(FormField::of(
+            name,
+            &props[name],
             value,
-            options,
-            default: prop.get("default").cloned(),
-            required: required.contains(&name),
-        });
+            required,
+            &mut notes,
+        ));
     }
     if fields.is_empty() {
         return None;
     }
     let raw_fallback = (!fits).then(|| {
         let mut exact = input.clone();
-        mask::mask_json(&mut exact, &mut redacted);
-        exact
+        mask::mask_json(&mut exact, &mut notes.redacted);
+        limit_json(exact, RAW_CAP, &mut notes)
     });
     Some(FormView {
         fields,
         raw_fallback,
-        redacted,
+        redacted: notes.redacted,
+        truncated: notes.trimmed.then_some(true),
     })
+}
+
+/// What a form says of itself while it is built: the names it masked, and whether it was cut.
+#[derive(Default)]
+struct Notes {
+    redacted: Vec<String>,
+    trimmed: bool,
+}
+
+/// The fields a form lists: those the schema requires, then those the call gives, each once, at
+/// most [`FORM_FIELDS`]; and whether others were left out.
+fn field_names<'a>(
+    props: &Map<String, Value>,
+    required: &[&'a str],
+    given: &'a Map<String, Value>,
+) -> (Vec<&'a str>, bool) {
+    let is_required = |name: &str| required.contains(&name);
+    let listed = required
+        .iter()
+        .copied()
+        .filter(|name| props.contains_key(*name))
+        .chain(
+            given
+                .keys()
+                .map(String::as_str)
+                .filter(|name| props.contains_key(*name) && !is_required(name)),
+        );
+    let mut names: Vec<&str> = Vec::with_capacity(FORM_FIELDS);
+    for name in listed {
+        if names.contains(&name) {
+            continue;
+        }
+        if names.len() == FORM_FIELDS {
+            return (names, true);
+        }
+        names.push(name);
+    }
+    (names, false)
+}
+
+impl FormField {
+    /// The field `name` of a form: the schema's `prop` for it, and the `value` the call gave.
+    /// A secret-named field shows no value, no default and no choices, only that it was masked.
+    fn of(
+        name: &str,
+        prop: &Value,
+        value: Option<&Value>,
+        required: bool,
+        notes: &mut Notes,
+    ) -> Self {
+        let shown_name = schema_text(name, notes);
+        let secret = is_secret_name(name);
+        let value = match value.cloned() {
+            Some(given) if secret && !given.is_null() => {
+                note(&mut notes.redacted, &shown_name);
+                Value::String(MASK.to_owned())
+            }
+            Some(mut given) => {
+                mask::mask_json(&mut given, &mut notes.redacted);
+                limit_json(given, ARG_CAP, notes)
+            }
+            None => Value::Null,
+        };
+        let (options, default) = if secret {
+            let masked_default = prop.get("default").map(|_| {
+                note(&mut notes.redacted, &shown_name);
+                Value::String(MASK.to_owned())
+            });
+            (None, masked_default)
+        } else {
+            (
+                enum_options(prop, notes),
+                schema_value(prop.get("default"), notes),
+            )
+        };
+        let field_type = if options.is_some() {
+            "enum".to_owned()
+        } else {
+            schema_text(&schema_type(prop), notes)
+        };
+        let title = prop.get("title").and_then(Value::as_str);
+        Self {
+            label: schema_text(&title.map_or_else(|| label(name), str::to_owned), notes),
+            name: shown_name,
+            field_type,
+            value,
+            options,
+            default,
+            required,
+        }
+    }
+}
+
+/// A property's `enum`: its first [`LIST_CAP`] values, each masked and bounded.
+fn enum_options(prop: &Value, notes: &mut Notes) -> Option<Vec<Value>> {
+    let items = prop.get("enum").and_then(Value::as_array)?;
+    notes.trimmed |= items.len() > LIST_CAP;
+    Some(
+        items
+            .iter()
+            .take(LIST_CAP)
+            .filter_map(|item| schema_value(Some(item), notes))
+            .collect(),
+    )
+}
+
+/// A value the schema supplies, masked and bounded to [`SCHEMA_TEXT_CAP`].
+fn schema_value(value: Option<&Value>, notes: &mut Notes) -> Option<Value> {
+    let mut value = value?.clone();
+    mask::mask_json(&mut value, &mut notes.redacted);
+    Some(limit_json(value, SCHEMA_TEXT_CAP, notes))
+}
+
+/// Text the schema supplies, masked by value and cut to [`SCHEMA_TEXT_CAP`] (masking first, so a
+/// secret the cut would run through is already hidden).
+fn schema_text(text: &str, notes: &mut Notes) -> String {
+    let masked = mask::mask_text(text);
+    notes.trimmed |= masked.len() > SCHEMA_TEXT_CAP;
+    cut(&masked, SCHEMA_TEXT_CAP)
+}
+
+/// `value` as it may be sent: a string, or a structure, longer than `cap` bytes becomes its text
+/// cut to `cap` (as a raw view's cut input is), and the form is noted as cut. Mask first.
+fn limit_json(value: Value, cap: usize, notes: &mut Notes) -> Value {
+    let text = match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => return value,
+        Value::String(text) if text.len() <= cap => return Value::String(text),
+        Value::String(text) => text,
+        other => {
+            let text = other.to_string();
+            if text.len() <= cap {
+                return other;
+            }
+            text
+        }
+    };
+    notes.trimmed = true;
+    Value::String(cut(&text, cap))
 }
 
 /// Whether a form field can't show `value` (an object, or a list of objects).
