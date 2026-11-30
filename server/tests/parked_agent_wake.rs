@@ -999,7 +999,15 @@ async fn the_proxy_answers_503_with_the_declines_words_when_waking_a_parked_agen
     let (agent, res) = call_a_parked_agent_through_the_proxy(&server, &runtime).await;
 
     assert_eq!(res.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(res.text().await.expect("body"), DECLINED_MESSAGE);
+    assert!(
+        res.headers().get("retry-after").is_none(),
+        "a retry does not get past a decline"
+    );
+    let body: serde_json::Value = res.json().await.expect("a JSON body");
+    assert_eq!(
+        body,
+        json!({"error": DECLINED_MESSAGE, "code": "agent_start_declined"})
+    );
     assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the agent");
     assert_eq!(
         status_and_fresh_stamp(&server, agent).await,
