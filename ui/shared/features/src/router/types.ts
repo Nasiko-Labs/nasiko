@@ -99,6 +99,8 @@ export interface CustomProvider {
   last_pricing_success_at?: string | null
   last_pricing_success_models?: number | null
   created_at: string
+  /** Who registered it (they and superusers may change it); absent on servers where only superusers could. */
+  created_by?: string
 }
 
 export interface CreateCustomProviderBody {

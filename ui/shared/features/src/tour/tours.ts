@@ -45,12 +45,6 @@ export const TOURS: Record<TourId, readonly TourStep[]> = {
       body: 'Sessions and flows: what each request did, step by step, and what it cost.',
     },
     {
-      target: 'nav-evals',
-      side: 'right',
-      title: 'Evals',
-      body: "Turn a coding harness's sessions into evals and compare models on the same tasks.",
-    },
-    {
       target: 'nav-tokenops',
       side: 'right',
       title: 'TokenOps',

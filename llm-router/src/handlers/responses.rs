@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::auth_layer::rejected_body;
 use super::chat::{
-    AuthedCaller, RequestSignals, RoutedRequest, lookup_agent_owner, resolve_routed_request_scoped,
+    AuthedCaller, RequestSignals, RoutedRequest, lookup_agent_owner, resolve_routed_request,
 };
 use crate::LlmRouterCtx;
 use crate::error::GatewayError;
@@ -121,15 +121,11 @@ async fn responses_core_as(
     headers: &HeaderMap,
     mut body: Value,
 ) -> Result<Response, GatewayError> {
-    let (agent_id, owner_id, session, eval) = match caller {
-        AuthedCaller::Agent {
-            agent_id,
-            owner_id,
-            eval,
-        } => (agent_id, owner_id, None, eval),
+    let (agent_id, owner_id, session) = match caller {
+        AuthedCaller::Agent { agent_id, owner_id } => (agent_id, owner_id, None),
         AuthedCaller::Session(claims) => {
             let owner_id = lookup_agent_owner(&ctx.db, &claims.agent_id).await?;
-            (claims.agent_id.clone(), owner_id, Some(claims), None)
+            (claims.agent_id.clone(), owner_id, Some(claims))
         }
     };
     let (requested_model, stream, query) = {
@@ -152,8 +148,12 @@ async fn responses_core_as(
         turn_ordinal: user_turn_ordinal(body.get("input")),
         is_tool_continuation: is_tool_continuation(body.get("input")),
         query,
+        needs_tools: body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty()),
     };
-    let mut routed = resolve_routed_request_scoped(
+    let mut routed = resolve_routed_request(
         ctx,
         store,
         headers,
@@ -165,7 +165,6 @@ async fn responses_core_as(
         },
         signals,
         session,
-        eval.as_ref(),
     )
     .await?;
     routed.compression = compress_input(ctx, &routed, &mut body).await;
@@ -974,7 +973,6 @@ impl AttemptGuard {
                 // is the basis of the prompt estimate.
                 request_bytes,
                 failure: None,
-                eval_attempt: routed.eval_attempt.clone(),
             }),
         }
     }
@@ -1078,7 +1076,6 @@ fn log_response_usage(
             // ledger's fixed divisor, as before.
             request_bytes: failure.and(request_bytes),
             failure,
-            eval_attempt: routed.eval_attempt,
         },
     );
 }
@@ -1211,7 +1208,7 @@ mod tests {
 
     #[async_trait]
     impl crate::routing::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: crate::routing::Tier) -> Option<String> {
+        async fn model_for(&self, _: &str, _: crate::routing::Tier, _: bool) -> Option<String> {
             None
         }
     }
@@ -1260,7 +1257,6 @@ mod tests {
                 }),
                 agent_pinned_model: None,
                 is_coding_agent: true,
-                coding_integration: None,
                 is_discovered_agent: false,
             }))
         }
@@ -1320,6 +1316,8 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
+            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
+            refused_picks: Arc::default(),
             body_permits: crate::handlers::auth_layer::body_permit_pool(256 * 1024 * 1024),
             attachment_store: Arc::new(crate::attachments::NoAttachmentStore),
             attachment_cache: Arc::new(crate::attachments::AttachmentCache::new(
@@ -1784,7 +1782,6 @@ mod tests {
             platform_paid: false,
             custom_endpoint: None,
             is_coding_agent: false,
-            coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
         };
@@ -1795,9 +1792,9 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
-            eval_attempt: None,
         };
         let parsed = parse_request(&json!({"input":"hi"})).unwrap();
         let result = translated_attempt(&context, &routed, &attempt, &parsed, Instant::now()).await;
@@ -2293,16 +2290,15 @@ mod tests {
                 platform_paid: true,
                 custom_endpoint: None,
                 is_coding_agent: false,
-                coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
             },
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
-            eval_attempt: None,
         };
         let mut guard = AttemptGuard::new(
             &context,
@@ -2346,16 +2342,15 @@ mod tests {
                 platform_paid: true,
                 custom_endpoint: None,
                 is_coding_agent: false,
-                coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
             },
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
-            eval_attempt: None,
         };
         let mut guard = AttemptGuard::new(
             &context,

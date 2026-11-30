@@ -1,4 +1,3 @@
-pub mod batch;
 pub mod sandbox;
 mod stats;
 pub use stats::DockerStatsProvider;

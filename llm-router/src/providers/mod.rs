@@ -198,6 +198,8 @@ pub(crate) mod media;
 pub mod openai;
 pub mod openrouter;
 pub(crate) mod sse;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod vertex;
 pub mod vertex_auth;
 
@@ -634,7 +636,6 @@ mod tests {
                 public_only: false,
             }),
             is_coding_agent: false,
-            coding_integration: None,
             is_discovered_agent: false,
         }
     }

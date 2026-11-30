@@ -13,7 +13,6 @@ pub mod deploy;
 pub mod deployments;
 pub mod dev;
 pub mod doctor;
-pub mod eval;
 pub mod github;
 pub mod harnesses;
 pub mod import;

@@ -234,7 +234,6 @@ impl UsageModel {
             platform_paid: true,
             custom_endpoint: None,
             is_coding_agent: false,
-            coding_integration: None,
             is_discovered_agent: false,
             // Compression is a per-agent opt-in read from `agents.compress_enabled`.
             // This is the orchestrator's own call against the provider, made from
