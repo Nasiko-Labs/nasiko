@@ -607,6 +607,23 @@ fn default_limit() -> i64 {
     50
 }
 
+/// The response header carrying how many agents a listing matches across all its pages. The
+/// conventions put a list's `total_count` in its envelope (`oss/docs/API_CONVENTIONS.md`,
+/// section 1); this list predates the envelope and its body stays the bare array every client
+/// reads, so the count rides a header instead. A page shorter than `limit` is still the last one.
+pub const TOTAL_COUNT_HEADER: &str = "x-total-count";
+
+/// `response` with [`TOTAL_COUNT_HEADER`] set to `total`: the full filtered count, never the size
+/// of the page. Counted by its own statement, so a write between the two can leave it one off the
+/// rows; a client pages by short page, not by the total.
+pub fn with_total_count(mut response: Response, total: i64) -> Response {
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static(TOTAL_COUNT_HEADER),
+        axum::http::HeaderValue::from(total),
+    );
+    response
+}
+
 /// List agents visible to the caller (superuser → all; otherwise owner ∪
 /// public ∪ user-grant — see `agent_access_predicate`).
 #[utoipa::path(
@@ -615,7 +632,8 @@ fn default_limit() -> i64 {
     tag = "catalog",
     params(ListQuery),
     responses(
-        (status = 200, description = "Agents visible to the caller", body = [Agent]),
+        (status = 200, description = "One page of the agents visible to the caller", body = [Agent],
+            headers(("x-total-count" = i64, description = "How many agents match across all pages"))),
     ),
 )]
 pub(crate) async fn list(
@@ -628,18 +646,12 @@ pub(crate) async fn list(
         Err(e) => return e.into_response(),
     };
 
-    match list_agents(
-        &state,
-        user_id,
-        claims.is_superuser,
-        q.owner,
-        q.status.as_deref(),
-        q.limit,
-        q.offset,
-    )
-    .await
-    {
-        Ok(list) => Json(list).into_response(),
+    let scope = ListScope::of(&state, user_id, claims.is_superuser).await;
+    let status = q.status.as_deref();
+    let page = scope.page(&state, q.owner, status, q.limit, q.offset);
+    let total = scope.count(&state, q.owner, status);
+    match tokio::try_join!(page, total) {
+        Ok((list, total)) => with_total_count(Json(list).into_response(), total),
         Err(e) => {
             tracing::error!(%e, "list agents: db error");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -656,47 +668,105 @@ pub async fn list_agents(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    let limit = limit.clamp(1, 100);
-    let offset = offset.max(0);
+    ListScope::of(state, user_id, is_superuser)
+        .await
+        .page(state, owner, status, limit, offset)
+        .await
+}
 
-    let (scope_user, org_granted): (Option<Uuid>, Vec<String>) = if is_superuser {
-        (None, Vec::new())
-    } else {
+/// How many agents [`list_agents`] matches across every page, under the same scope and filter.
+pub async fn count_agents(
+    state: &AppState,
+    user_id: Uuid,
+    is_superuser: bool,
+    owner: Option<Uuid>,
+    status: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    ListScope::of(state, user_id, is_superuser)
+        .await
+        .count(state, owner, status)
+        .await
+}
+
+/// Which agents a listing may show: every agent for a superuser, otherwise the caller's own, the
+/// public ones, and those granted to them (`agent_access_predicate`).
+struct ListScope {
+    user: Option<Uuid>,
+    org_granted: Vec<String>,
+}
+
+impl ListScope {
+    async fn of(state: &AppState, user_id: Uuid, is_superuser: bool) -> Self {
+        if is_superuser {
+            return Self {
+                user: None,
+                org_granted: Vec::new(),
+            };
+        }
         let identity = nasiko_auth::Identity {
             user_id: user_id.to_string(),
             username: String::new(),
             is_superuser: false,
         };
-        (
-            Some(user_id),
-            state.auth.org_granted_agent_ids(&identity).await,
+        Self {
+            user: Some(user_id),
+            org_granted: state.auth.org_granted_agent_ids(&identity).await,
+        }
+    }
+
+    /// The listing's `FROM ... WHERE`: `$1` owner, `$2` status, `$3` caller, `$4` org grants.
+    fn filter() -> String {
+        format!(
+            r#"FROM agents
+               WHERE deleted_at IS NULL
+                 AND NOT is_internal
+                 AND ($1::uuid IS NULL OR owner_id = $1)
+                 AND ({access})
+                 AND ($2::text IS NULL OR status = $2)"#,
+            access = agent_access_predicate("$3", "$4", "agents")
         )
-    };
+    }
 
-    let sql = format!(
-        r#"SELECT * FROM agents
-           WHERE deleted_at IS NULL
-             AND NOT is_internal
-             AND ($1::uuid IS NULL OR owner_id = $1)
-             AND ({access})
-             AND ($2::text IS NULL OR status = $2)
-           ORDER BY created_at DESC
-           LIMIT $4 OFFSET $5"#,
-        access = agent_access_predicate("$3", "$6", "agents")
-    );
+    async fn page(
+        &self,
+        state: &AppState,
+        owner: Option<Uuid>,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Agent>, sqlx::Error> {
+        let sql = format!(
+            "SELECT * {} ORDER BY created_at DESC LIMIT $5 OFFSET $6",
+            Self::filter()
+        );
+        let mut agents = sqlx::query_as::<_, Agent>(&sql)
+            .bind(owner)
+            .bind(status)
+            .bind(self.user)
+            .bind(&self.org_granted)
+            .bind(limit.clamp(1, 100))
+            .bind(offset.max(0))
+            .fetch_all(&state.db)
+            .await?;
+        reconcile_running_status(state, &mut agents).await;
+        Ok(agents)
+    }
 
-    let mut agents = sqlx::query_as::<_, Agent>(&sql)
-        .bind(owner)
-        .bind(status)
-        .bind(scope_user)
-        .bind(limit)
-        .bind(offset)
-        .bind(&org_granted)
-        .fetch_all(&state.db)
-        .await?;
-
-    reconcile_running_status(state, &mut agents).await;
-    Ok(agents)
+    async fn count(
+        &self,
+        state: &AppState,
+        owner: Option<Uuid>,
+        status: Option<&str>,
+    ) -> Result<i64, sqlx::Error> {
+        let sql = format!("SELECT count(*) {}", Self::filter());
+        sqlx::query_scalar(&sql)
+            .bind(owner)
+            .bind(status)
+            .bind(self.user)
+            .bind(&self.org_granted)
+            .fetch_one(&state.db)
+            .await
+    }
 }
 
 /// A container that crashed after its last deploy/restart call still reads
@@ -779,10 +849,6 @@ pub(crate) struct AgentDetailResponse {
     /// compress_enabled gives above.
     #[serde(rename = "parking_policy")]
     parking_policy: String,
-    /// The highest session mode an administrator allows on this agent (`plan`, `ask`,
-    /// `auto_edit` or `auto`); `null` is no cap.
-    #[serde(rename = "max_session_mode")]
-    max_session_mode: Option<String>,
     /// Whether this server keeps a `resident` agent always on. `false` where every framework
     /// agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
     /// so the UI shows the choice unavailable instead of offering one that has no effect.
@@ -898,10 +964,9 @@ pub(crate) async fn get_one(
 
     let can_manage = crate::acl::can_manage_agent(&state, &claims, agent.id).await;
     // Columns the shared `Agent` row does not carry, so every query mapping into it keeps working.
-    let (coding_agent_integration_id, parking_policy, max_session_mode) =
-        match sqlx::query_as::<_, (Option<String>, String, Option<String>)>(
-            "SELECT coding_agent_integration_id, parking_policy, max_session_mode \
-             FROM agents WHERE id = $1",
+    let (coding_agent_integration_id, parking_policy) =
+        match sqlx::query_as::<_, (Option<String>, String)>(
+            "SELECT coding_agent_integration_id, parking_policy FROM agents WHERE id = $1",
         )
         .bind(agent.id)
         .fetch_one(&state.db)
@@ -933,7 +998,6 @@ pub(crate) async fn get_one(
         minimal_code_enabled: agent.minimal_code_enabled,
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
-        max_session_mode,
         resident_available: state.agent_scaling.honours_resident_policy(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),
         metadata: agent.metadata.0.clone(),
@@ -1122,49 +1186,6 @@ async fn has_image(state: &AppState, id: Uuid) -> sqlx::Result<bool> {
         .map(|has| has.unwrap_or(false))
 }
 
-/// A `{"error", "code"}` body (`oss/docs/API_CONVENTIONS.md` §2) for a refusal in this module.
-fn coded_error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(serde_json::json!({ "error": message, "code": code })),
-    )
-        .into_response()
-}
-
-/// The `max_session_mode` an update asks for, validated, or the response that refuses it. `None`
-/// (field absent) leaves the stored value alone; `Some(None)` (`null`) clears the cap.
-///
-/// Only a superuser may change the cap, even to the value already stored, and only a superuser may
-/// clear it: it limits what the agent's own owner can do, so a cap the owner could lift would not
-/// be one.
-fn requested_session_cap(
-    claims: &Claims,
-    raw: Option<Option<&str>>,
-) -> Result<Option<Option<&'static str>>, Response> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    if !claims.is_superuser {
-        return Err(coded_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "only a superuser can set an agent's session mode cap",
-        ));
-    }
-    let Some(raw) = raw else {
-        return Ok(Some(None));
-    };
-    raw.parse::<nasiko_types::session_mode::SessionMode>()
-        .map(|mode| Some(Some(mode.as_str())))
-        .map_err(|_| {
-            coded_error(
-                StatusCode::BAD_REQUEST,
-                "unknown_mode",
-                "max_session_mode must be one of: plan, ask, auto_edit, auto",
-            )
-        })
-}
-
 /// Update an agent's catalog metadata. Owner-or-superuser only.
 #[utoipa::path(
     put,
@@ -1244,12 +1265,6 @@ pub(crate) async fn update(
                     .into_response();
             }
         },
-    };
-
-    let requested_cap = body.max_session_mode.as_ref().map(Option::as_deref);
-    let (cap_given, max_session_mode) = match requested_session_cap(&claims, requested_cap) {
-        Ok(cap) => (cap.is_some(), cap.flatten()),
-        Err(refusal) => return refusal,
     };
 
     let mut tx = match state.db.begin().await {
@@ -1359,7 +1374,6 @@ pub(crate) async fn update(
              workload_kind = COALESCE($16, workload_kind),
              hitl_enabled = COALESCE($17, hitl_enabled),
              parking_policy = COALESCE($18, parking_policy),
-             max_session_mode = CASE WHEN $20 THEN $19 ELSE max_session_mode END,
              updated_at = now()
            WHERE id = $1
            RETURNING *"#,
@@ -1386,8 +1400,6 @@ pub(crate) async fn update(
     .bind(workload_kind)
     .bind(body.hitl_enabled)
     .bind(parking_policy)
-    .bind(max_session_mode)
-    .bind(cap_given)
     .fetch_optional(&mut *tx)
     .await;
 
