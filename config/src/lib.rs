@@ -390,6 +390,13 @@ pub struct Config {
     /// per calling agent. AGENT_PEER_CALL_RATE_LIMIT_PER_MINUTE, default 300, clamped 1-10000.
     /// Over it gets a 429 with `Retry-After`. Counted in memory by each server process.
     pub agent_peer_call_rate_limit_per_minute: u32,
+    /// OTLP requests per minute one external agent may send to `/api/otlp/v1/*`, counted per
+    /// agent. OTLP_INGEST_RATE_LIMIT_PER_MINUTE, default 6000, floored at 1. Over it gets a 429
+    /// with `Retry-After`.
+    pub otlp_ingest_rate_limit_per_minute: u32,
+    /// Largest OTLP request body `/api/otlp/v1/*` accepts, after decompression.
+    /// OTLP_INGEST_MAX_BODY_BYTES, default 8 MiB, floored at 1. Larger gets a 413.
+    pub otlp_ingest_max_body_bytes: usize,
     /// Most body bytes one agent state listing page carries. AGENT_STATE_LIST_BYTES_BUDGET,
     /// default 8 MiB, floored at 1. A page stops before the next row would pass it and hands back
     /// a cursor, so a short page is normal; a single row larger than it still lists, alone.
@@ -1000,6 +1007,10 @@ impl Config {
                 300,
             )
             .clamp(1, 10_000),
+            otlp_ingest_rate_limit_per_minute: env_parse("OTLP_INGEST_RATE_LIMIT_PER_MINUTE", 6000)
+                .max(1),
+            otlp_ingest_max_body_bytes: env_parse("OTLP_INGEST_MAX_BODY_BYTES", 8 * 1024 * 1024)
+                .max(1),
             agent_state_list_bytes_budget: env_parse(
                 "AGENT_STATE_LIST_BYTES_BUDGET",
                 8 * 1024 * 1024,

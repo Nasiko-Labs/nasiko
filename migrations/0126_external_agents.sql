@@ -2,7 +2,7 @@
 -- (`POST /api/agents/external`). Nasiko never deploys them; it calls them at the endpoint their
 -- card names, so they are routing candidates like any running agent.
 --
--- Numbered 0117, not 0114: other unmerged branches already use 0114-0116.
+-- Numbered 0126: development and open branches already use every number up to 0125.
 
 ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_workload_kind_check;
 ALTER TABLE agents ADD CONSTRAINT agents_workload_kind_check

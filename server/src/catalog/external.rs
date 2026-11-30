@@ -52,7 +52,7 @@ const WELL_KNOWN_CARD_PATHS: [&str; 2] =
 const INVALID_CARD: &str = "invalid_card";
 /// Hex characters of the endpoint hash kept as the identity key.
 const ENDPOINT_KEY_CHARS: usize = 16;
-/// The status of an external agent Nasiko cannot reach (OSS migration `0118`).
+/// The status of an external agent Nasiko cannot reach (OSS migration `0127`).
 pub(crate) const UNREACHABLE: &str = "unreachable";
 
 /// Fetches cards. Redirects are not followed: the address check covers only the host it was

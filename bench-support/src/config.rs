@@ -194,6 +194,8 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         agent_state_max_body_bytes: 1_048_576,
         agent_state_rate_limit_per_minute: 600,
         agent_peer_call_rate_limit_per_minute: 300,
+        otlp_ingest_rate_limit_per_minute: 6000,
+        otlp_ingest_max_body_bytes: 8 * 1024 * 1024,
         agent_state_list_bytes_budget: 8 * 1024 * 1024,
         github_client_id: None,
         github_client_secret: None,

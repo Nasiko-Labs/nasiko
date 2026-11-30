@@ -1,4 +1,4 @@
--- External agents (0117), part two: whether Nasiko can reach one, and the credential it sends.
+-- External agents (0126), part two: whether Nasiko can reach one, and the credential it sends.
 
 -- 1. `unreachable`: an external agent whose endpoint did not answer when it was registered or
 -- synced, or whose card was renamed (a renamed card is a new agent; the old row stays, marked).
