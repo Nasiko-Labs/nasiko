@@ -9,6 +9,7 @@
  * text, like the real server.
  */
 import { http, HttpResponse, type HttpHandler } from 'msw'
+import { externalAgentHandlers, resetExternalAgents } from './externalAgents'
 import type { components } from '@nasiko/data-access/schema.gen'
 import { mockEntries as parseMockList } from '@nasiko/features/chat/search'
 import { SPEND_LIMIT } from '@nasiko/features/router/tuning'
@@ -175,7 +176,7 @@ const setLoggedIn = (value: boolean) => {
  * - `transcribe-unconfigured`: dictation's `POST /api/transcribe` answers 503, as a server without an OpenAI key does.
  */
 /** `/api/agents/<segment>` routes that aren't an agent id (`agents/mod.rs` router). */
-const AGENTS_STATIC = new Set(['uploads', 'deployments'])
+const AGENTS_STATIC = new Set(['uploads', 'deployments', 'external'])
 
 export const CHAT_PAGE_VARIANTS = [
   'no-agents',
@@ -712,6 +713,7 @@ export const onMockReset = (fn: () => void) => void editionResets.add(fn)
 /** Drop agent, router and chat mutations (tests call this between cases). */
 export function resetAgentsMock() {
   for (const fn of editionResets) fn()
+  resetExternalAgents()
   agentsState = null
   deployState = null
   routerState = null
@@ -3006,6 +3008,12 @@ function deployHandlers(): HttpHandler[] {
         },
       })
       return new HttpResponse(stream, { headers: { 'Content-Type': 'text/event-stream' } })
+    }),
+    ...externalAgentHandlers({
+      getAgents,
+      ownerId: () => ADMIN_ID,
+      now: () => nowFn(),
+      loggedIn: () => loggedIn,
     }),
   ]
 }

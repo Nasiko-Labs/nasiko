@@ -59,7 +59,7 @@ import { AgentMcpTab } from '@nasiko/features/mcp/components/AgentMcpTab'
 import { SharedMcpTab } from '@nasiko/features/mcp/components/SharedMcpTab'
 import { isUuid, type AgentView } from './normalize'
 import { DETAIL_TABS, type DetailTab } from './search'
-import { actionsFor, displayStatus, isDiscovered, isHarness } from './status'
+import { actionsFor, displayStatus, isDiscovered, isExternal, isHarness } from './status'
 import { shownStatus } from './watch'
 
 export function AgentDetailPage({ agentRef, tab }: { agentRef: string; tab?: string }) {
@@ -158,7 +158,7 @@ function ResolveByName({ name, tab }: { name: string; tab?: string }) {
             </Link>
             <span className="ml-2 font-mono text-xs text-muted-foreground">{a.id.slice(0, 8)}</span>
             <StatusBadge
-              display={displayStatus(a.status, isHarness(a))}
+              display={displayStatus(a.status, isHarness(a), isExternal(a))}
               raw={a.status}
               className="ml-2"
             />
@@ -196,8 +196,6 @@ function withLayerTabs(core: readonly string[], layer: readonly AgentTab[]): str
 function AgentDetail({ id, tab }: { id: string; tab?: string }) {
   const w = useWatch(id)
   const [offPage, setOffPage] = useState(false)
-  // A layer whose plan meters compute names a parked agent its own way (edition `useParkedWords`).
-  const parkedWords = useSlots().useParkedWords()
   // Off the owner's first list page, the detail is the only status source: poll it while watching.
   const detail = useAgentDetail(id, true, w.watching && offPage)
   const navigate = useNavigate()
@@ -304,7 +302,7 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
       {display === 'parked' ? (
         // A note, not the primitive's `alert`: it explains a state, nothing just went wrong.
         <Alert role="note">
-          <AlertTitle>{parkedWords?.label ?? copy.parkedTitle}</AlertTitle>
+          <AlertTitle>{copy.parkedTitle}</AlertTitle>
           <AlertDescription>
             <p>
               {copy.parkedBody}{' '}
