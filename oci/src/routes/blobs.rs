@@ -4,6 +4,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures::StreamExt;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -14,10 +15,16 @@ use crate::authz::{
 use crate::error::{OciCode, OciError, Result};
 use crate::ops;
 
-/// Per-chunk body-read cap for `patch_upload`/`complete_upload`. Also applied
-/// as a router-level `DefaultBodyLimit` (see `routes::router`) so oversized
-/// requests are rejected before a handler even runs, not just inside it.
+/// Per-chunk body-read cap for `patch_upload`. Also applied as a router-level
+/// `DefaultBodyLimit` (see `routes::router`) so oversized requests are rejected
+/// before a handler even runs, not just inside it. `complete_upload` is exempt:
+/// it streams its body in [`FINAL_PIECE_BYTES`] pieces.
 pub(crate) const MAX_CHUNK_BYTES: usize = 512 * 1024 * 1024;
+
+/// How much of a `complete_upload` body is held before it is staged as a chunk.
+/// A client may send a whole layer in that one request (BuildKit does, for each
+/// layer it pushes), so its size is bounded by the upload cap, not by memory.
+const FINAL_PIECE_BYTES: usize = 64 * 1024 * 1024;
 
 pub async fn head_blob(
     State(state): State<OciState>,
@@ -299,12 +306,25 @@ pub async fn complete_upload(
     check_write_access(&state, &writer, &name).await?;
     let upload_id = parse_upload_id(&upload_uuid)?;
 
-    let put_body = axum::body::to_bytes(request.into_body(), MAX_CHUNK_BYTES)
-        .await
-        .map_err(|e| OciError::Oci(OciCode::BlobUploadInvalid, e.to_string()))?;
+    // Staged piece by piece, as PATCHes would be; what is left is the final chunk.
+    let mut body = request.into_body().into_data_stream();
+    let mut piece = bytes::BytesMut::new();
+    while let Some(frame) = body.next().await {
+        let frame = frame.map_err(|e| OciError::Oci(OciCode::BlobUploadInvalid, e.to_string()))?;
+        piece.extend_from_slice(&frame);
+        if piece.len() >= FINAL_PIECE_BYTES {
+            ops::append_chunk(&state, &name, upload_id, piece.split().freeze(), None).await?;
+        }
+    }
 
-    let result =
-        ops::complete_upload(&state, &name, upload_id, put_body, params.digest.as_deref()).await?;
+    let result = ops::complete_upload(
+        &state,
+        &name,
+        upload_id,
+        piece.freeze(),
+        params.digest.as_deref(),
+    )
+    .await?;
 
     let location = format!("/v2/{name}/blobs/{}", result.digest);
 
