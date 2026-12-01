@@ -74,6 +74,7 @@ pub mod settings;
 pub mod shutdown;
 /// The SPA serving shared by every binary that embeds a UI bundle.
 pub use nasiko_spa as spa;
+pub mod account_notices;
 pub mod spend_gate;
 pub mod state;
 pub mod telemetry;
@@ -83,7 +84,7 @@ pub mod usage;
 pub mod users;
 
 use axum::handler::Handler;
-use axum::http::Method;
+use axum::http::{HeaderValue, Method};
 use axum::response::IntoResponse;
 use axum::{
     Json, Router, middleware,
@@ -91,26 +92,47 @@ use axum::{
 };
 use serde::Serialize;
 use std::time::Duration;
-use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::cors::{AllowCredentials, AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth::Claims;
 use crate::rate_limit::{RateLimitStore, RateLimiter};
 use crate::state::AppState;
 
+/// The origins a native app shell's WebView loads its bundled page from (the
+/// mobile companion app: Tauri's `tauri://localhost` on iOS and
+/// `http://tauri.localhost` on Android). Such a page holds no cookie for this
+/// server; it signs in by pairing and sends a device-bound bearer token.
+///
+/// They are allowed to *read* responses, and nothing more: no credentials, and
+/// no place in `CORS_ALLOWED_ORIGINS`. That list is also the set of origins
+/// trusted to make cookie-authenticated writes
+/// (`auth::middleware::is_cross_origin_cookie_write`) and to receive a sign-in
+/// hand-off (`auth::assertion`), and neither origin identifies one app: every
+/// Tauri app has the first, and any program listening on a phone or computer's
+/// own port 80 has the second. Without credentials they can do what any HTTP
+/// client can.
+pub const NATIVE_APP_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+
 /// Explicit origin allowlist — never `CorsLayer::permissive()`. The UI is
 /// served same-origin by this binary's own static handler in normal
-/// deployments (see `main.rs`'s `static_handler`), so cross-origin access is
-/// opt-in only, via `CORS_ALLOWED_ORIGINS`. An empty allowlist (the default)
-/// allows no cross-origin browser requests at all.
+/// deployments (see `main.rs`'s `static_handler`), so cross-origin access with
+/// the session cookie is opt-in only, via `CORS_ALLOWED_ORIGINS`. With an empty
+/// allowlist (the default) the only cross-origin readers are
+/// [`NATIVE_APP_ORIGINS`], and those never with credentials.
 pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
-    let origins: Vec<_> = allowed_origins
+    let trusted: Vec<HeaderValue> = allowed_origins
         .iter()
         .filter_map(|o| o.parse().ok())
         .collect();
+    let readable: Vec<HeaderValue> = trusted
+        .iter()
+        .cloned()
+        .chain(NATIVE_APP_ORIGINS.map(HeaderValue::from_static))
+        .collect();
 
     CorsLayer::new()
-        .allow_origin(AllowOrigin::list(origins))
+        .allow_origin(AllowOrigin::list(readable))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -128,7 +150,10 @@ pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
         .expose_headers([axum::http::HeaderName::from_static(
             crate::catalog::routes::TOTAL_COUNT_HEADER,
         )])
-        .allow_credentials(true)
+        // Only an origin the operator listed may send the cookie.
+        .allow_credentials(AllowCredentials::predicate(move |origin, _| {
+            trusted.contains(origin)
+        }))
 }
 
 /// Generic paginated response wrapper.
@@ -354,6 +379,15 @@ where
     let oci_limiter = RateLimiter::new(&rate_limits, "oci-bearer", 300, minute);
     let non_login_limiter = RateLimiter::new(&rate_limits, "auth-public", 30, minute);
     let registry_limiter = RateLimiter::new(&rate_limits, "a2a-registry", 60, minute);
+    // A pairing start mints a code: a global window like login's. A poll is an
+    // unauthenticated lookup that a waiting phone repeats every few seconds, so
+    // its window is sized for many phones waiting at once (20 polls a minute
+    // each at the app's 3 s interval).
+    let pairing_limiter = RateLimiter::new(&rate_limits, "device-pair-start", 30, minute);
+    let pairing_poll_limiter = RateLimiter::new(&rate_limits, "device-pair-poll", 600, minute);
+    // Reading or confirming a pairing code, per caller: a person needs two calls
+    // and a few typos; a loop guessing codes gets nowhere at this rate.
+    let pairing_code_limiter = RateLimiter::new(&rate_limits, "device-pair-code", 10, minute);
     // Per-caller, not global: /auth/change-password is authenticated, and it
     // costs two bcrypt cost-12 hashes. 10/min is generous for a human changing
     // their own password and still bounds the CPU burn from a scripted loop.
@@ -419,6 +453,7 @@ where
         .merge(usage::routes::router())
         .merge(flows::router())
         .merge(router::hitl::router())
+        .merge(router::devices::router(pairing_code_limiter))
         .nest(
             "/observability",
             observability::protected_router(state.clone()),
@@ -613,6 +648,10 @@ where
         .merge(observability::router())
         .merge(openapi::router())
         .merge(auth::login::non_login_public_router(non_login_limiter))
+        .merge(router::devices::public_router(
+            pairing_limiter,
+            pairing_poll_limiter,
+        ))
         .merge(github::public_router())
         .merge(mcp::composio_callback_router())
         .merge(registry_routes)
