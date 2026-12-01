@@ -18,5 +18,5 @@ mod space;
 
 pub use assets::{AssetError, EmbeddingAssets};
 pub use breaker::Breaker;
-pub use local::{EmbedRole, LocalModel, LocalModelError};
+pub use local::{EmbedRole, LocalModel, LocalModelError, LocalModelSettings};
 pub use space::{ProviderSpace, VectorLengthError};

@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
+use crate::local::LocalModelSettings;
 use crate::manifest::{
-    Manifest, ManifestEntry, Quantization, ROLE_LOCAL_MODEL, ROLE_LOCAL_TOKENIZER,
+    Manifest, ManifestEntry, POOLING_CLS, Quantization, ROLE_LOCAL_MODEL, ROLE_LOCAL_TOKENIZER,
     ROLE_ROTATION_PREFIX, ROLE_SHRINK_PREFIX,
 };
 use crate::matrix::{INT4_GROUP, Matrix, decode_f32, decode_int4};
@@ -46,12 +47,14 @@ pub enum AssetError {
     LiftCheck { name: String, cosine: f32 },
 }
 
-/// The verified assets: one [`ProviderSpace`] per shrink matrix, and the local model's files.
+/// The verified assets: one [`ProviderSpace`] per shrink matrix, and the local model's files and
+/// settings.
 #[derive(Debug)]
 pub struct EmbeddingAssets {
     spaces: Vec<ProviderSpace>,
     local_model: &'static [u8],
     local_tokenizer: &'static [u8],
+    local_model_settings: LocalModelSettings,
 }
 
 impl EmbeddingAssets {
@@ -65,6 +68,7 @@ impl EmbeddingAssets {
         let files = verified_files(&manifest, files)?;
         let local_model = single_role(&manifest, ROLE_LOCAL_MODEL)?;
         let local_tokenizer = single_role(&manifest, ROLE_LOCAL_TOKENIZER)?;
+        let local_model_settings = local_model_settings(local_model)?;
         check_rotations_have_a_shrink(&manifest)?;
         let spaces = manifest
             .files
@@ -73,10 +77,25 @@ impl EmbeddingAssets {
             .map(|shrink| build_space(&manifest, &files, shrink, &local_model.sha256))
             .collect::<Result<Vec<_>, _>>()?;
         check_unique_sources(&spaces)?;
+        if let Some(space) = spaces
+            .iter()
+            .find(|space| space.dim() != local_model_settings.dim)
+        {
+            return Err(format_error(
+                local_model,
+                &format!(
+                    "makes {}-number vectors, but the {} space is {} wide",
+                    local_model_settings.dim,
+                    space.source_identity(),
+                    space.dim()
+                ),
+            ));
+        }
         Ok(Self {
             spaces,
             local_model: files[&local_model.name],
             local_tokenizer: files[&local_tokenizer.name],
+            local_model_settings,
         })
     }
 
@@ -99,6 +118,31 @@ impl EmbeddingAssets {
     pub fn local_tokenizer(&self) -> &'static [u8] {
         self.local_tokenizer
     }
+
+    /// How to call the local model.
+    pub fn local_model_settings(&self) -> &LocalModelSettings {
+        &self.local_model_settings
+    }
+}
+
+fn local_model_settings(entry: &ManifestEntry) -> Result<LocalModelSettings, AssetError> {
+    if entry.pooling.as_deref() != Some(POOLING_CLS) {
+        return Err(format_error(entry, "has no pooling, or one other than cls"));
+    }
+    Ok(LocalModelSettings {
+        query_prefix: entry
+            .query_prefix
+            .clone()
+            .ok_or_else(|| format_error(entry, "has no query_prefix"))?,
+        max_tokens: entry
+            .max_tokens
+            .filter(|tokens| *tokens > 0)
+            .ok_or_else(|| format_error(entry, "has no max_tokens"))?,
+        dim: entry
+            .dim
+            .filter(|dim| *dim > 0)
+            .ok_or_else(|| format_error(entry, "has no dim"))?,
+    })
 }
 
 fn verified_files<'a>(
@@ -344,7 +388,8 @@ mod tests {
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             let manifest = json!({ "files": [
-                { "name": "model.onnx", "role": "local_model", "bytes": model.len(), "sha256": sha256_hex(&model) },
+                { "name": "model.onnx", "role": "local_model", "bytes": model.len(), "sha256": sha256_hex(&model),
+                  "query_prefix": "query: ", "max_tokens": 512, "pooling": "cls", "dim": 4 },
                 { "name": "tokenizer.json", "role": "local_model_tokenizer", "bytes": tokenizer.len(),
                   "sha256": sha256_hex(&tokenizer) },
                 { "name": "P_openai.bin", "role": "shrink_openai", "bytes": shrink.len(), "sha256": sha256_hex(&shrink),
@@ -406,6 +451,31 @@ mod tests {
         );
         assert_eq!(assets.local_model(), b"model bytes");
         assert_eq!(assets.local_tokenizer(), b"tokenizer bytes");
+        assert_eq!(
+            assets.local_model_settings(),
+            &LocalModelSettings {
+                query_prefix: "query: ".into(),
+                max_tokens: 512,
+                dim: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn a_local_model_of_another_width_or_pooling_is_refused() {
+        let mut wider = Sample::new();
+        wider.entry("model.onnx")["dim"] = json!(8);
+        assert!(
+            matches!(wider.load(), Err(AssetError::Format { name, .. }) if name == "model.onnx")
+        );
+
+        let mut mean_pooled = Sample::new();
+        mean_pooled.entry("model.onnx")["pooling"] = json!("mean");
+        assert!(matches!(mean_pooled.load(), Err(AssetError::Format { .. })));
+
+        let mut no_prefix = Sample::new();
+        no_prefix.entry("model.onnx")["query_prefix"] = Value::Null;
+        assert!(matches!(no_prefix.load(), Err(AssetError::Format { .. })));
     }
 
     #[test]

@@ -1,0 +1,9 @@
+[package]
+name = "nasiko-local-embedder"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+nasiko-embedder = { workspace = true }
+tract-onnx = { workspace = true }
+tokenizers = { workspace = true }
