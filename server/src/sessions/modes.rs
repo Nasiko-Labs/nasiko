@@ -22,7 +22,7 @@ use nasiko_types::session_mode::{ModeSelection, SessionMode, ceiling_for};
 use serde::{Deserialize, Serialize};
 
 use crate::coding::modes::mapping::{ModeMap, ModeMapError};
-use crate::coding::proxy::{CodingAgentKind, HarnessTarget};
+use crate::coding::proxy::{CodexPosture, CodingAgentKind, HarnessTarget};
 
 use super::catalog::Harness;
 
@@ -175,14 +175,44 @@ pub fn needs_ask_posture(hitl_enabled: bool, mode: &ResolvedMode) -> bool {
     hitl_enabled || mode.effective < SessionMode::Auto
 }
 
-/// Whether an existing sandbox must be recreated before this turn: the session needs the ask
-/// posture, the sandbox is not known to carry it, and there is a sandbox to recreate.
+/// The posture key recorded for the ask posture of every harness but Codex.
+pub const ASK_POSTURE_KEY: &str = "ask";
+
+/// The mode Codex's own approval policy and sandbox are chosen for (TECH-2026-019 §4): the
+/// session's mode, held to `ask` while the agent's HITL flag makes a person approve every action.
+pub fn codex_posture_mode(hitl_enabled: bool, mode: &ResolvedMode) -> SessionMode {
+    if hitl_enabled {
+        mode.effective.min(SessionMode::Ask)
+    } else {
+        mode.effective
+    }
+}
+
+/// What the session's sandbox must have been started with for this turn, as the text a session
+/// records (`chat_sessions.sandbox_posture`): Codex's posture for the mode, which it always runs
+/// with; for every other harness [`ASK_POSTURE_KEY`] when it must ask, else `None` (its own
+/// defaults, which any sandbox will do).
+pub fn posture_key(asks: bool, codex: Option<CodexPosture>) -> Option<String> {
+    match codex {
+        Some(posture) => Some(posture.key()),
+        None => asks.then(|| ASK_POSTURE_KEY.to_owned()),
+    }
+}
+
+/// The posture a session's sandbox is known to carry: its recorded key, or, for a row written
+/// before the key was recorded, the ask posture its flag says it has.
+pub fn recorded_posture(sandbox_posture: Option<&str>, ask_posture: bool) -> Option<&str> {
+    sandbox_posture.or(ask_posture.then_some(ASK_POSTURE_KEY))
+}
+
+/// Whether an existing sandbox must take a new env before this turn: the session needs a
+/// posture, the sandbox is not known to carry that one, and there is a sandbox to change.
 pub fn posture_is_stale(
-    needs_posture: bool,
-    sandbox_has_posture: bool,
+    wanted: Option<&str>,
+    recorded: Option<&str>,
     sandbox_exists: bool,
 ) -> bool {
-    needs_posture && !sandbox_has_posture && sandbox_exists
+    sandbox_exists && wanted.is_some() && wanted != recorded
 }
 
 /// Why a mode cannot be selected.
@@ -579,13 +609,75 @@ mod tests {
 
     #[test]
     fn a_sandbox_is_recreated_only_when_it_exists_needs_the_posture_and_lacks_it() {
-        assert!(posture_is_stale(true, false, true));
-        assert!(!posture_is_stale(true, true, true), "it already has it");
-        assert!(!posture_is_stale(false, false, true), "nothing asks for it");
+        let ask = Some(ASK_POSTURE_KEY);
+        assert!(posture_is_stale(ask, None, true));
+        assert!(!posture_is_stale(ask, ask, true), "it already has it");
+        assert!(!posture_is_stale(None, None, true), "nothing asks for it");
         assert!(
-            !posture_is_stale(true, false, false),
+            !posture_is_stale(None, ask, true),
+            "leaving the posture stops nothing"
+        );
+        assert!(
+            !posture_is_stale(ask, None, false),
             "a new sandbox gets it at creation"
         );
+    }
+
+    #[test]
+    fn a_codex_sandbox_is_changed_whenever_its_mode_needs_another_posture() {
+        let key = |mode| posture_key(true, Some(CodexPosture::for_mode(mode)));
+        let plan = key(SessionMode::Plan);
+        let auto_edit = key(SessionMode::AutoEdit);
+        let auto = key(SessionMode::Auto);
+        assert!(posture_is_stale(
+            auto_edit.as_deref(),
+            plan.as_deref(),
+            true
+        ));
+        assert!(posture_is_stale(
+            auto.as_deref(),
+            auto_edit.as_deref(),
+            true
+        ));
+        assert!(
+            !posture_is_stale(key(SessionMode::Ask).as_deref(), plan.as_deref(), true),
+            "plan and ask share Codex's read-only posture"
+        );
+        // A Codex sandbox from before postures were per mode carries only the ask flag.
+        assert!(posture_is_stale(
+            plan.as_deref(),
+            recorded_posture(None, true),
+            true
+        ));
+    }
+
+    #[test]
+    fn codex_runs_its_hitl_agent_no_looser_than_ask() {
+        let ctx = context(true, Some(SessionMode::Auto), claude());
+        let resolved = resolve(Some("auto"), &ctx);
+        assert_eq!(
+            resolved.effective,
+            SessionMode::Auto,
+            "the cap lets auto in"
+        );
+        assert_eq!(codex_posture_mode(true, &resolved), SessionMode::Ask);
+        let plan = resolve(Some("plan"), &context(false, None, claude()));
+        assert_eq!(codex_posture_mode(false, &plan), SessionMode::Plan);
+    }
+
+    #[test]
+    fn only_codex_and_an_asking_session_record_a_posture() {
+        assert_eq!(posture_key(false, None), None);
+        assert_eq!(posture_key(true, None).as_deref(), Some(ASK_POSTURE_KEY));
+        assert_eq!(
+            posture_key(false, Some(CodexPosture::for_mode(SessionMode::Auto))).as_deref(),
+            Some("codex:workspace-write:never")
+        );
+        assert_eq!(
+            recorded_posture(Some("codex:read-only:on-request"), true),
+            Some("codex:read-only:on-request")
+        );
+        assert_eq!(recorded_posture(None, false), None);
     }
 
     #[test]
