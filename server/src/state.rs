@@ -22,9 +22,6 @@ use nasiko_leader::LockKey;
 
 /// Boot seeding (`SEED_AGENTS`, workflows, harness agents, toolkits), one replica at a time.
 const BOOT_SEED_LOCK: LockKey = LockKey::named("server.boot_seed");
-/// Registering the built-in MCP servers (`builtin_mcp::seed_builtin_connectors`), one replica at a time:
-/// two replicas would each register every server with its vendor and keep only one client.
-const BUILTIN_MCP_SEED_LOCK: LockKey = LockKey::named("server.builtin_mcp_seed");
 /// The startup agent reconcile, one replica at a time.
 const STARTUP_RECONCILE_LOCK: LockKey = LockKey::named("server.startup_reconcile");
 /// The hourly materialized-view refresh, on one replica per period.
@@ -77,31 +74,12 @@ pub struct AppState {
     /// `NoSpendGate`, which never refuses; the EE composition root replaces it
     /// with its budget check.
     pub spend_gate: Arc<dyn crate::spend_gate::SpendGate>,
-    /// Asked before each model call a workflow makes on the platform's key. OSS wires
-    /// `NoWorkflowCallGate`, which never refuses; a distribution with limits replaces it before
-    /// the app is built, which is when the MAF worker takes it.
-    pub workflow_call_gate: Arc<dyn crate::workflow_call_gate::WorkflowCallGate>,
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
-    /// Told of every stored Agent X-ray report. OSS wires `NoReportAudit`, which records
-    /// nothing; an edition with an audit trail installs its own into this cell (the build worker's
-    /// clone of the state is taken before any composition root runs).
-    pub xray_audit: Arc<crate::agents::xray::SwappableReportAudit>,
-    /// Where a push to a person's paired phones is handed (`push/`). OSS wires `NoPush`, which
-    /// sends nothing; a distribution with a relay to the app's publisher replaces it before the
-    /// app is built, since `build_app_with_user_router` starts the sweeper with this sender.
-    pub push_sender: Arc<dyn crate::push::PushSender>,
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
-    /// Inspects and redacts/rejects LLM-gateway request/response content for PII and secrets.
-    /// The trait lives in the standalone `nasiko-content-guardrail` crate, reusable beyond the
-    /// LLM gateway; `nasiko_llm_router::guardrail` is just the adapter that walks the chat IR.
-    /// OSS wires `NoGuardrail`, which never acts; the EE composition root may replace it, the
-    /// same way it replaces `shared_call_payer` — both must be set before the app build, which
-    /// copies them into the router's context.
-    pub content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail>,
     /// Asked before a harness session is opened and before each of its turns starts. OSS wires
     /// `AdmitEverySession`; an edition whose sessions can add an agent installs its limit check
     /// through this cell (`SwappableSessionAdmission::install`), once it has what that needs.
@@ -143,9 +121,6 @@ pub struct AppState {
     /// cell (`SwappableAgentDeletionHook::install`, not a plain reassignment) for the same reason
     /// `prompt_context` does — see that field's doc comment and `agent_lifecycle` module docs.
     pub agent_deletion_hook: Arc<SwappableAgentDeletionHook>,
-    /// Where platform signals (a failed build, say) are recorded. Keeps nothing until a
-    /// distribution installs a sink in the cell.
-    pub signals: Arc<nasiko_types::signal::SwappableSignalSink>,
     /// Decides the replica bounds of every agent deploy and whether an autoscaler owns the
     /// count. A constructor argument (`from_config_with_scaling`), not a swappable cell: the
     /// build worker and HITL dispatcher copy `AppState` while it is built. OSS wires
@@ -161,10 +136,6 @@ pub struct AppState {
     /// `chat::turn_artifacts` module docs.
     pub turn_artifacts: Arc<SwappableTurnArtifactSource>,
     pub attachment_store: Arc<SwappableAttachmentStore>,
-    /// Edition-installed control-plane tools (EE: user workspace). OSS: none.
-    pub cp_extra_tools: Arc<crate::cp_mcp::extra::SwappableCpExtraTools>,
-    /// Edition feature admission for the workflow-writing cp tools (EE: plan locks).
-    pub cp_tool_admission: Arc<crate::cp_mcp::extra::SwappableCpToolAdmission>,
     pub marker_signer: Option<Arc<nasiko_llm_router::attachments::MarkerSigner>>,
     pub llm_config_cache: Arc<nasiko_llm_router::ConfigCache>,
     /// PACMS candidate/query embedding cache for the history enrichment done
@@ -190,10 +161,6 @@ pub struct AppState {
     /// Runs replay evals' containers. Refuses every job until the composition root installs a
     /// backend (`evals::runner`).
     pub batch_runner: Arc<crate::evals::runner::SwappableBatchRunner>,
-    /// The embedding fallback behind `llm_backend`'s embedding calls. Empty, so every call passes
-    /// through, until a composition root that carries the model and matrices installs one
-    /// (`llm_router::fallback_backend`).
-    pub embedding_fallback: Arc<crate::llm_router::fallback_backend::EmbeddingFallbackSlot>,
     /// Wakes the eval worker when a job is enqueued (`evals::jobs`).
     pub eval_jobs: Arc<tokio::sync::Notify>,
     /// Wakes the build worker immediately when a new job is enqueued.
@@ -320,25 +287,9 @@ impl AppState {
             &self.config.embedding_model,
             &base_url,
         );
-        // The user's key, behind the same embedding fallback as platform calls.
-        let direct: nasiko_orchestrator::llm_backend::SharedLlmBackend = Arc::new(
-            nasiko_orchestrator::direct_backend::DirectOpenAiBackend::new(
-                self.http_client.clone(),
-                saved_key,
-                base_url,
-            ),
-        );
-        VectorStore::for_embedding_routed(
-            nasiko_orchestrator::vector_store::RoutedEmbedder {
-                backend: self.llm_backend.wrap_embeddings(direct),
-                call: nasiko_orchestrator::llm_backend::LlmCallContext {
-                    user_id,
-                    component:
-                        nasiko_orchestrator::llm_backend::PlatformComponent::HistoryEmbedding
-                            .to_string(),
-                    session_id: None,
-                },
-            },
+        VectorStore::for_embedding(
+            saved_key,
+            base_url,
             model,
             self.history_embedding_cache.clone(),
         )
@@ -469,22 +420,14 @@ impl AppState {
 
         // Platform-key embeddings and agent selection go through the in-process LLM router,
         // so any configured provider (OpenAI, Vertex, ...) serves them and the router alone
-        // writes their usage. Its embedding calls pass through the fallback slot, which stays
-        // empty unless the composition root installs the assets.
-        let embedding_fallback =
-            Arc::new(crate::llm_router::fallback_backend::EmbeddingFallbackSlot::default());
+        // writes their usage.
         let routing_backend: nasiko_orchestrator::llm_backend::SharedLlmBackend =
-            Arc::new(crate::llm_router::fallback_backend::FallbackBackend::new(
-                Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
-                    nasiko_llm_router::platform::PlatformLlm::new(
-                        nasiko_llm_router::LlmRouterCtx {
-                            ledger: usage_tracker.ledger(),
-                            payer: Arc::new(nasiko_llm_router::payer::CallerPays),
-                            ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
-                        },
-                    ),
-                )),
-                Arc::clone(&embedding_fallback),
+            Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
+                nasiko_llm_router::platform::PlatformLlm::new(nasiko_llm_router::LlmRouterCtx {
+                    ledger: usage_tracker.ledger(),
+                    payer: Arc::new(nasiko_llm_router::payer::CallerPays),
+                    ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
+                }),
             ));
         let routing_engine: Arc<dyn RoutingEngine> = Arc::new(
             nasiko_orchestrator::OssRoutingEngine::from_config(&config, http_client.clone())
@@ -494,8 +437,6 @@ impl AppState {
             Arc::new(crate::orchestrator_policy::NoOrchestratorPolicy);
         let spend_gate: Arc<dyn crate::spend_gate::SpendGate> =
             Arc::new(crate::spend_gate::NoSpendGate);
-        let content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail> =
-            Arc::new(nasiko_content_guardrail::NoGuardrail);
         let session_admission =
             Arc::new(crate::sessions::admission::SwappableSessionAdmission::new(
                 Arc::new(crate::sessions::admission::AdmitEverySession),
@@ -668,14 +609,8 @@ impl AppState {
             llm_backend: routing_backend,
             orchestrator_policy,
             spend_gate,
-            workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
-            xray_audit: Arc::new(crate::agents::xray::SwappableReportAudit::new(Arc::new(
-                crate::agents::xray::NoReportAudit,
-            ))),
-            push_sender: Arc::new(crate::push::NoPush),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
-            content_guardrail,
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),
             tiering_hold,
@@ -684,16 +619,9 @@ impl AppState {
             maf_policy,
             prompt_context,
             agent_deletion_hook,
-            signals: Arc::default(),
             agent_scaling,
             turn_artifacts,
             attachment_store,
-            cp_extra_tools: Arc::new(crate::cp_mcp::extra::SwappableCpExtraTools::new(Arc::new(
-                crate::cp_mcp::extra::NoExtraCpTools,
-            ))),
-            cp_tool_admission: Arc::new(crate::cp_mcp::extra::SwappableCpToolAdmission::new(
-                Arc::new(crate::cp_mcp::extra::AdmitAllCpTools),
-            )),
             marker_signer,
             llm_config_cache: Arc::new(nasiko_llm_router::ConfigCache::new(
                 std::time::Duration::from_secs(
@@ -706,7 +634,6 @@ impl AppState {
             batch_runner: Arc::new(crate::evals::runner::SwappableBatchRunner::unavailable(
                 "no container backend runs batch jobs on this server (EVAL_ENABLED is off)",
             )),
-            embedding_fallback,
             eval_jobs: Arc::new(tokio::sync::Notify::new()),
             build_tx,
             hitl_store,
@@ -811,13 +738,6 @@ impl AppState {
             ));
         }
 
-        // Doctor: deletes upload files kept for a choice once their 24 hours are up. Runs whether
-        // or not X-ray is on, so files kept before X-ray was turned off are still deleted.
-        tokio::spawn(crate::agents::doctor::run_sweeper(state.clone()));
-
-        // Agent X-ray: a new rules version re-checks every deployed agent from its image.
-        tokio::spawn(crate::agents::xray_recheck::run_at_startup(state.clone()));
-
         // Trace-usage materializer: reads recent traces from Tempo, extracts
         // FinOps metrics, and upserts into trace_usage so dashboard queries
         // hit Postgres instead of Tempo. 0 disables.
@@ -871,20 +791,6 @@ impl AppState {
         ));
 
         state
-    }
-
-    /// Installs the embedding fallback, then rebuilds the MCP tool index. The index was built
-    /// with the state, before any fallback: its rows are at the provider's full width, while
-    /// every query from here on is in the fallback's smaller space, and vectors of different
-    /// widths score 0 against each other.
-    pub async fn install_embedding_fallback(
-        &self,
-        fallback: crate::llm_router::fallback_backend::EmbeddingFallback,
-    ) {
-        self.embedding_fallback.install(fallback);
-        if let Err(e) = self.mcp.search_index.rebuild(&self.db).await {
-            tracing::error!(%e, "tool search index rebuild after installing the embedding fallback failed");
-        }
     }
 
     /// Run one-time initialization: bootstrap admin user, spawn seed agents in background,
@@ -973,12 +879,7 @@ impl AppState {
         // or delay, the agent and toolkit seeding above.
         let state = self.clone();
         tokio::spawn(async move {
-            crate::seed::refresh_toolkit_logos(&state.db).await;
             crate::seed_connectors::seed_connectors_if_configured(&state).await;
-            nasiko_leader::single_flight(&state.db.clone(), BUILTIN_MCP_SEED_LOCK, || async {
-                crate::builtin_mcp::seed_builtin_connectors(&state).await;
-            })
-            .await;
         });
 
         // Covers e.g. a tenant cluster restore, which recreates the database

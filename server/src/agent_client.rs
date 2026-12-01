@@ -8,11 +8,6 @@ use std::time::Duration;
 use nasiko_mcp_gateway::net::is_blocked_ip;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-/// How long opening a connection to an agent may take. A pod killed a moment ago can still be the
-/// address resolved for it, and a vanished address can hold a connect for minutes; an agent that
-/// answers takes milliseconds, so failing fast here lets the caller resolve again.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Builds the client for server-to-agent calls.
 ///
 /// It keeps no idle connections: each request opens its own connection, so a load
@@ -42,7 +37,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn build(timeout: Duration, allow_private: bool) -> reqwest::Client {
     let builder = reqwest::Client::builder()
         .pool_max_idle_per_host(0)
-        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     let builder = if allow_private {
