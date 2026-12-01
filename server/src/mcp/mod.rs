@@ -7,6 +7,7 @@
 pub mod build;
 mod handlers;
 pub mod identity;
+pub(crate) mod list_changed;
 pub mod openapi;
 pub(crate) mod search_sync;
 mod service;
@@ -256,6 +257,15 @@ pub fn router() -> Router<AppState> {
         .route(
             "/mcp/connectors/{id}/credential/status",
             get(handlers::credentials::status),
+        )
+        // Tool classes (TECH-2026-019 §6): trust a server's hints, override one tool's class.
+        .route(
+            "/mcp/connectors/{id}/hints-trust",
+            put(handlers::connectors::set_hints_trust),
+        )
+        .route(
+            "/mcp/connectors/{id}/tools/{tool}/class",
+            put(handlers::connectors::set_tool_class),
         )
         // MCP OAuth 2.1 per connector.
         .route(

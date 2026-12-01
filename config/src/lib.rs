@@ -703,6 +703,10 @@ pub struct Config {
     /// unconnected catalog cards — changes rarely, so a much longer TTL than
     /// the permission/session caches.
     pub mcp_toolcount_ttl_seconds: u64,
+    /// How many upstream MCP servers' `notifications/tools/list_changed` event streams this
+    /// replica holds open at once. MCP_LIST_CHANGED_MAX_STREAMS, default 64; 0 turns the feature
+    /// off (a changed tool list is then picked up only when the manifest cache expires).
+    pub mcp_list_changed_max_streams: usize,
     /// Comma-separated Composio toolkit names to auto-register at first boot.
     /// SEED_TOOLKITS, default empty. Requires COMPOSIO_API_KEY to be set.
     pub seed_toolkits: Vec<String>,
@@ -1174,6 +1178,7 @@ impl Config {
             agent_memory_volume: env_or("AGENT_MEMORY_VOLUME", "nasiko-agent-memory"),
             agent_memory_init_image: env_or("AGENT_MEMORY_INIT_IMAGE", "alpine:3.21"),
             mcp_toolcount_ttl_seconds: env_parse("MCP_TOOLCOUNT_TTL_SECONDS", 3600),
+            mcp_list_changed_max_streams: env_parse("MCP_LIST_CHANGED_MAX_STREAMS", 64),
             seed_toolkits: std::env::var("SEED_TOOLKITS")
                 .unwrap_or_default()
                 .split(',')

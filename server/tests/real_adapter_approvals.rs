@@ -1008,7 +1008,7 @@ async fn claude_code_in_accept_edits_writes_the_workspace_and_is_refused_outside
 
 // ---------------------------------------------------------------------------------------------
 // Mode mapping on the real adapters: each Nasiko mode applied through the catalog's seeded
-// `mode_map` (`migrations/0120_session_modes.sql`) by the same `apply_session_mode` a turn uses,
+// `mode_map` (`migrations/0128_session_modes.sql`) by the same `apply_session_mode` a turn uses,
 // and where each adapter actually ends up.
 // ---------------------------------------------------------------------------------------------
 

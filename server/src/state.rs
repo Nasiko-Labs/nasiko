@@ -413,10 +413,9 @@ impl AppState {
             .expect("failed to build http client");
         // Agent calls set their own per-request timeout where they need one other
         // than the agent-call budget.
-        let agent_client = crate::agent_client::build(
-            std::time::Duration::from_secs(config.agent_call_timeout_secs),
-            config.agent_allow_private_urls,
-        );
+        let agent_client = crate::agent_client::build(std::time::Duration::from_secs(
+            config.agent_call_timeout_secs,
+        ));
 
         // Platform-key embeddings and agent selection go through the in-process LLM router,
         // so any configured provider (OpenAI, Vertex, ...) serves them and the router alone
@@ -574,6 +573,9 @@ impl AppState {
         // From here on, a rebuild on this replica also has every other replica rebuild.
         let invalidations = crate::invalidation::Invalidations::start(redis.clone());
         crate::mcp::search_sync::install(&mut mcp, db.clone(), &invalidations);
+        // And a connector whose server says its tools changed is re-synced, which rebuilds the
+        // index just wrapped above.
+        crate::mcp::list_changed::install(&mcp, config.mcp_list_changed_max_streams);
 
         let coding_agent_ingest = crate::coding_agent_ingest_guard::IngestGuard::new(
             &config.coding_agent_ingest,
