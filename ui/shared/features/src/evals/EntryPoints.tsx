@@ -23,7 +23,7 @@ function readDismissed(): boolean {
   }
 }
 
-/** Monitor's entry card: shown only when Claude Code spend is significant and not put away with "Not now". */
+/** Monitor's entry card: shown when there is any Claude Code spend in the last 30 days and not put away with "Not now". */
 export function EvalsMonitorCard() {
   const hint = useMonitorHint()
   const [hidden, setHidden] = useState(readDismissed)

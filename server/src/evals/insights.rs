@@ -16,8 +16,6 @@ use super::view::{StepTimes, provider_name};
 pub const CLAUDE: &str = "claude";
 /// Tokens one replayed task is assumed to take when no eval says (the agent reads a lot).
 const DEFAULT_TASK_TOKENS: (f64, f64) = (300_000.0, 6_000.0);
-/// Spend over the window above which TokenOps suggests testing cheaper models.
-const HINT_MIN_SPEND_USD: f64 = 20.0;
 /// The card's window: a rolling 30 days, not the calendar month, which would empty it on the 1st.
 const HINT_WINDOW_DAYS: i64 = 30;
 /// Models the Models panel ticks for a first run.
@@ -332,7 +330,7 @@ pub async fn routing(
 pub struct MonitorHint {
     pub spend: f64,
     pub sessions: i64,
-    /// Whether the spend is worth testing cheaper models for.
+    /// Whether there is any Claude Code spend in the window to test cheaper models on.
     pub show: bool,
 }
 
@@ -353,7 +351,7 @@ pub async fn monitor_hint(db: &PgPool, user_id: Uuid, now: DateTime<Utc>) -> Res
     Ok(MonitorHint {
         spend,
         sessions,
-        show: spend >= HINT_MIN_SPEND_USD,
+        show: spend > 0.0,
     })
 }
 
