@@ -300,11 +300,20 @@ mod tests {
             path = askpass.path().to_owned();
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "owner only");
+            // Another test forking while the script was still open for writing leaves the child
+            // holding it open until it execs, and running it then fails with "Text file busy":
+            // retry that briefly.
             let answer = |prompt: &str| {
-                let out = std::process::Command::new(&path)
-                    .arg(prompt)
-                    .output()
-                    .unwrap();
+                let mut tries = 0;
+                let out = loop {
+                    match std::process::Command::new(&path).arg(prompt).output() {
+                        Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                            tries += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        result => break result.unwrap(),
+                    }
+                };
                 String::from_utf8(out.stdout).unwrap()
             };
             assert_eq!(
