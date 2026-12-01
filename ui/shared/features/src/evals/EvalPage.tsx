@@ -136,6 +136,13 @@ function stepsFor(scoped: boolean, sessions: number, second: string) {
     : [copy.steps.selected(sessions), second]
 }
 
+/** What the original sessions cost for these tasks; null when none of them is priced. */
+function originalCost(tasks: EvalTask[], count: number | null) {
+  const priced = tasks.filter((t) => t.original_cost != null)
+  if (!priced.length) return null
+  return { cost: priced.reduce((a, t) => a + (t.original_cost ?? 0), 0), tasks: count }
+}
+
 // --- Building ------------------------------------------------------------------------------------------------------
 
 function Building({
@@ -202,7 +209,16 @@ function Building({
         </Panel>
         <div>
           <p className="mb-1.5 text-xs text-muted-foreground">{copy.build.pickWhile}</p>
-          <ModelsPanel evalId={ev.id} picks={picks} setPicks={setPicks} builders={ev.builders} />
+          <ModelsPanel
+            evalId={ev.id}
+            picks={picks}
+            setPicks={setPicks}
+            builders={ev.builders}
+            original={originalCost(
+              ev.tasks_list.filter((t) => t.usable),
+              null,
+            )}
+          />
         </div>
       </div>
 
@@ -460,7 +476,16 @@ function Ready({
             </Collapsible>
           ) : null}
         </Panel>
-        <ModelsPanel evalId={ev.id} picks={picks} setPicks={setPicks} builders={ev.builders} />
+        <ModelsPanel
+          evalId={ev.id}
+          picks={picks}
+          setPicks={setPicks}
+          builders={ev.builders}
+          original={originalCost(
+            usable.filter((t) => ticked.has(t.id)),
+            usable.filter((t) => ticked.has(t.id)).length,
+          )}
+        />
       </div>
 
       <ActionBar

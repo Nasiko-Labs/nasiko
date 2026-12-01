@@ -143,6 +143,9 @@ pub struct TaskItem {
     pub keep_tests: usize,
     pub usable: bool,
     pub reason: Option<&'static str>,
+    /// What the original session that did this work cost, when priced: what every model is
+    /// compared with (the sessions' own model is never re-run).
+    pub original_cost: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -507,6 +510,7 @@ fn build_rows(input: &EvalInput) -> (Vec<BuildRow>, Vec<TaskItem>) {
                     keep_tests: task.pass_to_pass.len(),
                     usable: state == "ready",
                     reason,
+                    original_cost: input.original_costs.get(&row.id).copied(),
                 });
             }
         }

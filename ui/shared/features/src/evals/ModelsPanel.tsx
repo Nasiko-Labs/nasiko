@@ -1,13 +1,13 @@
 /**
- * The Models panel (PRD "Models panel"): models from the connected providers with their prices, the baseline pinned and
- * locked (or, when its provider isn't connected, the choice to connect it or compare against the original sessions),
- * the inflated-score warning before the run, unpriced models shown but disabled, and Advanced.
+ * The Models panel (PRD "Models panel"): the baseline is the original sessions (the sessions' own model is never
+ * re-run), with what they cost for the ticked tasks; then models from the connected providers with their prices, the
+ * inflated-score warning before the run, unpriced models shown but disabled, and Advanced.
  */
 import { Link } from '@tanstack/react-router'
-import { AlertTriangle, ChevronDown, Lock, Plus } from 'lucide-react'
+import { AlertTriangle, ChevronDown, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { cn } from '@nasiko/ui/lib/utils'
-import { asButton, Button } from '@nasiko/ui/primitives/button'
+import { Button } from '@nasiko/ui/primitives/button'
 import { Checkbox } from '@nasiko/ui/primitives/checkbox'
 import {
   Collapsible,
@@ -18,7 +18,8 @@ import { Label } from '@nasiko/ui/primitives/label'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { useModels } from './api'
 import { copy } from './copy'
-import { Callout, Chip, Panel, SectionLabel } from './parts'
+import { usd } from './logic'
+import { Chip, Panel, SectionLabel } from './parts'
 import type { ModelPicks } from './picks'
 
 export function ModelsPanel({
@@ -26,11 +27,14 @@ export function ModelsPanel({
   picks,
   setPicks,
   builders,
+  original,
 }: {
   evalId: string
   picks: ModelPicks
   setPicks: (p: ModelPicks) => void
   builders: readonly string[]
+  /** What the original sessions cost for the ticked tasks (`tasks` null: the ones built so far). */
+  original: { cost: number; tasks: number | null } | null
 }) {
   const models = useModels(evalId)
   const [advanced, setAdvanced] = useState(false)
@@ -44,66 +48,36 @@ export function ModelsPanel({
         </div>
       </Panel>
     )
-  const { baseline, baseline_connected: connected } = models.data
+  const { baseline } = models.data
   const toggle = (id: string, on: boolean) => {
     const next = new Set(picks.models)
     if (on) next.add(id)
     else next.delete(id)
     setPicks({ ...picks, models: next })
   }
-  const provider = baseline.provider
   return (
     <Panel title={copy.models.title} hint={copy.models.intro}>
       <SectionLabel>{copy.models.baseline}</SectionLabel>
-      {connected ? (
-        <div className="flex items-start gap-2.5 px-4 pt-2 pb-3">
-          <Checkbox checked disabled aria-label={copy.models.baselineLocked} className="mt-0.5" />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-medium">{baseline.name}</span>
-              <Chip tone="line">{copy.models.baseline}</Chip>
-            </div>
-            <div className="text-xs text-muted-foreground">
-              {provider} · {copy.models.price(baseline.input ?? 0, baseline.output ?? 0)}
-            </div>
-            <p className="mt-2 text-xs">{copy.models.baselineWhy}</p>
+      <div className="px-4 pt-2 pb-3">
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium">{copy.models.originalSessions}</span>
+          <Chip tone="line">{copy.models.baseline}</Chip>
+        </div>
+        <div className="text-xs text-muted-foreground">
+          {[baseline.name, baseline.provider].filter(Boolean).join(' · ')}
+        </div>
+        {original ? (
+          <div className="mt-1.5 flex items-baseline gap-1.5">
+            <span className="text-lg font-semibold tabular-nums">{usd(original.cost)}</span>
+            <span className="text-xs text-muted-foreground">
+              {original.tasks === null
+                ? copy.models.originalSoFar
+                : copy.models.originalFor(original.tasks)}
+            </span>
           </div>
-          <Lock aria-hidden className="size-4 text-muted-foreground" />
-        </div>
-      ) : (
-        <div className="px-4 pt-2 pb-3">
-          {picks.baseline === 'original' ? (
-            <Callout icon={AlertTriangle} className="text-xs">
-              {copy.models.usingOriginal}
-              <div className="mt-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setPicks({ ...picks, baseline: 'rerun' })}
-                >
-                  {copy.models.connect(provider)}
-                </Button>
-              </div>
-            </Callout>
-          ) : (
-            <Callout icon={AlertTriangle} tone="warn" className="text-xs">
-              {copy.models.notConnected(provider, baseline.name)}
-              <div className="mt-2 flex flex-wrap gap-2">
-                <Link to="/router" {...asButton({ size: 'sm' })}>
-                  {copy.models.connect(provider)}
-                </Link>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setPicks({ ...picks, baseline: 'original' })}
-                >
-                  {copy.models.useOriginal}
-                </Button>
-              </div>
-            </Callout>
-          )}
-        </div>
-      )}
+        ) : null}
+        <p className="mt-2 text-xs">{copy.models.originalWhy}</p>
+      </div>
       <SectionLabel>{copy.models.compareAgainst}</SectionLabel>
       <div className="flex flex-col gap-3.5 px-4 pt-1 pb-3">
         {models.data.models.map((m) => {

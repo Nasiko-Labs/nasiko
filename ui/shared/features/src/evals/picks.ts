@@ -2,10 +2,8 @@
 import type { ModelOption, ModelsList } from './types'
 
 export interface ModelPicks {
-  /** Picked model ids, the baseline not among them. */
+  /** Picked model ids. The sessions' own model is never re-run: every model is compared with the sessions. */
   models: ReadonlySet<string>
-  /** Re-run the baseline, or (its provider not connected) compare against the original sessions. */
-  baseline: 'rerun' | 'original'
   attempts: 1 | 3
 }
 
@@ -13,13 +11,11 @@ export interface ModelPicks {
 export function defaultPicks(list: ModelsList | undefined): ModelPicks {
   return {
     models: new Set(list?.models.filter((m) => m.suggested).map((m) => m.id) ?? []),
-    baseline: 'rerun',
     attempts: 1,
   }
 }
 
-/** The models a run sends, by name: the baseline first when it is re-run. */
+/** The models a run sends. */
 export function runModels(list: ModelsList, picks: ModelPicks): ModelOption[] {
-  const rerun = list.baseline_connected && picks.baseline === 'rerun'
-  return [...(rerun ? [list.baseline] : []), ...list.models.filter((m) => picks.models.has(m.id))]
+  return list.models.filter((m) => picks.models.has(m.id))
 }

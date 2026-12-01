@@ -54,11 +54,13 @@ describe('Evals (docs/superpowers/specs/2026-11-27-evals-redesign.md)', () => {
     // Ready: the funnel, the tasks, the models with the baseline pinned; the Run button carries its estimate.
     const run = await screen.findByRole(
       'button',
-      { name: /^Run 2 tasks on 3 models · about/ },
+      { name: /^Run 2 tasks on 2 models · about/ },
       { timeout: 10_000 },
     )
     expect(screen.getByText('2 ready to run')).toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: copy.models.baselineLocked })).toBeDisabled()
+    // The baseline is the original sessions, with what they cost for the ticked tasks.
+    expect(screen.getByText(copy.models.originalSessions)).toBeInTheDocument()
+    expect(screen.getByText(copy.models.originalFor(2))).toBeInTheDocument()
     expect(screen.getByText(copy.models.builder)).toBeInTheDocument()
     await userEvent.click(run)
 

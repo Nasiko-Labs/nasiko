@@ -1165,6 +1165,7 @@ export function seededTasks(r: RunRow[], sessions: SeedSession[]): EvalTask[] {
       keep_tests: 412,
       usable: true,
       reason: null,
+      original_cost: row.original.cost,
     }
   })
 }
