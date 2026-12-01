@@ -100,10 +100,24 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
         req.extensions_mut()
             .insert(super::delegate::SessionJti(jti));
     }
+    // When this session's person signed in, for a handler that needs a recent sign-in
+    // (`router::devices`): the token is the one `validate_bearer` just verified.
+    if let Some(signed_in_at) =
+        extract_token(req.headers()).and_then(|t| nasiko_auth::jwt::extract_sign_in_time(&t))
+    {
+        req.extensions_mut().insert(SessionSignedInAt(signed_in_at));
+    }
     crate::error_reporting::identify(&claims.sub);
     req.extensions_mut().insert(claims);
     next.run(req).await
 }
+
+/// When the caller signed in (seconds since the epoch): the session token's
+/// `auth_time` where it has one (a session entered from a dashboard), else its
+/// `iat`. Absent for a delegated token and for a
+/// token without the claim, which a recency check reads as "not recent".
+#[derive(Debug, Clone, Copy)]
+pub struct SessionSignedInAt(pub u64);
 
 /// True for a state-changing request that is authenticated only by the
 /// session cookie and that another origin started (NAS-1239).
@@ -141,7 +155,7 @@ pub fn cross_origin_refused() -> Response {
 }
 
 /// Only the `Authorization: Bearer` form — delegated tokens are never cookies.
-fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -312,7 +326,14 @@ pub async fn validate_bearer(
     let Some(token) = extract_token(headers) else {
         return Err((StatusCode::UNAUTHORIZED, "missing or invalid token"));
     };
-    validate_session_token(state, &token).await
+    let claims = validate_session_token(state, &token).await?;
+    // A device-bound token is only ever sent by the app itself, as a header. In
+    // a cookie it would ride on cross-site requests like any session cookie,
+    // which is exactly the exposure the phone's token must not have.
+    if claims.device_id.is_some() && bearer_token(headers).is_none() {
+        return Err((StatusCode::UNAUTHORIZED, "device tokens are bearer-only"));
+    }
+    Ok(claims)
 }
 
 /// [`validate_bearer`] minus the header extraction, for the one caller that
@@ -359,7 +380,15 @@ pub async fn validate_session_token(
     // then kill their live sessions, which is a policy change, not a fix.
     let caller_id = identity.user_id.parse::<uuid::Uuid>().ok();
     let hash = nasiko_auth::jwt::hash_jti(&jti);
-    let (revoked, caller_exists): (bool, bool) = match sqlx::query_as(
+    // A device-bound token names its device; the device must still be paired
+    // (not revoked) and belong to this very user. Same round trip, same
+    // fail-closed rule as the jti check. A `device` token whose `dev` claim is
+    // not a UUID is malformed and treated as a revoked device.
+    let device_claim = nasiko_auth::jwt::extract_device_id(token);
+    let device_id = device_claim
+        .as_deref()
+        .map(|d| d.parse::<uuid::Uuid>().unwrap_or(uuid::Uuid::nil()));
+    let (revoked, caller_exists, device_ok): (bool, bool, bool) = match sqlx::query_as(
         "SELECT
             EXISTS(
                 SELECT 1 FROM auth_tokens
@@ -368,10 +397,15 @@ pub async fn validate_session_token(
             EXISTS(
                 SELECT 1 FROM users
                 WHERE id = $2 AND deleted_at IS NULL
+            ),
+            $3::uuid IS NULL OR EXISTS(
+                SELECT 1 FROM user_devices
+                WHERE id = $3 AND user_id = $2 AND revoked_at IS NULL
             )",
     )
     .bind(&hash)
     .bind(caller_id)
+    .bind(device_id)
     .fetch_one(&state.db)
     .await
     {
@@ -384,6 +418,9 @@ pub async fn validate_session_token(
 
     if revoked {
         return Err((StatusCode::UNAUTHORIZED, "token revoked"));
+    }
+    if !device_ok {
+        return Err((StatusCode::UNAUTHORIZED, "device revoked"));
     }
 
     // Only enforced for an identity that names a UUID user: `caller_exists` is
@@ -401,7 +438,9 @@ pub async fn validate_session_token(
     // point at all — `state.auth.validate_token` above already rejects them
     // via `decode_jwt`/`decode_jwt_with_jti`'s `token_type` check (AUTH-3), so
     // every `identity` here is guaranteed to be a real user session.
-    Ok(Claims::from(identity))
+    let mut claims = Claims::from(identity);
+    claims.device_id = device_id;
+    Ok(claims)
 }
 
 pub(crate) fn extract_token(headers: &axum::http::HeaderMap) -> Option<String> {

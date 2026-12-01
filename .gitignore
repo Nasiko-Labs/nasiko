@@ -80,5 +80,7 @@ gke-key.json
 /opencode-agent/
 /*-agent.zip
 
+# A local Redis dump (the infra compose writes one into the repo root when run from here)
+dump.rdb
 # lakehouse local cold data
 /data/

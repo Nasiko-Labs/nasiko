@@ -130,6 +130,8 @@ criterion = { workspace = true }
 nasiko-bench-support = { workspace = true }
 # The harness turn e2e runs the real shim in-process.
 nasiko-harness-shim = { workspace = true }
+# A phone's signing key, for the device pairing / signed-resolve tests.
+p256 = { workspace = true }
 
 [[bench]]
 name = "control_plane"

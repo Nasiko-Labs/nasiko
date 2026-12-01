@@ -1,8 +1,12 @@
+pub mod attest;
 pub mod authz;
+pub mod canonical;
+pub mod chain;
 pub mod dispatcher;
 pub mod notifier;
 pub mod observer;
 pub mod repo;
+pub mod rules;
 pub mod store;
 pub mod target;
 pub mod types;
@@ -12,11 +16,18 @@ pub mod types;
 // `list_pending_for` — consolidated onto `store.rs`'s versions (the ones already in production
 // use via `HitlStore`/this crate root) since `repo.rs`'s copies had no callers outside its own
 // tests. `repo.rs` now uses `store::{HitlError, HitlRequestRow}` directly.
+pub use attest::{
+    AttestError, DecisionPayload, ExpectedDecision, RefreshPayload, SignedDecision, request_hash,
+};
 pub use authz::{HitlAction, HitlAuthzError, HitlIdentity, authorize_hitl_action};
+pub use chain::{
+    ChainDecision, ChainReport, DecisionProvenance, DecisionRecord, DecisionSurface, SignedRecord,
+};
 pub use dispatcher::{DispatcherConfig, NotifyError, ResumeNotifier};
 pub use notifier::RuntimeResumeNotifier;
 pub use observer::{HitlObserver, install_observer};
 pub use repo::{NewAuthRequired, NewSessionGrant, NewToolApproval, ResolveDecision};
+pub use rules::{RuleTarget, SigningRule, requires_signature};
 pub use store::{
     FailureKind, HitlError, HitlStore, PgHitlStore, ResolveOutcome, is_valid_mcp_mirror_link,
     resolve_display_row,

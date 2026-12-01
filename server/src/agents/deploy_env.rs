@@ -163,10 +163,16 @@ async fn inject_agent_state(
 /// server's base is what is left once that path is taken off. `None` when it does not end in
 /// that path: guessing a base would hand agents an address that does not exist.
 fn agent_state_url(gateway_public_url: &str) -> Option<String> {
-    let base = gateway_public_url
-        .trim_end_matches('/')
-        .strip_suffix(MCP_GATEWAY_PATH)?;
+    let base = server_public_base(gateway_public_url)?;
     Some(format!("{base}{AGENT_STATE_PATH}"))
+}
+
+/// The server's externally reachable base URL, read off `MCP_GATEWAY_PUBLIC_URL` (the
+/// server's `/api/mcp` URL). `None` when that does not end in `/api/mcp`.
+pub(crate) fn server_public_base(gateway_public_url: &str) -> Option<&str> {
+    gateway_public_url
+        .trim_end_matches('/')
+        .strip_suffix(MCP_GATEWAY_PATH)
 }
 
 #[cfg(test)]

@@ -176,6 +176,10 @@ sha2 = "0.10"
 # Already resolved transitively via jsonwebtoken; a direct dep for Ed25519
 # keygen (ring::signature::Ed25519KeyPair).
 ring = "0.17"
+# ECDSA P-256 verification of mobile HITL decisions signed in a phone's secure
+# hardware (`oss/hitl/src/attest.rs`). Already in the lock through the AWS SDK;
+# `pkcs8` reads the SubjectPublicKeyInfo the phones register.
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 hkdf = "0.12"
 hmac = "0.12"
 hex = "0.4"

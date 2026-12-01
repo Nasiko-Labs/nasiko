@@ -16,7 +16,7 @@ export const buildsSearchSchema = z.object({
 export type BuildsSearch = z.infer<typeof buildsSearchSchema>
 
 /** `/deploy`: the Build page's "Deploy again" / "Deploy as vX" prefill the name and version (design review 3). */
-export const DEPLOY_METHODS = ['upload', 'github', 'registry'] as const
+export const DEPLOY_METHODS = ['upload', 'github', 'registry', 'external'] as const
 export type DeployMethod = (typeof DEPLOY_METHODS)[number]
 
 export const deploySearchSchema = z.object({

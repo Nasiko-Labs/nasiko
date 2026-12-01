@@ -175,6 +175,42 @@ The registry host must be listed in the control plane's
 that require authentication are not supported yet — the server fetches
 manifests anonymously.
 
+### Connect an agent that runs elsewhere
+
+An A2A agent that already runs somewhere else (your own server, another cloud) can join Nasiko without being
+deployed by it. In the UI, open **Deploy an agent → External agent**; over the API:
+
+```bash
+# Check first: reads the card and says which agent it would be, writing nothing.
+curl -X POST "$NASIKO/api/agents/external" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"url": "https://agent.example.com", "dry_run": true}'
+# Add it (the same call without dry_run).
+curl -X POST "$NASIKO/api/agents/external" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"url": "https://agent.example.com"}'
+```
+
+- **The URL** is the agent card's URL, or the agent's address (its card is then read from
+  `/.well-known/agent-card.json`, then `/.well-known/agent.json`). The card must name the agent and its endpoint
+  and speak A2A 0.3 or 1.x. The address must be public unless the server sets `AGENT_ALLOW_PRIVATE_URLS=true`.
+- **Which agent it is.** One agent per owner, endpoint and card name: adding the same agent again (by its card URL
+  or its address) refreshes the card and keeps the agent's id, keys and history. A card with a new name is a new
+  agent; the old one is marked `unreachable`, saying why.
+- **Reachable or not.** Nasiko calls the endpoint when you add the agent: `running` if it answered, `unreachable`
+  if not. An unreachable agent is not offered to routing until a Sync finds it answering.
+- **Its credential.** If the card's `securitySchemes` asks callers for an API key in a header or a bearer token,
+  set it with `PUT /api/agents/{id}/credential` `{"value": "…"}` (or on the agent's page). Nasiko stores it
+  encrypted, never shows it again, and sends it on every call to the agent. OAuth 2, OpenID Connect and mutual TLS
+  are not supported yet.
+- **Using Nasiko's services.** `POST /api/agents/{id}/connect` returns the environment to set on the agent:
+  `OPENAI_BASE_URL`/`OPENAI_API_KEY` (and the Anthropic pair) for the LLM router, `MCP_GATEWAY_URL` and
+  `MCP_GATEWAY_TOKEN` for Nasiko's MCP tools, and `OTEL_EXPORTER_OTLP_*` for traces and logs
+  (`POST /api/otlp/v1/{traces,logs}`). Each call issues new keys. MCP tool calls work on requests Nasiko sent the
+  agent, as long as the agent forwards the `traceparent` header it received.
+- **When it moves.** Nasiko never re-reads a card on its own. After the agent moves or its card changes, run
+  **Sync** on its page, or `POST /api/agents/{id}/sync` with `{"url": "<its new address>"}` (or no body to read
+  the stored card URL again). The agent keeps its id; a card with another name is refused (add it as a new agent).
+- Nasiko never starts, stops or scales an external agent: it has no restart, stop or scale actions.
+
 ### Manage secrets
 
 Secrets are encrypted env vars injected into agent containers at runtime. There are two scopes:

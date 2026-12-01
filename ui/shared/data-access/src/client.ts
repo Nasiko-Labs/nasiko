@@ -131,13 +131,19 @@ export const isRetryable = (err: unknown) =>
 /** Where API paths resolve. Empty: the page's own origin. */
 let apiBase = ''
 
+/** What a cross-origin API call carries: the session cookie, unless the edition signs in another way. */
+let crossOriginCredentials: RequestCredentials = 'include'
+
 /**
  * Point every API call at another origin, once at boot before `mount()`: for an edition whose page and API are on
- * different hosts. Its cookie then rides cross-origin (`credentials: 'include'`), so that API must allow this origin.
+ * different hosts. Its cookie then rides cross-origin (`credentials: 'include'`), so that API must allow this origin
+ * with credentials. An edition that authenticates with a bearer token and has no cookie (the companion app) passes
+ * `cookies: false`: its calls carry none, and the API only has to let its origin read the answer.
  */
-export function setApiBase(url: string) {
+export function setApiBase(url: string, options: { cookies?: boolean } = {}) {
   apiBase = url
   apiBaseUnresolved = false
+  crossOriginCredentials = options.cookies === false ? 'omit' : 'include'
 }
 
 /** An edition that has to look its API base up marks a failed lookup, so a guide doesn't guess where the API is. */
@@ -155,7 +161,7 @@ export function apiUrl(path: string): URL {
 }
 
 const credentialsFor = (url: URL): RequestCredentials =>
-  url.origin === globalThis.location?.origin ? 'same-origin' : 'include'
+  url.origin === globalThis.location?.origin ? 'same-origin' : crossOriginCredentials
 
 /**
  * A raw request to the API, for streams: the base and credentials `apiFetch` uses, and nothing else (no deadline,

@@ -8,6 +8,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Button } from '@nasiko/ui/primitives/button'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { meQuery } from '@nasiko/data-access/auth'
+import { ExternalAgentPanel } from '@nasiko/features/deploy/components/ExternalConnection'
 import { HubTimeline } from '@nasiko/features/hub/components/HubTimeline'
 import { useAgentRouting } from '@nasiko/features/router/api'
 import { copy as routerCopy } from '@nasiko/features/router/copy'
@@ -17,7 +18,7 @@ import { Description, Section } from '../components/bits'
 import { copy } from '../copy'
 import { relTime } from '../format'
 import type { AgentView } from '../normalize'
-import type { DisplayStatus } from '../status'
+import { isExternal, type DisplayStatus } from '../status'
 import { CRASH_LINES_SHOWN } from '../tuning'
 import { NotDeployedPrompt } from './NotDeployedPrompt'
 import { TokenOptimization } from './TokenOptimization'
@@ -44,6 +45,10 @@ export function OverviewTab({
   // Needs attention covers `crashed` and `failed`; a failed deploy isn't a crash.
   const failed = raw === 'failed'
   const cardTitle = failed ? copy.failedTitle : copy.crashTitle
+  // Sync, the credential and the connection settings are the owner's alone (not a superuser's): Sync can send the
+  // owner's messages and credential to another host (nasiko-cloud-rs `external.rs` `owned_external_agent`).
+  const me = useQuery(meQuery).data
+  const ownsExternal = isExternal(agent) && !!me?.sub && me.sub === agent.ownerId
 
   return (
     <div className="space-y-4">
@@ -90,6 +95,8 @@ export function OverviewTab({
           </Button>
         </section>
       ) : null}
+
+      {ownsExternal ? <ExternalAgentPanel agentId={agent.id} metadata={agent.metadata} /> : null}
 
       {display === 'not-deployed' && !agent.isHarness ? (
         <Section title={copy.activeVersion}>

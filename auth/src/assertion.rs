@@ -47,6 +47,13 @@ pub struct AssertionClaims {
     pub token_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    /// When the person signed in at the issuer (seconds since the epoch), as
+    /// OIDC's claim of the same name. A sign-in assertion can be minted from a
+    /// session that is days old, so the workspace dates its own session from
+    /// this and not from the moment it was entered. Absent from an issuer that
+    /// predates the claim, and from delegation assertions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<u64>,
 }
 
 /// Longest an assertion may live. The BFF signs for less; the CP keeps the
@@ -115,6 +122,7 @@ impl AssertionSigner {
             exp: now + 5,
             token_type: ASSERTION_TOKEN_TYPE.into(),
             nonce: None,
+            auth_time: None,
         };
         let token = self.sign(&probe)?;
         let jwks = Jwks {
@@ -204,6 +212,8 @@ pub struct VerifiedAssertion {
     pub expires_at: u64,
     pub issuer: String,
     pub nonce: Option<String>,
+    /// When the person signed in at the issuer, if it said.
+    pub auth_time: Option<u64>,
 }
 
 /// Returned when the header names a `kid` the JWKS does not contain; the
@@ -270,6 +280,7 @@ pub fn verify_assertion(
         expires_at: c.exp,
         issuer: c.iss,
         nonce: c.nonce,
+        auth_time: c.auth_time,
     })
 }
 
@@ -516,6 +527,7 @@ mod tests {
             exp: now + 30,
             token_type: ASSERTION_TOKEN_TYPE.into(),
             nonce: None,
+            auth_time: None,
         };
         let token = signer.sign(&claims).unwrap();
         let ring = AssertionKeyRing {

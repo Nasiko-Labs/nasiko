@@ -272,6 +272,19 @@ pub struct Config {
     /// loop expires it. `oss/hitl`'s own store applies this at row-creation time — see
     /// `PgHitlStore::with_ttl_days`.
     pub hitl_request_ttl_days: i64,
+    /// Lifetime of a paired phone's device-bound session token (`oss/server/src/router/devices.rs`).
+    /// Renewed by a signed refresh before it lapses; revoking the device ends it at once.
+    pub device_token_ttl_days: u64,
+    /// How long a pairing code shown on a phone stays confirmable.
+    pub device_pairing_ttl_secs: i64,
+    /// How recently the session that confirms a pairing must have signed in
+    /// (`DEVICE_PAIRING_MAX_SESSION_AGE_SECS`, default 600; `0` turns the check
+    /// off). Pairing turns a browser session into a phone that can approve for
+    /// 30 days and renews itself, so a session left open for days is not enough.
+    pub device_pairing_max_session_age_secs: u64,
+    /// Accepted clock difference, either way, between a phone's `signed_at` and the server on a
+    /// signed decision or refresh proof.
+    pub device_signature_skew_secs: i64,
     /// `nasiko_hitl::dispatcher::DispatcherConfig`'s remaining tunables (the `mcp_tool`-origin
     /// resume dispatcher, `oss/hitl/src/dispatcher.rs`) — every comparable tunable elsewhere in
     /// this codebase goes through this single `Config` struct, and `hitl_request_ttl_days` right
@@ -390,6 +403,13 @@ pub struct Config {
     /// per calling agent. AGENT_PEER_CALL_RATE_LIMIT_PER_MINUTE, default 300, clamped 1-10000.
     /// Over it gets a 429 with `Retry-After`. Counted in memory by each server process.
     pub agent_peer_call_rate_limit_per_minute: u32,
+    /// OTLP requests per minute one external agent may send to `/api/otlp/v1/*`, counted per
+    /// agent. OTLP_INGEST_RATE_LIMIT_PER_MINUTE, default 6000, floored at 1. Over it gets a 429
+    /// with `Retry-After`.
+    pub otlp_ingest_rate_limit_per_minute: u32,
+    /// Largest OTLP request body `/api/otlp/v1/*` accepts, after decompression.
+    /// OTLP_INGEST_MAX_BODY_BYTES, default 8 MiB, floored at 1. Larger gets a 413.
+    pub otlp_ingest_max_body_bytes: usize,
     /// Most body bytes one agent state listing page carries. AGENT_STATE_LIST_BYTES_BUDGET,
     /// default 8 MiB, floored at 1. A page stops before the next row would pass it and hands back
     /// a cursor, so a short page is normal; a single row larger than it still lists, alone.
@@ -960,6 +980,13 @@ impl Config {
             // it has to live at least as long.
             flow_timeout_secs: env_parse("NASIKO_FLOW_TIMEOUT_SECS", 600),
             hitl_request_ttl_days: env_parse("HITL_REQUEST_TTL_DAYS", 7),
+            device_token_ttl_days: env_parse("DEVICE_TOKEN_TTL_DAYS", 30),
+            device_pairing_ttl_secs: env_parse("DEVICE_PAIRING_TTL_SECS", 300),
+            device_pairing_max_session_age_secs: env_parse(
+                "DEVICE_PAIRING_MAX_SESSION_AGE_SECS",
+                600,
+            ),
+            device_signature_skew_secs: env_parse("DEVICE_SIGNATURE_SKEW_SECS", 300),
             // Defaults match `nasiko_hitl::dispatcher::DispatcherConfig::default()` exactly, so
             // an unset env var changes nothing.
             hitl_resume_poll_interval_secs: env_parse("HITL_RESUME_POLL_INTERVAL_SECS", 5),
@@ -1000,6 +1027,10 @@ impl Config {
                 300,
             )
             .clamp(1, 10_000),
+            otlp_ingest_rate_limit_per_minute: env_parse("OTLP_INGEST_RATE_LIMIT_PER_MINUTE", 6000)
+                .max(1),
+            otlp_ingest_max_body_bytes: env_parse("OTLP_INGEST_MAX_BODY_BYTES", 8 * 1024 * 1024)
+                .max(1),
             agent_state_list_bytes_budget: env_parse(
                 "AGENT_STATE_LIST_BYTES_BUDGET",
                 8 * 1024 * 1024,

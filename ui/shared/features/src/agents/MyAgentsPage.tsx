@@ -65,6 +65,7 @@ import { MINE_TABS, type DeletedNote, type MineSearch } from './search'
 import {
   actionsFor,
   displayStatus,
+  isExternal,
   isHarness,
   STATUS,
   TAB_STATUSES,
@@ -106,7 +107,11 @@ export function MyAgentsPage({
 
   const rows = useMemo(
     () =>
-      (q.data ?? []).map((a) => ({ a, id: a.id, display: displayStatus(a.status, isHarness(a)) })),
+      (q.data ?? []).map((a) => ({
+        a,
+        id: a.id,
+        display: displayStatus(a.status, isHarness(a), isExternal(a)),
+      })),
     [q.data],
   )
   const rowIds = rows.map((r) => r.id).join(',')

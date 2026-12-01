@@ -624,7 +624,13 @@ async fn complete_sign_in(
                 workspace = %verified.workspace,
                 "assertion sign-in: signed in"
             );
-            SignInOutcome::SignedIn(result.token)
+            match session_dated_by_sign_in(state, result, verified.auth_time).await {
+                Ok(token) => SignInOutcome::SignedIn(token),
+                Err(e) => {
+                    tracing::error!(error = %e, "assertion sign-in: could not issue the session");
+                    SignInOutcome::Refused("user_save_failed".into())
+                }
+            }
         }
         Err(nasiko_auth::AuthError::NotInvited) => SignInOutcome::Refused("not_invited".into()),
         Err(nasiko_auth::AuthError::Disabled) => {
@@ -651,6 +657,37 @@ async fn complete_sign_in(
             SignInOutcome::Refused("user_save_failed".into())
         }
     }
+}
+
+/// The workspace session for an assertion sign-in, dated by the sign-in at the
+/// dashboard and not by this moment. The dashboard signs an assertion from any
+/// live session of its own, and the app re-enters the workspace without asking
+/// the person for anything, so "this token is new" says nothing about when they
+/// last proved who they are. A dashboard that sends no `auth_time` (one from
+/// before the claim) gets a session dated at the epoch: never recent, which is
+/// the only safe reading of "unknown".
+///
+/// The upsert's own token is revoked, never handed out: it is dated now.
+async fn session_dated_by_sign_in(
+    state: &AppState,
+    signed_in: nasiko_auth::LoginResult,
+    auth_time: Option<u64>,
+) -> Result<String, nasiko_auth::AuthError> {
+    let identity = nasiko_auth::Identity {
+        user_id: signed_in.user_id,
+        username: signed_in.username,
+        is_superuser: signed_in.is_superuser,
+    };
+    let token = state
+        .auth
+        .issue_token_signed_in_at(&identity, auth_time.unwrap_or(0))
+        .await?;
+    if let Some(jti) = nasiko_auth::jwt::extract_jti(&signed_in.token)
+        && let Err(e) = state.auth.revoke_token(&jti).await
+    {
+        tracing::warn!(error = %e, "assertion sign-in: unused token not revoked");
+    }
+    Ok(token)
 }
 
 /// The address as this workspace stores it. The upsert and the members-only
