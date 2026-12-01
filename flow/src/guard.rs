@@ -330,13 +330,18 @@ impl FlowGuard {
             return;
         };
 
-        let _: () = redis::cmd("HINCRBY")
+        // Never let depth go below zero: an unmatched return (e.g. a direct call after a
+        // parallel fan-out) would otherwise store -1, which later reads back as u32::MAX.
+        let depth: i64 = redis::cmd("HINCRBY")
             .arg(&key)
             .arg("depth")
             .arg(-1i32)
             .query_async(&mut conn)
             .await
-            .unwrap_or(());
+            .unwrap_or(0);
+        if depth < 0 {
+            let _: () = conn.hset(&key, "depth", 0u32).await.unwrap_or(());
+        }
 
         let chain: String = conn.hget(&key, "call_chain").await.unwrap_or_default();
         if let Some(pos) = chain.rfind(',') {

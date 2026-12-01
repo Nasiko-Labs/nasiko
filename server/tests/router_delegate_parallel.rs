@@ -229,5 +229,5 @@ async fn planner_fans_out_to_three_agents_concurrently() {
             .unwrap();
     assert_eq!(status, "success");
     assert!(maf_id.is_none(), "ephemeral run has no saved workflow");
-    assert!(tokens > 0, "token usage recorded");
+    assert_eq!(tokens, 0, "direct delegation skips MAF LLM calls");
 }

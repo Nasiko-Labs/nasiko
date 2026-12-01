@@ -765,6 +765,7 @@ pub(crate) async fn orchestrator_stream(
     } else {
         nasiko_react_agent::ApiKeySource::Server
     };
+    let custom_provider = platform_custom_provider(&state.db).await;
     let mut config = OrchestratorConfig {
         // `state.config.openai_model` is already loaded via `env_or("OPENAI_MODEL",
         // "gpt-4o-mini")` (oss/config/src/lib.rs) — read that shared, validated
@@ -789,8 +790,12 @@ pub(crate) async fn orchestrator_stream(
         // `OPENAI_API_KEY`) are picked by the router via `DEFAULT_PROVIDER`.
         api_key: saved_key,
         api_key_source,
+        llm_headers: Vec::new(),
+        custom_provider: custom_provider.clone(),
+        native_history: true,
         max_turns: 10,
-        temperature: Some(0.2),
+        // Newer Anthropic models on Bedrock refuse `temperature` (HTTP 400): omit it there.
+        temperature: if custom_provider.is_some() { None } else { Some(0.2) },
         policy: policy.clone(),
         preamble,
         outbound_prefix: org_context,
@@ -983,6 +988,7 @@ pub(crate) async fn orchestrator_stream(
             sub: user_id.to_string(),
             username: String::new(),
             is_superuser: false,
+            device_id: None,
         };
         extra_tools.extend(crate::cp_mcp::tools::build_react_tools(state, &cp_claims));
     }
@@ -1601,6 +1607,28 @@ fn append_current_time_part(
     let tagging = nasiko_agent_proxy::context_part::tagging_for_method(&req.method);
     if let Some(message) = req.params.as_mut().and_then(|p| p.get_mut("message")) {
         crate::current_time::append_current_time(message, clock, tagging);
+    }
+}
+
+/// The `custom_providers` row behind a non-built-in `DEFAULT_PROVIDER` (e.g. `aws-bedrock`),
+/// so the orchestrator's platform call reaches it. `None` for built-ins or on read failure.
+async fn platform_custom_provider(
+    db: &sqlx::PgPool,
+) -> Option<nasiko_llm_router::resolver::CustomProvider> {
+    use nasiko_llm_router::resolver::RegistryStore;
+    let provider = nasiko_llm_router::config::GatewayConfig::from_env().default_provider;
+    if nasiko_llm_router::resolver::is_builtin_provider(&provider) {
+        return None;
+    }
+    match nasiko_llm_router::resolver::PgRegistry::new(db.clone())
+        .fetch_custom_provider(&provider, None)
+        .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(error = %e, provider = %provider, "custom provider read failed");
+            None
+        }
     }
 }
 

@@ -41,7 +41,7 @@ use super::dialect::{bedrock_region, bedrock_region_prefix};
 
 /// Bedrock requires `maxTokens` in `inferenceConfig`; used when neither config nor
 /// request sets it.
-const DEFAULT_MAX_TOKENS: i64 = 4096;
+const DEFAULT_MAX_TOKENS: i64 = 32768;
 /// Bedrock accepts at most this many cache points in one request, on Claude and Nova alike.
 const MAX_CACHE_POINTS: usize = 4;
 

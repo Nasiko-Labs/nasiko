@@ -26,6 +26,7 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
 async-stream = { workspace = true }
+nasiko-observability = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }

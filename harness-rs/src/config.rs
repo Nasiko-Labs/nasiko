@@ -43,7 +43,11 @@ impl HarnessConfig {
             None => DEFAULT_MAX_TURNS,
         };
         Ok(Self {
-            model: get("NASIKO_HARNESS_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            // Platform deploys inject `OPENAI_MODEL` (router wiring); honour it when the
+            // harness-specific override is absent.
+            model: get("NASIKO_HARNESS_MODEL")
+                .or_else(|| get("OPENAI_MODEL"))
+                .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             base_url: get("OPENAI_BASE_URL"),
             api_key: get("OPENAI_API_KEY"),
             workspace: get("NASIKO_HARNESS_WORKSPACE").map(PathBuf::from),

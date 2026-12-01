@@ -1,6 +1,7 @@
 //! Claude-Code-like built-in coding tools (read/write/edit files, glob, grep, bash) for a
 //! Rust agent harness, all confined to a [`Workspace`] root.
 
+mod gateway;
 mod text;
 mod tools;
 mod workspace;
@@ -9,6 +10,10 @@ pub use text::{OUTPUT_CAP, apply_edit, glob_to_regex, number_lines, truncate_out
 pub use tools::{
     BashArgs, BashTool, EditFileArgs, EditFileTool, GlobArgs, GlobTool, GrepArgs, GrepTool,
     ReadFileArgs, ReadFileTool, WriteFileArgs, WriteFileTool, walk_files,
+};
+pub use gateway::{
+    Gateway, WsFetchArgs, WsFetchItem, WsFetchTool, WsSaveArgs, WsSaveItem, WsSaveTool,
+    gateway_tools, parse_result, resolve_fetch_items, resolve_save_items, rpc_request,
 };
 pub use workspace::{Workspace, resolve_lexical};
 
@@ -21,10 +26,14 @@ pub enum ToolError {
     Io(String),
     #[error("edit failed: {0}")]
     Edit(String),
+    #[error("invalid arguments: {0}")]
+    Invalid(String),
     #[error("invalid pattern: {0}")]
     Pattern(String),
     #[error("command timed out after {0}s")]
     Timeout(u64),
+    #[error("workspace gateway: {0}")]
+    Gateway(String),
 }
 
 /// Which built-in tools to expose.

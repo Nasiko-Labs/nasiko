@@ -52,7 +52,7 @@ async fn run_prompt(
     cx: ConnectionTo<Client>,
 ) -> Result<StopReason, agent_client_protocol::Error> {
     let text = prompt_text(&req.prompt);
-    let mut rx = crate::runner::run_prompt(&cfg, &root, &text)
+    let mut rx = crate::runner::run_prompt(&cfg, &root, &text, None)
         .await
         .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
     let mut mapper = AcpMapper::default();

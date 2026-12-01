@@ -157,6 +157,7 @@ pub fn to_workflow(
             deps.dedup();
             let mut ext = serde_json::Map::new();
             ext.insert("depends_on".into(), serde_json::json!(deps));
+            ext.insert("direct".into(), serde_json::json!(true));
             MafStep {
                 step_id: Uuid::new_v4(),
                 step_index: pos as i32,

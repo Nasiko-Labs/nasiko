@@ -1,0 +1,58 @@
+{
+  "capabilities": {
+    "pushNotifications": false,
+    "streaming": true
+  },
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "description": "Video producer agent built on the Nasiko Rust harness: storyboards, renders animated 1080p slides and SVG chart overlays with Pillow, CairoSVG, and FFmpeg (via video_kit), stitches clips, inspects frames, and syncs deliverables with the user's shared workspace.",
+  "name": "harness_video",
+  "preferredTransport": "JSONRPC",
+  "protocolVersion": "0.2.9",
+  "provider": {
+    "organization": "Nasiko",
+    "url": "https://nasiko.io"
+  },
+  "skills": [
+    {
+      "description": "Plan video storyboards and render animated 1080p MP4 slides, staggered bullet reveals, and SVG chart overlays using video_kit.py, Pillow, CairoSVG, and FFmpeg.",
+      "id": "video_production",
+      "name": "Video Production",
+      "tags": [
+        "video",
+        "ffmpeg",
+        "pillow",
+        "cairosvg",
+        "animation",
+        "slides"
+      ]
+    },
+    {
+      "description": "Concatenate MP4 clips, probe video metadata, extract PNG frames for visual QA, and sync files to/from the user's shared workspace via ws_fetch/ws_save.",
+      "id": "video_post_and_sync",
+      "name": "Clip Stitching & Workspace Sync",
+      "tags": [
+        "concat",
+        "ffprobe",
+        "qa",
+        "workspace",
+        "ws_fetch",
+        "ws_save"
+      ]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0",
+      "url": "http://0.0.0.0:__PORT__/"
+    }
+  ],
+  "url": "http://localhost:8000/",
+  "version": "0.1.2",
+  "writable": true
+}

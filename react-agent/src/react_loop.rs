@@ -18,6 +18,7 @@ use crate::guard::CallGuard;
 use crate::policy::DelegationPolicy;
 use crate::registry::{AgentInfo, AgentRegistry, RegistrySource};
 use crate::tool::with_call_target;
+use tracing::Instrument as _;
 use crate::tool::{A2aTool, A2aToolError};
 use nasiko_types::agent_call::AgentCallHandle;
 
@@ -152,6 +153,46 @@ mod agent_tool_gate_tests {
     }
 }
 
+/// The `execute_tool` span for one executed tool (OTel GenAI semconv). The collector turns these
+/// spans into `tool_calls` rows, so worker-local tools (`bash`, `edit`, ...) become visible.
+fn tool_span(name: &str, call_id: &str, args_len: usize) -> tracing::Span {
+    tracing::info_span!(
+        "execute_tool",
+        otel.name = %format!("execute_tool {name}"),
+        gen_ai.operation.name = "execute_tool",
+        gen_ai.tool.name = %name,
+        tool.name = %name,
+        gen_ai.tool.call.id = %call_id,
+        gen_ai.tool.call.arguments.size = args_len as u64,
+        gen_ai.tool.call.result.size = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    )
+}
+
+/// Runs one tool call inside its `execute_tool` span, marking `error.type` on failure.
+async fn traced_tool_call<T, E, F>(
+    name: &str,
+    call_id: &str,
+    args_len: usize,
+    fut: F,
+) -> Result<T, E>
+where
+    T: AsRef<str>,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let span = tool_span(name, call_id, args_len);
+    let result = fut.instrument(span.clone()).await;
+    match &result {
+        Ok(out) => {
+            span.record("gen_ai.tool.call.result.size", out.as_ref().len() as u64);
+        }
+        Err(_) => {
+            span.record("error.type", "tool_error");
+        }
+    }
+    result
+}
+
 /// What the model is told when a call is blocked, in the tool-result context.
 ///
 /// One wording for both loops. They had drifted — one said `Blocked:` and the
@@ -195,6 +236,15 @@ fn record_refusal(failures: &mut HashMap<String, usize>, tool_name: &str) -> usi
 /// calling it. Left alone, the model re-calls a failing agent until it runs out
 /// of turns, and every retry is another paid completion.
 const MAX_AGENT_FAILURES: usize = 2;
+
+/// Counts a failed call toward the retry limit. Only agent calls count: a local tool
+/// (`write_file`, `bash`, ...) failing on bad arguments is a fixable model error, and
+/// blocking it strands the run (e.g. no way left to create files or run tests).
+fn record_failure(failures: &mut HashMap<String, usize>, tool_name: &str) {
+    if is_agent_tool(tool_name) {
+        *failures.entry(tool_name.to_string()).or_default() += 1;
+    }
+}
 
 /// Whether `tool_name` has failed often enough in this request to stop calling it.
 fn gave_up_on(failures: &HashMap<String, usize>, tool_name: &str) -> bool {
@@ -457,6 +507,44 @@ pub enum ApiKeySource {
     Server,
 }
 
+/// Splits native history into the request's prompt (last message) and prior chat history.
+fn native_request_messages(history: &[Message]) -> (Message, Vec<Message>) {
+    let (last, prior) = history
+        .split_last()
+        .expect("native history starts with the user query");
+    (last.clone(), prior.to_vec())
+}
+
+/// One tool turn as native messages: the assistant's text + tool calls, then one user
+/// message carrying each call's result under its call id.
+fn native_turn_messages(text: &str, tool_calls: &[ToolCall], results: &[String]) -> Vec<Message> {
+    use rig::OneOrMany;
+    use rig::completion::message::{Text, ToolResult, ToolResultContent, UserContent};
+    let mut assistant: Vec<AssistantContent> = Vec::new();
+    if !text.trim().is_empty() {
+        assistant.push(AssistantContent::Text(Text { text: text.to_string() }));
+    }
+    assistant.extend(tool_calls.iter().cloned().map(AssistantContent::ToolCall));
+    let user: Vec<UserContent> = tool_calls
+        .iter()
+        .zip(results)
+        .map(|(tc, r)| {
+            UserContent::ToolResult(ToolResult {
+                id: tc.id.clone(),
+                content: OneOrMany::one(ToolResultContent::Text(Text { text: r.clone() })),
+            })
+        })
+        .collect();
+    let mut out = Vec::new();
+    if let Ok(content) = OneOrMany::many(assistant) {
+        out.push(Message::Assistant { content });
+    }
+    if let Ok(content) = OneOrMany::many(user) {
+        out.push(Message::User { content });
+    }
+    out
+}
+
 /// Configuration for the orchestrator.
 #[derive(Debug, Clone)]
 pub struct OrchestratorConfig {
@@ -495,6 +583,18 @@ pub struct OrchestratorConfig {
     /// Whether each agent call carries the current date and time as its own part, after
     /// `outbound_prefix` (`nasiko_types::agent_clock`). Off by default: the server switches it on.
     pub clock: AgentClock,
+    /// Extra HTTP headers on every model call (e.g. `traceparent`, which the LLM router
+    /// requires on agent calls).
+    pub llm_headers: Vec<(String, String)>,
+    /// The `custom_providers` row backing a non-built-in `DEFAULT_PROVIDER` (e.g.
+    /// `aws-bedrock`), resolved by the caller from the DB. `None` for built-ins.
+    pub custom_provider: Option<nasiko_llm_router::resolver::CustomProvider>,
+    /// Send the run as a growing list of native messages (assistant tool calls, then
+    /// tool results by call id) instead of re-packing a sliding window into one user
+    /// message each turn. Each request then extends the previous one byte for byte,
+    /// so the provider prompt cache reads prior turns instead of re-writing them.
+    /// Streaming loop only. Off by default.
+    pub native_history: bool,
 }
 
 impl Default for OrchestratorConfig {
@@ -512,6 +612,9 @@ impl Default for OrchestratorConfig {
             outbound_prefix: None,
             attachment_note: None,
             clock: AgentClock::OFF,
+            llm_headers: Vec::new(),
+            custom_provider: None,
+            native_history: false,
         }
     }
 }
@@ -827,7 +930,14 @@ impl Orchestrator {
                     tracing::info!(turn = turn_idx + 1, tool = %name, "executing tool");
 
                     let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result = with_call_target(target, toolset.call(name, args_str)).await;
+                    let result =
+                        traced_tool_call(
+                            name,
+                            &tc.id,
+                            args_str.len(),
+                            with_call_target(target, toolset.call(name, args_str)),
+                        )
+                            .await;
                     finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to trace or reason over — stop the whole run
@@ -892,7 +1002,7 @@ impl Orchestrator {
                                 g.after_call(&agent_display, tokens_per_call).await;
                             }
                             tracing::warn!(tool = %name, error = %e, "tool failed");
-                            *failures.entry(name.clone()).or_default() += 1;
+                            record_failure(&mut failures, name);
                             results_for_context.push(format!("[{}] Error: {}", name, e));
                         }
                     }
@@ -1114,6 +1224,8 @@ async fn run_stream_inner(
     // without a single successful call differently — see [`DelegationPolicy`].
     let mut delegated = false;
     let mut failures: HashMap<String, usize> = HashMap::new();
+    // `native_history`: the whole run as native messages, append-only.
+    let mut history: Vec<Message> = vec![Message::user(user_query)];
 
     for turn_idx in 0..config.max_turns {
         if let Some(g) = guard
@@ -1168,8 +1280,12 @@ async fn run_stream_inner(
                 .is_some_and(|p| p.buffer_every_turn());
 
         if use_non_streaming {
-            let mut req = model
-                .completion_request(Message::user(&user_prompt))
+            let mut req = (if config.native_history {
+                let (prompt, prior) = native_request_messages(&history);
+                model.completion_request(prompt).messages(prior)
+            } else {
+                model.completion_request(Message::user(&user_prompt))
+            })
                 .preamble(preamble.clone())
                 .tools(tool_defs.clone());
 
@@ -1322,7 +1438,14 @@ async fn run_stream_inner(
 
                     let started = std::time::Instant::now();
                     let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result = with_call_target(target, toolset.call(name, args_str)).await;
+                    let result =
+                        traced_tool_call(
+                            name,
+                            &tc.id,
+                            args_str.len(),
+                            with_call_target(target, toolset.call(name, args_str)),
+                        )
+                            .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
                     finish_agent_call(call_handle, &result);
 
@@ -1384,7 +1507,7 @@ async fn run_stream_inner(
                                 g.after_call(&agent_display, tokens_per_call).await;
                             }
                             let err_str = e.to_string();
-                            *failures.entry(name.clone()).or_default() += 1;
+                            record_failure(&mut failures, name);
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
                                     agent: agent_display,
@@ -1400,6 +1523,13 @@ async fn run_stream_inner(
                 }
 
                 let combined = results_for_context.join("\n\n");
+                if config.native_history {
+                    history.extend(native_turn_messages(
+                        &text_parts.join(""),
+                        &tool_calls,
+                        &results_for_context,
+                    ));
+                }
                 context.push_tool_result(
                     &tool_calls
                         .iter()
@@ -1428,8 +1558,12 @@ async fn run_stream_inner(
             }
         } else {
             // Streaming path (turn 0 or when we want real-time output)
-            let mut req = model
-                .completion_request(Message::user(&user_prompt))
+            let mut req = (if config.native_history {
+                let (prompt, prior) = native_request_messages(&history);
+                model.completion_request(prompt).messages(prior)
+            } else {
+                model.completion_request(Message::user(&user_prompt))
+            })
                 .preamble(preamble.clone())
                 .tools(tool_defs.clone());
 
@@ -1580,7 +1714,14 @@ async fn run_stream_inner(
 
                     let started = std::time::Instant::now();
                     let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result = with_call_target(target, toolset.call(name, args_str)).await;
+                    let result =
+                        traced_tool_call(
+                            name,
+                            &tc.id,
+                            args_str.len(),
+                            with_call_target(target, toolset.call(name, args_str)),
+                        )
+                            .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
                     finish_agent_call(call_handle, &result);
 
@@ -1642,7 +1783,7 @@ async fn run_stream_inner(
                                 g.after_call(&agent_display, tokens_per_call).await;
                             }
                             let err_str = e.to_string();
-                            *failures.entry(name.clone()).or_default() += 1;
+                            record_failure(&mut failures, name);
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
                                     agent: agent_display,
@@ -1658,6 +1799,13 @@ async fn run_stream_inner(
                 }
 
                 let combined = results_for_context.join("\n\n");
+                if config.native_history {
+                    history.extend(native_turn_messages(
+                        &text_parts.join(""),
+                        &tool_calls,
+                        &results_for_context,
+                    ));
+                }
                 context.push_tool_result(
                     &tool_calls
                         .iter()
@@ -2423,6 +2571,17 @@ mod policy_seam_tests {
             0,
         );
         assert_eq!(out, "stub replaced the answer");
+    }
+
+    #[test]
+    fn local_tool_failures_never_hit_the_retry_limit() {
+        let mut failures = HashMap::new();
+        for _ in 0..5 {
+            record_failure(&mut failures, "write_file");
+            record_failure(&mut failures, "call_agent_x");
+        }
+        assert!(!gave_up_on(&failures, "write_file"));
+        assert!(gave_up_on(&failures, "call_agent_x"));
     }
 
     #[test]

@@ -92,7 +92,7 @@ impl Tool for ReadFileTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         def(
             Self::NAME,
-            "Read a text file in the workspace. Returns numbered lines. offset is 1-based.",
+            "Read a text file in the workspace; returns numbered lines (offset is 1-based). Read each file once: do not re-read a file you just wrote or edited, its content is what you sent. For large files use offset/limit. When you need several files, request all the read_file calls in one response.",
             json!({"type":"object","properties":{
                 "path":{"type":"string"},
                 "offset":{"type":"integer","description":"1-based first line"},
@@ -119,7 +119,15 @@ impl Tool for ReadFileTool {
 #[derive(Debug, Deserialize)]
 pub struct WriteFileArgs {
     pub path: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+/// Message returned when `write_file` arrives without `content` (output cut off).
+pub(crate) fn missing_content_error(path: &str) -> ToolError {
+    ToolError::Invalid(format!(
+        "write_file for `{path}` had no `content`: your response was likely cut off by the output limit. Write a short skeleton of the file with write_file, then extend it with several edit_file calls. Do not retry the same full write."
+    ))
 }
 
 impl Tool for WriteFileTool {
@@ -131,25 +139,28 @@ impl Tool for WriteFileTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         def(
             Self::NAME,
-            "Create or overwrite a file in the workspace, creating parent directories.",
+            "Create a NEW file (parent directories are created). Use only for files that do not exist yet, or when nearly the whole file changes. To change an existing file use edit_file instead: never rewrite a whole file to fix a few lines. Always pass the full content; keep files focused so the call is not cut off.",
             json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},
                 "required":["path","content"]}),
         )
     }
 
     async fn call(&self, a: Self::Args) -> Result<String, ToolError> {
+        let Some(content) = a.content else {
+            return Err(missing_content_error(&a.path));
+        };
         let p = self.ws.resolve(&a.path)?;
         if let Some(parent) = p.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| io_err(parent, e))?;
         }
-        tokio::fs::write(&p, &a.content)
+        tokio::fs::write(&p, &content)
             .await
             .map_err(|e| io_err(&p, e))?;
         Ok(format!(
             "wrote {} bytes to {}",
-            a.content.len(),
+            content.len(),
             self.ws.relative(&p)
         ))
     }
@@ -175,7 +186,7 @@ impl Tool for EditFileTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         def(
             Self::NAME,
-            "Replace old_string with new_string in a file. old_string must be unique unless replace_all.",
+            "Change an existing file by replacing old_string with new_string. Use this for every modification to an existing file (bug fixes, filling stubs, adding functions). Keep old_string short but unique (a few lines of surrounding context); set replace_all to change every occurrence. Several independent edits can be requested in one response.",
             json!({"type":"object","properties":{
                 "path":{"type":"string"},"old_string":{"type":"string"},
                 "new_string":{"type":"string"},"replace_all":{"type":"boolean"}},
@@ -215,7 +226,7 @@ impl Tool for GlobTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         def(
             Self::NAME,
-            "List files matching a glob (e.g. **/*.rs) relative to path (default workspace root).",
+            "List files matching a glob (e.g. **/*.rs) relative to path (default workspace root). Use instead of `ls`/`find` in bash.",
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},
                 "required":["pattern"]}),
         )
@@ -268,7 +279,7 @@ impl Tool for GrepTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         def(
             Self::NAME,
-            "Search file contents with a regex. Returns path:line:text. Optional glob filters files.",
+            "Search file contents with a regex; returns path:line:text. Optional glob filters files. Use instead of `grep`/`rg` in bash, and to locate code before reading whole files.",
             json!({"type":"object","properties":{
                 "pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},
                 "required":["pattern"]}),
@@ -347,7 +358,7 @@ impl Tool for BashTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         def(
             Self::NAME,
-            "Run a shell command (bash -c) in the workspace root. Returns exit code, stdout, stderr.",
+            "Run a shell command (bash -c) in the workspace root; returns exit code, stdout, stderr. Use for running tests, builds and programs only. Never create or modify files with bash (no `cat > f <<EOF`, `echo >`, `sed -i`): use write_file / edit_file. Never read files with cat/head/tail: use read_file. Keep output short (e.g. `pytest -q`, `| tail -n 40`).",
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "timeout_secs":{"type":"integer","description":"default 120, max 600"}},
@@ -456,7 +467,7 @@ mod tests {
         let out = WriteFileTool::new(ws)
             .call(WriteFileArgs {
                 path: "a/b/c.txt".into(),
-                content: "hey".into(),
+                content: Some("hey".into()),
             })
             .await
             .unwrap();
@@ -473,10 +484,26 @@ mod tests {
         let e = WriteFileTool::new(ws)
             .call(WriteFileArgs {
                 path: "/tmp/evil".into(),
-                content: "x".into(),
+                content: Some("x".into()),
             })
             .await;
         assert!(matches!(e, Err(ToolError::OutsideWorkspace(_))));
+    }
+
+    #[tokio::test]
+    async fn write_file_without_content_says_split_and_edit() {
+        let (d, ws) = setup();
+        let e = WriteFileTool::new(ws)
+            .call(WriteFileArgs {
+                path: "big.rs".into(),
+                content: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ToolError::Invalid(_)));
+        let msg = e.to_string();
+        assert!(msg.contains("cut off") && msg.contains("edit_file"));
+        assert!(!d.path().join("big.rs").exists());
     }
 
     #[tokio::test]

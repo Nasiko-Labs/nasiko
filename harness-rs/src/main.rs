@@ -23,12 +23,24 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let cli = Cli::parse();
+    // ACP owns stdout (JSON-RPC), so it logs to stderr only. A2A uses the shared
+    // OTLP setup (traces + metrics when OTEL_EXPORTER_OTLP_ENDPOINT is set).
+    match cli.cmd {
+        Cmd::Acp => tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init(),
+        Cmd::A2a { .. } => {
+            let mut tc = nasiko_observability::TelemetryConfig::from_env();
+            if std::env::var("OTEL_SERVICE_NAME").is_err() {
+                tc.service_name = "nasiko-harness".into();
+            }
+            nasiko_observability::init_telemetry(&tc);
+        }
+    }
     let cfg = HarnessConfig::from_env()?;
-    match Cli::parse().cmd {
+    match cli.cmd {
         Cmd::Acp => acp::serve(cfg, agent_client_protocol::Stdio::new()).await,
         Cmd::A2a { listen } => {
             let root = match &cfg.workspace {

@@ -108,10 +108,17 @@ impl GeminiProvider {
         request: &GeminiRequest,
         cfg: &ResolvedConfig,
     ) -> Option<gemini_cache::CachedRequest> {
-        let plan = request
-            .cache_plan
-            .as_ref()
-            .filter(|_| self.explicit_cache)?;
+        if !self.explicit_cache {
+            return None;
+        }
+        let fallback;
+        let plan = match request.cache_plan.as_ref() {
+            Some(plan) => plan,
+            None => {
+                fallback = CachePlan::system_and_tools();
+                &fallback
+            }
+        };
         gemini_cache::use_cached_prefix(&self.http, &self.base, cfg, &request.body, plan).await
     }
 
@@ -2186,6 +2193,54 @@ mod tests {
         let provider =
             GeminiProvider::new(reqwest::Client::new(), server.url()).with_explicit_cache(true);
         let req = marked_request(&large_system("reused"));
+        for _ in 0..2 {
+            let resp = provider.chat(&req, &flash()).await.unwrap();
+            let usage = resp.usage.unwrap();
+            assert_eq!(usage.cache_read_input_tokens, Some(3000));
+            assert_eq!(usage.prompt_tokens, Some(10));
+        }
+        create.assert_async().await;
+        generate.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn unmarked_request_auto_caches_system_and_tools() {
+        let mut server = mockito::Server::new_async().await;
+        let system = large_system("auto-unmarked");
+        let create = server
+            .mock("POST", "/cachedContents")
+            .match_header("x-goog-api-key", "AIza-test")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "model": format!("models/{CACHED_MODEL}"),
+                "ttl": "300s",
+                "systemInstruction": { "parts": [{ "text": system }] }
+            })))
+            .with_status(200)
+            .with_body(json!({ "name": "cachedContents/auto1" }).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let generate = server
+            .mock("POST", generate_path().as_str())
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "cachedContent": "cachedContents/auto1",
+                "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }]
+            })))
+            .with_status(200)
+            .with_body(generate_ok(3000))
+            .expect(2)
+            .create_async()
+            .await;
+
+        let provider =
+            GeminiProvider::new(reqwest::Client::new(), server.url()).with_explicit_cache(true);
+        let req: ChatRequest = serde_json::from_value(json!({
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": "hello" }
+            ]
+        }))
+        .unwrap();
         for _ in 0..2 {
             let resp = provider.chat(&req, &flash()).await.unwrap();
             let usage = resp.usage.unwrap();

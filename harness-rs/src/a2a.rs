@@ -80,7 +80,19 @@ fn is_terminal(s: &TaskState) -> bool {
     )
 }
 
-async fn rpc(State(s): State<Arc<Shared>>, Json(req): Json<JsonRpcRequest>) -> Response {
+async fn rpc(
+    State(s): State<Arc<Shared>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<JsonRpcRequest>,
+) -> Response {
+    let incoming = crate::runner::traceparent_from(&headers);
+    // One span per A2A request, joined to the caller's trace; its own
+    // traceparent goes downstream (gateway calls) so the harness shows as a hop.
+    let span = tracing::info_span!("harness.a2a", method = %req.method);
+    if let Some(tp) = &incoming {
+        nasiko_observability::join_remote_trace(&span, tp);
+    }
+    let traceparent = nasiko_observability::traceparent_of(&span).or(incoming);
     let streaming = match req.method.as_str() {
         "SendMessage" | "message/send" => false,
         "SendStreamingMessage" | "message/stream" => true,
@@ -88,7 +100,12 @@ async fn rpc(State(s): State<Arc<Shared>>, Json(req): Json<JsonRpcRequest>) -> R
         "CancelTask" | "tasks/cancel" => return cancel_task(&s, req),
         m => return err(req.id, -32601, format!("method not found: {m}")),
     };
-    let params: SendMessageRequest = match req.params.clone().map(serde_json::from_value) {
+    let params: SendMessageRequest = match req
+        .params
+        .clone()
+        .map(normalize_roles)
+        .map(serde_json::from_value)
+    {
         Some(Ok(p)) => p,
         Some(Err(e)) => return err(req.id, -32602, format!("invalid params: {e}")),
         None => return err(req.id, -32602, "missing params"),
@@ -110,16 +127,33 @@ async fn rpc(State(s): State<Arc<Shared>>, Json(req): Json<JsonRpcRequest>) -> R
         .unwrap_or_else(a::new_context_id);
     let history = s.store.lock().unwrap().history(&context_id);
     let prompt = prompt_with_history(&history, &text);
-    let mut mapper = A2aMapper::new(a::new_task_id().to_string(), context_id);
+    let task_id = a::new_task_id().to_string();
+    let isolated_root = if std::env::var("MCP_GATEWAY_URL")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        let dir = s.app.root.join(".tasks").join(&task_id);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return err(req.id, -32603, format!("create task workspace: {e}"));
+        }
+        Some(dir)
+    } else {
+        None
+    };
+    let task_root = isolated_root.as_deref().unwrap_or(&s.app.root);
+    let mut mapper = A2aMapper::new(task_id, context_id);
     let cancel = CancellationToken::new();
     {
         let mut t = mapper.final_task();
         t.status = a::working(&mapper.task_id, &mapper.context_id).status;
         s.store.lock().unwrap().put_task(t, cancel.clone());
     }
-    let mut rx = match crate::runner::run_prompt(&s.app.cfg, &s.app.root, &prompt).await {
+    let mut rx = match crate::runner::run_prompt(&s.app.cfg, task_root, &prompt, traceparent).await {
         Ok(rx) => rx,
         Err(e) => {
+            if let Some(dir) = &isolated_root {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             mapper.map(&nasiko_react_agent::OrchestratorEvent::Error {
                 message: e.to_string(),
             });
@@ -140,6 +174,9 @@ async fn rpc(State(s): State<Arc<Shared>>, Json(req): Json<JsonRpcRequest>) -> R
                 break;
             }
         }
+        if let Some(dir) = &isolated_root {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         let task = finish(&s, &mapper, &text);
         return ok_task(req.id, task);
     }
@@ -158,6 +195,9 @@ async fn rpc(State(s): State<Arc<Shared>>, Json(req): Json<JsonRpcRequest>) -> R
             for f in frames {
                 yield frame(&id, &f);
             }
+        }
+        if let Some(dir) = &isolated_root {
+            let _ = std::fs::remove_dir_all(dir);
         }
         finish(&s, &mapper, &text);
     };
@@ -220,9 +260,36 @@ pub async fn serve(state: AppState, listen: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Accept both A2A role spellings: legacy `user`/`agent` and proto `ROLE_USER`/`ROLE_AGENT`.
+fn normalize_roles(mut params: serde_json::Value) -> serde_json::Value {
+    if let Some(role) = params.pointer_mut("/message/role")
+        && let Some(r) = role.as_str()
+    {
+        let fixed = match r.to_ascii_lowercase().as_str() {
+            "user" | "role_user" => Some("ROLE_USER"),
+            "agent" | "role_agent" => Some("ROLE_AGENT"),
+            _ => None,
+        };
+        if let Some(f) = fixed {
+            *role = serde_json::Value::String(f.to_string());
+        }
+    }
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roles_accept_both_spellings() {
+        for (inp, out) in [("user", "ROLE_USER"), ("ROLE_USER", "ROLE_USER"), ("agent", "ROLE_AGENT"), ("other", "other")] {
+            let v = normalize_roles(serde_json::json!({"message": {"role": inp}}));
+            assert_eq!(v["message"]["role"], out);
+        }
+        let v = normalize_roles(serde_json::json!({"x": 1}));
+        assert_eq!(v, serde_json::json!({"x": 1}));
+    }
 
     #[test]
     fn task_id_param_both_shapes() {

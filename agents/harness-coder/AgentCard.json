@@ -1,0 +1,34 @@
+{
+  "capabilities": {
+    "pushNotifications": false,
+    "streaming": true
+  },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "description": "Coding agent built on the Nasiko Rust harness: reads, writes and edits files, searches with glob/grep and runs shell commands in its workspace. Give it a concrete coding task (migrate modules, write tests, fix a bug) and it does the work and reports what changed.",
+  "name": "harness_coder",
+  "preferredTransport": "JSONRPC",
+  "protocolVersion": "0.2.9",
+  "provider": {
+    "organization": "Nasiko",
+    "url": "https://nasiko.io"
+  },
+  "skills": [
+    {
+      "description": "Edit code and run tests in a workspace: read_file, write_file, edit_file, glob, grep, bash; ws_fetch/ws_save move files to and from the user's shared workspace",
+      "id": "coding",
+      "name": "Coding",
+      "tags": ["coding", "harness", "rust", "files", "shell"]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0",
+      "url": "http://0.0.0.0:__PORT__/"
+    }
+  ],
+  "url": "http://localhost:8000/",
+  "version": "0.1.13",
+  "writable": true
+}

@@ -326,6 +326,33 @@ impl From<&UsageSource<'_>> for OwnedSource {
     }
 }
 
+/// True when every step in `maf_def` opts into direct execution (`ext.direct == true`),
+/// as produced by `delegate_parallel`. Direct mode skips MAF's own planner, prompt-rewriter,
+/// extractor, and synthesizer LLM calls because the calling orchestrator already wrote each
+/// step's prompt and will synthesize the final answer itself.
+fn is_direct_run(maf_def: &MafDefinition) -> bool {
+    !maf_def.steps.is_empty() && maf_def.steps.iter().all(is_direct_step)
+}
+
+fn is_direct_step(step: &MafStep) -> bool {
+    step.ext.get("direct").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Joins step outputs for direct runs without an extra synthesis LLM call.
+fn format_direct_output(step_results: &[StepResult]) -> String {
+    step_results
+        .iter()
+        .map(|r| {
+            let body = r
+                .extracted_info
+                .as_deref()
+                .unwrap_or("(no output)");
+            format!("## Step {} ({})\n{}", r.step_index, r.agent_name, body)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// `trace_usage.agent_name` for a MAF call: `maf:step<i>` for a step phase,
 /// `maf` for run-level phases (planning, synthesis) and branch-condition writes.
 /// Per-step rows keep [`platform_spend`]'s step split readable from the upsert.
@@ -588,20 +615,35 @@ async fn run_maf_inner(
 
     let planning = planning_steps(maf_def, content);
 
+    let direct = is_direct_run(maf_def);
+
     // ── LLM call 1: plan all steps at runtime ────────────────────────────────
     // Generates prompt templates (with <placeholders>), to_extract goals, and
     // the output_generation guideline from the task descriptions.
-    // Planning happens on every execution (Python MAF parity).
-    let ((step_plans, output_generation), plan_usage) = metered_llm(
-        "plan_execution",
-        db,
-        execution_id,
-        user_id,
-        None,
-        llm,
-        plan_execution(&planning, llm, None),
-    )
-    .await?;
+    // Planning happens on every execution (Python MAF parity), except in direct
+    // mode (`delegate_parallel`) where the orchestrator already wrote exact prompts.
+    let ((step_plans, output_generation), plan_usage) = if direct {
+        let plans = maf_def
+            .steps
+            .iter()
+            .map(|s| StepPlan {
+                prompt: s.task_description.clone(),
+                to_extract: String::new(),
+            })
+            .collect::<Vec<_>>();
+        ((plans, String::new()), LlmUsage::default())
+    } else {
+        metered_llm(
+            "plan_execution",
+            db,
+            execution_id,
+            user_id,
+            None,
+            llm,
+            plan_execution(&planning, llm, None),
+        )
+        .await?
+    };
     let mut total_tokens = plan_usage.total_tokens + resumed_tokens;
 
     // Fill in the prompt template / extraction goal now that planning is
@@ -651,6 +693,15 @@ async fn run_maf_inner(
     total_tokens += added;
     if let Some(early) = stopped {
         return Ok(early);
+    }
+
+    if is_direct_run(maf_def) {
+        return Ok(StepOutcome::Completed(ExecutionResult {
+            output: format_direct_output(&step_results),
+            step_results,
+            tokens_used: total_tokens,
+            cost_usd: total_cost,
+        }));
     }
 
     finish_run(
@@ -987,6 +1038,15 @@ pub async fn run_maf_from(
         return Ok(early);
     }
 
+    if is_direct_run(maf_def) {
+        return Ok(StepOutcome::Completed(ExecutionResult {
+            output: format_direct_output(&step_results),
+            step_results,
+            tokens_used: total_tokens,
+            cost_usd: total_cost,
+        }));
+    }
+
     finish_run(
         db,
         execution_id,
@@ -1070,24 +1130,36 @@ pub async fn execute_step(
     persist_step(db, execution_id, step_results, i, 0).await;
 
     // ── LLM call 2: fill <placeholders> with context from previous steps ─
-    let (actual_prompt, prompt_usage) = match metered_llm(
-        "generate_step_prompt",
-        db,
-        execution_id,
-        user_id,
-        Some(step.step_index),
-        llm,
-        generate_step_prompt(&plan.prompt, &step.task_description, context, llm),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            let err = step_llm_failure(step.step_index, "prompt generation", &e);
-            step_results[i].status = "failed".to_string();
-            step_results[i].error = Some(err.clone());
-            persist_step(db, execution_id, step_results, i, 0).await;
-            return StepLoopOutcome::Failed(err.into());
+    let (actual_prompt, prompt_usage) = if is_direct_step(step) {
+        let prompt = if context.is_empty() {
+            step.task_description.clone()
+        } else {
+            format!(
+                "{}\n\nContext from prerequisite steps:\n{}",
+                step.task_description, context
+            )
+        };
+        (prompt, LlmUsage::default())
+    } else {
+        match metered_llm(
+            "generate_step_prompt",
+            db,
+            execution_id,
+            user_id,
+            Some(step.step_index),
+            llm,
+            generate_step_prompt(&plan.prompt, &step.task_description, context, llm),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let err = step_llm_failure(step.step_index, "prompt generation", &e);
+                step_results[i].status = "failed".to_string();
+                step_results[i].error = Some(err.clone());
+                persist_step(db, execution_id, step_results, i, 0).await;
+                return StepLoopOutcome::Failed(err.into());
+            }
         }
     };
 
@@ -1553,33 +1625,37 @@ async fn finish_step(
     prompt_tokens: i64,
 ) -> StepLoopOutcome {
     // ── LLM call 3: extract relevant info from agent response ─────────────
-    let (extracted, extract_usage) = match metered_llm(
-        "extract_info",
-        db,
-        execution_id,
-        user_id,
-        Some(step.step_index),
-        llm,
-        extract_info(
-            &plan.prompt,
-            &actual_prompt,
-            &raw_response,
-            &plan.to_extract,
-            context,
+    let (extracted, extract_usage) = if is_direct_step(step) {
+        (raw_response.clone(), LlmUsage::default())
+    } else {
+        match metered_llm(
+            "extract_info",
+            db,
+            execution_id,
+            user_id,
+            Some(step.step_index),
             llm,
-        ),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            let err = step_llm_failure(step.step_index, "extraction", &e);
-            step_results[i].status = "failed".to_string();
-            step_results[i].prompt = actual_prompt;
-            step_results[i].latency_ms = latency_ms;
-            step_results[i].error = Some(err.clone());
-            persist_step(db, execution_id, step_results, i, 0).await;
-            return StepLoopOutcome::Failed(err.into());
+            extract_info(
+                &plan.prompt,
+                &actual_prompt,
+                &raw_response,
+                &plan.to_extract,
+                context,
+                llm,
+            ),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let err = step_llm_failure(step.step_index, "extraction", &e);
+                step_results[i].status = "failed".to_string();
+                step_results[i].prompt = actual_prompt;
+                step_results[i].latency_ms = latency_ms;
+                step_results[i].error = Some(err.clone());
+                persist_step(db, execution_id, step_results, i, 0).await;
+                return StepLoopOutcome::Failed(err.into());
+            }
         }
     };
 
