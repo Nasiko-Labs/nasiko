@@ -681,11 +681,11 @@ fn sandbox_host_config(spec: &SandboxSpec, config: &DockerRuntimeConfig) -> Host
     let limits: ResourceLimits = spec.resources.clone().unwrap_or_default();
     let (port_bindings, _) = build_port_config(&spec.ports, &config.bind_host);
     let workspace = spec.workspace.as_ref().map(|ws| {
-        volume_subpath_mount(
+        without_copy_up(volume_subpath_mount(
             WORKSPACE_MOUNT,
             &config.agent_memory_volume,
             &workspace_subpath(ws.owner_id, &ws.container_id, &spec.key),
-        )
+        ))
     });
     let scratch = spec.key.has_scratch().then(|| scratch_mount(&spec.key));
     let mounts: Vec<Mount> = workspace.into_iter().chain(scratch).collect();
@@ -705,7 +705,23 @@ fn sandbox_host_config(spec: &SandboxSpec, config: &DockerRuntimeConfig) -> Host
 /// Docker does not cap a local volume's size. The directory mounted is one inside the volume,
 /// because the init helper hands a directory, not a volume's root, to uid 65534.
 fn scratch_mount(key: &SandboxKey) -> Mount {
-    volume_subpath_mount(HARNESS_SCRATCH_DIR, &scratch_volume(key), &key.name())
+    without_copy_up(volume_subpath_mount(
+        HARNESS_SCRATCH_DIR,
+        &scratch_volume(key),
+        &key.name(),
+    ))
+}
+
+/// `mount` with Docker's copy-up turned off. Docker otherwise copies the image's directory at the
+/// mount target into an empty volume directory on first start, owner included: a harness image's
+/// `/workspace` is root's, so the directory the init helper handed to uid 65534 came back as
+/// root's, and the harness (uid 65534) could not create its `$HOME` and exited. A sandbox's
+/// workspace and scratch are the session's own; nothing from the image belongs in them.
+fn without_copy_up(mut mount: Mount) -> Mount {
+    if let Some(options) = mount.volume_options.as_mut() {
+        options.no_copy = Some(true);
+    }
+    mount
 }
 
 /// `nasiko-sbx-<key name>-scratch`: one volume per sandbox, so removing it takes exactly that
@@ -1263,6 +1279,19 @@ mod tests {
         assert_eq!(scratch.source.as_deref(), Some(volume.as_str()));
         let subpath = scratch.volume_options.as_ref().unwrap().subpath.clone();
         assert_eq!(subpath.unwrap(), format!("s-{}", id()));
+    }
+
+    #[test]
+    fn a_session_sandbox_turns_off_copy_up_on_its_workspace_and_scratch() {
+        // Docker's copy-up would put the image's root-owned `/workspace` over the directory the
+        // init helper gave to uid 65534, and the harness could not write its own `$HOME`.
+        let mut s = workspace_spec();
+        s.key = session_key();
+        let cfg = container_config(&s, &DockerRuntimeConfig::default());
+        for mount in cfg.host_config.unwrap().mounts.unwrap() {
+            let options = mount.volume_options.unwrap();
+            assert_eq!(options.no_copy, Some(true), "{:?}", mount.target);
+        }
     }
 
     #[test]
