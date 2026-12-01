@@ -9,6 +9,7 @@ import { useQueries, useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { MoreHorizontal } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { productEvent } from '@nasiko/app-core/analytics'
 import type { AgentTab } from '@nasiko/app-core/edition/edition'
 import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
@@ -210,6 +211,17 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
     offPage ? detail.dataUpdatedAt : status.updatedAt,
     offPage ? detail.errorUpdatedAt : status.errorAt,
   )
+  // What was opened, never which one: own or someone else's, agent or harness, and its state (NAS-1875).
+  const opened = useRef<string | null>(null)
+  useEffect(() => {
+    if (!agent || !me || !status.display || opened.current === agent.id) return
+    opened.current = agent.id
+    productEvent('item_opened', {
+      kind: agent.isHarness ? 'harness' : 'agent',
+      origin: agent.ownerId === me.sub ? 'own' : 'others',
+      status: status.display,
+    })
+  }, [agent, me, status.display])
   const users = useUsers(!!me?.is_superuser)
   const grants = useGrants(id, !!agent?.canManage && !agent.isHarness)
   const errors = useErrorLogs(id, !!agent && !agent.isHarness)
