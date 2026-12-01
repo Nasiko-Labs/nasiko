@@ -165,6 +165,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         coding_agent_otlp_endpoint: None,
         coding_agent_ingest: Default::default(),
         evals: Default::default(),
+        embedding_fallback: Default::default(),
         tempo_url: "http://localhost:3200".into(),
         loki_url: "http://localhost:3100".into(),
         // Off for benches so they never reach out to a provider or to Portkey.
@@ -179,7 +180,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         device_pairing_ttl_secs: 300,
         device_pairing_max_session_age_secs: 600,
         device_signature_skew_secs: 300,
-        push_content: nasiko_config::PushContent::Full,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,

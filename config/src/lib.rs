@@ -3,10 +3,12 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
+mod embedding_fallback;
 mod evals;
 pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
+pub use embedding_fallback::EmbeddingFallbackConfig;
 pub use evals::EvalsConfig;
 pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
@@ -240,6 +242,9 @@ pub struct Config {
     pub coding_agent_ingest: CodingAgentIngestConfig,
     /// Replay evals run by this server (`EVAL_*`).
     pub evals: EvalsConfig,
+    /// 384-wide search and the local-model fallback while the embedding provider is down
+    /// (`EMBEDDING_FALLBACK`, `EMBEDDING_PROVIDER_TIMEOUT_SECS`, `EMBEDDING_BREAKER_OPEN_SECS`).
+    pub embedding_fallback: EmbeddingFallbackConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -291,12 +296,6 @@ pub struct Config {
     /// Accepted clock difference, either way, between a phone's `signed_at` and the server on a
     /// signed decision or refresh proof.
     pub device_signature_skew_secs: i64,
-    /// What a push notification to a paired phone says about a new request (`PUSH_CONTENT`):
-    /// `full` (default: the agent's name and what it asks), `agent` (the agent's name only) or
-    /// `none` ("A request needs you"). The text passes through Apple's or Google's push service
-    /// and shows on a locked phone, so an install that must keep request text off them sets
-    /// `agent` or `none`. An unknown value is `full`, with a warning.
-    pub push_content: PushContent,
     /// `nasiko_hitl::dispatcher::DispatcherConfig`'s remaining tunables (the `mcp_tool`-origin
     /// resume dispatcher, `oss/hitl/src/dispatcher.rs`) — every comparable tunable elsewhere in
     /// this codebase goes through this single `Config` struct, and `hitl_request_ttl_days` right
@@ -994,6 +993,7 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
             evals: EvalsConfig::from_env(),
+            embedding_fallback: EmbeddingFallbackConfig::from_env(),
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a
@@ -1020,7 +1020,6 @@ impl Config {
                 600,
             ),
             device_signature_skew_secs: env_parse("DEVICE_SIGNATURE_SKEW_SECS", 300),
-            push_content: PushContent::from_env(std::env::var("PUSH_CONTENT").ok().as_deref()),
             // Defaults match `nasiko_hitl::dispatcher::DispatcherConfig::default()` exactly, so
             // an unset env var changes nothing.
             hitl_resume_poll_interval_secs: env_parse("HITL_RESUME_POLL_INTERVAL_SECS", 5),
@@ -1901,34 +1900,5 @@ mod storage_provider_tests {
         // A typo must not silently waive the S3 requirement — the provider
         // parser is what reports it.
         assert!(uses_s3_storage("azureblob"));
-    }
-}
-
-/// `PUSH_CONTENT`: how much of a request a push notification carries. See `Config::push_content`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PushContent {
-    /// The agent's name and the request's own one-line summary.
-    #[default]
-    Full,
-    /// The agent's name, and a fixed line for what kind of request it is.
-    Agent,
-    /// A fixed line only.
-    None,
-}
-
-impl PushContent {
-    pub fn from_env(value: Option<&str>) -> Self {
-        match value.map(str::trim) {
-            None | Some("") | Some("full") => Self::Full,
-            Some("agent") => Self::Agent,
-            Some("none") => Self::None,
-            Some(other) => {
-                tracing::warn!(
-                    value = other,
-                    "PUSH_CONTENT is not full, agent or none; using full"
-                );
-                Self::Full
-            }
-        }
     }
 }

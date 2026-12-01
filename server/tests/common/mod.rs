@@ -1084,6 +1084,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
             ..Default::default()
         },
         evals: Default::default(),
+        embedding_fallback: Default::default(),
         tempo_url: "http://localhost:3200".into(),
         loki_url: "http://localhost:3100".into(),
         observability_enabled: false,
@@ -1100,7 +1101,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         device_pairing_ttl_secs: 300,
         device_pairing_max_session_age_secs: 600,
         device_signature_skew_secs: 300,
-        push_content: nasiko_config::PushContent::Full,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,

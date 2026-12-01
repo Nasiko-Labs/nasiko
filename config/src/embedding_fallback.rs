@@ -1,0 +1,98 @@
+//! The embedding fallback: search at 384 numbers, and an in-process model that embeds while the
+//! embedding provider is down. It runs only in a binary that carries the model and matrices (the
+//! server hands them to `nasiko-embedder`); a binary without them keeps today's behaviour whatever
+//! these settings say.
+
+use std::ops::RangeInclusive;
+use std::time::Duration;
+
+use nasiko_utils::{env_bool, env_parse};
+
+/// Default wait for the provider before a call falls back to the local model.
+const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 10;
+/// Default time every call stays on the local model after a provider failure.
+const DEFAULT_BREAKER_OPEN_SECS: u64 = 60;
+/// Accepted provider timeouts: under a second fails healthy calls, and past two minutes a dead
+/// provider holds every request that long.
+const PROVIDER_TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=120;
+/// Accepted open windows: at least a second, at most an hour before the provider is tried again.
+const BREAKER_OPEN_SECS_RANGE: RangeInclusive<u64> = 1..=3600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingFallbackConfig {
+    /// Whether search shrinks to 384 numbers and falls back to the local model.
+    /// `EMBEDDING_FALLBACK`, default `true`; `false` keeps today's behaviour (the rollback switch).
+    pub enabled: bool,
+    /// How long an embedding call waits for the provider before it falls back.
+    /// `EMBEDDING_PROVIDER_TIMEOUT_SECS`, default 10, clamped to 1-120.
+    pub provider_timeout: Duration,
+    /// How long every call goes straight to the local model after a provider failure, before the
+    /// provider is tried again. `EMBEDDING_BREAKER_OPEN_SECS`, default 60, clamped to 1-3600.
+    pub breaker_open: Duration,
+}
+
+impl Default for EmbeddingFallbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider_timeout: Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS),
+            breaker_open: Duration::from_secs(DEFAULT_BREAKER_OPEN_SECS),
+        }
+    }
+}
+
+impl EmbeddingFallbackConfig {
+    pub fn from_env() -> Self {
+        Self {
+            enabled: env_bool("EMBEDDING_FALLBACK", true),
+            provider_timeout: seconds_within(
+                env_parse(
+                    "EMBEDDING_PROVIDER_TIMEOUT_SECS",
+                    DEFAULT_PROVIDER_TIMEOUT_SECS,
+                ),
+                PROVIDER_TIMEOUT_SECS_RANGE,
+            ),
+            breaker_open: seconds_within(
+                env_parse("EMBEDDING_BREAKER_OPEN_SECS", DEFAULT_BREAKER_OPEN_SECS),
+                BREAKER_OPEN_SECS_RANGE,
+            ),
+        }
+    }
+}
+
+fn seconds_within(secs: u64, range: RangeInclusive<u64>) -> Duration {
+    Duration::from_secs(secs.clamp(*range.start(), *range.end()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_on_ten_seconds_and_a_minute() {
+        let config = EmbeddingFallbackConfig::default();
+        assert!(config.enabled);
+        assert_eq!(config.provider_timeout, Duration::from_secs(10));
+        assert_eq!(config.breaker_open, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        assert_eq!(
+            seconds_within(0, PROVIDER_TIMEOUT_SECS_RANGE),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            seconds_within(900, PROVIDER_TIMEOUT_SECS_RANGE),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            seconds_within(86_400, BREAKER_OPEN_SECS_RANGE),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            seconds_within(45, BREAKER_OPEN_SECS_RANGE),
+            Duration::from_secs(45)
+        );
+    }
+}
