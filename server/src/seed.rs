@@ -421,7 +421,7 @@ pub struct InternalAgentSeed {
     pub env: HashMap<String, String>,
     pub public: bool,
     /// Shown in the agent lists and open to direct chat for whoever may access it, while staying out of routing
-    /// and discovery (`agents.listed`, migration 0126). For a platform agent people work with by name.
+    /// and discovery (`agents.listed`, migration 0128). For a platform agent people work with by name.
     pub listed: bool,
     /// Where the agent's persistent writable volume is mounted — the internal
     /// agent's `--writable-path`. `None` deploys without one, which leaves no
