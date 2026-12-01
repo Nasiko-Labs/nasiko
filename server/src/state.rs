@@ -413,10 +413,9 @@ impl AppState {
             .expect("failed to build http client");
         // Agent calls set their own per-request timeout where they need one other
         // than the agent-call budget.
-        let agent_client = crate::agent_client::build(
-            std::time::Duration::from_secs(config.agent_call_timeout_secs),
-            config.agent_allow_private_urls,
-        );
+        let agent_client = crate::agent_client::build(std::time::Duration::from_secs(
+            config.agent_call_timeout_secs,
+        ));
 
         // Platform-key embeddings and agent selection go through the in-process LLM router,
         // so any configured provider (OpenAI, Vertex, ...) serves them and the router alone

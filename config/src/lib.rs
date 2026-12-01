@@ -403,13 +403,6 @@ pub struct Config {
     /// per calling agent. AGENT_PEER_CALL_RATE_LIMIT_PER_MINUTE, default 300, clamped 1-10000.
     /// Over it gets a 429 with `Retry-After`. Counted in memory by each server process.
     pub agent_peer_call_rate_limit_per_minute: u32,
-    /// OTLP requests per minute one external agent may send to `/api/otlp/v1/*`, counted per
-    /// agent. OTLP_INGEST_RATE_LIMIT_PER_MINUTE, default 6000, floored at 1. Over it gets a 429
-    /// with `Retry-After`.
-    pub otlp_ingest_rate_limit_per_minute: u32,
-    /// Largest OTLP request body `/api/otlp/v1/*` accepts, after decompression.
-    /// OTLP_INGEST_MAX_BODY_BYTES, default 8 MiB, floored at 1. Larger gets a 413.
-    pub otlp_ingest_max_body_bytes: usize,
     /// Most body bytes one agent state listing page carries. AGENT_STATE_LIST_BYTES_BUDGET,
     /// default 8 MiB, floored at 1. A page stops before the next row would pass it and hands back
     /// a cursor, so a short page is normal; a single row larger than it still lists, alone.
@@ -703,10 +696,6 @@ pub struct Config {
     /// unconnected catalog cards — changes rarely, so a much longer TTL than
     /// the permission/session caches.
     pub mcp_toolcount_ttl_seconds: u64,
-    /// How many upstream MCP servers' `notifications/tools/list_changed` event streams this
-    /// replica holds open at once. MCP_LIST_CHANGED_MAX_STREAMS, default 64; 0 turns the feature
-    /// off (a changed tool list is then picked up only when the manifest cache expires).
-    pub mcp_list_changed_max_streams: usize,
     /// Comma-separated Composio toolkit names to auto-register at first boot.
     /// SEED_TOOLKITS, default empty. Requires COMPOSIO_API_KEY to be set.
     pub seed_toolkits: Vec<String>,
@@ -1031,10 +1020,6 @@ impl Config {
                 300,
             )
             .clamp(1, 10_000),
-            otlp_ingest_rate_limit_per_minute: env_parse("OTLP_INGEST_RATE_LIMIT_PER_MINUTE", 6000)
-                .max(1),
-            otlp_ingest_max_body_bytes: env_parse("OTLP_INGEST_MAX_BODY_BYTES", 8 * 1024 * 1024)
-                .max(1),
             agent_state_list_bytes_budget: env_parse(
                 "AGENT_STATE_LIST_BYTES_BUDGET",
                 8 * 1024 * 1024,
@@ -1178,7 +1163,6 @@ impl Config {
             agent_memory_volume: env_or("AGENT_MEMORY_VOLUME", "nasiko-agent-memory"),
             agent_memory_init_image: env_or("AGENT_MEMORY_INIT_IMAGE", "alpine:3.21"),
             mcp_toolcount_ttl_seconds: env_parse("MCP_TOOLCOUNT_TTL_SECONDS", 3600),
-            mcp_list_changed_max_streams: env_parse("MCP_LIST_CHANGED_MAX_STREAMS", 64),
             seed_toolkits: std::env::var("SEED_TOOLKITS")
                 .unwrap_or_default()
                 .split(',')

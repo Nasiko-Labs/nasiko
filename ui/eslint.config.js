@@ -71,8 +71,6 @@ const PUBLIC = {
     // The agent hub's deploy markers (plans/feat-agent-centric.md eng): the agent's builds read and its record type.
     'api',
     'types',
-    // An external agent's page offers Sync, its credential and its connection settings as the Deploy tab does.
-    'components/ExternalConnection',
     // Evals reads sessions' repositories through GitHub, and connects it the way the GitHub tab does.
     'github',
   ],
@@ -205,8 +203,6 @@ const PUBLIC = {
   trace: ['api', 'Waterfall', 'Crumbs'],
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
-  // The session-mode picker: no page mounts it yet. The PR that does adds the modules it imports (`SessionModePicker`).
-  'session-modes': [],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */

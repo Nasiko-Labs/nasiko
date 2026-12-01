@@ -53,12 +53,10 @@ pub mod observability;
 pub mod onboarding;
 pub mod openapi;
 pub mod orchestrator_policy;
-pub mod otlp_ingest;
 pub mod overview;
 pub mod pool;
 pub mod prompt_context;
 pub mod rate_limit;
-pub mod refusal;
 pub mod registry_a2a;
 pub mod router;
 pub mod runtime;
@@ -496,12 +494,6 @@ where
         .nest("/api", agent_state::router(&state))
         .with_state(state.clone());
 
-    // OTLP ingest for external agents (`/api/otlp/v1/*`): outside `require_auth` like the two
-    // above. The caller is an agent with its gateway credential, checked by the handler.
-    let otlp_ingest_routes = Router::new()
-        .nest("/api", otlp_ingest::router(&state))
-        .with_state(state.clone());
-
     let oci_state = nasiko_oci::OciState::new(
         state.db.clone(),
         state.oci_storage.clone(),
@@ -676,7 +668,6 @@ where
         .merge(llm_routes)
         .merge(mcp_agent_gateway)
         .merge(agent_state_routes)
-        .merge(otlp_ingest_routes)
         .fallback_service(ui_pages)
         .layer(cors)
         // Default span-making records the full request URI, which would publish
