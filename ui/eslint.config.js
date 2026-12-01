@@ -187,8 +187,6 @@ const PUBLIC = {
   ],
   // The hairline rows every Settings page is built from (EE uses them too).
   settings: ['components/SettingRow', 'components/Chosen', 'components/tileStyles'],
-  // Evals' entry points: Observe › Sessions picks sessions to test, Monitor shows the Claude Code spend card.
-  evals: ['EntryPoints', 'picker'],
   sessions: ['api', 'search', 'LogDrawer'],
   tokenops: [
     'api',
@@ -202,8 +200,6 @@ const PUBLIC = {
     'series',
     // The budget burn's Table view shares the chart panels' table shell (plans/feat-budget-burn.md F1).
     'components/ChartTable',
-    // Evals' sort and filter switches (docs/superpowers/specs/2026-11-27-evals-redesign.md).
-    'components/Segmented',
   ],
   // The session ledger (PR1b) shares the session pages' breadcrumb.
   trace: ['api', 'Waterfall', 'Crumbs'],
