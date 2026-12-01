@@ -628,7 +628,7 @@ async fn complete_sign_in(
                 Ok(token) => SignInOutcome::SignedIn(token),
                 Err(e) => {
                     tracing::error!(error = %e, "assertion sign-in: could not issue the session");
-                    SignInOutcome::Refused("user_save_failed")
+                    SignInOutcome::Refused("user_save_failed".into())
                 }
             }
         }
