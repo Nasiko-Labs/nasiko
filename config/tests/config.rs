@@ -658,6 +658,25 @@ fn openai_api_key_is_read_from_env() {
     unset_required_vars();
 }
 
+/// An install with no platform key writes `OPENAI_API_KEY: ""` over the Secret's
+/// earlier value; blank must read as no key, not as a key to send.
+#[test]
+#[serial]
+fn a_blank_openai_api_key_is_no_key() {
+    set_required_vars();
+    for blank in ["", "  "] {
+        unsafe { std::env::set_var("OPENAI_API_KEY", blank) };
+        assert_eq!(
+            Config::from_env().unwrap().openai_api_key,
+            None,
+            "{blank:?}"
+        );
+    }
+
+    unsafe { std::env::remove_var("OPENAI_API_KEY") };
+    unset_required_vars();
+}
+
 #[test]
 #[serial]
 fn cp_domain_is_read_from_env() {

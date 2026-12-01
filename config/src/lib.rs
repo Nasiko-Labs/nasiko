@@ -127,6 +127,10 @@ pub struct Config {
     /// Where `POST /api/assessments` forwards the free-assessment form: the Nasiko
     /// intake that stores it. Unset → the route answers 503.
     pub assessment_intake_url: Option<String>,
+    /// A key the server proves it holds when `/health` is challenged (`server_proof.rs`), so a client that
+    /// shares it (the desktop app, for its local stack) knows it reached this server before it sends
+    /// credentials. Unset → no proof.
+    pub server_proof_key: Option<String>,
     pub secrets_encryption_key: String,
     pub oci_storage_bucket: String,
     /// Registry prefix prepended to agent image tags at build time.
@@ -858,6 +862,10 @@ impl Config {
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            server_proof_key: std::env::var("SERVER_PROOF_KEY")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             secrets_encryption_key: required_env("SECRETS_ENCRYPTION_KEY")?,
             oci_storage_bucket: env_or("OCI_STORAGE_BUCKET", "nasiko-artifacts"),
             agent_image_registry: env_or("AGENT_IMAGE_REGISTRY", ""),
@@ -893,7 +901,9 @@ impl Config {
             tiering_enabled,
             tiering_interval_secs,
             cold_path: env_or("NASIKO_COLD_PATH", "./data/cold"),
-            openai_api_key: std::env::var("OPENAI_API_KEY").ok(),
+            // Blank is no key: an install with no platform key writes "" so the
+            // Secret's earlier value is overwritten, not kept.
+            openai_api_key: nonempty_env("OPENAI_API_KEY"),
             openai_base_url: std::env::var("OPENAI_BASE_URL").ok(),
             openai_model: task_model("OPENAI_MODEL"),
             agent_platform_key_fallback: env_bool("AGENT_PLATFORM_KEY_FALLBACK", true),

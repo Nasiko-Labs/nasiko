@@ -295,20 +295,6 @@ A user can register a custom MCP server at an arbitrary URL. Two protections app
 
 Two kinds of connector are exempt and use an unguarded client, because their addresses never come from a user and are necessarily internal: an **uploaded MCP server** the platform built and deployed itself (its address comes from the container runtime), and a **`system` connector** the control plane serves on loopback. The exemption (`trusted`) is computed in one place from the connector's `source_kind`/`provider_type` columns and is never accepted as input (`mcp-gateway/src/net.rs`).
 
-### 7.4a Private networks
-
-When Nasiko runs inside a company's own network, the MCP servers worth connecting are often there too, on addresses the guard above refuses. `MCP_PRIVATE_NETWORKS` lets the operator open exactly those: a comma-separated list of `CIDR:PORT` entries (`[CIDR]:PORT` for IPv6), each opening one range on one port, for example `10.20.0.0/16:443,10.30.4.17:8080`. Unset, the gateway reaches public addresses only, as before.
-
-- **What can never be opened.** An entry that overlaps loopback, link-local (and so the cloud metadata address), `0.0.0.0/8`, multicast, or the other always-denied ranges fails startup. So does a port of `0`. The addresses of the platform's own Postgres, Redis and Kubernetes API are resolved at startup and carved out of every opened range, so an entry wide enough to cover them never reaches them (`mcp-gateway/src/egress.rs`).
-- **Who may add one.** Only a superuser or a user whose role is `admin` may register, probe, or change the URL of a connector that resolves into an opened range. Anyone else gets the `400` an address outside every opened range gets, so the probe cannot be used to map which internal hosts and ports are opened. The URL is classified when it is saved, and every address it resolves to must be either public or opened on the URL's port; one disallowed address refuses the whole URL. A hostname is accepted only when its addresses fall inside an opened range: there is no separate list of hostnames.
-- **What is stored.** The connector is marked `private_network` (migration `0138`), and its DTOs carry the flag. A connector that resolves only to public addresses stays an ordinary one.
-- **The private client.** A private connector's traffic, its OAuth discovery and token exchange included, goes through a third HTTP client of its own. Its resolver admits public addresses and opened ones and refuses the rest at every connect, as the public client's does. It follows a redirect only to the same scheme, host and port. It keeps no idle connections, so a closed range takes effect on the next call. It also trusts the extra CA certificates in `MCP_EXTRA_CA_BUNDLE`, for servers whose certificates come from an internal CA.
-- **What the resolver cannot see.** A resolver is never told the port, and an IP-literal URL is never resolved at all. So before every call the gateway checks a private connector's saved URL again against the current `MCP_PRIVATE_NETWORKS` (`net::private_url_still_open`). Its port must still be opened, and an IP literal must still be reachable on it. A connector that fails is left out of the caller's tools, as if it were not configured. OAuth endpoints are checked with their port before each request.
-
-One limit remains. The resolver admits an address opened on any port, and the per-call check admits a port opened for any range. So a hostname that the network's own DNS later points at a different opened address could pair that address with another entry's port. Keep entries narrow, and treat the internal DNS as trusted.
-
-Network policy is the outer wall. The gateway's checks decide which requests it makes, but a cluster's egress rules should allow the server's pods to reach the same ranges and ports and nothing more.
-
 ### 7.5 Least-privilege default
 
 Nothing is visible, connected, or usable by default. A custom MCP server is invisible to everyone but its owner until an explicit grant exists. Ownership and grants gate *visibility* before any tool-level permission is even consulted — a two-layer check, described fully in §12.
@@ -669,19 +655,6 @@ sequenceDiagram
     Note over G: Every agent G owns already has access — same default-allow rule applies
 ```
 
-### 9.4a Built-in servers
-
-A table of well-known remote MCP servers is compiled into the product (`mcp-gateway/src/builtin_catalog.rs`: Linear, Notion, Sentry,
-Atlassian, Stripe, Supabase, Neon, Tavily, Anakin, GitHub, Firecrawl, DeepWiki, Context7, Exa). At boot the server registers each
-one it has not seen, owned by the first superuser and shared publicly (`server/src/builtin_mcp.rs`), so every user sees it and connects with
-their own sign-in or API key; none carries a credential. Each built-in's connector is recorded in `mcp_builtin_connectors` with the
-superuser's on/off switch (Settings → MCP toolkits, `PUT /api/settings/mcp-catalog/{slug}`); only that row makes a connector a built-in,
-so a connector a superuser made themselves under the same name is never shared, hidden or rewritten (switching the built-in on is then
-`409 name_taken`). Boot keeps the switch: an "off" survives a restart, and an "on" built-in whose public grant is missing is shared again.
-A switched-off built-in is out of reach of every user and agent, whatever grant they hold; users' connections and agents' permissions are
-kept for when it is switched back on. Each entry's logo is a small `data:` image stored in the connector's `logo_url`, and a card shows the tool count the catalog remembers until a sync has found the real one. A connector a user registered at the same URL gets the
-built-in's logo when it has none. `BUILTIN_MCP_CATALOG=false` turns the whole table off.
-
 ### 9.5 Revoking a share
 
 ```mermaid
@@ -718,20 +691,6 @@ flowchart LR
     E --> INV[Invalidate cached session/connection state for that user]
 ```
 
-### 9.8 Tool list changed upstream
-
-A server that changes its tools tells its clients with `notifications/tools/list_changed`. The gateway's calls are stateless POSTs, so it hears of that two ways: inline, on the event-stream body of a call's reply (acted on at once, for the calling user), and on the server-to-client `GET` stream, which the gateway keeps open for a user and connector after that user's own call to it succeeded (acted on for every user of the connector).
-
-```mermaid
-flowchart LR
-    N[tools/list_changed on a stream] --> D[Debounce per connector, 2 s]
-    D --> S[Re-sync the connector's catalog]
-    S --> E[Bump the connector's manifest epoch]
-    S --> I[Rebuild the search index, announced to other replicas]
-```
-
-The epoch is part of the manifest cache key (§11), so the next `tools/list` misses the cache and shows the new tool set at once instead of after `MCP_MANIFEST_TTL_SECONDS`, for every user and replica. Listeners re-resolve the user's credentials on every reconnect, back off exponentially, close after 30 minutes without a call to the connector, and are capped per replica by `MCP_LIST_CHANGED_MAX_STREAMS`. A backend with no stream (`405`) is not asked again for an hour. The catalog sync adds and updates tools; it does not delete a tool the server stopped listing.
-
 ---
 
 ## 10. Auth Types & Credential Injection
@@ -761,7 +720,7 @@ All caching lives in Redis, shared across every server replica (this is a horizo
 |---|---|---|
 | Permission context | keyed by (user, agent) | Any write to `mcp_agent_connector_access` for that pair |
 | Connector/session resolution | keyed by user | Any connect / disconnect / grant / revoke / webhook event for that user |
-| Merged tool manifest | keyed by (connector set fingerprint, permission hash, each connector's manifest epoch) | Automatically — any component changing changes the key itself; a `tools/list_changed` heard on a stream bumps the epoch (§9.8) |
+| Merged tool manifest | keyed by (connector set fingerprint, permission hash) | Automatically — either component changing changes the key itself |
 
 The permission hash is the mechanism that ties cache correctness to actual state: it's a deterministic digest of every active rule and disabled-connector flag for a (user, agent) pair. Any meaningful change recomputes to a different hash, which is itself the manifest cache's key component — there is no separate "please also remember to invalidate the manifest cache" step to forget.
 
@@ -829,61 +788,6 @@ of a connector keeps full control of it.
 The calling user is whoever the gateway resolves for the request (§7.2): the flow's user, the root flow's
 user for agent-to-agent calls, and the agent owner where no flow exists.
 
-### Tool classes and session modes
-
-A harness session runs in a mode (`plan < ask < auto_edit < auto`, TECH-2026-019), and its MCP calls
-are held to it here (`mcp-gateway/src/tool_class.rs`). Each tool has a class, `read`, `write` or
-`destructive`, from `nasiko_types::mcp_class::classify`:
-
-| Input (first match wins) | Class |
-|---|---|
-| an administrator's override for the tool | the override |
-| a server whose hints are not trusted (the default) | `destructive`, hints ignored |
-| `readOnlyHint: true` | `read` |
-| `readOnlyHint: false`, `destructiveHint: false` | `write` |
-| `destructiveHint: true`, or no annotations | `destructive` |
-
-`openWorldHint: true` or missing marks the tool `external` (a network badge). The hints are the tool's
-`annotations` from `tools/list`, kept on its `mcp_connector_tools` row by every catalog sync (and by
-the post-build sync of an uploaded server); a tool with no catalog row is `destructive`. Trust is
-`mcp_connectors.hints_trusted`, separate from the SSRF exemption, set by a superuser with
-`PUT /api/mcp/connectors/{id}/hints-trust {trusted}`; the override is
-`mcp_connector_tools.class_override`, set by a superuser with
-`PUT /api/mcp/connectors/{id}/tools/{tool}/class {class | null}` (migration `0129_mcp_tool_class.sql`).
-
-A call made with a harness session's sandbox token (the ACP MCP header, the same on every turn of the
-session) names its chat session; the server resolves the
-session's enforced mode (`sessions::routes::enforced_mode`: the mode the session's current or last
-turn runs in, as the turn recorded it in `chat_sessions.turn_mode`, so a pick made mid-turn holds MCP
-calls from the next turn, like the agent's own tools; a session that picked none runs in `ask`;
-an unreadable mode, a deleted harness agent, or a harness agent's token whose session was deleted,
-fails the request closed with `403`) and passes it to `handle_request`, which loads the classes of the agent's enabled
-connectors once. `EffectiveAccess::decide` then joins
-`decide(mode, class)` to the agent's stance, and the stricter wins: in `plan` a `write` or
-`destructive` tool is denied (`-32000` "plan mode does not allow the tool '…'") and hidden from
-`tools/list`; below `auto` a `destructive` tool asks; `auto_edit` lets a `write` through. A mode never
-widens the agent's own rules. The deploy-time `ngt_` token names no session, so those calls are held to
-no mode.
-
-A Composio call no connector answers for has no class, so under a mode below `auto` it counts as
-destructive and, with no connector to put an approval against, is refused: the meta-tools that act
-(a workbench, a shell) and a `COMPOSIO_MULTI_EXECUTE_TOOL` entry whose toolkit maps to no connector.
-`COMPOSIO_SEARCH_TOOLS`, `COMPOSIO_GET_TOOL_SCHEMAS` and `COMPOSIO_MANAGE_CONNECTIONS` act on no data
-and stay callable.
-
-The mode is part of the tool-list cache key (`EffectiveAccess::hash`, with each known tool's verdict),
-so a list filtered for one mode, class override or trust setting is never served for another.
-
-When a server's response stream carries `notifications/tools/list_changed` (ahead of the response,
-which is the first frame that is not a notification), the gateway re-reads that connector's catalog in
-the background, which keeps each tool's annotations and so its class, and drops the user's cached tool
-lists. A change announced outside a call is heard on the server's own event stream, which the gateway
-keeps open for a user and connector after that user's own call to it succeeded (§9.8).
-
-Not built yet: "Allow for this turn" for MCP approvals, and handing a call's class to the tool event's
-`risk` (both wait on matching an ACP `other` call to its `(server, tool)`, open question 6 of
-TECH-2026-019's epic).
-
 ---
 
 ## 13. Composio Integration
@@ -932,7 +836,6 @@ All settings are environment variables read by the single `Config` struct (`conf
 | Env var | Purpose | Default when unset |
 |---|---|---|
 | `COMPOSIO_API_KEY` | Enables Composio integration. A key saved by a superuser through `PUT /api/settings/composio` overrides it (clearing that key falls back to this one) | Composio features cleanly disabled, custom MCP servers unaffected |
-| `BUILTIN_MCP_CATALOG` | Register and share the built-in remote MCP servers at boot (section 9.4a) | `true` |
 | `COMPOSIO_BASE_URL` | Composio API endpoint | `https://backend.composio.dev` |
 | `COMPOSIO_WEBHOOK_SECRET` | HMAC verification for the expiry webhook | Webhook processing disabled |
 | `MCP_GATEWAY_PUBLIC_URL` | Injected into every agent as `MCP_GATEWAY_URL` | No MCP env is injected at deploy; agents deployed without it cannot reach the gateway until redeployed |
@@ -941,14 +844,10 @@ All settings are environment variables read by the single `Config` struct (`conf
 | `MCP_MANIFEST_TTL_SECONDS` | How long a merged tool list is cached | `300` |
 | `MCP_UPLOAD_MAX_BYTES` | Largest zip accepted by `POST /api/mcp/connectors/upload` | `52428800` (50 MiB) |
 | `MCP_GATEWAY_MAX_BODY_BYTES` | Body limit on `POST /api/mcp` and `POST /api/mcp/s/{token}` | `8388608` (8 MiB) |
-| `MCP_LIST_CHANGED_MAX_STREAMS` | Event streams one replica holds open to hear servers' `tools/list_changed`; `0` turns it off (a notice that rides a call's own response is still acted on) | `64` |
 | `MCP_TOOL_SEARCH_MODE` | Query-aware `tools/list`: `semantic`, `keyword` (BM25), or `none` (no search) | `semantic` |
 | `MCP_TOOL_SEARCH_TOOL_LIMIT` | Max tools a query-aware `tools/list` returns | `15` |
 | `MCP_TOOL_SEARCH_META_LIMIT` | Max tools the `nasiko_search_tools` meta-tool returns | `10` |
 | `MCP_IDENTITY_SIGNING_KEY` | HMAC key for the identity header the gateway forwards to `system` backends | Derived from `JWT_SECRET` (domain-separated) |
-| `MCP_PRIVATE_NETWORKS` | Private ranges the gateway may reach, one port each: `CIDR:PORT` or `[CIDR]:PORT`, comma-separated (section 7.4a). An invalid entry, or one overlapping an always-denied range, fails startup | Public addresses only |
-| `MCP_EXTRA_CA_BUNDLE` | Path to a PEM file of extra CA certificates trusted for private network connectors only. A file that cannot be read, or that holds no certificate, fails startup | The system's roots only |
-| `MCP_ALLOW_PRIVATE_URLS` | Development only: turns the address checks off for every connector, logged at startup | Checks on |
 
 The agent gateway token is not configured: it is minted per agent at deploy and injected as `MCP_GATEWAY_TOKEN` (rotating on every redeploy, with a 15-minute grace for the superseded one).
 
@@ -969,8 +868,6 @@ owner or a superuser via `DELETE`.
 
 **Management surface (session-JWT identity, access-controlled):**
 
-Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with whether each is on, its tool count and the agents using it; `PUT /api/settings/mcp-catalog/{slug}` with `{"enabled": bool}` switches one on or off.
-
 | Method | Endpoint | Purpose |
 |---|---|---|
 | GET | `/api/mcp/catalog` | Browse connectable services (credential-free) |
@@ -980,8 +877,8 @@ Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with 
 | GET | `/api/mcp/connections` | List the caller's own connections |
 | DELETE | `/api/mcp/connections/{connector_id}` | Disconnect / revoke |
 | GET | `/api/mcp/composio/toolkits` | The platform's registered Composio toolkits |
-| GET / POST | `/api/mcp/connectors` | List connectors visible to the caller / register a custom MCP server (`400` for a URL on a private network unless the caller is a superuser or `admin`, section 7.4a) |
-| POST | `/api/mcp/connectors/probe` | Detect a candidate server's required auth type before registering; for OAuth also `supports_dcr` and `public_client` (the authorization server accepts clients without a secret); `private_network` says whether the URL is on an opened private range (`400` as for registering) |
+| GET / POST | `/api/mcp/connectors` | List connectors visible to the caller / register a custom MCP server |
+| POST | `/api/mcp/connectors/probe` | Detect a candidate server's required auth type before registering; for OAuth also `supports_dcr` and `public_client` (the authorization server accepts clients without a secret) |
 | POST | `/api/mcp/connectors/upload` | Upload your own MCP server's source as a zip; the platform builds and deploys it (deployer+) |
 | POST | `/api/mcp/connectors/upload-github` | Same, from a GitHub repository (deployer+) |
 | GET | `/api/mcp/connectors/{id}/build-status` | Build status of an uploaded server (owner or superuser) |
@@ -991,7 +888,7 @@ Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with 
 | GET | `/api/mcp/connectors/uploads/{upload_id}` | One upload's durable status (survives the connector's deletion on a failed build) |
 | GET / PATCH / DELETE | `/api/mcp/connectors/{id}` | Read / update / delete an owned connector |
 | GET | `/api/mcp/connectors/{id}/grants` | List an owned connector's grants |
-| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with everyone (admin only: `403` for anyone else) / unshare (owner or admin) |
+| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with / unshare from everyone |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/users/{user_id}` | Share with / unshare from one user |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/agents/{agent_id}` | Share with / unshare from one agent |
 | GET | `/api/mcp/share-targets` | Search users to share a connector with (`?q=`) |

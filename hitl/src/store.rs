@@ -570,20 +570,14 @@ impl HitlStore for PgHitlStore {
                        AND linked.agent_id = h.agent_id
                 )
             )";
-        let rows: Vec<HitlRequestRow> = if identity.is_superuser {
-            sqlx::query_as(&format!(
-                "SELECT h.* FROM hitl_requests h WHERE h.status = 'pending' {MIRROR_FILTER} ORDER BY h.created_at"
-            ))
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query_as(&format!(
-                "SELECT h.* FROM hitl_requests h WHERE h.status = 'pending' AND h.owner_user_id = $1 {MIRROR_FILTER} ORDER BY h.created_at"
-            ))
-            .bind(identity.user_id)
-            .fetch_all(&self.pool)
-            .await?
-        };
+        // The caller's own rows only, superusers included: a pending question quotes what its
+        // agent wants to do, which is its owner's conversation (`authz::authorize_hitl_action`).
+        let rows: Vec<HitlRequestRow> = sqlx::query_as(&format!(
+            "SELECT h.* FROM hitl_requests h WHERE h.status = 'pending' AND h.owner_user_id = $1 {MIRROR_FILTER} ORDER BY h.created_at"
+        ))
+        .bind(identity.user_id)
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(HitlRequest::try_from).collect()
     }
 

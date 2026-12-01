@@ -54,7 +54,6 @@ fn stream_body_for_agent(text: &str, agent_id: &str) -> Value {
 #[serial]
 async fn test_routing_engine_no_agents_returns_503() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -79,7 +78,6 @@ async fn test_routing_engine_no_agents_returns_503() {
 #[serial]
 async fn test_explicit_orchestrator_no_agents_returns_503() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -103,7 +101,6 @@ async fn test_explicit_orchestrator_no_agents_returns_503() {
 #[serial]
 async fn test_explicit_agent_not_found_returns_404() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -127,7 +124,6 @@ async fn test_explicit_agent_not_found_returns_404() {
 #[serial]
 async fn test_a2a_missing_params_returns_400() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -151,7 +147,6 @@ async fn test_a2a_missing_params_returns_400() {
 #[serial]
 async fn test_a2a_empty_text_returns_400() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let resp = as_superuser(
         server
@@ -256,7 +251,6 @@ async fn test_router_stats_admits_an_admin() {
 #[serial]
 async fn test_upload_no_query_field_returns_400() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let form = reqwest::multipart::Form::new().text("other_field", "some value");
 
@@ -282,7 +276,6 @@ async fn test_upload_no_query_field_returns_400() {
 #[serial]
 async fn test_upload_empty_query_returns_400() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let form = reqwest::multipart::Form::new().text("query", "");
 
@@ -309,7 +302,6 @@ async fn test_upload_empty_query_returns_400() {
 #[serial]
 async fn test_upload_valid_query_no_agents_returns_503() {
     let server = common::TestServer::start().await;
-    insert_test_user(&server.db).await;
 
     let form = reqwest::multipart::Form::new().text("query", "summarize this document");
 

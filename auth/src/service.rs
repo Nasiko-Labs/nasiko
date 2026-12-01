@@ -3,6 +3,7 @@ use chrono::Utc;
 use sqlx::PgPool;
 
 use crate::DelegatedIdentity;
+use crate::limit::LimitRefusal;
 use crate::{AuthError, AuthService, Identity, LoginRefusal, LoginResult, TOKEN_EXPIRY_SECS};
 
 /// Lock account after this many consecutive failed login attempts.
@@ -148,7 +149,9 @@ impl AuthServiceImpl {
     /// Creates the account for a first-time external sign-in and returns its
     /// id. When the provider's username is already taken
     /// by another account (live or soft-deleted), a numbered variant is used
-    /// instead; the existing account is never touched.
+    /// instead; the existing account is never touched. A database limit that
+    /// refuses the new account ([`LimitRefusal`]) is `Forbidden` with the
+    /// limit's code, so the sign-in can say why instead of failing.
     async fn insert_oauth_user(
         &self,
         username: &str,
@@ -178,7 +181,11 @@ impl AuthServiceImpl {
             .bind(&candidate)
             .bind(&email)
             .fetch_optional(&self.db)
-            .await?;
+            .await
+            .map_err(|e| match LimitRefusal::from_db_error(&e) {
+                Some(refusal) => AuthError::Forbidden(refusal.code().to_owned()),
+                None => AuthError::Database(e),
+            })?;
             if let Some((id,)) = row {
                 return Ok(id);
             }

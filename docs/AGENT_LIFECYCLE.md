@@ -62,15 +62,6 @@ Templates are pulled from the artifact registry (Nasiko's public registry is con
 - **Dockerfile** — container build instructions
 - **Source code** — A2A protocol handler
 
-### Publishing source
-
-**Secrets.** Publishing refuses a source that contains a recognisable credential (AWS, Google, GitHub,
-OpenAI, Anthropic, Slack, Docker Hub and Hugging Face keys, live payment API keys (`sk_live_`),
-private keys, JWTs) or an environment file with values. The CLI checks before it uploads, and the
-registry checks again on arrival, so a push from any other tool is held to the same rule. A refusal
-names the file, line and kind of credential, never the value. A line that deliberately contains one,
-such as a documented example or a test vector, can say so with the comment `nasiko:allow-secret`.
-
 ### Generate or update the agent card
 
 If you're connected to a cluster, the card is generated using an LLM (reads your source code + description). Otherwise it falls back to interactive prompts.
@@ -174,62 +165,15 @@ The short `owner/name[:tag]` form resolves against whatever `nasiko registry
 connect` points at, the same way `nasiko new` resolves a template. The tag
 defaults to `latest`.
 
-Both packaging formats are accepted, and both build on the control plane
-before it answers, through the same runtime build as `nasiko deploy` (BuildKit
-on Kubernetes, the Docker daemon locally). A source artifact is built from its
-Dockerfile. A container image is copied: a one-line `FROM <image>@<digest>`
-build pulls exactly the digest the registry served and puts the unchanged
-image in the control plane's own registry, and the agent runs from that copy.
-Either way the command prints a `build_id`; follow the agent with
-`nasiko logs <agent>`.
-
-The copy is what lets a node run the agent: nodes pull with the credential the
-control plane already gives every agent, never with yours. Only the cluster's
-own platform is copied, so an image built only for amd64 fails at import on an
-arm64 cluster rather than later at deploy.
+Both packaging formats are accepted: a container image is pulled and deployed
+directly, while a source artifact is downloaded, built server-side, and then
+deployed (the command prints a `build_id` in that case — follow it with
+`nasiko logs <agent>`).
 
 The registry host must be listed in the control plane's
-`REGISTRY_IMPORT_ALLOWED_HOSTS`, otherwise the import is refused. For a
-private artifact, `nasiko import` sends your `nasiko registry login` for that
-registry, and only that one; the control plane uses it for this import's
-fetch and copy and stores it nowhere. Registries are reached over `https`,
-except `localhost` and `127.0.0.1`, which use `http` for local development.
-
-### Connect an agent that runs elsewhere
-
-An A2A agent that already runs somewhere else (your own server, another cloud) can join Nasiko without being
-deployed by it. In the UI, open **Deploy an agent → External agent**; over the API:
-
-```bash
-# Check first: reads the card and says which agent it would be, writing nothing.
-curl -X POST "$NASIKO/api/agents/external" -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d '{"url": "https://agent.example.com", "dry_run": true}'
-# Add it (the same call without dry_run).
-curl -X POST "$NASIKO/api/agents/external" -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d '{"url": "https://agent.example.com"}'
-```
-
-- **The URL** is the agent card's URL, or the agent's address (its card is then read from
-  `/.well-known/agent-card.json`, then `/.well-known/agent.json`). The card must name the agent and its endpoint
-  and speak A2A 0.3 or 1.x. The address must be public unless the server sets `AGENT_ALLOW_PRIVATE_URLS=true`.
-- **Which agent it is.** One agent per owner, endpoint and card name: adding the same agent again (by its card URL
-  or its address) refreshes the card and keeps the agent's id, keys and history. A card with a new name is a new
-  agent; the old one is marked `unreachable`, saying why.
-- **Reachable or not.** Nasiko calls the endpoint when you add the agent: `running` if it answered, `unreachable`
-  if not. An unreachable agent is not offered to routing until a Sync finds it answering.
-- **Its credential.** If the card's `securitySchemes` asks callers for an API key in a header or a bearer token,
-  set it with `PUT /api/agents/{id}/credential` `{"value": "…"}` (or on the agent's page). Nasiko stores it
-  encrypted, never shows it again, and sends it on every call to the agent. OAuth 2, OpenID Connect and mutual TLS
-  are not supported yet.
-- **Using Nasiko's services.** `POST /api/agents/{id}/connect` returns the environment to set on the agent:
-  `OPENAI_BASE_URL`/`OPENAI_API_KEY` (and the Anthropic pair) for the LLM router, `MCP_GATEWAY_URL` and
-  `MCP_GATEWAY_TOKEN` for Nasiko's MCP tools, and `OTEL_EXPORTER_OTLP_*` for traces and logs
-  (`POST /api/otlp/v1/{traces,logs}`). Each call issues new keys. MCP tool calls work on requests Nasiko sent the
-  agent, as long as the agent forwards the `traceparent` header it received.
-- **When it moves.** Nasiko never re-reads a card on its own. After the agent moves or its card changes, run
-  **Sync** on its page, or `POST /api/agents/{id}/sync` with `{"url": "<its new address>"}` (or no body to read
-  the stored card URL again). The agent keeps its id; a card with another name is refused (add it as a new agent).
-- Nasiko never starts, stops or scales an external agent: it has no restart, stop or scale actions.
+`REGISTRY_IMPORT_ALLOWED_HOSTS`, otherwise the import is refused. Registries
+that require authentication are not supported yet — the server fetches
+manifests anonymously.
 
 ### Manage secrets
 
@@ -347,8 +291,6 @@ its stored image.
 In the web UI a parked agent's page says what parked means and offers Start and Stop beside Try it,
 and the agent's Settings tab has an Always on switch: on sets the policy to `resident`, off to
 `auto`. Where every idle agent is parked whatever its policy, the switch is shown off and disabled.
-The agent detail's `resident_available` says which: it is asked per agent owner, so an edition that
-keeps some owners' agents awake can offer them the switch where others do not get it.
 
 `nasiko ps` reads the agent list, so a parked agent appears in it with state `parked`; only
 `GET /api/containers` lists workloads.
@@ -666,7 +608,7 @@ unknown name, a wrong password, a deactivated account and a locked account all a
 - `nasiko up` / `nasiko down` — Start/stop local cluster
 - `nasiko deploy .` — Build + push + deploy
 - `nasiko push .` — Push image only
-- `nasiko import <ref>` — Deploy from a registry reference (the control plane builds or copies it)
+- `nasiko import <ref>` — Deploy from a registry reference (server pulls it)
 - `nasiko secrets set <key> <value>` — Store secret (vault or `--agent`)
 
 **Operate**

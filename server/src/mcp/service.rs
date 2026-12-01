@@ -102,7 +102,7 @@ pub mod connectors {
     use super::*;
     use nasiko_mcp_gateway::connectors;
     pub use nasiko_mcp_gateway::connectors::{
-        NewConnectorInput, PrivateNetworkAccess, ShareTarget, UpdateConnectorInput,
+        NewConnectorInput, ShareTarget, UpdateConnectorInput,
     };
 
     pub async fn list(s: &AppState, user: Uuid) -> R<Value> {
@@ -111,13 +111,8 @@ pub mod connectors {
     pub async fn get(s: &AppState, user: Uuid, id: Uuid) -> R<Value> {
         connectors::get_connector_view(&s.mcp, user, id).await
     }
-    pub async fn create(
-        s: &AppState,
-        owner: Uuid,
-        access: PrivateNetworkAccess,
-        input: NewConnectorInput,
-    ) -> R<Value> {
-        let c = connectors::register_connector(&s.mcp, owner, input, access).await?;
+    pub async fn create(s: &AppState, owner: Uuid, input: NewConnectorInput) -> R<Value> {
+        let c = connectors::register_connector(&s.mcp, owner, input).await?;
         Ok(connectors::connector_dto(&c))
     }
     pub async fn update(
@@ -126,13 +121,12 @@ pub mod connectors {
         is_admin: bool,
         id: Uuid,
         input: UpdateConnectorInput,
-        access: PrivateNetworkAccess,
     ) -> R<Value> {
-        let c = connectors::update_connector(&s.mcp, caller, is_admin, id, input, access).await?;
+        let c = connectors::update_connector(&s.mcp, caller, is_admin, id, input).await?;
         Ok(connectors::connector_dto(&c))
     }
-    pub async fn probe(s: &AppState, url: &str, access: PrivateNetworkAccess) -> R<Value> {
-        connectors::probe_connector_view(&s.mcp, url, access).await
+    pub async fn probe(s: &AppState, url: &str) -> R<Value> {
+        connectors::probe_connector_view(&s.mcp, url).await
     }
     pub async fn delete(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<()> {
         let connector = connectors::authorize_delete(&s.mcp, caller, is_admin, id).await?;

@@ -25,7 +25,9 @@ use crate::build::routes::extract_zip_from_file;
 use crate::build::{self, BuildStatus};
 use crate::state::AppState;
 
-use super::utils::{set_build_status, set_upload_status, store_build_logs};
+use super::utils::{
+    record_failed_build_output, set_build_status, set_upload_status, store_build_logs,
+};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -125,7 +127,20 @@ pub(crate) struct UploadStatusRow {
     agent_url: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
+    /// The last lines of a failed build's output ([`super::utils::record_failed_build_output`]).
+    build_log_tail: Option<String>,
 }
+
+/// The columns of an [`UploadStatusRow`], over `upload_status us`.
+const UPLOAD_STATUS_COLUMNS: &str = "us.id, us.upload_id, us.agent_id, us.agent_name, \
+     us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, \
+     us.created_at, us.updated_at, us.metadata->>'build_log_tail' AS build_log_tail";
+
+/// [`UPLOAD_STATUS_COLUMNS`] for a listing: the same shape with no build output, which can be
+/// 8 KiB an upload; a client reads one upload's status for it.
+const UPLOAD_LIST_COLUMNS: &str = "us.id, us.upload_id, us.agent_id, us.agent_name, \
+     us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, \
+     us.created_at, us.updated_at, NULL::text AS build_log_tail";
 
 #[derive(Debug, sqlx::FromRow)]
 struct BuildStatusRow {
@@ -1314,21 +1329,17 @@ pub async fn execute_upload_and_deploy(
         }
         Err(e) => {
             set_build_status(db, build_id, BuildStatus::Failed).await;
-            // Persist what explains the failure on the build row: the build output when the image
-            // built (a later step failed), otherwise the error text, which carries the builder's
-            // own log for a build failure. `upload_status.error_message` stays a generic reason
-            // because clients read it via GET /agents/uploads; the detail lives in the build logs.
-            // A deploy the runtime declined is the exception: its message is the reason, worded
-            // for the user.
-            store_build_logs(
+            // Persist what explains the failure on the build row and its last lines on the upload
+            // (`record_failed_build_output`). `upload_status.error_message` stays a generic reason;
+            // the detail is the upload's `build_log_tail` and the build logs. A deploy the runtime
+            // declined is the exception: its message is the reason, worded for the user.
+            record_failed_build_output(
                 db,
                 state.oci_storage.as_ref(),
                 build_id,
-                if build_logs.trim().is_empty() {
-                    &e
-                } else {
-                    &build_logs
-                },
+                &upload_id,
+                &build_logs,
+                &e,
             )
             .await;
             set_upload_status(
@@ -1713,18 +1724,16 @@ pub async fn execute_clone_and_deploy(
         }
         Err(e) => {
             set_build_status(db, build_id, BuildStatus::Failed).await;
-            // Persist what explains the failure on the build row: the build output when the image
-            // built, otherwise the error text, which carries the builder's own log for a build
-            // failure (the `BUILD_FAILED:` prefix is stripped for the user-facing message below).
-            store_build_logs(
+            // Persist what explains the failure on the build row and its last lines on the upload
+            // (`record_failed_build_output`; the `BUILD_FAILED:` prefix is stripped only for the
+            // user-facing message below).
+            record_failed_build_output(
                 db,
                 state.oci_storage.as_ref(),
                 build_id,
-                if build_logs.trim().is_empty() {
-                    &e
-                } else {
-                    &build_logs
-                },
+                &upload_id,
+                &build_logs,
+                &e,
             )
             .await;
             // Free a version this attempt claimed via `reserve_version` but
@@ -2012,7 +2021,8 @@ async fn fail_github_clone_terminal(
 
 /// Server-Sent Events stream of `{"status": ..., "build_id": ...}` on each
 /// status change, polling every 3s until the build reaches `success`/`failed`
-/// (or `{"status": "not_found"}` once, if the build id doesn't exist).
+/// (or `{"status": "not_found"}` once, if the build id doesn't exist or the
+/// caller neither owns its agent nor is a superuser).
 /// Callers below deployer role get `200 {"available": false}` instead.
 #[utoipa::path(
     get,
@@ -2033,6 +2043,11 @@ pub(crate) async fn deploy_status_sse(
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
+    }
+    match build::routes::may_read_build(&state.db, &claims, build_id).await {
+        Ok(true) => {}
+        Ok(false) => return build::routes::build_not_found_stream(),
+        Err(e) => return build::routes::build_check_failed(&e, build_id),
     }
     let db = state.db.clone();
 
@@ -2128,6 +2143,10 @@ pub(crate) struct UploadStatusItem {
     registry_id: Option<String>,
     status_message: String,
     error_details: Vec<String>,
+    /// The last lines of a failed build's output: the compiler or Docker error behind the
+    /// one-line `error_details`. Kept with the upload, so it outlives the agent a failed first
+    /// upload removes (and its build rows with it).
+    build_log_tail: Option<String>,
     validation_errors: Vec<serde_json::Value>,
     created_at: String,
     updated_at: String,
@@ -2172,6 +2191,7 @@ fn row_to_status_item(row: UploadStatusRow) -> UploadStatusItem {
         registry_id: None,
         status_message: status_msg,
         error_details,
+        build_log_tail: row.build_log_tail,
         validation_errors: vec![],
         created_at: row.created_at.to_rfc3339(),
         updated_at: row.updated_at.to_rfc3339(),
@@ -2213,22 +2233,22 @@ pub(crate) async fn get_upload_status(
     };
 
     let result = if claims.is_superuser {
-        sqlx::query_as::<_, UploadStatusRow>(
-            "SELECT us.id, us.upload_id, us.agent_id, us.agent_name, us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, us.created_at, us.updated_at
+        sqlx::query_as::<_, UploadStatusRow>(&format!(
+            "SELECT {UPLOAD_STATUS_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             WHERE us.upload_id = $1",
-        )
+             WHERE us.upload_id = $1"
+        ))
         .bind(&upload_id)
         .fetch_optional(&state.db)
         .await
     } else {
-        sqlx::query_as::<_, UploadStatusRow>(
-            "SELECT us.id, us.upload_id, us.agent_id, us.agent_name, us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, us.created_at, us.updated_at
+        sqlx::query_as::<_, UploadStatusRow>(&format!(
+            "SELECT {UPLOAD_STATUS_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             WHERE us.upload_id = $1 AND us.owner_id = $2",
-        )
+             WHERE us.upload_id = $1 AND us.owner_id = $2"
+        ))
         .bind(&upload_id)
         .bind(user_id)
         .fetch_optional(&state.db)
@@ -2298,23 +2318,23 @@ pub(crate) async fn list_upload_status(
     let offset = q.offset.max(0);
 
     let rows = if claims.is_superuser {
-        sqlx::query_as::<_, UploadStatusRow>(
-            "SELECT us.id, us.upload_id, us.agent_id, us.agent_name, us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, us.created_at, us.updated_at
+        sqlx::query_as::<_, UploadStatusRow>(&format!(
+            "SELECT {UPLOAD_LIST_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             ORDER BY us.created_at DESC LIMIT $1 OFFSET $2",
-        )
+             ORDER BY us.created_at DESC LIMIT $1 OFFSET $2"
+        ))
         .bind(limit)
         .bind(offset)
         .fetch_all(&state.db)
         .await
     } else {
-        sqlx::query_as::<_, UploadStatusRow>(
-            "SELECT us.id, us.upload_id, us.agent_id, us.agent_name, us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, us.created_at, us.updated_at
+        sqlx::query_as::<_, UploadStatusRow>(&format!(
+            "SELECT {UPLOAD_LIST_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             WHERE us.owner_id = $1 ORDER BY us.created_at DESC LIMIT $2 OFFSET $3",
-        )
+             WHERE us.owner_id = $1 ORDER BY us.created_at DESC LIMIT $2 OFFSET $3"
+        ))
         .bind(user_id)
         .bind(limit)
         .bind(offset)

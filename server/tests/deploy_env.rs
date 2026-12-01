@@ -386,7 +386,6 @@ async fn internal_agent_seed_deploy_carries_the_credentials_and_keeps_its_direct
                 ("OPENAI_BASE_URL".into(), "http://direct.test/v1".into()),
             ]),
             public: false,
-            listed: false,
             writable_path: None,
         },
     )
@@ -418,7 +417,6 @@ async fn internal_agent_seed_with_a_writable_path_mounts_it_and_records_it() {
             force_pull: false,
             env: HashMap::new(),
             public: false,
-            listed: false,
             writable_path: Some("/data".into()),
         },
     )

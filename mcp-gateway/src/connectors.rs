@@ -16,7 +16,7 @@ use crate::provider::first_str;
 use crate::provider::generic::MCP_PROTOCOL_VERSION;
 use crate::repo::{self, McpConnector, NewConnector};
 use crate::state::McpState;
-use crate::types::{GrantType, PUBLIC_GRANTEE};
+use crate::types::{AccessReason, GrantType, PUBLIC_GRANTEE};
 
 pub const AUTH_TYPES: [&str; 5] = ["none", "bearer", "basic", "oauth2", "url_param"];
 
@@ -1207,22 +1207,29 @@ pub async fn revoke_share(
     Ok(())
 }
 
-/// `GET /api/mcp/connectors/{id}/share` — list a connector's grants, plus who
+/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants, plus who
 /// has access and why (`access_reasons`, EE-aware via the authorizer seam)
-/// and whether it's public (a flag, not a per-person reason).
+/// and whether it's public (a flag, not a per-person reason). Email addresses
+/// only when `shows_emails` (the caller can manage users).
 pub async fn list_shares_view(
     state: &McpState,
     caller: Uuid,
     is_admin: bool,
+    shows_emails: bool,
     connector_id: Uuid,
 ) -> Result<Value> {
     let connector = owned_shareable(state, caller, is_admin, connector_id).await?;
     let grants = repo::list_grants_for_connector(&state.db, connector.id).await?;
     let is_public = grants.iter().any(|g| g.grant_type == "public");
-    let access_reasons = state
+    let mut access_reasons = state
         .authorizer
         .list_access_reasons(&state.db, &connector)
         .await?;
+    if !shows_emails {
+        access_reasons
+            .iter_mut()
+            .for_each(AccessReason::hide_address);
+    }
     let data: Vec<Value> = grants
         .into_iter()
         .map(|g| {

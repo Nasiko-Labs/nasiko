@@ -741,7 +741,6 @@ async fn assistant_usage_persistence_keeps_metadata_and_cache_columns_separate()
             &summary,
             "test-trace",
             is_refusal,
-            &[],
         )
         .await;
         let row: (i32, i32, Option<Value>) = sqlx::query_as(

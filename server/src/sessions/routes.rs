@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use super::admission::refuse_session;
 use super::catalog::{Harness, HarnessCatalog};
+use super::delete::Deleted;
 use super::model::{ListedSession, SessionFilter, SessionRow, SessionRuntimeState, SessionStore};
 use super::own_agent;
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
@@ -142,6 +143,14 @@ impl SessionView {
             workspace_repo: row.workspace_repo,
         }
     }
+
+    /// The view another user's session gets in a superuser's listing: no repository.
+    fn without_repo(self) -> Self {
+        Self {
+            workspace_repo: None,
+            ..self
+        }
+    }
 }
 
 async fn create_session(
@@ -168,7 +177,12 @@ async fn create_session(
     let mut row = store
         .create(agent_id, user_id, repo)
         .await
-        .map_err(|e| ApiError::internal("create harness session", e))?;
+        .map_err(|e| ApiError::internal("create harness session", e))?
+        .ok_or(ApiError(
+            StatusCode::CONFLICT,
+            "harness_agent_deleted",
+            "your agent for this harness was deleted while the session opened; try again",
+        ))?;
     // The click that opened the session starts its sandbox; the row is answered as the start
     // left it (`starting`, or `running` if it was quick).
     if super::start::begin(&state, &row.session_id, agent_id).await
@@ -286,7 +300,9 @@ struct ListParams {
 }
 
 /// The caller's harness sessions, newest activity first. A superuser may pass `user_id` to list
-/// someone else's; for anyone else that parameter is a 403.
+/// someone else's, as state only: each row's `workspace_repo` is left out, since a superuser sees
+/// other users' spend, never their conversations or what they work on. For anyone else that
+/// parameter is a 403.
 async fn list_sessions(
     State(state): State<AppState>,
     claims: Claims,
@@ -321,6 +337,13 @@ async fn list_sessions(
     let data: Vec<SessionView> = rows
         .into_iter()
         .map(|l| SessionView::new(l.row, l.harness_id))
+        .map(|view| {
+            if user_id == caller {
+                view
+            } else {
+                view.without_repo()
+            }
+        })
         .collect();
     Ok(Json(json!({
         "data": data, "has_more": has_more, "next_cursor": next_cursor, "prev_cursor": null
@@ -378,43 +401,31 @@ fn decode_cursor(cursor: &str) -> ApiResult<(DateTime<Utc>, String)> {
     Ok((at.with_timezone(&Utc), id.to_owned()))
 }
 
-/// Delete a session: its sandbox is released, its sandbox token revoked, the row removed. The
-/// owner or a superuser may; anyone else, and an unknown id, gets 404. A session a turn (or a
-/// suspend) holds is 409 `session_busy`: a running turn is not killed, the caller suspends first.
-/// A session whose sandbox is still starting is deleted once the start ends (`start::wait_out`).
+/// Delete a session with its attachments and archived messages: its sandbox is released and its
+/// sandbox token revoked (`delete::delete_session`). Only its owner may, superusers included;
+/// anyone else, and an unknown id, gets 404. A session a turn (or a suspend) holds is 409
+/// `session_busy`: a running turn is not killed, the caller suspends first. A session whose
+/// sandbox is still starting is deleted once the start ends.
 async fn delete_session(
     State(state): State<AppState>,
     claims: Claims,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let caller = claims.user_uuid().map_err(unauthorized)?;
-    let store = SessionStore::new(state.db.clone());
-    let row = store
+    let row = SessionStore::new(state.db.clone())
         .get(&id)
         .await
         .map_err(|e| ApiError::internal("get harness session", e))?
-        .filter(|row| claims.is_superuser || row.user_id == caller)
+        .filter(|row| row.user_id == caller)
         .ok_or(ApiError::NOT_FOUND)?;
-    let row = super::start::wait_out(&state, row)
+    match super::delete::delete_session(&state, row)
         .await
-        .map_err(|e| ApiError::internal("get harness session", e))?
-        .ok_or(ApiError::NOT_FOUND)?;
-    let deleted = store
-        .delete_idle(&id, row.turn_fence)
-        .await
-        .map_err(|e| ApiError::internal("delete harness session", e))?;
-    let Some(jti) = deleted else {
-        return Err(if store.get(&id).await.ok().flatten().is_some() {
-            busy_error()
-        } else {
-            ApiError::NOT_FOUND
-        });
-    };
-    super::teardown::release_row_sandbox(&state, &row).await;
-    if let Some(jti) = jti {
-        super::teardown::revoke_deleted(&state, &id, &jti).await;
+        .map_err(|e| ApiError::internal("delete harness session", e))?
+    {
+        Deleted::Done => Ok(StatusCode::NO_CONTENT.into_response()),
+        Deleted::Busy => Err(busy_error()),
+        Deleted::NotFound => Err(ApiError::NOT_FOUND),
     }
-    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Suspend the session's sandbox. A session with no sandbox, or one parked whose sandbox the

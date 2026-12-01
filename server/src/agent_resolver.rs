@@ -111,6 +111,18 @@ impl ResolveError {
         matches!(self, Self::ParkedMidRequest(_)).then_some(PARKED_MID_REQUEST_RETRY_AFTER_SECS)
     }
 
+    /// The stable slug a client switches on (`oss/docs/API_CONVENTIONS.md` section 2).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound => "agent_not_found",
+            Self::NotRunning(_) => "agent_not_running",
+            Self::WorkloadDown(_) => "agent_workload_down",
+            Self::ParkedMidRequest(_) => "agent_parked_mid_request",
+            Self::NoEndpoint(_) => "agent_unreachable",
+            Self::Db(_) => "internal_error",
+        }
+    }
+
     /// What a client is told. Backend and database text stays in the logs.
     pub fn client_message(&self) -> String {
         match self {

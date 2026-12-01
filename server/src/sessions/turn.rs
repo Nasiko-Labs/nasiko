@@ -53,7 +53,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::response::Response;
 use nasiko_acp_client::{AcpConnectConfig, AcpConnection, AcpError, connect_ws};
-use nasiko_runtime::{SandboxHandle, SandboxKey, SandboxTransport, WORKSPACE_MOUNT};
+use nasiko_runtime::{
+    RuntimeError, SandboxHandle, SandboxKey, SandboxSpec, SandboxTransport, WORKSPACE_MOUNT,
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -450,6 +452,29 @@ pub(super) async fn mark_starting(start: &SandboxStart<'_>) -> Result<(), StartF
     require_fence(keyed).map_err(|e| StartFailure::before_acquire(start.session, e))
 }
 
+/// Acquire the session's sandbox. When what hosts it is full (the user's harness agent runs as
+/// many sessions as it may), the user's least recently used idle session there is suspended and
+/// the acquire tried once more; with none to suspend, the turn is refused `SessionLimit`.
+async fn acquire_making_room(
+    state: &AppState,
+    session: &SessionRow,
+    spec: &SandboxSpec,
+) -> Result<SandboxHandle, CodingTurnError> {
+    match state.sandbox.acquire(spec).await {
+        Err(RuntimeError::SandboxHostFull(why)) => {
+            tracing::info!(session_id = %session.session_id, %why, "harness agent full; making room");
+            if !super::room::make_room(state, session).await {
+                return Err(CodingTurnError::SessionLimit);
+            }
+            match state.sandbox.acquire(spec).await {
+                Err(RuntimeError::SandboxHostFull(_)) => Err(CodingTurnError::SessionLimit),
+                acquired => acquired.map_err(CodingTurnError::from),
+            }
+        }
+        acquired => acquired.map_err(CodingTurnError::from),
+    }
+}
+
 /// A session's sandbox, ready for its turn.
 pub(super) struct Provisioned {
     handle: SandboxHandle,
@@ -492,11 +517,9 @@ pub(super) async fn provision_sandbox(
     )
     .map_err(early)?;
     let spec = spec_for_session(&harness, session, env, target.owner_id, &state.config);
-    let handle = state
-        .sandbox
-        .acquire(&spec)
+    let handle = acquire_making_room(state, session, &spec)
         .await
-        .map_err(|e| early(e.into()))?;
+        .map_err(early)?;
     let recorded = SessionStore::new(state.db.clone())
         .set_sandbox_ref_fenced(start.lease, &handle.sandbox_ref())
         .await;
