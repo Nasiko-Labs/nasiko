@@ -217,9 +217,9 @@ const HITL_KINDS: readonly HitlKind[] = ['input_required', 'auth_required', 'too
 
 /** Nasiko data parts → events. Unknown types are ignored. */
 function dataEvents(d: Json): TypedEvent[] {
-  // A harness session's normalized events are tagged by `event` and carry `schema_version`; none of
-  // Nasiko's other data parts has either.
-  if (typeof d.event === 'string' && typeof d.schema_version === 'string') {
+  // A harness session's events are tagged by `event` (most carry `schema_version` too; the mode frames do not);
+  // none of Nasiko's other data parts has an `event`.
+  if (typeof d.event === 'string') {
     const event = parseCodingEvent(d)
     return event ? [{ type: 'coding', event }] : []
   }

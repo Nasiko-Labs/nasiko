@@ -621,6 +621,45 @@ export const copy = {
       switch_mode: 'Switch mode',
       other: 'Other',
     } as Record<string, string>,
+    diffLayout: 'Diff layout',
+    unified: 'Unified',
+    split: 'Split',
+    before: 'Before',
+    after: 'After',
+    changedFiles: 'Changed files',
+    changedFilesTotal: (n: number, added: number, removed: number) =>
+      `${n} ${n === 1 ? 'file' : 'files'} · +${added} −${removed}`,
+    timeline: 'Timeline',
+    timelineCount: (n: number) => `${n} tool ${n === 1 ? 'call' : 'calls'}`,
+    timelineFailed: (n: number) => `${n} failed`,
+    timelineRunning: (title: string) => `running: ${title}`,
+    summary: 'Turn summary',
+    summaryFiles: (n: number, added: number, removed: number) =>
+      n === 0
+        ? 'No files changed'
+        : `Changed ${n} ${n === 1 ? 'file' : 'files'} (+${added} −${removed})`,
+    summaryCommands: (n: number, failed: number) =>
+      n === 0
+        ? 'Ran no commands'
+        : `Ran ${n} ${n === 1 ? 'command' : 'commands'}${failed ? `, ${failed} failed` : ''}`,
+    summaryCalls: (n: number, failed: number) =>
+      `${n} tool ${n === 1 ? 'call' : 'calls'}${failed ? `, ${failed} failed` : ''}`,
+    summaryMore: (n: number) => `…and ${n} more`,
+    /** "Plan mode", "Ask mode", "Auto-edit mode", "Auto mode": the names the mode picker uses. */
+    modeLabel: (canonical: string) => {
+      const names: Record<string, string> = {
+        plan: 'Plan',
+        ask: 'Ask',
+        auto_edit: 'Auto-edit',
+        auto: 'Auto',
+      }
+      return `${names[canonical] ?? canonical} mode`
+    },
+    agentMode: (id: string) => `the agent's “${id}” mode`,
+    switchedNotice: (id: string) => `The agent switched to its “${id}” mode.`,
+    deniedNotice: (kind: string | undefined, reason: string) =>
+      `Refused ${kind ?? 'a call'}: ${reason}`,
+    thinking: 'Thinking',
     statusPath: 'Status',
     where: 'Where',
     willDo: 'What it will do',

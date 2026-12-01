@@ -2,7 +2,8 @@
  * The session-mode picker (TRD TECH-2026-019 §12): the four Nasiko modes as radio rows, the mode in force chosen, a
  * row the agent's ceiling forbids disabled with its reason, and the coding agent's own modes in a separate submenu.
  * Presentational: it takes the server's view (`GET /api/sessions/{id}/modes`) and reports a pick; `SessionModePicker`
- * is the connected one. Built for the composer's `targetSlot`, beside the chat's "Send to" chip; no page mounts it yet.
+ * is the connected one. It sits in the chat composer's `targetSlot` for a conversation with a harness agent
+ * (`chat/components/SessionModeSlot.tsx`).
  */
 import {
   ChevronDown,

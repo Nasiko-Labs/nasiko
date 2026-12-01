@@ -11,7 +11,7 @@ import {
   RouterProvider,
 } from '@tanstack/react-router'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CHAT_SCENARIOS } from '@nasiko/mocks/chat'
@@ -25,13 +25,15 @@ import { ModalAnnouncer, StatusAnnouncer } from './components/StatusAnnouncer'
 import { announce } from './announce'
 import { ChatError } from './errors'
 import { emptyTurn, reduceSseEvent } from './a2aReducer'
+import { clearCodingMemory, recallCoding } from './codingMemory'
 import { clearDrafts, readDraft, writeDraft } from './drafts'
 import { announcement, chatKind, downloadName } from './format'
 import { CHAT_SCENARIO_KEYS } from './scenarioKeys'
 import { chooserAgents, resolveAgentParam, resolveChatTarget } from './target'
 import { tuning } from './tuning'
 import type { LiveTurn } from './turnRegistry'
-import type { ChatSessionRow, HitlDto } from './types'
+import { clearChatRegistry } from './registry'
+import type { ChatMessage, ChatSessionRow, HitlDto } from './types'
 
 afterEach(() => {
   clearDrafts()
@@ -863,6 +865,203 @@ describe('a live harness turn', () => {
     expect(screen.getByText('/workspace/parser.rs')).toBeInTheDocument()
     expect(screen.getByText('+let x = 1;')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve once' })).toBeInTheDocument()
+  })
+})
+
+describe('a harness turn after it ends', () => {
+  const frame = (data: Record<string, unknown>) => ({
+    jsonrpc: '2.0',
+    id: '1',
+    result: {
+      kind: 'status-update',
+      status: { state: 'working', message: { parts: [{ data }] } },
+    },
+  })
+  const wire = (seq: number, body: Record<string, unknown>) =>
+    frame({ schema_version: '1.0', seq, ts: 't', session_id: 's', turn_id: 'k', ...body })
+  const stream = [
+    frame({ event: 'applied', canonical: 'auto', agent_mode_id: null, by: 'user' }),
+    wire(1, {
+      event: 'tool',
+      tool_id: 'c1',
+      tool_kind: 'edit',
+      title: 'Edit lib.rs',
+      status: 'completed',
+    }),
+    wire(2, {
+      event: 'tool',
+      tool_id: 'c2',
+      tool_kind: 'execute',
+      title: 'Run tests',
+      status: 'completed',
+    }),
+    wire(3, {
+      event: 'changes',
+      files: [
+        {
+          op: 'modify',
+          path: 'src/lib.rs',
+          added: 3,
+          removed: 1,
+          exact: true,
+          hunks: [{ old_start: 1, new_start: 1, lines: [{ t: 'add', s: 'let x = 1;' }] }],
+        },
+      ],
+      removed: [],
+    }),
+  ]
+  const stateAfterStream = () =>
+    stream.reduce(
+      (state, f) => reduceSseEvent(state, { event: 'update', data: JSON.stringify(f) }).state,
+      emptyTurn(),
+    )
+  const userMessage = {
+    id: 'u1',
+    session_id: 's',
+    role: 'user',
+    content: 'fix it',
+    timestamp: '2026-12-01T10:00:00Z',
+    has_file_parts: false,
+  } as unknown as ChatMessage
+  const liveIn = (phase: LiveTurn['phase']): LiveTurn => ({
+    id: 't',
+    sessionId: 's',
+    agentId: 'a',
+    userText: 'fix it',
+    phase,
+    state: stateAfterStream(),
+    startedAt: 0,
+    idle: false,
+    stopped: false,
+    finalized: false,
+    error: null,
+    saved: null,
+    pendingSave: null,
+    frames: [],
+    chatMode: 'direct',
+    operation: 'send',
+    attempt: 'send',
+  })
+  const handlers = () => ({
+    viewTrace: vi.fn(),
+    refresh: vi.fn(),
+    runAgain: vi.fn(),
+    saveAgain: vi.fn(),
+    discard: vi.fn(),
+    tryAgain: vi.fn(),
+    editMessage: vi.fn(),
+    requests: actions(),
+  })
+
+  /** A turn view whose turn the test replaces, as the registry does when it forgets a finished one. */
+  type Turn = Parameters<typeof TurnView>[0]['turn']
+  let setTurn: (turn: Turn) => void = () => undefined
+  function Harness({ first }: { first: Turn }) {
+    const [turn, set] = useState(first)
+    setTurn = set
+    return (
+      <TurnView
+        turn={turn}
+        latest
+        agentName="opencode"
+        agentId={null}
+        sessionId="s"
+        now={0}
+        status={null}
+        handlers={handlers()}
+      />
+    )
+  }
+  async function renderTurn(first: Turn) {
+    const router = createRouter({
+      routeTree: createRootRoute({ component: () => <Harness first={first} /> }),
+      history: createMemoryHistory({ initialEntries: ['/'] }),
+    })
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    )
+    await screen.findByTestId('coding-activity')
+  }
+  afterEach(() => clearCodingMemory())
+
+  it('in auto mode folds its calls, and gives its summary only once the turn is over', async () => {
+    await renderTurn({
+      key: 't',
+      user: userMessage,
+      replies: [],
+      requests: [],
+      live: liveIn('streaming'),
+    })
+    expect(screen.getByTestId('tool-timeline')).toBeInTheDocument()
+    expect(screen.queryByTestId('turn-summary')).not.toBeInTheDocument()
+    expect(screen.getByText('Auto mode')).toBeInTheDocument()
+
+    act(() =>
+      setTurn({ key: 't', user: userMessage, replies: [], requests: [], live: liveIn('done') }),
+    )
+    const summary = await screen.findByTestId('turn-summary')
+    expect(within(summary).getByText('Changed 1 file (+3 −1)')).toBeInTheDocument()
+    expect(within(summary).getByText('Run tests')).toBeInTheDocument()
+  })
+
+  it('stays after the registry forgets the turn, because the reply is saved', async () => {
+    await renderTurn({
+      key: 't',
+      user: userMessage,
+      replies: [],
+      requests: [],
+      live: liveIn('done'),
+    })
+    expect(await screen.findByTestId('turn-summary')).toBeInTheDocument()
+
+    // The reply is saved and the live turn is gone: only the saved rows are left.
+    act(() => setTurn({ key: 't', user: userMessage, replies: [], requests: [] }))
+    expect(screen.getByTestId('turn-summary')).toBeInTheDocument()
+    expect(screen.getByTestId('tool-timeline')).toBeInTheDocument()
+    expect(screen.getByText('Auto mode')).toBeInTheDocument()
+  })
+
+  it('is not shown for a turn this tab never saw: a reload loses it, as before', async () => {
+    const router = createRouter({
+      routeTree: createRootRoute({
+        component: () => (
+          <TurnView
+            turn={{ key: 't', user: userMessage, replies: [], requests: [] }}
+            latest
+            agentName="opencode"
+            agentId={null}
+            sessionId="s"
+            now={0}
+            status={null}
+            handlers={handlers()}
+          />
+        ),
+      }),
+      history: createMemoryHistory({ initialEntries: ['/'] }),
+    })
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    )
+    await screen.findByText('fix it')
+    expect(screen.queryByTestId('coding-activity')).not.toBeInTheDocument()
+  })
+
+  it('is forgotten at sign-out, with the rest of the chat state', async () => {
+    await renderTurn({
+      key: 't',
+      user: userMessage,
+      replies: [],
+      requests: [],
+      live: liveIn('done'),
+    })
+    await screen.findByTestId('turn-summary')
+    expect(recallCoding('u1')).toBeDefined()
+    clearChatRegistry()
+    expect(recallCoding('u1')).toBeUndefined()
   })
 })
 

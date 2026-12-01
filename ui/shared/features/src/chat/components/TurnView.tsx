@@ -5,7 +5,7 @@
  * The transcript is a plain region: nothing here is a live region; StatusAnnouncer speaks (§8.1).
  */
 import { ChevronDown, ChevronUp, FileDown, Loader2, Wrench } from 'lucide-react'
-import { memo, useId, useState } from 'react'
+import { memo, useEffect, useId, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { apiUrl } from '@nasiko/data-access/client'
@@ -29,9 +29,14 @@ import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
 import { RequestCard, type RequestActions } from './RequestCard'
-import { PlanChecklist } from './PlanChecklist'
-import { ToolCallList } from './ToolCallList'
-import { codingApprovalFor, codingTools, type CodingApprovalView } from '../codingEvents'
+import { CodingActivity } from './CodingActivity'
+import {
+  codingApprovalFor,
+  hasCodingContent,
+  type CodingApprovalView,
+  type CodingState,
+} from '../codingEvents'
+import { rememberCoding, useRecalledCoding } from '../codingMemory'
 import { ReplyConnect } from './AgentApps'
 import { useNow } from '../hooks'
 
@@ -353,6 +358,17 @@ function TurnViewBody({
   // A harness session's approval joined to the call it is about, from the live stream (`codingEvents.ts`).
   const codingFor = (requestId: string): CodingApprovalView | undefined =>
     (live && codingApprovalFor(live.state.coding, requestId)) || undefined
+  // What a harness turn did: from the live stream, and kept in memory once the registry forgets the turn (the
+  // reply is saved) so the tool list, changed files and summary stay after it. Keyed by the turn's saved user message.
+  const liveCoding = live?.state.coding
+  const userMessageId = turn.user?.id
+  const remembered = useRecalledCoding(userMessageId)
+  useEffect(() => {
+    if (userMessageId && liveCoding && hasCodingContent(liveCoding))
+      rememberCoding(userMessageId, liveCoding)
+  }, [userMessageId, liveCoding])
+  const coding: CodingState | undefined =
+    liveCoding && hasCodingContent(liveCoding) ? liveCoding : remembered
   const liveUsage = live ? usageFromMeta(live.state.usage) : null
   // no_reply has nothing to show but its notice (E5), which lives in this block too.
   const showLive =
@@ -474,6 +490,8 @@ function TurnViewBody({
         </div>
       ) : null}
 
+      {coding ? <CodingActivity coding={coding} turnOver={!liveNow} /> : null}
+
       {/* Replies and answered requests in the order they happened: a receipt sits where its
           question was asked, before the reply it unlocked (§6.8). */}
       {timeline(
@@ -582,10 +600,6 @@ function TurnViewBody({
 
       {showLive && live ? (
         <div className="space-y-2">
-          {live.state.coding.plan?.length ? (
-            <PlanChecklist entries={live.state.coding.plan} />
-          ) : null}
-          <ToolCallList tools={codingTools(live.state.coding)} />
           {live.state.steps.length ? <StepChips steps={live.state.steps} live={liveNow} /> : null}
           {liveText ? <Markdown text={liveText} live={liveNow} /> : null}
           {liveNow && !liveText ? <Waiting live={live} agentName={agentName} now={now} /> : null}

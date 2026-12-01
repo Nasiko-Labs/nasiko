@@ -199,6 +199,62 @@ const planEventSchema = z.looseObject({
   entries: z.array(planEntrySchema),
 })
 
+const changesEventSchema = z.looseObject({
+  event: z.literal('changes'),
+  seq: lenient(z.number()),
+  // Each file is read on its own below, so one this build cannot read does not drop the others.
+  files: z.array(z.unknown()),
+  removed: lenient(z.array(z.string())),
+})
+
+const thoughtEventSchema = z.looseObject({
+  event: z.literal('thought'),
+  seq: lenient(z.number()),
+  text: z.string(),
+})
+
+/**
+ * What the server says about the session's mode (`coding/modes/event.rs`). These frames carry no envelope (no
+ * `schema_version`, no `seq`), unlike every other event here, and are told apart by their `event` name.
+ */
+const modeFrameSchema = z.discriminatedUnion('event', [
+  /** The mode the turn started in. `by` is `user`, `agent` or `nasiko`; `warning` says why it is not what was asked. */
+  z.looseObject({
+    event: z.literal('applied'),
+    canonical: z.string(),
+    agent_mode_id: z.string().nullish(),
+    by: z.string(),
+    warning: lenient(z.string()),
+  }),
+  /** The agent changed its own mode during the turn. */
+  z.looseObject({ event: z.literal('switched'), agent_mode_id: z.string(), by: z.string() }),
+  /** The gate refused a call the mode does not allow. */
+  z.looseObject({
+    event: z.literal('denied'),
+    tool_call_id: z.string(),
+    tool_kind: z.string().nullish(),
+    reason: z.string(),
+  }),
+])
+type ModeFrame = z.infer<typeof modeFrameSchema>
+const MODE_FRAMES = new Set(['applied', 'switched', 'denied'])
+
+/** The session's mode as this turn has said it. */
+export interface ModeState {
+  /** `plan`, `ask`, `auto_edit` or `auto`. */
+  canonical: string
+  /** The agent's own mode it is in, when known. */
+  agentModeId: string | null
+  by: string
+  /** Why it is not exactly what was asked for. */
+  warning?: string
+}
+
+/** Something that happened to the mode mid-turn, for an inline note. */
+export type CodingNotice =
+  | { kind: 'switched'; agentModeId: string; by: string }
+  | { kind: 'denied'; toolId: string; toolKind?: string; reason: string }
+
 /** A call, as far as the stream has said. */
 export interface CodingTool {
   id: string
@@ -233,6 +289,9 @@ export type CodingEvent =
   | { kind: 'tool'; seq?: number; tool: CodingTool }
   | { kind: 'approval'; seq?: number; approval: CodingApproval }
   | { kind: 'plan'; seq?: number; entries: PlanEntry[] }
+  | { kind: 'changes'; seq?: number; files: FileDiff[]; removed: string[] }
+  | { kind: 'thought'; seq?: number; text: string }
+  | { kind: 'mode'; frame: ModeFrame }
 
 export interface CodingState {
   /** The highest `seq` folded in: the server orders a turn's events and a client drops one it has seen. */
@@ -243,6 +302,15 @@ export interface CodingState {
   approvals: Record<string, CodingApproval>
   /** The latest checklist, or `null` before the agent sent one. */
   plan: PlanEntry[] | null
+  /** The files the turn changed, as git sees them against `HEAD`, by path, with their paths in the order first seen. */
+  changes: Record<string, FileDiff>
+  changeOrder: string[]
+  /** What the agent thought aloud, as it said it (the latest part, if long). */
+  thoughts: string
+  /** The mode the turn runs in, once the server has said; `null` before (or on a path that sends none). */
+  mode: ModeState | null
+  /** Mode switches and refusals, in order. */
+  notices: CodingNotice[]
 }
 
 export const emptyCoding = (): CodingState => ({
@@ -251,10 +319,21 @@ export const emptyCoding = (): CodingState => ({
   order: [],
   approvals: {},
   plan: null,
+  changes: {},
+  changeOrder: [],
+  thoughts: '',
+  mode: null,
+  notices: [],
 })
 
 /** `d` as a coding event, or `null` for one this build does not read or cannot make sense of. */
 export function parseCodingEvent(d: Record<string, unknown>): CodingEvent | null {
+  if (typeof d.event === 'string' && MODE_FRAMES.has(d.event)) {
+    const r = modeFrameSchema.safeParse(d)
+    return r.success ? { kind: 'mode', frame: r.data } : null
+  }
+  // Every other event carries the envelope; a data part without it is not one of ours.
+  if (typeof d.schema_version !== 'string') return null
   switch (d.event) {
     case 'tool': {
       const r = toolEventSchema.safeParse(d)
@@ -302,6 +381,19 @@ export function parseCodingEvent(d: Record<string, unknown>): CodingEvent | null
       const r = planEventSchema.safeParse(d)
       return r.success ? { kind: 'plan', seq: r.data.seq, entries: r.data.entries } : null
     }
+    case 'changes': {
+      const r = changesEventSchema.safeParse(d)
+      if (!r.success) return null
+      const files = r.data.files.flatMap((file) => {
+        const read = fileDiffSchema.safeParse(file)
+        return read.success ? [read.data] : []
+      })
+      return { kind: 'changes', seq: r.data.seq, files, removed: r.data.removed ?? [] }
+    }
+    case 'thought': {
+      const r = thoughtEventSchema.safeParse(d)
+      return r.success ? { kind: 'thought', seq: r.data.seq, text: r.data.text } : null
+    }
     default:
       return null
   }
@@ -320,13 +412,25 @@ function merge<T extends object>(prev: T | undefined, next: T): T {
 /** Statuses kept per call: a call has nine at most, and repeats of the one before are not kept. */
 const HISTORY_MAX = 20
 
+/**
+ * `record[key]` only when `key` is the record's own: the keys here (a call's id, a file's path) come from
+ * the agent, and `record['constructor']` is not a call it made.
+ */
+function own<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined
+}
+
+/** Keep only what an agent-supplied `limit` allows of the notices (the newest). */
+const capNotices = (notices: CodingNotice[]): CodingNotice[] =>
+  notices.slice(-tuning.MAX_CODING_NOTICES)
+
 /** Fold one event in. Returns a new object; the input is never mutated. */
 export function applyCoding(s: CodingState, e: CodingEvent): CodingState {
-  if (e.seq !== undefined && e.seq <= s.lastSeq) return s
-  const next = e.seq === undefined ? s : { ...s, lastSeq: e.seq }
+  if (e.kind !== 'mode' && e.seq !== undefined && e.seq <= s.lastSeq) return s
+  const next = e.kind === 'mode' || e.seq === undefined ? s : { ...s, lastSeq: e.seq }
   switch (e.kind) {
     case 'tool': {
-      const prev = next.tools[e.tool.id]
+      const prev = own(next.tools, e.tool.id)
       // A flood of calls: stop tracking new ones rather than grow without bound.
       if (!prev && next.order.length >= tuning.MAX_CODING_TOOLS) return next
       const status = e.tool.status
@@ -341,7 +445,7 @@ export function applyCoding(s: CodingState, e: CodingEvent): CodingState {
       }
     }
     case 'approval': {
-      const prev = next.approvals[e.approval.hitlId]
+      const prev = own(next.approvals, e.approval.hitlId)
       return {
         ...next,
         approvals: { ...next.approvals, [e.approval.hitlId]: merge(prev, e.approval) },
@@ -349,12 +453,91 @@ export function applyCoding(s: CodingState, e: CodingEvent): CodingState {
     }
     case 'plan':
       return { ...next, plan: e.entries.slice(0, tuning.MAX_PLAN_ENTRIES) }
+    case 'changes': {
+      // Files replace the entries with the same path or are new; `removed` paths no longer differ from HEAD.
+      let changes = next.changes
+      let order = next.changeOrder
+      for (const file of e.files) {
+        if (!Object.hasOwn(changes, file.path)) {
+          if (order.length >= tuning.MAX_CHANGED_FILES) continue
+          order = [...order, file.path]
+        }
+        changes = { ...changes, [file.path]: file }
+      }
+      if (e.removed.length) {
+        const gone = new Set(e.removed)
+        order = order.filter((path) => !gone.has(path))
+        changes = Object.fromEntries(Object.entries(changes).filter(([path]) => !gone.has(path)))
+      }
+      return { ...next, changes, changeOrder: order }
+    }
+    case 'thought':
+      return { ...next, thoughts: `${next.thoughts}${e.text}`.slice(-tuning.MAX_THOUGHT_CHARS) }
+    case 'mode': {
+      const frame = e.frame
+      if (frame.event === 'applied')
+        return {
+          ...next,
+          mode: {
+            canonical: frame.canonical,
+            agentModeId: frame.agent_mode_id ?? null,
+            by: frame.by,
+            warning: frame.warning,
+          },
+        }
+      if (frame.event === 'switched')
+        return {
+          ...next,
+          mode: next.mode
+            ? { ...next.mode, agentModeId: frame.agent_mode_id, by: frame.by }
+            : next.mode,
+          notices: capNotices([
+            ...next.notices,
+            { kind: 'switched', agentModeId: frame.agent_mode_id, by: frame.by },
+          ]),
+        }
+      return {
+        ...next,
+        notices: capNotices([
+          ...next.notices,
+          {
+            kind: 'denied',
+            toolId: frame.tool_call_id,
+            toolKind: frame.tool_kind ?? undefined,
+            reason: frame.reason,
+          },
+        ]),
+      }
+    }
   }
 }
 
 /** The calls, in the order they first appeared. */
 export function codingTools(s: CodingState): CodingTool[] {
-  return s.order.flatMap((id) => (s.tools[id] ? [s.tools[id]] : []))
+  return s.order.flatMap((id) => {
+    const tool = own(s.tools, id)
+    return tool ? [tool] : []
+  })
+}
+
+/** The files the turn changed, in the order they were first seen. */
+export function changedFiles(s: CodingState): FileDiff[] {
+  return s.changeOrder.flatMap((path) => {
+    const file = own(s.changes, path)
+    return file ? [file] : []
+  })
+}
+
+/** Whether the turn has said anything a person is shown: a call, a plan, a change, a thought, a mode. */
+export function hasCodingContent(s: CodingState): boolean {
+  return (
+    s.order.length > 0 ||
+    s.plan !== null ||
+    s.changeOrder.length > 0 ||
+    s.thoughts !== '' ||
+    s.mode !== null ||
+    s.notices.length > 0
+  )
 }
 
 /** An approval and the call it is about, which may not have arrived (or been tracked) yet. */
@@ -365,6 +548,6 @@ export interface CodingApprovalView {
 
 /** The approval the legacy `hitl` frame `hitlId` names, joined to its call; `null` if none arrived. */
 export function codingApprovalFor(s: CodingState, hitlId: string): CodingApprovalView | null {
-  const approval = s.approvals[hitlId]
-  return approval ? { approval, tool: s.tools[approval.toolId] ?? null } : null
+  const approval = own(s.approvals, hitlId)
+  return approval ? { approval, tool: own(s.tools, approval.toolId) ?? null } : null
 }

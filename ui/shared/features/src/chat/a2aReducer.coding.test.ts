@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { emptyTurn, reduceSseEvent, type TurnState } from './a2aReducer'
-import { codingApprovalFor, codingTools } from './codingEvents'
+import { changedFiles, codingApprovalFor, codingTools, hasCodingContent } from './codingEvents'
 import { tuning } from './tuning'
 
 type Json = Record<string, unknown>
@@ -368,5 +368,229 @@ describe('reading a harness session’s stream', () => {
     expect(s.coding.tools).toEqual({})
     expect(s.coding.plan).toBeNull()
     expect(s.badFrames).toBe(0)
+  })
+})
+
+const changed = (seq: number, files: Json[], removed: string[] = []): Json =>
+  wire(seq, { event: 'changes', files, removed })
+const diffFile = (path: string, added = 1, removed = 0, over: Json = {}): Json => ({
+  op: 'modify',
+  path,
+  added,
+  removed,
+  exact: true,
+  hunks: [{ old_start: 1, new_start: 1, lines: [{ t: 'add', s: 'x' }] }],
+  ...over,
+})
+
+describe('the files a turn changed', () => {
+  it('lists them in the order they were first seen', () => {
+    const s = feed([
+      changed(1, [diffFile('b.rs'), diffFile('a.rs')]),
+      changed(2, [diffFile('c.rs')]),
+    ])
+    expect(changedFiles(s.coding).map((f) => f.path)).toEqual(['b.rs', 'a.rs', 'c.rs'])
+  })
+
+  it('replaces a file seen again, keeping its place', () => {
+    const s = feed([
+      changed(1, [diffFile('a.rs', 1), diffFile('b.rs', 2)]),
+      changed(2, [diffFile('a.rs', 9)]),
+    ])
+    expect(changedFiles(s.coding).map((f) => [f.path, f.added])).toEqual([
+      ['a.rs', 9],
+      ['b.rs', 2],
+    ])
+  })
+
+  it('drops a file that no longer differs from HEAD', () => {
+    const s = feed([changed(1, [diffFile('a.rs'), diffFile('b.rs')]), changed(2, [], ['a.rs'])])
+    expect(changedFiles(s.coding).map((f) => f.path)).toEqual(['b.rs'])
+    // And it can come back.
+    expect(
+      changedFiles(feed([changed(3, [diffFile('a.rs')])], s).coding).map((f) => f.path),
+    ).toEqual(['b.rs', 'a.rs'])
+  })
+
+  it('skips a file it cannot read and keeps the rest', () => {
+    const s = feed([
+      changed(1, [diffFile('a.rs'), { op: 'teleport', path: 'x' }, diffFile('b.rs')]),
+    ])
+    expect(changedFiles(s.coding).map((f) => f.path)).toEqual(['a.rs', 'b.rs'])
+  })
+
+  it('stops tracking new files past the cap but keeps updating the ones it has', () => {
+    const files = Array.from({ length: tuning.MAX_CHANGED_FILES + 5 }, (_, i) =>
+      diffFile(`f${i}.rs`),
+    )
+    let s = feed([changed(1, files)])
+    expect(changedFiles(s.coding)).toHaveLength(tuning.MAX_CHANGED_FILES)
+    s = feed([changed(2, [diffFile('f0.rs', 77)])], s)
+    expect(changedFiles(s.coding)[0]?.added).toBe(77)
+  })
+
+  it('takes a path the agent chose as a path, whatever it is called', () => {
+    const s = feed([
+      changed(1, [diffFile('constructor'), diffFile('__proto__'), diffFile('toString')]),
+    ])
+    expect(changedFiles(s.coding).map((f) => f.path)).toEqual([
+      'constructor',
+      '__proto__',
+      'toString',
+    ])
+  })
+})
+
+describe('what the agent thought', () => {
+  it('accumulates, in order', () => {
+    const s = feed([
+      wire(1, { event: 'thought', text: 'First, ' }),
+      wire(2, { event: 'thought', text: 'then this.' }),
+    ])
+    expect(s.coding.thoughts).toBe('First, then this.')
+  })
+
+  it('keeps the latest of a long one', () => {
+    const s = feed([
+      wire(1, { event: 'thought', text: 'a'.repeat(tuning.MAX_THOUGHT_CHARS) }),
+      wire(2, { event: 'thought', text: 'END' }),
+    ])
+    expect(s.coding.thoughts).toHaveLength(tuning.MAX_THOUGHT_CHARS)
+    expect(s.coding.thoughts.endsWith('END')).toBe(true)
+  })
+})
+
+describe('the session’s mode', () => {
+  // The mode frames carry no envelope: no schema_version, no seq.
+  const mode = (body: Json): Json => statusFrame(body)
+
+  it('is the one the turn started in, and why it is not what was asked', () => {
+    const s = feed([
+      mode({
+        event: 'applied',
+        canonical: 'ask',
+        agent_mode_id: 'default',
+        by: 'nasiko',
+        warning: 'this agent allows at most ask, so auto runs as ask',
+      }),
+    ])
+    expect(s.coding.mode).toEqual({
+      canonical: 'ask',
+      agentModeId: 'default',
+      by: 'nasiko',
+      warning: 'this agent allows at most ask, so auto runs as ask',
+    })
+  })
+
+  it('is read when the agent has no mode of its own to name', () => {
+    const s = feed([mode({ event: 'applied', canonical: 'plan', agent_mode_id: null, by: 'user' })])
+    expect(s.coding.mode).toMatchObject({ canonical: 'plan', agentModeId: null })
+  })
+
+  it('notes a switch the agent made and follows it', () => {
+    const s = feed([
+      mode({ event: 'applied', canonical: 'ask', agent_mode_id: 'default', by: 'user' }),
+      mode({ event: 'switched', agent_mode_id: 'acceptEdits', by: 'agent' }),
+    ])
+    expect(s.coding.mode).toMatchObject({
+      canonical: 'ask',
+      agentModeId: 'acceptEdits',
+      by: 'agent',
+    })
+    expect(s.coding.notices).toEqual([
+      { kind: 'switched', agentModeId: 'acceptEdits', by: 'agent' },
+    ])
+  })
+
+  it('notes a switch even when no mode has been announced', () => {
+    const s = feed([mode({ event: 'switched', agent_mode_id: 'plan', by: 'agent' })])
+    expect(s.coding.mode).toBeNull()
+    expect(s.coding.notices).toHaveLength(1)
+  })
+
+  it('notes a call the mode refused', () => {
+    const s = feed([
+      mode({
+        event: 'denied',
+        tool_call_id: 'c1',
+        tool_kind: 'edit',
+        reason: 'plan mode never edits',
+      }),
+      mode({ event: 'denied', tool_call_id: 'c2', tool_kind: null, reason: 'not allowed here' }),
+    ])
+    expect(s.coding.notices).toEqual([
+      { kind: 'denied', toolId: 'c1', toolKind: 'edit', reason: 'plan mode never edits' },
+      { kind: 'denied', toolId: 'c2', toolKind: undefined, reason: 'not allowed here' },
+    ])
+  })
+
+  it('keeps the newest notices past the cap', () => {
+    const frames = Array.from({ length: tuning.MAX_CODING_NOTICES + 5 }, (_, i) =>
+      mode({ event: 'denied', tool_call_id: `c${i}`, reason: `r${i}` }),
+    )
+    const s = feed(frames)
+    expect(s.coding.notices).toHaveLength(tuning.MAX_CODING_NOTICES)
+    expect(s.coding.notices.at(-1)).toMatchObject({ toolId: `c${tuning.MAX_CODING_NOTICES + 4}` })
+  })
+
+  it('is not an enveloped event: a "mode" event with an envelope is still left alone', () => {
+    const s = feed([wire(1, { event: 'mode', canonical: 'ask' })])
+    expect(s.coding.mode).toBeNull()
+  })
+
+  it('drops a frame it cannot read', () => {
+    const s = feed([mode({ event: 'applied' }), mode({ event: 'denied', tool_call_id: 1 })])
+    expect(s.coding.mode).toBeNull()
+    expect(s.coding.notices).toEqual([])
+  })
+
+  it('does not mind a mode frame arriving among numbered events', () => {
+    const s = feed([
+      tool(5, { status: 'pending' }),
+      mode({ event: 'applied', canonical: 'auto', agent_mode_id: null, by: 'user' }),
+      tool(6, { status: 'completed' }),
+    ])
+    expect(s.coding.tools['call-1'].status).toBe('completed')
+    expect(s.coding.mode?.canonical).toBe('auto')
+  })
+})
+
+describe('a call named like an object’s own property', () => {
+  it('is still a call: it is listed, updated and shown once', () => {
+    const s = feed([
+      tool(1, { tool_id: 'constructor', status: 'pending' }),
+      tool(2, { tool_id: '__proto__', status: 'pending' }),
+      tool(3, { tool_id: 'constructor', status: 'completed' }),
+    ])
+    const calls = codingTools(s.coding)
+    expect(calls.map((c) => c.id)).toEqual(['constructor', '__proto__'])
+    expect(calls[0]?.status).toBe('completed')
+    expect(calls[0]?.history).toEqual(['pending', 'completed'])
+  })
+
+  it('has an approval join its call by such an id', () => {
+    const s = feed([
+      tool(1, { tool_id: 'constructor', status: 'awaiting_approval' }),
+      approval(2, { tool_id: 'constructor' }),
+    ])
+    expect(codingApprovalFor(s.coding, 'h1')?.tool?.id).toBe('constructor')
+  })
+})
+
+describe('whether a turn has anything to show', () => {
+  it('has not until it says something', () => {
+    expect(hasCodingContent(feed([]).coding)).toBe(false)
+  })
+
+  it('has once it has a call, a plan, a change, a thought, a mode or a notice', () => {
+    for (const frame of [
+      tool(1),
+      wire(1, { event: 'plan', entries: [] }),
+      changed(1, [diffFile('a.rs')]),
+      wire(1, { event: 'thought', text: 'hm' }),
+      statusFrame({ event: 'applied', canonical: 'ask', agent_mode_id: null, by: 'nasiko' }),
+      statusFrame({ event: 'denied', tool_call_id: 'c', reason: 'no' }),
+    ])
+      expect(hasCodingContent(feed([frame]).coding), JSON.stringify(frame)).toBe(true)
   })
 })
