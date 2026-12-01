@@ -224,6 +224,9 @@ pub fn manifests_above(path: &str) -> Vec<String> {
 pub const EXIT_MODEL_PATCH: i32 = 10;
 pub const EXIT_TEST_PATCH: i32 = 11;
 pub const EXIT_BUILD: i32 = 12;
+/// The build named a test target the code does not have: the old code, run without the task's
+/// tests, when those tests are new files. Nothing was tested, which is not a build failure.
+pub const EXIT_NO_TESTS: i32 = 13;
 
 /// The grading script run in a fresh container. It applies `/eval/model.patch` (when present),
 /// then `/eval/test.patch`, compiles, and runs the tests. SWE-bench keeps the same script per
@@ -233,7 +236,10 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
         "#!/bin/bash\nset -uo pipefail\ncd /testbed\n\
          if [ -s /eval/model.patch ]; then git apply --whitespace=nowarn /eval/model.patch || exit {EXIT_MODEL_PATCH}; fi\n\
          if [ -s /eval/test.patch ]; then git apply --whitespace=nowarn /eval/test.patch || exit {EXIT_TEST_PATCH}; fi\n\
-         {build} || exit {EXIT_BUILD}\n\
+         {build} 2>&1 | tee /tmp/build.log\n\
+         if [ \"${{PIPESTATUS[0]}}\" -ne 0 ]; then\n  \
+         grep -q 'no test target named' /tmp/build.log && exit {EXIT_NO_TESTS}\n  \
+         exit {EXIT_BUILD}\nfi\n\
          {test}\n",
         build = with_scope(&spec.build_cmd, scope),
         test = with_scope(&spec.test_cmd, scope),
@@ -400,6 +406,11 @@ mod tests {
         let test = script.find("--no-fail-fast").expect("tests");
         assert!(apply < build && build < test);
         assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast"));
+        // The old code without the task's tests has no target a new test file names.
+        assert!(script.contains(&format!(
+            "'no test target named' /tmp/build.log && exit {EXIT_NO_TESTS}"
+        )));
+        assert!(script.contains(&format!("exit {EXIT_BUILD}")));
         assert_eq!(cargo_scope(&[]), vec!["--workspace"]);
     }
 }
