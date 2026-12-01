@@ -181,7 +181,16 @@ export type ProductEvent =
 /** The only properties a product event carries (the server drops any other): no free text, no names. */
 export type ProductProps = Partial<
   Record<
-    'route' | 'method' | 'status' | 'provider' | 'mode' | 'area' | 'code' | 'kind' | 'count',
+    | 'route'
+    | 'from_route'
+    | 'method'
+    | 'status'
+    | 'provider'
+    | 'mode'
+    | 'area'
+    | 'code'
+    | 'kind'
+    | 'count',
     string | number | boolean
   >
 >
