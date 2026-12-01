@@ -1,11 +1,11 @@
 //! What the Evals pages read besides evals themselves: the models a person can test and their
 //! prices, whether their Claude Code goes through a router (and what it saved), their Claude Code
-//! spend this month, and how long their own build steps usually take.
+//! spend over the last 30 days, and how long their own build steps usually take.
 
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -16,8 +16,10 @@ use super::view::{StepTimes, provider_name};
 pub const CLAUDE: &str = "claude";
 /// Tokens one replayed task is assumed to take when no eval says (the agent reads a lot).
 const DEFAULT_TASK_TOKENS: (f64, f64) = (300_000.0, 6_000.0);
-/// Spend this month above which TokenOps suggests testing cheaper models.
+/// Spend over the window above which TokenOps suggests testing cheaper models.
 const HINT_MIN_SPEND_USD: f64 = 20.0;
+/// The card's window: a rolling 30 days, not the calendar month, which would empty it on the 1st.
+const HINT_WINDOW_DAYS: i64 = 30;
 /// Models the Models panel ticks for a first run.
 const SUGGESTED: usize = 2;
 
@@ -325,7 +327,7 @@ pub async fn routing(
     })
 }
 
-/// TokenOps' card: this month's Claude Code spend.
+/// TokenOps' card: the last 30 days' Claude Code spend.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct MonitorHint {
     pub spend: f64,
@@ -335,10 +337,7 @@ pub struct MonitorHint {
 }
 
 pub async fn monitor_hint(db: &PgPool, user_id: Uuid, now: DateTime<Utc>) -> Result<MonitorHint> {
-    let month = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .unwrap_or(now);
+    let since = now - chrono::Duration::days(HINT_WINDOW_DAYS);
     let (spend, sessions): (f64, i64) = sqlx::query_as(
         "SELECT COALESCE(sum(u.cost_usd), 0)::float8, count(DISTINCT u.session_id)::bigint \
          FROM trace_usage u JOIN agents a ON a.id = u.agent_id \
@@ -346,7 +345,7 @@ pub async fn monitor_hint(db: &PgPool, user_id: Uuid, now: DateTime<Utc>) -> Res
     )
     .bind(user_id)
     .bind(CLAUDE)
-    .bind(month)
+    .bind(since)
     .persistent(false)
     .fetch_one(db)
     .await?;

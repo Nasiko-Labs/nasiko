@@ -1,6 +1,6 @@
 /**
  * Evals' ways in from other pages (PRD "Information architecture and entry points"):
- * - TokenOps › Monitor: "You spent $X on Claude Code this month" with "Test on cheaper models" and "Not now"
+ * - TokenOps › Monitor: "You spent $X on Claude Code in the last 30 days" with "Test on cheaper models" and "Not now"
  *   (remembered per browser);
  * - Observe › Sessions: a checkbox on each Claude Code row, "Can it become a task?", and a bulk bar
  *   "Test on other models" that opens Step 1 with those sessions ticked.
