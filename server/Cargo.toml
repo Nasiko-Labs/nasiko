@@ -117,7 +117,8 @@ serial_test = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 reqwest = { workspace = true, features = ["multipart"] }
 uuid = { workspace = true }
-tokio = { workspace = true }
+# `test-util` for `tokio::time::pause` in the stream's workspace tests.
+tokio = { workspace = true, features = ["test-util"] }
 async-trait = { workspace = true }
 jsonwebtoken = { workspace = true }
 sha2 = { workspace = true }

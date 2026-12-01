@@ -29,10 +29,13 @@ pub struct Harness {
     pub min_cpu_milli: i32,
     pub min_memory: String,
     pub enabled: bool,
+    /// Which of the agent's own modes stands for each Nasiko session mode, as the catalog stores
+    /// it; [`ModeMap::from_json`](crate::coding::modes::mapping::ModeMap::from_json) reads it.
+    pub mode_map: serde_json::Value,
 }
 
-const COLUMNS: &str =
-    "id, name, image, acp_command, protocol_version, min_cpu_milli, min_memory, enabled";
+const COLUMNS: &str = "id, name, image, acp_command, protocol_version, min_cpu_milli, min_memory, \
+     enabled, mode_map";
 
 /// Reads the harness catalog.
 #[derive(Clone)]
@@ -140,6 +143,7 @@ mod tests {
             min_cpu_milli: 500,
             min_memory: "1Gi".into(),
             enabled: true,
+            mode_map: serde_json::json!({}),
         }
     }
 
@@ -161,6 +165,11 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
+            desired_mode: None,
+            current_agent_mode_id: None,
+            available_modes: None,
+            ask_posture: false,
+            sandbox_posture: None,
             created_at: chrono::Utc::now(),
         }
     }
