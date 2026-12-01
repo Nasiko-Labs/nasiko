@@ -1473,7 +1473,6 @@ pub async fn delete_agent(
         sub: user_id.to_string(),
         username: String::new(),
         is_superuser,
-        device_id: None,
     };
     if !crate::acl::can_manage_agent(state, &claims, agent_id).await {
         return DeleteAgentOutcome::Forbidden;
