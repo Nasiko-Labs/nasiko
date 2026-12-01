@@ -3,7 +3,7 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import { Bot, Database, ListChecks, Scale, SquareTerminal } from 'lucide-react'
 import { useState } from 'react'
-import { expect, userEvent, within } from 'storybook/test'
+import { expect, userEvent, waitFor, within } from 'storybook/test'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
 import { ApiError } from '@nasiko/data-access/client'
@@ -246,5 +246,9 @@ export const StepperSteps: Story = {
       'aria-current',
       'step',
     )
+    // The new step's content fades in after the old one fades out; the accessibility check that
+    // runs after this would otherwise measure its text's contrast part-way through the fade.
+    const content = (await c.findByText("The Dataset step's content.")).closest('section')
+    await waitFor(() => expect(content && getComputedStyle(content).opacity).toBe('1'))
   },
 }
