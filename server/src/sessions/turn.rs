@@ -1458,11 +1458,15 @@ async fn attach_once(
     if prepared.evicting {
         tracing::warn!(session_id = %target.session_id, "turn started on a sandbox its backend is evicting");
     }
+    let (handshake_timeout, request_timeout) =
+        startup_timeouts(target.state.config.agent_wake_budget_secs());
     let config = AcpConnectConfig {
         permission_policy: policy,
         tls: tls.as_ref().map(acp_tls),
         client_offer: target.client.offer,
         client_methods: target.client.methods(&http, &url, &routing, target.bearer),
+        handshake_timeout,
+        request_timeout,
         ..Default::default()
     };
     let headers = upgrade_headers(&routing, target.bearer);
@@ -1476,6 +1480,21 @@ async fn attach_once(
         http,
         workspace: prepared.workspace,
     })
+}
+
+/// How long the harness may take to answer `initialize`, and then `session/new` or `session/load`,
+/// on a freshly started sandbox: the agent startup budget (`AGENT_STARTUP_BUDGET_SECS`, held under
+/// the call timeout), never less than the ACP client's own defaults. A harness's first answer
+/// after its container starts can take well over the client's 30 s default (an `amd64` image
+/// emulated on an `arm64` host, a cold node or bun runtime), and a turn that gave up then failed
+/// the session's first message although the harness was only slow.
+fn startup_timeouts(startup_budget_secs: u64) -> (Duration, Duration) {
+    let defaults = AcpConnectConfig::default();
+    let budget = Duration::from_secs(startup_budget_secs);
+    (
+        budget.max(defaults.handshake_timeout),
+        budget.max(defaults.request_timeout),
+    )
 }
 
 /// How long to wait before the next attempt, or `None` to give up. Only an unreachable shim is
@@ -1596,6 +1615,20 @@ mod tests {
 
     fn unreachable() -> AttachFailure {
         AttachFailure::Acp(connect_failed(ConnectFailure::Unreachable))
+    }
+
+    #[test]
+    fn a_slow_harness_start_gets_the_agent_startup_budget() {
+        // The default budget (120 s) covers a cold or emulated harness's first answer.
+        assert_eq!(
+            startup_timeouts(120),
+            (Duration::from_secs(120), Duration::from_secs(120))
+        );
+        // A small budget never cuts below the ACP client's own defaults.
+        assert_eq!(
+            startup_timeouts(10),
+            (Duration::from_secs(30), Duration::from_secs(60))
+        );
     }
 
     #[test]

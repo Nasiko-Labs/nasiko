@@ -439,6 +439,25 @@ async fn create_session(
         _ => format!("{PLATFORM_SESSION_PREFIX}_{}", Uuid::new_v4().simple()),
     };
 
+    // A mode picked before the first message (the web's New chat): checked like a later pick, and
+    // stored with the row so the first turn already runs in it.
+    let desired_mode = match (body.mode.as_deref(), agent_id) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "a session mode needs a harness agent",
+            )
+                .into_response();
+        }
+        (Some(mode), Some(agent_id)) => {
+            match crate::sessions::routes::first_pick(&state, user_id, agent_id, mode).await {
+                Ok(pick) => Some(pick),
+                Err(refused) => return refused,
+            }
+        }
+    };
+
     // tracing::info!(body = ?body, "Received create session request");
     // Derive the session title from the user's first prompt synchronously: block
     // on the LLM so the row is inserted with its final title in a single INSERT.
@@ -460,8 +479,8 @@ async fn create_session(
         "orchestrator"
     };
     let result = sqlx::query_as::<_, ChatSession>(
-        r#"INSERT INTO chat_sessions (session_id, user_id, agent_id, agent_url, title, session_type)
-           VALUES ($1, $2, $3, $4, $5, $6)
+        r#"INSERT INTO chat_sessions (session_id, user_id, agent_id, agent_url, title, session_type, desired_mode)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
            RETURNING *"#,
     )
     .bind(&session_id)
@@ -470,6 +489,7 @@ async fn create_session(
     .bind(&agent_url)
     .bind(&title)
     .bind(session_type)
+    .bind(&desired_mode)
     .fetch_one(&state.db)
     .await;
 

@@ -50,7 +50,12 @@ interface MockSession {
 
 /** `harness_catalog.mode_map` as migration 0128 seeds it: a canonical mode to the agent's own id, or null for none. */
 const MODE_MAPS: Record<Harness, Record<SessionMode, string | null>> = {
-  'claude-code': { plan: 'plan', ask: 'default', auto_edit: 'acceptEdits', auto: 'bypassPermissions' },
+  'claude-code': {
+    plan: 'plan',
+    ask: 'default',
+    auto_edit: 'acceptEdits',
+    auto: 'bypassPermissions',
+  },
   opencode: { plan: 'plan', ask: 'build', auto_edit: 'auto-edit', auto: 'build' },
   codex: { plan: null, ask: null, auto_edit: null, auto: null },
 }
@@ -275,6 +280,21 @@ export function sessionModesHandlers(ctx: SessionModesCtx): HttpHandler[] {
       if (!ctx.loggedIn()) return ctx.unauthorized()
       const session = find(params.id)
       return session ? HttpResponse.json({ data: viewOf(session) }) : notFound()
+    }),
+    // `get_new_session_modes`: what a new session on one's own harness agent offers. The mock judges every agent as a
+    // fresh Claude Code agent (no cap, HITL off), as the server judges a new session that picked nothing.
+    http.get('/api/harness-agents/:id/modes', () => {
+      if (!ctx.loggedIn()) return ctx.unauthorized()
+      const fresh: MockSession = {
+        id: '',
+        harness: 'claude-code',
+        hitl: false,
+        cap: null,
+        desired: null,
+        advertised: [],
+        currentAgentModeId: null,
+      }
+      return HttpResponse.json({ data: viewOf(fresh) })
     }),
     http.put('/api/sessions/:id/mode', async ({ params, request }) => {
       if (!ctx.loggedIn()) return ctx.unauthorized()

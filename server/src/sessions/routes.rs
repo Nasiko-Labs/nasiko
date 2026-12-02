@@ -46,6 +46,7 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/{id}/tools/{tool_id}/diff", get(get_tool_diff))
         .route("/sessions/{id}/modes", get(get_session_modes))
         .route("/sessions/{id}/mode", put(put_session_mode))
+        .route("/harness-agents/{id}/modes", get(get_new_session_modes))
 }
 
 /// A failed request: status, stable machine slug, human message.
@@ -58,6 +59,12 @@ impl ApiError {
         StatusCode::NOT_FOUND,
         "session_not_found",
         "session not found",
+    );
+
+    const AGENT_NOT_FOUND: Self = Self(
+        StatusCode::NOT_FOUND,
+        "agent_not_found",
+        "harness agent not found",
     );
 
     /// A 5xx whose cause is logged, never echoed.
@@ -395,6 +402,71 @@ async fn agent_mode_context(
 ) -> ApiResult<ModeContext> {
     let target = harness_target(state, agent_id).await?;
     Ok(ModeContext::new(&target, harness))
+}
+
+/// What a new session on the caller's own harness agent `agent_id` has its mode decided from. An
+/// agent that is someone else's, gone, or not a harness agent is the same 404, so ids cannot be
+/// probed.
+async fn owned_agent_mode_context(
+    state: &AppState,
+    user_id: Uuid,
+    agent_id: Uuid,
+) -> ApiResult<ModeContext> {
+    let target = harness_target(state, agent_id).await.map_err(|e| {
+        if e.0 == StatusCode::NOT_FOUND {
+            ApiError::AGENT_NOT_FOUND
+        } else {
+            e
+        }
+    })?;
+    if target.owner_id != user_id {
+        return Err(ApiError::AGENT_NOT_FOUND);
+    }
+    let harness = HarnessCatalog::new(state.db.clone())
+        .get(&target.harness_id)
+        .await
+        .map_err(|e| ApiError::internal("get harness", e))?
+        .ok_or(ApiError::AGENT_NOT_FOUND)?;
+    Ok(ModeContext::new(&target, &harness))
+}
+
+/// `GET /api/harness-agents/{id}/modes`: the modes a new session on the caller's own harness agent
+/// would offer, before any session exists (the web's New chat picker). The same view as
+/// `GET /api/sessions/{id}/modes` for a session that has picked nothing and run no turn.
+async fn get_new_session_modes(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user_id = claims.user_uuid().map_err(unauthorized)?;
+    let agent_id = id.parse::<Uuid>().map_err(|_| ApiError::AGENT_NOT_FOUND)?;
+    let context = owned_agent_mode_context(&state, user_id, agent_id).await?;
+    let view = modes::view(
+        &ViewInputs {
+            stored_pick: None,
+            current_agent_mode_id: None,
+            advertised: &[],
+        },
+        &context,
+    );
+    Ok(Json(json!({ "data": view })).into_response())
+}
+
+/// `mode` checked as the first pick of a new chat on the caller's own harness agent `agent_id`
+/// (`POST /api/chat/sessions` with a `mode`). No turn has run, so an `agent:<id>` pick is refused.
+/// The error is the response to send.
+pub(crate) async fn first_pick(
+    state: &AppState,
+    user_id: Uuid,
+    agent_id: Uuid,
+    mode: &str,
+) -> Result<String, Response> {
+    let context = owned_agent_mode_context(state, user_id, agent_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    modes::validate_pick(mode, &context, &[])
+        .map(|pick| pick.to_string())
+        .map_err(|e| ApiError::from(e).into_response())
 }
 
 /// The harness agent `agent_id`; not found when it is gone or not a harness agent.

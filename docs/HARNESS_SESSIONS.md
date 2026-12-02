@@ -109,6 +109,12 @@ the session `parked`; the first message then starts the sandbox, as any turn on 
 does. A started sandbox nobody uses is suspended by the idle reaper like any other, its idle time
 counted from when the session was opened (section 6).
 
+A sandbox's shim answers before the harness behind it does, and a harness's first answer after its
+container starts can be slow (a cold runtime, or an `amd64` image emulated on an `arm64` host). So a
+turn waits for the harness's ACP `initialize`, and then `session/new` or `session/load`, for the
+agent startup budget (`AGENT_STARTUP_BUDGET_SECS`, default 120, held under `AGENT_CALL_TIMEOUT_SECS`),
+never less than the ACP client's own 30 s and 60 s (`server/src/sessions/turn.rs` `startup_timeouts`).
+
 ### Where a session's files live
 
 A session's files live in two places: the durable workspace, and a scratch area on the local disk
@@ -608,6 +614,7 @@ failure.
 | `GET /api/sessions/{id}/tools/{tool_id}/diff` | The whole of a cut diff (a `full_url`): git's diff against `HEAD` in the running sandbox, as it is now, of `?path=` (and `&old_path=` for a move), or of every changed file without it. `tool_id` is not looked up. `{tool_id, basis: "workspace", as_of, turn_running, files}`; [what it can say in each state](#diffs-in-the-stream) | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
 | `GET /api/sessions/{id}/modes` | The session's [mode](#session-modes), the cap on it, which modes can be picked, and the agent's own modes | `200` | `404` `session_not_found`, `500` |
 | `PUT /api/sessions/{id}/mode` | Pick the session's mode `{mode}`: `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`; takes effect at the next turn | `200` | `400` `unknown_mode` `unknown_agent_mode` `agent_mode_not_selectable` `mode_unsupported_harness`, `403` `mode_above_ceiling`, `404` `session_not_found`, `409` `agent_modes_unknown`, `500` |
+| `GET /api/harness-agents/{id}/modes` | The modes a **new** session on the caller's own harness agent would offer, before any session exists: the same view as `GET /api/sessions/{id}/modes` for a session that picked nothing and ran no turn (the web's New chat picker). The pick then rides on the web's chat create, `POST /api/chat/sessions` with `mode`, checked like `PUT …/mode` (no `agent:<id>`: no turn has run) and stored on the row, so the first turn runs in it | `200` | `404` `agent_not_found` (someone else's, gone, or not a harness agent), `500` |
 
 Opening a session first asks the server's session admission (`SessionAdmission`,
 `server/src/sessions/admission.rs`), before anything is written for it. `POST /api/sessions` checks

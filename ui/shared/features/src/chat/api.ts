@@ -144,7 +144,7 @@ export function removeSessionRow(client: QueryClient, sessionId: string) {
 }
 
 export const createSession = async (
-  body: { session_id: string; agent_id?: string; first_prompt: string },
+  body: { session_id: string; agent_id?: string; first_prompt: string; mode?: string },
   signal?: AbortSignal,
 ) =>
   unwrapSession(

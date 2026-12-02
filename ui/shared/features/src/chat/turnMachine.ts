@@ -315,7 +315,7 @@ export interface ChatDeps {
   userId: string
   /** No `agent_id` on a routed create (§2.2). */
   createSession(
-    body: { session_id: string; agent_id?: string; first_prompt: string },
+    body: { session_id: string; agent_id?: string; first_prompt: string; mode?: string },
     signal: AbortSignal,
   ): Promise<ChatSessionRow>
   saveMessage(sessionId: string, body: SaveMessageBody): Promise<ChatMessage>
@@ -353,6 +353,11 @@ interface SendCommon {
   onCreateFailed?(sessionId: string, text: string): void
   /** Called synchronously once the turn exists, before create (placeholder rail row, EN8). */
   onStart?(sessionId: string): void
+  /**
+   * The session mode a new chat with a harness agent starts in, picked before the first message; sent with the create
+   * so the first turn already runs in it. Ignored for a chat that exists.
+   */
+  mode?: string
 }
 
 /** A direct send names its agent; a routed one never does (DX-1, EN-3). */

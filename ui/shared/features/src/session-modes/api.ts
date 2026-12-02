@@ -8,7 +8,23 @@ import { pickedSchema, sessionModesSchema, type Picked, type SessionModes } from
 
 export const sessionModeKeys = {
   modes: (sessionId: string) => ['harness-session', sessionId, 'modes'] as const,
+  newSession: (agentId: string) => ['harness-agent', agentId, 'new-session-modes'] as const,
 }
+
+/**
+ * The modes a new session on the caller's own harness agent would offer (`GET /api/harness-agents/{id}/modes`): the
+ * New chat picker, before the first message creates the session. The pick then travels with the create
+ * (`POST /api/chat/sessions` `mode`).
+ */
+export const useNewSessionModes = (agentId: string) =>
+  useQuery({
+    queryKey: sessionModeKeys.newSession(agentId),
+    queryFn: ({ signal }) =>
+      apiData<SessionModes>(`/api/harness-agents/${encodeURIComponent(agentId)}/modes`, {
+        signal,
+        schema: sessionModesSchema,
+      }),
+  })
 
 const sessionPath = (sessionId: string, tail: string) =>
   `/api/sessions/${encodeURIComponent(sessionId)}/${tail}`
