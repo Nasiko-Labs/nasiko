@@ -5,7 +5,7 @@
  */
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from './copy'
-import { bandShare, difficultyBands, difficultyTakeaway, shortName } from './logic'
+import { bandShare, bandSolved, difficultyBands, difficultyTakeaway, shortName } from './logic'
 import type { ModelResult, Run } from './types'
 
 export function SolvedByDifficulty({
@@ -81,7 +81,7 @@ export function SolvedByDifficulty({
                       )}
                     >
                       {copy.results.bandValue(
-                        b.solved[m.name] ?? 0,
+                        bandSolved(b, m.name),
                         b.tasks,
                         Math.round(share * 100),
                       )}

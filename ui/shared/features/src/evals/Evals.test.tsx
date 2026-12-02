@@ -24,7 +24,12 @@ describe('Evals (docs/superpowers/specs/2026-11-27-evals-redesign.md)', () => {
     expect(card).toHaveTextContent(
       'GLM-5.3 solved 2 of the 3 tasks Opus solved, at 68% lower cost: $0.58 instead of $1.84.',
     )
-    expect(screen.getByText(/GPT-5\.6-sol didn’t solve this task\./)).toBeInTheDocument()
+    // No baseline re-run: the original session is what each model is compared with.
+    expect(
+      screen.getByText(
+        /GLM-5\.3 solved this task at 70% lower cost than the original session: \$0\.11 instead of \$0\.37\./,
+      ),
+    ).toBeInTheDocument()
     expect(screen.getByText(/at 17% higher cost/)).toBeInTheDocument()
     // Engineers see no coverage figures and no Eval settings.
     expect(screen.queryByText(copy.coverage.routed)).toBeNull()

@@ -8,7 +8,16 @@ import { Link } from '@tanstack/react-router'
 import { ChevronRight } from 'lucide-react'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from './copy'
-import { baselineOf, headline, leadModel, pctOff, shortDate, usd, usdWhole } from './logic'
+import {
+  baselineOf,
+  headline,
+  leadModel,
+  pctOff,
+  shortDate,
+  usd,
+  usdWhole,
+  withOriginal,
+} from './logic'
 import { Chip } from './parts'
 import type { EvalSummary, Role } from './types'
 
@@ -16,7 +25,10 @@ const sameDay = (iso: string) => new Date(iso).toDateString() === new Date().toD
 
 export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; owner?: string }) {
   const base = baselineOf(ev.models)
-  const lead = leadModel(ev.models) ?? ev.models[0] ?? null
+  // What each model is compared with: the re-run baseline, else the original session.
+  const cmp = withOriginal(ev)
+  const ref = baselineOf(cmp.models)
+  const lead = leadModel(cmp.models) ?? ev.models[0] ?? null
   const others = ev.models.filter((m) => !m.baseline).length
   const sub =
     ev.kind === 'sample' && base
@@ -36,7 +48,7 @@ export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; own
           .filter(Boolean)
           .join(' · ')
   const line = lead
-    ? headline({ models: ev.models, tasks: ev.tasks, original_cost: ev.original_cost ?? 0 }, lead)
+    ? headline({ models: cmp.models, tasks: ev.tasks, original_cost: ev.original_cost ?? 0 }, lead)
         .card + (ev.projection ? copy.home.projected(usdWhole(ev.projection)) : '')
     : copy.home.readyToRun(ev.tasks)
 
@@ -64,7 +76,7 @@ export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; own
             />
           ) : null}
           {ev.models.map((m) => {
-            const less = base ? m.cost < base.cost : false
+            const less = ref ? m.cost < ref.cost : false
             return (
               <Row
                 key={m.name}
@@ -83,12 +95,17 @@ export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; own
                 delta={
                   m.baseline ? (
                     <span className="text-muted-foreground">{copy.home.baselineRow}</span>
-                  ) : base ? (
+                  ) : ref && m.solved ? (
                     <span className={less ? 'text-success' : 'text-warning'}>
-                      {copy.home.vsBaseline(less ? '−' : '+', pctOff(m.cost, base.cost))}
+                      {(base ? copy.home.vsBaseline : copy.home.vsOriginalPct)(
+                        less ? '−' : '+',
+                        pctOff(m.cost, ref.cost),
+                      )}
                     </span>
                   ) : (
-                    <span className="text-muted-foreground">{copy.home.vsOriginalRow}</span>
+                    <span className="text-muted-foreground">
+                      {m.solved ? copy.home.vsOriginalRow : copy.home.unsolved}
+                    </span>
                   )
                 }
               />

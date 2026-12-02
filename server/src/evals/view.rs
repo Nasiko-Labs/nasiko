@@ -695,7 +695,8 @@ fn original_minutes(task: &TaskRow) -> f64 {
 }
 
 fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
+    // `+ 0.0` turns -0.0 into 0.0: an empty f64 `sum()` is -0.0, which serialises as "-0.0" and shows as "-$0.00".
+    (x * 100.0).round() / 100.0 + 0.0
 }
 
 fn round1(x: f64) -> f64 {
@@ -705,6 +706,12 @@ fn round1(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attempt_with_no_cost_is_zero_not_negative_zero() {
+        let none: f64 = std::iter::empty::<f64>().sum();
+        assert_eq!(serde_json::to_string(&round2(none)).unwrap(), "0.0");
+    }
 
     #[test]
     fn reject_reasons_map_to_the_pages_reasons_and_stages() {

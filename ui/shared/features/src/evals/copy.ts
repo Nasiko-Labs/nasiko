@@ -51,6 +51,8 @@ export const copy = {
     baselineRow: 'baseline',
     vsBaseline: (sign: string, pct: number) => `${sign}${pct}% vs baseline`,
     vsOriginalRow: 'vs original session',
+    vsOriginalPct: (sign: string, pct: number) => `${sign}${pct}% vs original`,
+    unsolved: 'not solved',
     originalSession: 'Original session',
     realFix: 'Real fix',
     reference: 'reference',
@@ -312,7 +314,9 @@ export const copy = {
     ) =>
       `${model} solved ${matched === baseSolved && baseSolved > 3 ? `all ${baseSolved}` : `${matched} of the ${baseSolved}`} tasks ${base} solved, at ${pct}% ${less ? 'lower' : 'higher'} cost.`,
     headlineSub: (cost: string, base: string, tasks: number, diff: string, less: boolean) =>
-      `${cost} instead of ${base} for the same ${s(tasks, 'task')}: ${diff} ${less ? 'less' : 'more'}.`,
+      `${cost} instead of ${base} for the same ${tasks === 1 ? 'task' : s(tasks, 'task')}: ${diff} ${less ? 'less' : 'more'}.`,
+    originalHeadline: (model: string, solved: number, tasks: number, pct: number, less: boolean) =>
+      `${model} solved ${tasks === 1 ? 'this task' : `${solved} of ${s(tasks, 'task')}`} at ${pct}% ${less ? 'lower' : 'higher'} cost than the original session.`,
     noBaseHeadline: (model: string, solved: number, tasks: number) =>
       tasks === 1
         ? solved

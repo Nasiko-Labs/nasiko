@@ -63,6 +63,7 @@ import {
   shortName,
   usd,
   usdWhole,
+  withOriginal,
 } from './logic'
 import { ActionBar, Callout, Chip, EvalSteps } from './parts'
 import type { EvalSearch } from './search'
@@ -91,16 +92,20 @@ export function Results({
   const [sort, setSort] = useState<'save' | 'solved'>('save')
   const [, copyLink] = useCopy()
   if (!run) return null
-  const base = baselineOf(run.models)
+  // The comparisons (headline, chart, list, difficulty) take the original session as the baseline when none was
+  // re-run; the task table keeps its own Real fix column.
+  const cmp = withOriginal(run)
+  const base = baselineOf(cmp.models)
   const focus =
-    run.models.find((m) => m.name === focusName && !m.baseline) ??
-    leadModel(run.models) ??
-    run.models[0]
+    cmp.models.find((m) => m.name === focusName && !m.baseline) ??
+    leadModel(cmp.models) ??
+    cmp.models[0]
   if (!focus) return null
-  const hl = headline(run, focus)
+  const hl = headline(cmp, focus)
   const sample = ev.kind === 'sample'
   const others = run.models.filter((m) => !m.baseline).length
-  const runDesc = base ? copy.results.againstBaseline(others, base.name) : copy.home.vsOriginal
+  const runDesc =
+    base && !hl.noBaseline ? copy.results.againstBaseline(others, base.name) : copy.home.vsOriginal
   const scoped = sample
 
   return (
@@ -205,8 +210,8 @@ export function Results({
           />
         </div>
       </div>
-      <CompareModels run={run} base={base} focus={focus} sort={sort} onFocus={setFocusName} />
-      <SolvedByDifficulty run={run} base={base} focus={focus} />
+      <CompareModels run={cmp} base={base} focus={focus} sort={sort} onFocus={setFocusName} />
+      <SolvedByDifficulty run={cmp} base={base} focus={focus} />
 
       {sample && ev.connections ? (
         <WhoRoutes c={ev.connections} lead={role === 'team_lead'} />

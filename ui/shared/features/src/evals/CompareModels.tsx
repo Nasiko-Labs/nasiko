@@ -95,7 +95,7 @@ export function CompareModels({
                       {usd(m.cost)}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
-                      {m.baseline || !base ? (
+                      {m.baseline || !base || !m.solved ? (
                         <span className="text-muted-foreground">
                           {m.baseline ? copy.home.baselineRow : '—'}
                         </span>

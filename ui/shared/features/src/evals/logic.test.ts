@@ -1,102 +1,170 @@
 import { describe, expect, it } from 'vitest'
-import { comparison, defaultPicks } from './logic'
-import type { EvalDataset, EvalResult } from './types'
+import {
+  buildEstimate,
+  difficultyBands,
+  difficultyTakeaway,
+  cardOrder,
+  headline,
+  leadModel,
+  lowestCost,
+  minutes,
+  routeModel,
+  runEstimate,
+  withOriginal,
+} from './logic'
+import type { ModelResult, RunRow } from './types'
 
-const r = (
-  task_id: string,
-  model_id: string,
-  score: number | null,
-  cost_usd: number | null = 0.01,
-  latency_ms: number | null = 1000,
-  status: EvalResult['status'] = 'done',
-): EvalResult => ({
-  task_id,
-  model_id,
-  attempt: 1,
-  status,
-  score,
-  resolved: score === 100,
-  cost_usd,
-  latency_ms,
-  failure: null,
+const m = (
+  name: string,
+  solved: number,
+  cost: number,
+  matched: number | null = null,
+): ModelResult => ({
+  name,
+  provider: 'x',
+  baseline: name === 'claude-opus-5-5',
+  solved,
+  matched,
+  cost,
   builder: false,
 })
+const opus = m('claude-opus-5-5', 3, 1.84)
+const glm = m('GLM-5.3', 2, 0.58, 2)
+const flash = m('GLM-5.3-Flash', 1, 0.07, 1)
+const kimi = m('Kimi-K3', 3, 2.2, 3)
 
-describe('comparison', () => {
-  it('marks the best model per task, ties included, and never a missing cell', () => {
-    const { rows } = comparison(
-      ['t1', 't2'],
-      ['a', 'b'],
-      [r('t1', 'a', 90), r('t1', 'b', 70), r('t2', 'a', 80), r('t2', 'b', 80)],
+describe('Evals arithmetic (docs/superpowers/specs/2026-11-27-evals-redesign.md)', () => {
+  it('words a cheaper model in dollars and keeps the task count', () => {
+    const h = headline({ models: [opus, glm, flash], tasks: 3, original_cost: 6.41 }, glm)
+    expect(h.line).toBe('GLM-5.3 solved 2 of the 3 tasks Opus solved, at 68% lower cost.')
+    expect(h.sub).toBe('$0.58 instead of $1.84 for the same 3 tasks: $1.26 less.')
+    expect(h.card).toBe(
+      'GLM-5.3 solved 2 of the 3 tasks Opus solved, at 68% lower cost: $0.58 instead of $1.84.',
     )
-    const best = (i: number) => rows[i]!.cells.map((c) => (c?.kind === 'graded' ? c.best : null))
-    expect(best(0)).toEqual([true, false])
-    expect(best(1)).toEqual([true, true])
-    const gap = comparison(['t1'], ['a', 'b'], [r('t1', 'b', 10)])
-    expect(gap.rows[0]!.cells[0]).toBeNull()
-    expect(gap.rows[0]!.cells[1]).toMatchObject({ kind: 'graded', best: true })
   })
 
-  it('shows attempts still going and those that never got a grade', () => {
-    const { rows, footer } = comparison(
-      ['t1'],
-      ['a', 'b', 'c'],
-      [
-        r('t1', 'a', null, null, null, 'running'),
-        r('t1', 'b', null, null, null, 'failed'),
-        r('t1', 'c', 40),
-        { ...r('t1', 'c', 90), attempt: 2 },
-      ],
+  it('says "higher" for a costlier model, and "all N" when it matched every task', () => {
+    const big = m('claude-opus-5-5', 10, 11.8)
+    expect(
+      headline(
+        { models: [big, m('GLM-5.3', 10, 3.4, 10)], tasks: 10, original_cost: 1 },
+        m('GLM-5.3', 10, 3.4, 10),
+      ).line,
+    ).toBe('GLM-5.3 solved all 10 tasks Opus solved, at 71% lower cost.')
+    expect(headline({ models: [opus, kimi], tasks: 3, original_cost: 1 }, kimi).line).toMatch(
+      /at 20% higher cost\.$/,
     )
-    expect(rows[0]!.cells.map((c) => c?.kind)).toEqual(['waiting', 'failed', 'graded'])
-    expect(rows[0]!.cells[2]).toMatchObject({ score: 40, best: true })
-    expect(footer).toEqual([null, null, { score: 40, cost: 0.01, latency: 1000 }])
   })
 
-  it('sums each model: mean score, known costs, median latency', () => {
-    const { footer } = comparison(
-      ['t1', 't2', 't3'],
-      ['a', 'b'],
-      [
-        r('t1', 'a', 90, 0.1, 100),
-        r('t2', 'a', 60, 0.2, 300),
-        r('t3', 'a', 30, 0.3, 200),
-        r('t1', 'b', 50, null, null),
-      ],
-    )
-    expect(footer[0]).toEqual({ score: 60, cost: expect.closeTo(0.6), latency: 200 })
-    expect(footer[1]).toEqual({ score: 50, cost: null, latency: null })
+  it('compares with the original session when no baseline was re-run', () => {
+    const sol = m('GPT-5.6-sol', 0, 0.02, 0)
+    const h = headline({ models: [sol], tasks: 1, original_cost: 0.37 }, sol)
+    expect(h.noBaseline).toBe(true)
+    expect(h.line).toBe('GPT-5.6-sol didn’t solve this task.')
+    expect(h.sub).toBe('It cost $0.02. The original session cost $0.37.')
   })
 
-  it('has no figures for a model without results', () => {
-    expect(comparison(['t1'], ['a'], []).footer[0]).toBeNull()
+  it('takes the original session as the baseline when none was re-run', () => {
+    const gpt = m('gpt-5.2', 1, 0.14)
+    const oss = m('gpt-oss', 0, 0)
+    const run = withOriginal({ models: [gpt, oss], tasks: 1, original_cost: 0.19 })
+    expect(run.models.map((x) => [x.name, x.baseline, x.solved, x.matched])).toEqual([
+      ['Original session', true, 1, null],
+      ['gpt-5.2', false, 1, 1],
+      ['gpt-oss', false, 0, 0],
+    ])
+    const h = headline(run, gpt)
+    expect(h.line).toBe('gpt-5.2 solved this task at 26% lower cost than the original session.')
+    expect(h.sub).toBe('$0.14 instead of $0.19 for the same task: $0.05 less.')
+    expect(h.noBaseline).toBe(true)
+    // Nothing solved, no saving claimed.
+    expect(headline(run, oss).line).toBe('gpt-oss didn’t solve this task.')
+    // A re-run baseline is left alone.
+    expect(withOriginal({ models: [opus, glm], tasks: 3, original_cost: 6 }).models).toHaveLength(2)
   })
-})
 
-describe('defaultPicks', () => {
-  it('ticks the verified tasks and the models the sessions used', () => {
-    const task = (id: string, status: string) => ({
-      id,
-      session_id: 's',
-      repo: 'o/r',
-      title: id,
-      status,
-      stage: 'done',
-      reject_reason: null,
-      original: { model: 'm', cost_usd: null, latency_ms: null },
+  it('leads with the cheaper model that matched most, and routes only to a cheaper one', () => {
+    expect(leadModel([opus, glm, flash, kimi])?.name).toBe('GLM-5.3')
+    expect(routeModel([opus, kimi])).toBeNull()
+    expect(leadModel([opus, kimi])?.name).toBe('Kimi-K3')
+    expect(cardOrder([flash, opus, glm], 'save').map((x) => x.name)).toEqual([
+      'claude-opus-5-5',
+      'GLM-5.3-Flash',
+      'GLM-5.3',
+    ])
+  })
+
+  it('marks the cheapest model that solved a task: a cheap failure saves nothing', () => {
+    const cell = (solved: boolean, cost: number) => ({
+      model: 'm',
+      solved,
+      cost,
+      minutes: 1,
+      outcome: null,
+      broke: null,
     })
-    const dataset = {
-      id: 'd',
-      status: 'ready',
-      progress: { done: 2, total: 2 },
-      outcomes: {},
-      error: null,
-      tasks: [task('t1', 'verified'), task('t2', 'rejected')],
-      models: [
-        { id: 'm1', name: 'M1', provider: 'p', model: 'm1', used: true },
-        { id: 'm2', name: 'M2', provider: 'p', model: 'm2', used: false },
+    const row: RunRow = {
+      task_id: 't',
+      title: 't',
+      difficulty: 'under_15',
+      original: { cost: 1, minutes: 5 },
+      cells: [cell(true, 0.92), cell(false, 0.31), cell(true, 0.5), cell(false, 0.02)],
+    }
+    expect(lowestCost(row)).toBe(2)
+    expect(lowestCost({ ...row, cells: [cell(false, 1)] })).toBe(-1)
+  })
+
+  it('estimates the build and the run', () => {
+    expect(buildEstimate(8)).toEqual({ minutes: 80, lo: 3, hi: 5 })
+    expect(minutes(80)).toBe('1 h 20 min')
+    expect(minutes(180)).toBe('3 h')
+    const r = runEstimate(3, [0.62, 0.2, 0.03], 1)
+    expect(r.cost).toBeCloseTo(2.55)
+    expect(r.minutes).toBe(30)
+  })
+
+  it('splits tasks solved by difficulty and names where a model keeps up', () => {
+    const cell = (model: string, solved: boolean) => ({
+      model,
+      solved,
+      cost: 1,
+      minutes: 1,
+      outcome: null,
+      broke: null,
+    })
+    const row = (d: 'under_15' | 'over_60', a: boolean, b: boolean) => ({
+      task_id: d + String(a) + String(b),
+      title: 't',
+      difficulty: d,
+      original: { cost: 1, minutes: 1 },
+      cells: [cell('opus', a), cell('glm', b)],
+    })
+    const bands = difficultyBands({
+      by_difficulty: null,
+      rows: [
+        row('under_15', true, true),
+        row('under_15', true, false),
+        row('over_60', true, false),
+        row('over_60', true, false),
       ],
-    } as EvalDataset
-    expect(defaultPicks(dataset)).toEqual({ tasks: ['t1'], models: ['m1'] })
+    })
+    expect(bands.map((b) => [b.difficulty, b.tasks, b.solved])).toEqual([
+      ['under_15', 2, { opus: 2, glm: 1 }],
+      ['over_60', 2, { opus: 2, glm: 0 }],
+    ])
+    // Two tasks a band is too few to compare.
+    expect(difficultyTakeaway(bands, 'glm', 'opus')).toBeNull()
+    const big = bands.map((b) => ({
+      ...b,
+      tasks: b.tasks * 5,
+      solved: { opus: (b.solved.opus ?? 0) * 5, glm: (b.solved.glm ?? 0) * 5 },
+    }))
+    const t = difficultyTakeaway(big, 'glm', 'opus')
+    expect([t?.keeps.difficulty, t?.keepsGap, t?.drops.difficulty, t?.dropsGap]).toEqual([
+      'under_15',
+      50,
+      'over_60',
+      100,
+    ])
   })
 })

@@ -665,16 +665,27 @@ export const RUN_NOV26 = {
 
 /** Nov 25: no baseline re-run; compared with the original session only. */
 export const RUN_NOV25 = {
-  models: results([['GPT-5.6-sol', 0, 0, 0.02]], BUILDER),
+  models: results(
+    [
+      ['GLM-5.3', 1, null, 0.11],
+      ['GPT-5.6-sol', 0, null, 0.02],
+      ['Kimi-K3', 1, null, 0.52],
+    ],
+    BUILDER,
+  ),
   rows: rows(
-    ['GPT-5.6-sol'],
+    ['GLM-5.3', 'GPT-5.6-sol', 'Kimi-K3'],
     [
       {
         id: 't-flow-id',
         t: 'Add required field flow_id in Recovery',
         d: 'Under 15 min',
         o: { c: 0.37, len: '12 min' },
-        r: [{ s: 0, c: 0.02, tm: '1 min', why: 'Gave up without editing code' }],
+        r: [
+          { s: 1, c: 0.11, tm: '3 min' },
+          { s: 0, c: 0.02, tm: '1 min', why: 'Gave up without editing code' },
+          { s: 1, c: 0.52, tm: '5 min' },
+        ],
       },
     ],
   ),
