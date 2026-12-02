@@ -5,8 +5,9 @@
  * fixes, agent steps) stays theirs.
  */
 import { Link } from '@tanstack/react-router'
-import { ChevronRight } from 'lucide-react'
+import { ArrowRight } from 'lucide-react'
 import { cn } from '@nasiko/ui/lib/utils'
+import { buttonVariants } from '@nasiko/ui/primitives/button'
 import { copy } from './copy'
 import {
   baselineOf,
@@ -59,10 +60,19 @@ export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; own
           <h3 className="text-sm font-semibold">{ev.name}</h3>
           <p className="mt-1 text-xs text-muted-foreground">{sub}</p>
         </div>
-        <span className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-muted-foreground">
-          {sameDay(ev.created_at) ? copy.home.today : shortDate(ev.created_at)}
-          {owner ? null : <ChevronRight aria-hidden className="size-4" />}
-        </span>
+        <div className="flex shrink-0 items-center gap-3">
+          <span className="text-xs whitespace-nowrap text-muted-foreground">
+            {sameDay(ev.created_at) ? copy.home.today : shortDate(ev.created_at)}
+          </span>
+          {/* The card is the link; this only looks like a button, so nothing interactive nests in it (the user
+              2026-12-02: the corner chevron alone didn't read as a way in). */}
+          {owner ? null : (
+            <span aria-hidden className={buttonVariants({ size: 'sm' })}>
+              {copy.home.viewResults}
+              <ArrowRight />
+            </span>
+          )}
+        </div>
       </div>
       <p className="mt-3.5 max-w-[72ch] text-base leading-snug font-medium">{line}</p>
       {ev.models.length ? (

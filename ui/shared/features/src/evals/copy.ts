@@ -57,6 +57,7 @@ export const copy = {
     realFix: 'Real fix',
     reference: 'reference',
     openResults: (name: string) => `Open results for ${name}`,
+    viewResults: 'View results',
     sampleSub: (
       tasks: number,
       sample: number,
