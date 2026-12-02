@@ -312,9 +312,25 @@ impl AppState {
             &self.config.embedding_model,
             &base_url,
         );
-        VectorStore::for_embedding(
-            saved_key,
-            base_url,
+        // The user's key, behind the same embedding fallback as platform calls.
+        let direct: nasiko_orchestrator::llm_backend::SharedLlmBackend = Arc::new(
+            nasiko_orchestrator::direct_backend::DirectOpenAiBackend::new(
+                self.http_client.clone(),
+                saved_key,
+                base_url,
+            ),
+        );
+        VectorStore::for_embedding_routed(
+            nasiko_orchestrator::vector_store::RoutedEmbedder {
+                backend: self.llm_backend.wrap_embeddings(direct),
+                call: nasiko_orchestrator::llm_backend::LlmCallContext {
+                    user_id,
+                    component:
+                        nasiko_orchestrator::llm_backend::PlatformComponent::HistoryEmbedding
+                            .to_string(),
+                    session_id: None,
+                },
+            },
             model,
             self.history_embedding_cache.clone(),
         )

@@ -681,7 +681,7 @@ async fn embed_text(
 /// and returns their embeddings in the same order. The OpenAI embeddings API
 /// preserves input order in `data` (each item carries an `index`, and results
 /// are returned sorted by it), so a positional zip is safe here.
-async fn embed_texts(
+pub(crate) async fn embed_texts(
     client: &Client,
     api_key: &str,
     base_url: &str,

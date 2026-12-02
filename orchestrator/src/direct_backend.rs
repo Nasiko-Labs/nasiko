@@ -1,0 +1,83 @@
+//! Embeddings with a user's own OpenAI key, behind the [`LlmBackend`] seam.
+//!
+//! A user who saved a key from the UI embeds with it directly, not through the router. Serving
+//! those calls through the same trait lets the platform backend wrap them in its embedding
+//! fallback ([`LlmBackend::wrap_embeddings`]), so they follow the same rules as platform calls.
+
+use async_trait::async_trait;
+use reqwest::Client;
+
+use crate::llm_backend::{LlmBackend, LlmCallContext, LlmError};
+
+/// The OpenAI embeddings API with a user's key. Embeddings only: the router serves chat.
+pub struct DirectOpenAiBackend {
+    client: Client,
+    api_key: String,
+    base_url: String,
+}
+
+impl DirectOpenAiBackend {
+    pub fn new(client: Client, api_key: String, base_url: String) -> Self {
+        Self {
+            client,
+            api_key,
+            base_url,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmBackend for DirectOpenAiBackend {
+    async fn chat(
+        &self,
+        _call: &LlmCallContext,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, LlmError> {
+        Err(LlmError::failed(
+            None,
+            "a direct OpenAI key backend serves embeddings only",
+        ))
+    }
+
+    async fn embed(
+        &self,
+        _call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        crate::vector_store::embed_texts(&self.client, &self.api_key, &self.base_url, model, texts)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// `openai/<model>`, the identity the router gives the same OpenAI model, so the two paths'
+    /// vectors share one space.
+    fn embedding_identity(&self, model: &str) -> String {
+        format!("openai/{model}")
+    }
+
+    fn can_embed(&self, _model: &str) -> bool {
+        !self.api_key.is_empty()
+    }
+
+    fn provider(&self) -> String {
+        "openai".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_matches_the_routers_openai_identity() {
+        let backend = DirectOpenAiBackend::new(Client::new(), "sk".into(), String::new());
+        assert_eq!(
+            backend.embedding_identity("text-embedding-3-small"),
+            "openai/text-embedding-3-small"
+        );
+        assert!(backend.can_embed("text-embedding-3-small"));
+        let keyless = DirectOpenAiBackend::new(Client::new(), String::new(), String::new());
+        assert!(!keyless.can_embed("text-embedding-3-small"));
+    }
+}

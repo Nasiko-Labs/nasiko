@@ -237,6 +237,12 @@ pub trait LlmBackend: Send + Sync {
         Some(stored)
     }
 
+    /// `other`'s embeddings behind whatever embedding fallback this backend applies, so a user's
+    /// own provider key gets the same rules as the platform's. Default: `other` unchanged.
+    fn wrap_embeddings(&self, other: SharedLlmBackend) -> SharedLlmBackend {
+        other
+    }
+
     /// Speech to text. `mime_type` is the upload content type (e.g. `audio/webm`).
     /// The default rejects, so backends without audio support need no change.
     async fn transcribe(

@@ -1,5 +1,6 @@
 pub mod agent_registry;
 pub mod context_selection;
+pub mod direct_backend;
 pub mod engine;
 pub mod error;
 pub mod llm_backend;

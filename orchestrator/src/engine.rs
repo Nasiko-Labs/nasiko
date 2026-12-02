@@ -83,6 +83,36 @@ impl OssRoutingEngine {
         self
     }
 
+    /// Embeddings with `api_key` directly (a user's saved key, or the server's own without a
+    /// router), behind the platform backend's embedding fallback when there is one. `None`
+    /// without a key.
+    fn direct_embedder(
+        &self,
+        api_key: &str,
+        req: &RouteRequest,
+    ) -> Option<crate::vector_store::RoutedEmbedder> {
+        if api_key.is_empty() {
+            return None;
+        }
+        let direct: crate::llm_backend::SharedLlmBackend =
+            Arc::new(crate::direct_backend::DirectOpenAiBackend::new(
+                self.http_client.clone(),
+                api_key.to_owned(),
+                self.base_url.clone(),
+            ));
+        Some(crate::vector_store::RoutedEmbedder {
+            backend: match &self.backend {
+                Some(platform) => platform.wrap_embeddings(direct),
+                None => direct,
+            },
+            call: crate::llm_backend::LlmCallContext {
+                user_id: req.user_id,
+                component: crate::llm_backend::PlatformComponent::RouterSelection.to_string(),
+                session_id: Some(req.session_id.clone()),
+            },
+        })
+    }
+
     pub fn new(
         config: RouterConfig,
         http_client: Client,
@@ -156,10 +186,19 @@ impl RoutingEngine for OssRoutingEngine {
         // Direct (non-routed) calls hit OpenAI: use an OpenAI embedding model there.
         let direct_model: String =
             crate::providers::direct_embedding_model(&self.embedding_model, &self.base_url);
-        let history_store = match &routed {
-            Some(r) => VectorStore::for_embedding_routed(
-                r.clone(),
-                self.embedding_model.clone(),
+        // The vector stores embed through a backend either way: the router for platform calls,
+        // or the user's own key behind the same embedding fallback. With neither, they stay
+        // disabled, as before.
+        let embedder: Option<(crate::vector_store::RoutedEmbedder, String)> = match &routed {
+            Some(r) => Some((r.clone(), self.embedding_model.clone())),
+            None => self
+                .direct_embedder(&api_key, &req)
+                .map(|direct| (direct, direct_model.clone())),
+        };
+        let history_store = match &embedder {
+            Some((embedder, model)) => VectorStore::for_embedding_routed(
+                embedder.clone(),
+                model.clone(),
                 Arc::clone(&self.history_embedding_cache),
             ),
             None => VectorStore::for_embedding(
@@ -209,15 +248,10 @@ impl RoutingEngine for OssRoutingEngine {
             VectorStore::disabled_from(agents.clone())
         } else {
             tracing::info!("routing_engine: stage 1 (shortlist) — building vector store");
-            match &routed {
-                Some(r) => {
-                    VectorStore::build_routed(
-                        agents.clone(),
-                        r.clone(),
-                        self.embedding_model.clone(),
-                        pool,
-                    )
-                    .await
+            match &embedder {
+                Some((embedder, model)) => {
+                    VectorStore::build_routed(agents.clone(), embedder.clone(), model.clone(), pool)
+                        .await
                 }
                 None => {
                     VectorStore::build(

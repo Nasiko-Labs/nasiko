@@ -28,7 +28,11 @@ use nasiko_orchestrator::llm_backend::{
 pub struct EmbeddingFallback {
     assets: EmbeddingAssets,
     local_model: Arc<dyn LocalModel>,
+    /// The platform provider's breaker. A backend wrapped through
+    /// [`LlmBackend::wrap_embeddings`] (a user's own key) keeps its own, so one failing key never
+    /// sends everyone else's calls to the local model.
     breaker: Breaker,
+    breaker_open: Duration,
     provider_timeout: Duration,
 }
 
@@ -65,6 +69,7 @@ impl EmbeddingFallback {
             assets,
             local_model,
             breaker: Breaker::new(breaker_open),
+            breaker_open,
             provider_timeout,
         }
     }
@@ -75,26 +80,27 @@ impl EmbeddingFallback {
 
     async fn ask_provider(
         &self,
+        breaker: &Breaker,
         provider: &dyn LlmBackend,
         call: &LlmCallContext,
         model: &str,
         texts: &[String],
     ) -> ProviderAnswer {
-        if !self.breaker.should_try_provider() {
+        if !breaker.should_try_provider() {
             return ProviderAnswer::Skipped;
         }
         match tokio::time::timeout(self.provider_timeout, provider.embed(call, model, texts)).await
         {
             Ok(Ok(vectors)) => {
-                self.breaker.record_success();
+                breaker.record_success();
                 ProviderAnswer::Vectors(vectors)
             }
             Ok(Err(error)) => {
-                self.breaker.record_failure();
+                breaker.record_failure();
                 ProviderAnswer::Failed(error)
             }
             Err(_) => {
-                self.breaker.record_failure();
+                breaker.record_failure();
                 ProviderAnswer::Failed(format!(
                     "no answer within {} s",
                     self.provider_timeout.as_secs_f32()
@@ -140,11 +146,22 @@ impl EmbeddingFallbackSlot {
 pub struct FallbackBackend {
     inner: SharedLlmBackend,
     slot: Arc<EmbeddingFallbackSlot>,
+    /// Set for a backend wrapped through [`LlmBackend::wrap_embeddings`]: its own breaker, so its
+    /// failures don't open the platform's. `None` uses the installed fallback's.
+    own_breaker: Option<Breaker>,
 }
 
 impl FallbackBackend {
     pub fn new(inner: SharedLlmBackend, slot: Arc<EmbeddingFallbackSlot>) -> Self {
-        Self { inner, slot }
+        Self {
+            inner,
+            slot,
+            own_breaker: None,
+        }
+    }
+
+    fn breaker<'a>(&'a self, fallback: &'a EmbeddingFallback) -> &'a Breaker {
+        self.own_breaker.as_ref().unwrap_or(&fallback.breaker)
     }
 
     /// The installed fallback, if its assets cover `model`'s provider: the fallback and that
@@ -209,7 +226,7 @@ impl LlmBackend for FallbackBackend {
             .space(&identity)
             .expect("covering checked the space");
         match fallback
-            .ask_provider(&*self.inner, call, model, texts)
+            .ask_provider(self.breaker(&fallback), &*self.inner, call, model, texts)
             .await
         {
             ProviderAnswer::Vectors(vectors) => Ok(SearchEmbeddings {
@@ -242,7 +259,7 @@ impl LlmBackend for FallbackBackend {
             .space(&identity)
             .expect("covering checked the space");
         match fallback
-            .ask_provider(&*self.inner, call, model, texts)
+            .ask_provider(self.breaker(&fallback), &*self.inner, call, model, texts)
             .await
         {
             ProviderAnswer::Vectors(vectors) => Ok(StoredEmbeddings { vectors, identity }),
@@ -282,6 +299,19 @@ impl LlmBackend for FallbackBackend {
             }
             None => self.inner.stored_identities(model),
         }
+    }
+
+    /// `other` behind the same installed fallback, with a breaker of its own: a user's key that
+    /// fails opens only its own window.
+    fn wrap_embeddings(&self, other: SharedLlmBackend) -> SharedLlmBackend {
+        Arc::new(FallbackBackend {
+            inner: other,
+            slot: Arc::clone(&self.slot),
+            own_breaker: self
+                .slot
+                .current()
+                .map(|fallback| Breaker::new(fallback.breaker_open)),
+        })
     }
 
     fn to_search_space(&self, identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
@@ -556,6 +586,31 @@ mod tests {
                 .unwrap();
             assert!(search.local);
         }
+        assert_eq!(s.provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_backend_gets_the_fallback_with_its_own_breaker() {
+        let s = setup(TINY_SOURCE_IDENTITY, true);
+        let users_key = FakeProvider::new(TINY_SOURCE_IDENTITY);
+        users_key.failing.store(true, Ordering::SeqCst);
+        let wrapped = s
+            .backend
+            .wrap_embeddings(Arc::clone(&users_key) as SharedLlmBackend);
+        let search = wrapped
+            .embed_for_search(&call(), "m", &texts(), EmbedRole::Query)
+            .await
+            .unwrap();
+        assert!(
+            search.local,
+            "the user's failing key falls back to the local model"
+        );
+        let platform = s
+            .backend
+            .embed_for_search(&call(), "m", &texts(), EmbedRole::Query)
+            .await
+            .unwrap();
+        assert!(!platform.local, "the platform's breaker stayed closed");
         assert_eq!(s.provider.calls.load(Ordering::SeqCst), 1);
     }
 
