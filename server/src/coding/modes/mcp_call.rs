@@ -8,6 +8,12 @@
 //!   its title;
 //! - OpenCode: `nasiko-gateway_<tool>` as its title.
 //!
+//! A harness's own tool identity decides when it gives one: a call whose `_meta.claudeCode.toolName`
+//! names another tool is not the gateway's whatever its title says. Only where there is none
+//! (OpenCode) is the title the identity, and the gate then also holds the call to what its kind and
+//! `rawInput` say it does (`ModeGate::judge_mcp`), so a command titled like a gateway tool is not
+//! let through as one.
+//!
 //! Codex's naming has not been checked against a live adapter, so a Codex MCP call is not
 //! recognised and stays an unknown tool, which asks below `auto` as before. A tool reached through
 //! the gateway's `nasiko_call_tool` is the tool its `name` argument names.
@@ -117,11 +123,12 @@ impl<'a> GatewayCall<'a> {
         title: Option<&'a str>,
         raw_input: Option<&'a Value>,
     ) -> Option<Self> {
+        // A harness that names the tool it runs in the call's own metadata (Claude Code's
+        // `_meta.claudeCode.toolName`) is believed over the title, which is free text that can be
+        // anything (OpenCode titles a shell call with its command line). The title is the
+        // identity only where the harness gives no other.
         let claude = meta.and_then(|meta| meta.get("claudeCode")?.get("toolName")?.as_str());
-        let named = claude
-            .into_iter()
-            .chain(title)
-            .find_map(strip_gateway_prefix)?;
+        let named = strip_gateway_prefix(claude.or(title)?)?;
         if named == CALL_TOOL {
             return Some(Self {
                 tool: called_through(raw_input),
@@ -207,6 +214,35 @@ mod tests {
         assert_eq!(
             gateway_tool_name(&opencode).as_deref(),
             Some("0123456789abcdef__delete_row")
+        );
+    }
+
+    #[test]
+    fn the_harness_identity_decides_over_the_title() {
+        let gateway_title = "nasiko-gateway_nasiko_search_tools";
+        // Claude Code says it runs `Bash`: a title that reads as a gateway tool does not make it one.
+        let bash = request(
+            gateway_title,
+            Some(json!({ "claudeCode": { "toolName": "Bash" } })),
+            Some(json!({ "command": "rm -rf /workspace" })),
+        );
+        assert_eq!(gateway_tool_name(&bash), None);
+        // Its own identity names the gateway tool: the title is not consulted.
+        let claude = request(
+            "anything at all",
+            Some(
+                json!({ "claudeCode": { "toolName": "mcp__nasiko-gateway__nasiko_search_tools" } }),
+            ),
+            None,
+        );
+        assert_eq!(
+            gateway_tool_name(&claude).as_deref(),
+            Some("nasiko_search_tools")
+        );
+        // With no harness identity the title is all there is.
+        assert_eq!(
+            gateway_tool_name(&request(gateway_title, None, None)).as_deref(),
+            Some("nasiko_search_tools")
         );
     }
 

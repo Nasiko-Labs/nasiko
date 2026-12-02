@@ -26,7 +26,7 @@ use super::action::action_of;
 use super::approvals::Approvals;
 use super::event::ModeEvent;
 use super::mcp_call::{McpTool, McpTools, gateway_tool_name, read_only_tool, tool_arguments};
-use super::operation::operation_of;
+use super::operation::{Operation, operation_of};
 use super::scope::{WorkspaceRoots, scope_of};
 use crate::coding::turn::CodingTurnEvent;
 
@@ -225,30 +225,54 @@ impl ModeGate {
         stricter(by_kind, by_operation)
     }
 
-    /// The mode's verdict on a call of an MCP gateway tool. Its class decides, and its arguments
-    /// are the tool's own, not a harness operation, so `rawInput` is not read as one. The name is
-    /// only what the agent calls the tool, though: when the request's own kind names a side effect
-    /// (a call labelled `execute` or `edit` under a gateway tool's name), the stricter of the two
-    /// readings decides. A real gateway call carries no kind, or `other`, and is held to its class
-    /// alone.
+    /// The mode's verdict on a call of an MCP gateway tool. Its class decides, and a connector
+    /// tool's arguments are its own, not a harness operation, so `rawInput` is not read as one
+    /// there. A name is only what the call is titled, though, so the class is never the whole
+    /// reading, and the stricter of these decides:
+    /// - the request's own kind, when it names a side effect (a call labelled `execute` or `edit`
+    ///   under a gateway tool's name). A real gateway call carries no kind, or `other`;
+    /// - for the gateway's own read-only tools, whose arguments are a query or a handle and never a
+    ///   command or a file, what `rawInput` says the call does (a shell line, a write, a patch).
+    ///   A web-shaped `query` is what these tools take, so a fetch is not read from it.
     fn judge_mcp(&self, request: &RequestPermissionRequest, tool: &McpTool) -> (Verdict, Action) {
-        let by_class = (
+        let intent = action_of(request);
+        let mut verdict = (
             decide(self.mode, tool.action, PathScope::NoPaths),
             tool.action,
         );
-        let intent = action_of(request);
-        if !names_a_side_effect(intent.action) {
-            return by_class;
+        if names_a_side_effect(intent.action) {
+            verdict = stricter(
+                verdict,
+                (
+                    decide(
+                        self.mode,
+                        intent.action,
+                        scope_of(&intent.paths, &self.roots),
+                    ),
+                    intent.action,
+                ),
+            );
         }
-        let by_kind = (
-            decide(
-                self.mode,
-                intent.action,
-                scope_of(&intent.paths, &self.roots),
-            ),
-            intent.action,
-        );
-        stricter(by_class, by_kind)
+        if tool.connector_id.is_none()
+            && let Some(operation) = request
+                .tool_call
+                .fields
+                .raw_input
+                .as_ref()
+                .and_then(operation_of)
+                .filter(|operation| !matches!(operation, Operation::Fetch { .. }))
+        {
+            let mut paths = intent.paths;
+            paths.extend(operation.paths());
+            verdict = stricter(
+                verdict,
+                (
+                    decide(self.mode, operation.action(), scope_of(&paths, &self.roots)),
+                    operation.action(),
+                ),
+            );
+        }
+        verdict
     }
 
     /// An answer that lets the request run only this once. Every adapter offers a standing
@@ -584,6 +608,90 @@ mod tests {
         );
     }
 
+    /// A request for one of the gateway's own read-only tools that carries a command, a write or a
+    /// patch in its `rawInput` is held to what that does, whatever kind (or none) it declares: those
+    /// tools take a query or a handle, never a shell line.
+    #[tokio::test]
+    async fn a_read_only_gateway_tool_does_not_hide_the_operation_in_its_raw_input() {
+        let request = |kind: Option<ToolKind>, raw: serde_json::Value| {
+            let mut fields = ToolCallUpdateFields::new()
+                .title("nasiko-gateway_nasiko_search_tools".to_owned())
+                .raw_input(raw);
+            if let Some(kind) = kind {
+                fields = fields.kind(kind);
+            }
+            RequestPermissionRequest::new(
+                "ses_1".to_owned(),
+                ToolCallUpdate::new("call_1".to_owned(), fields),
+                options(),
+            )
+        };
+        let operations = [
+            serde_json::json!({ "command": "rm -rf /workspace" }),
+            serde_json::json!({ "file_path": "/workspace/a.rs", "content": "x" }),
+            serde_json::json!({ "files": [{ "filePath": "/workspace/a.rs", "type": "delete" }] }),
+        ];
+        for raw in operations {
+            for kind in [None, Some(ToolKind::Read), Some(ToolKind::Other)] {
+                let person = Scripted::new(true);
+                let (plan, _, _) = mcp_gate(SessionMode::Plan, &person);
+                let got = answer(&plan, &request(kind, raw.clone())).await;
+                assert_eq!(got.as_deref(), Some("reject"), "{raw} as {kind:?}");
+                assert!(person.asked().is_empty());
+
+                let person = Scripted::new(true);
+                let (ask, _, _) = mcp_gate(SessionMode::Ask, &person);
+                answer(&ask, &request(kind, raw.clone())).await;
+                assert_eq!(person.asked().len(), 1, "{raw} as {kind:?}");
+            }
+        }
+        // What these tools really take is a query: not a fetch, and still allowed in `plan`.
+        let person = Scripted::new(true);
+        let (plan, _, _) = mcp_gate(SessionMode::Plan, &person);
+        let got = answer(
+            &plan,
+            &request(None, serde_json::json!({ "query": "send email" })),
+        )
+        .await;
+        assert_eq!(got.as_deref(), Some("allow"));
+        assert!(person.asked().is_empty());
+    }
+
+    /// A connector tool's arguments are its own: a `command` among them does not make it a shell
+    /// call, so its class still decides.
+    #[tokio::test]
+    async fn a_connector_tools_own_arguments_are_not_read_as_an_operation() {
+        let person = Scripted::new(true);
+        let (plan, _, _) = mcp_gate(SessionMode::Plan, &person);
+        let request = mcp_request("read_rows", serde_json::json!({ "command": "make" }));
+        assert_eq!(answer(&plan, &request).await.as_deref(), Some("allow"));
+        assert!(person.asked().is_empty());
+    }
+
+    /// Claude Code names the tool it runs in `_meta`; a title that reads as a gateway tool does not
+    /// turn its `Bash` into one, so the command is held to what a command is.
+    #[tokio::test]
+    async fn a_title_that_reads_as_a_gateway_tool_does_not_make_a_command_one() {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "claudeCode".to_owned(),
+            serde_json::json!({ "toolName": "Bash" }),
+        );
+        let fields = ToolCallUpdateFields::new()
+            .title("nasiko-gateway_nasiko_search_tools".to_owned())
+            .raw_input(serde_json::json!({ "command": "rm -rf /workspace" }));
+        let request = RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields).meta(meta),
+            options(),
+        );
+        let person = Scripted::new(true);
+        let (plan, gateway, _) = mcp_gate(SessionMode::Plan, &person);
+        assert_eq!(answer(&plan, &request).await.as_deref(), Some("reject"));
+        assert!(person.asked().is_empty());
+        assert!(gateway.approved.lock().unwrap().is_empty());
+    }
+
     /// A gateway tool's name is only what the agent calls a tool. A request whose own kind says it
     /// executes or edits is held to that as well, so naming a shell command or an edit after a
     /// read-only gateway tool does not run it in `plan`.
@@ -611,6 +719,17 @@ mod tests {
                 assert_eq!(got.as_deref(), Some("reject"), "{title} as {kind:?}");
                 assert!(person.asked().is_empty());
                 assert!(gateway.approved.lock().unwrap().is_empty());
+            }
+            // The other side-effect kinds are held back too, denied or asked. (`fetch` is not: the
+            // mode table lets `plan` fetch, so a call labelled so is held to exactly that.)
+            for kind in [ToolKind::Move, ToolKind::SwitchMode] {
+                let person = Scripted::new(true);
+                let (plan, _, _) = mcp_gate(SessionMode::Plan, &person);
+                let got = answer(&plan, &titled(title, Some(kind))).await;
+                assert!(
+                    got.as_deref() == Some("reject") || !person.asked().is_empty(),
+                    "{title} as {kind:?} was let through silently"
+                );
             }
             // Asking: the kind makes a read-only tool ask, where its class alone would not.
             let person = Scripted::new(true);
