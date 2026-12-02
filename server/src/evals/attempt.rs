@@ -15,7 +15,7 @@ use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner
 use serde_json::json;
 use uuid::Uuid;
 
-use super::build::test_run;
+use super::build::{GRADE_DISK_MIB, test_run};
 use super::forge::Forge;
 use super::jobs::{Job, JobKind, NewJob, enqueue, notify};
 use super::steps::need;
@@ -25,8 +25,9 @@ use crate::state::AppState;
 
 /// Wall-clock budget of one attempt.
 pub const ATTEMPT_MINUTES: u64 = 45;
-/// Disk the agent's container may write.
-const AGENT_DISK_MIB: u64 = 2048;
+/// Disk the agent's container may write: as much as a grading run, since an agent builds and
+/// runs the same tests (a crate's test build outgrows 2 GiB, and the pod is evicted).
+const AGENT_DISK_MIB: u64 = GRADE_DISK_MIB;
 /// What the replayed agent is told about its model (opencode compacts its context by it).
 const AGENT_CONFIG: AgentConfig = AgentConfig {
     context_tokens: 128_000,
@@ -396,6 +397,7 @@ fn failed_record(models: &[RunModel], attempt: &AttemptRow) -> AttemptRecord {
             p2p_passed: 0,
             p2p_total: task.pass_to_pass.len() as u32,
             failure: Some(FailureClass::InfraError),
+            failed_tests: Vec::new(),
         },
         usage: None,
         cost_usd: None,
@@ -451,42 +453,9 @@ pub fn router_usage(u: &AttemptUsage) -> RouterUsage {
     }
 }
 
-/// The score a comparison cell shows, 0-100: the share of `FAIL_TO_PASS` tests the attempt
-/// fixed, and 0 when it broke any `PASS_TO_PASS` test (a fix that breaks other code is no fix).
-pub fn score(grade: &Grade) -> u32 {
-    if grade.p2p_passed < grade.p2p_total || grade.f2p_total == 0 {
-        return if grade.resolved { 100 } else { 0 };
-    }
-    (100 * grade.f2p_passed / grade.f2p_total).min(100)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn grade(f2p: (u32, u32), p2p: (u32, u32), resolved: bool) -> Grade {
-        Grade {
-            resolution: if resolved {
-                Resolution::Full
-            } else {
-                Resolution::No
-            },
-            resolved,
-            f2p_passed: f2p.0,
-            f2p_total: f2p.1,
-            p2p_passed: p2p.0,
-            p2p_total: p2p.1,
-            failure: None,
-        }
-    }
-
-    #[test]
-    fn scores_are_the_fixed_share_and_zero_after_a_regression() {
-        assert_eq!(score(&grade((2, 2), (958, 958), true)), 100);
-        assert_eq!(score(&grade((1, 4), (10, 10), false)), 25);
-        assert_eq!(score(&grade((4, 4), (9, 10), false)), 0);
-        assert_eq!(score(&grade((0, 0), (0, 0), false)), 0);
-    }
 
     #[test]
     fn router_totals_become_report_usage() {
