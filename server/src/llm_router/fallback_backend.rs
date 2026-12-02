@@ -301,6 +301,15 @@ impl LlmBackend for FallbackBackend {
         }
     }
 
+    fn score_floor(&self, model: &str, local: bool) -> Option<f32> {
+        match self.covering(model) {
+            Some((fallback, identity)) => fallback
+                .space(&identity)
+                .map(|space| space.score_floor(local)),
+            None => self.inner.score_floor(model, local),
+        }
+    }
+
     /// `other` behind the same installed fallback, with a breaker of its own: a user's key that
     /// fails opens only its own window.
     fn wrap_embeddings(&self, other: SharedLlmBackend) -> SharedLlmBackend {

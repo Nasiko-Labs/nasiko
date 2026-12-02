@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nasiko_embedder::testing::{TINY_DIM, TINY_STORED_DIM, TinyAssets, sample_rotation};
+use nasiko_embedder::testing::{
+    TINY_DIM, TINY_ROTATED_FLOOR, TINY_SHRUNK_FLOOR, TINY_STORED_DIM, TinyAssets, sample_rotation,
+};
 use nasiko_embedder::{EmbedRole, EmbeddingAssets, LocalModel, LocalModelError};
 use nasiko_orchestrator::AgentCard;
 use nasiko_orchestrator::llm_backend::{LlmBackend, LlmCallContext, LlmError, SharedLlmBackend};
@@ -59,11 +61,17 @@ fn provider_vector(topic: usize) -> Vec<f32> {
         .collect()
 }
 
-fn assets_for(identity: &str) -> EmbeddingAssets {
+/// The tiny assets as `identity`'s space, with these shortlist floors (shrunk, rotated).
+fn assets_for(identity: &str, (shrunk_floor, rotated_floor): (f32, f32)) -> EmbeddingAssets {
     let mut assets = TinyAssets::new();
     assets.entry("P_openai.bin")["source_identity"] = identity.into();
+    assets.entry("P_openai.bin")["score_floor"] = shrunk_floor.into();
+    assets.entry("R_O.bin")["score_floor"] = rotated_floor.into();
     assets.load().expect("tiny assets")
 }
+
+/// The tiny assets' own floors, which every aligned question clears.
+const TINY_FLOORS: (f32, f32) = (TINY_SHRUNK_FLOOR, TINY_ROTATED_FLOOR);
 
 /// A provider that can be switched down, counting its embedding calls.
 struct Provider {
@@ -138,6 +146,10 @@ struct World {
 }
 
 fn world(identity: &str) -> World {
+    world_with_floors(identity, TINY_FLOORS)
+}
+
+fn world_with_floors(identity: &str, floors: (f32, f32)) -> World {
     let provider = Arc::new(Provider {
         identity: identity.to_owned(),
         down: AtomicBool::new(false),
@@ -145,9 +157,9 @@ fn world(identity: &str) -> World {
     });
     let slot = Arc::new(EmbeddingFallbackSlot::default());
     slot.install(EmbeddingFallback::with_timings(
-        assets_for(identity),
+        assets_for(identity, floors),
         Arc::new(AlignedLocalModel {
-            assets: assets_for(identity),
+            assets: assets_for(identity, floors),
             identity: identity.to_owned(),
         }),
         Duration::from_secs(5),
@@ -217,6 +229,23 @@ impl World {
             saved.push(card);
         }
         saved
+    }
+
+    /// Reloads the saved agents with the provider up or down, and asks about `topic`: the size of
+    /// a one-agent shortlist, which is every agent when the best score is under the floor.
+    async fn shortlist_size(
+        &self,
+        saved: Vec<AgentCard>,
+        down: bool,
+        question_topic: &str,
+    ) -> usize {
+        self.set_down(down);
+        let store =
+            VectorStore::build_routed(saved, self.routed.clone(), MODEL.into(), &self.pool).await;
+        store
+            .shortlist(&format!("which agent knows about {question_topic}?"), 1, 0)
+            .await
+            .len()
     }
 
     /// Reloads the saved agents with the provider up or down, and asks about `topic`.
@@ -307,4 +336,48 @@ async fn an_item_saved_during_an_outage_is_stored_under_the_lifted_identity() {
         .await
         .expect("stored");
     assert_eq!(stored.identity, lifted);
+}
+
+/// The agents saved without the books agent, so a question about books is off-topic: its best
+/// score is below a perfect match.
+async fn saved_without_books(world: &World) -> Vec<AgentCard> {
+    let mut saved = world.save(false).await;
+    saved.retain(|card| card.name != "books");
+    saved
+}
+
+/// A floor just under a perfect match: an exact topic clears it, an off-topic question doesn't.
+const STRICT_FLOOR: f32 = 0.999;
+const EASY_FLOOR: f32 = 0.01;
+
+#[tokio::test]
+async fn a_provider_question_is_held_to_the_shrunk_floor() {
+    let world = world_with_floors(OPENAI, (STRICT_FLOOR, EASY_FLOOR));
+    let saved = saved_without_books(&world).await;
+    let everyone = saved.len();
+    assert_eq!(
+        world.shortlist_size(saved.clone(), false, "weather").await,
+        1
+    );
+    assert_eq!(
+        world.shortlist_size(saved.clone(), false, "books").await,
+        everyone
+    );
+    assert_eq!(world.shortlist_size(saved, true, "books").await, 1);
+}
+
+#[tokio::test]
+async fn an_outage_question_is_held_to_the_rotated_floor() {
+    let world = world_with_floors(OPENAI, (EASY_FLOOR, STRICT_FLOOR));
+    let saved = saved_without_books(&world).await;
+    let everyone = saved.len();
+    assert_eq!(
+        world.shortlist_size(saved.clone(), true, "weather").await,
+        1
+    );
+    assert_eq!(
+        world.shortlist_size(saved.clone(), true, "books").await,
+        everyone
+    );
+    assert_eq!(world.shortlist_size(saved, false, "books").await, 1);
 }

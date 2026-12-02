@@ -239,6 +239,8 @@ fn build_space(
         rotation,
         rotation_name: file_stem(&rotation_entry.name).to_owned(),
         rotation_sha256: rotation_entry.sha256.clone(),
+        shrunk_floor: score_floor(shrink_entry)?,
+        rotated_floor: score_floor(rotation_entry)?,
     };
     ProviderSpace::new(parts).map_err(|error| match error {
         SpaceError::Singular => AssetError::Singular {
@@ -326,6 +328,14 @@ fn decode_rotation(entry: &ManifestEntry, bytes: &[u8], dim: usize) -> Result<Ma
         ));
     }
     decode_f32(bytes, dim, dim).ok_or_else(|| format_error(entry, "doesn't fit its shape"))
+}
+
+/// A shrink matrix's or rotation's shortlist floor: a cosine strictly between 0 and 1.
+fn score_floor(entry: &ManifestEntry) -> Result<f32, AssetError> {
+    entry
+        .score_floor
+        .filter(|floor| *floor > 0.0 && *floor < 1.0)
+        .ok_or_else(|| format_error(entry, "has no score_floor between 0 and 1"))
 }
 
 fn check_unique_sources(spaces: &[ProviderSpace]) -> Result<(), AssetError> {
@@ -451,6 +461,21 @@ mod tests {
         let mut sample = Sample::new();
         sample.entry("P_openai.bin")["dequantized_sha256"] = json!("0".repeat(64));
         assert!(matches!(sample.load(), Err(AssetError::Decoding { .. })));
+    }
+
+    #[test]
+    fn a_missing_or_impossible_floor_is_refused() {
+        let mut missing = Sample::new();
+        missing.entry("R_O.bin")["score_floor"] = Value::Null;
+        assert!(
+            matches!(missing.load(), Err(AssetError::Format { name, .. }) if name == "R_O.bin")
+        );
+
+        let mut impossible = Sample::new();
+        impossible.entry("P_openai.bin")["score_floor"] = json!(1.5);
+        assert!(
+            matches!(impossible.load(), Err(AssetError::Format { name, .. }) if name == "P_openai.bin")
+        );
     }
 
     #[test]

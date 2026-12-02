@@ -237,6 +237,13 @@ pub trait LlmBackend: Send + Sync {
         Some(stored)
     }
 
+    /// The lowest best score at which a search for `model` still counts as a match, for a
+    /// question from [`Self::embed_for_search`] (`local` as it returned). `None`: the caller's own
+    /// floor, for vectors as the provider returns them.
+    fn score_floor(&self, _model: &str, _local: bool) -> Option<f32> {
+        None
+    }
+
     /// `other`'s embeddings behind whatever embedding fallback this backend applies, so a user's
     /// own provider key gets the same rules as the platform's. Default: `other` unchanged.
     fn wrap_embeddings(&self, other: SharedLlmBackend) -> SharedLlmBackend {

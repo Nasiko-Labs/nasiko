@@ -56,6 +56,10 @@ pub struct CachedTextEmbedding {
 /// previous turn.
 pub type TextEmbeddingCache = Arc<DashMap<i64, CachedTextEmbedding>>;
 
+/// The shortlist floor for full-size provider vectors: when the best agent scores below it, no
+/// agent counts as a match and every agent goes to the routing model.
+pub const DEFAULT_SCORE_FLOOR: f32 = 0.2;
+
 const EMBEDDING_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// `TextEmbeddingCache` key: hash of the resolved `provider/model` and the text.
@@ -436,6 +440,15 @@ impl VectorStore {
         }
     }
 
+    /// The shortlist floor for a question made by the provider or (`local`) the local model: the
+    /// backend's, calibrated for its search space, else [`DEFAULT_SCORE_FLOOR`].
+    fn score_floor(&self, local: bool) -> f32 {
+        self.routed
+            .as_ref()
+            .and_then(|r| r.backend.score_floor(&self.model, local))
+            .unwrap_or(DEFAULT_SCORE_FLOOR)
+    }
+
     /// Cache key for `text`: content plus the search space, so a provider, model or space switch
     /// (e.g. Vertex 768-dim -> Gemini 3072-dim) never returns a stale vector.
     fn text_cache_key(&self, text: &str) -> i64 {
@@ -458,11 +471,19 @@ impl VectorStore {
     /// Consults `text_cache` first when this store has one. A vector the local model made while
     /// the provider was down isn't cached, so the provider's comes back once it answers.
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+        self.embed_question(text)
+            .await
+            .map(|(embedding, _local)| embedding)
+    }
+
+    /// [`Self::embed`], and whether the local model made the vector (the provider was down). A
+    /// cached vector is always the provider's.
+    async fn embed_question(&self, text: &str) -> Result<(Vec<f32>, bool), RouterError> {
         if !self.enabled {
             return Err(RouterError::Embedding("vector store is disabled".into()));
         }
         if let Some(cached) = self.cached_embedding(text) {
-            return Ok(cached);
+            return Ok((cached, false));
         }
         let (embedding, local): (Vec<f32>, bool) = match &self.routed {
             Some(r) => {
@@ -485,7 +506,7 @@ impl VectorStore {
         if !local {
             self.store_embedding(text, &embedding);
         }
-        Ok(embedding)
+        Ok((embedding, local))
     }
 
     /// Embed multiple texts as items (history messages and turns, compared against a question),
@@ -574,7 +595,8 @@ impl VectorStore {
     /// Falls back to returning all agents when:
     ///   - Store is disabled (no API key or embeddings failed)
     ///   - Agent count < threshold (skip semantic search for small catalogs)
-    ///   - Top similarity score < 0.2 (no meaningful match found)
+    ///   - Top similarity score under the floor (no meaningful match found): the backend's floor
+    ///     for its search space, else [`DEFAULT_SCORE_FLOOR`]
     pub async fn shortlist(&self, query: &str, k: usize, threshold: usize) -> Vec<AgentCard> {
         let all: Vec<AgentCard> = self.agents.iter().map(|a| a.agent.clone()).collect();
 
@@ -582,10 +604,11 @@ impl VectorStore {
             return all;
         }
 
-        let query_emb = match self.embed(query).await {
-            Ok(e) => e,
+        let (query_emb, local) = match self.embed_question(query).await {
+            Ok(found) => found,
             Err(_) => return all,
         };
+        let floor: f32 = self.score_floor(local);
 
         let mut scored: Vec<(f32, &AgentCard)> = self
             .agents
@@ -595,8 +618,11 @@ impl VectorStore {
 
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        if scored.first().map(|(s, _)| *s).unwrap_or(0.0) < 0.2 {
-            tracing::debug!("top cosine score < 0.2, returning all agents as fallback");
+        if scored.first().map(|(s, _)| *s).unwrap_or(0.0) < floor {
+            tracing::debug!(
+                floor,
+                "top cosine score under the floor, returning all agents as fallback"
+            );
             return all;
         }
 
