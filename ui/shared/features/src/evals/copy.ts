@@ -359,9 +359,8 @@ export const copy = {
         ? `${model} keeps up with ${base} on ${keeps}, and falls ${dropsGap} points behind on ${drops}.`
         : `${model} is ${keepsGap} points behind ${base} on ${keeps}, and ${dropsGap} points behind on ${drops}.`,
     chartTitle: 'Cost against tasks solved',
-    chartHint: 'Top left is the goal: as many tasks as the baseline, for less.',
+    chartHint: 'Left of the dashed line costs less than the baseline. Higher solved more.',
     chartLabel: 'Chart of each model’s total cost against the share of tasks it solved',
-    goal: 'Cheaper, as good',
     solvedAxis: 'Tasks solved',
     dotTitle: (model: string, cost: string, solved: number, tasks: number) =>
       `${model}: ${cost}, ${solved} of ${tasks} solved`,

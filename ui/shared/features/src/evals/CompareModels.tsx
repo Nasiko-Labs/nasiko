@@ -1,6 +1,6 @@
 /**
  * Compare models (replaces the model cards, the user 2026-11-27): a cost-against-tasks-solved chart beside a ranked
- * list. The chart's shaded corner is the goal (cheaper than the baseline, at least as many tasks solved); the list
+ * list. The chart's tinted side is cheaper than the baseline (higher up solved more); the list
  * carries every figure the cards did. A dot or a row puts that model in the headline. Mockup:
  * https://claude.ai/artifact/HgBm1XsqQvXai9yRYnFbjS
  */
@@ -231,16 +231,8 @@ function Chart({
     >
       {base ? (
         <>
-          <rect
-            x={L}
-            y={T}
-            width={x(base.cost) - L}
-            height={y(base.solved) - T}
-            className="fill-success/10"
-          />
-          <text x={L + 6} y={T + 13} className="fill-success text-[11px] font-medium">
-            {copy.results.goal}
-          </text>
+          {/* Everything left of the baseline costs less: a faint tint, unlabelled (the hint says it). */}
+          <rect x={L} y={T} width={x(base.cost) - L} height={B - T} className="fill-success/5" />
           <line
             x1={x(base.cost)}
             x2={x(base.cost)}
