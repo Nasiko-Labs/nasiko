@@ -52,9 +52,10 @@ pub trait McpTools: Send + Sync {
     /// be told which connector's tool it is, which leaves the call an unknown tool.
     async fn classify(&self, name: &str) -> Option<McpTool>;
 
-    /// A person approved one call of `tool`: let the gateway run that one call without asking
-    /// again. Best effort: failing leaves the gateway to ask as it would have.
-    async fn approve_once(&self, tool: &McpTool);
+    /// A person approved one call of `tool` with these `arguments` (what the card showed them): let
+    /// the gateway run that one call, with those arguments, without asking again. Best effort:
+    /// failing leaves the gateway to ask as it would have.
+    async fn approve_once(&self, tool: &McpTool, arguments: &Value);
 }
 
 /// The gateway's own read-only tools, classed without a lookup.
@@ -77,6 +78,25 @@ pub fn gateway_tool_name(request: &RequestPermissionRequest) -> Option<String> {
     )?
     .tool
     .map(str::to_owned)
+}
+
+/// The arguments the gateway will receive for the tool call `request` is for: the tool's own, which
+/// for a call through `nasiko_call_tool` are the `arguments` it wraps. An empty object when there
+/// are none.
+pub fn tool_arguments(request: &RequestPermissionRequest) -> Value {
+    let call = &request.tool_call;
+    let raw_input = call.fields.raw_input.as_ref();
+    let through_executor =
+        GatewayCall::of(call.meta.as_ref(), call.fields.title.as_deref(), raw_input)
+            .is_some_and(|call| call.via_call_tool);
+    let arguments = if through_executor {
+        call_tool_arguments(raw_input)
+    } else {
+        raw_input
+    };
+    arguments
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()))
 }
 
 /// A tool call to one of the gateway's tools, read from the three fields a permission request and

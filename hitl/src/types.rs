@@ -319,7 +319,7 @@ impl NewHitlRequest {
 
     /// `origin = mcp_tool`, `kind = tool_approval` always — a blocked `tools/call` awaiting
     /// human approval (Phase 6). No `task_id`: the paused thing is one HTTP request, not an
-    /// A2A task (§2.4). `arguments_hash` is audit/display-only, never part of the matching key.
+    /// A2A task (§2.4). `arguments_hash` is audit/display-only here: a pending ask is matched by tool identity.
     pub fn mcp_tool(
         agent_id: Uuid,
         owner_user_id: Uuid,

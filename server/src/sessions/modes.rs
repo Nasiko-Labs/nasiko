@@ -81,11 +81,18 @@ impl ModeContext {
     /// with none [`DEFAULT_PICK_CEILING`] held to the level the agent's own configuration already
     /// allows, so `auto` is off by default.
     pub fn ceiling(&self) -> SessionMode {
-        ceiling_for(
-            self.max_session_mode,
-            DEFAULT_PICK_CEILING.min(legacy_level(self.hitl_enabled)),
-        )
+        ceiling_of(self.hitl_enabled, self.max_session_mode)
     }
+}
+
+/// The highest mode a session on an agent with these settings may be picked into: `max_session_mode`,
+/// or with none [`DEFAULT_PICK_CEILING`] held to what `hitl_enabled` already allows. The one formula
+/// behind [`ModeContext::ceiling`] and the cap the MCP gateway holds a running session to.
+pub fn ceiling_of(hitl_enabled: bool, max_session_mode: Option<SessionMode>) -> SessionMode {
+    ceiling_for(
+        max_session_mode,
+        DEFAULT_PICK_CEILING.min(legacy_level(hitl_enabled)),
+    )
 }
 
 /// The highest mode a session may be picked into on an agent with no administrator cap: everything
@@ -552,6 +559,31 @@ mod tests {
         assert!(held.warnings[0].contains("at most auto_edit"));
         // A session that never picked runs in ask.
         assert_eq!(resolve(None, &own).effective, SessionMode::Ask);
+    }
+
+    /// The cap the MCP gateway holds a running session to is the same formula as the picker's.
+    #[test]
+    fn the_ceiling_from_an_agents_settings_is_the_one_the_picker_uses() {
+        for hitl in [true, false] {
+            for cap in [
+                None,
+                Some(SessionMode::Plan),
+                Some(SessionMode::Ask),
+                Some(SessionMode::AutoEdit),
+                Some(SessionMode::Auto),
+            ] {
+                assert_eq!(
+                    ceiling_of(hitl, cap),
+                    context(hitl, cap, claude()).ceiling(),
+                    "hitl {hitl}, cap {cap:?}"
+                );
+            }
+        }
+        assert_eq!(
+            ceiling_of(false, Some(SessionMode::Plan)),
+            SessionMode::Plan,
+            "a lowered cap is the ceiling"
+        );
     }
 
     #[test]

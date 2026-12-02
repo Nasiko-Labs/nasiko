@@ -1307,6 +1307,7 @@ async fn call_routed_tool(
                     access.perms.agent_id,
                     server.connector_id,
                     &original,
+                    Some(&arguments),
                     verified_flow_id,
                 )
                 .await
@@ -1433,6 +1434,7 @@ async fn call_routed_tool(
                     access.perms.agent_id,
                     cid,
                     tool_name,
+                    None,
                     verified_flow_id,
                 )
                 .await
@@ -1543,6 +1545,7 @@ async fn call_routed_tool(
                             access.perms.agent_id,
                             cid,
                             slug,
+                            None,
                             verified_flow_id,
                         )
                         .await
@@ -2070,6 +2073,10 @@ enum RetryOutcome {
 /// per-slug inside the `COMPOSIO_MULTI_EXECUTE_TOOL` batch loop, alongside its
 /// two pre-existing single-tool call sites.
 ///
+/// `arguments` are the call's own (after `nasiko_call_tool` is unwrapped), or `None` where the
+/// call site does not have them as one call's arguments: they decide which one-time grant the
+/// call may claim (see [`nasiko_hitl::repo::claim_resolved_tool_approval`]).
+///
 /// Takes `verified_flow_id`, never the raw `traceparent` — see
 /// `create_tool_approval_id`'s doc comment for why a `context_id` must never
 /// be seeded from a trace id this agent wasn't proven to participate in.
@@ -2079,6 +2086,7 @@ async fn resolve_tool_approval_retry(
     agent_id: Uuid,
     connector_id: Uuid,
     tool_name: &str,
+    arguments: Option<&Value>,
     verified_flow_id: Option<&str>,
 ) -> RetryOutcome {
     let Some(context_id) = session::resolve_context_id(state, verified_flow_id).await else {
@@ -2130,6 +2138,10 @@ async fn resolve_tool_approval_retry(
         }
     }
 
+    // A one-time grant made from a card that showed the call's arguments carries their hash and
+    // is claimed only by a call with the same ones; a call whose arguments are not known here
+    // (a Composio one) can claim only a row with none.
+    let arguments_hash = arguments.map(nasiko_hitl::canonical::arguments_hash);
     match nasiko_hitl::repo::claim_resolved_tool_approval(
         &state.db,
         user_id,
@@ -2137,6 +2149,7 @@ async fn resolve_tool_approval_retry(
         connector_id,
         tool_name,
         &context_id,
+        arguments_hash.as_deref(),
     )
     .await
     {

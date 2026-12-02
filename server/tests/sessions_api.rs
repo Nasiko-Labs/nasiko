@@ -1446,8 +1446,10 @@ async fn a_turn_retires_the_mcp_approvals_it_handed_the_gateway_and_left_unused(
             .await
             .unwrap();
     let connector_id = Uuid::new_v4();
+    let arguments_hash = nasiko_hitl::canonical::arguments_hash(&serde_json::json!({ "id": 7 }));
     let grant = |tool: &'static str| {
         let db = server.db.clone();
+        let arguments_hash = arguments_hash.clone();
         let sid = sid.clone();
         async move {
             nasiko_hitl::repo::grant_tool_approval_once(
@@ -1461,6 +1463,7 @@ async fn a_turn_retires_the_mcp_approvals_it_handed_the_gateway_and_left_unused(
                     question: serde_json::json!({}),
                 },
                 user_id,
+                &arguments_hash,
                 7,
             )
             .await
@@ -1478,6 +1481,7 @@ async fn a_turn_retires_the_mcp_approvals_it_handed_the_gateway_and_left_unused(
         connector_id,
         "delete_row",
         &sid,
+        Some(&arguments_hash),
     )
     .await
     .unwrap()
@@ -1492,6 +1496,7 @@ async fn a_turn_retires_the_mcp_approvals_it_handed_the_gateway_and_left_unused(
         connector_id,
         "drop_table",
         &sid,
+        Some(&arguments_hash),
     )
     .await
     .unwrap();

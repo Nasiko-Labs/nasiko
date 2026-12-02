@@ -4,8 +4,8 @@
 //! test creates and drops its own scratch database so tests can run
 //! concurrently without colliding.
 
-use nasiko_hitl::HitlStatus;
 use nasiko_hitl::repo::{self, NewAuthRequired, NewSessionGrant, NewToolApproval, ResolveDecision};
+use nasiko_hitl::{HitlStatus, canonical};
 use uuid::Uuid;
 
 mod common;
@@ -483,6 +483,7 @@ async fn claim_resolved_tool_approval_claims_an_approved_once_row() {
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-1",
+        None,
     )
     .await
     .expect("claim must not error")
@@ -502,10 +503,12 @@ async fn claim_resolved_tool_approval_claims_an_approved_once_row() {
 async fn a_granted_approval_is_claimed_once_by_the_gateway_and_never_resumed() {
     let db = TestDb::new("hitl_test").await;
     let connector_id = Uuid::new_v4();
+    let hash = canonical::arguments_hash(&serde_json::json!({ "id": 1 }));
     let id = repo::grant_tool_approval_once(
         &db.pool,
         db.new_tool_approval(connector_id, "delete_row", "ses-1"),
         db.owner_user_id,
+        &hash,
         7,
     )
     .await
@@ -526,6 +529,7 @@ async fn a_granted_approval_is_claimed_once_by_the_gateway_and_never_resumed() {
             connector_id,
             "delete_row",
             "ses-1",
+            Some(&hash),
         )
     };
     let claimed = claim()
@@ -538,6 +542,81 @@ async fn a_granted_approval_is_claimed_once_by_the_gateway_and_never_resumed() {
         serde_json::json!("approve")
     );
     assert!(claim().await.expect("second claim").is_none(), "used once");
+}
+
+/// What the person approved is one call with one set of arguments: a retry with other arguments,
+/// or one whose arguments the gateway cannot say, does not claim it, and the grant is still there
+/// for the call they did approve.
+#[tokio::test]
+async fn a_granted_approval_is_claimed_only_by_a_call_with_the_approved_arguments() {
+    let db = TestDb::new("hitl_test").await;
+    let connector_id = Uuid::new_v4();
+    let approved = canonical::arguments_hash(&serde_json::json!({ "id": 1, "table": "users" }));
+    repo::grant_tool_approval_once(
+        &db.pool,
+        db.new_tool_approval(connector_id, "delete_row", "ses-1"),
+        db.owner_user_id,
+        &approved,
+        7,
+    )
+    .await
+    .expect("grant");
+    let db = &db;
+    let claim = |hash: Option<String>| async move {
+        repo::claim_resolved_tool_approval(
+            &db.pool,
+            db.owner_user_id,
+            db.agent_id,
+            connector_id,
+            "delete_row",
+            "ses-1",
+            hash.as_deref(),
+        )
+        .await
+    };
+
+    let other = canonical::arguments_hash(&serde_json::json!({ "id": 2, "table": "users" }));
+    assert!(
+        claim(Some(other)).await.unwrap().is_none(),
+        "other arguments"
+    );
+    assert!(claim(None).await.unwrap().is_none(), "arguments not known");
+    // Key order and whitespace are not arguments.
+    let reordered = canonical::arguments_hash(&serde_json::json!({ "table": "users", "id": 1 }));
+    assert!(
+        claim(Some(reordered)).await.unwrap().is_some(),
+        "the approved call, whatever its key order"
+    );
+}
+
+/// A row that carries no hash (a person's answer to the gateway's own ask, or one from before
+/// the hash) keeps matching by tool identity, whatever arguments the retry has.
+#[tokio::test]
+async fn an_approval_without_a_hash_is_claimed_by_tool_identity() {
+    let db = TestDb::new("hitl_test").await;
+    let connector_id = Uuid::new_v4();
+    db.resolved_tool_approval(
+        connector_id,
+        "delete_row",
+        "ses-1",
+        ResolveDecision::Approve,
+        Some("once"),
+    )
+    .await;
+
+    let hash = canonical::arguments_hash(&serde_json::json!({ "id": 9 }));
+    let claimed = repo::claim_resolved_tool_approval(
+        &db.pool,
+        db.owner_user_id,
+        db.agent_id,
+        connector_id,
+        "delete_row",
+        "ses-1",
+        Some(&hash),
+    )
+    .await
+    .unwrap();
+    assert!(claimed.is_some());
 }
 
 #[tokio::test]
@@ -560,6 +639,7 @@ async fn claim_resolved_tool_approval_is_single_use() {
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-1",
+        None,
     )
     .await
     .expect("first claim must not error");
@@ -572,6 +652,7 @@ async fn claim_resolved_tool_approval_is_single_use() {
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-1",
+        None,
     )
     .await
     .expect("second claim must not error");
@@ -601,6 +682,7 @@ async fn claim_resolved_tool_approval_claims_a_rejected_row() {
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-1",
+        None,
     )
     .await
     .expect("claim must not error")
@@ -632,6 +714,7 @@ async fn claim_resolved_tool_approval_never_claims_a_session_scoped_row() {
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-1",
+        None,
     )
     .await
     .expect("claim must not error");
@@ -661,6 +744,7 @@ async fn claim_resolved_tool_approval_ignores_a_still_pending_row() {
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-1",
+        None,
     )
     .await
     .expect("claim must not error");
@@ -692,6 +776,7 @@ async fn concurrent_claims_of_the_same_approval_exactly_one_wins() {
             connector_id,
             "GITHUB_DELETE_REPO",
             "ctx-1",
+            None,
         ),
         repo::claim_resolved_tool_approval(
             &db.pool,
@@ -700,6 +785,7 @@ async fn concurrent_claims_of_the_same_approval_exactly_one_wins() {
             connector_id,
             "GITHUB_DELETE_REPO",
             "ctx-1",
+            None,
         ),
     );
 
@@ -887,6 +973,7 @@ async fn claim_resolved_tool_approval_never_claims_a_different_users_approval() 
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-shared",
+        None,
     )
     .await
     .expect("claim must not error");
@@ -904,6 +991,7 @@ async fn claim_resolved_tool_approval_never_claims_a_different_users_approval() 
         connector_id,
         "GITHUB_DELETE_REPO",
         "ctx-shared",
+        None,
     )
     .await
     .expect("claim must not error");

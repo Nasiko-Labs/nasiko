@@ -29,7 +29,7 @@ use super::modes::{self, ModeContext, ModeError, ViewInputs};
 use super::own_agent;
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
 use crate::auth::Claims;
-use crate::coding::proxy::{AgentTarget, load_agent_target};
+use crate::coding::proxy::{AgentTarget, load_agent_target, stored_ceiling};
 use crate::state::AppState;
 use nasiko_types::session_mode::SessionMode;
 
@@ -485,21 +485,22 @@ async fn harness_target(
 
 /// The mode a harness session's MCP calls are held to (TECH-2026-019 §6): the mode the session's
 /// turn runs in, as the turn recorded it after taking its lease, so the agent's MCP calls and its
-/// own tools are held to the same mode and a pick reaches both at the next turn (§10). A session no
-/// turn has recorded a mode for yet is held to what its pick (or, with none, `ask`)
-/// resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
+/// own tools are held to the same mode and a pick reaches both at the next turn (§10). Held to the
+/// agent's ceiling as it is now as well: an administrator who lowers the cap takes effect on a
+/// turn already running, not at its next one. A session no turn has recorded a mode for yet is held
+/// to what its pick (or, with none, `ask`) resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
 /// modes: a harness session is always held to one.
 ///
 /// An error, so the gateway refuses rather than run unheld, whenever a harness session's mode
 /// cannot be worked out: the store cannot be read, the token's agent does not exist or was
 /// deleted, its session is gone, the recorded mode is not one Nasiko knows, or (with nothing
 /// recorded) its harness is gone.
-pub(crate) async fn enforced_mode(
+pub async fn enforced_mode(
     state: &AppState,
     session_id: &str,
     agent_id: Uuid,
 ) -> Result<Option<SessionMode>, String> {
-    match agent_kind(&state.db, agent_id)
+    let ceiling = match agent_kind(&state.db, agent_id)
         .await
         .map_err(|e| e.to_string())?
     {
@@ -510,8 +511,8 @@ pub(crate) async fn enforced_mode(
         Some(AgentKind { deleted: true, .. }) => {
             return Err("the session's harness agent was deleted".to_owned());
         }
-        Some(_) => {}
-    }
+        Some(agent) => agent.ceiling,
+    };
     let store = SessionStore::new(state.db.clone());
     match store
         .turn_mode(session_id)
@@ -520,8 +521,8 @@ pub(crate) async fn enforced_mode(
         .ok_or("the harness session no longer exists")?
     {
         RecordedTurnMode::Held(mode) => mode
-            .parse()
-            .map(Some)
+            .parse::<SessionMode>()
+            .map(|held| Some(held.min(ceiling)))
             .map_err(|_| format!("the session's turn mode {mode:?} is unknown")),
         RecordedTurnMode::NotYet => picked_mode(state, &store, session_id).await.map(Some),
     }
@@ -549,18 +550,28 @@ async fn picked_mode(
 struct AgentKind {
     harness: bool,
     deleted: bool,
+    /// What the agent's settings allow a session now (`modes::ceiling_of`).
+    ceiling: SessionMode,
 }
 
 /// Whether `agent_id` is a harness agent and whether it was deleted: a deleted harness agent's
 /// token must be refused, not taken for an agent with no modes. `None` when there is no such agent.
 async fn agent_kind(db: &sqlx::PgPool, agent_id: Uuid) -> sqlx::Result<Option<AgentKind>> {
-    let row: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT workload_kind = 'harness', deleted_at IS NOT NULL FROM agents WHERE id = $1",
+    let row: Option<(bool, bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT workload_kind = 'harness', deleted_at IS NOT NULL, hitl_enabled, max_session_mode \
+         FROM agents WHERE id = $1",
     )
     .bind(agent_id)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(|(harness, deleted)| AgentKind { harness, deleted }))
+    Ok(
+        row.map(|(harness, deleted, hitl_enabled, max_mode)| AgentKind {
+            harness,
+            deleted,
+            // An unreadable cap reads as the strictest mode, never as no cap.
+            ceiling: modes::ceiling_of(hitl_enabled, stored_ceiling(max_mode.as_deref(), agent_id)),
+        }),
+    )
 }
 
 /// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko

@@ -359,7 +359,7 @@ pub async fn load_agent_target(
 
 /// The cap stored on an agent. The column's CHECK constraint makes an unparseable value
 /// impossible, but if one ever appears the safe reading is the strictest mode, never "no cap".
-fn stored_ceiling(stored: Option<&str>, agent_id: Uuid) -> Option<SessionMode> {
+pub(crate) fn stored_ceiling(stored: Option<&str>, agent_id: Uuid) -> Option<SessionMode> {
     let stored = stored?;
     Some(stored.parse().unwrap_or_else(|_| {
         tracing::error!(%agent_id, stored, "unreadable max_session_mode; treating it as plan");

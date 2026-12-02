@@ -144,7 +144,7 @@ async fn git_diff(
 
 async fn diff(mount: &Path, paths: &[String]) -> DiffState {
     let in_repo = git(mount, &["rev-parse", "--is-inside-work-tree"]).await;
-    if !in_repo.is_some_and(|out| out.code == Some(0)) {
+    if in_repo.is_none_or(|out| out.code != Some(0)) {
         return DiffState::NoRepo;
     }
     let has_head = git(mount, &["rev-parse", "--verify", "--quiet", "HEAD"])

@@ -330,6 +330,66 @@ async fn the_gateway_holds_a_session_to_the_mode_its_turn_recorded() {
     server.cleanup().await;
 }
 
+/// An administrator who lowers an agent's cap holds the MCP calls of a turn already running to it,
+/// not only the next turn's: the gateway holds a session to the lower of the mode its turn
+/// recorded and what the agent allows now, and lets it back up when the cap is raised or cleared.
+#[tokio::test]
+#[serial]
+async fn a_lowered_agent_cap_holds_a_running_sessions_gateway_calls_to_it() {
+    use nasiko_server::sessions::routes::enforced_mode;
+
+    let (server, admin, agent) = harness_world().await;
+    nasiko_server::sessions::SessionStore::new(server.db.clone())
+        .find_or_create_for_harness(agent, admin, "ses-capped")
+        .await
+        .unwrap();
+    let set = |column: &'static str, value: Option<&'static str>| {
+        let db = server.db.clone();
+        async move {
+            let sql = match column {
+                "turn_mode" => "UPDATE chat_sessions SET turn_mode = $2 WHERE session_id = $1",
+                _ => "UPDATE agents SET max_session_mode = $2 WHERE id::text = $1",
+            };
+            let key = if column == "turn_mode" {
+                "ses-capped".to_owned()
+            } else {
+                agent.to_string()
+            };
+            sqlx::query(sql)
+                .bind(key)
+                .bind(value)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+    let enforced = || async { enforced_mode(&server.state, "ses-capped", agent).await };
+
+    // An administrator allowed `auto`, and the turn recorded it.
+    set("max_session_mode", Some("auto")).await;
+    set("turn_mode", Some("auto")).await;
+    assert_eq!(enforced().await, Ok(Some(SessionMode::Auto)));
+
+    // The cap is lowered mid-turn: the recorded `auto` no longer stands.
+    set("max_session_mode", Some("plan")).await;
+    assert_eq!(enforced().await, Ok(Some(SessionMode::Plan)));
+    set("max_session_mode", Some("ask")).await;
+    assert_eq!(enforced().await, Ok(Some(SessionMode::Ask)));
+
+    // A recorded mode below the cap stays as it is: the cap only ever lowers.
+    set("turn_mode", Some("plan")).await;
+    assert_eq!(enforced().await, Ok(Some(SessionMode::Plan)));
+
+    // Raised again, the recorded mode is back in force; with no cap an unset agent still holds
+    // `auto` off (the default ceiling is `auto_edit`).
+    set("turn_mode", Some("auto")).await;
+    set("max_session_mode", Some("auto")).await;
+    assert_eq!(enforced().await, Ok(Some(SessionMode::Auto)));
+    set("max_session_mode", None).await;
+    assert_eq!(enforced().await, Ok(Some(SessionMode::AutoEdit)));
+    server.cleanup().await;
+}
+
 /// The name the gateway lists `tool` of connector `cid` under.
 fn gateway_name(cid: Uuid, tool: &str) -> String {
     format!("{}__{tool}", &cid.simple().to_string()[..16])

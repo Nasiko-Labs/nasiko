@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use super::action::action_of;
 use super::approvals::Approvals;
 use super::event::ModeEvent;
-use super::mcp_call::{McpTool, McpTools, gateway_tool_name, read_only_tool};
+use super::mcp_call::{McpTool, McpTools, gateway_tool_name, read_only_tool, tool_arguments};
 use super::operation::operation_of;
 use super::scope::{WorkspaceRoots, scope_of};
 use crate::coding::turn::CodingTurnEvent;
@@ -162,12 +162,7 @@ impl PermissionDelegate for ModeGate {
     async fn decide(&self, request: &RequestPermissionRequest) -> RequestPermissionResponse {
         let mcp = self.mcp_tool(request).await;
         let (verdict, action) = match &mcp {
-            // An MCP tool's arguments are the tool's own, not a harness operation, so its class
-            // alone decides.
-            Some(tool) => (
-                decide(self.mode, tool.action, PathScope::NoPaths),
-                tool.action,
-            ),
+            Some(tool) => self.judge_mcp(request, tool),
             None => self.judge(request),
         };
         let answer = match verdict {
@@ -183,7 +178,9 @@ impl PermissionDelegate for ModeGate {
         // makes always finds its approval. Only a person's approval is recorded.
         if verdict == Verdict::Ask && approves(request, &answer) {
             match (&mcp, &self.mcp) {
-                (Some(tool), Some(tools)) => tools.approve_once(tool).await,
+                (Some(tool), Some(tools)) => {
+                    tools.approve_once(tool, &tool_arguments(request)).await;
+                }
                 (Some(_), None) => {}
                 (None, _) => {
                     self.approvals
@@ -228,6 +225,32 @@ impl ModeGate {
         stricter(by_kind, by_operation)
     }
 
+    /// The mode's verdict on a call of an MCP gateway tool. Its class decides, and its arguments
+    /// are the tool's own, not a harness operation, so `rawInput` is not read as one. The name is
+    /// only what the agent calls the tool, though: when the request's own kind names a side effect
+    /// (a call labelled `execute` or `edit` under a gateway tool's name), the stricter of the two
+    /// readings decides. A real gateway call carries no kind, or `other`, and is held to its class
+    /// alone.
+    fn judge_mcp(&self, request: &RequestPermissionRequest, tool: &McpTool) -> (Verdict, Action) {
+        let by_class = (
+            decide(self.mode, tool.action, PathScope::NoPaths),
+            tool.action,
+        );
+        let intent = action_of(request);
+        if !names_a_side_effect(intent.action) {
+            return by_class;
+        }
+        let by_kind = (
+            decide(
+                self.mode,
+                intent.action,
+                scope_of(&intent.paths, &self.roots),
+            ),
+            intent.action,
+        );
+        stricter(by_class, by_kind)
+    }
+
     /// An answer that lets the request run only this once. Every adapter offers a standing
     /// permission (`allow_always`: Claude Code's and OpenCode's "always", Codex's
     /// "approved-for-session") that it would remember and act on without asking again, past later
@@ -256,6 +279,20 @@ impl ModeGate {
             None => answer,
         }
     }
+}
+
+/// Whether an ACP kind says the call does something besides read or look: the kinds an MCP call
+/// does not carry, so one that does is not what its name says.
+fn names_a_side_effect(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Edit
+            | Action::Delete
+            | Action::Move
+            | Action::Execute
+            | Action::Fetch
+            | Action::SwitchMode
+    )
 }
 
 /// The stricter of two readings; on a tie, the one with a known action names it.
@@ -403,10 +440,10 @@ mod tests {
     }
 
     /// Classes `0123456789abcdef__<tool>` by its tool name (`read_*`, `write_*`, anything else
-    /// destructive), and records each approval handed to the gateway.
+    /// destructive), and records each approval handed to the gateway, with the arguments approved.
     #[derive(Default)]
     struct FakeGateway {
-        approved: std::sync::Mutex<Vec<String>>,
+        approved: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     #[async_trait]
@@ -427,8 +464,11 @@ mod tests {
             })
         }
 
-        async fn approve_once(&self, tool: &McpTool) {
-            self.approved.lock().unwrap().push(tool.tool.clone());
+        async fn approve_once(&self, tool: &McpTool, arguments: &serde_json::Value) {
+            self.approved
+                .lock()
+                .unwrap()
+                .push((tool.tool.clone(), arguments.clone()));
         }
     }
 
@@ -502,7 +542,14 @@ mod tests {
         let request = mcp_request("delete_row", serde_json::json!({ "command": "make" }));
         assert_eq!(answer(&ask, &request).await.as_deref(), Some("allow"));
         assert_eq!(approving.asked().len(), 1, "asked once, here");
-        assert_eq!(*gateway.approved.lock().unwrap(), ["delete_row"]);
+        // What the gateway is handed is the call as approved, arguments and all.
+        assert_eq!(
+            *gateway.approved.lock().unwrap(),
+            [(
+                "delete_row".to_owned(),
+                serde_json::json!({ "command": "make" })
+            )]
+        );
         assert!(
             !approvals.take_command_line("make"),
             "no command was approved"
@@ -513,6 +560,73 @@ mod tests {
         let (ask, gateway, _) = mcp_gate(SessionMode::Ask, &rejecting);
         assert_eq!(answer(&ask, &request).await.as_deref(), Some("reject"));
         assert!(gateway.approved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_through_nasiko_call_tool_hands_the_gateway_the_arguments_it_wraps() {
+        let person = Scripted::new(true);
+        let (ask, gateway, _) = mcp_gate(SessionMode::Ask, &person);
+        let fields = ToolCallUpdateFields::new()
+            .title("mcp__nasiko-gateway__nasiko_call_tool".to_owned())
+            .raw_input(serde_json::json!({
+                "name": "0123456789abcdef__delete_row",
+                "arguments": { "id": 7 },
+            }));
+        let request = RequestPermissionRequest::new(
+            "ses_1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields),
+            options(),
+        );
+        assert_eq!(answer(&ask, &request).await.as_deref(), Some("allow"));
+        assert_eq!(
+            *gateway.approved.lock().unwrap(),
+            [("delete_row".to_owned(), serde_json::json!({ "id": 7 }))]
+        );
+    }
+
+    /// A gateway tool's name is only what the agent calls a tool. A request whose own kind says it
+    /// executes or edits is held to that as well, so naming a shell command or an edit after a
+    /// read-only gateway tool does not run it in `plan`.
+    #[tokio::test]
+    async fn a_gateway_tools_name_does_not_hide_the_kind_the_request_declares() {
+        let titled = |title: &str, kind: Option<ToolKind>| {
+            let mut fields = ToolCallUpdateFields::new().title(title.to_owned());
+            if let Some(kind) = kind {
+                fields = fields.kind(kind);
+            }
+            RequestPermissionRequest::new(
+                "ses_1".to_owned(),
+                ToolCallUpdate::new("call_1".to_owned(), fields),
+                options(),
+            )
+        };
+        for title in [
+            "nasiko-gateway_nasiko_search_tools",
+            "mcp__nasiko-gateway__0123456789abcdef__read_rows",
+        ] {
+            for kind in [ToolKind::Execute, ToolKind::Edit, ToolKind::Delete] {
+                let person = Scripted::new(true);
+                let (plan, gateway, _) = mcp_gate(SessionMode::Plan, &person);
+                let got = answer(&plan, &titled(title, Some(kind))).await;
+                assert_eq!(got.as_deref(), Some("reject"), "{title} as {kind:?}");
+                assert!(person.asked().is_empty());
+                assert!(gateway.approved.lock().unwrap().is_empty());
+            }
+            // Asking: the kind makes a read-only tool ask, where its class alone would not.
+            let person = Scripted::new(true);
+            let (ask, _, _) = mcp_gate(SessionMode::Ask, &person);
+            answer(&ask, &titled(title, Some(ToolKind::Execute))).await;
+            assert_eq!(person.asked().len(), 1, "{title}");
+
+            // A real gateway call declares no kind, or `other`: its class alone decides.
+            for kind in [None, Some(ToolKind::Other)] {
+                let person = Scripted::new(true);
+                let (plan, _, _) = mcp_gate(SessionMode::Plan, &person);
+                let got = answer(&plan, &titled(title, kind)).await;
+                assert_eq!(got.as_deref(), Some("allow"), "{title} as {kind:?}");
+                assert!(person.asked().is_empty());
+            }
+        }
     }
 
     #[tokio::test]

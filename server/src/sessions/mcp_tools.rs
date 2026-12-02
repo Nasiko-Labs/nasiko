@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use nasiko_mcp_gateway::tool_class::load_limits;
 use nasiko_types::session_mode::{Action, SessionMode};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -52,7 +52,7 @@ impl McpTools for GatewayMcpTools {
         })
     }
 
-    async fn approve_once(&self, tool: &McpTool) {
+    async fn approve_once(&self, tool: &McpTool, arguments: &Value) {
         let Some(connector_id) = tool.connector_id else {
             return;
         };
@@ -69,10 +69,13 @@ impl McpTools for GatewayMcpTools {
                 "message": format!("Tool '{}' was approved in the agent's permission request.", tool.tool),
             }),
         };
+        // The grant is for the arguments the person saw, not for the tool in general.
+        let arguments_hash = nasiko_hitl::canonical::arguments_hash(arguments);
         match nasiko_hitl::repo::grant_tool_approval_once(
             &self.db,
             request,
             self.user_id,
+            &arguments_hash,
             self.ttl_days,
         )
         .await
