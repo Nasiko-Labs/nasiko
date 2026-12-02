@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 // ─── Infra endpoints — overridable via env for CI ────────────────────────────
 
-fn pg_admin_url() -> String {
+pub fn pg_admin_url() -> String {
     std::env::var("TEST_PG_URL")
         .unwrap_or_else(|_| "postgres://nasiko:nasiko@localhost:5432/nasiko_dev".into())
 }
@@ -586,7 +586,7 @@ pub struct TestServer {
 /// DSM segments per connection for parallel workers, and a per-test admin pool
 /// of default size (10) quickly exhausts the system's shared-memory budget
 /// when many test DBs are created in sequence.
-fn minimal_pool_opts() -> PgPoolOptions {
+pub fn minimal_pool_opts() -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(1)
         .min_connections(0)
@@ -1084,6 +1084,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
             ..Default::default()
         },
         evals: Default::default(),
+        embedding_fallback: Default::default(),
         tempo_url: "http://localhost:3200".into(),
         loki_url: "http://localhost:3100".into(),
         observability_enabled: false,
@@ -1100,7 +1101,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         device_pairing_ttl_secs: 300,
         device_pairing_max_session_age_secs: 600,
         device_signature_skew_secs: 300,
-        push_content: nasiko_config::PushContent::Full,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,

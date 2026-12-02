@@ -1,0 +1,367 @@
+//! Every write/read case of the embedding fallback through MCP tool search, on a real database
+//! (needs infra up: `just infra`; override the admin connection with `TEST_PG_URL`).
+//!
+//! Tools are indexed (and their vectors stored in `mcp_tool_embeddings`) with the provider up or
+//! down, a fresh index then rebuilds from the database as a server start does, and a query is
+//! searched with the provider up or down:
+//!
+//! | case | stored by | query by |
+//! |---|---|---|
+//! | O→O, G→G | provider | provider |
+//! | O→A, G→A | provider | local |
+//! | A→O, A→G | local (lifted) | provider |
+//! | A→A | local (lifted) | local |
+//!
+//! As in the agent-store cases (`llm_router::fallback_cases_tests`), the local model is perfectly
+//! aligned with the provider, so every case must find the right tool; what's tested is the store:
+//! the identity each row is stored under, that a restart reloads rows without a provider call, and
+//! that every query lands in the one index's space. Queries use a synonym no tool text contains,
+//! so keyword search (BM25) can't find the tool and only the vector path can.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nasiko_config::EmbeddingFallbackConfig;
+use nasiko_embedder::testing::{TINY_DIM, TINY_STORED_DIM, TinyAssets, sample_rotation};
+use nasiko_embedder::{EmbedRole, EmbeddingAssets, LocalModel, LocalModelError};
+use nasiko_mcp_gateway::permissions::{EffectiveAccess, PermissionContext};
+use nasiko_mcp_gateway::search::{SemanticSearchIndex, ToolSearchIndex};
+use nasiko_orchestrator::llm_backend::{LlmBackend, LlmCallContext, LlmError, SharedLlmBackend};
+use nasiko_server::llm_router::fallback_backend::{
+    EmbeddingFallback, EmbeddingFallbackSlot, FallbackBackend,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+mod common;
+
+const OPENAI: &str = "openai/text-embedding-3-small";
+const GEMINI: &str = "gemini/gemini-embedding-001";
+const MODEL: &str = "embedding-model";
+/// Each topic: the word in its tool's text, and the synonym a query uses instead.
+const TOPICS: [(&str, &str); 3] = [
+    ("weather", "rain"),
+    ("github", "repository"),
+    ("books", "novel"),
+];
+
+fn topic(text: &str) -> usize {
+    TOPICS
+        .iter()
+        .position(|(word, synonym)| text.contains(word) || text.contains(synonym))
+        .unwrap_or_else(|| panic!("no topic in {text:?}"))
+}
+
+fn provider_vector(topic: usize) -> Vec<f32> {
+    (0..TINY_STORED_DIM)
+        .map(|j| {
+            if j % TOPICS.len() == topic {
+                1.0
+            } else {
+                ((j + topic) % 5) as f32 * 0.1
+            }
+        })
+        .collect()
+}
+
+fn assets_for(identity: &str) -> EmbeddingAssets {
+    let mut assets = TinyAssets::new();
+    assets.entry("P_openai.bin")["source_identity"] = identity.into();
+    assets.load().expect("tiny assets")
+}
+
+/// A provider that can be switched down, counting its embedding calls.
+struct Provider {
+    identity: String,
+    down: AtomicBool,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl LlmBackend for Provider {
+    async fn chat(
+        &self,
+        _call: &LlmCallContext,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, LlmError> {
+        Err(LlmError::failed(None, "no chat in this fake"))
+    }
+
+    async fn embed(
+        &self,
+        _call: &LlmCallContext,
+        _model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err("provider is down".into());
+        }
+        Ok(texts.iter().map(|t| provider_vector(topic(t))).collect())
+    }
+
+    fn embedding_identity(&self, _model: &str) -> String {
+        self.identity.clone()
+    }
+
+    fn provider(&self) -> String {
+        "fake".into()
+    }
+}
+
+/// A local model whose vector, rotated, is exactly the provider's shrunk vector: `Rᵀ · shrink(p)`.
+struct AlignedLocalModel {
+    assets: EmbeddingAssets,
+    identity: String,
+}
+
+impl LocalModel for AlignedLocalModel {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> Result<Vec<Vec<f32>>, LocalModelError> {
+        let space = self.assets.space_storing(&self.identity).expect("space");
+        let rotation = sample_rotation();
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let shrunk = space.shrink(&provider_vector(topic(text))).expect("width");
+                (0..TINY_DIM)
+                    .map(|j| {
+                        (0..TINY_DIM)
+                            .map(|i| rotation[i * TINY_DIM + j] * shrunk[i])
+                            .sum()
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+}
+
+/// A scratch database with one connector and its three tools, and the fallback in front of the
+/// fake provider.
+struct World {
+    db: PgPool,
+    admin: PgPool,
+    db_name: String,
+    connector_id: Uuid,
+    provider: Arc<Provider>,
+    backend: SharedLlmBackend,
+}
+
+impl World {
+    async fn new(identity: &str) -> Self {
+        let admin = common::minimal_pool_opts()
+            .connect(&common::pg_admin_url())
+            .await
+            .expect(
+                "connect to postgres — is the DB available? (`just infra`, or set TEST_PG_URL)",
+            );
+        let name = format!("nasiko_test_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(&admin)
+            .await
+            .expect("create test database");
+        let admin_url = common::pg_admin_url();
+        let base = admin_url.rsplitn(2, '/').last().unwrap_or(&admin_url);
+        let db = common::minimal_pool_opts()
+            .connect(&format!("{base}/{name}"))
+            .await
+            .expect("connect to test database");
+        nasiko_server::state::AppState::run_migrations(&db).await;
+
+        let connector_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO mcp_connectors (provider_type, name, url) \
+             VALUES ('mcp_server', $1, 'http://127.0.0.1:1/mcp') RETURNING id",
+        )
+        .bind(format!("fallback-{}", Uuid::new_v4().simple()))
+        .fetch_one(&db)
+        .await
+        .expect("seed connector");
+        for (word, _) in TOPICS {
+            sqlx::query(
+                "INSERT INTO mcp_connector_tools (connector_id, tool_name, description) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(connector_id)
+            .bind(format!("{word}_tool"))
+            .bind(format!("everything about {word}"))
+            .execute(&db)
+            .await
+            .expect("seed tool");
+        }
+
+        let provider = Arc::new(Provider {
+            identity: identity.to_owned(),
+            down: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        let slot = Arc::new(EmbeddingFallbackSlot::default());
+        slot.install(EmbeddingFallback::new(
+            assets_for(identity),
+            Arc::new(AlignedLocalModel {
+                assets: assets_for(identity),
+                identity: identity.to_owned(),
+            }),
+            &EmbeddingFallbackConfig {
+                enabled: true,
+                provider_timeout: Duration::from_secs(5),
+                // No window, so switching the provider back up takes effect at once.
+                breaker_open: Duration::ZERO,
+            },
+        ));
+        let backend: SharedLlmBackend = Arc::new(FallbackBackend::new(
+            Arc::clone(&provider) as SharedLlmBackend,
+            slot,
+        ));
+        Self {
+            db,
+            admin,
+            db_name: name,
+            connector_id,
+            provider,
+            backend,
+        }
+    }
+
+    /// Drops the scratch database, as the server tests' `TestServer::cleanup` does.
+    async fn cleanup(self) {
+        self.db.close().await;
+        sqlx::query(&format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}'",
+            self.db_name
+        ))
+        .execute(&self.admin)
+        .await
+        .ok();
+        sqlx::query(&format!("DROP DATABASE IF EXISTS \"{}\"", self.db_name))
+            .execute(&self.admin)
+            .await
+            .ok();
+        self.admin.close().await;
+    }
+
+    fn set_down(&self, down: bool) {
+        self.provider.down.store(down, Ordering::SeqCst);
+    }
+
+    /// A fresh index (as a server start builds it) over what the database holds.
+    async fn rebuilt_index(&self) -> SemanticSearchIndex {
+        // Nothing listens on port 1: the query cache misses without leaving the machine.
+        let redis = nasiko_redis::SharedRedis::new(
+            redis::Client::open("redis://127.0.0.1:1").expect("redis url"),
+        );
+        let index = SemanticSearchIndex::new(redis, Arc::clone(&self.backend), MODEL.into());
+        index.rebuild(&self.db).await.expect("rebuild");
+        index
+    }
+
+    async fn stored_identities(&self) -> HashSet<String> {
+        sqlx::query_scalar("SELECT model FROM mcp_tool_embeddings")
+            .fetch_all(&self.db)
+            .await
+            .expect("read stored identities")
+            .into_iter()
+            .collect()
+    }
+
+    async fn top_tool(&self, index: &SemanticSearchIndex, query: &str) -> String {
+        let perms = PermissionContext {
+            agent_id: Uuid::nil(),
+            enabled_connectors: HashSet::from([self.connector_id]),
+            rules: vec![],
+            hash: "h".into(),
+        };
+        let found = index
+            .search_tools(
+                query,
+                &[self.connector_id],
+                &EffectiveAccess::unrestricted(&perms),
+                1,
+            )
+            .await;
+        found
+            .first()
+            .unwrap_or_else(|| panic!("no tool found for {query:?}"))
+            .tool_name
+            .clone()
+    }
+}
+
+async fn case(identity: &str, stored_down: bool, searched_down: bool) {
+    let world = World::new(identity).await;
+
+    world.set_down(stored_down);
+    world.rebuilt_index().await;
+    let lifted = world.backend.stored_identities(MODEL)[1].clone();
+    let expected = if stored_down {
+        lifted
+    } else {
+        identity.to_owned()
+    };
+    assert_eq!(
+        world.stored_identities().await,
+        HashSet::from([expected]),
+        "rows stored under the right identity"
+    );
+
+    world.set_down(searched_down);
+    let calls_before = world.provider.calls.load(Ordering::SeqCst);
+    let index = world.rebuilt_index().await;
+    assert_eq!(
+        world.provider.calls.load(Ordering::SeqCst),
+        calls_before,
+        "a restart reloads stored vectors without re-embedding them"
+    );
+    for (word, synonym) in TOPICS {
+        let found = world
+            .top_tool(&index, &format!("anything on {synonym}?"))
+            .await;
+        assert_eq!(
+            found,
+            format!("{word}_tool"),
+            "{identity}: stored down {stored_down}, searched down {searched_down}"
+        );
+    }
+    world.cleanup().await;
+}
+
+#[tokio::test]
+async fn o_to_o_stored_and_searched_with_the_provider() {
+    case(OPENAI, false, false).await;
+}
+
+#[tokio::test]
+async fn g_to_g_stored_and_searched_with_the_provider() {
+    case(GEMINI, false, false).await;
+}
+
+#[tokio::test]
+async fn o_to_a_stored_with_the_provider_searched_during_an_outage() {
+    case(OPENAI, false, true).await;
+}
+
+#[tokio::test]
+async fn g_to_a_stored_with_the_provider_searched_during_an_outage() {
+    case(GEMINI, false, true).await;
+}
+
+#[tokio::test]
+async fn a_to_o_stored_during_an_outage_searched_with_the_provider() {
+    case(OPENAI, true, false).await;
+}
+
+#[tokio::test]
+async fn a_to_g_stored_during_an_outage_searched_with_the_provider() {
+    case(GEMINI, true, false).await;
+}
+
+#[tokio::test]
+async fn a_to_a_stored_and_searched_during_an_outage_openai_workspace() {
+    case(OPENAI, true, true).await;
+}
+
+#[tokio::test]
+async fn a_to_a_stored_and_searched_during_an_outage_gemini_workspace() {
+    case(GEMINI, true, true).await;
+}
