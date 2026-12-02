@@ -9,27 +9,31 @@
      fills    `bg-nds-<role>`       from `--nds-bg-<role>`       bg-nds-group, bg-nds-secondary-brand, bg-nds-success
      text     `text-nds-<role>`     from `--nds-fg-<role>`       text-nds-primary (body text), text-nds-secondary, text-nds-error
      borders  `border-nds-<role>`   from `--nds-border-<role>`   border-nds-primary, border-nds-secondary, border-nds-error
-   (`text-nds-primary` is the design system's body text, slate, never the app's accent `--primary`.) Plus
+   (`text-nds-primary` is the design system's body text, never the app's accent `--primary`.) Plus
    `outline-nds-focus` (the focus ring), `font-nds-display|body|mono`, the type sizes `text-nds-title-primary` …
    `text-nds-caption` (size and line height together), `tracking-nds-*`, `rounded-nds-4` … `rounded-nds-40`,
    `shadow-nds-card` / `shadow-nds-menu` and `ease-nds-standard`. The spacing scale (s2 … s80) is Tailwind's own 4 px
    scale (`p-3` = s12, `gap-4` = s16), so it needs no utilities of its own; `--nds-s-*` names it for CSS.
 
-   Dark mode follows the app's `.dark` class on <html>; the app's `data-theme` (Carbon, Teal, …) is a palette switch
-   and changes nothing here. The design system calls its dark theme an assumed inversion; values are its own.
+   Neutrals are the app's (user decision 2026-12-02): the design system's slate ramp drew navy surfaces in dark mode,
+   unlike every other page, so its neutral roles name the app's tokens (`--card`, `--muted`, `--accent`, `--border`,
+   `--foreground`, `--muted-foreground`, `--primary`) and follow its `.dark` class and `data-theme` like the rest of the
+   app. The design system keeps its type, yellow brand, feedback colours, radii, spacing, shadows and motion; its dark
+   brand and feedback shades follow the app's `.dark` class on <html>. The raw ramps keep its own values.
 
    Size. The light values are `@theme` variables, which Tailwind emits only once a utility or a stylesheet's `var()`
    uses them (the dark block below always ships, and keeps what it names), so the ramps and scales nothing draws with
    cost the app's stylesheet nothing. Reach a token through a utility (`p-(--nds-s-12)`) or CSS, never only from an
    inline `style`, which Tailwind can't see.
 
-   Lab edits (WCAG AA, which the app holds every page to; the raw `--nds-fg-*` keep the design system's values):
+   Lab edits (WCAG AA, which the app holds every page to; the brand and feedback `--nds-fg-*` keep the design system's
+   values):
    - text on the design system's surfaces and feedback fills uses one step darker in light mode and one lighter in dark
      where its own shade misses 4.5:1: brand and link text yellow-700 (yellow-600 is 3:1 on white), feedback text the
      700 shades on their 100 fills (the 600s are 3-4:1), the 300 shades on the 900 fills in dark;
    - the focus ring is yellow-700 in light mode (the design system's yellow-600 is under the 3:1 a focus indicator needs);
-   - the primary button's hover is our own in dark mode (the design system's constant slate-900 would hide its text);
-   - the neutral chip's fill is the design system's literal (slate-200 at 70 %) in light mode and slate-700 in dark.
+   - the primary button, the neutral chip, hairlines and body text are the app's (above), so their contrast is the
+     app's own, tested per theme and mode in contrast.test.ts.
 
    Fonts: Chivo Mono (display, titles, code) and Inter (body), self-hosted, Latin subset only, as the app's own fonts
    are. Declared, never preloaded: a browser fetches a face only when text set in it renders, so a page without the
@@ -230,16 +234,18 @@
   --nds-ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-/* Semantic roles, light (the design system's default; `:root`, as Tailwind emits `@theme`). */
+/* Semantic roles, light (`:root`, as Tailwind emits `@theme`). The neutral roles (fills, hairlines, body and secondary
+   text, the primary button, the chip, the scrim) name the app's own tokens, so the design system's components sit on
+   the same greys as every other page in each theme and mode; brand, feedback and focus are the design system's. */
 @theme {
-  --nds-bg-base: var(--nds-white);
-  --nds-bg-group: var(--nds-neutral-50);
-  --nds-bg-surface: var(--nds-neutral-100);
-  --nds-bg-surface-hover: var(--nds-neutral-200);
-  --nds-bg-surface-active: var(--nds-neutral-300);
-  --nds-bg-surface-subtle: var(--nds-neutral-500);
-  --nds-bg-overlay: rgb(100 116 139 / 0.5);
-  --nds-bg-disabled: var(--nds-neutral-200);
+  --nds-bg-base: var(--card);
+  --nds-bg-group: var(--card);
+  --nds-bg-surface: var(--muted);
+  --nds-bg-surface-hover: var(--accent);
+  --nds-bg-surface-active: var(--accent);
+  --nds-bg-surface-subtle: var(--muted-foreground);
+  --nds-bg-overlay: rgb(0 0 0 / 0.5);
+  --nds-bg-disabled: var(--muted);
   --nds-bg-brand: var(--nds-yellow-600);
   --nds-bg-brand-hover: var(--nds-yellow-800);
   --nds-bg-brand-active: var(--nds-yellow-500);
@@ -252,13 +258,13 @@
   --nds-bg-warning: var(--nds-orange-100);
   --nds-bg-error: var(--nds-red-100);
   --nds-bg-information: var(--nds-blue-100);
-  --nds-fg-primary: var(--nds-neutral-700);
-  --nds-fg-secondary: var(--nds-neutral-500);
-  --nds-fg-disabled: var(--nds-neutral-400);
-  --nds-fg-on-action: var(--nds-white);
-  --nds-fg-icon-primary: var(--nds-neutral-700);
+  --nds-fg-primary: var(--foreground);
+  --nds-fg-secondary: var(--muted-foreground);
+  --nds-fg-disabled: color-mix(in oklab, var(--muted-foreground) 60%, transparent);
+  --nds-fg-on-action: var(--primary-foreground);
+  --nds-fg-icon-primary: var(--foreground);
   --nds-fg-icon-secondary: var(--nds-yellow-600);
-  --nds-fg-icon-tertiary: var(--nds-neutral-500);
+  --nds-fg-icon-tertiary: var(--muted-foreground);
   --nds-fg-icon-hover: var(--nds-yellow-800);
   --nds-fg-constant-white: var(--nds-white);
   --nds-fg-constant-black: var(--nds-black);
@@ -271,14 +277,14 @@
   --nds-fg-warning: var(--nds-orange-600);
   --nds-fg-error: var(--nds-red-600);
   --nds-fg-information: var(--nds-blue-600);
-  --nds-border-primary: var(--nds-neutral-300);
+  --nds-border-primary: var(--border);
   --nds-border-secondary: var(--nds-yellow-600);
   --nds-border-hover: var(--nds-yellow-600);
   --nds-border-success: var(--nds-green-300);
   --nds-border-error: var(--nds-red-300);
   --nds-border-warning: var(--nds-orange-300);
   --nds-border-information: var(--nds-blue-300);
-  --nds-border-disabled: var(--nds-neutral-200);
+  --nds-border-disabled: var(--border);
 
   /* Lab (see the header): what the utilities draw where the design system's own value misses AA or its dark mode. */
   --nds-text-brand: var(--nds-yellow-700);
@@ -288,23 +294,16 @@
   --nds-text-error: var(--nds-red-700);
   --nds-text-information: var(--nds-blue-700);
   --nds-focus: var(--nds-yellow-700);
-  --nds-bg-action: var(--nds-fg-primary);
-  --nds-bg-action-hover: var(--nds-fg-constant-black-2);
+  --nds-bg-action: var(--primary);
+  --nds-bg-action-hover: var(--primary-hover);
   --nds-bg-destructive: var(--nds-red-600);
   --nds-bg-destructive-hover: var(--nds-red-700);
-  --nds-bg-chip: rgb(226 232 240 / 0.7);
+  --nds-bg-chip: var(--muted);
 }
 
-/* Semantic roles, dark. */
+/* Semantic roles, dark: the brand, feedback and focus shades only. The neutral roles above name the app's own tokens,
+   which `.dark` and `data-theme` already switch. */
 .dark {
-  --nds-bg-base: var(--nds-black);
-  --nds-bg-group: var(--nds-neutral-900);
-  --nds-bg-surface: var(--nds-neutral-800);
-  --nds-bg-surface-hover: var(--nds-neutral-700);
-  --nds-bg-surface-active: var(--nds-neutral-600);
-  --nds-bg-surface-subtle: var(--nds-neutral-700);
-  --nds-bg-overlay: rgb(15 23 42 / 0.6);
-  --nds-bg-disabled: var(--nds-neutral-700);
   --nds-bg-brand: var(--nds-yellow-600);
   --nds-bg-brand-hover: var(--nds-yellow-400);
   --nds-bg-brand-active: var(--nds-yellow-500);
@@ -316,12 +315,6 @@
   --nds-bg-warning: var(--nds-orange-900);
   --nds-bg-error: var(--nds-red-900);
   --nds-bg-information: var(--nds-blue-900);
-  --nds-fg-primary: var(--nds-neutral-100);
-  --nds-fg-secondary: var(--nds-neutral-400);
-  --nds-fg-disabled: var(--nds-neutral-600);
-  --nds-fg-on-action: var(--nds-neutral-900);
-  --nds-fg-icon-primary: var(--nds-neutral-100);
-  --nds-fg-icon-tertiary: var(--nds-neutral-400);
   --nds-fg-icon-hover: var(--nds-yellow-400);
   --nds-fg-brand: var(--nds-yellow-400);
   --nds-fg-brand-hover: var(--nds-yellow-300);
@@ -331,13 +324,11 @@
   --nds-fg-warning: var(--nds-orange-400);
   --nds-fg-error: var(--nds-red-400);
   --nds-fg-information: var(--nds-blue-400);
-  --nds-border-primary: var(--nds-neutral-700);
   --nds-border-hover: var(--nds-yellow-400);
   --nds-border-success: var(--nds-green-600);
   --nds-border-error: var(--nds-red-600);
   --nds-border-warning: var(--nds-orange-600);
   --nds-border-information: var(--nds-blue-600);
-  --nds-border-disabled: var(--nds-neutral-700);
 
   --nds-text-brand: var(--nds-yellow-400);
   --nds-text-brand-hover: var(--nds-yellow-300);
@@ -346,8 +337,6 @@
   --nds-text-error: var(--nds-red-300);
   --nds-text-information: var(--nds-blue-300);
   --nds-focus: var(--nds-yellow-400);
-  --nds-bg-action-hover: var(--nds-white);
-  --nds-bg-chip: var(--nds-neutral-700);
 }
 
 /* The utilities, one colour namespace per layer (Tailwind 4 reads `--background-color-*` for `bg-*` only,
