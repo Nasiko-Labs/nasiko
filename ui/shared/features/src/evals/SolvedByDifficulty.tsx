@@ -34,11 +34,11 @@ export function SolvedByDifficulty({
           t.dropsGap,
         )
   return (
-    <section className="mt-4 rounded-xl border border-border bg-card px-5 py-4">
+    <section className="min-w-0 rounded-xl border border-border bg-card px-5 py-4">
       <h3 className="text-sm font-semibold">{copy.results.byDifficulty}</h3>
       <p className="text-xs text-muted-foreground">{copy.results.byDifficultyHint}</p>
       {takeaway ? <p className="mt-3 text-[15px] font-medium">{takeaway}</p> : null}
-      <div className="mt-4 grid gap-x-8 gap-y-5 md:grid-cols-3">
+      <div className="mt-4 flex flex-col gap-5">
         {bands.map((b) => (
           <div key={b.difficulty} className="min-w-0">
             <div className="mb-2 text-xs font-medium text-muted-foreground">

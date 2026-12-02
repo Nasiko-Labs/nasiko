@@ -68,7 +68,7 @@ import {
 import { ActionBar, Callout, Chip, EvalSteps } from './parts'
 import type { EvalSearch } from './search'
 import { TaskDrawer } from './TaskDrawer'
-import { CompareModels } from './CompareModels'
+import { CostChart, ModelTable } from './CompareModels'
 import { SolvedByDifficulty } from './SolvedByDifficulty'
 import type { Connections, EvalDetail, ModelResult, Role, Run, TeamRow } from './types'
 
@@ -102,6 +102,7 @@ export function Results({
     cmp.models[0]
   if (!focus) return null
   const hl = headline(cmp, focus)
+  const saving = !!base && focus.solved > 0 && focus.cost < base.cost
   const sample = ev.kind === 'sample'
   const others = run.models.filter((m) => !m.baseline).length
   const runDesc =
@@ -166,36 +167,69 @@ export function Results({
         />
       </div>
 
-      <section className="rounded-xl border border-border bg-card px-6 py-6">
-        <p className="max-w-[36ch] text-2xl leading-snug font-medium tracking-tight">{hl.line}</p>
-        <p className="mt-2 text-muted-foreground">{hl.sub}</p>
-        {hl.noBaseline ? (
-          <p className="mt-3 flex items-center gap-1.5 text-xs">
-            <Info aria-hidden className="size-3.5" />
-            {copy.results.noBaseNote}
-          </p>
-        ) : null}
-        {sample && ev.projection ? (
-          <div className="mt-4 flex flex-wrap items-center gap-2.5">
-            <Chip tone="ok" className="px-3 py-1 text-[13px]">
-              <TrendingDown aria-hidden />
-              {copy.admin.projection(
-                usdWhole(ev.projection),
-                role === 'team_lead' && ev.team
-                  ? copy.admin.projectionWho.team(ev.team)
-                  : copy.admin.projectionWho.org,
-              )}
-            </Chip>
-            <span className="text-xs text-muted-foreground">{copy.admin.rough}</span>
+      {/* The highlight, styled as TokenOps' savings highlight (the user 2026-12-02): green when the model in it
+          solved work for less than the baseline, plain otherwise. */}
+      <section
+        aria-labelledby="eval-highlight"
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-lg border px-4 py-3',
+          saving ? 'border-success/30 bg-success/5' : 'border-border bg-card',
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          <span
+            aria-hidden
+            className={cn(
+              'flex size-9 shrink-0 items-center justify-center rounded-full',
+              saving ? 'bg-success/15 text-success' : 'bg-muted text-muted-foreground',
+            )}
+          >
+            {saving ? <TrendingDown className="size-5" /> : <Info className="size-5" />}
+          </span>
+          <div className="min-w-0">
+            <h2 id="eval-highlight" className="text-sm font-medium">
+              {hl.line}
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              {hl.sub}
+              {hl.noBaseline ? ` ${copy.results.noBaseNote}` : ''}
+              {sample && ev.projection
+                ? ` ${copy.admin.projection(
+                    usdWhole(ev.projection),
+                    role === 'team_lead' && ev.team
+                      ? copy.admin.projectionWho.team(ev.team)
+                      : copy.admin.projectionWho.org,
+                  )} ${copy.admin.rough}`
+                : ''}
+            </p>
           </div>
-        ) : null}
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() =>
+            document.getElementById('eval-models')?.scrollIntoView({ behavior: 'smooth' })
+          }
+        >
+          {copy.results.seeModels} <span aria-hidden>↓</span>
+        </Button>
       </section>
 
       {sample && ev.by_team && base ? (
         <ByTeam rows={ev.by_team} base={base} focus={focus} lead={role === 'team_lead'} />
       ) : null}
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+      <ByTask run={run} focus={focus} onOpen={(task, model) => setSearch({ task, model })} />
+
+      <div className="mt-4 grid items-stretch gap-4 lg:grid-cols-2">
+        <CostChart run={cmp} base={base} focus={focus} onFocus={setFocusName} />
+        <SolvedByDifficulty run={cmp} base={base} focus={focus} />
+      </div>
+
+      <div
+        id="eval-models"
+        className="mt-4 flex scroll-mt-4 flex-wrap items-center justify-between gap-3"
+      >
         <h2 className="text-base font-semibold">{copy.results.compare}</h2>
         <div className="flex items-center gap-2">
           <span className="text-xs text-muted-foreground">{copy.results.sortBy}</span>
@@ -210,16 +244,13 @@ export function Results({
           />
         </div>
       </div>
-      <CompareModels run={cmp} base={base} focus={focus} sort={sort} onFocus={setFocusName} />
-      <SolvedByDifficulty run={cmp} base={base} focus={focus} />
+      <ModelTable run={cmp} base={base} focus={focus} sort={sort} onFocus={setFocusName} />
 
       {sample && ev.connections ? (
         <WhoRoutes c={ev.connections} lead={role === 'team_lead'} />
       ) : (
         <RoutingBanner models={run.models} />
       )}
-
-      <ByTask run={run} focus={focus} onOpen={(task, model) => setSearch({ task, model })} />
 
       <ActionBar step={justRan ? copy.steps.stepOf(scoped ? 4 : 3, scoped ? 4 : 3) : undefined}>
         {justRan ? (

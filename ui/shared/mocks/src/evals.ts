@@ -954,7 +954,8 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       const now = ctx.now()
       const owners = ['Priya Shah', 'Arjun Mehta']
       return data({
-        evals: all()
+        // The seed, not `all()`: an admin with no evals of their own (`evals-empty`) still sees the team's.
+        evals: seed(now)
           .slice(0, 2)
           .map((e, i) => ({ ...summary(e, now), owner: owners[i] })),
       })

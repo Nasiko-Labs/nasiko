@@ -7,7 +7,7 @@ import { renderApp } from '@nasiko/testing/renderApp'
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null }))
+afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, evalsVariants: [] }))
 
 const T = { timeout: 8000 }
 
@@ -93,6 +93,13 @@ describe('Evals (docs/superpowers/specs/2026-11-27-evals-redesign.md)', () => {
     await userEvent.click(screen.getByRole('link', { name: copy.newEval }))
     expect(await screen.findByText(copy.admin.scopeTitle, {}, T)).toBeInTheDocument()
     await waitFor(() => expect(screen.getByText(/1,284 sessions in scope/)).toBeInTheDocument())
+  })
+
+  it('an admin with no evals of their own but the team’s sees no empty state', async () => {
+    configureMocks({ evalsVariants: ['evals-empty', 'evals-admin'] })
+    renderApp('/evals')
+    expect(await screen.findByRole('heading', { name: copy.home.teamEvals }, T)).toBeInTheDocument()
+    expect(screen.queryByText(copy.home.none)).toBeNull()
   })
 
   it('a team lead over the limit asks an admin instead of building', async () => {

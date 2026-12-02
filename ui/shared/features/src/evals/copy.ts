@@ -328,6 +328,7 @@ export const copy = {
     noBaseNote:
       'Compared with the original session only: an engineer guided it, and no baseline model was re-run.',
     compare: 'Compare models',
+    seeModels: 'Compare models',
     sortBy: 'Sort by',
     savings: 'Savings',
     solved: 'Tasks solved',

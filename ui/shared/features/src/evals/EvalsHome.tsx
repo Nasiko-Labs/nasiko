@@ -18,7 +18,7 @@ import { copy } from './copy'
 import { EvalCard } from './EvalCard'
 import { minutes, shortDate, usdWhole } from './logic'
 import { Chip, EvalsError, Page } from './parts'
-import type { EvalSummary, EvalsContext, Schedule } from './types'
+import type { EvalSummary, EvalsContext, Schedule, TeamEval } from './types'
 
 export function EvalsHome() {
   const ctx = useEvalsContext()
@@ -46,6 +46,8 @@ export function EvalsHome() {
 
 function Home({ ctx, evals }: { ctx: EvalsContext; evals: EvalSummary[] }) {
   const role = ctx.role
+  // The team's evals count too: an admin with none of their own but the team's below sees no empty state.
+  const team = useTeamEvals(!!ctx.can_view_team)
   const building = evals.filter((e) => e.status === 'building')
   const done = evals.filter((e) => e.status !== 'building')
   return (
@@ -101,7 +103,7 @@ function Home({ ctx, evals }: { ctx: EvalsContext; evals: EvalSummary[] }) {
 
       {done.length ? (
         <AllEvals evals={done} ctx={ctx} />
-      ) : !building.length ? (
+      ) : !building.length && !team.data?.length ? (
         <EmptyState
           icon={FlaskConical}
           title={copy.home.all}
@@ -115,21 +117,19 @@ function Home({ ctx, evals }: { ctx: EvalsContext; evals: EvalSummary[] }) {
         </EmptyState>
       ) : null}
 
-      {ctx.can_view_team ? <TeamEvals ctx={ctx} /> : null}
+      {team.data?.length ? <TeamEvals ctx={ctx} evals={team.data} /> : null}
     </Page>
   )
 }
 
 /** An admin's view of everyone else's evals: results and owner only, each card without a link. */
-function TeamEvals({ ctx }: { ctx: EvalsContext }) {
-  const team = useTeamEvals(true)
-  if (!team.data?.length) return null
+function TeamEvals({ ctx, evals }: { ctx: EvalsContext; evals: TeamEval[] }) {
   return (
     <section className="mt-6">
       <h2 className="text-base font-semibold">{copy.home.teamEvals}</h2>
       <p className="mt-1 mb-3 text-xs text-muted-foreground">{copy.home.teamHint}</p>
       <div className="flex flex-col gap-3">
-        {team.data.map((e) => (
+        {evals.map((e) => (
           <EvalCard key={e.id} ev={e} role={ctx.role} owner={e.owner} />
         ))}
       </div>
