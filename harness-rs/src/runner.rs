@@ -37,12 +37,45 @@ pub fn traceparent_from(headers: &axum::http::HeaderMap) -> Option<String> {
 
 /// Start one prompt run in `root`; events stream on the returned receiver.
 /// `traceparent` is forwarded on workspace gateway calls (`ws_fetch` / `ws_save`).
+/// A running prompt: its event stream and the background task. Dropping it aborts the task.
+pub struct PromptRun {
+    pub rx: mpsc::Receiver<OrchestratorEvent>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl PromptRun {
+    /// Abort the run and wait until its task has stopped (no more LLM or tool calls).
+    pub async fn stop(mut self) {
+        self.handle.abort();
+        let _ = (&mut self.handle).await;
+    }
+}
+
+impl Drop for PromptRun {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 pub async fn run_prompt(
     cfg: &HarnessConfig,
     root: &Path,
     prompt: &str,
     traceparent: Option<String>,
-) -> anyhow::Result<mpsc::Receiver<OrchestratorEvent>> {
+) -> anyhow::Result<PromptRun> {
+    let gw = Gateway::from_env(traceparent.clone());
+    run_prompt_with_gateway(cfg, root, prompt, traceparent, gw).await
+}
+
+/// Like [`run_prompt`], with an explicit MCP gateway (e.g. one an ACP client passed in
+/// `session/new`) instead of `MCP_GATEWAY_URL` / `MCP_GATEWAY_TOKEN`.
+pub async fn run_prompt_with_gateway(
+    cfg: &HarnessConfig,
+    root: &Path,
+    prompt: &str,
+    traceparent: Option<String>,
+    gateway: Option<Gateway>,
+) -> anyhow::Result<PromptRun> {
     let ws =
         Workspace::new(root).map_err(|e| anyhow::anyhow!("workspace {}: {e}", root.display()))?;
     let mut boxed = builtin_tools_with_policy(
@@ -56,8 +89,11 @@ pub async fn run_prompt(
         .iter()
         .map(|tp| ("traceparent".to_string(), tp.clone()))
         .collect();
-    if let Some(gw) = Gateway::from_env(traceparent) {
-        boxed.extend(gateway_tools(ws, gw));
+    // Read-only runs never get `ws_fetch` / `ws_save`: both write (local or shared workspace).
+    if !cfg.read_only {
+        if let Some(gw) = gateway {
+            boxed.extend(gateway_tools(ws, gw));
+        }
     }
     let tools: Vec<Arc<dyn ToolDyn>> = boxed.into_iter().map(Arc::from).collect();
     let oc = OrchestratorConfig {
@@ -75,7 +111,8 @@ pub async fn run_prompt(
     orch.init()
         .await
         .map_err(|e| anyhow::anyhow!("orchestrator init: {e}"))?;
-    Ok(orch.run_stream(prompt, Vec::new()))
+    let (rx, handle) = orch.run_stream_abortable(prompt, Vec::new());
+    Ok(PromptRun { rx, handle })
 }
 
 #[cfg(test)]

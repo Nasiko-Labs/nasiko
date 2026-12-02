@@ -148,8 +148,8 @@ async fn rpc(
         t.status = a::working(&mapper.task_id, &mapper.context_id).status;
         s.store.lock().unwrap().put_task(t, cancel.clone());
     }
-    let mut rx = match crate::runner::run_prompt(&s.app.cfg, task_root, &prompt, traceparent).await {
-        Ok(rx) => rx,
+    let mut run = match crate::runner::run_prompt(&s.app.cfg, task_root, &prompt, traceparent).await {
+        Ok(run) => run,
         Err(e) => {
             if let Some(dir) = &isolated_root {
                 let _ = std::fs::remove_dir_all(dir);
@@ -165,7 +165,7 @@ async fn rpc(
         loop {
             let _frames = tokio::select! {
                 _ = cancel.cancelled() => mapper.cancel(),
-                ev = rx.recv() => match ev {
+                ev = run.rx.recv() => match ev {
                     Some(ev) => mapper.map(&ev),
                     None => mapper.close(),
                 },
@@ -174,6 +174,8 @@ async fn rpc(
                 break;
             }
         }
+        // Stop the run before removing its workspace, so no tool writes into a deleted dir.
+        run.stop().await;
         if let Some(dir) = &isolated_root {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -187,7 +189,7 @@ async fn rpc(
         while !mapper.done {
             let frames = tokio::select! {
                 _ = cancel.cancelled() => mapper.cancel(),
-                ev = rx.recv() => match ev {
+                ev = run.rx.recv() => match ev {
                     Some(ev) => mapper.map(&ev),
                     None => mapper.close(),
                 },
@@ -196,6 +198,7 @@ async fn rpc(
                 yield frame(&id, &f);
             }
         }
+        run.stop().await;
         if let Some(dir) = &isolated_root {
             let _ = std::fs::remove_dir_all(dir);
         }

@@ -1078,6 +1078,16 @@ impl Orchestrator {
         user_query: &str,
         file_parts: Vec<nasiko_types::a2a::Part>,
     ) -> mpsc::Receiver<OrchestratorEvent> {
+        self.run_stream_abortable(user_query, file_parts).0
+    }
+
+    /// Like [`Self::run_stream`], plus the background task's handle: `abort()` drops the loop
+    /// future at its next await (in-flight LLM and tool calls stop), and awaiting it waits for that.
+    pub fn run_stream_abortable(
+        &mut self,
+        user_query: &str,
+        file_parts: Vec<nasiko_types::a2a::Part>,
+    ) -> (mpsc::Receiver<OrchestratorEvent>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(64);
         let query = query_with_attachment_note(user_query, &file_parts);
 
@@ -1100,7 +1110,7 @@ impl Orchestrator {
         let extra_tools = self.extra_tools.clone();
 
         use tracing::Instrument;
-        tokio::spawn(
+        let handle = tokio::spawn(
             async move {
                 let _ = run_stream_inner(
                     &config,
@@ -1118,7 +1128,7 @@ impl Orchestrator {
             .in_current_span(),
         );
 
-        rx
+        (rx, handle)
     }
 
     /// Reset the context for a new conversation.

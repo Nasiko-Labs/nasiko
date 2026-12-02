@@ -37,6 +37,15 @@ pub enum AttachmentRef {
         #[serde(rename = "b")]
         blob_id: Uuid,
     },
+    /// A writer-less workspace blob (`workspace/user/<user>/blobs/<blob>`), e.g. one
+    /// saved by the orchestrator's `cp_ws_save`.
+    #[serde(rename = "uw")]
+    UserWorkspace {
+        #[serde(rename = "u")]
+        user_id: Uuid,
+        #[serde(rename = "b")]
+        blob_id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

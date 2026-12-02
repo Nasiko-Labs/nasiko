@@ -14,6 +14,16 @@ pub const DEFAULT_FLOW_TIMEOUT_SECS: u64 = 600;
 /// the timeout it stores the state for.
 pub const FLOW_STATE_TTL_SLACK_SECS: u64 = 60;
 
+/// Decrements `depth` and clamps it at zero in one atomic step.
+const DECR_DEPTH_CLAMPED: &str = r#"
+local d = redis.call('HINCRBY', KEYS[1], 'depth', -1)
+if d < 0 then
+  redis.call('HSET', KEYS[1], 'depth', 0)
+  d = 0
+end
+return d
+"#;
+
 #[derive(Debug, Clone)]
 pub struct FlowConfig {
     pub max_depth: u32,
@@ -332,16 +342,12 @@ impl FlowGuard {
 
         // Never let depth go below zero: an unmatched return (e.g. a direct call after a
         // parallel fan-out) would otherwise store -1, which later reads back as u32::MAX.
-        let depth: i64 = redis::cmd("HINCRBY")
-            .arg(&key)
-            .arg("depth")
-            .arg(-1i32)
-            .query_async(&mut conn)
+        // One atomic script: concurrent returns cannot interleave between decrement and clamp.
+        let _: i64 = redis::Script::new(DECR_DEPTH_CLAMPED)
+            .key(&key)
+            .invoke_async(&mut conn)
             .await
             .unwrap_or(0);
-        if depth < 0 {
-            let _: () = conn.hset(&key, "depth", 0u32).await.unwrap_or(());
-        }
 
         let chain: String = conn.hget(&key, "call_chain").await.unwrap_or_default();
         if let Some(pos) = chain.rfind(',') {
