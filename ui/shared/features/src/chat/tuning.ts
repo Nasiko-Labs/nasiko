@@ -116,6 +116,12 @@ const DEFAULTS = {
    * this one, stamps `created_at`).
    */
   OPEN_SESSION_CLOCK_SLACK_MS: 10 * 60_000,
+  /** Changed files (the server sends up to 200 per event), mode notices and characters of thoughts kept per turn. */
+  MAX_CHANGED_FILES: 200,
+  MAX_CODING_NOTICES: 50,
+  MAX_THOUGHT_CHARS: 8_000,
+  /** Turns whose tool calls, plan and changed files stay shown after the turn ends (in memory, never stored). */
+  CODING_MEMORY_MAX: 50,
   /** Turn ends kept per registry (NE-4); oldest first out. */
   TURN_ENDS_MAX: 200,
   /** Request ids the Waiting index keeps (v1c EN10); oldest first out. */

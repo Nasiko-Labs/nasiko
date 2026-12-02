@@ -220,8 +220,8 @@ const PUBLIC = {
   trace: ['api', 'Waterfall', 'Crumbs'],
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
-  // The session-mode picker: no page mounts it yet. The PR that does adds the modules it imports (`SessionModePicker`).
-  'session-modes': [],
+  // The chat's composer mounts the session-mode picker for a conversation with a harness agent.
+  'session-modes': ['SessionModePicker', 'NewSessionModePicker'],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */

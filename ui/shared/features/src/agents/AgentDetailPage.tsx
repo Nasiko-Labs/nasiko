@@ -29,7 +29,7 @@ import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { PrevNext } from '@nasiko/ui/composites/prev-next'
 import { ErrorState, StateCard } from '@nasiko/features/observability/StateCard'
-import { canManageUsers, meQuery } from '@nasiko/data-access/auth'
+import { meQuery } from '@nasiko/data-access/auth'
 import { ApiError } from '@nasiko/data-access/client'
 import { useSiblings } from '@nasiko/app-core/siblings'
 import {
@@ -197,8 +197,6 @@ function withLayerTabs(core: readonly string[], layer: readonly AgentTab[]): str
 function AgentDetail({ id, tab }: { id: string; tab?: string }) {
   const w = useWatch(id)
   const [offPage, setOffPage] = useState(false)
-  // A layer whose plan meters compute names a parked agent its own way (edition `useParkedWords`).
-  const parkedWords = useSlots().useParkedWords()
   // Off the owner's first list page, the detail is the only status source: poll it while watching.
   const detail = useAgentDetail(id, true, w.watching && offPage)
   const navigate = useNavigate()
@@ -224,7 +222,7 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
       status: status.display,
     })
   }, [agent, me, status.display])
-  const users = useUsers(canManageUsers(me))
+  const users = useUsers(!!me?.is_superuser)
   const grants = useGrants(id, !!agent?.canManage && !agent.isHarness)
   const errors = useErrorLogs(id, !!agent && !agent.isHarness)
   const [tailOpen, setTailOpen] = useState(false)
@@ -316,7 +314,7 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
       {display === 'parked' ? (
         // A note, not the primitive's `alert`: it explains a state, nothing just went wrong.
         <Alert role="note">
-          <AlertTitle>{parkedWords?.label ?? copy.parkedTitle}</AlertTitle>
+          <AlertTitle>{copy.parkedTitle}</AlertTitle>
           <AlertDescription>
             <p>
               {copy.parkedBody}{' '}

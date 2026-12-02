@@ -4,15 +4,10 @@
  * Each notice has one primary action.
  * The transcript is a plain region: nothing here is a live region; StatusAnnouncer speaks (§8.1).
  */
-import { ChevronDown, ChevronRight, ChevronUp, FileDown, Loader2, Wrench } from 'lucide-react'
-import { memo, useId, useState } from 'react'
+import { ChevronDown, ChevronUp, FileDown, Loader2, Wrench } from 'lucide-react'
+import { memo, useEffect, useId, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@nasiko/ui/primitives/collapsible'
 import { apiUrl } from '@nasiko/data-access/client'
 import { fmtLatency } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -31,13 +26,18 @@ import type { ChatMessage, FilePart, HitlDto } from '../types'
 import { Markdown } from './Markdown'
 import { KnownEmpty, RoutedLive, RoutedSavedReply, type RoutedContext } from './RoutedTurn'
 import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
-import { DISCLOSE, LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
+import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
 import { RequestCard, type RequestActions } from './RequestCard'
-import { PlanChecklist } from './PlanChecklist'
-import { ToolCallList } from './ToolCallList'
-import { codingApprovalFor, codingTools, type CodingApprovalView } from '../codingEvents'
+import { CodingActivity } from './CodingActivity'
+import {
+  codingApprovalFor,
+  hasCodingContent,
+  type CodingApprovalView,
+  type CodingState,
+} from '../codingEvents'
+import { rememberCoding, useRecalledCoding } from '../codingMemory'
 import { ReplyConnect } from './AgentApps'
 import { useNow } from '../hooks'
 
@@ -255,23 +255,6 @@ function errorActions(
   }
 }
 
-/** A coding turn's thinking, collapsed: the agent's own words, read on request. Mounted only while open. */
-function Thinking({ text, live }: { text: string; live: boolean }) {
-  return (
-    <Collapsible className="text-xs text-muted-foreground" data-testid="thinking">
-      <CollapsibleTrigger
-        render={<Button variant="ghost" size="xs" className={cn(DISCLOSE, TOUCH)} />}
-      >
-        <ChevronRight aria-hidden />
-        {copy.thinking}
-      </CollapsibleTrigger>
-      <CollapsibleContent className="mt-1 border-l border-border pl-3">
-        <Markdown text={text} live={live} className="text-xs break-words text-muted-foreground" />
-      </CollapsibleContent>
-    </Collapsible>
-  )
-}
-
 type TimelineItem =
   { kind: 'reply'; at: number; m: ChatMessage } | { kind: 'receipt'; at: number; r: HitlDto }
 
@@ -412,6 +395,17 @@ function TurnViewBody({
   // A harness session's approval joined to the call it is about, from the live stream (`codingEvents.ts`).
   const codingFor = (requestId: string): CodingApprovalView | undefined =>
     (live && codingApprovalFor(live.state.coding, requestId)) || undefined
+  // What a harness turn did: from the live stream, and kept in memory once the registry forgets the turn (the
+  // reply is saved) so the tool list, changed files and summary stay after it. Keyed by the turn's saved user message.
+  const liveCoding = live?.state.coding
+  const userMessageId = turn.user?.id
+  const remembered = useRecalledCoding(userMessageId)
+  useEffect(() => {
+    if (userMessageId && liveCoding && hasCodingContent(liveCoding))
+      rememberCoding(userMessageId, liveCoding)
+  }, [userMessageId, liveCoding])
+  const coding: CodingState | undefined =
+    liveCoding && hasCodingContent(liveCoding) ? liveCoding : remembered
   const liveUsage = live ? usageFromMeta(live.state.usage) : null
   // A coding turn's reply is the server's to save (it stays attached until the registry forgets it): once history
   // holds it, the saved row shows it and the live block keeps only what history lacks, a failure's notice.
@@ -544,6 +538,8 @@ function TurnViewBody({
         </div>
       ) : null}
 
+      {coding ? <CodingActivity coding={coding} turnOver={!liveNow} /> : null}
+
       {/* Replies and answered requests in the order they happened: a receipt sits where its
           question was asked, before the reply it unlocked (§6.8). */}
       {timeline(
@@ -589,7 +585,8 @@ function TurnViewBody({
         return (
           <div key={m.id} className="space-y-2">
             {/* A recorded chat's calls, and a coding session's, which the server saves with each reply. */}
-            {(recorded || !!harness) && m.role === 'assistant' ? (
+            {/* A coding turn's activity this tab still holds (CodingActivity) says more: the saved calls show after a reload. */}
+            {(recorded || (!!harness && !coding)) && m.role === 'assistant' ? (
               <RecordedCallsFor message={m} now={now} />
             ) : null}
             <Markdown text={text} />
@@ -657,13 +654,6 @@ function TurnViewBody({
         <div className="space-y-2">
           {codingSaved ? null : (
             <>
-              {live.state.coding.thought ? (
-                <Thinking text={live.state.coding.thought} live={liveNow} />
-              ) : null}
-              {live.state.coding.plan?.length ? (
-                <PlanChecklist entries={live.state.coding.plan} />
-              ) : null}
-              <ToolCallList tools={codingTools(live.state.coding)} />
               {live.state.steps.length ? (
                 <StepChips steps={live.state.steps} live={liveNow} />
               ) : null}

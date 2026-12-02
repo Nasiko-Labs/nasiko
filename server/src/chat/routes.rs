@@ -40,10 +40,6 @@ pub fn router() -> Router<AppState> {
             get(list_messages).post(send_message),
         )
         .route(
-            "/chat/sessions/{session_id}/collect",
-            axum::routing::post(super::collect::collect_reply),
-        )
-        .route(
             "/chat/sessions/{session_id}/external-turns",
             axum::routing::post(save_external_turn),
         )

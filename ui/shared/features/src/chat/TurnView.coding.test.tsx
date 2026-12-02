@@ -103,7 +103,7 @@ describe('a coding turn waiting for its sandbox', () => {
 
 describe('a coding turn’s thinking and warnings', () => {
   it('keeps the thinking collapsed under "Thinking" until opened', async () => {
-    const coding = { ...emptyCoding(), thought: 'Reading src/date.ts first.' }
+    const coding = { ...emptyCoding(), thoughts: 'Reading src/date.ts first.' }
     await show(liveTurn({ state: { coding } }), handlers(), 'Codex')
     const toggle = screen.getByRole('button', { name: 'Thinking' })
     expect(toggle).toHaveAttribute('aria-expanded', 'false')

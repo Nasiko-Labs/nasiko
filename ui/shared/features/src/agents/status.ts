@@ -119,11 +119,17 @@ export function isHarness(a: HarnessMarkers): boolean {
 }
 
 /**
- * A user's own harness agent (`workload_kind = 'harness'`, sessions/own_agent.rs): the agent their coding sessions of
- * one harness run on, created by the server on their first session. Not a recorded local coding agent (`isHarness`).
+ * A user's own platform harness agent (`harness-claude-code`, …): each conversation with it is a harness
+ * session, with a mode, a sandbox and a stream of tool calls. Not `isHarness`, which is a coding agent that runs
+ * on someone's machine. The agent list carries `workload_kind` though its generated type does not.
  */
+export function isSessionAgent(a: object): boolean {
+  return (a as { workload_kind?: unknown }).workload_kind === 'harness'
+}
+
+/** The same test under the name the coding-session code uses: a user's own harness agent. */
 export function isHarnessAgent(a: { workload_kind?: string | null }): boolean {
-  return a.workload_kind === 'harness'
+  return isSessionAgent(a)
 }
 
 /**

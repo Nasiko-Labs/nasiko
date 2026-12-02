@@ -393,10 +393,11 @@ describe('saved tool calls', () => {
     await openSeeded()
     await send(QUESTION)
     await savedReplies(2)
-    await waitFor(() => expect(screen.getAllByTestId('recorded-calls')).toHaveLength(2))
-    const [, latest] = screen.getAllByTestId('recorded-calls')
-    expect(within(latest!).getByText('Read src/date.ts')).toBeInTheDocument()
-    // The live list is gone: the saved chips carry the calls now.
-    expect(screen.queryByTestId('tool-calls')).toBeNull()
+    // The turn this tab ran keeps its activity in memory (CodingActivity); only the seeded turn, never seen live,
+    // shows the calls the server saved with its reply. Each turn's calls show once.
+    await waitFor(() => expect(screen.getAllByTestId('recorded-calls')).toHaveLength(1))
+    expect(
+      within(screen.getByTestId('tool-calls')).getByText(/Read src\/date\.ts/),
+    ).toBeInTheDocument()
   })
 })

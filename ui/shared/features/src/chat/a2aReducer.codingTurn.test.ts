@@ -124,7 +124,7 @@ describe('thoughts, warnings and unknown kinds', () => {
       event(1, { event: 'thought', text: 'Reading ' }, 'Reading '),
       event(2, { event: 'thought', text: 'the file.' }, 'the file.'),
     ])
-    expect(s.coding.thought).toBe('Reading the file.')
+    expect(s.coding.thoughts).toBe('Reading the file.')
     expect(replyText(s)).toBe('')
     expect(s.activity).toEqual([])
   })
@@ -142,17 +142,18 @@ describe('thoughts, warnings and unknown kinds', () => {
     ])
   })
 
-  it('ignores mode, changes and the legacy tool_call frame', () => {
+  it('reads the mode frame and ignores the legacy tool_call frame', () => {
     const before = feed([sandbox])
     const after = feed(
       [
         working('mode', [{ data: { event: 'applied', canonical: 'ask', by: 'nasiko' } }]),
-        event(1, { event: 'changes', files: [{ path: 'a.txt' }] }),
         working('tool_call', [{ data: { id: 'c1', title: 'Read', status: 'pending' } }]),
       ],
       before,
     )
-    expect(after).toEqual({ ...before, sandbox: null })
+    expect(after.sandbox).toBeNull()
+    expect(after.coding.mode?.canonical).toBe('ask')
+    expect(after.coding.order).toEqual([])
   })
 })
 

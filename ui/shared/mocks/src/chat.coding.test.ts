@@ -110,7 +110,7 @@ describe('a coding turn (coding-plain)', () => {
     expect(s.taskId).toMatch(/^5eedc0de-/)
     expect(s.sandbox).toBeNull()
     expect(replyText(s)).toBe(CODING_REPLY)
-    expect(s.coding.thought).toMatch(/date helper/)
+    expect(s.coding.thoughts).toMatch(/date helper/)
     expect(s.coding.plan?.map((e) => e.status)).toEqual(['completed', 'completed', 'in_progress'])
     expect(s.coding.tools['call-1']).toMatchObject({
       kind: 'read',
