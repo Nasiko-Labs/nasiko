@@ -49,7 +49,7 @@ const HELP_TEXT: &str = "\
   history    Show message history for a session
   delete-session  Delete a session
   harnesses  List coding-agent harnesses
-  session    Harness sessions (new/show/suspend); chat with `chat --session <id>`
+  session    Harness sessions (new/show/mode/suspend); chat with `chat --session <id>`
   context-strategy  How your chat history is selected (pacms/topk/lastk)
   budget     How much chat history a request carries (low/medium/high)
 
@@ -888,6 +888,7 @@ mod tests {
                 nasiko::SessionCommands::New {
                     harness,
                     repo,
+                    mode,
                     json,
                 },
         }) = cli.command
@@ -896,6 +897,7 @@ mod tests {
         };
         assert_eq!(harness, "opencode");
         assert_eq!(repo.as_deref(), Some("https://x/y.git"));
+        assert_eq!(mode, None);
         assert!(!json);
 
         assert!(Cli::try_parse_from(["nasiko", "session", "new"]).is_err());
@@ -905,6 +907,50 @@ mod tests {
         assert!(Cli::try_parse_from(["nasiko", "session", "rm", "s1", "--yes"]).is_ok());
         assert!(Cli::try_parse_from(["nasiko", "session", "rm"]).is_err());
         assert!(Cli::try_parse_from(["nasiko", "harnesses"]).is_ok());
+    }
+
+    #[test]
+    fn session_mode_shows_or_picks_and_chat_mode_needs_a_session() {
+        let cli = Cli::try_parse_from(["nasiko", "session", "mode", "s1"]).unwrap();
+        let Commands::Ops(AgentOpsCommands::Session {
+            command: nasiko::SessionCommands::Mode { id, mode, json },
+        }) = cli.command
+        else {
+            panic!("expected session mode");
+        };
+        assert_eq!((id.as_str(), mode, json), ("s1", None, false));
+
+        let picked =
+            Cli::try_parse_from(["nasiko", "session", "mode", "s1", "agent:plan"]).unwrap();
+        let Commands::Ops(AgentOpsCommands::Session {
+            command: nasiko::SessionCommands::Mode { mode, .. },
+        }) = picked.command
+        else {
+            panic!("expected session mode");
+        };
+        assert_eq!(mode.as_deref(), Some("agent:plan"));
+
+        assert!(Cli::try_parse_from(["nasiko", "session", "mode"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "nasiko",
+                "session",
+                "new",
+                "--harness",
+                "h",
+                "--mode",
+                "plan"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["nasiko", "chat", "--session", "s1", "--mode", "ask", "hi"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["nasiko", "chat", "--mode", "ask", "hi"]).is_err(),
+            "--mode only makes sense with --session"
+        );
     }
 
     #[test]
