@@ -283,6 +283,9 @@ async fn harness_turn_runs_on_the_sandbox_and_streams_over_sse() {
     assert!(text.contains("hello from shim"), "{text}");
     assert!(text.contains(r#""kind":"tool_call""#), "{text}");
     assert!(text.contains("TASK_STATE_COMPLETED"), "{text}");
+    // The session had no sandbox, so the turn waited for one and its stream said so first.
+    let first_frame = text.lines().find(|l| l.starts_with("data:")).unwrap();
+    assert!(first_frame.contains(r#""kind":"sandbox""#), "{first_frame}");
 
     let recorded_key: Option<String> =
         sqlx::query_scalar("SELECT sandbox_key FROM chat_sessions WHERE session_id = $1")
@@ -336,6 +339,10 @@ async fn harness_turn_runs_on_the_sandbox_and_streams_over_sse() {
     assert_eq!(resp.status(), 200);
     let text = resp.text().await.unwrap();
     assert!(text.contains("TASK_STATE_COMPLETED"), "{text}");
+    assert!(
+        !text.contains(r#""kind":"sandbox""#),
+        "a turn on a running sandbox does not wait for it: {text}"
+    );
     settled_session(&server.db, &sid).await;
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_sessions WHERE session_id = $1")
         .bind(&sid)
@@ -523,6 +530,58 @@ async fn a_turn_on_a_busy_session_is_a_409_on_both_front_doors() {
     server.cleanup().await;
 }
 
+/// `GET /api/sessions/{id}` names the turn running in the session, so a reloaded page can follow
+/// or stop it; a start holding the lease, or none, is no turn.
+#[tokio::test]
+#[serial]
+async fn the_session_names_the_turn_running_in_it() {
+    let World {
+        server,
+        alice,
+        alice_agent,
+        ..
+    } = world().await;
+    let (_key, sid) = session_with_shim(&server).await;
+    nasiko_server::sessions::SessionStore::new(server.db.clone())
+        .find_or_create_for_harness(alice_agent, alice, &sid)
+        .await
+        .unwrap()
+        .expect("own session");
+    let running_turn = || async {
+        let resp = common::as_member(
+            server
+                .client
+                .get(server.url(&format!("/api/sessions/{sid}"))),
+            &alice.to_string(),
+            "alice",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        body["data"]["running_turn_id"].clone()
+    };
+    assert_eq!(running_turn().await, Value::Null);
+
+    let lease =
+        nasiko_server::coding::lifecycle::acquire_turn(&server.db, &sid, "replica", "t0", 600)
+            .await
+            .unwrap()
+            .expect("lease");
+    assert_eq!(running_turn().await, "t0");
+    nasiko_server::coding::lifecycle::release_turn(&server.db, &lease)
+        .await
+        .unwrap();
+
+    nasiko_server::coding::lifecycle::acquire_turn(&server.db, &sid, "replica", "start:s1", 600)
+        .await
+        .unwrap()
+        .expect("lease");
+    assert_eq!(running_turn().await, Value::Null);
+    server.cleanup().await;
+}
+
 /// A message refused with a 409 while turn N runs must not become the session's "newest flow":
 /// the session token's attribution stays on turn N.
 #[tokio::test]
@@ -608,7 +667,16 @@ async fn a_failed_acquire_parks_a_fresh_session_and_leaves_a_live_one_running() 
         .sandbox
         .fail_next_acquire(nasiko_runtime::RuntimeError::Internal("boom".into()));
     let resp = turn_over_proxy(&server, alice_agent, (alice, "alice"), &fresh).await;
-    assert_eq!(resp.status(), 502);
+    // The turn waited for the sandbox, so its stream was open already: the failure ends it.
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains(r#""kind":"sandbox""#), "{text}");
+    assert!(text.contains(r#""code":"start_failed""#), "{text}");
+    assert!(text.contains("TASK_STATE_FAILED"), "{text}");
+    assert!(
+        !text.contains("boom"),
+        "the provider's error stays in the log: {text}"
+    );
     let (state, sandbox_ref, jti): (String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT runtime_state, sandbox_ref, sandbox_token_jti FROM chat_sessions WHERE session_id = $1",
     )
@@ -630,22 +698,12 @@ async fn a_failed_acquire_parks_a_fresh_session_and_leaves_a_live_one_running() 
 
     // A session that already owns a running sandbox keeps its state: parking it would orphan it.
     let (_key, live) = session_with_shim(&server).await;
-    nasiko_server::sessions::SessionStore::new(server.db.clone())
-        .find_or_create_for_harness(alice_agent, alice, &live)
-        .await
-        .unwrap()
-        .expect("own session");
-    sqlx::query(
-        "UPDATE chat_sessions SET sandbox_ref = 'fake:fake-x', runtime_state = 'running' \
-         WHERE session_id = $1",
-    )
-    .bind(&live)
-    .execute(&server.db)
-    .await
-    .unwrap();
+    completed_text(turn_over_proxy(&server, alice_agent, (alice, "alice"), &live).await).await;
+    settled_session(&server.db, &live).await;
     server
         .sandbox
         .fail_next_acquire(nasiko_runtime::RuntimeError::Internal("boom".into()));
+    // Nor does it wait for one, so the failure is the request's own answer, as before.
     let resp = turn_over_proxy(&server, alice_agent, (alice, "alice"), &live).await;
     assert_eq!(resp.status(), 502);
     let state: String =
@@ -701,9 +759,11 @@ async fn losing_the_lease_mid_turn_fails_the_stream_with_the_suspend_reason() {
     } = world_with(|c| c.coding_agent_lease_heartbeat_secs = 1).await;
     let (_key, sid) = session_with_script(&server, SLOW_ACP).await;
 
-    // The response arrives once the prompt is in flight.
-    let resp = turn_over_proxy(&server, alice_agent, (alice, "alice"), &sid).await;
+    // The session has no sandbox, so the stream opens before the turn runs; the turn's own frames,
+    // the mode it runs in first, go out once its prompt is in flight.
+    let mut resp = turn_over_proxy(&server, alice_agent, (alice, "alice"), &sid).await;
     assert_eq!(resp.status(), 200);
+    let (_, seen) = read_until(&mut resp, r#""kind":"mode""#).await;
     // A suspend claim takes the lease, bumps the fence and marks the row `stopping`.
     sqlx::query(
         "UPDATE chat_sessions SET turn_fence = turn_fence + 1, turn_owner = NULL, \
@@ -714,21 +774,27 @@ async fn losing_the_lease_mid_turn_fails_the_stream_with_the_suspend_reason() {
     .await
     .unwrap();
 
-    let text = tokio::time::timeout(Duration::from_secs(15), resp.text())
+    let rest = tokio::time::timeout(Duration::from_secs(15), resp.text())
         .await
         .expect("the stream ends on the next heartbeat")
         .unwrap();
+    let text = seen + &rest;
     assert!(text.contains("TASK_STATE_FAILED"), "{text}");
     assert!(text.contains("session was suspended"), "{text}");
     server.cleanup().await;
 }
 
-async fn completed_text(resp: reqwest::Response) -> String {
+/// The whole of a turn's stream, however it ended.
+async fn stream_text(resp: reqwest::Response) -> String {
     assert_eq!(resp.status(), 200);
-    let text = tokio::time::timeout(Duration::from_secs(30), resp.text())
+    tokio::time::timeout(Duration::from_secs(30), resp.text())
         .await
         .expect("SSE completes")
-        .unwrap();
+        .unwrap()
+}
+
+async fn completed_text(resp: reqwest::Response) -> String {
+    let text = stream_text(resp).await;
     assert!(text.contains("TASK_STATE_COMPLETED"), "{text}");
     text
 }
@@ -1515,6 +1581,86 @@ async fn a_finished_turn_reads_back_completed() {
     server.cleanup().await;
 }
 
+/// A fake agent whose turn runs a command with a secret flag in its title and arguments, finishes
+/// it, then replies.
+const TOOL_CALL_ACP: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/^\{"jsonrpc":"2\.0","id":("[^"]*"|[0-9]+),.*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}" ;;
+    *'"method":"session/new"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"sh-session\"}}" ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sh-session","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"deploy --token hunter2-secret","kind":"execute","status":"in_progress","rawInput":{"command":"deploy --token hunter2-secret"}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sh-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","rawOutput":{"stdout":"deployed"}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sh-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"deployed it"}}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#;
+
+/// The reply a turn saves carries the turn's tool calls under `metadata.coding_agent`, the shape
+/// recorded coding-agent chats use, and the transcript serves it: id, status and timings, the name
+/// masked as the live stream masks a title, and no arguments, output, raw transcript or error.
+#[tokio::test]
+#[serial]
+async fn the_saved_reply_carries_the_turns_tool_calls_without_their_content() {
+    let World {
+        server,
+        alice,
+        alice_agent,
+        ..
+    } = world().await;
+    let (_key, sid) = session_with_script(&server, TOOL_CALL_ACP).await;
+    completed_text(turn_over_proxy(&server, alice_agent, (alice, "alice"), &sid).await).await;
+    settled_session(&server.db, &sid).await;
+
+    let page: Value = common::as_member(
+        server
+            .client
+            .get(server.url(&format!("/api/chat/sessions/{sid}/messages"))),
+        &alice.to_string(),
+        "alice",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let reply = page["data"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|m| m["role"] == "assistant"))
+        .unwrap_or_else(|| panic!("the reply is in the transcript: {page}"));
+    assert_eq!(reply["content"], "deployed it");
+    let coding = &reply["metadata"]["coding_agent"];
+    assert_eq!(coding["capture_policy"], "metadata_only", "{reply}");
+    let calls = coding["tool_calls"].as_array().expect("tool calls");
+    assert_eq!(calls.len(), 1, "{reply}");
+    let call = &calls[0];
+    assert_eq!(call["id"], "t1");
+    assert_eq!(call["kind"], "execute");
+    assert_eq!(call["status"], "succeeded");
+    assert!(
+        call["started_at"].is_string() && call["ended_at"].is_string(),
+        "{call}"
+    );
+    let name = call["name"].as_str().expect("a name");
+    assert!(
+        name.starts_with("deploy --token ") && !name.contains("hunter2-secret"),
+        "the name is masked: {name}"
+    );
+    for content in ["arguments", "output", "raw", "error"] {
+        assert!(call.get(content).is_none(), "{content} kept: {call}");
+    }
+    assert!(
+        !reply.to_string().contains("hunter2-secret"),
+        "no secret anywhere in the row: {reply}"
+    );
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn the_harness_card_advertises_streaming_and_no_push() {
@@ -1727,7 +1873,7 @@ async fn a_turn_whose_lease_lapsed_is_failed_not_working() {
 
 #[tokio::test]
 #[serial]
-async fn a_request_dropped_while_provisioning_leaves_nothing_registered() {
+async fn a_client_leaving_while_the_sandbox_starts_does_not_stop_the_turn() {
     let World {
         server,
         alice_agent,
@@ -1735,22 +1881,25 @@ async fn a_request_dropped_while_provisioning_leaves_nothing_registered() {
         ..
     } = world().await;
     let (_key, sid) = session_with_shim(&server).await;
-    server.sandbox.delay_next_acquire(Duration::from_secs(4));
+    server.sandbox.delay_next_acquire(Duration::from_secs(2));
 
-    // The client gives up while the sandbox is still being provisioned.
-    let sent = common::as_member(
-        server
-            .client
-            .post(server.url(&format!("/api/agents/{alice_agent}")))
-            .timeout(Duration::from_millis(700))
-            .json(&stream_body(&sid, "hi")),
-        &alice.to_string(),
-        "alice",
+    // The stream opens with the starting frame, and the client leaves while the sandbox starts.
+    let mut resp = turn_over_proxy(&server, alice_agent, (alice, "alice"), &sid).await;
+    assert_eq!(resp.status(), 200);
+    read_until(&mut resp, r#""kind":"sandbox""#).await;
+    drop(resp);
+
+    // The turn runs to its end without anyone listening, then leaves nothing registered.
+    settled_session(&server.db, &sid).await;
+    let reply: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_messages WHERE session_id = $1 AND role = 'assistant' \
+         AND content = 'hello from shim'",
     )
-    .send()
-    .await;
-    assert!(sent.is_err(), "the request timed out client-side");
-
+    .bind(&sid)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(reply, 1, "the turn finished and its reply was kept");
     let mut gone = false;
     for _ in 0..40 {
         if nasiko_server::sessions::live::LiveTurn::registered() == 0 {
@@ -1759,10 +1908,7 @@ async fn a_request_dropped_while_provisioning_leaves_nothing_registered() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        gone,
-        "the registry entry must not outlive the dropped request"
-    );
+    assert!(gone, "the registry entry must not outlive the turn");
     server.cleanup().await;
 }
 
@@ -3736,6 +3882,46 @@ async fn a_message_sent_while_the_sandbox_is_being_started_waits_for_the_start_a
     server.cleanup().await;
 }
 
+/// A session opened with `POST /api/sessions` is titled with a placeholder until its first message
+/// names it; once it has a reply, a later message keeps whatever title it has.
+#[tokio::test]
+#[serial]
+async fn a_session_is_named_by_its_first_message() {
+    let World {
+        server,
+        alice,
+        alice_agent,
+        ..
+    } = world().await;
+    let (key, sid) = open_session(&server, (alice, "alice")).await;
+    wire_shim(&server, &key, FAKE_ACP).await;
+    let title = || async {
+        sqlx::query_scalar::<_, String>("SELECT title FROM chat_sessions WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(&server.db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(title().await, "Coding session");
+
+    completed_text(dispatch_message(&server, alice_agent, (alice, "alice"), &sid).await).await;
+    assert_eq!(title().await, "hi");
+    settled_session(&server.db, &sid).await;
+
+    sqlx::query("UPDATE chat_sessions SET title = 'Coding session' WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    completed_text(dispatch_message(&server, alice_agent, (alice, "alice"), &sid).await).await;
+    assert_eq!(
+        title().await,
+        "Coding session",
+        "a session with a reply is not renamed"
+    );
+    server.cleanup().await;
+}
+
 /// A fake agent that advertises HTTP MCP, so the turn attaches the gateway, and appends every
 /// `session/new` request it gets to `<dir>/new`. Like [`FAKE_ACP`] it does not load sessions, so
 /// every turn opens one.
@@ -3942,8 +4128,8 @@ async fn a_superuser_sees_another_users_sessions_but_cannot_talk_to_their_harnes
     assert_eq!(listed, vec![sid.as_str()]);
     assert!(
         rows.iter()
-            .all(|session| session["workspace_repo"].is_null()),
-        "a superuser lists another user's sessions without their repository: {listed:?}"
+            .all(|session| session["workspace_repo"].is_null() && session["title"].is_null()),
+        "a superuser lists another user's sessions without their repository or title: {listed:?}"
     );
     let own: Value = common::as_member(
         server.client.get(server.url("/api/sessions")),
@@ -3959,6 +4145,10 @@ async fn a_superuser_sees_another_users_sessions_but_cannot_talk_to_their_harnes
     assert_eq!(
         own["data"][0]["workspace_repo"], REPO,
         "the owner still sees it"
+    );
+    assert!(
+        own["data"][0]["title"].is_string(),
+        "the owner sees the session's title: {own}"
     );
 
     for (method, path) in [
@@ -4364,6 +4554,15 @@ async fn a_full_harness_agent_suspends_the_least_recently_used_idle_session_to_m
     world.server.cleanup().await;
 }
 
+/// A turn refused for room on its user's harness agent. Its session had no sandbox, so the turn
+/// was waiting for one and its stream was open: the refusal ends it, under its own code.
+async fn assert_refused_for_room(resp: reqwest::Response) {
+    let body = stream_text(resp).await;
+    assert!(body.contains(r#""kind":"sandbox""#), "{body}");
+    assert!(body.contains(r#""code":"session_limit""#), "{body}");
+    assert!(body.contains("TASK_STATE_FAILED"), "{body}");
+}
+
 /// With no other session to suspend, a full harness agent refuses the turn with its own code.
 #[tokio::test]
 #[serial]
@@ -4377,13 +4576,7 @@ async fn a_full_harness_agent_with_nothing_to_suspend_refuses_the_turn_with_its_
             "harness agent full".into(),
         ));
     let resp = turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &sid).await;
-    assert_eq!(resp.status(), 409);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(
-        body["error"]["code"],
-        nasiko_server::sessions::room::SESSION_LIMIT_RPC_CODE,
-        "{body}"
-    );
+    assert_refused_for_room(resp).await;
     world.server.cleanup().await;
 }
 
@@ -4426,13 +4619,7 @@ async fn making_room_passes_over_a_working_session_and_a_stopped_sandbox() {
             "harness agent full".into(),
         ));
     let resp = turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &new).await;
-    assert_eq!(resp.status(), 409);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(
-        body["error"]["code"],
-        nasiko_server::sessions::room::SESSION_LIMIT_RPC_CODE,
-        "{body}"
-    );
+    assert_refused_for_room(resp).await;
     assert_eq!(runtime_state_of(server, &working).await, "running");
     assert_eq!(runtime_state_of(server, &stopped).await, "running");
     world.server.cleanup().await;

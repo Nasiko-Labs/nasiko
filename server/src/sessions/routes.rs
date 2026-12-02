@@ -23,13 +23,14 @@ use super::admission::refuse_session;
 use super::catalog::{Harness, HarnessCatalog};
 use super::delete::Deleted;
 use super::model::{
-    ListedSession, RecordedTurnMode, SessionFilter, SessionRow, SessionRuntimeState, SessionStore,
+    HarnessSession, ListedSession, RecordedTurnMode, SessionFilter, SessionRow,
+    SessionRuntimeState, SessionStore,
 };
 use super::modes::{self, ModeContext, ModeError, ViewInputs};
 use super::own_agent;
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
 use crate::auth::Claims;
-use crate::coding::proxy::{AgentTarget, load_agent_target, stored_ceiling};
+use crate::coding::proxy::{AgentTarget, load_agent_target};
 use crate::state::AppState;
 use nasiko_types::session_mode::SessionMode;
 
@@ -46,7 +47,6 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/{id}/tools/{tool_id}/diff", get(get_tool_diff))
         .route("/sessions/{id}/modes", get(get_session_modes))
         .route("/sessions/{id}/mode", put(put_session_mode))
-        .route("/harness-agents/{id}/modes", get(get_new_session_modes))
 }
 
 /// A failed request: status, stable machine slug, human message.
@@ -59,12 +59,6 @@ impl ApiError {
         StatusCode::NOT_FOUND,
         "session_not_found",
         "session not found",
-    );
-
-    const AGENT_NOT_FOUND: Self = Self(
-        StatusCode::NOT_FOUND,
-        "agent_not_found",
-        "harness agent not found",
     );
 
     /// A 5xx whose cause is logged, never echoed.
@@ -151,11 +145,21 @@ struct SessionView {
     /// The mode the user picked (`plan`, `ask`, `auto_edit`, `auto`, `agent:<id>`); null until they
     /// pick one. `GET /sessions/{id}/modes` has the rest.
     desired_mode: Option<String>,
+    /// The A2A task id of the turn running now, for `tasks/resubscribe` and `tasks/cancel` after a
+    /// reload; null when no turn runs (starting a new session's sandbox is not a turn).
+    running_turn_id: Option<String>,
+    /// The session's chat title: its first message, or `Coding session` until it has one.
+    title: Option<String>,
+    /// When the session was opened.
+    created_at: DateTime<Utc>,
 }
 
 impl SessionView {
     fn new(row: SessionRow, harness: Option<String>) -> Self {
         Self {
+            running_turn_id: super::start::running_turn_id(&row).map(Into::into),
+            title: None,
+            created_at: row.created_at,
             session_id: row.session_id,
             harness,
             agent_id: row.agent_id,
@@ -168,10 +172,19 @@ impl SessionView {
         }
     }
 
-    /// The view another user's session gets in a superuser's listing: no repository.
-    fn without_repo(self) -> Self {
+    /// With its chat title.
+    fn titled(self, title: Option<String>) -> Self {
+        Self { title, ..self }
+    }
+
+    /// The view another user's session gets in a superuser's listing: its state, without its
+    /// repository, its title (its first message) or the running turn's id (only its owner may
+    /// follow or stop the turn).
+    fn state_only(self) -> Self {
         Self {
             workspace_repo: None,
+            running_turn_id: None,
+            title: None,
             ..self
         }
     }
@@ -226,7 +239,10 @@ async fn create_session(
     }
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "data": SessionView::new(row, Some(harness.id)) })),
+        Json(json!({
+            "data": SessionView::new(row, Some(harness.id))
+                .titled(Some(crate::coding_agent_telemetry::CODING_SESSION_PLACEHOLDER.into()))
+        })),
     )
         .into_response())
 }
@@ -318,19 +334,15 @@ async fn own_harness_agent(state: &AppState, user_id: Uuid, harness: &Harness) -
     })
 }
 
-/// The caller's own harness session and its harness id, or the not-found response.
-async fn owned_session(
-    state: &AppState,
-    claims: &Claims,
-    id: &str,
-) -> ApiResult<(SessionRow, Option<String>)> {
+/// The caller's own harness session, with its harness id and title, or the not-found response.
+async fn owned_session(state: &AppState, claims: &Claims, id: &str) -> ApiResult<HarnessSession> {
     let user_id = claims.user_uuid().map_err(unauthorized)?;
     let found = SessionStore::new(state.db.clone())
         .get_with_harness(id)
         .await
         .map_err(|e| ApiError::internal("get harness session", e))?;
     found
-        .filter(|(row, _)| row.user_id == user_id)
+        .filter(|found| found.row.user_id == user_id)
         .ok_or(ApiError::NOT_FOUND)
 }
 
@@ -339,8 +351,9 @@ async fn get_session(
     claims: Claims,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (row, harness) = owned_session(&state, &claims, &id).await?;
-    Ok(Json(json!({ "data": SessionView::new(row, harness) })).into_response())
+    let found = owned_session(&state, &claims, &id).await?;
+    let view = SessionView::new(found.row, found.harness_id).titled(found.title);
+    Ok(Json(json!({ "data": view })).into_response())
 }
 
 impl From<ModeError> for ApiError {
@@ -404,71 +417,6 @@ async fn agent_mode_context(
     Ok(ModeContext::new(&target, harness))
 }
 
-/// What a new session on the caller's own harness agent `agent_id` has its mode decided from. An
-/// agent that is someone else's, gone, or not a harness agent is the same 404, so ids cannot be
-/// probed.
-async fn owned_agent_mode_context(
-    state: &AppState,
-    user_id: Uuid,
-    agent_id: Uuid,
-) -> ApiResult<ModeContext> {
-    let target = harness_target(state, agent_id).await.map_err(|e| {
-        if e.0 == StatusCode::NOT_FOUND {
-            ApiError::AGENT_NOT_FOUND
-        } else {
-            e
-        }
-    })?;
-    if target.owner_id != user_id {
-        return Err(ApiError::AGENT_NOT_FOUND);
-    }
-    let harness = HarnessCatalog::new(state.db.clone())
-        .get(&target.harness_id)
-        .await
-        .map_err(|e| ApiError::internal("get harness", e))?
-        .ok_or(ApiError::AGENT_NOT_FOUND)?;
-    Ok(ModeContext::new(&target, &harness))
-}
-
-/// `GET /api/harness-agents/{id}/modes`: the modes a new session on the caller's own harness agent
-/// would offer, before any session exists (the web's New chat picker). The same view as
-/// `GET /api/sessions/{id}/modes` for a session that has picked nothing and run no turn.
-async fn get_new_session_modes(
-    State(state): State<AppState>,
-    claims: Claims,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let user_id = claims.user_uuid().map_err(unauthorized)?;
-    let agent_id = id.parse::<Uuid>().map_err(|_| ApiError::AGENT_NOT_FOUND)?;
-    let context = owned_agent_mode_context(&state, user_id, agent_id).await?;
-    let view = modes::view(
-        &ViewInputs {
-            stored_pick: None,
-            current_agent_mode_id: None,
-            advertised: &[],
-        },
-        &context,
-    );
-    Ok(Json(json!({ "data": view })).into_response())
-}
-
-/// `mode` checked as the first pick of a new chat on the caller's own harness agent `agent_id`
-/// (`POST /api/chat/sessions` with a `mode`). No turn has run, so an `agent:<id>` pick is refused.
-/// The error is the response to send.
-pub(crate) async fn first_pick(
-    state: &AppState,
-    user_id: Uuid,
-    agent_id: Uuid,
-    mode: &str,
-) -> Result<String, Response> {
-    let context = owned_agent_mode_context(state, user_id, agent_id)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    modes::validate_pick(mode, &context, &[])
-        .map(|pick| pick.to_string())
-        .map_err(|e| ApiError::from(e).into_response())
-}
-
 /// The harness agent `agent_id`; not found when it is gone or not a harness agent.
 async fn harness_target(
     state: &AppState,
@@ -485,43 +433,45 @@ async fn harness_target(
 
 /// The mode a harness session's MCP calls are held to (TECH-2026-019 §6): the mode the session's
 /// turn runs in, as the turn recorded it after taking its lease, so the agent's MCP calls and its
-/// own tools are held to the same mode and a pick reaches both at the next turn (§10). Held to the
-/// agent's ceiling as it is now as well: an administrator who lowers the cap takes effect on a
-/// turn already running, not at its next one. A session no turn has recorded a mode for yet is held
-/// to what its pick (or, with none, `ask`) resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
+/// own tools are held to the same mode and a pick reaches both at the next turn (§10). A session no
+/// turn has recorded a mode for yet is held to what its pick (or, with none, `ask`)
+/// resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
 /// modes: a harness session is always held to one.
 ///
 /// An error, so the gateway refuses rather than run unheld, whenever a harness session's mode
 /// cannot be worked out: the store cannot be read, the token's agent does not exist or was
 /// deleted, its session is gone, the recorded mode is not one Nasiko knows, or (with nothing
 /// recorded) its harness is gone.
-pub async fn enforced_mode(
+pub(crate) async fn enforced_mode(
     state: &AppState,
     session_id: &str,
     agent_id: Uuid,
 ) -> Result<Option<SessionMode>, String> {
-    let inputs = mode_inputs(&state.db, agent_id, session_id)
+    match agent_kind(&state.db, agent_id)
         .await
-        .map_err(|e| e.to_string())?;
-    let (ceiling, recorded) = match inputs {
+        .map_err(|e| e.to_string())?
+    {
         None => return Err("the session token's agent does not exist".to_owned()),
         // The exec-based coding agents mint session tokens too, with or without a session row;
         // they have no session modes.
-        Some(ModeInputs { harness: false, .. }) => return Ok(None),
-        Some(ModeInputs { deleted: true, .. }) => {
+        Some(AgentKind { harness: false, .. }) => return Ok(None),
+        Some(AgentKind { deleted: true, .. }) => {
             return Err("the session's harness agent was deleted".to_owned());
         }
-        Some(inputs) => (inputs.ceiling, inputs.recorded),
-    };
-    match recorded.ok_or("the harness session no longer exists")? {
+        Some(_) => {}
+    }
+    let store = SessionStore::new(state.db.clone());
+    match store
+        .turn_mode(session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the harness session no longer exists")?
+    {
         RecordedTurnMode::Held(mode) => mode
-            .parse::<SessionMode>()
-            .map(|held| Some(held.min(ceiling)))
+            .parse()
+            .map(Some)
             .map_err(|_| format!("the session's turn mode {mode:?} is unknown")),
-        RecordedTurnMode::NotYet => {
-            let store = SessionStore::new(state.db.clone());
-            picked_mode(state, &store, session_id).await.map(Some)
-        }
+        RecordedTurnMode::NotYet => picked_mode(state, &store, session_id).await.map(Some),
     }
 }
 
@@ -543,49 +493,22 @@ async fn picked_mode(
     Ok(modes::resolve(row.desired_mode.as_deref(), &context).effective)
 }
 
-/// What [`enforced_mode`] needs to know of a session token's agent and its session.
-struct ModeInputs {
+/// What [`enforced_mode`] needs to know of a session token's agent.
+struct AgentKind {
     harness: bool,
     deleted: bool,
-    /// What the agent's settings allow a session now (`modes::ceiling_of`).
-    ceiling: SessionMode,
-    /// The mode the session's turns were last held to; `None` when there is no such session.
-    recorded: Option<RecordedTurnMode>,
 }
 
-/// Whether `agent_id` is a harness agent and whether it was deleted (a deleted harness agent's
-/// token must be refused, not taken for an agent with no modes), its ceiling, and the turn mode
-/// `session_id` recorded: one round trip on every gateway call a harness session makes. `None`
-/// when there is no such agent.
-async fn mode_inputs(
-    db: &sqlx::PgPool,
-    agent_id: Uuid,
-    session_id: &str,
-) -> sqlx::Result<Option<ModeInputs>> {
-    type Row = (bool, bool, bool, Option<String>, bool, Option<String>);
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT a.workload_kind = 'harness', a.deleted_at IS NOT NULL, a.hitl_enabled, \
-                a.max_session_mode, s.session_id IS NOT NULL, s.turn_mode \
-         FROM agents a \
-         LEFT JOIN chat_sessions s ON s.session_id = $2 AND s.deleted_at IS NULL \
-         WHERE a.id = $1",
+/// Whether `agent_id` is a harness agent and whether it was deleted: a deleted harness agent's
+/// token must be refused, not taken for an agent with no modes. `None` when there is no such agent.
+async fn agent_kind(db: &sqlx::PgPool, agent_id: Uuid) -> sqlx::Result<Option<AgentKind>> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT workload_kind = 'harness', deleted_at IS NOT NULL FROM agents WHERE id = $1",
     )
     .bind(agent_id)
-    .bind(session_id)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(
-        |(harness, deleted, hitl_enabled, max_mode, has_session, turn_mode)| ModeInputs {
-            harness,
-            deleted,
-            // An unreadable cap reads as the strictest mode, never as no cap.
-            ceiling: modes::ceiling_of(hitl_enabled, stored_ceiling(max_mode.as_deref(), agent_id)),
-            recorded: has_session.then_some(match turn_mode {
-                Some(mode) => RecordedTurnMode::Held(mode),
-                None => RecordedTurnMode::NotYet,
-            }),
-        },
-    ))
+    Ok(row.map(|(harness, deleted)| AgentKind { harness, deleted }))
 }
 
 /// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko
@@ -596,7 +519,7 @@ async fn get_session_modes(
     claims: Claims,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (row, _) = owned_session(&state, &claims, &id).await?;
+    let row = owned_session(&state, &claims, &id).await?.row;
     let context = mode_context(&state, &row).await?;
     let advertised = modes::stored_agent_modes(row.available_modes.as_ref());
     let view = modes::view(
@@ -624,7 +547,7 @@ async fn put_session_mode(
     Path(id): Path<String>,
     Json(body): Json<SetMode>,
 ) -> ApiResult<Response> {
-    let (row, _) = owned_session(&state, &claims, &id).await?;
+    let row = owned_session(&state, &claims, &id).await?.row;
     let context = mode_context(&state, &row).await?;
     let advertised: Vec<String> = modes::stored_agent_modes(row.available_modes.as_ref())
         .into_iter()
@@ -694,12 +617,12 @@ async fn list_sessions(
     let next_cursor = rows.last().filter(|_| has_more).map(encode_cursor);
     let data: Vec<SessionView> = rows
         .into_iter()
-        .map(|l| SessionView::new(l.row, l.harness_id))
+        .map(|l| SessionView::new(l.row, l.harness_id).titled(l.title))
         .map(|view| {
             if user_id == caller {
                 view
             } else {
-                view.without_repo()
+                view.state_only()
             }
         })
         .collect();
@@ -812,7 +735,7 @@ async fn get_tool_diff(
     Query(params): Query<DiffParams>,
 ) -> ApiResult<Response> {
     use crate::coding::files::SessionFiles;
-    let (row, _) = owned_session(&state, &claims, &id).await?;
+    let row = owned_session(&state, &claims, &id).await?.row;
     let workspace = super::files::attach_running(&state, &row)
         .await
         .map_err(|e| workspace_error(e, &id))?;
@@ -901,7 +824,7 @@ async fn suspend_session(
     claims: Claims,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (row, _) = owned_session(&state, &claims, &id).await?;
+    let row = owned_session(&state, &claims, &id).await?.row;
     let row = super::start::wait_out(&state, row)
         .await
         .map_err(|e| ApiError::internal("get harness session", e))?

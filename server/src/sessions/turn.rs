@@ -85,7 +85,9 @@ use crate::coding::modes::mapping::ModeMap;
 use crate::coding::modes::scope::WorkspaceRoots;
 use crate::coding::permission::PendingPermissionSink;
 use crate::coding::proxy::{CodexPosture, CodingAgentKind, HarnessTarget};
-use crate::coding::questions::{SessionQuestions, TurnQuestions, prompt_with_feedback};
+use crate::coding::questions::{
+    SessionQuestions, TurnQuestions, note_passed_on, prompt_with_feedback,
+};
 use crate::coding::turn::{
     CodingTurnError, CodingTurnEvent, DriveTurn, HitlPolicyInput, ShimRestart, TelemetryKeys,
     hitl_permission_policy, new_turn_telemetry, open_acp_session, replica_id, session_params,
@@ -123,52 +125,253 @@ pub struct HarnessTurnRequest<'a> {
 /// session admission already (`super::admission`), before anything was written for the turn.
 ///
 /// The turn is registered as a live task (its id is the request's task id) before it starts, so
-/// `tasks/cancel` and `tasks/resubscribe` can reach it. Its frames are published to a broadcast;
-/// this response is the first subscriber. Because a pump task, not the response, drains the
-/// turn, the turn keeps running if this client disconnects (and can be re-attached or cancelled);
+/// `tasks/cancel` and `tasks/resubscribe` can reach it. It runs in a task of its own, which
+/// publishes its frames to a broadcast; this response is the first subscriber. So the turn keeps
+/// running if this client disconnects, while it starts too (and can be re-attached or cancelled);
 /// the turn deadline still bounds it.
+///
+/// What this answers depends on how far the turn gets before it has to wait for its session's
+/// sandbox ([`TurnOutlet`]):
+/// - refused before then (another turn holds the session, a suspend took it, the session is gone):
+///   the error, which the caller answers with its status as before;
+/// - started without waiting (the sandbox was running): the stream, once the turn has started;
+/// - waiting for the sandbox to be started or resumed, or for the session's own start to finish:
+///   the stream at once, opening with a `sandbox` `starting` frame. Whatever stops the turn from
+///   then on (no room on the user's harness agent included) ends that stream with an `error`
+///   event and a `failed` frame.
 pub async fn run_harness_turn_sse(
     state: &AppState,
     req: HarnessTurnRequest<'_>,
 ) -> Result<Response, CodingTurnError> {
-    let task_id = req.task_id.to_owned();
-    let context_id = req.session.session_id.clone();
-    let agent = req.target.harness_id.clone();
-    let mcp = super::mcp_catalog::GatewayCatalog {
-        db: state.db.clone(),
-        agent_id: req.target.agent_id,
-    };
-    // Registered before anything is awaited, and held by an RAII guard: if this request is
-    // dropped while the sandbox is still being provisioned, or the start fails, the entry goes
-    // with it. On success the driver keeps it until the turn has finished.
-    let (live, first) = LiveTurn::register(&task_id);
-    let StartedTurn {
-        events,
-        files,
-        approvals,
-    } = run_harness_turn(state, req, live.clone()).await?;
-    let frames = crate::coding::sse::frames(
-        events,
-        crate::coding::sse::StreamIds {
-            task_id: task_id.clone(),
-            context_id,
-            agent,
-            files: Some(files),
-            approvals: Some(approvals),
-            mcp: Some(Arc::new(mcp)),
-        },
-    );
-    let publisher = (**live).clone();
-    // Other replicas follow this turn through Redis; the local subscribers never do.
-    let remote = super::live::FramePublisher::spawn(state.redis.client(), &task_id);
-    tokio::spawn(async move {
+    // Registered before anything is awaited. The turn's task holds the registration, and the
+    // driver keeps it until the turn has finished; a start that fails drops it.
+    let (live, first) = LiveTurn::register(req.task_id);
+    let (outlet, early) = TurnOutlet::new(state, &req, &live);
+    tokio::spawn(OwnedTurn::of(state, req).run(live, outlet));
+    match early.await {
+        Ok(Early::Started | Early::Waking) => Ok(super::live::sse(first)),
+        Ok(Early::Refused(error)) => Err(error),
+        // The task ended without a word: it panicked, and its registration went with it.
+        Err(_) => Err(CodingTurnError::Setup(
+            "the turn stopped before it started".into(),
+        )),
+    }
+}
+
+/// A turn's request, owned, so the turn runs in a task of its own.
+struct OwnedTurn {
+    state: AppState,
+    target: HarnessTarget,
+    session: SessionRow,
+    user_id: Uuid,
+    prompt: String,
+    flow_id: String,
+    task_id: String,
+}
+
+impl OwnedTurn {
+    fn of(state: &AppState, req: HarnessTurnRequest<'_>) -> Self {
+        Self {
+            state: state.clone(),
+            target: req.target.clone(),
+            session: req.session,
+            user_id: req.user_id,
+            prompt: req.prompt.to_owned(),
+            flow_id: req.flow_id.to_owned(),
+            task_id: req.task_id.to_owned(),
+        }
+    }
+
+    /// Start the turn, tell the request how the start went while it waits for that, and publish
+    /// the turn's frames.
+    async fn run(self, live: Arc<LiveRegistration>, outlet: TurnOutlet) {
+        let Self {
+            state,
+            target,
+            session,
+            user_id,
+            prompt,
+            flow_id,
+            task_id,
+        } = self;
+        let context_id = session.session_id.clone();
+        let req = HarnessTurnRequest {
+            target: &target,
+            session,
+            user_id,
+            prompt: &prompt,
+            flow_id: &flow_id,
+            task_id: &task_id,
+        };
+        let started = match run_harness_turn(&state, req, live, Some(&outlet)).await {
+            Ok(started) => started,
+            Err(error) => {
+                if let Some(error) = outlet.refused(error) {
+                    outlet.not_started(&error).await;
+                }
+                return;
+            }
+        };
+        outlet.started();
+        let frames = crate::coding::sse::frames(
+            started.events,
+            crate::coding::sse::StreamIds {
+                task_id,
+                context_id,
+                agent: target.harness_id.clone(),
+                files: Some(started.files),
+                approvals: Some(started.approvals),
+                mcp: Some(Arc::new(super::mcp_catalog::GatewayCatalog {
+                    db: state.db.clone(),
+                    agent_id: target.agent_id,
+                })),
+            },
+        );
         futures::pin_mut!(frames);
         while let Some(frame) = futures::StreamExt::next(&mut frames).await {
-            publisher.publish(frame.clone());
-            remote.publish(frame).await;
+            outlet.publish(frame).await;
         }
-    });
-    Ok(super::live::sse(first))
+    }
+}
+
+/// How a turn's start reaches the request it came in on.
+enum Early {
+    /// The turn started; its frames follow on the stream.
+    Started,
+    /// The turn waits for its session's sandbox; the stream is open and says so.
+    Waking,
+    /// The turn was refused before it had to wait.
+    Refused(CodingTurnError),
+}
+
+/// Where a turn's frames go (its subscribers on this replica, and other replicas through Redis),
+/// and how the request it came in on learns how its start went. The request waits for the first
+/// of: the turn started, it was refused, or it has to wait for its session's sandbox. The last
+/// answers the request at once, with a `sandbox` `starting` frame first, so a client does not wait
+/// in silence while a sandbox wakes; from then on the turn answers on its stream alone.
+pub(super) struct TurnOutlet {
+    early: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Early>>>,
+    publisher: LiveTurn,
+    /// Made on the first frame, so a refused turn opens no Redis connection.
+    remote: std::sync::OnceLock<super::live::FramePublisher>,
+    redis: redis::Client,
+    task_id: String,
+    context_id: String,
+}
+
+impl TurnOutlet {
+    fn new(
+        state: &AppState,
+        req: &HarnessTurnRequest<'_>,
+        live: &LiveRegistration,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Early>) {
+        Self::to(
+            LiveTurn::clone(live),
+            state.redis.client().clone(),
+            req.task_id,
+            &req.session.session_id,
+        )
+    }
+
+    fn to(
+        publisher: LiveTurn,
+        redis: redis::Client,
+        task_id: &str,
+        context_id: &str,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Early>) {
+        let (early, answer) = tokio::sync::oneshot::channel();
+        let outlet = Self {
+            early: std::sync::Mutex::new(Some(early)),
+            publisher,
+            remote: std::sync::OnceLock::new(),
+            redis,
+            task_id: task_id.to_owned(),
+            context_id: context_id.to_owned(),
+        };
+        (outlet, answer)
+    }
+
+    /// The request's answer, if it has not been given yet.
+    fn take_early(&self) -> Option<tokio::sync::oneshot::Sender<Early>> {
+        self.early
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// The turn is about to wait for its session's sandbox: answer the request now, with a frame
+    /// that says so. Only the first call does anything.
+    pub(super) async fn waking(&self) {
+        let Some(early) = self.take_early() else {
+            return;
+        };
+        let _ = early.send(Early::Waking);
+        let frame = crate::coding::sse::sandbox_starting_sse(&self.task_id, &self.context_id);
+        self.publish(frame).await;
+    }
+
+    fn started(&self) {
+        if let Some(early) = self.take_early() {
+            let _ = early.send(Early::Started);
+        }
+    }
+
+    /// Give the refusal to the request while it waits for an answer; once the stream is open,
+    /// give it back to be told there.
+    fn refused(&self, error: CodingTurnError) -> Option<CodingTurnError> {
+        let Some(early) = self.take_early() else {
+            return Some(error);
+        };
+        // A request that stopped waiting has nobody to tell.
+        let _ = early.send(Early::Refused(error));
+        None
+    }
+
+    /// End an open stream whose turn stopped before it ran.
+    async fn not_started(&self, error: &CodingTurnError) {
+        let (code, message, retryable) = not_started_reason(error, &self.context_id);
+        let frames = crate::coding::sse::not_started_sse(
+            &self.task_id,
+            &self.context_id,
+            code,
+            &message,
+            retryable,
+        );
+        for frame in frames {
+            self.publish(frame).await;
+        }
+    }
+
+    /// Send one frame to every subscriber of the turn.
+    async fn publish(&self, frame: String) {
+        self.publisher.publish(frame.clone());
+        // Other replicas follow this turn through Redis; the local subscribers never do.
+        let remote = self
+            .remote
+            .get_or_init(|| super::live::FramePublisher::spawn(&self.redis, &self.task_id));
+        remote.publish(frame).await;
+    }
+}
+
+/// What the stream says of a turn that stopped before it ran: a code a client can act on, the
+/// text to show, and whether sending the message again may work. A failure inside the platform is
+/// logged here and named in no detail.
+fn not_started_reason(error: &CodingTurnError, session_id: &str) -> (&'static str, String, bool) {
+    match error {
+        CodingTurnError::Busy | CodingTurnError::Superseded => {
+            ("session_busy", error.to_string(), true)
+        }
+        CodingTurnError::SessionLimit => ("session_limit", error.to_string(), true),
+        CodingTurnError::NotConfigured(message) => ("not_configured", message.clone(), false),
+        other => {
+            tracing::error!(%session_id, error = %other, "harness turn failed to start");
+            (
+                "start_failed",
+                "the session's sandbox could not be started".to_owned(),
+                true,
+            )
+        }
+    }
 }
 
 /// A turn that has started: its events, and its sandbox's workspace to read diffs from.
@@ -224,9 +427,10 @@ async fn run_harness_turn(
     state: &AppState,
     req: HarnessTurnRequest<'_>,
     live: Arc<LiveRegistration>,
+    outlet: Option<&TurnOutlet>,
 ) -> Result<StartedTurn, CodingTurnError> {
     let (flow_id, agent_id) = (req.flow_id.to_owned(), req.target.agent_id);
-    let started = start_harness_turn(state, req, live).await;
+    let started = start_harness_turn(state, req, live, outlet).await;
     if started.is_err() {
         crate::flows::abandon_rejected(&state.db, &flow_id, agent_id).await;
     }
@@ -237,11 +441,12 @@ async fn start_harness_turn(
     state: &AppState,
     req: HarnessTurnRequest<'_>,
     live: Arc<LiveRegistration>,
+    outlet: Option<&TurnOutlet>,
 ) -> Result<StartedTurn, CodingTurnError> {
     // The turn id is the A2A task id, so `tasks/*` find the turn by the id the client was given.
     let turn_id = req.task_id.to_owned();
     let session_id = req.session.session_id.clone();
-    let lease = acquire_lease(state, &session_id, &turn_id).await?;
+    let lease = acquire_lease(state, &session_id, &turn_id, outlet).await?;
 
     // Past this point a failure must release the lease, or the session is wedged until it
     // lapses. The row the caller resolved may be stale by now (a suspend or a clear can have
@@ -268,6 +473,7 @@ async fn start_harness_turn(
         live,
         lease_lost,
         questions: TurnQuestions::default(),
+        outlet,
     };
     let started = start_turn(&ctx).await;
     drop(setup_beat);
@@ -289,11 +495,12 @@ async fn start_harness_turn(
 /// Take the session's turn lease, waiting out an in-progress suspend (up to [`SUSPEND_WAIT`]) or
 /// the start of the session's sandbox (`sessions::start`, up to the turn deadline, since the turn
 /// would otherwise start the sandbox itself). `Busy` when another turn holds it, or the wait runs
-/// out.
+/// out. Either wait ends in a sandbox coming up, so the client is told before it starts.
 async fn acquire_lease(
     state: &AppState,
     session_id: &str,
     turn_id: &str,
+    outlet: Option<&TurnOutlet>,
 ) -> Result<TurnLease, CodingTurnError> {
     let store = SessionStore::new(state.db.clone());
     let waiting_since = tokio::time::Instant::now();
@@ -317,6 +524,9 @@ async fn acquire_lease(
         };
         if waiting_since.elapsed() >= wait {
             return Err(CodingTurnError::Busy);
+        }
+        if let Some(outlet) = outlet {
+            outlet.waking().await;
         }
         tokio::time::sleep(LEASE_POLL).await;
     }
@@ -399,6 +609,8 @@ struct TurnCtx<'a, 'r> {
     /// The questions the turn asks a person: the delegate notes each one, and the driver closes
     /// the ones still open when the turn ends.
     questions: TurnQuestions,
+    /// Where the turn tells its request that it waits for the sandbox.
+    outlet: Option<&'a TurnOutlet>,
 }
 
 impl TurnCtx<'_, '_> {
@@ -416,6 +628,7 @@ impl TurnCtx<'_, '_> {
             flow_id: self.req.flow_id,
             lease: self.lease,
             lease_lost: &self.lease_lost,
+            outlet: self.outlet,
         }
     }
 
@@ -459,6 +672,9 @@ pub(super) struct SandboxStart<'a> {
     pub(super) lease: &'a TurnLease,
     /// Raised by [`StartHeartbeat`] when the lease is lost.
     pub(super) lease_lost: &'a AtomicBool,
+    /// A turn's: where it tells its request that it waits for the sandbox. `None` for the start of
+    /// a new session's sandbox, which has no request waiting.
+    pub(super) outlet: Option<&'a TurnOutlet>,
 }
 
 impl SandboxStart<'_> {
@@ -468,6 +684,13 @@ impl SandboxStart<'_> {
             Err(CodingTurnError::Superseded)
         } else {
             Ok(())
+        }
+    }
+
+    /// Tell the turn's request, if any, that the turn now waits for the sandbox.
+    async fn waking(&self) {
+        if let Some(outlet) = self.outlet {
+            outlet.waking().await;
         }
     }
 }
@@ -595,6 +818,11 @@ pub(super) async fn provision_sandbox(
     let recorded =
         session_modes::recorded_posture(session.sandbox_posture.as_deref(), session.ask_posture);
     let stale = session_modes::posture_is_stale(wanted.as_deref(), recorded, sandbox_exists);
+    // From here the turn can wait a while: for a sandbox to be started or resumed, or a harness to
+    // restart on a new posture.
+    if stale || prior_state(session) != SessionRuntimeState::Running {
+        start.waking().await;
+    }
     if stale {
         apply_posture(start).await.map_err(early)?;
     }
@@ -924,6 +1152,7 @@ async fn begin_prompt(
     let turn = conn
         .prompt(acp_session, prompt_with_feedback(&rejections, req.prompt))
         .map_err(StartFailure::running)?;
+    note_passed_on(&state.db, ctx.session_id(), &rejections).await;
     let driver = DriveTurn {
         conn,
         turn,
@@ -942,7 +1171,6 @@ async fn begin_prompt(
         shim_restart: Some(shim_restart),
         questions: ctx.questions.clone(),
         terminals: open_terminals,
-        rejections,
     };
     tokio::spawn(driver.run());
     Ok(StartedTurn {
@@ -1456,15 +1684,11 @@ async fn attach_once(
     if prepared.evicting {
         tracing::warn!(session_id = %target.session_id, "turn started on a sandbox its backend is evicting");
     }
-    let (handshake_timeout, request_timeout) =
-        startup_timeouts(target.state.config.agent_wake_budget_secs());
     let config = AcpConnectConfig {
         permission_policy: policy,
         tls: tls.as_ref().map(acp_tls),
         client_offer: target.client.offer,
         client_methods: target.client.methods(&http, &url, &routing, target.bearer),
-        handshake_timeout,
-        request_timeout,
         ..Default::default()
     };
     let headers = upgrade_headers(&routing, target.bearer);
@@ -1478,21 +1702,6 @@ async fn attach_once(
         http,
         workspace: prepared.workspace,
     })
-}
-
-/// How long the harness may take to answer `initialize`, and then `session/new` or `session/load`,
-/// on a freshly started sandbox: the agent startup budget (`AGENT_STARTUP_BUDGET_SECS`, held under
-/// the call timeout), never less than the ACP client's own defaults. A harness's first answer
-/// after its container starts can take well over the client's 30 s default (an `amd64` image
-/// emulated on an `arm64` host, a cold node or bun runtime), and a turn that gave up then failed
-/// the session's first message although the harness was only slow.
-fn startup_timeouts(startup_budget_secs: u64) -> (Duration, Duration) {
-    let defaults = AcpConnectConfig::default();
-    let budget = Duration::from_secs(startup_budget_secs);
-    (
-        budget.max(defaults.handshake_timeout),
-        budget.max(defaults.request_timeout),
-    )
 }
 
 /// How long to wait before the next attempt, or `None` to give up. Only an unreachable shim is
@@ -1613,20 +1822,6 @@ mod tests {
 
     fn unreachable() -> AttachFailure {
         AttachFailure::Acp(connect_failed(ConnectFailure::Unreachable))
-    }
-
-    #[test]
-    fn a_slow_harness_start_gets_the_agent_startup_budget() {
-        // The default budget (120 s) covers a cold or emulated harness's first answer.
-        assert_eq!(
-            startup_timeouts(120),
-            (Duration::from_secs(120), Duration::from_secs(120))
-        );
-        // A small budget never cuts below the ACP client's own defaults.
-        assert_eq!(
-            startup_timeouts(10),
-            (Duration::from_secs(30), Duration::from_secs(60))
-        );
     }
 
     #[test]
@@ -1817,5 +2012,97 @@ mod tests {
             prior_state(&session(None, "running")),
             SessionRuntimeState::Parked
         );
+    }
+
+    /// An outlet for a turn registered under `task_id`, publishing to no Redis (port 1 refuses), and
+    /// the turn's first subscriber.
+    fn outlet(
+        task_id: &str,
+    ) -> (
+        TurnOutlet,
+        tokio::sync::oneshot::Receiver<Early>,
+        Arc<LiveRegistration>,
+        tokio::sync::broadcast::Receiver<String>,
+    ) {
+        let (live, first) = LiveTurn::register(task_id);
+        let redis = redis::Client::open("redis://127.0.0.1:1/").unwrap();
+        let (outlet, answer) = TurnOutlet::to(LiveTurn::clone(&live), redis, task_id, "c1");
+        (outlet, answer, live, first)
+    }
+
+    /// The `metadata.kind` of a published frame.
+    fn kind_of(frame: &str) -> String {
+        let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+        let update = frame.pointer("/result").unwrap_or(&frame);
+        update
+            .pointer("/metadata/kind")
+            .or_else(|| update.pointer("/statusUpdate/metadata/kind"))
+            .and_then(|k| k.as_str())
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_turn_refused_before_it_waits_is_the_requests_answer_and_publishes_nothing() {
+        let (outlet, answer, _live, mut first) = outlet("outlet-refused");
+        assert!(outlet.refused(CodingTurnError::Busy).is_none());
+        assert!(matches!(
+            answer.await,
+            Ok(Early::Refused(CodingTurnError::Busy))
+        ));
+        assert!(
+            first.try_recv().is_err(),
+            "nothing goes on a stream nobody opened"
+        );
+    }
+
+    #[tokio::test]
+    async fn once_the_turn_waits_the_request_is_answered_and_a_refusal_ends_the_stream() {
+        let (outlet, answer, _live, mut first) = outlet("outlet-waking");
+        outlet.waking().await;
+        outlet.waking().await;
+        assert!(matches!(answer.await, Ok(Early::Waking)));
+
+        let error = outlet
+            .refused(CodingTurnError::SessionLimit)
+            .expect("the stream is open, so the refusal is told there");
+        outlet.not_started(&error).await;
+        let frames: Vec<String> = std::iter::from_fn(|| first.try_recv().ok()).collect();
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert_eq!(kind_of(&frames[0]), "sandbox");
+        assert_eq!(kind_of(&frames[1]), "error");
+        assert!(frames[1].contains("session_limit"), "{}", frames[1]);
+        assert!(super::super::live::is_terminal_frame(&frames[2]));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_started_is_not_announced_as_waiting_later() {
+        let (outlet, answer, _live, mut first) = outlet("outlet-started");
+        outlet.started();
+        outlet.waking().await;
+        assert!(matches!(answer.await, Ok(Early::Started)));
+        assert!(first.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_turn_that_did_not_start_says_why_without_naming_internals() {
+        let reason = |e: CodingTurnError| not_started_reason(&e, "s");
+        assert_eq!(reason(CodingTurnError::Busy).0, "session_busy");
+        assert_eq!(reason(CodingTurnError::Superseded).0, "session_busy");
+        let (code, message, retryable) = reason(CodingTurnError::SessionLimit);
+        assert_eq!(code, "session_limit");
+        assert_eq!(message, CodingTurnError::SessionLimit.to_string());
+        assert!(retryable);
+        let (code, message, retryable) =
+            reason(CodingTurnError::NotConfigured("no model key".into()));
+        assert_eq!(
+            (code, message.as_str(), retryable),
+            ("not_configured", "no model key", false)
+        );
+        let (code, message, _) = reason(CodingTurnError::Runtime(RuntimeError::Internal(
+            "pod nasiko-abc: secret xyz".into(),
+        )));
+        assert_eq!(code, "start_failed");
+        assert!(!message.contains("xyz"), "{message}");
     }
 }

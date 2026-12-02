@@ -22,6 +22,8 @@ use nasiko_acp_client::{
     TurnEvent, TurnStream, TurnTelemetry,
 };
 use nasiko_runtime::{ContainerId, DeploymentSpec, RuntimeState, SessionAttach};
+use nasiko_types::CodingAgentToolCall;
+use nasiko_types::coding_agent::CODING_AGENT_TOOL_CALLS_MAX;
 use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -310,6 +312,7 @@ async fn start_turn(
     // message: ACP's answer to a permission request carries no text (see `questions`).
     let rejections = unsent_rejections(state, req).await;
     let turn = conn.prompt(acp_session, prompt_with_feedback(&rejections, &req.prompt))?;
+    note_passed_on(&state.db, &req.session_id, &rejections).await;
 
     // Drive the turn in the background: forward events to the caller, renew the
     // lease while it runs, and release it (and close the pipe) when it ends. The
@@ -337,7 +340,6 @@ async fn start_turn(
             shim_restart: None,
             questions,
             terminals: None,
-            rejections,
         }
         .run(),
     );
@@ -522,29 +524,6 @@ pub(crate) struct DriveTurn {
     /// The terminals the turn's agent opened through Nasiko; the ones still open are released
     /// when it ends. `None` when the agent was offered no terminals.
     pub terminals: Option<OpenTerminals>,
-    /// The rejection notes the prompt carried. Marked as passed on once the agent answers the
-    /// prompt (its first update, or the turn's end), never before: a prompt that never reaches the
-    /// agent leaves them for the next turn.
-    pub rejections: Vec<Rejection>,
-}
-
-/// Whether `event` shows the agent working on the prompt it was sent: its reply, its thinking, its
-/// plan or a tool call, or the turn's end. Not a notice the agent sends of its own accord (its
-/// commands or modes, a session's title), which can arrive before it has read the prompt.
-fn answers_the_prompt(event: &TurnEvent) -> bool {
-    use agent_client_protocol::schema::v1::SessionUpdate;
-    match event {
-        TurnEvent::Finished(_) => true,
-        TurnEvent::Update(update) => matches!(
-            **update,
-            SessionUpdate::AgentMessageChunk(_)
-                | SessionUpdate::AgentThoughtChunk(_)
-                | SessionUpdate::Plan(_)
-                | SessionUpdate::ToolCall(_)
-                | SessionUpdate::ToolCallUpdate(_)
-        ),
-        _ => false,
-    }
 }
 
 /// The terminals a turn's agent has open, and the sandbox they run in.
@@ -606,7 +585,6 @@ impl DriveTurn {
             shim_restart,
             questions,
             terminals,
-            mut rejections,
         } = self;
         let mut outcome = lifecycle::TurnOutcome::Failed;
         let mut cancelling = false;
@@ -631,11 +609,6 @@ impl DriveTurn {
             tokio::select! {
                 event = turn.recv() => match event {
                     Some(ev) => {
-                        // The agent working on the prompt means it read the notes in it.
-                        if answers_the_prompt(&ev) && !rejections.is_empty() {
-                            note_passed_on(&db, &lease.session_id, &std::mem::take(&mut rejections))
-                                .await;
-                        }
                         // Fold streamed updates into the telemetry event and the reply
                         // accumulator before forwarding them on.
                         if let TurnEvent::Update(update) = &ev {
@@ -738,53 +711,13 @@ impl DriveTurn {
             }
         }
 
-        // Persist the turn's telemetry event (best-effort — a telemetry failure must
-        // never surface as a turn failure). A turn cut short still emits a partial.
-        if let Some(ctx) = telemetry {
-            let TurnTelemetryCtx {
-                telemetry,
-                user_id,
-                agent_id,
-                session_id,
-            } = ctx;
-            match telemetry.finish(Utc::now()) {
-                Ok(event) => {
-                    if let Err(e) = crate::coding_agent_telemetry::persist_coding_turn_telemetry(
-                        &db,
-                        user_id,
-                        agent_id,
-                        &session_id,
-                        &event,
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = %e, %agent_id, "coding-agent: telemetry persist failed");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, %agent_id, "coding-agent: telemetry event invalid")
-                }
-            }
+        let tool_calls = finish_telemetry(&db, telemetry).await;
+        TurnReply {
+            text: reply,
+            tool_calls,
         }
-
-        // Persist the agent's reply so it survives a reload: the chat UI loads the
-        // transcript from `chat_messages`, but a coding turn only ever streamed its
-        // answer over SSE. Role `assistant` matches the normal agent path; the dedup
-        // guard mirrors the other transcript writers in case the client saved it too.
-        // Best-effort — a persistence failure never fails the turn.
-        if !reply.trim().is_empty() {
-            let _ = sqlx::query(
-                "INSERT INTO chat_messages (session_id, role, content) \
-             SELECT $1, 'assistant', $2 WHERE NOT EXISTS ( \
-                 SELECT 1 FROM chat_messages \
-                 WHERE session_id = $1 AND role = 'assistant' AND content = $2 \
-                   AND timestamp > now() - INTERVAL '10 seconds')",
-            )
-            .bind(&lease.session_id)
-            .bind(&reply)
-            .execute(&db)
-            .await;
-        }
+        .persist(&db, &lease.session_id)
+        .await;
 
         // Dropping the connection closes the pipe; the per-session agent process
         // exits on stdin EOF while the container stays up for other sessions. Then
@@ -840,6 +773,110 @@ fn begin_cancel(
     }
     let _ = conn.cancel(session.clone());
     deadline.reset(tokio::time::Instant::now() + CANCEL_GRACE);
+}
+
+/// Finish the turn's telemetry event and persist it. Best-effort: a telemetry failure never
+/// surfaces as a turn failure, and a turn cut short still emits a partial. Returns the turn's tool
+/// calls for its reply row; none when the turn has no telemetry (unknown user or agent) or its
+/// event could not be built.
+async fn finish_telemetry(
+    db: &sqlx::PgPool,
+    telemetry: Option<TurnTelemetryCtx>,
+) -> Vec<CodingAgentToolCall> {
+    let Some(TurnTelemetryCtx {
+        telemetry,
+        user_id,
+        agent_id,
+        session_id,
+    }) = telemetry
+    else {
+        return Vec::new();
+    };
+    let event = match telemetry.finish(Utc::now()) {
+        Ok(event) => event,
+        Err(e) => {
+            tracing::warn!(error = %e, %agent_id, "coding-agent: telemetry event invalid");
+            return Vec::new();
+        }
+    };
+    if let Err(e) = crate::coding_agent_telemetry::persist_coding_turn_telemetry(
+        db,
+        user_id,
+        agent_id,
+        &session_id,
+        &event,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, %agent_id, "coding-agent: telemetry persist failed");
+    }
+    event.turn.tool_calls
+}
+
+/// What a turn saves to the transcript: the agent's reply and the tool calls it made on the way.
+struct TurnReply {
+    text: String,
+    tool_calls: Vec<CodingAgentToolCall>,
+}
+
+impl TurnReply {
+    /// Save the reply so it survives a reload: the chat UI loads the transcript from
+    /// `chat_messages`, but a coding turn only ever streamed its answer over SSE. Role `assistant`
+    /// matches the normal agent path; the dedup guard mirrors the other transcript writers in case
+    /// the client saved it too. A turn with no reply text saves nothing. Best-effort: a
+    /// persistence failure never fails the turn.
+    async fn persist(self, db: &sqlx::PgPool, session_id: &str) {
+        if self.text.trim().is_empty() {
+            return;
+        }
+        let metadata = reply_metadata(self.tool_calls).map(sqlx::types::Json);
+        let _ = sqlx::query(
+            "INSERT INTO chat_messages (session_id, role, content, metadata) \
+             SELECT $1, 'assistant', $2, $3 WHERE NOT EXISTS ( \
+                 SELECT 1 FROM chat_messages \
+                 WHERE session_id = $1 AND role = 'assistant' AND content = $2 \
+                   AND timestamp > now() - INTERVAL '10 seconds')",
+        )
+        .bind(session_id)
+        .bind(&self.text)
+        .bind(metadata)
+        .execute(db)
+        .await;
+    }
+}
+
+/// The reply row's `metadata`: the turn's tool calls under `coding_agent`, in the shape recorded
+/// coding-agent chats carry (`coding_agent_telemetry::external_turn`), so the transcript still
+/// shows them after a reload. Metadata only: each name is masked as the live stream masks a tool's
+/// title (a Codex command title can carry a secret), and no arguments, output, raw transcript or
+/// error is kept. `None` when the turn made no tool call.
+fn reply_metadata(tool_calls: Vec<CodingAgentToolCall>) -> Option<serde_json::Value> {
+    if tool_calls.is_empty() {
+        return None;
+    }
+    let tool_calls: Vec<CodingAgentToolCall> = tool_calls
+        .into_iter()
+        .take(CODING_AGENT_TOOL_CALLS_MAX)
+        .map(metadata_only)
+        .collect();
+    Some(serde_json::json!({
+        "coding_agent": {
+            "capture_policy": CapturePolicy::MetadataOnly,
+            "tool_calls": tool_calls,
+        }
+    }))
+}
+
+/// `call` with no conversation in it: its name masked, its content dropped.
+fn metadata_only(call: CodingAgentToolCall) -> CodingAgentToolCall {
+    CodingAgentToolCall {
+        name: super::args::mask_title(&call.name),
+        arguments: None,
+        output: None,
+        raw: None,
+        error: None,
+        ..call
+    }
 }
 
 /// Release the terminals the turn's agent left open, stopping what still runs in them.
@@ -1157,26 +1194,75 @@ pub(crate) fn replica_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodingTurnError, Utc, answers_the_prompt, gateway_mcp_servers, lost_reason,
-        safe_session_label,
+        CODING_AGENT_TOOL_CALLS_MAX, CodingAgentToolCall, CodingTurnError, Utc,
+        gateway_mcp_servers, lost_reason, reply_metadata, safe_session_label,
     };
+    use nasiko_types::{
+        CodingAgentTimestampQuality, CodingAgentToolAssociation, CodingAgentToolCallStatus,
+    };
+    use serde_json::json;
 
-    /// Rejection notes are marked as passed on once the agent works on the prompt that carried
-    /// them, not on a notice it sends of its own accord before reading it.
+    /// A finished tool call carrying every content field a content-captured event can hold.
+    fn tool_call(name: &str) -> CodingAgentToolCall {
+        let at = Utc::now();
+        CodingAgentToolCall {
+            id: "t1".into(),
+            name: name.into(),
+            kind: "execute".into(),
+            model_call_id: None,
+            status: CodingAgentToolCallStatus::Succeeded,
+            arguments: Some(json!({"command": "ls"})),
+            output: Some(json!("a.txt")),
+            raw: Some("raw transcript".into()),
+            error: Some("stderr".into()),
+            started_at: Some(at),
+            ended_at: Some(at),
+            duration_ms: Some(0),
+            association: CodingAgentToolAssociation::Turn,
+            timestamp_quality: CodingAgentTimestampQuality::Inferred,
+        }
+    }
+
     #[test]
-    fn only_the_agent_working_on_the_prompt_marks_its_notes_passed_on() {
-        use agent_client_protocol::schema::v1::{ContentChunk, CurrentModeUpdate, SessionUpdate};
-        use nasiko_acp_client::{StopReason, TurnEvent};
-        let update = |u: SessionUpdate| TurnEvent::Update(Box::new(u));
-        assert!(answers_the_prompt(&update(
-            SessionUpdate::AgentMessageChunk(ContentChunk::new("ok".into()))
-        )));
-        assert!(answers_the_prompt(&TurnEvent::Finished(
-            StopReason::EndTurn
-        )));
-        assert!(!answers_the_prompt(&update(
-            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new("plan".to_owned()))
-        )));
+    fn a_reply_with_no_tool_calls_carries_no_metadata() {
+        assert_eq!(reply_metadata(Vec::new()), None);
+    }
+
+    #[test]
+    fn a_replys_tool_calls_keep_their_facts_and_drop_their_content() {
+        let metadata = reply_metadata(vec![tool_call("Read file")]).expect("one tool call");
+        let coding = &metadata["coding_agent"];
+        assert_eq!(coding["capture_policy"], "metadata_only");
+        let call = &coding["tool_calls"][0];
+        assert_eq!(call["id"], "t1");
+        assert_eq!(call["name"], "Read file");
+        assert_eq!(call["kind"], "execute");
+        assert_eq!(call["status"], "succeeded");
+        assert_eq!(call["duration_ms"], 0);
+        for content in ["arguments", "output", "raw", "error"] {
+            assert!(call.get(content).is_none(), "{content} kept: {call}");
+        }
+    }
+
+    #[test]
+    fn a_tool_calls_name_is_masked_like_the_streams_title() {
+        let metadata = reply_metadata(vec![tool_call("deploy --token hunter2-secret")])
+            .expect("one tool call");
+        let name = &metadata["coding_agent"]["tool_calls"][0]["name"];
+        assert_eq!(
+            name,
+            &format!("deploy --token {}", super::super::args::MASK)
+        );
+    }
+
+    #[test]
+    fn a_reply_keeps_no_more_tool_calls_than_an_event_may_hold() {
+        let calls = vec![tool_call("ls"); CODING_AGENT_TOOL_CALLS_MAX + 1];
+        let metadata = reply_metadata(calls).expect("tool calls");
+        let kept = metadata["coding_agent"]["tool_calls"]
+            .as_array()
+            .map(Vec::len);
+        assert_eq!(kept, Some(CODING_AGENT_TOOL_CALLS_MAX));
     }
 
     #[test]

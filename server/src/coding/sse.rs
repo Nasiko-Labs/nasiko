@@ -474,6 +474,31 @@ fn mode_sse(task_id: &str, context_id: &str, event: &ModeEvent) -> String {
     )
 }
 
+/// A `working` status-update saying the turn waits for its session's sandbox to be started or
+/// resumed, tagged `metadata.kind = "sandbox"`, data `{"event": "starting"}`: the first frame of
+/// such a turn. The turn's own frames follow once the sandbox is up.
+pub(crate) fn sandbox_starting_sse(task_id: &str, context_id: &str) -> String {
+    let data = serde_json::json!({ "event": "starting" });
+    working_sse_tagged(task_id, context_id, vec![data_part(data)], "sandbox")
+}
+
+/// The frames that end an open stream whose turn stopped before it ran: an `error` event with
+/// `code` (the only event of its turn, so its `seq` is 1), then the terminal `failed` update.
+pub(crate) fn not_started_sse(
+    task_id: &str,
+    context_id: &str,
+    code: &str,
+    message: &str,
+    retryable: bool,
+) -> [String; 2] {
+    let mut stream = EventStream::new(context_id.to_owned(), task_id.to_owned(), String::new());
+    let error = stream.error(code, message, retryable);
+    [
+        event_sse(task_id, context_id, &error, None),
+        failed_sse(task_id, context_id, message),
+    ]
+}
+
 /// A `working` status-update with `parts`, tagged `metadata.kind = kind`.
 fn working_sse_tagged(task_id: &str, context_id: &str, parts: Vec<Part>, kind: &str) -> String {
     let mut message = agent_message(context_id, task_id, data_part(serde_json::Value::Null));
@@ -1229,5 +1254,32 @@ mod tests {
             last["blocks"][0],
             serde_json::json!({"type": "raw", "note": "No git repo, so no diff could be built."})
         );
+    }
+
+    #[test]
+    fn a_turn_waiting_for_its_sandbox_opens_with_a_starting_frame() {
+        let raw = sandbox_starting_sse("t1", "c1");
+        let frame: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let (kind, data) = tagged(&frame);
+        assert_eq!(kind, Some("sandbox"));
+        assert_eq!(data, Some(&serde_json::json!({ "event": "starting" })));
+        assert!(!crate::sessions::live::is_terminal_frame(&raw));
+    }
+
+    #[test]
+    fn a_turn_that_stopped_before_it_ran_ends_with_its_error_then_failed() {
+        let [error, failed] = not_started_sse("t1", "c1", "session_limit", "all in use", true);
+        let frame: serde_json::Value = serde_json::from_str(&error).unwrap();
+        let (kind, data) = tagged(&frame);
+        assert_eq!(kind, Some("error"));
+        let data = data.expect("the error event");
+        assert_eq!(data["code"], "session_limit");
+        assert_eq!(data["message"], "all in use");
+        assert_eq!(data["retryable"], true);
+        assert_eq!(data["seq"], 1);
+        assert_eq!(data["turn_id"], "t1");
+        assert!(!crate::sessions::live::is_terminal_frame(&error));
+        assert!(crate::sessions::live::is_terminal_frame(&failed));
+        assert!(failed.contains("all in use"), "{failed}");
     }
 }

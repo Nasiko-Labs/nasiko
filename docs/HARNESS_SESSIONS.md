@@ -104,16 +104,11 @@ the session's pod, or the user's harness agent and the session's process in it (
 `201` answers the row as the start left it, `starting` or `running`.
 
 A first message that arrives while the start runs waits for it, up to `AGENT_CALL_TIMEOUT_SECS`,
-instead of being refused as busy. A start that fails before the sandbox is up is logged and leaves
+instead of being refused as busy; its stream says so at once ([a turn that waits for its
+sandbox](#a-turn-that-waits-for-its-sandbox)). A start that fails before the sandbox is up is logged and leaves
 the session `parked`; the first message then starts the sandbox, as any turn on a parked session
 does. A started sandbox nobody uses is suspended by the idle reaper like any other, its idle time
 counted from when the session was opened (section 6).
-
-A sandbox's shim answers before the harness behind it does, and a harness's first answer after its
-container starts can be slow (a cold runtime, or an `amd64` image emulated on an `arm64` host). So a
-turn waits for the harness's ACP `initialize`, and then `session/new` or `session/load`, for the
-agent startup budget (`AGENT_STARTUP_BUDGET_SECS`, default 120, held under `AGENT_CALL_TIMEOUT_SECS`),
-never less than the ACP client's own 30 s and 60 s (`server/src/sessions/turn.rs` `startup_timeouts`).
 
 ### Where a session's files live
 
@@ -164,7 +159,9 @@ a pod that goes over it.
 
 A turn that arrives while a suspend is in progress waits for it to settle, up to 15 seconds
 (`SUSPEND_WAIT`), and then resumes the sandbox. If the suspend is still running after that, the
-turn is refused with `409` and the client should retry after a moment.
+turn is refused and the client should retry after a moment: its stream, open since it began to
+wait, ends with an `error` event `session_busy` ([a turn that waits for its
+sandbox](#a-turn-that-waits-for-its-sandbox)).
 
 ## 3. Talking to a harness
 
@@ -197,7 +194,41 @@ it will do, its risk, the MCP tool it goes to and who decided it could run, with
 values cut. A client that does not know a kind ignores it, and one that does need not wait for an approval
 to show a call: the events exist for every call. A thought carries its text, and a `mode` update carries one
 of the [mode events](#session-modes). Reply text arrives in further `working` updates, and the stream ends
-with a terminal `completed` update that carries the full reply.
+with a terminal `completed` update that carries the full reply. A turn that has to wait for its sandbox
+opens with one more kind, `sandbox` (below).
+
+When the turn ends, its reply is saved to the session's history (an `assistant` message, read with
+`GET /api/chat/sessions/{id}/messages`), so a reload still shows it; a turn with no reply text saves none.
+The saved reply also carries the turn's tool calls under `metadata.coding_agent`, the shape recorded
+coding-agent chats use: `capture_policy` `metadata_only` and a `tool_calls` list, each call with its id,
+name (masked as a `tool` event's title is), kind, status and timings, and no arguments, output or error
+(`server/src/coding/turn.rs`).
+
+### A turn that waits for its sandbox
+
+A turn whose session's sandbox is not running (suspended, never started, still being started by the
+open, or being suspended), or whose harness must restart on a new [posture](#session-modes), can wait
+from seconds to minutes before the harness sees the message. The response does not wait with it: once
+the turn knows it must wait, the stream opens with a `working` update tagged `metadata.kind =
+"sandbox"`, data `{"event": "starting"}`, and the turn's own frames follow once the sandbox is up. A
+client shows it ("Starting Codex…") and clears it on the next frame. A turn on a running sandbox sends
+none.
+
+From then on a turn that cannot run ends that stream rather than answering with an HTTP status: an
+`error` event, then the terminal `failed` update with the same text. Its `code`:
+
+| `code` | Why | `retryable` |
+|--------|-----|-------------|
+| `session_limit` | The user's harness agent runs as many sessions as it may and none could be suspended to make room (section 4) | `true` |
+| `session_busy` | A suspend took the session, or the session was not free in time (a suspend or the open's start still running) | `true` |
+| `not_configured` | The harness cannot run as configured; the text says why | `false` |
+| `start_failed` | Anything else; the text names no detail, which stays in the server's log | `true` |
+
+What is decided before the turn waits keeps its HTTP answer, as on a running sandbox: another turn
+holding the session is `409` (JSON-RPC `-32608` on dispatch), and so is a suspend that takes the
+session between the turn's lease and its first write. The turn runs in the background from the start,
+so a client that leaves while the sandbox starts does not stop it (`server/src/sessions/turn.rs`,
+`TurnOutlet`).
 
 Approvals are the user's choice, set on their harness agent: its `hitl_enabled`, read on every
 turn. It is off when the agent is created, and then every tool call the harness asks permission for
@@ -585,7 +616,9 @@ session. Three task methods work on both entry points (either spelling: `tasks/g
   snapshot and then each change of state polled from the row once a second (state changes and the
   final reply, not every chunk). A Redis failure never fails a turn or a resubscribe.
 
-Only the running turn and the session's most recent finished turn are known. Any other task id,
+A page that reloads mid-turn learns the running turn's id from the session's `running_turn_id`
+(`GET /api/sessions/{id}`, section 4) and resubscribes to it. Only the running turn and the session's
+most recent finished turn are known. Any other task id,
 and any task of another user's session, is `-32001` (TaskNotFound). JSON-RPC errors are returned
 with HTTP 200, as for every other agent.
 
@@ -593,8 +626,8 @@ Poll through the proxy (`POST /api/agents/{id}`) or use `tasks/resubscribe`: the
 shares the 30-requests-a-minute A2A bucket with messages, so polling there competes with chat. The
 proxy answers task methods without opening a flow or spending flow-guard budget.
 
-The turn no longer depends on the `message/stream` connection: if that client disconnects, the
-turn keeps running (it can be re-attached with `tasks/resubscribe` or stopped with `tasks/cancel`)
+The turn no longer depends on the `message/stream` connection, while its sandbox starts or after: if
+that client disconnects, the turn keeps running (it can be re-attached with `tasks/resubscribe` or stopped with `tasks/cancel`)
 until it finishes or reaches `AGENT_CALL_TIMEOUT_SECS`.
 
 ## 4. Session API
@@ -614,7 +647,6 @@ failure.
 | `GET /api/sessions/{id}/tools/{tool_id}/diff` | The whole of a cut diff (a `full_url`): git's diff against `HEAD` in the running sandbox, as it is now, of `?path=` (and `&old_path=` for a move), or of every changed file without it. `tool_id` is not looked up. `{tool_id, basis: "workspace", as_of, turn_running, files}`; [what it can say in each state](#diffs-in-the-stream) | `200` | `404` `session_not_found`, `409` `sandbox_not_running` (a suspended session is not woken), `409` `no_git_repo`, `502` `sandbox_error` |
 | `GET /api/sessions/{id}/modes` | The session's [mode](#session-modes), the cap on it, which modes can be picked, and the agent's own modes | `200` | `404` `session_not_found`, `500` |
 | `PUT /api/sessions/{id}/mode` | Pick the session's mode `{mode}`: `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`; takes effect at the next turn | `200` | `400` `unknown_mode` `unknown_agent_mode` `agent_mode_not_selectable` `mode_unsupported_harness`, `403` `mode_above_ceiling`, `404` `session_not_found`, `409` `agent_modes_unknown`, `500` |
-| `GET /api/harness-agents/{id}/modes` | The modes a **new** session on the caller's own harness agent would offer, before any session exists: the same view as `GET /api/sessions/{id}/modes` for a session that picked nothing and ran no turn (the web's New chat picker). The pick then rides on the web's chat create, `POST /api/chat/sessions` with `mode`, checked like `PUT …/mode` (no `agent:<id>`: no turn has run) and stored on the row, so the first turn runs in it | `200` | `404` `agent_not_found` (someone else's, gone, or not a harness agent), `500` |
 
 Opening a session first asks the server's session admission (`SessionAdmission`,
 `server/src/sessions/admission.rs`), before anything is written for it. `POST /api/sessions` checks
@@ -697,7 +729,10 @@ makes room: the user's least recently used session there that is idle by the rea
 turn using it, CPU at or below `SESSION_CPU_QUIESCENT_MILLICORES` in a fresh sample, no model call
 since its last turn) and whose sandbox is running is suspended, its files kept, and the start is
 tried once more (`server/src/sessions/room.rs`). When no other session qualifies the turn is
-refused: `409` and JSON-RPC code `-32611`, on both entry points.
+refused. The workload is found full only when a session's sandbox is started, by which time its turn
+has opened its stream, so the refusal ends that stream: an `error` event with code `session_limit`,
+then `failed` ([a turn that waits for its sandbox](#a-turn-that-waits-for-its-sandbox)). A turn that had
+not begun to wait is answered `409` with JSON-RPC code `-32611` instead, on both entry points.
 
 List the harnesses:
 
@@ -742,13 +777,20 @@ Content-Type: application/json
     "last_turn_at": null,
     "suspended_at": null,
     "workspace_repo": "https://github.com/acme/app.git",
-    "desired_mode": null
+    "desired_mode": null,
+    "running_turn_id": null,
+    "title": "Coding session",
+    "created_at": "2026-12-02T09:00:00Z"
   }
 }
 ```
 
 `desired_mode` is the [mode](#session-modes) the user picked (`plan`, `ask`, `auto_edit`, `auto` or
-`agent:<id>`), `null` until they pick one. `GET /api/sessions/{id}` returns the same object. Someone else's session is
+`agent:<id>`), `null` until they pick one. `running_turn_id` is the A2A task id of the turn running
+now, which `tasks/resubscribe` and `tasks/cancel` take (section 3); `null` when no turn runs, while
+the open starts the sandbox included. `title` is the session's chat title: `Coding session` until its first
+message names it. A superuser's listing of another user's sessions leaves `running_turn_id` and `title`
+`null`, as it leaves out the repository. `GET /api/sessions/{id}` returns the same object. Someone else's session is
 `404 {"error": "session not found", "code": "session_not_found"}`.
 
 Suspend a session, then the answer while another suspend is finishing:
@@ -868,8 +910,8 @@ ask (one that is not Claude Code, Codex or OpenCode) therefore runs only in a se
 
 **The cap.** An administrator can limit the highest mode a session on an agent may use:
 `PUT /api/agents/{id}` with `"max_session_mode": "plan" | "ask" | "auto_edit" | "auto"`, or `null` to
-clear it (workspace admins only, a superuser or `role = 'admin'`, both to set and to clear: a member who owns
-the agent cannot lift it; an update that leaves the field out keeps it). With no cap, `auto` is off by default
+clear it (superusers only, both to set and to clear: a cap the agent's owner could lift would not be
+one; an update that leaves the field out keeps it). With no cap, `auto` is off by default
 (TECH-2026-019 §3): a session can be picked into at most `auto_edit`, and no higher than its agent's
 own configuration already allows, so `ask` while the agent's HITL flag is on. A harness agent is its
 user's own and so is its HITL flag, which is why the flag alone does not decide: only a superuser's

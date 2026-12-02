@@ -177,7 +177,18 @@ pub struct ListedSession {
     #[sqlx(flatten)]
     pub row: SessionRow,
     pub harness_id: Option<String>,
+    /// The session's chat title: its first message, or the placeholder until it has one.
+    pub title: Option<String>,
     pub sort_at: DateTime<Utc>,
+}
+
+/// A harness session with the catalog id of the harness its agent runs and its chat title.
+#[derive(Debug, FromRow)]
+pub struct HarnessSession {
+    #[sqlx(flatten)]
+    pub row: SessionRow,
+    pub harness_id: Option<String>,
+    pub title: Option<String>,
 }
 
 /// The mode a session's turns were last held to (`chat_sessions.turn_mode`).
@@ -307,26 +318,16 @@ impl SessionStore {
         .await
     }
 
-    /// A harness session by id, with the catalog id of the harness its agent runs; any other
-    /// kind of chat session is `None`.
-    pub async fn get_with_harness(
-        &self,
-        session_id: &str,
-    ) -> sqlx::Result<Option<(SessionRow, Option<String>)>> {
-        #[derive(FromRow)]
-        struct WithHarness {
-            #[sqlx(flatten)]
-            row: SessionRow,
-            harness_id: Option<String>,
-        }
-        let found: Option<WithHarness> = sqlx::query_as(&format!(
-            "SELECT {COLUMNS}, a.harness_id FROM {FROM} \
+    /// A harness session by id, with the catalog id of the harness its agent runs and its title;
+    /// any other kind of chat session is `None`.
+    pub async fn get_with_harness(&self, session_id: &str) -> sqlx::Result<Option<HarnessSession>> {
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS}, a.harness_id, s.title FROM {FROM} \
              WHERE s.session_id = $1 AND s.deleted_at IS NULL"
         ))
         .bind(session_id)
         .fetch_optional(&self.db)
-        .await?;
-        Ok(found.map(|f| (f.row, f.harness_id)))
+        .await
     }
 
     /// A harness session by id; any other kind of chat session is `None`.
@@ -351,7 +352,8 @@ impl SessionStore {
         limit: i64,
     ) -> sqlx::Result<Vec<ListedSession>> {
         sqlx::query_as(&format!(
-            "SELECT {COLUMNS}, a.harness_id, COALESCE(s.last_turn_at, s.created_at) AS sort_at \
+            "SELECT {COLUMNS}, a.harness_id, s.title, \
+                    COALESCE(s.last_turn_at, s.created_at) AS sort_at \
              FROM {FROM} \
              WHERE s.user_id = $1 AND s.deleted_at IS NULL \
                AND ($2::text IS NULL OR a.harness_id = $2) \
@@ -680,6 +682,20 @@ impl SessionStore {
         .execute(&self.db)
         .await
         .map(|done| done.rows_affected() == 1)
+    }
+
+    /// The mode the session's turns were last held to; `None` when there is no such live session.
+    pub async fn turn_mode(&self, session_id: &str) -> sqlx::Result<Option<RecordedTurnMode>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT turn_mode FROM chat_sessions WHERE session_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row.map(|(mode,)| match mode {
+            Some(mode) => RecordedTurnMode::Held(mode),
+            None => RecordedTurnMode::NotYet,
+        }))
     }
 
     /// Move a session's runtime state on behalf of the turn holding `lease`; same guard as

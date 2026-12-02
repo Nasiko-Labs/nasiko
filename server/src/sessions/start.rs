@@ -40,6 +40,17 @@ pub fn is_starting(row: &SessionRow) -> bool {
             .is_some_and(|id| id.starts_with(START_ID_PREFIX))
 }
 
+/// The A2A task id of the turn running in the session now, which `tasks/resubscribe` and
+/// `tasks/cancel` take: `None` when nothing holds the lease, the lease has lapsed, or a start
+/// holds it.
+pub fn running_turn_id(row: &SessionRow) -> Option<&str> {
+    let lease_live = row
+        .lease_expires_at
+        .is_some_and(|expires| expires > chrono::Utc::now());
+    let id = row.active_turn_id.as_deref()?;
+    (row.turn_owner.is_some() && lease_live && !id.starts_with(START_ID_PREFIX)).then_some(id)
+}
+
 /// How often [`wait_out`] reads the row again.
 const START_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -122,6 +133,7 @@ pub async fn begin(state: &AppState, session_id: &str, agent_id: Uuid) -> bool {
         flow_id: &flow_id,
         lease: &lease,
         lease_lost: &lease_lost,
+        outlet: None,
     };
     if let Err(failure) = mark_starting(&start).await {
         drop(beat);
@@ -138,6 +150,7 @@ pub async fn begin(state: &AppState, session_id: &str, agent_id: Uuid) -> bool {
             flow_id: &flow_id,
             lease: &lease,
             lease_lost: &lease_lost,
+            outlet: None,
         };
         let outcome = provision_sandbox(&start).await.map(drop);
         drop(beat);
@@ -214,5 +227,28 @@ mod tests {
         assert!(!is_starting(&row(Some("replica"), Some("task-1"))));
         assert!(!is_starting(&row(None, Some("start:abc"))));
         assert!(!is_starting(&row(Some("replica"), None)));
+    }
+
+    fn leased(turn_owner: Option<&str>, active_turn_id: Option<&str>, secs: i64) -> SessionRow {
+        SessionRow {
+            lease_expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(secs)),
+            ..row(turn_owner, active_turn_id)
+        }
+    }
+
+    #[test]
+    fn only_a_turn_holding_a_live_lease_is_the_running_turn() {
+        let turn = leased(Some("replica"), Some("task-1"), 30);
+        assert_eq!(running_turn_id(&turn), Some("task-1"));
+        assert_eq!(
+            running_turn_id(&leased(Some("replica"), Some("start:abc"), 30)),
+            None
+        );
+        assert_eq!(
+            running_turn_id(&leased(Some("replica"), Some("task-1"), -1)),
+            None
+        );
+        assert_eq!(running_turn_id(&leased(None, Some("task-1"), 30)), None);
+        assert_eq!(running_turn_id(&row(Some("replica"), Some("task-1"))), None);
     }
 }
