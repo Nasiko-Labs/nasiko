@@ -4,12 +4,13 @@
  * and Retry) and empty state, so one failed query never blanks the page.
  */
 import { AlertTriangle, Lock, RotateCw } from 'lucide-react'
-import type { ReactNode, Ref } from 'react'
+import { useEffect, type ReactNode, type Ref } from 'react'
 import { Alert, AlertDescription, AlertTitle } from '@nasiko/ui/primitives/alert'
 import { Button } from '@nasiko/ui/primitives/button'
 import { Card, CardAction, CardDescription, CardHeader } from '@nasiko/ui/primitives/card'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { ApiError } from '@nasiko/data-access/client'
+import { errorShown } from '@nasiko/ui/lib/errorShown'
 import { cn } from '@nasiko/ui/lib/utils'
 import { EmptyState } from './state-card'
 
@@ -83,6 +84,9 @@ export function PanelError({
   what: string
 }) {
   const api = error instanceof ApiError ? error : null
+  useEffect(() => {
+    errorShown('panel', api ? String(api.status) : 'error')
+  }, [api])
   // A 403 is an answer, not a failure: nothing to retry until someone grants access.
   if (api?.isForbidden) {
     return (

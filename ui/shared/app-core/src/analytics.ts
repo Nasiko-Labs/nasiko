@@ -7,6 +7,8 @@
  * Switzerland require. A Global Privacy Control or Do Not Track signal is a "no" that the person can't be asked to
  * override from a banner (they can still turn it on in Settings → Privacy).
  */
+import { onErrorShown } from '@nasiko/ui/lib/errorShown'
+
 interface ReoIdentity {
   username: string
   type: 'email'
@@ -178,10 +180,21 @@ export type ProductEvent =
   | 'chat_message_sent'
   | 'llm_key_saved'
   | 'error_shown'
+  | 'item_opened'
 /** The only properties a product event carries (the server drops any other): no free text, no names. */
 export type ProductProps = Partial<
   Record<
-    'route' | 'method' | 'status' | 'provider' | 'mode' | 'area' | 'code' | 'kind' | 'count',
+    | 'route'
+    | 'from_route'
+    | 'origin'
+    | 'method'
+    | 'status'
+    | 'provider'
+    | 'mode'
+    | 'area'
+    | 'code'
+    | 'kind'
+    | 'count',
     string | number | boolean
   >
 >
@@ -198,9 +211,27 @@ export function setProductSink(fn: ProductSink): () => void {
 
 /** Records a product event where the edition sends them; never throws, never blocks. */
 export function productEvent(event: ProductEvent, props: ProductProps = {}) {
+  if (event === 'app_page_view' && typeof props.route === 'string') {
+    currentRoute = props.route
+    errorsSeen.clear()
+  }
   try {
     productSink?.(event, props)
   } catch {
     // Analytics never breaks the app.
   }
 }
+
+/**
+ * Error cards inside a page (`PanelError`, an error `StateCard`) report as `error_shown` with the page's route as
+ * `area` (a whole-page failure already does, from `RouteStates`). Once per card kind and status per page view, so a
+ * Retry that fails again, or a re-render, isn't counted again.
+ */
+let currentRoute = 'unknown'
+const errorsSeen = new Set<string>()
+onErrorShown((card, code) => {
+  const key = `${card}:${code}`
+  if (errorsSeen.has(key)) return
+  errorsSeen.add(key)
+  productEvent('error_shown', { area: currentRoute, kind: card, code })
+})
