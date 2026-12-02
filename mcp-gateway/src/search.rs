@@ -17,7 +17,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use nasiko_orchestrator::llm_backend::{LlmCallContext, SharedLlmBackend};
+use nasiko_orchestrator::llm_backend::{EmbedRole, LlmCallContext, SharedLlmBackend};
 
 use crate::error::Result;
 use crate::permissions::EffectiveAccess;
@@ -298,15 +298,15 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (na * nb)
 }
 
-/// Persisted vectors whose recorded identity matches `identity`.
+/// Persisted vectors whose recorded identity is one of `identities`, the ones still current.
 fn reusable_vectors(
     existing: HashMap<(Uuid, String), Vec<f32>>,
     models: &HashMap<(Uuid, String), String>,
-    identity: &str,
+    identities: &[String],
 ) -> HashMap<(Uuid, String), Vec<f32>> {
     existing
         .into_iter()
-        .filter(|(key, _)| models.get(key).is_some_and(|m| m == identity))
+        .filter(|(key, _)| models.get(key).is_some_and(|m| identities.contains(m)))
         .collect()
 }
 
@@ -351,28 +351,59 @@ impl EmbeddingClient {
         }
     }
 
-    async fn embed_batch(&self, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, String> {
+    /// Tool texts as vectors to store, each with the identity it's stored under: the provider's,
+    /// or, for a chunk embedded while it was down, the lifted one.
+    async fn embed_for_storage(
+        &self,
+        texts: &[String],
+    ) -> std::result::Result<Vec<(String, Vec<f32>)>, String> {
         let call: LlmCallContext = Self::call();
-        let mut all: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        let mut all: Vec<(String, Vec<f32>)> = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(EMBED_CHUNK) {
-            let vectors: Vec<Vec<f32>> = self.backend.embed(&call, &self.model, chunk).await?;
-            if vectors.len() != chunk.len() {
-                return Err(format!(
-                    "embedding backend returned {} vectors for {} inputs",
-                    vectors.len(),
-                    chunk.len()
-                ));
-            }
-            all.extend(vectors);
+            let stored = self
+                .backend
+                .embed_for_storage(&call, &self.model, chunk)
+                .await?;
+            check_count(stored.vectors.len(), chunk.len())?;
+            let identity = stored.identity;
+            all.extend(
+                stored
+                    .vectors
+                    .into_iter()
+                    .map(|vector| (identity.clone(), vector)),
+            );
         }
         Ok(all)
     }
 
-    async fn embed_one(&self, text: &str) -> std::result::Result<Vec<f32>, String> {
-        let mut results: Vec<Vec<f32>> = self.embed_batch(&[text.to_string()]).await?;
-        results
-            .pop()
-            .ok_or_else(|| "embedding backend returned empty result".to_string())
+    /// A query as a vector to search with, and whether a local model made it.
+    async fn embed_question(&self, text: &str) -> std::result::Result<(Vec<f32>, bool), String> {
+        let found = self
+            .backend
+            .embed_for_search(
+                &Self::call(),
+                &self.model,
+                &[text.to_string()],
+                EmbedRole::Query,
+            )
+            .await?;
+        check_count(found.vectors.len(), 1)?;
+        let vector = found
+            .vectors
+            .into_iter()
+            .next()
+            .ok_or_else(|| "embedding backend returned empty result".to_string())?;
+        Ok((vector, found.local))
+    }
+}
+
+fn check_count(returned: usize, sent: usize) -> std::result::Result<(), String> {
+    if returned == sent {
+        Ok(())
+    } else {
+        Err(format!(
+            "embedding backend returned {returned} vectors for {sent} inputs"
+        ))
     }
 }
 
@@ -415,9 +446,9 @@ impl SemanticSearchIndex {
             "{:x}",
             Sha256::new().chain_update(query.as_bytes()).finalize()
         );
-        // Key by the provider/model that actually serves the embedding, so a
-        // provider switch never reuses vectors from another embedding space.
-        let identity: String = self.client.backend.embedding_identity(&self.client.model);
+        // Key by the space the vector is searched in, so a provider or space switch never
+        // reuses vectors from another embedding space.
+        let identity: String = self.client.backend.search_identity(&self.client.model);
         let cache_key = format!("mcp:qemb:{}:{}", identity, &hash[..16]);
 
         // Check Redis cache.
@@ -428,10 +459,11 @@ impl SemanticSearchIndex {
             return Ok(bytes_to_f32_vec(&bytes));
         }
 
-        let embedding = self.client.embed_one(query).await?;
+        let (embedding, local) = self.client.embed_question(query).await?;
 
-        // Cache for 10 minutes (covers a full multi-turn conversation).
-        if let Ok(mut conn) = self.redis.connection().await {
+        // Cache for 10 minutes (covers a full multi-turn conversation). A vector the local model
+        // made while the provider was down isn't cached, so the provider's comes back with it.
+        if !local && let Ok(mut conn) = self.redis.connection().await {
             let _: std::result::Result<(), _> = redis::AsyncCommands::set_ex(
                 &mut conn,
                 &cache_key,
@@ -530,19 +562,28 @@ impl ToolSearchIndex for SemanticSearchIndex {
             return Ok(());
         }
 
-        // Stored rows record the provider/model that served them; a switch re-embeds.
-        let identity: String = self.client.backend.embedding_identity(&self.client.model);
+        // Stored rows record the identity they were stored under; one that's no longer current
+        // (a provider switch) re-embeds. A vector made while the provider was down stays current.
+        let backend = &self.client.backend;
+        let identities: Vec<String> = backend.stored_identities(&self.client.model);
 
-        // Load existing embeddings from DB, keeping only vectors from the current identity
-        // so a failed re-embed never ranks new-model queries against old-model vectors.
+        // Load existing embeddings from DB, keeping only current ones, as index vectors, so a
+        // failed re-embed never ranks new-model queries against old-model vectors.
         let existing_model: HashMap<(Uuid, String), String> = load_embedding_models(db).await?;
         let existing: HashMap<(Uuid, String), Vec<f32>> =
-            reusable_vectors(load_embeddings(db).await?, &existing_model, &identity);
+            reusable_vectors(load_embeddings(db).await?, &existing_model, &identities)
+                .into_iter()
+                .filter_map(|(key, stored)| {
+                    let identity = existing_model.get(&key)?;
+                    backend
+                        .to_search_space(identity, stored)
+                        .map(|vector| (key, vector))
+                })
+                .collect();
         let mut texts_to_embed: Vec<(usize, String)> = Vec::new();
         for (i, tool) in tools.iter().enumerate() {
             let key = (tool.connector_id, tool.tool_name.clone());
-            let needs_embed = !matches!((existing.get(&key), existing_model.get(&key)), (Some(_), Some(model)) if model == &identity);
-            if needs_embed {
+            if !existing.contains_key(&key) {
                 texts_to_embed.push((
                     i,
                     tool_search_text(&tool.tool_name, tool.description.as_deref()),
@@ -555,10 +596,10 @@ impl ToolSearchIndex for SemanticSearchIndex {
         if !texts_to_embed.is_empty() {
             tracing::info!(count = texts_to_embed.len(), "embedding new/changed tools");
             let texts: Vec<String> = texts_to_embed.iter().map(|(_, t)| t.clone()).collect();
-            match self.client.embed_batch(&texts).await {
+            match self.client.embed_for_storage(&texts).await {
                 Ok(embeddings) => {
                     let mut db_rows: Vec<(Uuid, String, Vec<u8>, String)> = Vec::new();
-                    for ((idx, _), emb) in texts_to_embed.iter().zip(embeddings) {
+                    for ((idx, _), (identity, emb)) in texts_to_embed.iter().zip(embeddings) {
                         let tool = &tools[*idx];
                         db_rows.push((
                             tool.connector_id,
@@ -566,7 +607,9 @@ impl ToolSearchIndex for SemanticSearchIndex {
                             f32_vec_to_bytes(&emb),
                             identity.clone(),
                         ));
-                        new_embeddings.insert(*idx, emb);
+                        if let Some(vector) = backend.to_search_space(&identity, emb) {
+                            new_embeddings.insert(*idx, vector);
+                        }
                     }
                     if let Err(e) = upsert_embeddings(db, &db_rows).await {
                         tracing::warn!(error = %e, "failed to persist tool embeddings");
@@ -715,13 +758,29 @@ mod tests {
             (a.clone(), "openai/text-embedding-3-small".to_string()),
             (b.clone(), "gemini/gemini-embedding-001".to_string()),
         ]);
-        let kept: HashMap<(Uuid, String), Vec<f32>> =
-            reusable_vectors(existing.clone(), &models, "gemini/gemini-embedding-001");
+        let kept: HashMap<(Uuid, String), Vec<f32>> = reusable_vectors(
+            existing.clone(),
+            &models,
+            &["gemini/gemini-embedding-001".to_string()],
+        );
         assert_eq!(kept.len(), 1);
         assert_eq!(kept.get(&b), Some(&vec![2.0]));
 
-        let none: HashMap<(Uuid, String), Vec<f32>> =
-            reusable_vectors(existing, &models, "vertex/text-embedding-005");
+        let both: HashMap<(Uuid, String), Vec<f32>> = reusable_vectors(
+            existing.clone(),
+            &models,
+            &[
+                "openai/text-embedding-3-small".to_string(),
+                "gemini/gemini-embedding-001".to_string(),
+            ],
+        );
+        assert_eq!(both.len(), 2);
+
+        let none: HashMap<(Uuid, String), Vec<f32>> = reusable_vectors(
+            existing,
+            &models,
+            &["vertex/text-embedding-005".to_string()],
+        );
         assert!(none.is_empty());
         let rebuilt: Vec<Vec<f32>> = vec![Vec::new(), Vec::new()];
         assert!(!has_semantic_vectors(&rebuilt));
@@ -1166,7 +1225,7 @@ mod tests {
             model: "m".into(),
         };
         let err: String = client
-            .embed_batch(&["a".to_string(), "b".to_string()])
+            .embed_for_storage(&["a".to_string(), "b".to_string()])
             .await
             .unwrap_err();
         assert!(err.contains("1 vectors for 2 inputs"), "{err}");

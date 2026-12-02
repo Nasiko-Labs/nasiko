@@ -9,6 +9,8 @@
 pub mod chat_models;
 pub mod custom_providers;
 pub mod fallback_backend;
+#[cfg(test)]
+mod fallback_cases_tests;
 pub mod model_registry;
 pub mod platform_backend;
 pub mod providers;

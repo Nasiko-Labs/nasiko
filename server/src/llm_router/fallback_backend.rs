@@ -55,7 +55,7 @@ impl EmbeddingFallback {
         )
     }
 
-    fn with_timings(
+    pub(crate) fn with_timings(
         assets: EmbeddingAssets,
         local_model: Arc<dyn LocalModel>,
         provider_timeout: Duration,

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::error::RouterError;
-use crate::llm_backend::{LlmCallContext, SharedLlmBackend};
+use crate::llm_backend::{EmbedRole, LlmCallContext, SearchEmbeddings, SharedLlmBackend};
 use crate::types::AgentCard;
 
 /// In-process router route for embeddings: backend plus who the call is billed to.
@@ -89,42 +89,65 @@ pub async fn embed_and_store_agent(
     Ok(embedding)
 }
 
-/// [`embed_and_store_agent`] through the in-process LLM router.
+/// [`embed_and_store_agent`] through the in-process LLM router. Returns the stored vector: the
+/// provider's, or, while the provider is down, a local vector the backend lifted to its width.
 pub async fn embed_and_store_agent_routed(
     pool: &PgPool,
     agent: &AgentCard,
     routed: &RoutedEmbedder,
     model: &str,
 ) -> Result<Vec<f32>, RouterError> {
+    embed_and_store_agent_routed_tagged(pool, agent, routed, model)
+        .await
+        .map(|(_, embedding)| embedding)
+}
+
+/// [`embed_and_store_agent_routed`], with the identity the vector was stored under.
+async fn embed_and_store_agent_routed_tagged(
+    pool: &PgPool,
+    agent: &AgentCard,
+    routed: &RoutedEmbedder,
+    model: &str,
+) -> Result<(String, Vec<f32>), RouterError> {
     let prompt = agent_prompt(agent);
-    let embedding: Vec<f32> = routed_embed(routed, model, std::slice::from_ref(&prompt))
-        .await?
+    let stored = routed
+        .backend
+        .embed_for_storage(&routed.call, model, std::slice::from_ref(&prompt))
+        .await
+        .map_err(|e| RouterError::Embedding(format!("router embeddings failed: {e}")))?;
+    let embedding: Vec<f32> = exactly(stored.vectors, 1)?
         .into_iter()
         .next()
         .ok_or_else(|| RouterError::Embedding("empty embedding response".into()))?;
-    let identity: String = routed.backend.embedding_identity(model);
-    persist_agent_embedding(pool, agent, &identity, &prompt, &embedding).await;
-    Ok(embedding)
+    persist_agent_embedding(pool, agent, &stored.identity, &prompt, &embedding).await;
+    Ok((stored.identity, embedding))
 }
 
-async fn routed_embed(
+/// Vectors to search with, through the router: in the backend's search space.
+async fn routed_search(
     routed: &RoutedEmbedder,
     model: &str,
     texts: &[String],
-) -> Result<Vec<Vec<f32>>, RouterError> {
-    let out: Vec<Vec<f32>> = routed
+    role: EmbedRole,
+) -> Result<SearchEmbeddings, RouterError> {
+    let mut found = routed
         .backend
-        .embed(&routed.call, model, texts)
+        .embed_for_search(&routed.call, model, texts, role)
         .await
         .map_err(|e| RouterError::Embedding(format!("router embeddings failed: {e}")))?;
-    if out.len() != texts.len() {
-        return Err(RouterError::Embedding(format!(
-            "expected {} embeddings, got {}",
-            texts.len(),
-            out.len()
-        )));
+    found.vectors = exactly(found.vectors, texts.len())?;
+    Ok(found)
+}
+
+fn exactly(vectors: Vec<Vec<f32>>, expected: usize) -> Result<Vec<Vec<f32>>, RouterError> {
+    if vectors.len() == expected {
+        Ok(vectors)
+    } else {
+        Err(RouterError::Embedding(format!(
+            "expected {expected} embeddings, got {}",
+            vectors.len()
+        )))
     }
-    Ok(out)
 }
 
 async fn persist_agent_embedding(
@@ -228,11 +251,12 @@ impl VectorStore {
             tracing::debug!("No embeddings backend configured — Stage 1 (vector store) disabled");
             return Self::disabled_from(agents);
         }
-        // Hash with the provider/model that actually serves the vector, matching
-        // what `persist_agent_embedding` stores, so a provider switch re-embeds.
-        let identity: String = match &routed {
-            Some(r) => r.backend.embedding_identity(&model),
-            None => model.clone(),
+        // Hash with the identities a current vector may be stored under, matching what
+        // `persist_agent_embedding` stores, so a provider switch re-embeds. Through the router
+        // that's the provider's, plus the one a vector made while it was down is stored under.
+        let identities: Vec<String> = match &routed {
+            Some(r) => r.backend.stored_identities(&model),
+            None => vec![model.clone()],
         };
 
         let mut embedded = Vec::with_capacity(agents.len());
@@ -240,15 +264,19 @@ impl VectorStore {
         let mut stored_misses = 0usize;
 
         for agent in &agents {
-            let content_hash = agent_content_hash(&agent_prompt(agent), &identity);
-
-            if let (Some(emb), Some(stored_hash)) = (&agent.embedding, agent.embedding_content_hash)
-                && stored_hash == content_hash
-            {
+            let prompt = agent_prompt(agent);
+            let current = match (&agent.embedding, agent.embedding_content_hash) {
+                (Some(emb), Some(stored_hash)) => identities
+                    .iter()
+                    .find(|identity| agent_content_hash(&prompt, identity) == stored_hash)
+                    .and_then(|identity| index_vector(&routed, identity, emb.clone())),
+                _ => None,
+            };
+            if let Some(embedding) = current {
                 stored_hits += 1;
                 embedded.push(EmbeddedAgent {
                     agent: agent.clone(),
-                    embedding: emb.clone(),
+                    embedding,
                 });
                 continue;
             }
@@ -256,7 +284,15 @@ impl VectorStore {
             stored_misses += 1;
             let embed_start = Instant::now();
             let result: Result<Vec<f32>, RouterError> = match &routed {
-                Some(r) => embed_and_store_agent_routed(pool, agent, r, &model).await,
+                Some(r) => embed_and_store_agent_routed_tagged(pool, agent, r, &model)
+                    .await
+                    .and_then(|(identity, stored)| {
+                        index_vector(&routed, &identity, stored).ok_or_else(|| {
+                            RouterError::Embedding(format!(
+                                "a vector stored as {identity} doesn't fit the search space"
+                            ))
+                        })
+                    }),
                 None => embed_and_store_agent(pool, agent, &api_key, &base_url, &model).await,
             };
             match result {
@@ -391,19 +427,19 @@ impl VectorStore {
         hit
     }
 
-    /// Provider/model the embedding actually runs on: the router's resolved route, or
-    /// the configured model on the direct OpenAI path.
-    fn embedding_identity(&self) -> String {
+    /// The space this store's vectors live in: the router's search space for its resolved
+    /// provider/model, or the configured model on the direct OpenAI path.
+    fn search_identity(&self) -> String {
         match &self.routed {
-            Some(r) => r.backend.embedding_identity(&self.model),
+            Some(r) => r.backend.search_identity(&self.model),
             None => format!("direct/{}", self.model),
         }
     }
 
-    /// Cache key for `text`: content plus resolved provider/model, so a provider or model
-    /// switch (e.g. Vertex 768-dim -> Gemini 3072-dim) never returns a stale vector.
+    /// Cache key for `text`: content plus the search space, so a provider, model or space switch
+    /// (e.g. Vertex 768-dim -> Gemini 3072-dim) never returns a stale vector.
     fn text_cache_key(&self, text: &str) -> i64 {
-        text_cache_key(&self.embedding_identity(), text)
+        text_cache_key(&self.search_identity(), text)
     }
 
     fn store_embedding(&self, text: &str, embedding: &[f32]) {
@@ -418,8 +454,9 @@ impl VectorStore {
         }
     }
 
-    /// Embed a single text string — reused by Reranker for history embedding.
-    /// Consults `text_cache` first when this store has one.
+    /// Embed a question (a query, or history plus a query, as the Reranker sends) to search with.
+    /// Consults `text_cache` first when this store has one. A vector the local model made while
+    /// the provider was down isn't cached, so the provider's comes back once it answers.
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
         if !self.enabled {
             return Err(RouterError::Embedding("vector store is disabled".into()));
@@ -427,25 +464,35 @@ impl VectorStore {
         if let Some(cached) = self.cached_embedding(text) {
             return Ok(cached);
         }
-        let embedding: Vec<f32> = match &self.routed {
-            Some(r) => routed_embed(r, &self.model, &[text.to_string()])
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| RouterError::Embedding("empty embedding response".into()))?,
+        let (embedding, local): (Vec<f32>, bool) = match &self.routed {
+            Some(r) => {
+                let found =
+                    routed_search(r, &self.model, &[text.to_string()], EmbedRole::Query).await?;
+                let embedding = found
+                    .vectors
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| RouterError::Embedding("empty embedding response".into()))?;
+                (embedding, found.local)
+            }
             None => {
                 let client = Client::new();
-                embed_text(&client, &self.api_key, &self.base_url, &self.model, text).await?
+                let embedding =
+                    embed_text(&client, &self.api_key, &self.base_url, &self.model, text).await?;
+                (embedding, false)
             }
         };
-        self.store_embedding(text, &embedding);
+        if !local {
+            self.store_embedding(text, &embedding);
+        }
         Ok(embedding)
     }
 
-    /// Embed multiple texts, fetching only the ones missing from `text_cache`
-    /// in a single request — lets callers that need one embedding per
-    /// candidate (e.g. PACMS's coverage/diversity scoring) pay for at most one
-    /// HTTP round-trip per call, and none at all once the pool is warm.
+    /// Embed multiple texts as items (history messages and turns, compared against a question),
+    /// fetching only the ones missing from `text_cache` in a single request — lets callers that
+    /// need one embedding per candidate (e.g. PACMS's coverage/diversity scoring) pay for at most
+    /// one HTTP round-trip per call, and none at all once the pool is warm. Local vectors made
+    /// while the provider was down aren't cached.
     pub async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, RouterError> {
         if !self.enabled {
             return Err(RouterError::Embedding("vector store is disabled".into()));
@@ -468,22 +515,28 @@ impl VectorStore {
 
         if !misses.is_empty() {
             let miss_texts: Vec<String> = misses.iter().map(|(_, t)| t.clone()).collect();
-            let fetched: Vec<Vec<f32>> = match &self.routed {
-                Some(r) => routed_embed(r, &self.model, &miss_texts).await?,
+            let (fetched, local): (Vec<Vec<f32>>, bool) = match &self.routed {
+                Some(r) => {
+                    let found = routed_search(r, &self.model, &miss_texts, EmbedRole::Item).await?;
+                    (found.vectors, found.local)
+                }
                 None => {
                     let client = Client::new();
-                    embed_texts(
+                    let fetched = embed_texts(
                         &client,
                         &self.api_key,
                         &self.base_url,
                         &self.model,
                         &miss_texts,
                     )
-                    .await?
+                    .await?;
+                    (fetched, false)
                 }
             };
             for ((i, text), emb) in misses.into_iter().zip(fetched) {
-                self.store_embedding(&text, &emb);
+                if !local {
+                    self.store_embedding(&text, &emb);
+                }
                 result[i] = Some(emb);
             }
         }
@@ -548,6 +601,19 @@ impl VectorStore {
         }
 
         scored.into_iter().take(k).map(|(_, a)| a.clone()).collect()
+    }
+}
+
+/// A stored vector as an index vector: through the router, in the backend's search space (`None`
+/// if it can't be used there); on the direct path, unchanged.
+fn index_vector(
+    routed: &Option<RoutedEmbedder>,
+    identity: &str,
+    stored: Vec<f32>,
+) -> Option<Vec<f32>> {
+    match routed {
+        Some(r) => r.backend.to_search_space(identity, stored),
+        None => Some(stored),
     }
 }
 
