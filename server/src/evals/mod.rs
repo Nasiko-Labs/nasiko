@@ -7,7 +7,9 @@
 //! models (each one of the caller's LLM configs), grading every attempt. The work is a durable
 //! job queue (`jobs`) on a container backend the composition root installs (`runner`).
 //!
-//! - harnesses, sessions, datasets, tasks, runs: `api`
+//! - evals (a dataset of tasks and its runs), tasks, models, routing: `api`, shaped by `view`
+//!   (the build, tasks and results), `discover` (context, sessions, labels) and `insights`
+//!   (prices, routing savings, monthly spend, step times)
 //! - `GET /evals/usage?run=<run>` — the caller's own attempts whose tag starts with `<run>:`,
 //!   one entry per attempt, in tag order, cursor-paged.
 //! - `POST /evals/price` — the cost of a token count the router never saw (the original
@@ -18,9 +20,11 @@
 pub(crate) mod api;
 mod attempt;
 mod build;
+pub mod discover;
 mod forge;
 mod harvest;
 mod identity;
+pub mod insights;
 pub mod jobs;
 mod llm;
 mod price;
@@ -30,6 +34,7 @@ mod sessions;
 mod steps;
 mod store;
 mod usage;
+pub mod view;
 
 use axum::{
     Json, Router,
@@ -45,45 +50,43 @@ use crate::auth::Claims;
 use crate::state::AppState;
 
 pub use api::{
-    CreateDataset, CreateRun, DatasetSummary, DatasetView, HarnessList, ModelView, OriginalView,
-    Progress, ResultView, ReviewBody, RunSummary, RunView, SessionList, TaskView,
+    AttemptDetail, CreateEval, CreateRun, DiffFile, DiffLine, KeptTests, ReviewBody, StepView,
+    TaskDetail, TestCount, UpdateEval,
 };
 pub use price::{PriceRequest, PricedTokens};
-pub use sessions::{Harness, Ineligible, SessionSummary};
-pub use store::RunModel;
 pub use usage::{AttemptUsage, UsageParams};
 
+/// Static paths come before `/evals/{id}` in matching, so an eval id never shadows them.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/evals", get(api::list_evals).post(api::create_eval))
+        .route("/evals/context", get(api::get_context))
+        .route("/evals/team", get(api::list_team_evals))
+        .route("/evals/sessions", get(api::list_sessions))
+        .route("/evals/eligibility", get(api::get_eligibility))
+        .route("/evals/models", get(api::list_models))
+        .route("/evals/routing", get(api::get_routing))
+        .route("/evals/monitor-hint", get(api::get_monitor_hint))
+        .route("/evals/settings", get(api::org_only).put(api::org_only))
+        .route("/evals/scope", get(api::org_only))
+        .route("/evals/schedules/{id}/pause", post(api::no_schedule))
         .route("/evals/usage", get(get_usage))
         .route("/evals/price", post(post_price))
-        .route("/evals/harnesses", get(api::list_harnesses))
-        .route("/evals/harnesses/{id}/sessions", get(api::list_sessions))
-        .route(
-            "/evals/datasets",
-            get(api::list_datasets).post(api::create_dataset),
-        )
-        .route(
-            "/evals/datasets/{id}",
-            get(api::get_dataset).delete(api::delete_dataset),
-        )
-        .route("/evals/datasets/{id}/runs", post(api::create_run))
-        .route("/evals/tasks/{id}", get(api::get_task))
-        .route("/evals/tasks/{id}/review", post(api::review_task))
         .route(
             "/evals/specs/{owner}/{repo}",
             get(api::get_spec).put(api::put_spec),
         )
-        .route("/evals/runs", get(api::list_runs))
         .route(
-            "/evals/runs/{id}",
-            get(api::get_run).delete(api::delete_run),
+            "/evals/{id}",
+            get(api::get_eval)
+                .patch(api::update_eval)
+                .delete(api::delete_eval),
         )
-        .route("/evals/runs/{id}/cancel", post(api::cancel_run))
-        .route(
-            "/evals/runs/{id}/attempts/{attempt_id}",
-            get(api::get_attempt),
-        )
+        .route("/evals/{id}/runs", post(api::create_run))
+        .route("/evals/{id}/runs/{run}/cancel", post(api::cancel_run))
+        .route("/evals/{id}/tasks/{task}", get(api::get_task))
+        .route("/evals/{id}/tasks/{task}/retry", post(api::retry_task))
+        .route("/evals/{id}/tasks/{task}/review", post(api::review_task))
 }
 
 /// Starts the eval worker when this server runs evals. The composition root installs the

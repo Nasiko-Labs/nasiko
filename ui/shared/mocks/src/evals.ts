@@ -894,6 +894,7 @@ function context(ctx: EvalsCtx, now: number): EvalsContext {
     schedules: role === 'engineer' ? [] : (schedules ??= [weekly(now)]),
     github_connected: true,
     runner_available: true,
+    can_view_team: role === 'admin',
   }
 }
 
@@ -939,6 +940,24 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       if (stop) return stop
       const now = ctx.now()
       return data({ evals: visible().map((e) => summary(e, now)) })
+    }),
+
+    // Everyone else's evals as results only, for admins.
+    http.get('/api/evals/team', () => {
+      const stop = gate()
+      if (stop) return stop
+      if (roleOf(ctx) !== 'admin')
+        return HttpResponse.json(
+          { error: "the team's eval results are for admins", code: 'forbidden' },
+          { status: 403 },
+        )
+      const now = ctx.now()
+      const owners = ['Priya Shah', 'Arjun Mehta']
+      return data({
+        evals: all()
+          .slice(0, 2)
+          .map((e, i) => ({ ...summary(e, now), owner: owners[i] })),
+      })
     }),
 
     http.get('/api/evals/sessions', ({ request }) => {

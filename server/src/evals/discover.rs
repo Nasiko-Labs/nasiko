@@ -39,9 +39,16 @@ pub struct Context {
     pub chat_history: bool,
     /// Whether this server builds and runs evals (`EVAL_ENABLED` and a container backend).
     pub runner_available: bool,
+    /// Whether the person may see everyone's eval results (`GET /api/evals/team`): admins.
+    pub can_view_team: bool,
 }
 
-pub async fn context(state: &AppState, user_id: Uuid, runner_available: bool) -> Result<Context> {
+pub async fn context(
+    state: &AppState,
+    user_id: Uuid,
+    runner_available: bool,
+    can_view_team: bool,
+) -> Result<Context> {
     let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(&state.db)
@@ -57,6 +64,7 @@ pub async fn context(state: &AppState, user_id: Uuid, runner_available: bool) ->
         github_connected: forge::connection(state, user_id).await.is_ok(),
         chat_history: state.config.coding_agent_ingest.accept_chat_history,
         runner_available,
+        can_view_team,
     })
 }
 

@@ -149,6 +149,7 @@ use crate::state::AppState;
         crate::evals::api::get_eligibility,
         crate::evals::api::create_eval,
         crate::evals::api::list_evals,
+        crate::evals::api::list_team_evals,
         crate::evals::api::get_eval,
         crate::evals::api::update_eval,
         crate::evals::api::delete_eval,

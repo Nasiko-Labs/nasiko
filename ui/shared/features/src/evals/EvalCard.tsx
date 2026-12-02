@@ -1,6 +1,8 @@
 /**
  * One eval on the home page (PRD "Eval card"): the whole card is a link to its results. Title, what it covered, the
- * cost-first headline, then a row per model: tasks solved, total cost, and the change against the baseline.
+ * cost-first headline, then a row per model: tasks solved, total cost, and the change against the baseline. With an
+ * `owner` it is someone else's eval in an admin's team view: their results, no link, since the eval itself (requests,
+ * fixes, agent steps) stays theirs.
  */
 import { Link } from '@tanstack/react-router'
 import { ChevronRight } from 'lucide-react'
@@ -12,7 +14,7 @@ import type { EvalSummary, Role } from './types'
 
 const sameDay = (iso: string) => new Date(iso).toDateString() === new Date().toDateString()
 
-export function EvalCard({ ev, role }: { ev: EvalSummary; role: Role }) {
+export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; owner?: string }) {
   const base = baselineOf(ev.models)
   const lead = leadModel(ev.models) ?? ev.models[0] ?? null
   const others = ev.models.filter((m) => !m.baseline).length
@@ -20,6 +22,7 @@ export function EvalCard({ ev, role }: { ev: EvalSummary; role: Role }) {
     ev.kind === 'sample' && base
       ? copy.home.sampleSub(ev.tasks, ev.sessions, ev.teams.length, ev.repos, others, base.name)
       : [
+          owner ? copy.home.by(owner) : null,
           `${ev.tasks} ${ev.tasks === 1 ? 'task' : 'tasks'}`,
           role !== 'engineer' && ev.team ? ev.team : null,
           ev.repo,
@@ -37,13 +40,8 @@ export function EvalCard({ ev, role }: { ev: EvalSummary; role: Role }) {
         .card + (ev.projection ? copy.home.projected(usdWhole(ev.projection)) : '')
     : copy.home.readyToRun(ev.tasks)
 
-  return (
-    <Link
-      to="/evals/$evalId"
-      params={{ evalId: ev.id }}
-      aria-label={copy.home.openResults(ev.name)}
-      className="block rounded-xl border border-border bg-card px-5 py-4 transition-colors outline-none hover:border-foreground/25 focus-visible:ring-2 focus-visible:ring-ring"
-    >
+  const body = (
+    <>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <h3 className="text-sm font-semibold">{ev.name}</h3>
@@ -51,7 +49,7 @@ export function EvalCard({ ev, role }: { ev: EvalSummary; role: Role }) {
         </div>
         <span className="flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-muted-foreground">
           {sameDay(ev.created_at) ? copy.home.today : shortDate(ev.created_at)}
-          <ChevronRight aria-hidden className="size-4" />
+          {owner ? null : <ChevronRight aria-hidden className="size-4" />}
         </span>
       </div>
       <p className="mt-3.5 max-w-[72ch] text-base leading-snug font-medium">{line}</p>
@@ -98,6 +96,21 @@ export function EvalCard({ ev, role }: { ev: EvalSummary; role: Role }) {
           })}
         </div>
       ) : null}
+    </>
+  )
+  const card = 'block rounded-xl border border-border bg-card px-5 py-4'
+  if (owner) return <div className={card}>{body}</div>
+  return (
+    <Link
+      to="/evals/$evalId"
+      params={{ evalId: ev.id }}
+      aria-label={copy.home.openResults(ev.name)}
+      className={cn(
+        card,
+        'transition-colors outline-none hover:border-foreground/25 focus-visible:ring-2 focus-visible:ring-ring',
+      )}
+    >
+      {body}
     </Link>
   )
 }

@@ -113,7 +113,8 @@ pub async fn get_context(State(state): State<AppState>, claims: Claims) -> Respo
     respond(
         async {
             let user_id = user(&claims)?;
-            let context = discover::context(&state, user_id, runner_available(&state))
+            let team = can_view_team(&state, &claims).await;
+            let context = discover::context(&state, user_id, runner_available(&state), team)
                 .await
                 .map_err(internal)?;
             Ok(data(context))
@@ -442,6 +443,48 @@ pub async fn list_evals(State(state): State<AppState>, claims: Claims) -> Respon
                 .map_err(internal)?
             {
                 evals.push(detail(&state, user_id, &d).await?.summary);
+            }
+            Ok(data(json!({ "evals": evals })))
+        }
+        .await,
+    )
+}
+
+/// Whether the caller may see everyone's eval results (the team view): whoever may manage users
+/// (OSS: superusers; EE: admins and up).
+pub(super) async fn can_view_team(state: &AppState, claims: &Claims) -> bool {
+    let identity: nasiko_auth::Identity = claims.clone().into();
+    state.auth.can_manage_users(&identity).await
+}
+
+/// Results only: each of everyone else's evals as its summary (models, solved, cost, the original
+/// sessions' cost) and its owner; the caller's own are in `GET /api/evals`. Requests, fixes, diffs
+/// and steps come from the owner's sessions and stay theirs: the eval itself still answers its
+/// owner alone.
+#[utoipa::path(get, path = "/api/evals/team", tag = "evals",
+    responses((status = 200, description = "`{evals}`: everyone else's evals as results only, each summary with its `owner`, newest first", body = [EvalSummary]),
+              (status = 403, description = "`forbidden`: not an admin")))]
+pub async fn list_team_evals(State(state): State<AppState>, claims: Claims) -> Response {
+    respond(
+        async {
+            let user_id = user(&claims)?;
+            if !can_view_team(&state, &claims).await {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "the team's eval results are for admins",
+                ));
+            }
+            let mut evals = Vec::new();
+            for (d, owner) in store::others_datasets(&state.db, user_id, MAX_EVALS)
+                .await
+                .map_err(internal)?
+            {
+                let mut summary =
+                    serde_json::to_value(detail(&state, d.user_id, &d).await?.summary)
+                        .map_err(internal)?;
+                summary["owner"] = json!(owner);
+                evals.push(summary);
             }
             Ok(data(json!({ "evals": evals })))
         }

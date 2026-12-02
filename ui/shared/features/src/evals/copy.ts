@@ -40,6 +40,10 @@ export const copy = {
     noMatch: 'No evals match these filters.',
     none: 'No evals yet. Pick finished Claude Code sessions and see which models can do the same work for less.',
     was: (name: string) => `was “${name}”`,
+    by: (owner: string) => `by ${owner}`,
+    teamEvals: 'Team evals',
+    teamHint:
+      'Results of the evals other people ran. What each task asked, its fix and the agents’ steps come from their sessions, so only they can open them.',
     against: (n: number, baseline: string) => `${s(n, 'model')} against ${baseline}`,
     vsOriginal: 'compared with the original session',
     baselineChip: 'Baseline',

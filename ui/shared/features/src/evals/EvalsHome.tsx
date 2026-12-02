@@ -12,7 +12,7 @@ import { EmptyState } from '@nasiko/ui/composites/state-card'
 import { asButton, Button } from '@nasiko/ui/primitives/button'
 import { Progress } from '@nasiko/ui/primitives/progress'
 import { Segmented } from '@nasiko/features/tokenops/components/Segmented'
-import { useEvalList, useEvalsContext, usePauseSchedule } from './api'
+import { useEvalList, useEvalsContext, usePauseSchedule, useTeamEvals } from './api'
 import { Choice } from './Choice'
 import { copy } from './copy'
 import { EvalCard } from './EvalCard'
@@ -114,7 +114,26 @@ function Home({ ctx, evals }: { ctx: EvalsContext; evals: EvalSummary[] }) {
           {copy.home.none}
         </EmptyState>
       ) : null}
+
+      {ctx.can_view_team ? <TeamEvals ctx={ctx} /> : null}
     </Page>
+  )
+}
+
+/** An admin's view of everyone else's evals: results and owner only, each card without a link. */
+function TeamEvals({ ctx }: { ctx: EvalsContext }) {
+  const team = useTeamEvals(true)
+  if (!team.data?.length) return null
+  return (
+    <section className="mt-6">
+      <h2 className="text-base font-semibold">{copy.home.teamEvals}</h2>
+      <p className="mt-1 mb-3 text-xs text-muted-foreground">{copy.home.teamHint}</p>
+      <div className="flex flex-col gap-3">
+        {team.data.map((e) => (
+          <EvalCard key={e.id} ev={e} role={ctx.role} owner={e.owner} />
+        ))}
+      </div>
+    </section>
   )
 }
 

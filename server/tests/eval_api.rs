@@ -841,3 +841,68 @@ async fn the_monitor_card_counts_the_last_30_days_not_the_calendar_month() {
     .await;
     assert_eq!(body["data"]["show"], false);
 }
+
+#[tokio::test]
+#[serial]
+async fn an_admin_sees_everyones_results_but_not_their_content() {
+    let server = start(true).await;
+    let db = &server.db;
+    let dev = seed_user(db, "dev").await;
+    let admin = seed_user(db, "boss").await;
+    let (eval, _) = ready_eval(db, dev, "verified").await;
+    // The admin's own eval is in their own list, not the team's.
+    ready_eval(db, admin, "verified").await;
+    let as_admin = |method: reqwest::Method, path: &str| {
+        common::as_superuser(
+            server.client.request(method, server.url(path)),
+            &admin.to_string(),
+            "boss",
+        )
+    };
+
+    let (status, body) = call(&server, dev, reqwest::Method::GET, "/api/evals/team", None).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("forbidden")),
+        "{body}"
+    );
+    let (_, body) = call(
+        &server,
+        dev,
+        reqwest::Method::GET,
+        "/api/evals/context",
+        None,
+    )
+    .await;
+    assert_eq!(body["data"]["can_view_team"], false);
+
+    let response = as_admin(reqwest::Method::GET, "/api/evals/context")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["data"]["can_view_team"], true);
+
+    let response = as_admin(reqwest::Method::GET, "/api/evals/team")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    let evals = body["data"]["evals"].as_array().unwrap();
+    assert_eq!(evals.len(), 1, "{body}");
+    assert_eq!(evals[0]["id"], eval.to_string());
+    assert_eq!(evals[0]["owner"], "dev");
+    assert_eq!(evals[0]["tasks"], 1);
+    assert!(
+        evals[0].get("tasks_list").is_none() && evals[0].get("build_rows").is_none(),
+        "a summary only: {body}"
+    );
+
+    // The eval itself, with the requests and fixes it holds, stays its owner's.
+    let response = as_admin(reqwest::Method::GET, &format!("/api/evals/{eval}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+}

@@ -92,6 +92,8 @@ export const contextSchema = z.looseObject({
   github_connected: z.boolean().optional(),
   /** Whether this server builds and runs evals. */
   runner_available: z.boolean().optional(),
+  /** Whether the viewer may see everyone's eval results (`/api/evals/team`): admins. */
+  can_view_team: z.boolean().optional(),
 })
 export type EvalsContext = z.infer<typeof contextSchema>
 
@@ -134,6 +136,10 @@ export const evalSummarySchema = z.looseObject({
 })
 export type EvalSummary = z.infer<typeof evalSummarySchema>
 export const evalListSchema = z.looseObject({ evals: z.array(evalSummarySchema) })
+/** Someone else's eval as an admin sees it: its results and whose it is, never its content. */
+export const teamEvalSchema = evalSummarySchema.extend({ owner: z.string() })
+export type TeamEval = z.infer<typeof teamEvalSchema>
+export const teamListSchema = z.looseObject({ evals: z.array(teamEvalSchema) })
 
 export const buildRowSchema = z.looseObject({
   session_id: z.string(),
