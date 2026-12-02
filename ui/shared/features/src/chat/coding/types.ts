@@ -3,7 +3,7 @@
  * `SessionView`, `CreateSession`, `ListParams`; oss/docs/HARNESS_SESSIONS.md §4): `GET /api/harnesses`,
  * `GET /api/sessions`, `POST /api/sessions` and `GET /api/sessions/{id}`; `POST /api/sessions/{id}/suspend` and
  * `DELETE /api/sessions/{id}` answer no view (`coding/actions.ts`). Successes are `{data}` envelopes (the lists'
- * add `has_more` and cursors; the catalog is always one page), failures `{error, code}`. Loose objects: the enterprise edition may add fields, never remove or reshape them
+ * add `has_more` and cursors; the catalog is always one page), failures `{error, code}`. Loose objects: a server may add fields, never remove or reshape them
  * (API_CONVENTIONS §5).
  */
 import { z } from 'zod'
@@ -71,8 +71,13 @@ export interface CodingSessionsPage {
   prev_cursor?: string | null
 }
 
-/** `POST /api/sessions` (`CreateSession`). A blank `repo` means none. */
+/**
+ * `POST /api/sessions` (`CreateSession`). A blank `repo` means none. `mode` (`plan`, `ask`, `auto_edit`, `auto`) opens
+ * the session in it, checked against the caller's harness agent before anything is written (`400 unknown_mode`,
+ * `403 mode_above_ceiling`); absent, the session runs in the default mode until a pick.
+ */
 export interface OpenCodingSession {
   harness: string
   repo?: string
+  mode?: string
 }

@@ -21,6 +21,11 @@ export const copy = {
     message: 'First message',
     messagePlaceholder: (harness: string) => `What should ${harness} do?`,
     needMessage: 'Write what the session should do first.',
+    /** The session's mode (`components/ModePick.tsx`). */
+    mode: 'Mode',
+    modesLoading: 'Loading modes',
+    /** Under the four modes offered before a first session: the server judges the pick (`POST /api/sessions` `mode`). */
+    modeHint: 'Open Runtime checks the mode against what your agent allows when the session opens.',
     submit: 'Start session',
     starting: (harness: string) => `Starting ${harness}…`,
     retry: 'Retry',

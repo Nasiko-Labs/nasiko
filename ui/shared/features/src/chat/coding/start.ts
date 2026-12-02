@@ -57,6 +57,8 @@ export interface StartInput {
   text: string
   /** The repository to clone into `/workspace`; blank for none. */
   repo: string
+  /** The session's mode (`plan`, `ask`, `auto_edit`, `auto`), only when the person picked one. */
+  mode?: string
   /** Loads the page the session opens on (its route's code and first reads) while the turn starts. */
   preload?(sessionId: string): Promise<unknown>
 }
@@ -147,6 +149,7 @@ export function useStartCodingSession(userId: string) {
   const openOrFind = async (
     harness: HarnessName,
     repo: string,
+    mode: string | undefined,
   ): Promise<Opened | OpenSessionFailure> => {
     const name = targetIdentity({ kind: 'coding', harness }).name
     // What the list holds before the open: a page that never read it reads it first, so a session opened earlier (in
@@ -161,9 +164,11 @@ export function useStartCodingSession(userId: string) {
       }
     }
     try {
-      const session = await openSession.mutateAsync(
-        repo ? { harness: harness.id, repo } : { harness: harness.id },
-      )
+      const session = await openSession.mutateAsync({
+        harness: harness.id,
+        ...(repo ? { repo } : {}),
+        ...(mode ? { mode } : {}),
+      })
       unclearOpen.current = null
       if (session.agent_id)
         return {
@@ -186,7 +191,13 @@ export function useStartCodingSession(userId: string) {
     return found ?? openSessionFailure(null, { id: harness.id, name })
   }
 
-  const start = async ({ harness, text, repo, preload }: StartInput): Promise<StartOutcome> => {
+  const start = async ({
+    harness,
+    text,
+    repo,
+    mode,
+    preload,
+  }: StartInput): Promise<StartOutcome> => {
     if (opening.current) return { kind: 'busy' }
     if (!text) return { kind: 'empty' }
     // What the turn would be refused for before anything is sent, checked first: a session opened for a message that
@@ -203,7 +214,7 @@ export function useStartCodingSession(userId: string) {
     setStarting(true)
     announce(copy.phaseStartingHarness(targetIdentity({ kind: 'coding', harness }).name))
     try {
-      const opened = await openOrFind(harness, repoValue)
+      const opened = await openOrFind(harness, repoValue, mode)
       if (!('sessionId' in opened)) {
         // Sessions off or not set up, or the harness gone: the catalog changed, so read it again.
         const off = opened.key === 'sessionsDisabled' || opened.key === 'notReady'

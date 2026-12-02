@@ -1,6 +1,8 @@
 // fidelity: nasiko-ui-lab@1b99bdda: class strings are the lab's `alert-dialog` (`data-[state=…]` → `data-open:`/`data-closed:`); Base UI internals kept.
 // Local edit: the overlay takes the popup's `duration-200`. Base UI unmounts both when the popup's animation ends,
 // and tw-animate's fill mode is none, so a shorter backdrop fade snapped back to full black/50 until then (a flash).
+// Local edit: `AlertDialogContent` takes `overlayClassName`, as `DialogContent` does (the design system's dialogs
+// draw their own scrim, nasiko/dialog.tsx).
 "use client"
 
 import * as React from "react"
@@ -52,16 +54,18 @@ function AlertDialogContent({
   onCloseAutoFocus,
   className,
   size = "default",
+  overlayClassName,
   ...props
 }: (AlertDialogPrimitive.Popup.Props & {
   size?: "default" | "sm"
+  overlayClassName?: string
 }) & {
   onOpenAutoFocus?: AutoFocusHandler
   onCloseAutoFocus?: AutoFocusHandler
 }) {
   return (
     <AlertDialogPortal>
-      <AlertDialogOverlay />
+      <AlertDialogOverlay className={overlayClassName} />
       <AlertDialogPrimitive.Popup
         data-slot="alert-dialog-content"
         data-size={size}

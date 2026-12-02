@@ -95,7 +95,7 @@ export function prefetchCode(client: QueryClient) {
 
 /**
  * Opens a coding session: creates the caller's harness agent for `harness` if they have none and starts the session's
- * sandbox, answering `starting` (or `running`). The first message then goes to the returned `agent_id` under the
+ * sandbox (in `mode`, when one was picked), answering `starting` (or `running`). The first message then goes to the returned `agent_id` under the
  * returned `session_id` as its `contextId`. A failure is the `ApiError`; `openSessionFailure` (errors.ts) words it.
  */
 export const openCodingSession = (body: OpenCodingSession, signal?: AbortSignal) => {
@@ -103,7 +103,12 @@ export const openCodingSession = (body: OpenCodingSession, signal?: AbortSignal)
   return apiData<CodingSession>(SESSIONS, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(repo ? { harness: body.harness, repo } : { harness: body.harness }),
+    // `repo` and `mode` only when given: a session opened without a pick runs in the default mode.
+    body: JSON.stringify({
+      harness: body.harness,
+      ...(repo ? { repo } : {}),
+      ...(body.mode ? { mode: body.mode } : {}),
+    }),
     signal,
     schema: codingSessionSchema,
   })

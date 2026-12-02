@@ -17,8 +17,10 @@
  * checks in its order (repo, harness, sessions switched on, ready, the user's harness agent's name), then creates the
  * caller's harness agent once per harness in the agents mock (sessions/own_agent.rs `ensure`: `harness-<id>`,
  * "<Name> sessions", parked, private, `workload_kind: harness`) and the session's chat row in the chat mock, and answers
- * 201 `starting`. A `mode` is not modelled: the open answers as if none was given. OSS admits every session, so there is
- * no `402` here (an edition's refusal; tests answer one with `server.use`).
+ * 201 `starting`. A `mode` is checked before the agent is created, as the server's `open_mode` does (sessionModes.ts
+ * `openModeRefusal`: `400 unknown_mode`, `403 mode_above_ceiling` for `auto` on an agent with no cap, `409
+ * agent_modes_unknown` for an agent's own mode), and stored as the session's `desired_mode`. OSS admits every session,
+ * so there is no `402` here (an edition's refusal; tests answer one with `server.use`).
  *
  * `?mock=coding-off` (`HARNESS_SESSIONS_ENABLED` off) and `coding-not-ready` (no `AGENT_JWT_SECRET` or sandbox provider)
  * empty the catalog and refuse opens as the server does; in tests, `configureMocks({ chatVariants: [...] })`.
@@ -32,6 +34,7 @@ import { http, HttpResponse, type HttpHandler } from 'msw'
 import type { CodingSession } from '@nasiko/features/chat/coding/types'
 import type { MockAgent } from './agents'
 import type { CodingChatSeed } from './chatStore'
+import { openModeRefusal } from './sessionModes'
 
 export interface CodingSessionsCtx {
   loggedIn(): boolean
@@ -357,9 +360,14 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
       const b = (body && typeof body === 'object' ? body : {}) as {
         harness?: unknown
         repo?: unknown
+        mode?: unknown
       }
       // Axum's Json rejection for a body `CreateSession` cannot read (plain text, 422).
-      if (typeof b.harness !== 'string' || (b.repo != null && typeof b.repo !== 'string'))
+      if (
+        typeof b.harness !== 'string' ||
+        (b.repo != null && typeof b.repo !== 'string') ||
+        (b.mode != null && typeof b.mode !== 'string')
+      )
         return new HttpResponse(
           'Failed to deserialize the JSON body into the target type: missing field `harness`',
           { status: 422, headers: { 'Content-Type': 'text/plain' } },
@@ -377,6 +385,10 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
         )
       if (notReady())
         return refusal(503, 'harness_not_ready', 'coding sessions are not set up on this server')
+      // `open_mode`: before anything is written, so a refused mode creates neither the agent nor a session.
+      const mode = typeof b.mode === 'string' ? b.mode : null
+      const modeRefused = mode === null ? null : openModeRefusal(harness.id, mode)
+      if (modeRefused) return refusal(modeRefused.status, modeRefused.code, modeRefused.message)
       const agent = ownHarnessAgent(ctx, harness)
       if (!agent)
         return refusal(
@@ -394,7 +406,7 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
         last_turn_at: null,
         suspended_at: null,
         workspace_repo: repo,
-        desired_mode: null,
+        desired_mode: mode,
         running_turn_id: null,
       }
       const chat = ctx.openChat({

@@ -351,6 +351,10 @@ export const asSentence = (t: string) => (/[.!?]$/.test(t) ? t : `${t}.`)
 
 export type OpenSessionFailureKey =
   | 'invalidRepo'
+  | 'modeUnknown'
+  | 'modeAboveCeiling'
+  | 'modeUnsupported'
+  | 'modeNotSelectable'
   | 'unknownHarness'
   | 'sessionsDisabled'
   | 'notReady'
@@ -365,8 +369,11 @@ export interface OpenSessionFailure {
   text: string
   /** Sending the same request again may work. */
   retryable: boolean
-  /** The form field the text belongs under (`repo`: the repository field), else the form as a whole. */
-  field: 'repo' | null
+  /**
+   * The form field the text belongs under (`repo`: the repository field; `mode`: the mode pick), else the form as a
+   * whole.
+   */
+  field: 'repo' | 'mode' | null
   /** The harness is gone from the catalog: read it again (`codingSessionKeys.harnesses`). */
   refetchHarnesses: boolean
   /**
@@ -421,6 +428,18 @@ export function openSessionFailure(err: unknown, harness: HarnessName): OpenSess
   switch (`${err.status} ${err.code ?? ''}`) {
     case '400 invalid_repo':
       return out('invalidRepo', err.serverMessage ?? t.failed, { field: 'repo' })
+    // The picked mode, checked against the caller's harness agent (or one as it will be created) before anything is
+    // written (routes.rs `open_mode`, `ModeError`): nothing was opened, and another pick may pass.
+    case '400 unknown_mode':
+      return out('modeUnknown', t.modeUnknown, { field: 'mode' })
+    case '403 mode_above_ceiling':
+      return out('modeAboveCeiling', t.modeAboveCeiling, { field: 'mode' })
+    case '400 mode_unsupported_harness':
+      return out('modeUnsupported', t.modeUnsupported(harness.name), { field: 'mode' })
+    case '409 agent_modes_unknown':
+    case '400 agent_mode_not_selectable':
+    case '400 unknown_agent_mode':
+      return out('modeNotSelectable', t.modeNotSelectable, { field: 'mode' })
     case '400 unknown_harness':
       return out('unknownHarness', t.unknownHarness(harness.name), { refetchHarnesses: true })
     case '403 harness_sessions_disabled':

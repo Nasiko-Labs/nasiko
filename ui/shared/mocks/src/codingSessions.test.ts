@@ -185,6 +185,58 @@ describe('POST /api/sessions', () => {
     expect((await agents()).some((a) => a.workload_kind === 'harness')).toBe(false)
   })
 
+  it('opens in a picked mode, stored as the session’s desired mode; none picked stays null', async () => {
+    const planned = codingSessionSchema.parse(
+      await data(await open({ harness: 'codex', mode: 'plan' })),
+    )
+    expect(planned.desired_mode).toBe('plan')
+    expect(codingSessionSchema.parse(await data(await read(planned.session_id))).desired_mode).toBe(
+      'plan',
+    )
+    const plain = codingSessionSchema.parse(await data(await open({ harness: 'codex' })))
+    expect(plain.desired_mode).toBeNull()
+  })
+
+  it('answers an opened session’s modes, from its harness and the mode it was opened in', async () => {
+    const opened = codingSessionSchema.parse(
+      await data(await open({ harness: 'claude-code', mode: 'plan' })),
+    )
+    const res = await fetch(url(`/api/sessions/${opened.session_id}/modes`))
+    expect(res.status).toBe(200)
+    const view = (await data(res)) as { desired: string; effective: string }
+    expect([view.desired, view.effective]).toEqual(['plan', 'plan'])
+    expect((await fetch(url('/api/sessions/no-such-session/modes'))).status).toBe(404)
+  })
+
+  it('refuses a mode as `open_mode` does, before it creates the agent or the session', async () => {
+    const unknown = await open({ harness: 'codex', mode: 'yolo' })
+    expect([unknown.status, (await refusal(unknown)).code]).toEqual([400, 'unknown_mode'])
+    // An agent with no cap allows at most auto_edit.
+    const above = await open({ harness: 'codex', mode: 'auto' })
+    expect([above.status, await refusal(above)]).toEqual([
+      403,
+      { error: 'that mode is above what this agent allows', code: 'mode_above_ceiling' },
+    ])
+    // No turn has run, so an agent's own mode waits for one; Codex's can never be picked.
+    const agentMode = await open({ harness: 'claude-code', mode: 'agent:plan' })
+    expect([agentMode.status, (await refusal(agentMode)).code]).toEqual([
+      409,
+      'agent_modes_unknown',
+    ])
+    const codexMode = await open({ harness: 'codex', mode: 'agent:auto' })
+    expect([codexMode.status, (await refusal(codexMode)).code]).toEqual([
+      400,
+      'agent_mode_not_selectable',
+    ])
+    expect(codingSessionsMockState().sessions).toEqual([])
+    expect((await agents()).some((a) => a.workload_kind === 'harness')).toBe(false)
+    // The checks before it come first: a bad repo is the repo's refusal.
+    expect((await refusal(await open({ harness: 'codex', repo: 'nope', mode: 'yolo' }))).code).toBe(
+      'invalid_repo',
+    )
+    expect((await open({ harness: 'codex', mode: 'auto_edit' })).status).toBe(201)
+  })
+
   it('is Axum’s plain-text 422 without a harness, and a 401 signed out', async () => {
     const bad = await open({ repo: 'https://github.com/acme/app' })
     expect(bad.status).toBe(422)

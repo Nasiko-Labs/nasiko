@@ -2,12 +2,14 @@
  * The workspace's rail (`/code/$sessionId`): Code's heading and New session (back to the launcher), then the caller's
  * coding sessions as compact rows (a state dot, the title, harness · repository · time, and the ⋯ menu that
  * `SessionActions` is: Suspend while it runs, Rename, Delete; deleting the open one goes back to `/code`), the open
- * one marked, and Load more. The same list as `/code`'s (`useCodingSessions`), so both read one cache.
+ * one marked, and Load more. The same list as `/code`'s (`useCodingSessions`), so both read one cache. Rows are the
+ * design system's `NdsListItem` (the open one selected), New session its tertiary button.
  */
 import { Link } from '@tanstack/react-router'
 import { Plus, RotateCw } from 'lucide-react'
 import { useState, type ReactNode, type Ref } from 'react'
-import { Button, asButton } from '@nasiko/ui/primitives/button'
+import { NdsButton, asNdsButton } from '@nasiko/ui/nasiko/button'
+import { NdsListItem } from '@nasiko/ui/nasiko/list-item'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { cn } from '@nasiko/ui/lib/utils'
 import { useFrozenNow } from '@nasiko/app-core/useReturnTick'
@@ -24,17 +26,16 @@ import { harnessLabel, lastActivity, shortRepo, storedState } from '../logic'
 import type { CodeSessionSearch } from '../search'
 import { SessionActions } from './SessionActions'
 
-/** The state dot: running is the one that works; the others are quiet (the state is in words for screen readers). */
+/**
+ * The state dot, in the state chip's colours (`SESSION_STATE_CHIP`): running works, starting is on its way, going to
+ * sleep warns, sleeping is quiet. The state is in words for screen readers.
+ */
 const DOT: Record<RuntimeState, string> = {
-  running: 'bg-success',
-  starting: 'bg-info',
-  stopping: 'bg-muted-foreground/50',
-  parked: 'bg-muted-foreground/50',
+  running: 'text-nds-success',
+  starting: 'text-nds-information',
+  stopping: 'text-nds-warning',
+  parked: 'text-nds-secondary',
 }
-
-const ROW =
-  'flex min-h-11 flex-col gap-0.5 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background'
-const ROW_ACTIVE = 'bg-accent text-accent-foreground hover:bg-accent'
 
 /**
  * A rail row: its link (`children`), its ⋯ menu over the link's right end (shown on hover or focus, on the open row,
@@ -65,13 +66,13 @@ function RailRow({
         onNote={setNote}
         onRemoved={onRemoved}
         className={cn(
-          'absolute top-1.5 right-1 size-8 opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 data-[popup-open]:opacity-100 pointer-coarse:opacity-100',
+          'absolute top-2 right-1.5 opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 data-[popup-open]:opacity-100 pointer-coarse:opacity-100',
           active && 'opacity-100',
         )}
       />
       {note ? (
         <p
-          className="px-2 pt-0.5 pb-1 text-xs text-muted-foreground"
+          className="px-3 pt-0.5 pb-1 font-nds-body text-nds-body-tertiary text-nds-secondary"
           data-testid="session-action-note"
         >
           {note}
@@ -103,17 +104,19 @@ export function SessionRail({
   }
   return (
     <nav aria-label={copy.rail.label} className="flex h-full min-h-0 flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 pr-2 pl-4">
-        <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{copy.rail.heading}</h2>
+      <div className="flex h-14 shrink-0 items-center gap-2 pr-2 pl-4">
+        <h2 className="min-w-0 flex-1 truncate font-nds-display text-nds-body-secondary font-medium text-nds-primary">
+          {copy.rail.heading}
+        </h2>
         <Link
           ref={newSessionRef}
           to="/code"
           search={carry}
           onClick={onNavigate}
-          {...asButton({
-            variant: 'outline',
+          {...asNdsButton({
+            variant: 'tertiary',
             size: 'sm',
-            className: 'h-8 gap-1.5 pointer-coarse:min-h-11',
+            className: 'gap-1.5 pointer-coarse:min-h-11',
           })}
         >
           <Plus aria-hidden />
@@ -125,23 +128,23 @@ export function SessionRail({
           <div className="space-y-1" aria-busy>
             <span className="sr-only">{copy.list.loading}</span>
             {[0, 1, 2, 3].map((i) => (
-              <Skeleton key={i} className="h-11 motion-reduce:animate-none" />
+              <Skeleton key={i} className="h-14 rounded-nds-4 motion-reduce:animate-none" />
             ))}
           </div>
         ) : list.isError && !rows.length ? (
-          <p className="flex flex-wrap items-center gap-2 px-2 py-3 text-xs text-destructive">
+          <p className="flex flex-wrap items-center gap-2 px-2 py-3 font-nds-body text-nds-body-tertiary text-nds-error">
             {copy.list.failed}
-            <Button
-              size="xs"
-              variant="outline"
+            <NdsButton
+              size="sm"
+              variant="tertiary"
               className="pointer-coarse:min-h-11"
               onClick={() => void list.refetch()}
             >
               <RotateCw aria-hidden /> {copy.retry}
-            </Button>
+            </NdsButton>
           </p>
         ) : (
-          <ul className="space-y-0.5">
+          <ul className="space-y-1">
             {rows.map((s) => {
               const active = s.session_id === activeId
               const state = storedState(s)
@@ -160,57 +163,55 @@ export function SessionRail({
                   carry={carry}
                   onRemoved={focusNewSession}
                 >
-                  <Link
-                    to="/code/$sessionId"
-                    params={{ sessionId: s.session_id }}
-                    search={carry}
-                    // A click lets go of the row, so the opened session focuses its composer; Enter keeps the rail.
-                    onClick={(e) => {
-                      if (e.detail > 0) e.currentTarget.blur()
-                      onNavigate?.()
-                    }}
-                    aria-current={active ? 'page' : undefined}
-                    title={s.title ?? undefined}
-                    data-testid="code-rail-row"
-                    className={cn(ROW, 'pr-9', active && ROW_ACTIVE)}
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
+                  <NdsListItem
+                    render={
+                      <Link
+                        to="/code/$sessionId"
+                        params={{ sessionId: s.session_id }}
+                        search={carry}
+                        // A click lets go of the row, so the opened session focuses its composer; Enter keeps the
+                        // rail.
+                        onClick={(e) => {
+                          if (e.detail > 0) e.currentTarget.blur()
+                          onNavigate?.()
+                        }}
+                        aria-current={active ? 'page' : undefined}
+                        title={s.title ?? undefined}
+                        data-testid="code-rail-row"
+                      />
+                    }
+                    selected={active}
+                    className="min-h-11 gap-2 px-2.5 pr-11"
+                    leading={
                       <span
                         aria-hidden
                         className={cn(
-                          'size-1.5 shrink-0 rounded-full',
-                          state ? DOT[state] : 'bg-transparent',
+                          'mt-1.5 size-2 shrink-0 self-start rounded-full bg-current',
+                          state ? DOT[state] : 'text-transparent',
                         )}
                       />
-                      <span className={cn('truncate text-sm', active && 'font-medium')}>
-                        {s.title || copy.untitled}
-                      </span>
-                    </span>
-                    <span
-                      className={cn(
-                        'truncate pl-3.5 text-xs',
-                        active ? 'text-accent-foreground' : 'text-muted-foreground',
-                      )}
-                    >
-                      {facts.join(' · ')}
-                    </span>
-                    {state ? <span className="sr-only">, {sessionStateLabel(state)}</span> : null}
-                  </Link>
+                    }
+                    title={s.title || copy.untitled}
+                    subtitle={facts.join(' · ')}
+                    trailing={
+                      state ? <span className="sr-only">, {sessionStateLabel(state)}</span> : null
+                    }
+                  />
                 </RailRow>
               )
             })}
           </ul>
         )}
         {list.hasNextPage ? (
-          <Button
+          <NdsButton
             size="sm"
-            variant="ghost"
+            variant="tertiary"
             className="mt-2 w-full pointer-coarse:min-h-11"
             disabled={list.isFetchingNextPage}
             onClick={() => void list.fetchNextPage()}
           >
             {list.isFetchingNextPage ? copy.list.loadingMore : copy.list.loadMore}
-          </Button>
+          </NdsButton>
         ) : null}
       </div>
     </nav>

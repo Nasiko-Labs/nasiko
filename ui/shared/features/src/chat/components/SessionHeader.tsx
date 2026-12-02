@@ -8,7 +8,8 @@ import { Activity, FolderGit2, MoreHorizontal } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { PrevNext, type StepVia } from '@nasiko/ui/composites/prev-next'
-import { Badge } from '@nasiko/ui/primitives/badge'
+import { NdsChip } from '@nasiko/ui/nasiko/chip'
+import { NDS_LINK } from '@nasiko/ui/nasiko/typography'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import {
   DropdownMenu,
@@ -28,7 +29,7 @@ import { copy } from '../copy'
 import { announce } from '../announce'
 import { fmtCostPerOp, fmtTokens } from '@nasiko/ui/lib/format'
 import { useRailOrder } from '../railOrder'
-import { repoLink, SESSION_STATE_BADGE, sessionStateLabel } from '../coding/session'
+import { repoLink, SESSION_STATE_CHIP, sessionStateLabel } from '../coding/session'
 import type { RuntimeState } from '../coding/types'
 import { chatTotals } from '../format'
 import type { ChatIdentity } from '../identity'
@@ -228,11 +229,14 @@ export function SessionHeader({
   )
 }
 
-/** A coding session's state chip and its repository (HARNESS_SESSIONS.md §2, §4), beside the identity. */
+/**
+ * A coding session's state chip and its repository (HARNESS_SESSIONS.md §2, §4), beside the identity: the Nasiko UI
+ * Design System's chip (`SESSION_STATE_CHIP`) and link, the coding session's own pieces of the chat header.
+ */
 function CodingFacts({ state, repo }: { state: RuntimeState | null; repo: string | null }) {
   const link = repo ? repoLink(repo) : null
   const repoClass =
-    'hidden min-w-0 max-w-[28ch] shrink items-center gap-1 text-xs text-muted-foreground @min-[640px]:inline-flex'
+    'hidden min-w-0 max-w-[28ch] shrink items-center gap-1 font-nds-body text-nds-body-tertiary @min-[640px]:inline-flex'
   const repoBody = link ? (
     <>
       <FolderGit2 aria-hidden className="size-3.5 shrink-0" />
@@ -243,9 +247,9 @@ function CodingFacts({ state, repo }: { state: RuntimeState | null; repo: string
   return (
     <>
       {state ? (
-        <Badge variant={SESSION_STATE_BADGE[state]} data-testid="session-state">
+        <NdsChip variant={SESSION_STATE_CHIP[state]} size="sm" data-testid="session-state">
           {sessionStateLabel(state)}
-        </Badge>
+        </NdsChip>
       ) : null}
       {link?.href ? (
         <a
@@ -253,15 +257,12 @@ function CodingFacts({ state, repo }: { state: RuntimeState | null; repo: string
           target="_blank"
           rel="noopener noreferrer"
           title={repo ?? undefined}
-          className={cn(
-            repoClass,
-            'underline-offset-4 hover:text-foreground hover:underline pointer-coarse:min-h-11',
-          )}
+          className={cn(NDS_LINK, repoClass, 'pointer-coarse:min-h-11')}
         >
           {repoBody}
         </a>
       ) : link ? (
-        <span className={repoClass} title={repo ?? undefined}>
+        <span className={cn(repoClass, 'text-nds-secondary')} title={repo ?? undefined}>
           {repoBody}
         </span>
       ) : null}

@@ -25,3 +25,16 @@ describe('cn', () => {
     expect(cn('text-sm', 'text-lead')).toBe('text-lead')
   })
 })
+
+describe('cn and the design system (nasiko-ds.css)', () => {
+  it('knows its sizes, radii, shadows and families, so they replace the app’s and keep its colors', () => {
+    expect(cn('rounded-md', 'rounded-nds-8')).toBe('rounded-nds-8')
+    expect(cn('shadow-xs', 'shadow-nds-menu')).toBe('shadow-nds-menu')
+    expect(cn('text-sm', 'text-nds-body-secondary')).toBe('text-nds-body-secondary')
+    expect(cn('text-nds-body-secondary', 'text-nds-primary')).toBe(
+      'text-nds-body-secondary text-nds-primary',
+    )
+    expect(cn('font-sans', 'font-nds-display')).toBe('font-nds-display')
+    expect(cn('font-medium', 'font-nds-body')).toBe('font-medium font-nds-body')
+  })
+})

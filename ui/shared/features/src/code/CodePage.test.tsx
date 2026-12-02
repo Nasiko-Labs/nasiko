@@ -371,14 +371,14 @@ describe('the repository', () => {
 describe('a refused open', () => {
   it('an edition refusal (402) shows in the server words, without Retry; the draft stays', async () => {
     refuseOpen(402, {
-      error: 'Your plan allows 3 agents. Upgrade to add more.',
+      error: 'This workspace can add no more agents.',
       code: 'agent_limit_reached',
       actions: [{ kind: 'upgrade' }],
     })
     renderApp('/code?harness=codex')
     await start('start')
     const note = await screen.findByTestId('open-session-error')
-    expect(note).toHaveTextContent('Your plan allows 3 agents. Upgrade to add more.')
+    expect(note).toHaveTextContent('This workspace can add no more agents.')
     expect(within(note).queryByRole('button', { name: copy.retry })).toBeNull()
     expect(message()).toHaveValue('start')
     expect(readDraft(ADMIN_ID, CODE_DRAFT_KEY)).toBe('start')
@@ -426,6 +426,104 @@ describe('a refused open', () => {
     await userEvent.click(within(note).getByRole('button', { name: copy.retry }))
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     expect(codingSessionsMockState().sessions).toHaveLength(1)
+  })
+})
+
+describe('the mode', () => {
+  it('before a first session offers the four modes, Ask by default, and sends one only once picked', async () => {
+    const rec = recordRequestBodies()
+    const { router } = renderApp('/code?harness=codex')
+    const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
+    expect(
+      within(group)
+        .getAllByRole('radio')
+        .map((r) => r.closest('label')?.textContent),
+    ).toEqual(['Plan', 'Ask', 'Auto-edit', 'Auto'])
+    expect(within(group).getByRole('radio', { name: 'Ask' })).toBeChecked()
+    expect(screen.getByText(copy.start.modeHint)).toBeInTheDocument()
+    // Never asked of an agent that doesn't exist yet.
+    expect(rec.requests.some((r) => r.url.pathname.startsWith('/api/harness-agents/'))).toBe(false)
+    await userEvent.click(within(group).getByRole('radio', { name: 'Plan' }))
+    await start('Plan the date helper’s time zone tests')
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
+    await rec.flush()
+    expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
+      { harness: 'codex', mode: 'plan' },
+    ])
+    expect(codingSessionsMockState().sessions[0]?.desired_mode).toBe('plan')
+    rec.stop()
+  })
+
+  it('a mode the agent doesn’t allow is refused under the pick; another pick opens the session', async () => {
+    const rec = recordRequestBodies()
+    const { router } = renderApp('/code?harness=codex')
+    const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
+    await userEvent.click(within(group).getByRole('radio', { name: 'Auto' }))
+    await start('Fix everything')
+    expect(await screen.findByTestId('mode-problem')).toHaveTextContent(
+      chatCopy.openSession.modeAboveCeiling,
+    )
+    expect(group).toHaveAccessibleDescription(
+      new RegExp(`^${chatCopy.openSession.modeAboveCeiling}`),
+    )
+    expect(screen.queryByTestId('open-session-error')).toBeNull()
+    expect(codingSessionsMockState().sessions).toEqual([])
+    expect(message()).toHaveValue('Fix everything')
+    await userEvent.click(within(group).getByRole('radio', { name: 'Auto-edit' }))
+    expect(screen.queryByTestId('mode-problem')).toBeNull()
+    await userEvent.click(startButton())
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
+    await rec.flush()
+    expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
+      { harness: 'codex', mode: 'auto' },
+      { harness: 'codex', mode: 'auto_edit' },
+    ])
+    rec.stop()
+  })
+
+  it('with the person’s harness agent there, is Chat’s picker over the modes that agent offers', async () => {
+    configureMocks({ chatVariants: ['coding-session'] })
+    // The seed (the Codex session and its harness agent) is made on the first read.
+    await fetch(url('/api/sessions'))
+    const [seeded] = codingSessionsMockState().sessions
+    const rec = recordRequestBodies()
+    const { router } = renderApp('/code?harness=codex')
+    const trigger = await screen.findByRole('button', { name: 'Session mode: Ask (default)' })
+    expect(screen.queryByRole('radiogroup', { name: copy.start.mode })).toBeNull()
+    await userEvent.click(trigger)
+    await userEvent.click(await screen.findByTestId('mode-row-plan'))
+    expect(await screen.findByRole('button', { name: 'Session mode: Plan' })).toBeInTheDocument()
+    await start('Plan it first')
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
+    expect(router.state.location.pathname).not.toBe(`/code/${SEEDED_CODING_SESSION}`)
+    await rec.flush()
+    expect(
+      rec.requests.some((r) => r.url.pathname === `/api/harness-agents/${seeded!.agent_id}/modes`),
+    ).toBe(true)
+    expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
+      { harness: 'codex', mode: 'plan' },
+    ])
+    rec.stop()
+  })
+
+  it('another harness forgets the pick', async () => {
+    const rec = recordRequestBodies()
+    renderApp('/code?harness=codex')
+    const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
+    await userEvent.click(within(group).getByRole('radio', { name: 'Plan' }))
+    await userEvent.click(screen.getByRole('radio', { name: 'OpenCode' }))
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('radiogroup', { name: copy.start.mode })).getByRole('radio', {
+          name: 'Ask',
+        }),
+      ).toBeChecked(),
+    )
+    await start('hello')
+    await waitFor(() => expect(codingSessionsMockState().sessions).toHaveLength(1))
+    await rec.flush()
+    expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([{ harness: 'opencode' }])
+    rec.stop()
   })
 })
 

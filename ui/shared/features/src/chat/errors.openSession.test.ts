@@ -42,6 +42,39 @@ describe('openSessionFailure', () => {
     expect(openSessionFailure(err, CODEX)).toMatchObject({ key, text, field: null })
   })
 
+  it.each([
+    [coded(400, 'unknown_mode', 'unknown session mode'), 'modeUnknown'],
+    [
+      coded(403, 'mode_above_ceiling', 'that mode is above what this agent allows'),
+      'modeAboveCeiling',
+    ],
+    [coded(400, 'mode_unsupported_harness', 'x'), 'modeUnsupported'],
+    [coded(409, 'agent_modes_unknown', 'x'), 'modeNotSelectable'],
+    [coded(400, 'agent_mode_not_selectable', 'x'), 'modeNotSelectable'],
+    [coded(400, 'unknown_agent_mode', 'x'), 'modeNotSelectable'],
+  ])(
+    'puts a refused mode pick (%#) under the mode, in our words: nothing opened, pick again',
+    (err, key) => {
+      const failure = openSessionFailure(err, CODEX)
+      expect(failure).toMatchObject({ key, field: 'mode', retryable: false, unclear: false })
+      expect(failure.text).not.toBe("Couldn't start the session.")
+    },
+  )
+
+  it('says why a mode was refused', () => {
+    const text = (code: string, status: number) =>
+      openSessionFailure(coded(status, code, 'x'), CODEX).text
+    expect(text('mode_above_ceiling', 403)).toBe(
+      "Your agent doesn't allow that mode. Pick a lower one, or ask an administrator to raise its limit.",
+    )
+    expect(text('unknown_mode', 400)).toBe(
+      "That isn't a session mode. Pick Plan, Ask, Auto-edit or Auto.",
+    )
+    expect(text('mode_unsupported_harness', 400)).toBe(
+      "Codex can't be held to that mode. Start without picking one.",
+    )
+  })
+
   it('puts an invalid repo under the repository field, in the server’s words', () => {
     expect(
       openSessionFailure(coded(400, 'invalid_repo', 'repo host is not in the allowed list'), CODEX),
@@ -91,16 +124,22 @@ describe('openSessionFailure', () => {
       retryable: false,
       status: 402,
     })
-    const license = refused(402, {
-      error: 'Creating an agent requires a license.',
+    const byEdition = refused(402, {
+      error: 'This workspace cannot create more agents.',
       code: 'license_required',
     })
-    expect(openSessionFailure(license, CODEX).text).toBe('Creating an agent requires a license.')
-    // A 403 or 409 with next steps is a plan refusal too (app-core/paymentRequired.ts).
-    const quota = refused(403, { error: 'Upgrade to add agents', code: 'quota', actions: [] })
-    expect(openSessionFailure(quota, CODEX)).toMatchObject({
+    expect(openSessionFailure(byEdition, CODEX).text).toBe(
+      'This workspace cannot create more agents.',
+    )
+    // A 403 or 409 with next steps is an edition's refusal too (app-core/paymentRequired.ts).
+    const capped = refused(403, {
+      error: 'No more agents can be added',
+      code: 'quota',
+      actions: [],
+    })
+    expect(openSessionFailure(capped, CODEX)).toMatchObject({
       key: 'refused',
-      text: 'Upgrade to add agents',
+      text: 'No more agents can be added',
     })
   })
 
@@ -108,7 +147,8 @@ describe('openSessionFailure', () => {
     for (const err of [
       refused(500, { error: 'internal error', code: 'internal_error' }),
       refused(502, null),
-      coded(400, 'unknown_mode', 'unknown session mode'),
+      // A code this client doesn't know (the mode codes are worded above).
+      coded(400, 'something_new', 'a refusal from a newer server'),
       refused(403, { error: 'nope', code: 'forbidden' }),
       new TypeError('Failed to fetch'),
       undefined,

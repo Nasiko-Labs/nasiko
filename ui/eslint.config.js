@@ -221,7 +221,8 @@ const PUBLIC = {
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
   // The chat's composer mounts the session-mode picker for a conversation with a harness agent.
-  'session-modes': ['SessionModePicker', 'NewSessionModePicker'],
+  // Code's launcher offers the four modes by the picker's own names before a first session has an agent to ask.
+  'session-modes': ['SessionModePicker', 'NewSessionModePicker', 'copy', 'types'],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */

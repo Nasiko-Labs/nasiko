@@ -450,6 +450,14 @@ export const copy = {
     agentDeleted: (name: string) =>
       `Your ${name} agent was deleted while the session opened. Try again.`,
     failed: "Couldn't start the session.",
+    /** A refused mode pick (`POST /api/sessions` `mode`): nothing was opened. */
+    modeUnknown: "That isn't a session mode. Pick Plan, Ask, Auto-edit or Auto.",
+    modeAboveCeiling:
+      "Your agent doesn't allow that mode. Pick a lower one, or ask an administrator to raise its limit.",
+    modeUnsupported: (name: string) =>
+      `${name} can't be held to that mode. Start without picking one.`,
+    modeNotSelectable:
+      "That mode can be picked only after the session's first turn. Pick Plan, Ask, Auto-edit or Auto.",
   },
   /** A coding session's sandbox (`runtime_state`, HARNESS_SESSIONS.md §2), as its chat's header says it. */
   sessionState: {

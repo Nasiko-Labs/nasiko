@@ -24,6 +24,11 @@ import {
 export interface SessionModesCtx {
   loggedIn(): boolean
   unauthorized(): Response
+  /**
+   * A coding session the coding-sessions mock opened (mocks/codingSessions.ts), so its modes answer like a seeded
+   * session's: its harness and the mode it was opened in. `undefined` for an id that mock does not know.
+   */
+  codingSession?(id: string): { harness: string; desiredMode: string | null } | undefined
 }
 
 type Harness = 'claude-code' | 'codex' | 'opencode'
@@ -229,7 +234,7 @@ function viewOf(s: MockSession): SessionModes {
   }
 }
 
-interface Refusal {
+export interface Refusal {
   status: number
   code: string
   message: string
@@ -268,13 +273,79 @@ function refusalFor(s: MockSession, raw: string): Refusal | null {
   return null
 }
 
+/**
+ * `routes.rs` `open_mode` (`POST /api/sessions` with a `mode`): the pick checked as `validate_pick` checks it against the
+ * caller's harness agent for `harness`, with no modes advertised yet (no turn has run). The mock's harness agents are
+ * all as `own_agent::ensure` creates them (approvals off, no cap: `ModeContext::for_new_agent`), so an existing one is
+ * judged as a new one; a harness the mock doesn't know is judged as Claude Code. Null: the pick may be stored.
+ */
+export function openModeRefusal(harness: string, raw: string): Refusal | null {
+  const known: Harness = harness === 'codex' || harness === 'opencode' ? harness : 'claude-code'
+  const s: MockSession = {
+    id: '',
+    harness: known,
+    hitl: false,
+    cap: null,
+    desired: null,
+    advertised: [],
+    currentAgentModeId: null,
+  }
+  const selection = parseSelection(raw)
+  if (!selection)
+    return {
+      status: 400,
+      code: 'unknown_mode',
+      message: 'unknown session mode; use plan, ask, auto_edit, auto or agent:<id>',
+    }
+  // `check_agent_mode` with nothing advertised: the agent's own modes wait for the first turn.
+  if (selection.kind === 'agent')
+    return resetsNatively(s)
+      ? {
+          status: 409,
+          code: 'agent_modes_unknown',
+          message:
+            "the agent's own modes are known only after the session's first turn; pick a canonical mode now or the agent's mode after that turn",
+        }
+      : {
+          status: 400,
+          code: 'agent_mode_not_selectable',
+          message: "this harness's own modes cannot be selected",
+        }
+  if (rank(selection.mode) > rank(ceilingOf(s)))
+    return {
+      status: 403,
+      code: 'mode_above_ceiling',
+      message: 'that mode is above what this agent allows',
+    }
+  return null
+}
+
 const coded = (r: Refusal) =>
   HttpResponse.json({ error: r.message, code: r.code }, { status: r.status })
 const notFound = () =>
   coded({ status: 404, code: 'session_not_found', message: 'session not found' })
 
 export function sessionModesHandlers(ctx: SessionModesCtx): HttpHandler[] {
-  const find = (id: unknown) => sessions.find((s) => s.id === String(id))
+  const isHarness = (h: string): h is Harness => h in MODE_MAPS
+  const find = (id: unknown): MockSession | undefined => {
+    const known = sessions.find((s) => s.id === String(id))
+    if (known) return known
+    // A session the coding-sessions mock opened: a fresh agent of its harness (no cap, HITL off), as the server
+    // judges a session no turn has run in yet, holding the mode it was opened in.
+    const coding = ctx.codingSession?.(String(id))
+    if (!coding || !isHarness(coding.harness)) return undefined
+    const session: MockSession = {
+      id: String(id),
+      harness: coding.harness,
+      hitl: false,
+      cap: null,
+      desired: coding.desiredMode,
+      advertised: [],
+      currentAgentModeId: null,
+    }
+    sessions.push(session)
+    return session
+  }
   return [
     http.get('/api/sessions/:id/modes', ({ params }) => {
       if (!ctx.loggedIn()) return ctx.unauthorized()

@@ -1,8 +1,16 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
+import type { Agent } from '@nasiko/features/agents/types'
 import type { CodingSession, Harness } from '@nasiko/features/chat/coding/api'
 import { copy } from './copy'
-import { harnessLabel, lastActivity, pickHarness, runningCount, shortRepo } from './logic'
+import {
+  harnessLabel,
+  lastActivity,
+  ownHarnessAgent,
+  pickHarness,
+  runningCount,
+  shortRepo,
+} from './logic'
 
 const harness = (id: string, name: string): Harness => ({
   id,
@@ -60,5 +68,22 @@ describe('a session in the list', () => {
     expect(copy.list.count(1, false, 0)).toBe('1 session')
     expect(copy.list.count(4, false, 1)).toBe('4 sessions · 1 running')
     expect(copy.list.count(50, true, 0)).toBe('50+ sessions')
+  })
+})
+
+describe('ownHarnessAgent', () => {
+  const agent = (id: string, harness: string | null, kind = 'harness') =>
+    ({ id, harness_id: harness, workload_kind: kind }) as unknown as Agent
+
+  it('finds the caller’s harness agent of that harness in the directory first', () => {
+    const directory = [agent('a1', 'codex', 'agent'), agent('h1', 'codex'), agent('h2', 'opencode')]
+    expect(ownHarnessAgent('codex', directory, [{ harness: 'codex', agent_id: 'old' }])).toBe('h1')
+    expect(ownHarnessAgent('opencode', directory, [])).toBe('h2')
+  })
+
+  it('falls back to a listed session of that harness, and is null for a first session', () => {
+    expect(ownHarnessAgent('codex', undefined, [{ harness: 'codex', agent_id: 's1' }])).toBe('s1')
+    expect(ownHarnessAgent('codex', [], [{ harness: 'codex', agent_id: null }])).toBeNull()
+    expect(ownHarnessAgent('claude-code', [agent('h1', 'codex')], [])).toBeNull()
   })
 })

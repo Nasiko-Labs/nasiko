@@ -113,6 +113,7 @@ import {
 import {
   codingSessionHandle,
   codingSessionsHandlers,
+  codingSessionsMockState,
   resetCodingSessionsMock,
   seedCodingSession,
   type CodingSessionsCtx,
@@ -1051,6 +1052,12 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
   'session-modes': sessionModesHandlers({
     loggedIn: () => loggedIn,
     unauthorized: () => unauthorized(),
+    codingSession: (id) => {
+      const view = codingSessionsMockState().sessions.find((s) => s.session_id === id)
+      return view
+        ? { harness: view.harness ?? '', desiredMode: view.desired_mode ?? null }
+        : undefined
+    },
   }),
   // Coding sessions (oss/server/src/sessions/routes.rs; mocks/codingSessions.ts): the harness catalog, opening a
   // session (the caller's harness agent in the agents mock, its chat in the chat mock) and reading one back.

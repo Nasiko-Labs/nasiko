@@ -1,4 +1,9 @@
-/** Code's pure rules: which harness the launcher picks, and how a session reads in the list and the rail. */
+/**
+ * Code's pure rules: which harness the launcher picks, whose modes it offers, and how a session reads in the list and
+ * the rail.
+ */
+import { isSessionAgent } from '@nasiko/features/agents/status'
+import type { Agent } from '@nasiko/features/agents/types'
 import type { CodingSession, Harness } from '@nasiko/features/chat/coding/api'
 import { repoLink, sessionState, type RuntimeState } from '@nasiko/features/chat/coding/session'
 import { harnessName } from '@nasiko/features/chat/identity'
@@ -42,3 +47,18 @@ export const harnessLabel = (s: Pick<CodingSession, 'harness'>, catalog?: readon
 /** Running sessions among `sessions` (the count line). */
 export const runningCount = (sessions: readonly CodingSession[]) =>
   sessions.filter((s) => storedState(s) === 'running').length
+
+/**
+ * The caller's own harness agent for `harnessId`, from what the page already holds: the agents directory (an agent of
+ * `workload_kind: harness` for that harness; no listing shows anyone else's) or, before it has one, a listed session of
+ * that harness. Null when neither knows one: the first session of that harness creates it.
+ */
+export function ownHarnessAgent(
+  harnessId: string,
+  directory: readonly Agent[] | undefined,
+  sessions: readonly Pick<CodingSession, 'harness' | 'agent_id'>[],
+): string | null {
+  const listed = directory?.find((a) => isSessionAgent(a) && a.harness_id === harnessId)
+  if (listed) return listed.id
+  return sessions.find((s) => s.harness === harnessId && s.agent_id)?.agent_id ?? null
+}
