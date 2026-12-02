@@ -452,6 +452,37 @@ async fn a_request_offering_only_a_standing_permission_is_refused_below_auto() {
     assert_eq!(chosen(&ask, &only_always).await.as_deref(), Some("abort"));
 }
 
+/// A call the mode allows outright is refused too when only a standing permission is offered: the
+/// adapter would remember it past a lower mode picked later. The refusal says why.
+#[tokio::test]
+async fn an_allowed_call_offering_only_a_standing_permission_is_refused_and_announced() {
+    let only_always = request(
+        Some(ToolKind::Edit),
+        json!({ "filepath": "/workspace/src/a.ts" }),
+        &["/workspace/src/a.ts"],
+        vec![
+            option("always", PermissionOptionKind::AllowAlways),
+            option("reject", PermissionOptionKind::RejectOnce),
+        ],
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let auto_edit = gate(SessionMode::AutoEdit, None).with_notices(tx);
+    assert_eq!(
+        chosen(&auto_edit, &only_always).await.as_deref(),
+        Some("reject")
+    );
+    match rx.try_recv() {
+        Ok(crate::coding::turn::CodingTurnEvent::Mode(super::event::ModeEvent::Denied {
+            reason,
+            ..
+        })) => assert!(reason.contains("standing permission"), "{reason}"),
+        _ => panic!("expected a denied notice"),
+    }
+    // At `auto` nothing is held back.
+    let auto = gate(SessionMode::Auto, None);
+    assert_eq!(chosen(&auto, &only_always).await.as_deref(), Some("always"));
+}
+
 #[tokio::test]
 async fn rejection_cancellation_and_forged_answers_never_allow_for_any_harness() {
     for h in harnesses() {

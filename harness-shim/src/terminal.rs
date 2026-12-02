@@ -35,13 +35,19 @@ use crate::server::{Relay, authorized};
 
 /// Largest file `/control/write-file` takes, in bytes.
 const WRITE_CAP: usize = 8 * 1024 * 1024;
-/// Output kept per command when the request names no limit, in bytes.
+/// Output kept per command when the request names no limit, in bytes; also the most a request
+/// may ask for, since the agent picks the limit and every byte of it is held in memory.
 const DEFAULT_OUTPUT_LIMIT: usize = 1024 * 1024;
-/// Most commands one shim keeps at once; a terminal is released by the agent when it is done.
+/// Most commands one shim keeps at once; a terminal is released by the agent when it is done. A
+/// command that exited at least [`READ_AFTER_EXIT`] ago but was not released gives up its place to a
+/// new one (the oldest first), so a turn that never releases its terminals cannot fill it for good.
 const MAX_TERMINALS: usize = 32;
 /// Longest one `/control/terminal/wait` holds the request; the server asks again until the
 /// command exits.
 const WAIT_WINDOW: Duration = Duration::from_secs(20);
+/// How long an exited command's terminal is kept for the agent to read its output, even when its
+/// place is wanted: ACP's agent waits for the exit, then reads the output, then releases.
+const READ_AFTER_EXIT: Duration = Duration::from_secs(60);
 /// How long a command's output may keep arriving after it exits before the exit is reported.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 
@@ -130,7 +136,7 @@ async fn create(
         },
         None => mount,
     };
-    if registry().len() >= MAX_TERMINALS {
+    if !registry().make_room(MAX_TERMINALS, READ_AFTER_EXIT) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many terminals").into_response();
     }
     let env = relay
@@ -138,14 +144,17 @@ async fn create(
         .launch()
         .map(|launch| launch.env)
         .unwrap_or_default();
-    let limit = req
-        .output_byte_limit
-        .and_then(|l| usize::try_from(l).ok())
-        .unwrap_or(DEFAULT_OUTPUT_LIMIT);
-    match start(&req, &cwd, &env, limit) {
+    match start(&req, &cwd, &env, output_limit(req.output_byte_limit)) {
         Ok(terminal_id) => Json(Created { terminal_id }).into_response(),
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
     }
+}
+
+/// The output a command keeps: what the agent asked for, at most [`DEFAULT_OUTPUT_LIMIT`].
+fn output_limit(asked: Option<u64>) -> usize {
+    asked
+        .and_then(|l| usize::try_from(l).ok())
+        .map_or(DEFAULT_OUTPUT_LIMIT, |l| l.min(DEFAULT_OUTPUT_LIMIT))
 }
 
 #[derive(Deserialize)]
@@ -265,6 +274,8 @@ async fn release(
 struct Terminal {
     output: Mutex<Output>,
     exit: watch::Sender<Option<Exit>>,
+    /// When the command's exit was reported; unset while it runs.
+    exited_at: OnceLock<std::time::Instant>,
     /// The process group to signal; `None` once the command has exited.
     group: Mutex<Option<i32>>,
 }
@@ -301,9 +312,38 @@ impl Registry {
         self.lock().remove(id)
     }
 
-    fn len(&self) -> usize {
-        self.lock().len()
+    /// Whether there is room for one more terminal under `max`, forgetting ones whose command
+    /// exited at least `read_after_exit` ago (the oldest first) to make it. `false` when `max`
+    /// commands are still running or were only just left to be read.
+    fn make_room(&self, max: usize, read_after_exit: Duration) -> bool {
+        let mut terminals = self.lock();
+        if terminals.len() < max {
+            return true;
+        }
+        let mut exited: Vec<(u64, String)> = terminals
+            .iter()
+            .filter(|(_, terminal)| {
+                terminal
+                    .exited_at
+                    .get()
+                    .is_some_and(|at| at.elapsed() >= read_after_exit)
+            })
+            .map(|(id, _)| (id_number(id), id.clone()))
+            .collect();
+        exited.sort_unstable();
+        let excess = terminals.len() + 1 - max;
+        for (_, id) in exited.into_iter().take(excess) {
+            terminals.remove(&id);
+        }
+        terminals.len() < max
     }
+}
+
+/// The number in a terminal id (`term_<n>`), which grows with every terminal started.
+fn id_number(id: &str) -> u64 {
+    id.strip_prefix("term_")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 /// The process for `req`. A command with arguments runs as that program; one without is a shell
@@ -350,6 +390,7 @@ fn start(
     let terminal = Arc::new(Terminal {
         output: Mutex::new(Output::new(limit)),
         exit: watch::Sender::new(None),
+        exited_at: OnceLock::new(),
         group: Mutex::new(group),
     });
     let readers = [
@@ -365,6 +406,7 @@ fn start(
             let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, reader).await;
         }
         *waiter.group.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let _ = waiter.exited_at.set(std::time::Instant::now());
         waiter.exit.send_replace(Some(exit_of(status)));
     });
     let id = format!("term_{}", next_id());
@@ -534,6 +576,62 @@ mod tests {
         assert!(out.truncated);
         assert!(out.text().len() <= 10, "{:?}", out.text());
         assert!(out.text().contains("third"));
+    }
+
+    #[test]
+    fn an_agents_output_limit_is_held_to_the_default() {
+        assert_eq!(output_limit(None), DEFAULT_OUTPUT_LIMIT);
+        assert_eq!(output_limit(Some(10)), 10);
+        assert_eq!(output_limit(Some(u64::MAX)), DEFAULT_OUTPUT_LIMIT);
+    }
+
+    /// Terminals whose command exited a while ago and that the agent never released give their
+    /// places to new ones, oldest first. Running ones, and ones that only just exited (whose output
+    /// the agent may be about to read), keep theirs.
+    #[test]
+    fn long_exited_terminals_make_room_and_running_or_just_exited_ones_do_not() {
+        const READ: Duration = Duration::from_secs(60);
+        // `None`: still running; `Some(d)`: exited `d` ago.
+        let terminal = |exited_ago: Option<Duration>| {
+            let exited_at = OnceLock::new();
+            if let Some(ago) = exited_ago {
+                let _ = exited_at.set(std::time::Instant::now().checked_sub(ago).unwrap());
+            }
+            Arc::new(Terminal {
+                output: Mutex::new(Output::new(16)),
+                exit: watch::Sender::new(exited_ago.map(|_| Exit {
+                    exit_code: Some(0),
+                    signal: None,
+                })),
+                exited_at,
+                group: Mutex::new(None),
+            })
+        };
+        let long_ago = Some(READ * 2);
+        let registry = Registry(Mutex::new(HashMap::new()));
+        registry.lock().insert("term_1".into(), terminal(long_ago));
+        registry.lock().insert("term_2".into(), terminal(None));
+        registry.lock().insert("term_10".into(), terminal(long_ago));
+        assert!(registry.make_room(3, READ));
+        assert!(
+            registry.get("term_1").is_none(),
+            "the oldest long-exited one goes"
+        );
+        assert!(registry.get("term_10").is_some());
+        assert!(registry.get("term_2").is_some(), "a running one stays");
+
+        // A command that has only just exited keeps its place for the agent to read it.
+        registry
+            .lock()
+            .insert("term_11".into(), terminal(Some(Duration::ZERO)));
+        registry.lock().remove("term_10");
+        registry.lock().insert("term_12".into(), terminal(None));
+        assert!(
+            !registry.make_room(3, READ),
+            "running and just-exited fill it"
+        );
+        assert!(registry.get("term_11").is_some());
+        assert_eq!(registry.lock().len(), 3);
     }
 
     #[test]

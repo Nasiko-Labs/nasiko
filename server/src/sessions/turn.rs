@@ -85,9 +85,7 @@ use crate::coding::modes::mapping::ModeMap;
 use crate::coding::modes::scope::WorkspaceRoots;
 use crate::coding::permission::PendingPermissionSink;
 use crate::coding::proxy::{CodexPosture, CodingAgentKind, HarnessTarget};
-use crate::coding::questions::{
-    SessionQuestions, TurnQuestions, note_passed_on, prompt_with_feedback,
-};
+use crate::coding::questions::{SessionQuestions, TurnQuestions, prompt_with_feedback};
 use crate::coding::turn::{
     CodingTurnError, CodingTurnEvent, DriveTurn, HitlPolicyInput, ShimRestart, TelemetryKeys,
     hitl_permission_policy, new_turn_telemetry, open_acp_session, replica_id, session_params,
@@ -926,7 +924,6 @@ async fn begin_prompt(
     let turn = conn
         .prompt(acp_session, prompt_with_feedback(&rejections, req.prompt))
         .map_err(StartFailure::running)?;
-    note_passed_on(&state.db, ctx.session_id(), &rejections).await;
     let driver = DriveTurn {
         conn,
         turn,
@@ -945,6 +942,7 @@ async fn begin_prompt(
         shim_restart: Some(shim_restart),
         questions: ctx.questions.clone(),
         terminals: open_terminals,
+        rejections,
     };
     tokio::spawn(driver.run());
     Ok(StartedTurn {

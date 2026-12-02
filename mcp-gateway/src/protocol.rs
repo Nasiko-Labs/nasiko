@@ -109,12 +109,21 @@ pub async fn handle_request(
         Ok(e) => e,
         Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
     };
-    // A harness session held to a mode: its tools' classes, loaded once for this request. Failing
-    // to load them fails the request rather than run it unheld.
+    // A harness session held to a mode: its tools' classes, loaded once for this request. A call
+    // reads only the tools it can name; a tool list, and a tool search (which filters a list),
+    // read them all. Failing to load them fails the request rather than run it unheld.
+    let params = body.get("params").unwrap_or(&Value::Null);
+    let lists_tools = method != "tools/call" || invoked_tool_name(params) == SEARCH_TOOLS_META;
     let limits = match session_mode {
         Some(mode) => {
             let connectors: Vec<Uuid> = perms.enabled_connectors.iter().copied().collect();
-            match crate::tool_class::load_limits(&state.db, mode, &connectors).await {
+            let loaded = if !lists_tools {
+                let names = call_tool_names(params);
+                crate::tool_class::load_call_limits(&state.db, mode, &connectors, &names).await
+            } else {
+                crate::tool_class::load_limits(&state.db, mode, &connectors).await
+            };
+            match loaded {
                 Ok(limits) => Some(limits),
                 Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
             }
@@ -675,6 +684,31 @@ pub fn invoked_tool_name(params: &Value) -> &str {
         Ok((inner, _)) => inner,
         Err(_) => outer,
     }
+}
+
+/// Every catalog name a `tools/call` can be decided on: the invoked name, the name under its
+/// connector prefix (`<prefix>__<tool>`, as `router::route_tool` splits it), and each tool slug of a
+/// Composio batch. Over-inclusive on purpose: a name missed here reads as destructive
+/// ([`crate::tool_class::load_call_limits`]).
+fn call_tool_names(params: &Value) -> Vec<String> {
+    let invoked = invoked_tool_name(params);
+    let mut names = vec![invoked.to_owned()];
+    if let Some((_, original)) = invoked.split_once("__") {
+        names.push(original.to_owned());
+    }
+    let arguments = invoked_tool_arguments(params);
+    if let Some(tools) = arguments.get("tools").and_then(Value::as_array) {
+        names.extend(
+            tools
+                .iter()
+                .filter_map(|t| t.get("tool_slug").and_then(Value::as_str))
+                .map(str::to_owned),
+        );
+    }
+    names.retain(|name| !name.is_empty());
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The arguments a `tools/call` is really about, the companion to
@@ -2407,20 +2441,20 @@ fn successful_output(result: &Value, envelope: &Value) -> Vec<String> {
     vec![json!({ "success": true }).to_string()]
 }
 
-/// A server said its tools changed (`notifications/tools/list_changed`, TECH-2026-019 §6): re-read
-/// its catalog, which keeps each tool's annotations and so its class, and drop the user's cached
-/// tool lists so the next `tools/list` is built afresh. In the background: the call that carried
-/// the notice is answered without waiting.
+/// A server said its tools changed (`notifications/tools/list_changed`, TECH-2026-019 §6). The
+/// same path as a notice heard on the server's event stream: the watcher debounces it, re-reads the
+/// connector's catalog (which keeps each tool's annotations and so its class) and bumps the
+/// connector's manifest epoch, so every user's next `tools/list` is built afresh, not only this
+/// caller's. With the watcher off, the same re-sync runs here, in the background: the call that
+/// carried the notice is answered without waiting.
 fn refresh_changed_tools(state: &McpState, user_id: Uuid, connector_id: Uuid) {
+    if let Some(watcher) = state.providers.mcp.watcher() {
+        watcher.notify(connector_id, Some(user_id));
+        return;
+    }
     let state = state.clone();
     tokio::spawn(async move {
-        if let Err(e) =
-            crate::permissions::sync_connector_tools_by_id(&state, user_id, connector_id).await
-        {
-            tracing::warn!(%connector_id, error = %e, "re-reading a changed tool list failed");
-        }
-        let prefix = crate::aggregator::manifest_prefix(user_id);
-        crate::cache::delete_prefix(state.redis.client(), &prefix).await;
+        crate::list_changed::resync(&state, connector_id, Some(user_id)).await;
     });
 }
 
@@ -4273,6 +4307,28 @@ mod tests {
 
     // The adapter itself — the one parse both the executor's dispatch and the
     // route layer's `invoked_tool_name` go through.
+
+    #[test]
+    fn a_calls_class_names_cover_its_prefix_its_executor_target_and_a_batchs_slugs() {
+        assert_eq!(
+            call_tool_names(&json!({ "name": "abcd__delete_row", "arguments": {} })),
+            ["abcd__delete_row", "delete_row"]
+        );
+        assert_eq!(
+            call_tool_names(&json!({
+                "name": "nasiko_call_tool",
+                "arguments": { "name": "abcd__read_rows", "arguments": {} },
+            })),
+            ["abcd__read_rows", "read_rows"]
+        );
+        assert_eq!(
+            call_tool_names(&json!({
+                "name": "COMPOSIO_MULTI_EXECUTE_TOOL",
+                "arguments": { "tools": [{ "tool_slug": "GITHUB_GET_REPO" }, { "tool_slug": "" }] },
+            })),
+            ["COMPOSIO_MULTI_EXECUTE_TOOL", "GITHUB_GET_REPO"]
+        );
+    }
 
     #[test]
     fn invoked_tool_name_is_the_inner_tool_only_for_an_executor_call_that_dispatches() {

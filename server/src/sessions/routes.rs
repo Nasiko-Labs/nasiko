@@ -500,31 +500,28 @@ pub async fn enforced_mode(
     session_id: &str,
     agent_id: Uuid,
 ) -> Result<Option<SessionMode>, String> {
-    let ceiling = match agent_kind(&state.db, agent_id)
+    let inputs = mode_inputs(&state.db, agent_id, session_id)
         .await
-        .map_err(|e| e.to_string())?
-    {
+        .map_err(|e| e.to_string())?;
+    let (ceiling, recorded) = match inputs {
         None => return Err("the session token's agent does not exist".to_owned()),
         // The exec-based coding agents mint session tokens too, with or without a session row;
         // they have no session modes.
-        Some(AgentKind { harness: false, .. }) => return Ok(None),
-        Some(AgentKind { deleted: true, .. }) => {
+        Some(ModeInputs { harness: false, .. }) => return Ok(None),
+        Some(ModeInputs { deleted: true, .. }) => {
             return Err("the session's harness agent was deleted".to_owned());
         }
-        Some(agent) => agent.ceiling,
+        Some(inputs) => (inputs.ceiling, inputs.recorded),
     };
-    let store = SessionStore::new(state.db.clone());
-    match store
-        .turn_mode(session_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("the harness session no longer exists")?
-    {
+    match recorded.ok_or("the harness session no longer exists")? {
         RecordedTurnMode::Held(mode) => mode
             .parse::<SessionMode>()
             .map(|held| Some(held.min(ceiling)))
             .map_err(|_| format!("the session's turn mode {mode:?} is unknown")),
-        RecordedTurnMode::NotYet => picked_mode(state, &store, session_id).await.map(Some),
+        RecordedTurnMode::NotYet => {
+            let store = SessionStore::new(state.db.clone());
+            picked_mode(state, &store, session_id).await.map(Some)
+        }
     }
 }
 
@@ -546,32 +543,49 @@ async fn picked_mode(
     Ok(modes::resolve(row.desired_mode.as_deref(), &context).effective)
 }
 
-/// What [`enforced_mode`] needs to know of a session token's agent.
-struct AgentKind {
+/// What [`enforced_mode`] needs to know of a session token's agent and its session.
+struct ModeInputs {
     harness: bool,
     deleted: bool,
     /// What the agent's settings allow a session now (`modes::ceiling_of`).
     ceiling: SessionMode,
+    /// The mode the session's turns were last held to; `None` when there is no such session.
+    recorded: Option<RecordedTurnMode>,
 }
 
-/// Whether `agent_id` is a harness agent and whether it was deleted: a deleted harness agent's
-/// token must be refused, not taken for an agent with no modes. `None` when there is no such agent.
-async fn agent_kind(db: &sqlx::PgPool, agent_id: Uuid) -> sqlx::Result<Option<AgentKind>> {
-    let row: Option<(bool, bool, bool, Option<String>)> = sqlx::query_as(
-        "SELECT workload_kind = 'harness', deleted_at IS NOT NULL, hitl_enabled, max_session_mode \
-         FROM agents WHERE id = $1",
+/// Whether `agent_id` is a harness agent and whether it was deleted (a deleted harness agent's
+/// token must be refused, not taken for an agent with no modes), its ceiling, and the turn mode
+/// `session_id` recorded: one round trip on every gateway call a harness session makes. `None`
+/// when there is no such agent.
+async fn mode_inputs(
+    db: &sqlx::PgPool,
+    agent_id: Uuid,
+    session_id: &str,
+) -> sqlx::Result<Option<ModeInputs>> {
+    type Row = (bool, bool, bool, Option<String>, bool, Option<String>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT a.workload_kind = 'harness', a.deleted_at IS NOT NULL, a.hitl_enabled, \
+                a.max_session_mode, s.session_id IS NOT NULL, s.turn_mode \
+         FROM agents a \
+         LEFT JOIN chat_sessions s ON s.session_id = $2 AND s.deleted_at IS NULL \
+         WHERE a.id = $1",
     )
     .bind(agent_id)
+    .bind(session_id)
     .fetch_optional(db)
     .await?;
-    Ok(
-        row.map(|(harness, deleted, hitl_enabled, max_mode)| AgentKind {
+    Ok(row.map(
+        |(harness, deleted, hitl_enabled, max_mode, has_session, turn_mode)| ModeInputs {
             harness,
             deleted,
             // An unreadable cap reads as the strictest mode, never as no cap.
             ceiling: modes::ceiling_of(hitl_enabled, stored_ceiling(max_mode.as_deref(), agent_id)),
-        }),
-    )
+            recorded: has_session.then_some(match turn_mode {
+                Some(mode) => RecordedTurnMode::Held(mode),
+                None => RecordedTurnMode::NotYet,
+            }),
+        },
+    ))
 }
 
 /// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko

@@ -145,6 +145,14 @@ impl ModeGate {
     }
 
     fn announce_denied(&self, request: &RequestPermissionRequest, action: Action) {
+        self.announce(
+            request,
+            format!("{} mode does not allow {action}", self.mode),
+        );
+    }
+
+    /// Tell the stream the gate refused `request`, and why.
+    fn announce(&self, request: &RequestPermissionRequest, reason: String) {
         let Some(notices) = &self.notices else {
             return;
         };
@@ -152,7 +160,7 @@ impl ModeGate {
         let _ = notices.send(CodingTurnEvent::Mode(ModeEvent::Denied {
             tool_call_id: request.tool_call.tool_call_id.0.to_string(),
             tool_kind: tool_kind_name(request),
-            reason: format!("{} mode does not allow {action}", self.mode),
+            reason,
         }));
     }
 }
@@ -280,6 +288,10 @@ impl ModeGate {
     /// "approved-for-session") that it would remember and act on without asking again, past later
     /// mode changes and past Nasiko. Such an answer becomes the request's `allow_once` option; with
     /// none to give, it is refused below `auto` (at `auto` nothing is held back).
+    ///
+    /// This holds for a call the mode allows outright too: the adapter would remember the grant
+    /// for every later call of that tool, so a lower mode picked later could no longer stop them.
+    /// The refusal is announced, so the person sees why a call their mode allows did not run.
     fn once_only(
         &self,
         request: &RequestPermissionRequest,
@@ -298,6 +310,13 @@ impl ModeGate {
             )),
             None if self.mode < SessionMode::Auto => {
                 tracing::warn!(mode = %self.mode, "only a standing permission was offered; refusing");
+                self.announce(
+                    request,
+                    format!(
+                        "the agent offered only a standing permission, which {} mode does not give",
+                        self.mode
+                    ),
+                );
                 select_reject_option(request)
             }
             None => answer,

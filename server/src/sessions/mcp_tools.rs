@@ -4,7 +4,7 @@
 //! not again when the call reaches the gateway.
 
 use async_trait::async_trait;
-use nasiko_mcp_gateway::tool_class::load_limits;
+use nasiko_mcp_gateway::tool_class::load_call_limits;
 use nasiko_types::session_mode::{Action, SessionMode};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -38,7 +38,14 @@ impl McpTools for GatewayMcpTools {
                 return None;
             }
         };
-        let limits = match load_limits(&self.db, self.mode, &[connector_id]).await {
+        let limits = match load_call_limits(
+            &self.db,
+            self.mode,
+            &[connector_id],
+            &[tool.to_owned()],
+        )
+        .await
+        {
             Ok(limits) => limits,
             Err(e) => {
                 tracing::warn!(error = %e, tool = %name, "could not load the MCP tool's class; asking as for an unknown tool");

@@ -310,7 +310,6 @@ async fn start_turn(
     // message: ACP's answer to a permission request carries no text (see `questions`).
     let rejections = unsent_rejections(state, req).await;
     let turn = conn.prompt(acp_session, prompt_with_feedback(&rejections, &req.prompt))?;
-    note_passed_on(&state.db, &req.session_id, &rejections).await;
 
     // Drive the turn in the background: forward events to the caller, renew the
     // lease while it runs, and release it (and close the pipe) when it ends. The
@@ -338,6 +337,7 @@ async fn start_turn(
             shim_restart: None,
             questions,
             terminals: None,
+            rejections,
         }
         .run(),
     );
@@ -522,6 +522,29 @@ pub(crate) struct DriveTurn {
     /// The terminals the turn's agent opened through Nasiko; the ones still open are released
     /// when it ends. `None` when the agent was offered no terminals.
     pub terminals: Option<OpenTerminals>,
+    /// The rejection notes the prompt carried. Marked as passed on once the agent answers the
+    /// prompt (its first update, or the turn's end), never before: a prompt that never reaches the
+    /// agent leaves them for the next turn.
+    pub rejections: Vec<Rejection>,
+}
+
+/// Whether `event` shows the agent working on the prompt it was sent: its reply, its thinking, its
+/// plan or a tool call, or the turn's end. Not a notice the agent sends of its own accord (its
+/// commands or modes, a session's title), which can arrive before it has read the prompt.
+fn answers_the_prompt(event: &TurnEvent) -> bool {
+    use agent_client_protocol::schema::v1::SessionUpdate;
+    match event {
+        TurnEvent::Finished(_) => true,
+        TurnEvent::Update(update) => matches!(
+            **update,
+            SessionUpdate::AgentMessageChunk(_)
+                | SessionUpdate::AgentThoughtChunk(_)
+                | SessionUpdate::Plan(_)
+                | SessionUpdate::ToolCall(_)
+                | SessionUpdate::ToolCallUpdate(_)
+        ),
+        _ => false,
+    }
 }
 
 /// The terminals a turn's agent has open, and the sandbox they run in.
@@ -583,6 +606,7 @@ impl DriveTurn {
             shim_restart,
             questions,
             terminals,
+            mut rejections,
         } = self;
         let mut outcome = lifecycle::TurnOutcome::Failed;
         let mut cancelling = false;
@@ -607,6 +631,11 @@ impl DriveTurn {
             tokio::select! {
                 event = turn.recv() => match event {
                     Some(ev) => {
+                        // The agent working on the prompt means it read the notes in it.
+                        if answers_the_prompt(&ev) && !rejections.is_empty() {
+                            note_passed_on(&db, &lease.session_id, &std::mem::take(&mut rejections))
+                                .await;
+                        }
                         // Fold streamed updates into the telemetry event and the reply
                         // accumulator before forwarding them on.
                         if let TurnEvent::Update(update) = &ev {
@@ -1127,7 +1156,28 @@ pub(crate) fn replica_id() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{CodingTurnError, Utc, gateway_mcp_servers, lost_reason, safe_session_label};
+    use super::{
+        CodingTurnError, Utc, answers_the_prompt, gateway_mcp_servers, lost_reason,
+        safe_session_label,
+    };
+
+    /// Rejection notes are marked as passed on once the agent works on the prompt that carried
+    /// them, not on a notice it sends of its own accord before reading it.
+    #[test]
+    fn only_the_agent_working_on_the_prompt_marks_its_notes_passed_on() {
+        use agent_client_protocol::schema::v1::{ContentChunk, CurrentModeUpdate, SessionUpdate};
+        use nasiko_acp_client::{StopReason, TurnEvent};
+        let update = |u: SessionUpdate| TurnEvent::Update(Box::new(u));
+        assert!(answers_the_prompt(&update(
+            SessionUpdate::AgentMessageChunk(ContentChunk::new("ok".into()))
+        )));
+        assert!(answers_the_prompt(&TurnEvent::Finished(
+            StopReason::EndTurn
+        )));
+        assert!(!answers_the_prompt(&update(
+            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new("plan".to_owned()))
+        )));
+    }
 
     #[test]
     fn a_missing_signing_secret_is_named_to_the_caller() {

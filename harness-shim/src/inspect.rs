@@ -38,6 +38,13 @@ const PATCH_CAP: usize = 1024 * 1024;
 const MAX_PATHS: usize = 20;
 /// How long one git command may run.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most untracked files one diff shows as added (each is its own git run); the rest are left out
+/// and the patch is marked truncated. An unignored `node_modules` or build folder holds thousands.
+const MAX_UNTRACKED: usize = 200;
+/// How long one `/control/git-diff` may take in all, every git run included: under the server's
+/// 25 s read (`DIFF_TIMEOUT` in its `sessions/files.rs`), so the server gets an answer, marked
+/// truncated when time ran out, instead of timing out and starting the same sweep again.
+const DIFF_BUDGET: Duration = Duration::from_secs(20);
 
 pub(crate) fn routes() -> Router<Arc<Relay>> {
     Router::new()
@@ -143,11 +150,17 @@ async fn git_diff(
 }
 
 async fn diff(mount: &Path, paths: &[String]) -> DiffState {
-    let in_repo = git(mount, &["rev-parse", "--is-inside-work-tree"]).await;
+    let mut git = Bounded {
+        dir: mount,
+        deadline: tokio::time::Instant::now() + DIFF_BUDGET,
+        cut_short: false,
+    };
+    let in_repo = git.run(&["rev-parse", "--is-inside-work-tree"]).await;
     if in_repo.is_none_or(|out| out.code != Some(0)) {
         return DiffState::NoRepo;
     }
-    let has_head = git(mount, &["rev-parse", "--verify", "--quiet", "HEAD"])
+    let has_head = git
+        .run(&["rev-parse", "--verify", "--quiet", "HEAD"])
         .await
         .is_some_and(|out| out.code == Some(0));
 
@@ -158,30 +171,32 @@ async fn diff(mount: &Path, paths: &[String]) -> DiffState {
     }
     args.push("--");
     args.extend(paths.iter().map(String::as_str));
-    let mut patch = git(mount, &args)
-        .await
-        .map(|o| o.stdout)
-        .unwrap_or_default();
+    let mut patch = git.run(&args).await.map(|o| o.stdout).unwrap_or_default();
 
     // Files git doesn't track yet show as added.
     let mut list = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
     list.extend(paths.iter().map(String::as_str));
-    let untracked = git(mount, &list)
-        .await
-        .map(|o| o.stdout)
-        .unwrap_or_default();
-    for file in untracked.split(|b| *b == 0).filter(|f| !f.is_empty()) {
+    let untracked = git.run(&list).await.map(|o| o.stdout).unwrap_or_default();
+    for (i, file) in untracked
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .enumerate()
+    {
         if patch.len() > PATCH_CAP {
+            break;
+        }
+        if i >= MAX_UNTRACKED || git.out_of_time() {
+            git.cut_short = true;
             break;
         }
         let file = String::from_utf8_lossy(file);
         let args = ["diff", "--no-color", "--no-index", "--", "/dev/null", &file];
-        if let Some(out) = git(mount, &args).await {
+        if let Some(out) = git.run(&args).await {
             patch.extend_from_slice(&out.stdout);
         }
     }
 
-    let truncated = patch.len() > PATCH_CAP;
+    let truncated = git.cut_short || patch.len() > PATCH_CAP;
     patch.truncate(PATCH_CAP);
     if truncated {
         // End on a whole line, so the last hunk line isn't cut mid-way.
@@ -191,6 +206,32 @@ async fn diff(mount: &Path, paths: &[String]) -> DiffState {
     DiffState::Patch {
         patch: String::from_utf8_lossy(&patch).into_owned(),
         truncated,
+    }
+}
+
+/// Git runs in one directory that share one deadline, [`DIFF_BUDGET`] for a diff.
+struct Bounded<'a> {
+    dir: &'a Path,
+    deadline: tokio::time::Instant,
+    /// Set when a run was cut short or a file was left out, so the patch is incomplete.
+    cut_short: bool,
+}
+
+impl Bounded<'_> {
+    /// [`git`], stopped at the deadline. `None` when it fails, or when the deadline stopped it
+    /// (which marks the result cut short).
+    async fn run(&mut self, args: &[&str]) -> Option<GitOutput> {
+        match tokio::time::timeout_at(self.deadline, git(self.dir, args)).await {
+            Ok(out) => out,
+            Err(_) => {
+                self.cut_short = true;
+                None
+            }
+        }
+    }
+
+    fn out_of_time(&self) -> bool {
+        tokio::time::Instant::now() >= self.deadline
     }
 }
 
@@ -476,5 +517,22 @@ mod tests {
             patch.contains("-one\n+two") && patch.contains("+++ b/new.rs"),
             "no paths is every changed file: {patch}"
         );
+    }
+
+    /// A workspace with more untracked files than one diff shows leaves the rest out and says so,
+    /// rather than running git once for every one of them.
+    #[tokio::test]
+    async fn untracked_files_past_the_cap_are_left_out_and_the_patch_is_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().canonicalize().unwrap();
+        git_in(&mount, &["init", "-q"]);
+        for i in 0..=MAX_UNTRACKED {
+            std::fs::write(mount.join(format!("f{i:04}.txt")), "x\n").unwrap();
+        }
+        let DiffState::Patch { patch, truncated } = diff(&mount, &[]).await else {
+            panic!("a repository");
+        };
+        assert!(truncated);
+        assert_eq!(patch.matches("+++ b/").count(), MAX_UNTRACKED);
     }
 }

@@ -22,7 +22,9 @@
 //! that offers no stream is not asked again for [`UNSUPPORTED_RETRY`], and a listener whose
 //! user has not touched the connector for [`IDLE_TTL`] closes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use futures::StreamExt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -330,6 +332,9 @@ async fn read_stream(
 #[derive(Default)]
 pub(crate) struct SseEvents {
     pending: Vec<u8>,
+    /// How much of `pending` is known to hold no event end, so a chunk is scanned once, not the
+    /// whole buffer again (which made a large event cost O(n²) up to [`MAX_EVENT_BYTES`]).
+    scanned: usize,
 }
 
 /// An SSE event grew past [`MAX_EVENT_BYTES`] without ending.
@@ -339,13 +344,17 @@ impl SseEvents {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, EventTooLarge> {
         self.pending.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some((end, delimiter_len)) = find_event_end(&self.pending) {
+        while let Some((end, delimiter_len)) = find_event_end(&self.pending, self.scanned) {
             let raw: Vec<u8> = self.pending.drain(..end + delimiter_len).collect();
+            self.scanned = 0;
             let text = String::from_utf8_lossy(&raw[..end]);
             if let Some(data) = event_data(&text) {
                 out.push(data);
             }
         }
+        // A delimiter is at most four bytes, so one split across chunks starts in the last three
+        // bytes scanned: the next scan starts there.
+        self.scanned = self.pending.len().saturating_sub(3);
         if self.pending.len() > MAX_EVENT_BYTES {
             return Err(EventTooLarge);
         }
@@ -353,9 +362,9 @@ impl SseEvents {
     }
 }
 
-/// Index of the first blank line, and its length.
-fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
-    (0..buf.len()).find_map(|i| {
+/// Index of the first blank line at or after `from`, and its length.
+fn find_event_end(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..buf.len()).find_map(|i| {
         if buf[i..].starts_with(b"\r\n\r\n") {
             Some((i, 4))
         } else if buf[i..].starts_with(b"\n\n") {
@@ -392,17 +401,22 @@ pub async fn run_handler(state: McpState, mut events: mpsc::Receiver<ToolsChange
         while let Ok(e) = events.try_recv() {
             absorb(e);
         }
-        let mut done = HashSet::new();
-        for (connector_id, user) in batch {
-            if done.insert(connector_id) {
-                resync(&state, connector_id, user).await;
-            }
-        }
+        // Concurrently, a few at a time: one backend that waits out its timeout must not hold up
+        // the others, nor leave the queue to fill and drop what arrives meanwhile.
+        futures::stream::iter(batch)
+            .for_each_concurrent(RESYNC_CONCURRENCY, |(connector_id, user)| {
+                let state = &state;
+                async move { resync(state, connector_id, user).await }
+            })
+            .await;
     }
 }
 
+/// How many connectors one burst re-syncs at once.
+const RESYNC_CONCURRENCY: usize = 4;
+
 /// Re-sync one connector's catalog after its server said its tools changed.
-async fn resync(state: &McpState, connector_id: Uuid, user: Option<Uuid>) {
+pub(crate) async fn resync(state: &McpState, connector_id: Uuid, user: Option<Uuid>) {
     let user_id = match user {
         Some(u) => Some(u),
         None => crate::repo::get_connector_by_id(&state.db, connector_id)
@@ -465,6 +479,17 @@ mod tests {
     fn parses_events_split_across_chunks() {
         let got = push_all(&[b"data: {\"a\":", b"1}\n", b"\ndata: {\"b\":2}\n\n"]);
         assert_eq!(got, vec![r#"{"a":1}"#, r#"{"b":2}"#]);
+    }
+
+    /// The scan resumes where the last chunk ended, so a blank line split anywhere across chunks
+    /// (one byte at a time, too) still ends its event.
+    #[test]
+    fn finds_a_delimiter_split_across_chunks_byte_by_byte() {
+        let stream = b"data: a\r\n\r\ndata: b\n\ndata: c\r\n\r\n";
+        let parts: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(push_all(&parts), vec!["a", "b", "c"]);
+        let parts: Vec<&[u8]> = stream.chunks(3).collect();
+        assert_eq!(push_all(&parts), vec!["a", "b", "c"]);
     }
 
     #[test]

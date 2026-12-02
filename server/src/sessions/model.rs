@@ -682,20 +682,6 @@ impl SessionStore {
         .map(|done| done.rows_affected() == 1)
     }
 
-    /// The mode the session's turns were last held to; `None` when there is no such live session.
-    pub async fn turn_mode(&self, session_id: &str) -> sqlx::Result<Option<RecordedTurnMode>> {
-        let row: Option<(Option<String>,)> = sqlx::query_as(
-            "SELECT turn_mode FROM chat_sessions WHERE session_id = $1 AND deleted_at IS NULL",
-        )
-        .bind(session_id)
-        .fetch_optional(&self.db)
-        .await?;
-        Ok(row.map(|(mode,)| match mode {
-            Some(mode) => RecordedTurnMode::Held(mode),
-            None => RecordedTurnMode::NotYet,
-        }))
-    }
-
     /// Move a session's runtime state on behalf of the turn holding `lease`; same guard as
     /// [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
     pub async fn set_runtime_state_fenced(

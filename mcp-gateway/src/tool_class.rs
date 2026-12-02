@@ -98,7 +98,8 @@ struct ClassRow {
     hints_trusted: bool,
 }
 
-/// [`ModeLimits`] for `mode` over the tools of `connector_ids`, in one query.
+/// [`ModeLimits`] for `mode` over the tools of `connector_ids`, in one query. What a tool list is
+/// filtered on; a single call needs only [`load_call_limits`].
 pub async fn load_limits(
     db: &PgPool,
     mode: SessionMode,
@@ -112,6 +113,35 @@ pub async fn load_limits(
     .bind(connector_ids)
     .fetch_all(db)
     .await?;
+    Ok(limits_from_rows(mode, rows))
+}
+
+/// [`ModeLimits`] for `mode` over only the tools named `tool_names` on `connector_ids`: what one
+/// `tools/call` is decided on, without reading every tool of every connector. A tool left out
+/// reads as destructive ([`ModeLimits::class_of`]), so naming too few can only make a call
+/// stricter, never looser.
+pub async fn load_call_limits(
+    db: &PgPool,
+    mode: SessionMode,
+    connector_ids: &[Uuid],
+    tool_names: &[String],
+) -> Result<ModeLimits> {
+    if tool_names.is_empty() {
+        return Ok(ModeLimits::new(mode, HashMap::new()));
+    }
+    let rows: Vec<ClassRow> = sqlx::query_as(
+        "SELECT t.connector_id, t.tool_name, t.annotations, t.class_override, c.hints_trusted \
+         FROM mcp_connector_tools t JOIN mcp_connectors c ON c.id = t.connector_id \
+         WHERE t.connector_id = ANY($1) AND t.tool_name = ANY($2)",
+    )
+    .bind(connector_ids)
+    .bind(tool_names)
+    .fetch_all(db)
+    .await?;
+    Ok(limits_from_rows(mode, rows))
+}
+
+fn limits_from_rows(mode: SessionMode, rows: Vec<ClassRow>) -> ModeLimits {
     let classes = rows
         .into_iter()
         .map(|row| {
@@ -123,7 +153,7 @@ pub async fn load_limits(
             ((row.connector_id, row.tool_name), class)
         })
         .collect();
-    Ok(ModeLimits::new(mode, classes))
+    ModeLimits::new(mode, classes)
 }
 
 /// Keep each tool's `annotations` as the server sent them on `tools/list`; a tool that sent none
