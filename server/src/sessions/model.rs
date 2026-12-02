@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 pub use crate::coding::lifecycle::SessionRuntimeState;
 use crate::coding::lifecycle::TurnLease;
+use nasiko_types::session_mode::SessionMode;
 
 // The config crate checks `AGENT_CALL_TIMEOUT_SECS` against its own copy of the session token
 // lifetime (it sits below this crate); the two must not drift.
@@ -46,7 +47,8 @@ const FROM: &str =
 const COLUMNS: &str = "s.session_id, s.user_id, s.agent_id, s.acp_session_id, \
     s.runtime_handle, s.runtime_state, s.volume_ref, s.turn_owner, s.lease_expires_at, \
     s.turn_fence, s.last_turn_at, s.active_turn_id, s.sandbox_ref, s.suspended_at, \
-    s.workspace_repo, s.pending_permission, s.created_at";
+    s.workspace_repo, s.pending_permission, s.desired_mode, s.current_agent_mode_id, \
+    s.available_modes, s.ask_posture, s.sandbox_posture, s.created_at";
 
 /// One `chat_sessions` row, with the harness-session columns.
 #[derive(Debug, Clone, FromRow)]
@@ -68,6 +70,18 @@ pub struct SessionRow {
     pub suspended_at: Option<DateTime<Utc>>,
     pub workspace_repo: Option<String>,
     pub pending_permission: Option<serde_json::Value>,
+    /// What the user picked: `plan`, `ask`, `auto_edit`, `auto`, or `agent:<id>`. `None` until
+    /// they pick, which keeps the legacy behaviour (the agent's `hitl_enabled` flag).
+    pub desired_mode: Option<String>,
+    /// The mode the agent last reported being in.
+    pub current_agent_mode_id: Option<String>,
+    /// The modes the agent advertised, as JSON (`[{id, name, description}]`).
+    pub available_modes: Option<serde_json::Value>,
+    /// Whether the session's sandbox was created with the agent forced to ask before it acts.
+    pub ask_posture: bool,
+    /// Which posture the session's sandbox was started with (`sessions::modes::posture_key`):
+    /// `ask`, `codex:<sandbox>:<approval>`, or `None` when none is known.
+    pub sandbox_posture: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -166,6 +180,15 @@ pub struct ListedSession {
     pub sort_at: DateTime<Utc>,
 }
 
+/// The mode a session's turns were last held to (`chat_sessions.turn_mode`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedTurnMode {
+    /// No turn has recorded a mode yet.
+    NotYet,
+    /// The last turn held the session to this mode (a canonical mode's name).
+    Held(String),
+}
+
 /// Optional narrowing of a session listing.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SessionFilter<'a> {
@@ -210,6 +233,35 @@ impl SessionStore {
         .bind(user_id)
         .bind(agent_id)
         .bind(repo)
+        .fetch_optional(&self.db)
+        .await
+    }
+
+    /// A new parked session opened in `mode` (`chat_sessions.desired_mode`): the row and its mode
+    /// are written in one statement, so a failure leaves neither. `None`, as for
+    /// [`create`](Self::create), when the agent was deleted or is not the caller's.
+    pub async fn create_in_mode(
+        &self,
+        agent_id: Uuid,
+        user_id: Uuid,
+        repo: Option<&str>,
+        mode: &str,
+    ) -> sqlx::Result<Option<SessionRow>> {
+        sqlx::query_as(&format!(
+            "WITH live AS (SELECT id FROM agents \
+                           WHERE id = $3 AND owner_id = $2 AND deleted_at IS NULL FOR SHARE), \
+                  s AS (INSERT INTO chat_sessions \
+                          (session_id, user_id, agent_id, title, runtime_state, workspace_repo, \
+                           desired_mode) \
+                        SELECT $1, $2, live.id, 'Coding session', 'parked', $4, $5 FROM live \
+                        RETURNING *) \
+             SELECT {COLUMNS} FROM s"
+        ))
+        .bind(Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(agent_id)
+        .bind(repo)
+        .bind(mode)
         .fetch_optional(&self.db)
         .await
     }
@@ -543,6 +595,93 @@ impl SessionStore {
         .map(|done| done.rows_affected() == 1)
     }
 
+    /// Record the mode a user picked, for the session's next turn.
+    ///
+    /// A plain update of this one column, on purpose: it must never touch `turn_fence`,
+    /// `turn_owner`, `lease_expires_at` or `runtime_state`. A running turn's heartbeat is fenced on
+    /// them, so changing one would end that turn ("session was reset"). A turn reads its row after
+    /// taking the lease, so the new value reaches the next turn and never one already running.
+    /// `false` when the session is gone.
+    pub async fn set_desired_mode(&self, session_id: &str, mode: &str) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET desired_mode = $2 \
+             WHERE session_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(mode)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Record what the agent reported about its modes, on behalf of the turn holding `lease`;
+    /// same guard as [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
+    pub async fn record_agent_modes_fenced(
+        &self,
+        lease: &TurnLease,
+        current: Option<&str>,
+        available: &serde_json::Value,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET current_agent_mode_id = $2, available_modes = $3 \
+             WHERE session_id = $1 AND turn_fence = $4 AND turn_owner = $5 \
+               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
+        )
+        .bind(&lease.session_id)
+        .bind(current)
+        .bind(available)
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Record the posture the sandbox this turn just acquired carries: whether its agent was forced
+    /// to ask, and which posture it was started with (`None` = its own defaults); same guard as
+    /// [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
+    pub async fn set_posture_fenced(
+        &self,
+        lease: &TurnLease,
+        asks: bool,
+        posture: Option<&str>,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET ask_posture = $2, sandbox_posture = $5 \
+             WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4 \
+               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
+        )
+        .bind(&lease.session_id)
+        .bind(asks)
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .bind(posture)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Record the mode the turn holding `lease` runs in, for the MCP gateway to hold the turn's MCP
+    /// calls to; same guard as [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
+    pub async fn set_turn_mode_fenced(
+        &self,
+        lease: &TurnLease,
+        mode: SessionMode,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET turn_mode = $2 \
+             WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4 \
+               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
+        )
+        .bind(&lease.session_id)
+        .bind(mode.as_str())
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
     /// Move a session's runtime state on behalf of the turn holding `lease`; same guard as
     /// [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
     pub async fn set_runtime_state_fenced(
@@ -735,6 +874,11 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
+            desired_mode: None,
+            current_agent_mode_id: None,
+            available_modes: None,
+            ask_posture: false,
+            sandbox_posture: None,
             created_at: Utc::now(),
         }
     }

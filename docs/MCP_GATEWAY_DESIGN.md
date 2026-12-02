@@ -691,6 +691,20 @@ flowchart LR
     E --> INV[Invalidate cached session/connection state for that user]
 ```
 
+### 9.8 Tool list changed upstream
+
+A server that changes its tools tells its clients with `notifications/tools/list_changed`. The gateway's calls are stateless POSTs, so it hears of that two ways: inline, on the event-stream body of a call's reply (acted on at once, for the calling user), and on the server-to-client `GET` stream, which the gateway keeps open for a user and connector after that user's own call to it succeeded (acted on for every user of the connector).
+
+```mermaid
+flowchart LR
+    N[tools/list_changed on a stream] --> D[Debounce per connector, 2 s]
+    D --> S[Re-sync the connector's catalog]
+    S --> E[Bump the connector's manifest epoch]
+    S --> I[Rebuild the search index, announced to other replicas]
+```
+
+The epoch is part of the manifest cache key (§11), so the next `tools/list` misses the cache and shows the new tool set at once instead of after `MCP_MANIFEST_TTL_SECONDS`, for every user and replica. Listeners re-resolve the user's credentials on every reconnect, back off exponentially, close after 30 minutes without a call to the connector, and are capped per replica by `MCP_LIST_CHANGED_MAX_STREAMS`. A backend with no stream (`405`) is not asked again for an hour. The catalog sync adds and updates tools; it does not delete a tool the server stopped listing.
+
 ---
 
 ## 10. Auth Types & Credential Injection
@@ -720,7 +734,7 @@ All caching lives in Redis, shared across every server replica (this is a horizo
 |---|---|---|
 | Permission context | keyed by (user, agent) | Any write to `mcp_agent_connector_access` for that pair |
 | Connector/session resolution | keyed by user | Any connect / disconnect / grant / revoke / webhook event for that user |
-| Merged tool manifest | keyed by (connector set fingerprint, permission hash) | Automatically — either component changing changes the key itself |
+| Merged tool manifest | keyed by (connector set fingerprint, permission hash, each connector's manifest epoch) | Automatically — any component changing changes the key itself; a `tools/list_changed` heard on a stream bumps the epoch (§9.8) |
 
 The permission hash is the mechanism that ties cache correctness to actual state: it's a deterministic digest of every active rule and disabled-connector flag for a (user, agent) pair. Any meaningful change recomputes to a different hash, which is itself the manifest cache's key component — there is no separate "please also remember to invalidate the manifest cache" step to forget.
 
@@ -788,6 +802,61 @@ of a connector keeps full control of it.
 The calling user is whoever the gateway resolves for the request (§7.2): the flow's user, the root flow's
 user for agent-to-agent calls, and the agent owner where no flow exists.
 
+### Tool classes and session modes
+
+A harness session runs in a mode (`plan < ask < auto_edit < auto`, TECH-2026-019), and its MCP calls
+are held to it here (`mcp-gateway/src/tool_class.rs`). Each tool has a class, `read`, `write` or
+`destructive`, from `nasiko_types::mcp_class::classify`:
+
+| Input (first match wins) | Class |
+|---|---|
+| an administrator's override for the tool | the override |
+| a server whose hints are not trusted (the default) | `destructive`, hints ignored |
+| `readOnlyHint: true` | `read` |
+| `readOnlyHint: false`, `destructiveHint: false` | `write` |
+| `destructiveHint: true`, or no annotations | `destructive` |
+
+`openWorldHint: true` or missing marks the tool `external` (a network badge). The hints are the tool's
+`annotations` from `tools/list`, kept on its `mcp_connector_tools` row by every catalog sync (and by
+the post-build sync of an uploaded server); a tool with no catalog row is `destructive`. Trust is
+`mcp_connectors.hints_trusted`, separate from the SSRF exemption, set by a superuser with
+`PUT /api/mcp/connectors/{id}/hints-trust {trusted}`; the override is
+`mcp_connector_tools.class_override`, set by a superuser with
+`PUT /api/mcp/connectors/{id}/tools/{tool}/class {class | null}` (migration `0129_mcp_tool_class.sql`).
+
+A call made with a harness session's sandbox token (the ACP MCP header, the same on every turn of the
+session) names its chat session; the server resolves the
+session's enforced mode (`sessions::routes::enforced_mode`: the mode the session's current or last
+turn runs in, as the turn recorded it in `chat_sessions.turn_mode`, so a pick made mid-turn holds MCP
+calls from the next turn, like the agent's own tools; a session that picked none runs in `ask`;
+an unreadable mode, a deleted harness agent, or a harness agent's token whose session was deleted,
+fails the request closed with `403`) and passes it to `handle_request`, which loads the classes of the agent's enabled
+connectors once. `EffectiveAccess::decide` then joins
+`decide(mode, class)` to the agent's stance, and the stricter wins: in `plan` a `write` or
+`destructive` tool is denied (`-32000` "plan mode does not allow the tool '…'") and hidden from
+`tools/list`; below `auto` a `destructive` tool asks; `auto_edit` lets a `write` through. A mode never
+widens the agent's own rules. The deploy-time `ngt_` token names no session, so those calls are held to
+no mode.
+
+A Composio call no connector answers for has no class, so under a mode below `auto` it counts as
+destructive and, with no connector to put an approval against, is refused: the meta-tools that act
+(a workbench, a shell) and a `COMPOSIO_MULTI_EXECUTE_TOOL` entry whose toolkit maps to no connector.
+`COMPOSIO_SEARCH_TOOLS`, `COMPOSIO_GET_TOOL_SCHEMAS` and `COMPOSIO_MANAGE_CONNECTIONS` act on no data
+and stay callable.
+
+The mode is part of the tool-list cache key (`EffectiveAccess::hash`, with each known tool's verdict),
+so a list filtered for one mode, class override or trust setting is never served for another.
+
+When a server's response stream carries `notifications/tools/list_changed` (ahead of the response,
+which is the first frame that is not a notification), the gateway re-reads that connector's catalog in
+the background, which keeps each tool's annotations and so its class, and drops the user's cached tool
+lists. A change announced outside a call is heard on the server's own event stream, which the gateway
+keeps open for a user and connector after that user's own call to it succeeded (§9.8).
+
+Not built yet: "Allow for this turn" for MCP approvals, and handing a call's class to the tool event's
+`risk` (both wait on matching an ACP `other` call to its `(server, tool)`, open question 6 of
+TECH-2026-019's epic).
+
 ---
 
 ## 13. Composio Integration
@@ -844,6 +913,7 @@ All settings are environment variables read by the single `Config` struct (`conf
 | `MCP_MANIFEST_TTL_SECONDS` | How long a merged tool list is cached | `300` |
 | `MCP_UPLOAD_MAX_BYTES` | Largest zip accepted by `POST /api/mcp/connectors/upload` | `52428800` (50 MiB) |
 | `MCP_GATEWAY_MAX_BODY_BYTES` | Body limit on `POST /api/mcp` and `POST /api/mcp/s/{token}` | `8388608` (8 MiB) |
+| `MCP_LIST_CHANGED_MAX_STREAMS` | Event streams one replica holds open to hear servers' `tools/list_changed`; `0` turns it off (a notice that rides a call's own response is still acted on) | `64` |
 | `MCP_TOOL_SEARCH_MODE` | Query-aware `tools/list`: `semantic`, `keyword` (BM25), or `none` (no search) | `semantic` |
 | `MCP_TOOL_SEARCH_TOOL_LIMIT` | Max tools a query-aware `tools/list` returns | `15` |
 | `MCP_TOOL_SEARCH_META_LIMIT` | Max tools the `nasiko_search_tools` meta-tool returns | `10` |

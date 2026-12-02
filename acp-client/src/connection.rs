@@ -19,17 +19,25 @@ use std::time::Duration;
 
 use agent_client_protocol::component::ConnectTo;
 use agent_client_protocol::schema::v1::{
-    ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionNotification,
-    TextContent,
+    ClientCapabilities, ContentBlock, CreateTerminalRequest, CreateTerminalResponse,
+    InitializeRequest, KillTerminalRequest, KillTerminalResponse, LoadSessionRequest,
+    NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
+    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionRequest,
+    RequestPermissionResponse, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
+    SessionId, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, TerminalOutputRequest,
+    TerminalOutputResponse, TextContent, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
+    WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::{Agent, Client, ConnectionTo, Responder};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::capability::{NegotiatedCapabilities, RequiredCapabilities, negotiate};
+use crate::client_methods::{ClientMethods, ClientOffer};
 use crate::error::AcpError;
+use crate::modes::{ModeSurface, ModeTracker, SessionModes, SetModeOutcome, current_mode_in};
 use crate::permission::PermissionPolicy;
-use crate::turn::{NewSessionParams, TurnEvent, TurnStream};
+use crate::turn::{NewSessionParams, SessionInfo, TurnEvent, TurnStream};
 
 /// Holds the readiness signal until exactly one side sends it: the connection
 /// task takes it to report `initialize`/negotiation, or — if the transport
@@ -89,6 +97,11 @@ pub struct AcpConnectConfig {
     /// TLS material for a `wss://` endpoint: the CA that signs it and, when it requires one,
     /// the client identity. WebSocket transport only.
     pub tls: Option<TlsConfig>,
+    /// The file and terminal methods offered to the agent at `initialize`.
+    pub client_offer: ClientOffer,
+    /// Answers the agent's file and terminal requests. Without it they are not offered, and one
+    /// sent anyway is answered "method not found".
+    pub client_methods: Option<Arc<dyn ClientMethods>>,
 }
 
 impl Default for AcpConnectConfig {
@@ -99,8 +112,33 @@ impl Default for AcpConnectConfig {
             handshake_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(60),
             tls: None,
+            client_offer: ClientOffer::default(),
+            client_methods: None,
         }
     }
+}
+
+/// Registers the handler for one of the agent's file or terminal requests on `$builder`: it hands
+/// the request to `$methods`, on a task of its own, or answers "method not found" without one.
+macro_rules! client_method {
+    ($builder:expr, $methods:expr, $req:ty, $resp:ty, $call:ident) => {{
+        let methods: Option<Arc<dyn ClientMethods>> = $methods.clone();
+        $builder.on_receive_request(
+            async move |request: $req, responder: Responder<$resp>, cx: ConnectionTo<Agent>| {
+                match methods.clone() {
+                    Some(methods) => {
+                        cx.spawn(async move {
+                            responder.respond_with_result(methods.$call(request).await)
+                        })?;
+                    }
+                    None => responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found())?,
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+    }};
 }
 
 /// A handle to a live ACP agent connection.
@@ -117,6 +155,9 @@ pub struct AcpConnection {
     /// rather than silently queued behind it (one active turn per connection).
     turn_active: Arc<AtomicBool>,
     capabilities: NegotiatedCapabilities,
+    /// What each session's agent says about its modes, kept current from responses and
+    /// notifications (see [`crate::modes`]).
+    modes: ModeTracker,
     task: tokio::task::JoinHandle<()>,
     /// The transport's inbound pump (the WebSocket reader), aborted on drop as a
     /// backstop. Its outbound twin is deliberately not held: aborting `task` drops
@@ -135,6 +176,11 @@ enum Command {
         session_id: SessionId,
         params: NewSessionParams,
         reply: oneshot::Sender<Result<(), AcpError>>,
+    },
+    SetMode {
+        session_id: SessionId,
+        mode_id: String,
+        reply: oneshot::Sender<Result<SetModeOutcome, AcpError>>,
     },
     Prompt {
         session_id: SessionId,
@@ -169,17 +215,79 @@ impl AcpConnection {
         // Every streamed notification from the agent lands on this channel; the
         // command loop routes it to the active turn.
         let (update_tx, update_rx) = mpsc::channel::<SessionNotification>(STREAM_CHANNEL_CAPACITY);
+        // One tracker, three owners: the notification handler (which observes updates), the
+        // command loop (which records responses) and the handle (which answers `modes`).
+        let modes = ModeTracker::default();
+        let observer = modes.clone();
+        let recorder = modes.clone();
 
         let required = config.required;
         let policy = config.permission_policy;
         let handshake_timeout = config.handshake_timeout;
         let request_timeout = config.request_timeout;
+        let client_caps = config
+            .client_offer
+            .capabilities(config.client_methods.is_some());
+        let methods = config.client_methods;
 
         let task = tokio::spawn(async move {
-            let result = Client
-                .builder()
+            let builder = Client.builder();
+            let builder = client_method!(
+                builder,
+                methods,
+                ReadTextFileRequest,
+                ReadTextFileResponse,
+                read_text_file
+            );
+            let builder = client_method!(
+                builder,
+                methods,
+                WriteTextFileRequest,
+                WriteTextFileResponse,
+                write_text_file
+            );
+            let builder = client_method!(
+                builder,
+                methods,
+                CreateTerminalRequest,
+                CreateTerminalResponse,
+                create_terminal
+            );
+            let builder = client_method!(
+                builder,
+                methods,
+                TerminalOutputRequest,
+                TerminalOutputResponse,
+                terminal_output
+            );
+            let builder = client_method!(
+                builder,
+                methods,
+                WaitForTerminalExitRequest,
+                WaitForTerminalExitResponse,
+                wait_for_terminal_exit
+            );
+            let builder = client_method!(
+                builder,
+                methods,
+                KillTerminalRequest,
+                KillTerminalResponse,
+                kill_terminal
+            );
+            let builder = client_method!(
+                builder,
+                methods,
+                ReleaseTerminalRequest,
+                ReleaseTerminalResponse,
+                release_terminal
+            );
+            let result = builder
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
+                        // Track mode changes here, ahead of the channel: updates that belong to no
+                        // turn are drained before the next prompt, and a mode change must not be
+                        // among what is lost.
+                        observer.observe(&notification);
                         // Never block the agent's event loop on a full channel:
                         // a closed receiver means the command loop ended (drop
                         // quietly), a full one means the consumer is behind — shed
@@ -222,6 +330,7 @@ impl AcpConnection {
                     run_connection(
                         conn,
                         required,
+                        client_caps,
                         handshake_timeout,
                         request_timeout,
                         ready_for_run,
@@ -229,6 +338,7 @@ impl AcpConnection {
                         update_rx,
                         cancel_rx,
                         turn_active_task,
+                        recorder,
                     )
                     .await;
                     Ok(())
@@ -253,6 +363,7 @@ impl AcpConnection {
                 cancels: cancel_tx,
                 turn_active,
                 capabilities,
+                modes,
                 task,
                 reader_guard: None,
             }),
@@ -273,15 +384,25 @@ impl AcpConnection {
         &self.capabilities
     }
 
-    /// Open a new session (`session/new`). Returns the agent's session id.
-    pub async fn new_session(&self, params: NewSessionParams) -> Result<SessionId, AcpError> {
+    /// Open a new session (`session/new`). Returns the agent's session id and the modes it
+    /// advertised for it.
+    pub async fn new_session(&self, params: NewSessionParams) -> Result<SessionInfo, AcpError> {
         ensure_absolute_cwd(&params.cwd)?;
         let (reply, reply_rx) = oneshot::channel();
         self.commands
             .send(Command::NewSession { params, reply })
             .await
             .map_err(|_| AcpError::ConnectionClosed)?;
-        reply_rx.await.map_err(|_| AcpError::ConnectionClosed)?
+        let id = reply_rx.await.map_err(|_| AcpError::ConnectionClosed)??;
+        Ok(self.session_info(id))
+    }
+
+    /// A session and the modes its opening response reported (recorded before the reply).
+    fn session_info(&self, id: SessionId) -> SessionInfo {
+        SessionInfo {
+            modes: self.modes(&id),
+            id,
+        }
     }
 
     /// Restore an existing session (`session/load`) by its agent-side id, so a
@@ -296,13 +417,46 @@ impl AcpConnection {
         &self,
         session_id: SessionId,
         params: NewSessionParams,
-    ) -> Result<(), AcpError> {
+    ) -> Result<SessionInfo, AcpError> {
         ensure_absolute_cwd(&params.cwd)?;
         let (reply, reply_rx) = oneshot::channel();
         self.commands
             .send(Command::LoadSession {
-                session_id,
+                session_id: session_id.clone(),
                 params,
+                reply,
+            })
+            .await
+            .map_err(|_| AcpError::ConnectionClosed)?;
+        reply_rx.await.map_err(|_| AcpError::ConnectionClosed)??;
+        Ok(self.session_info(session_id))
+    }
+
+    /// What the agent says about `session_id`'s modes, as last reported by a `session/new` or
+    /// `session/load` response, a switch, or a notification. `None` when the agent advertised no
+    /// modes for the session.
+    pub fn modes(&self, session_id: &SessionId) -> Option<SessionModes> {
+        self.modes.get(session_id)
+    }
+
+    /// Switch a session to the agent mode `mode_id`, by whichever request its agent's mode
+    /// surface takes (`session/set_config_option` for a mode option, else `session/set_mode`).
+    ///
+    /// Between turns only: a turn holds the command loop, so a switch issued during one is
+    /// refused rather than queued behind it. `InvalidParams` when the agent advertised no modes.
+    pub async fn set_mode(
+        &self,
+        session_id: SessionId,
+        mode_id: impl Into<String>,
+    ) -> Result<SetModeOutcome, AcpError> {
+        if self.turn_active.load(Ordering::Acquire) {
+            return Err(AcpError::TurnInProgress);
+        }
+        let (reply, reply_rx) = oneshot::channel();
+        self.commands
+            .send(Command::SetMode {
+                session_id,
+                mode_id: mode_id.into(),
                 reply,
             })
             .await
@@ -399,6 +553,7 @@ pub async fn connect_local(
 async fn run_connection(
     conn: ConnectionTo<Agent>,
     required: RequiredCapabilities,
+    client_caps: ClientCapabilities,
     handshake_timeout: Duration,
     request_timeout: Duration,
     ready_slot: ReadySlot,
@@ -406,6 +561,7 @@ async fn run_connection(
     mut update_rx: mpsc::Receiver<SessionNotification>,
     mut cancel_rx: mpsc::Receiver<SessionId>,
     turn_active: Arc<AtomicBool>,
+    modes: ModeTracker,
 ) {
     // Claim the readiness sender; from here on this task owns signaling, and the
     // transport-error arm in `connect` finds the slot empty.
@@ -415,7 +571,9 @@ async fn run_connection(
     // `connect()` forever (the caller needs the failure to fall back to the hook
     // path).
     let init_request = conn
-        .send_request(InitializeRequest::new(required.protocol_version))
+        .send_request(
+            InitializeRequest::new(required.protocol_version).client_capabilities(client_caps),
+        )
         .block_task();
     let init = match tokio::time::timeout(handshake_timeout, init_request).await {
         Ok(Ok(init)) => init,
@@ -466,13 +624,17 @@ async fn run_connection(
             Command::NewSession { params, reply } => {
                 let request = NewSessionRequest::new(params.cwd).mcp_servers(params.mcp_servers);
                 let call = conn.send_request(request).block_task();
-                let result = match tokio::time::timeout(request_timeout, call).await {
-                    Ok(inner) => inner.map(|resp| resp.session_id).map_err(AcpError::from),
-                    Err(_) => Err(AcpError::Timeout(format!(
-                        "session/new did not complete within {}s",
-                        request_timeout.as_secs()
-                    ))),
-                };
+                let result = bounded("session/new", request_timeout, call)
+                    .await
+                    .map(|resp| {
+                        record_modes(
+                            &modes,
+                            &resp.session_id,
+                            resp.modes.as_ref(),
+                            resp.config_options.as_deref(),
+                        );
+                        resp.session_id
+                    });
                 let _ = reply.send(result);
             }
             Command::LoadSession {
@@ -484,16 +646,27 @@ async fn run_connection(
                 // before responding; those land on `update_rx` and are cleared by
                 // the next `run_turn` (which drains stragglers), so the restore is
                 // transparent to the caller.
-                let request =
-                    LoadSessionRequest::new(session_id, params.cwd).mcp_servers(params.mcp_servers);
+                let request = LoadSessionRequest::new(session_id.clone(), params.cwd)
+                    .mcp_servers(params.mcp_servers);
                 let call = conn.send_request(request).block_task();
-                let result = match tokio::time::timeout(request_timeout, call).await {
-                    Ok(inner) => inner.map(|_| ()).map_err(AcpError::from),
-                    Err(_) => Err(AcpError::Timeout(format!(
-                        "session/load did not complete within {}s",
-                        request_timeout.as_secs()
-                    ))),
-                };
+                let result = bounded("session/load", request_timeout, call)
+                    .await
+                    .map(|resp| {
+                        record_modes(
+                            &modes,
+                            &session_id,
+                            resp.modes.as_ref(),
+                            resp.config_options.as_deref(),
+                        );
+                    });
+                let _ = reply.send(result);
+            }
+            Command::SetMode {
+                session_id,
+                mode_id,
+                reply,
+            } => {
+                let result = switch_mode(&conn, &modes, request_timeout, session_id, mode_id).await;
                 let _ = reply.send(result);
             }
             Command::Prompt {
@@ -567,7 +740,7 @@ async fn run_turn(
                         // Flush any updates that landed alongside the response.
                         while let Ok(n) = updates.try_recv() {
                             if &n.session_id == session_id {
-                                let _ = events.send(TurnEvent::Update(Box::new(n.update))).await;
+                                forward_update(events, n.update).await;
                             }
                         }
                         let _ = events.send(TurnEvent::Finished(resp.stop_reason)).await;
@@ -581,7 +754,7 @@ async fn run_turn(
             maybe = updates.recv() => {
                 match maybe {
                     Some(n) if &n.session_id == session_id => {
-                        let _ = events.send(TurnEvent::Update(Box::new(n.update))).await;
+                        forward_update(events, n.update).await;
                     }
                     Some(_) => {} // update for another session
                     None => {
@@ -608,6 +781,161 @@ async fn run_turn(
             }
         }
     }
+}
+
+/// Await one request for at most `limit`, so a wedged agent cannot hold the command loop; `what`
+/// names the request in the timeout error.
+async fn bounded<T>(
+    what: &str,
+    limit: Duration,
+    call: impl std::future::Future<Output = Result<T, agent_client_protocol::Error>>,
+) -> Result<T, AcpError> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(inner) => inner.map_err(AcpError::from),
+        Err(_) => Err(AcpError::Timeout(format!(
+            "{what} did not complete within {}s",
+            limit.as_secs()
+        ))),
+    }
+}
+
+/// Pass one of the turn's updates on, followed by a [`TurnEvent::ModeChanged`] when it moves the
+/// agent to another of its modes.
+async fn forward_update(events: &mpsc::Sender<TurnEvent>, update: SessionUpdate) {
+    let changed = current_mode_in(&update);
+    let _ = events.send(TurnEvent::Update(Box::new(update))).await;
+    if let Some(mode_id) = changed {
+        let _ = events.send(TurnEvent::ModeChanged { mode_id }).await;
+    }
+}
+
+/// Remember the modes a `session/new` or `session/load` response reported for `session`. An
+/// agent that reports none leaves the session untracked, which [`AcpConnection::modes`] shows
+/// as `None`.
+fn record_modes(
+    tracker: &ModeTracker,
+    session: &SessionId,
+    legacy: Option<&SessionModeState>,
+    options: Option<&[SessionConfigOption]>,
+) {
+    if let Some(modes) = SessionModes::from_response(legacy, options) {
+        let alternate = SessionModes::alternate_in_response(legacy, options);
+        tracker.record_opened(session, modes, alternate);
+    }
+}
+
+/// Move `session_id` to `mode_id` by whichever request its agent's mode surface takes, and
+/// remember the result.
+///
+/// The mode config option is preferred (ACP's stable surface, and the only one in v2). When the
+/// agent advertised the legacy block too and rejects the preferred request as a method it does not
+/// have, the switch is retried with `session/set_mode` (TECH-2026-019 §10: `set_mode` works on
+/// either surface).
+async fn switch_mode(
+    conn: &ConnectionTo<Agent>,
+    tracker: &ModeTracker,
+    limit: Duration,
+    session_id: SessionId,
+    mode_id: String,
+) -> Result<SetModeOutcome, AcpError> {
+    let tracked = tracker.get(&session_id).ok_or_else(|| {
+        AcpError::InvalidParams("the agent advertised no modes for this session".to_owned())
+    })?;
+    let preferred = tracked.surface.clone();
+    let outcome = match switch_via(conn, limit, &session_id, preferred, &mode_id, &tracked).await {
+        Err(error) if is_method_not_found(&error) => {
+            let Some(alternate) = tracker.alternate(&session_id) else {
+                return Err(error);
+            };
+            tracing::info!(%error, "acp: mode switch refused on the preferred surface; retrying");
+            switch_via(conn, limit, &session_id, alternate, &mode_id, &tracked).await?
+        }
+        other => other?,
+    };
+    tracker.record(&session_id, outcome.modes.clone());
+    Ok(outcome)
+}
+
+/// Switch on one surface.
+async fn switch_via(
+    conn: &ConnectionTo<Agent>,
+    limit: Duration,
+    session_id: &SessionId,
+    surface: ModeSurface,
+    mode_id: &str,
+    tracked: &SessionModes,
+) -> Result<SetModeOutcome, AcpError> {
+    match surface {
+        ModeSurface::ConfigOption { config_id } => {
+            switch_via_config_option(conn, limit, session_id, config_id, mode_id, tracked.clone())
+                .await
+        }
+        ModeSurface::Legacy => {
+            switch_via_legacy_mode(conn, limit, session_id, mode_id, tracked.clone()).await
+        }
+    }
+}
+
+/// The agent does not implement the request at all (JSON-RPC `-32601`), as opposed to refusing
+/// this particular switch.
+fn is_method_not_found(error: &AcpError) -> bool {
+    matches!(
+        error,
+        AcpError::Protocol { code, .. }
+            if *code == i32::from(agent_client_protocol::ErrorCode::MethodNotFound)
+    )
+}
+
+/// `session/set_config_option`: its reply is the full resulting state, so the switch can be
+/// confirmed. A reply that omits the mode option is taken as accepted but unconfirmed.
+async fn switch_via_config_option(
+    conn: &ConnectionTo<Agent>,
+    limit: Duration,
+    session_id: &SessionId,
+    config_id: String,
+    mode_id: &str,
+    tracked: SessionModes,
+) -> Result<SetModeOutcome, AcpError> {
+    let request = SetSessionConfigOptionRequest::new(
+        session_id.clone(),
+        SessionConfigId::new(config_id),
+        SessionConfigOptionValue::from(mode_id),
+    );
+    let call = conn.send_request(request).block_task();
+    let response = bounded("session/set_config_option", limit, call).await?;
+    Ok(
+        match SessionModes::from_config_options(&response.config_options) {
+            Some(modes) => {
+                let confirmed = modes.current.as_deref() == Some(mode_id);
+                SetModeOutcome { modes, confirmed }
+            }
+            None => SetModeOutcome {
+                modes: tracked.with_current(mode_id.to_owned()),
+                confirmed: false,
+            },
+        },
+    )
+}
+
+/// Legacy `session/set_mode`: the reply is empty, so success only means the request was accepted.
+async fn switch_via_legacy_mode(
+    conn: &ConnectionTo<Agent>,
+    limit: Duration,
+    session_id: &SessionId,
+    mode_id: &str,
+    tracked: SessionModes,
+) -> Result<SetModeOutcome, AcpError> {
+    let request = SetSessionModeRequest::new(session_id.clone(), SessionModeId::new(mode_id));
+    let call = conn.send_request(request).block_task();
+    bounded("session/set_mode", limit, call).await?;
+    Ok(SetModeOutcome {
+        // Accepted on the legacy surface, which is then the one this session switches on.
+        modes: SessionModes {
+            surface: ModeSurface::Legacy,
+            ..tracked.with_current(mode_id.to_owned())
+        },
+        confirmed: false,
+    })
 }
 
 /// Reject a non-absolute session `cwd` before it reaches the agent: the ACP

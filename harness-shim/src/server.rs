@@ -407,13 +407,16 @@ fn initialize_request(text: &str) -> Option<Value> {
     frame.get("id").cloned()
 }
 
-/// Builds the router: `/healthz`, `/acp`, `POST /control/restart` and the control routes.
+/// Builds the router: `/healthz`, `/acp`, `POST /control/restart`, the control routes and the
+/// workspace reads (`/control/file`, `/control/git-diff`).
 fn router(relay: Arc<Relay>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/acp", get(acp_upgrade))
         .route("/control/restart", post(restart_child))
         .merge(control::routes())
+        .merge(crate::inspect::routes())
+        .merge(crate::terminal::routes())
         .with_state(relay)
 }
 

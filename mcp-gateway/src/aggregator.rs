@@ -32,7 +32,14 @@ pub async fn aggregate_tools(
     access: &EffectiveAccess<'_>,
     traceparent: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let key = manifest_key(user_id, servers, connected_toolkits, &access.hash());
+    let epochs = manifest_epochs(state, servers).await;
+    let key = manifest_key(
+        user_id,
+        servers,
+        connected_toolkits,
+        &access.hash(),
+        &epochs,
+    );
     if let Some(cached) = cache::get_json::<Vec<Value>>(&state.redis, &key).await {
         tracing::debug!(%user_id, "manifest cache hit");
         return Ok(cached);
@@ -154,6 +161,24 @@ fn composio_tool_listable(
         .is_some_and(|cid| access.decide(*cid, name) != ToolAccess::Denied)
 }
 
+/// Each generic backend's manifest epoch (see `list_changed::manifest_epoch`), read only while
+/// `tools/list_changed` handling is on: with it off nothing ever bumps one.
+async fn manifest_epochs(state: &McpState, servers: &[MCPServerConfig]) -> Vec<(Uuid, u64)> {
+    if state.providers.mcp.watcher().is_none() {
+        return Vec::new();
+    }
+    let generic = servers
+        .iter()
+        .filter(|s| s.kind == ServerType::Mcp && !s.url.is_empty());
+    futures::future::join_all(generic.map(|s| async move {
+        (
+            s.connector_id,
+            crate::list_changed::manifest_epoch(state, s.connector_id).await,
+        )
+    }))
+    .await
+}
+
 /// `mcp:manifest:{user}:{backends_fp}:{perms_hash}` where `backends_fp` hashes,
 /// per backend, `(connector_id, url, injected-headers fingerprint)` plus the
 /// sorted connected toolkits (the Composio URL is stable across toolkit changes,
@@ -164,11 +189,17 @@ fn composio_tool_listable(
 /// (url_param), so a credential/scope rotation that changes which tools a backend
 /// exposes now changes the key and invalidates the stale manifest. The headers
 /// are hashed (never placed in the key), so no secret is written to Redis.
+///
+/// `epochs` is each backend's manifest epoch: a backend whose tools were re-synced after a
+/// `tools/list_changed` has a new one, so the manifest cached before the change is never read
+/// again. An epoch of `0` (never bumped) adds nothing, so a key is the same as it was before
+/// epochs existed.
 fn manifest_key(
     user_id: Uuid,
     servers: &[MCPServerConfig],
     connected_toolkits: &[String],
     perms_hash: &str,
+    epochs: &[(Uuid, u64)],
 ) -> String {
     let mut backends: Vec<(String, &str, String)> = servers
         .iter()
@@ -186,9 +217,25 @@ fn manifest_key(
     let mut toolkits: Vec<&str> = connected_toolkits.iter().map(String::as_str).collect();
     toolkits.sort();
 
-    let raw = serde_json::to_string(&(backends, toolkits)).unwrap_or_default();
+    let mut bumped: Vec<(String, u64)> = epochs
+        .iter()
+        .filter(|(_, epoch)| *epoch > 0)
+        .map(|(id, epoch)| (id.to_string(), *epoch))
+        .collect();
+    bumped.sort();
+    let raw = if bumped.is_empty() {
+        serde_json::to_string(&(backends, toolkits))
+    } else {
+        serde_json::to_string(&(backends, toolkits, bumped))
+    }
+    .unwrap_or_default();
     let fp = sha256_hex16(raw.as_bytes());
-    format!("mcp:manifest:{user_id}:{fp}:{perms_hash}")
+    format!("{}{fp}:{perms_hash}", manifest_prefix(user_id))
+}
+
+/// The start of every cached tool list of `user_id`, to drop them all at once.
+pub(crate) fn manifest_prefix(user_id: Uuid) -> String {
+    format!("mcp:manifest:{user_id}:")
 }
 
 /// Stable hash of a backend's injected headers (the credential lives here). Keys
@@ -320,8 +367,8 @@ mod tests {
         );
 
         let toolkits: Vec<String> = vec![];
-        let k_old = manifest_key(user, &[old], &toolkits, "permshash1");
-        let k_rotated = manifest_key(user, &[rotated], &toolkits, "permshash1");
+        let k_old = manifest_key(user, &[old], &toolkits, "permshash1", &[]);
+        let k_rotated = manifest_key(user, &[rotated], &toolkits, "permshash1", &[]);
 
         // Fix #8: the injected credential (here the bearer token in `headers`)
         // is folded into the key via a hash, so a rotation that could change
@@ -330,6 +377,45 @@ mod tests {
         assert_ne!(
             k_old, k_rotated,
             "a rotated credential must produce a different manifest cache key"
+        );
+    }
+
+    #[test]
+    fn manifest_key_changes_when_a_backends_tools_were_re_synced() {
+        let user = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let s = srv(ServerType::Mcp, id, "https://backend.example/mcp");
+        let before = manifest_key(user, std::slice::from_ref(&s), &[], "h", &[(id, 0)]);
+        let after = manifest_key(
+            user,
+            std::slice::from_ref(&s),
+            &[],
+            "h",
+            &[(id, 1_700_000_000_000)],
+        );
+        let later = manifest_key(
+            user,
+            std::slice::from_ref(&s),
+            &[],
+            "h",
+            &[(id, 1_700_000_005_000)],
+        );
+        assert_ne!(
+            before, after,
+            "a bumped epoch must miss the cached manifest"
+        );
+        assert_ne!(after, later, "every re-sync must miss the manifest again");
+    }
+
+    #[test]
+    fn manifest_key_ignores_an_epoch_that_was_never_bumped() {
+        let user = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let s = srv(ServerType::Mcp, id, "https://backend.example/mcp");
+        assert_eq!(
+            manifest_key(user, std::slice::from_ref(&s), &[], "h", &[]),
+            manifest_key(user, std::slice::from_ref(&s), &[], "h", &[(id, 0)]),
+            "epoch 0 must leave keys as they were before epochs existed"
         );
     }
 
@@ -343,7 +429,7 @@ mod tests {
         );
         s.headers
             .insert("authorization".into(), "Bearer SUPER_SECRET_TOKEN".into());
-        let key = manifest_key(user, &[s], &[], "permshash1");
+        let key = manifest_key(user, &[s], &[], "permshash1", &[]);
         assert!(
             !key.contains("SUPER_SECRET_TOKEN"),
             "the raw credential must never appear in the cache key: {key}"
@@ -356,8 +442,8 @@ mod tests {
         let a = srv(ServerType::Mcp, Uuid::new_v4(), "https://a.example/mcp");
         let b = srv(ServerType::Mcp, Uuid::new_v4(), "https://b.example/mcp");
         let toolkits: Vec<String> = vec![];
-        let k1 = manifest_key(user, &[a.clone(), b.clone()], &toolkits, "h");
-        let k2 = manifest_key(user, &[b, a], &toolkits, "h");
+        let k1 = manifest_key(user, &[a.clone(), b.clone()], &toolkits, "h", &[]);
+        let k2 = manifest_key(user, &[b, a], &toolkits, "h", &[]);
         assert_eq!(
             k1, k2,
             "backends are sorted before hashing, so input order must not matter"
@@ -381,8 +467,8 @@ mod tests {
             "sig.two-different-exp".into(),
         );
         let toolkits: Vec<String> = vec![];
-        let k_a = manifest_key(user, &[a.clone()], &toolkits, "h");
-        let k_b = manifest_key(user, &[b], &toolkits, "h");
+        let k_a = manifest_key(user, &[a.clone()], &toolkits, "h", &[]);
+        let k_b = manifest_key(user, &[b], &toolkits, "h", &[]);
         assert_eq!(
             k_a, k_b,
             "the identity header carries a per-request exp and must not bust the manifest cache"
@@ -392,7 +478,7 @@ mod tests {
         let mut c = a.clone();
         c.headers
             .insert("authorization".into(), "Bearer other-token".into());
-        let k_c = manifest_key(user, &[c], &toolkits, "h");
+        let k_c = manifest_key(user, &[c], &toolkits, "h", &[]);
         assert_ne!(
             k_a, k_c,
             "a real header change must still change the manifest key"

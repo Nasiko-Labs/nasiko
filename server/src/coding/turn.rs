@@ -26,7 +26,11 @@ use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::lifecycle::{self, SessionRuntimeState, TurnLease};
-use super::questions::TurnQuestions;
+use super::modes::event::ModeEvent;
+use super::modes::gate::{GateSpec, ModeGate};
+use super::questions::{
+    Rejection, SessionQuestions, TurnQuestions, note_passed_on, prompt_with_feedback,
+};
 use crate::state::AppState;
 
 /// What [`run_turn`] needs to drive one turn.
@@ -86,6 +90,24 @@ pub enum CodingTurnEvent {
     AwaitingApproval {
         hitl_id: uuid::Uuid,
         question: serde_json::Value,
+        /// The turn's deadline, which ends the wait if no one answers first.
+        expires_at: Option<chrono::DateTime<Utc>>,
+    },
+    /// A pending approval ended: answered, expired or cancelled. Non-terminal; the turn goes on.
+    ApprovalSettled(super::events::ApprovalSettled),
+    /// Something the client should know about the session's mode: it was applied, the agent
+    /// changed its own, or the gate refused a tool call. Non-terminal.
+    Mode(ModeEvent),
+    /// Nasiko learned more of a command it runs for the agent (ACP `terminal/*`): what it is,
+    /// what it wrote, how it ended, and the decision that let it run. Non-terminal.
+    Terminal {
+        block: super::events::TerminalBlock,
+        authorization: Option<super::events::Authorization>,
+    },
+    /// Nasiko decided a write the agent asked it to make (ACP `fs/write_text_file`). Non-terminal.
+    FileDecided {
+        path: String,
+        authorization: super::events::Authorization,
     },
     /// The turn ended because the caller cancelled the task (`tasks/cancel`). Terminal.
     Canceled,
@@ -284,7 +306,10 @@ async fn start_turn(
     // past its budget; `prompt` consumes the original.
     let cancel_session = acp_session.clone();
     let turn_timeout = Duration::from_secs(state.config.agent_call_timeout_secs);
-    let turn = conn.prompt(acp_session, req.prompt.clone())?;
+    // The reasons people gave for rejecting this session's tool calls reach the agent with this
+    // message: ACP's answer to a permission request carries no text (see `questions`).
+    let rejections = unsent_rejections(state, req).await;
+    let turn = conn.prompt(acp_session, prompt_with_feedback(&rejections, &req.prompt))?;
 
     // Drive the turn in the background: forward events to the caller, renew the
     // lease while it runs, and release it (and close the pipe) when it ends. The
@@ -311,6 +336,8 @@ async fn start_turn(
             keep_alive: None,
             shim_restart: None,
             questions,
+            terminals: None,
+            rejections,
         }
         .run(),
     );
@@ -343,7 +370,7 @@ pub(crate) async fn open_acp_session(
     {
         let session = SessionId::new(prior_id);
         match conn.load_session(session.clone(), params.clone()).await {
-            Ok(()) => return Ok(session),
+            Ok(_) => return Ok(session),
             Err(e) => tracing::warn!(
                 error = %e,
                 %session_id,
@@ -352,7 +379,7 @@ pub(crate) async fn open_acp_session(
             ),
         }
     }
-    let session = conn.new_session(params).await?;
+    let session = conn.new_session(params).await?.id;
     // Recorded under the turn's fence: a suspend claim that took the lease since must not have its
     // session row written, and the turn stops rather than prompt on a session it no longer owns.
     if !lifecycle::record_acp_session_fenced(db, lease, &session.0).await? {
@@ -492,6 +519,38 @@ pub(crate) struct DriveTurn {
     pub shim_restart: Option<ShimRestart>,
     /// The questions the turn asked a person; the ones still open are closed when it ends.
     pub questions: TurnQuestions,
+    /// The terminals the turn's agent opened through Nasiko; the ones still open are released
+    /// when it ends. `None` when the agent was offered no terminals.
+    pub terminals: Option<OpenTerminals>,
+    /// The rejection notes the prompt carried. Marked as passed on once the agent answers the
+    /// prompt (its first update, or the turn's end), never before: a prompt that never reaches the
+    /// agent leaves them for the next turn.
+    pub rejections: Vec<Rejection>,
+}
+
+/// Whether `event` shows the agent working on the prompt it was sent: its reply, its thinking, its
+/// plan or a tool call, or the turn's end. Not a notice the agent sends of its own accord (its
+/// commands or modes, a session's title), which can arrive before it has read the prompt.
+fn answers_the_prompt(event: &TurnEvent) -> bool {
+    use agent_client_protocol::schema::v1::SessionUpdate;
+    match event {
+        TurnEvent::Finished(_) => true,
+        TurnEvent::Update(update) => matches!(
+            **update,
+            SessionUpdate::AgentMessageChunk(_)
+                | SessionUpdate::AgentThoughtChunk(_)
+                | SessionUpdate::Plan(_)
+                | SessionUpdate::ToolCall(_)
+                | SessionUpdate::ToolCallUpdate(_)
+        ),
+        _ => false,
+    }
+}
+
+/// The terminals a turn's agent has open, and the sandbox they run in.
+pub struct OpenTerminals {
+    pub terminals: super::client_methods::TurnTerminals,
+    pub commands: Arc<dyn super::files::SessionCommands>,
 }
 
 /// The shim's restart endpoint (`POST /control/restart`) and what it needs.
@@ -546,6 +605,8 @@ impl DriveTurn {
             keep_alive,
             shim_restart,
             questions,
+            terminals,
+            mut rejections,
         } = self;
         let mut outcome = lifecycle::TurnOutcome::Failed;
         let mut cancelling = false;
@@ -570,6 +631,11 @@ impl DriveTurn {
             tokio::select! {
                 event = turn.recv() => match event {
                     Some(ev) => {
+                        // The agent working on the prompt means it read the notes in it.
+                        if answers_the_prompt(&ev) && !rejections.is_empty() {
+                            note_passed_on(&db, &lease.session_id, &std::mem::take(&mut rejections))
+                                .await;
+                        }
                         // Fold streamed updates into the telemetry event and the reply
                         // accumulator before forwarding them on.
                         if let TurnEvent::Update(update) = &ev {
@@ -724,6 +790,11 @@ impl DriveTurn {
         // exits on stdin EOF while the container stays up for other sessions. Then
         // release the lease (which stamps `last_turn_at` for idle tracking).
         drop(conn);
+        // Nor does a terminal: with the connection gone, the agent can no longer read or release
+        // it, and every one left open counts against the sandbox's terminal limit.
+        if let Some(open) = &terminals {
+            release_open_terminals(&lease, open).await;
+        }
         // A question lives no longer than its turn: nothing delivers an answer given after this.
         close_open_questions(&db, &lease, &questions).await;
         // Outcome before release: release clears the live turn id, and `tasks/get` must always
@@ -771,6 +842,14 @@ fn begin_cancel(
     deadline.reset(tokio::time::Instant::now() + CANCEL_GRACE);
 }
 
+/// Release the terminals the turn's agent left open, stopping what still runs in them.
+async fn release_open_terminals(lease: &TurnLease, open: &OpenTerminals) {
+    let released = open.terminals.release_all(open.commands.as_ref()).await;
+    if released > 0 {
+        tracing::info!(session_id = %lease.session_id, released, "released the terminals the turn left open");
+    }
+}
+
 /// Close the questions the turn asked that nobody answered (`coding::questions`). Best effort: a
 /// failure leaves them open, and a later suspend of the session closes them.
 async fn close_open_questions(db: &sqlx::PgPool, lease: &TurnLease, questions: &TurnQuestions) {
@@ -804,6 +883,24 @@ async fn explain_failure(
 
 /// Poll the runtime until the container is `Running`, or fail if it crashes or
 /// the readiness window elapses.
+/// The reasons people gave for rejecting this session's tool calls that no turn has told the agent
+/// yet. Only an agent that gates its tool use (`hitl_enabled`) asks anyone, and only a turn for a
+/// known user and agent can be matched to its rows.
+async fn unsent_rejections(state: &AppState, req: &CodingTurnRequest) -> Vec<Rejection> {
+    let agent_id = uuid::Uuid::parse_str(req.spec.container_id.as_str()).ok();
+    match (req.hitl_enabled, req.user_id, agent_id) {
+        (true, Some(owner), Some(agent_id)) => {
+            SessionQuestions {
+                session_id: &req.session_id,
+                owner,
+            }
+            .unsent_rejections(&state.db, agent_id)
+            .await
+        }
+        _ => Vec::new(),
+    }
+}
+
 async fn wait_for_running(state: &AppState, id: &ContainerId) -> Result<(), CodingTurnError> {
     let deadline = tokio::time::Instant::now() + READINESS_TIMEOUT;
     loop {
@@ -916,6 +1013,11 @@ fn policy_input(req: &CodingTurnRequest, questions: TurnQuestions) -> HitlPolicy
         pending_sink: None,
         cancel: None,
         questions,
+        // The exec path has no session modes: it keeps its HITL-or-approve-all rule.
+        mode: None,
+        // The exec path reads no workspace, so it has no card to hold an answer to.
+        approvals: None,
+        mcp: None,
     }
 }
 
@@ -931,11 +1033,35 @@ pub(crate) struct HitlPolicyInput<'a> {
     pub cancel: Option<tokio_util::sync::CancellationToken>,
     /// The turn's record of the questions it asks, which its driver closes when the turn ends.
     pub questions: super::questions::TurnQuestions,
+    /// The session mode to hold the agent to. `None` keeps the legacy rule (HITL, else approve all)
+    /// exactly as it was, so a session that never picked a mode changes nothing.
+    pub mode: Option<GateSpec>,
+    /// What each approval card was shown with, which an answer is held to (harness sessions only).
+    pub approvals: Option<Arc<super::approval_guard::ApprovalGuard>>,
+    /// Classes the MCP gateway's tools for the gate, and hands a person's approval of one on to
+    /// the gateway; `None` leaves every MCP call an unknown tool.
+    pub mcp: Option<Arc<dyn super::modes::mcp_call::McpTools>>,
 }
 
-/// The HITL permission rule over plain values, so the exec path ([`policy_input`]) and the harness
-/// path share it.
+/// How a turn answers the agent's permission requests, over plain values so the exec path
+/// ([`policy_input`]) and the harness path share it.
+///
+/// With a session mode, a [`ModeGate`] answers every request by the mode and puts only an `Ask` to
+/// a person. Without one, the legacy rule: HITL on routes each request to a person, HITL off
+/// approves everything.
 pub(crate) fn hitl_permission_policy(
+    state: &AppState,
+    input: HitlPolicyInput<'_>,
+    notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
+) -> PermissionPolicy {
+    match input.mode.clone() {
+        Some(spec) => gated_policy(state, input, spec, notice_tx),
+        None => legacy_policy(state, input, notice_tx),
+    }
+}
+
+/// The rule before session modes: HITL on asks a person about everything, off approves everything.
+fn legacy_policy(
     state: &AppState,
     input: HitlPolicyInput<'_>,
     notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
@@ -945,20 +1071,7 @@ pub(crate) fn hitl_permission_policy(
     }
     match (input.agent_id, input.user_id) {
         (Some(agent_id), Some(user_id)) => {
-            let mut delegate = super::permission::HitlPermissionDelegate::new(
-                state.hitl_store.clone(),
-                agent_id,
-                user_id,
-                input.session_id.to_owned(),
-                Some(notice_tx),
-            );
-            if let Some(sink) = input.pending_sink {
-                delegate = delegate.with_pending_sink(sink);
-            }
-            if let Some(cancel) = input.cancel {
-                delegate = delegate.with_cancel(cancel);
-            }
-            delegate = delegate.with_questions(input.questions);
+            let delegate = hitl_delegate(state, input, agent_id, user_id, notice_tx);
             PermissionPolicy::Delegate(Arc::new(delegate))
         }
         _ => {
@@ -969,6 +1082,64 @@ pub(crate) fn hitl_permission_policy(
             PermissionPolicy::RejectAll
         }
     }
+}
+
+/// A session mode is in force: the gate answers, and a person is asked only where the mode says so.
+/// With no known user or agent there is no one to ask, so an `Ask` is refused (see [`ModeGate`]).
+fn gated_policy(
+    state: &AppState,
+    input: HitlPolicyInput<'_>,
+    spec: GateSpec,
+    notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
+) -> PermissionPolicy {
+    let mut gate = ModeGate::from_spec(spec).with_notices(notice_tx.clone());
+    if let Some(mcp) = input.mcp.clone() {
+        gate = gate.with_mcp(mcp);
+    }
+    match (input.agent_id, input.user_id) {
+        (Some(agent_id), Some(user_id)) => {
+            let person = hitl_delegate(state, input, agent_id, user_id, notice_tx);
+            gate = gate.with_person(Arc::new(person));
+        }
+        _ => tracing::warn!(
+            session_id = %input.session_id,
+            "session mode in force but the turn's user or agent id is unknown; every ask is refused"
+        ),
+    }
+    PermissionPolicy::Delegate(Arc::new(gate))
+}
+
+/// The delegate that records each question as a `hitl_requests` row and waits for a person.
+fn hitl_delegate(
+    state: &AppState,
+    input: HitlPolicyInput<'_>,
+    agent_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+    notice_tx: mpsc::UnboundedSender<CodingTurnEvent>,
+) -> super::permission::HitlPermissionDelegate {
+    let mut delegate = super::permission::HitlPermissionDelegate::new(
+        state.hitl_store.clone(),
+        agent_id,
+        user_id,
+        input.session_id.to_owned(),
+        Some(notice_tx),
+    )
+    .with_turn_deadline(
+        Utc::now()
+            + chrono::Duration::seconds(
+                i64::try_from(state.config.agent_call_timeout_secs).unwrap_or(i64::MAX),
+            ),
+    );
+    if let Some(sink) = input.pending_sink {
+        delegate = delegate.with_pending_sink(sink);
+    }
+    if let Some(cancel) = input.cancel {
+        delegate = delegate.with_cancel(cancel);
+    }
+    if let Some(approvals) = input.approvals {
+        delegate = delegate.with_approval_guard(approvals);
+    }
+    delegate.with_questions(input.questions)
 }
 
 /// This control-plane replica's stable identity, used as the lease owner so a
@@ -985,7 +1156,28 @@ pub(crate) fn replica_id() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{CodingTurnError, Utc, gateway_mcp_servers, lost_reason, safe_session_label};
+    use super::{
+        CodingTurnError, Utc, answers_the_prompt, gateway_mcp_servers, lost_reason,
+        safe_session_label,
+    };
+
+    /// Rejection notes are marked as passed on once the agent works on the prompt that carried
+    /// them, not on a notice it sends of its own accord before reading it.
+    #[test]
+    fn only_the_agent_working_on_the_prompt_marks_its_notes_passed_on() {
+        use agent_client_protocol::schema::v1::{ContentChunk, CurrentModeUpdate, SessionUpdate};
+        use nasiko_acp_client::{StopReason, TurnEvent};
+        let update = |u: SessionUpdate| TurnEvent::Update(Box::new(u));
+        assert!(answers_the_prompt(&update(
+            SessionUpdate::AgentMessageChunk(ContentChunk::new("ok".into()))
+        )));
+        assert!(answers_the_prompt(&TurnEvent::Finished(
+            StopReason::EndTurn
+        )));
+        assert!(!answers_the_prompt(&update(
+            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new("plan".to_owned()))
+        )));
+    }
 
     #[test]
     fn a_missing_signing_secret_is_named_to_the_caller() {

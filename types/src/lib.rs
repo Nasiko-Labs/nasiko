@@ -3,7 +3,9 @@ pub mod agent_call;
 pub mod agent_clock;
 pub mod coding_agent;
 pub mod maf;
+pub mod mcp_class;
 pub mod registry;
+pub mod session_mode;
 pub mod signal;
 
 pub use coding_agent::{

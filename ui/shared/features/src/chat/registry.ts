@@ -18,6 +18,7 @@ import {
   sessionRows,
   uploadChatFiles,
 } from './api'
+import { clearCodingMemory } from './codingMemory'
 import { copy } from './copy'
 import { createSignals, type Signals, type SignalsSnapshot } from './signals'
 import { unwrapMessagesPage } from './normalize'
@@ -128,6 +129,7 @@ export function chatRegistry(client: QueryClient, userId: string): TurnRegistry 
 }
 
 export function clearChatRegistry() {
+  clearCodingMemory()
   clearSessionLookup()
   clearHitlIndex()
   resetPendingBackoff()

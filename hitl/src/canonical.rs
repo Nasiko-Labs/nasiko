@@ -67,6 +67,19 @@ pub fn sha256_b64url(bytes: &[u8]) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
 }
 
+/// The hash of a tool call's arguments, as stored on a one-time approval and compared when the
+/// gateway claims it. Missing arguments (`null`) hash as `{}`, which is what the gateway
+/// treats them as. Both sides must call this, never hash on their own.
+pub fn arguments_hash(arguments: &Value) -> String {
+    let empty = Value::Object(serde_json::Map::new());
+    let arguments = if arguments.is_null() {
+        &empty
+    } else {
+        arguments
+    };
+    sha256_b64url(canonical_json(arguments).as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +112,18 @@ mod tests {
         let h = sha256_b64url(b"");
         assert_eq!(h, "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU");
         assert!(!h.contains('='));
+    }
+
+    #[test]
+    fn arguments_hash_ignores_key_order_and_reads_missing_arguments_as_empty() {
+        assert_eq!(
+            arguments_hash(&json!({"b": 1, "a": {"y": 2, "x": 3}})),
+            arguments_hash(&json!({"a": {"x": 3, "y": 2}, "b": 1}))
+        );
+        assert_eq!(arguments_hash(&Value::Null), arguments_hash(&json!({})));
+        assert_ne!(
+            arguments_hash(&json!({"id": 1})),
+            arguments_hash(&json!({"id": 2}))
+        );
     }
 }

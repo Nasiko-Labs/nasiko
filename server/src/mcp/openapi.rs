@@ -32,6 +32,8 @@ use super::handlers;
         handlers::connectors::list,
         handlers::connectors::get,
         handlers::connectors::update,
+        handlers::connectors::set_hints_trust,
+        handlers::connectors::set_tool_class,
         handlers::connectors::delete,
         handlers::connectors::probe,
         handlers::connectors::pin,

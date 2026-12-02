@@ -87,6 +87,33 @@ async fn seed_pending_tool_approval(
     .unwrap()
 }
 
+/// Insert a pending coding-agent permission row directly: `origin = 'coding_agent'` and no
+/// `connector_id`, which `chk_hitl_tool_approval_identity` allows for this origin
+/// (`0064_acp_hitl.sql`) — the shape `NewHitlRequest::coding_agent` writes.
+async fn seed_pending_coding_approval(
+    server: &common::TestServer,
+    agent_id: Uuid,
+    owner_user_id: Uuid,
+    context_id: &str,
+) -> Uuid {
+    sqlx::query_scalar::<_, Uuid>(
+        r#"
+        INSERT INTO hitl_requests
+            (kind, origin, agent_id, owner_user_id, tool_name, context_id, question)
+        VALUES
+            ('tool_approval', 'coding_agent', $1, $2, 'edit', $3, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(agent_id)
+    .bind(owner_user_id)
+    .bind(context_id)
+    .bind(json!({"kind": "acp_tool_permission"}))
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
 /// Insert a `chat_sessions` row directly — the FK target `chat_messages.session_id` needs, so a
 /// resolve's answer-persistence insert (see the new test below) has somewhere real to land.
 async fn seed_chat_session(
@@ -630,6 +657,86 @@ async fn session_scope_is_rejected_for_a_non_tool_approval_kind() {
         status, "pending",
         "a rejected scope must not mutate the row"
     );
+
+    server.cleanup().await;
+}
+
+// ─── A coding agent's approval is answered once per call: `session` is an alias of `once` ───
+
+#[tokio::test]
+#[serial]
+async fn a_coding_agent_approval_with_session_scope_is_recorded_as_once_and_grants_nothing() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-coding-1").await;
+    let agent_id = seed_agent(&server, owner, "hitl-test-agent-coding-1").await;
+    let request_id = seed_pending_coding_approval(&server, agent_id, owner, "ctx-1").await;
+
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &owner.to_string(),
+        "hitl-owner-coding-1",
+    )
+    .json(&json!({"decision": "approve", "scope": "session"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let (status, human_response): (String, Value) =
+        sqlx::query_as("SELECT status, human_response FROM hitl_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "resolved");
+    assert_eq!(human_response["decision"], json!("approve"));
+    assert_eq!(
+        human_response["scope"],
+        json!("once"),
+        "the settled approval event reads this, so it must say what really happened"
+    );
+
+    let grant_count: i64 = sqlx::query_scalar("SELECT count(*) FROM mcp_session_tool_grants")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        grant_count, 0,
+        "a coding agent's approval is answered once per call, so it stores no session grant"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_coding_agent_approval_refuses_the_turn_scope() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-coding-2").await;
+    let agent_id = seed_agent(&server, owner, "hitl-test-agent-coding-2").await;
+    let request_id = seed_pending_coding_approval(&server, agent_id, owner, "ctx-1").await;
+
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &owner.to_string(),
+        "hitl-owner-coding-2",
+    )
+    .json(&json!({"decision": "approve", "scope": "turn"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 400);
+
+    let status: String = sqlx::query_scalar("SELECT status FROM hitl_requests WHERE id = $1")
+        .bind(request_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending", "a refused scope must not mutate the row");
 
     server.cleanup().await;
 }
@@ -1369,6 +1476,309 @@ async fn a_grantee_resolves_their_own_pause_on_someone_elses_agent_but_the_agent
         Some(chatter),
         "the answer must be attributed to the grantee who gave it"
     );
+
+    server.cleanup().await;
+}
+
+// ─── A coding agent's rejection carries its reason to the next turn ───
+
+/// Insert a settled coding-agent row directly: `status` as the resolve path leaves it, the
+/// `human_response` it writes, and a `resolved_at` that many seconds ago.
+#[allow(clippy::too_many_arguments)]
+async fn seed_settled_coding_approval(
+    server: &common::TestServer,
+    agent_id: Uuid,
+    owner_user_id: Uuid,
+    context_id: &str,
+    status: &str,
+    note: Option<&str>,
+    resolved_secs_ago: i64,
+    consumed: bool,
+) -> Uuid {
+    sqlx::query_scalar::<_, Uuid>(
+        r#"
+        INSERT INTO hitl_requests
+            (kind, origin, agent_id, owner_user_id, tool_name, context_id, question,
+             status, human_response, resolved_at, consumed_at)
+        VALUES
+            ('tool_approval', 'coding_agent', $1, $2, $3, $4, $5, $6, $7,
+             now() - ($8::bigint * interval '1 second'),
+             CASE WHEN $9 THEN now() END)
+        RETURNING id
+        "#,
+    )
+    .bind(agent_id)
+    .bind(owner_user_id)
+    .bind(format!("Run {}", note.unwrap_or("it")))
+    .bind(context_id)
+    .bind(json!({"kind": "acp_tool_permission"}))
+    .bind(status)
+    .bind(json!({"decision": "reject", "scope": null, "note": note}))
+    .bind(resolved_secs_ago)
+    .bind(consumed)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+async fn reject_with_note(
+    server: &common::TestServer,
+    request_id: Uuid,
+    owner: Uuid,
+    username: &str,
+    note: Value,
+) {
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &owner.to_string(),
+        username,
+    )
+    .json(&json!({"decision": "reject", "note": note}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+async fn stored_human_response(server: &common::TestServer, request_id: Uuid) -> (String, Value) {
+    sqlx::query_as("SELECT status, human_response FROM hitl_requests WHERE id = $1")
+        .bind(request_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn a_coding_agent_rejection_stores_its_note_trimmed_and_masked() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-feedback-1").await;
+    let agent_id = seed_agent(&server, owner, "hitl-test-agent-feedback-1").await;
+    let request_id = seed_pending_coding_approval(&server, agent_id, owner, "ctx-1").await;
+
+    reject_with_note(
+        &server,
+        request_id,
+        owner,
+        "hitl-owner-feedback-1",
+        json!("  use staging.\nAuthorization: Bearer abc.def-ghi \n"),
+    )
+    .await;
+
+    let (status, human_response) = stored_human_response(&server, request_id).await;
+    assert_eq!(status, "rejected");
+    let note = human_response["note"].as_str().expect("the note is kept");
+    assert!(note.starts_with("use staging."), "{note}");
+    assert!(
+        !note.contains("abc.def-ghi"),
+        "the secret must not be stored: {note}"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_blank_coding_agent_rejection_note_is_not_stored() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-feedback-2").await;
+    let agent_id = seed_agent(&server, owner, "hitl-test-agent-feedback-2").await;
+    let request_id = seed_pending_coding_approval(&server, agent_id, owner, "ctx-1").await;
+
+    reject_with_note(
+        &server,
+        request_id,
+        owner,
+        "hitl-owner-feedback-2",
+        json!("   \n"),
+    )
+    .await;
+
+    let (status, human_response) = stored_human_response(&server, request_id).await;
+    assert_eq!(status, "rejected");
+    assert_eq!(human_response["note"], Value::Null);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn the_next_turn_is_handed_the_reasons_for_rejections_it_has_not_been_told() {
+    use nasiko_server::coding::questions::{SessionQuestions, mark_delivered};
+
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-feedback-3").await;
+    let other = seed_user(&server, "hitl-other-feedback-3").await;
+    let agent = seed_agent(&server, owner, "hitl-test-agent-feedback-3").await;
+    let other_agent = seed_agent(&server, owner, "hitl-test-agent-feedback-3b").await;
+    let wanted = |id| SessionQuestions {
+        session_id: id,
+        owner,
+    };
+
+    // The two that count, oldest first, and everything that must not.
+    let older = seed_settled_coding_approval(
+        &server,
+        agent,
+        owner,
+        "s1",
+        "rejected",
+        Some("first"),
+        600,
+        false,
+    )
+    .await;
+    let newer = seed_settled_coding_approval(
+        &server,
+        agent,
+        owner,
+        "s1",
+        "rejected",
+        Some("second"),
+        300,
+        false,
+    )
+    .await;
+    seed_settled_coding_approval(&server, agent, owner, "s1", "rejected", None, 200, false).await;
+    seed_settled_coding_approval(
+        &server,
+        agent,
+        owner,
+        "s1",
+        "rejected",
+        Some("  "),
+        200,
+        false,
+    )
+    .await;
+    seed_settled_coding_approval(
+        &server,
+        agent,
+        owner,
+        "s2",
+        "rejected",
+        Some("other session"),
+        200,
+        false,
+    )
+    .await;
+    seed_settled_coding_approval(
+        &server,
+        other_agent,
+        owner,
+        "s1",
+        "rejected",
+        Some("other agent"),
+        200,
+        false,
+    )
+    .await;
+    seed_settled_coding_approval(
+        &server,
+        agent,
+        other,
+        "s1",
+        "rejected",
+        Some("other user"),
+        200,
+        false,
+    )
+    .await;
+    seed_settled_coding_approval(
+        &server,
+        agent,
+        owner,
+        "s1",
+        "rejected",
+        Some("a day old"),
+        25 * 3600,
+        false,
+    )
+    .await;
+    seed_settled_coding_approval(
+        &server,
+        agent,
+        owner,
+        "s1",
+        "resolved",
+        Some("approved"),
+        200,
+        false,
+    )
+    .await;
+    seed_settled_coding_approval(
+        &server,
+        agent,
+        owner,
+        "s1",
+        "rejected",
+        Some("already told"),
+        200,
+        true,
+    )
+    .await;
+
+    let found = wanted("s1").rejections(&server.db, agent).await.unwrap();
+    let notes: Vec<&str> = found.iter().map(|r| r.note.as_str()).collect();
+    assert_eq!(notes, ["first", "second"]);
+    assert_eq!(
+        found.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [older, newer]
+    );
+    assert_eq!(found[0].tool, "Run first");
+
+    assert_eq!(mark_delivered(&server.db, &found).await.unwrap(), 2);
+    assert!(
+        wanted("s1")
+            .rejections(&server.db, agent)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a turn that handed them over is not repeated"
+    );
+    assert_eq!(
+        mark_delivered(&server.db, &found).await.unwrap(),
+        0,
+        "marking twice changes nothing"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_turn_is_handed_only_the_newest_rejection_notes() {
+    use nasiko_server::coding::questions::SessionQuestions;
+
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "hitl-owner-feedback-4").await;
+    let agent = seed_agent(&server, owner, "hitl-test-agent-feedback-4").await;
+    for (i, ago) in [700, 600, 500, 400, 300, 200, 100].into_iter().enumerate() {
+        let note = format!("note {i}");
+        seed_settled_coding_approval(
+            &server,
+            agent,
+            owner,
+            "s1",
+            "rejected",
+            Some(&note),
+            ago,
+            false,
+        )
+        .await;
+    }
+
+    let found = SessionQuestions {
+        session_id: "s1",
+        owner,
+    }
+    .rejections(&server.db, agent)
+    .await
+    .unwrap();
+    let notes: Vec<&str> = found.iter().map(|r| r.note.as_str()).collect();
+    assert_eq!(notes, ["note 2", "note 3", "note 4", "note 5", "note 6"]);
 
     server.cleanup().await;
 }

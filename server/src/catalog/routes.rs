@@ -366,7 +366,7 @@ pub(crate) async fn by_skill(
                   a.version, a.status, a.tags, a.created_at
            FROM agents a
            WHERE ({access})
-             AND NOT a.is_internal
+             AND (NOT a.is_internal OR a.listed)
              AND EXISTS (
                  SELECT 1 FROM agent_skills s
                  WHERE s.agent_id = a.id AND s.tags @> ARRAY[$1]::text[]
@@ -513,8 +513,8 @@ pub(crate) async fn create(
 
     let result = sqlx
         ::query_as::<_, Agent>(
-            r#"INSERT INTO agents (name, display_name, description, owner_id, url, icon_url, version, documentation_url, capabilities, skills, tags, metadata, image, minimal_code_enabled, workload_kind, hitl_enabled, status)
-           VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '1.0.0'), $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false), CASE WHEN COALESCE($5, '') <> '' AND COALESCE($13, '') = '' THEN 'running' ELSE 'registered' END)
+            r#"INSERT INTO agents (name, display_name, description, owner_id, url, icon_url, version, documentation_url, capabilities, skills, tags, metadata, image, minimal_code_enabled, workload_kind, hitl_enabled)
+           VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '1.0.0'), $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false))
            RETURNING *"#
         )
         .bind(&body.name)
@@ -720,7 +720,7 @@ impl ListScope {
         format!(
             r#"FROM agents
                WHERE deleted_at IS NULL
-                 AND NOT is_internal
+                 AND (NOT is_internal OR listed)
                  AND ($1::uuid IS NULL OR owner_id = $1)
                  AND ({access})
                  AND ($2::text IS NULL OR status = $2)"#,
@@ -850,6 +850,10 @@ pub(crate) struct AgentDetailResponse {
     /// compress_enabled gives above.
     #[serde(rename = "parking_policy")]
     parking_policy: String,
+    /// The highest session mode an administrator allows on this agent (`plan`, `ask`,
+    /// `auto_edit` or `auto`); `null` is no cap.
+    #[serde(rename = "max_session_mode")]
+    max_session_mode: Option<String>,
     /// Whether this server keeps a `resident` agent always on. `false` where every framework
     /// agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
     /// so the UI shows the choice unavailable instead of offering one that has no effect.
@@ -973,9 +977,10 @@ pub(crate) async fn get_one(
 
     let can_manage = crate::acl::can_manage_agent(&state, &claims, agent.id).await;
     // Columns the shared `Agent` row does not carry, so every query mapping into it keeps working.
-    let (coding_agent_integration_id, parking_policy) =
-        match sqlx::query_as::<_, (Option<String>, String)>(
-            "SELECT coding_agent_integration_id, parking_policy FROM agents WHERE id = $1",
+    let (coding_agent_integration_id, parking_policy, max_session_mode) =
+        match sqlx::query_as::<_, (Option<String>, String, Option<String>)>(
+            "SELECT coding_agent_integration_id, parking_policy, max_session_mode \
+             FROM agents WHERE id = $1",
         )
         .bind(agent.id)
         .fetch_one(&state.db)
@@ -1007,6 +1012,7 @@ pub(crate) async fn get_one(
         minimal_code_enabled: agent.minimal_code_enabled,
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
+        max_session_mode,
         resident_available: state.agent_scaling.honours_resident_policy(),
         workload_kind: agent.workload_kind.clone(),
         harness_id: agent.harness_id.clone(),
@@ -1197,6 +1203,49 @@ async fn has_image(state: &AppState, id: Uuid) -> sqlx::Result<bool> {
         .map(|has| has.unwrap_or(false))
 }
 
+/// A `{"error", "code"}` body (`oss/docs/API_CONVENTIONS.md` §2) for a refusal in this module.
+fn coded_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": message, "code": code })),
+    )
+        .into_response()
+}
+
+/// The `max_session_mode` an update asks for, validated, or the response that refuses it. `None`
+/// (field absent) leaves the stored value alone; `Some(None)` (`null`) clears the cap.
+///
+/// Only a superuser may change the cap, even to the value already stored, and only a superuser may
+/// clear it: it limits what the agent's own owner can do, so a cap the owner could lift would not
+/// be one.
+fn requested_session_cap(
+    claims: &Claims,
+    raw: Option<Option<&str>>,
+) -> Result<Option<Option<&'static str>>, Response> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if !claims.is_superuser {
+        return Err(coded_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only a superuser can set an agent's session mode cap",
+        ));
+    }
+    let Some(raw) = raw else {
+        return Ok(Some(None));
+    };
+    raw.parse::<nasiko_types::session_mode::SessionMode>()
+        .map(|mode| Some(Some(mode.as_str())))
+        .map_err(|_| {
+            coded_error(
+                StatusCode::BAD_REQUEST,
+                "unknown_mode",
+                "max_session_mode must be one of: plan, ask, auto_edit, auto",
+            )
+        })
+}
+
 /// Update an agent's catalog metadata. Owner-or-superuser only.
 #[utoipa::path(
     put,
@@ -1276,6 +1325,12 @@ pub(crate) async fn update(
                     .into_response();
             }
         },
+    };
+
+    let requested_cap = body.max_session_mode.as_ref().map(Option::as_deref);
+    let (cap_given, max_session_mode) = match requested_session_cap(&claims, requested_cap) {
+        Ok(cap) => (cap.is_some(), cap.flatten()),
+        Err(refusal) => return refusal,
     };
 
     let mut tx = match state.db.begin().await {
@@ -1385,6 +1440,7 @@ pub(crate) async fn update(
              workload_kind = COALESCE($16, workload_kind),
              hitl_enabled = COALESCE($17, hitl_enabled),
              parking_policy = COALESCE($18, parking_policy),
+             max_session_mode = CASE WHEN $20 THEN $19 ELSE max_session_mode END,
              updated_at = now()
            WHERE id = $1
            RETURNING *"#,
@@ -1411,6 +1467,8 @@ pub(crate) async fn update(
     .bind(workload_kind)
     .bind(body.hitl_enabled)
     .bind(parking_policy)
+    .bind(max_session_mode)
+    .bind(cap_given)
     .fetch_optional(&mut *tx)
     .await;
 

@@ -1188,6 +1188,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         agent_memory_volume: "nasiko-agent-memory".to_string(),
         agent_memory_init_image: "alpine:3.21".to_string(),
         mcp_toolcount_ttl_seconds: 3600,
+        mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
         mcp_tool_search_mode: "".to_string(),

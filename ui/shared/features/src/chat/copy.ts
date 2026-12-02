@@ -524,23 +524,6 @@ export const copy = {
   imageLink: (alt: string) => (alt ? `Image: ${alt}` : 'Image'),
   tools: (n: number) => (n === 1 ? '1 tool' : `${n} tools`),
   steps: 'Steps',
-  parallelTasks: (n: number) => (n === 1 ? '1 parallel task' : `${n} parallel tasks`),
-  subTaskStatus: {
-    started: 'Running',
-    working: 'Running',
-    success: 'Done',
-    failed: 'Failed',
-    awaiting_human: 'Waiting for you',
-  } as Record<'started' | 'working' | 'success' | 'failed' | 'awaiting_human', string>,
-  parallelAgents: (n: number) =>
-    n === 1 ? '1 agent' : `${n} agents in parallel`,
-  delegateLabel: (n: number) =>
-    n ? `Running ${n === 1 ? '1 agent' : `${n} agents in parallel`}` : 'Running agents in parallel',
-  agentTools: (tools: readonly string[]) =>
-    Array.isArray(tools) ? tools.join(' · ') : String(tools ?? ''),
-  subTaskTokens: (inp: number, out: number) => `${inp} in · ${out} out`,
-  viewRun: 'View run',
-  runId: (id: string) => `Run ${id.slice(0, 8)}`,
   stepRunning: 'running',
   stepFailed: 'failed',
   stepDone: 'done',
@@ -580,6 +563,12 @@ export const copy = {
     alwaysAllow: (tool: string) => `Always allow ${tool} in this chat`,
     alwaysAllowHint: "Future calls of this tool in this chat won't ask again.",
     reject: 'Tell the agent no',
+    rejectWithFeedback: 'Reject with feedback',
+    feedbackLabel: 'Why are you rejecting this?',
+    feedbackPlaceholder: 'What should the agent do instead?',
+    feedbackHint: 'Sent to the agent with your next message in this chat.',
+    feedbackSubmit: 'Reject and send feedback',
+    feedbackCancel: 'Cancel',
     dismiss: 'Dismiss request',
     dismissHint: "Ends the request without an answer; the agent won't continue this step.",
     noArguments: "This server doesn't send the tool's arguments.",
@@ -604,5 +593,135 @@ export const copy = {
     noCancel: (date: string) =>
       `This chat is paused until you answer or the request expires on ${date}.`,
     submitFailed: "Couldn't send your answer.",
+  },
+  /** A harness session's tool calls and plan (`components/CodingAction.tsx`, `PlanChecklist.tsx`). */
+  coding: {
+    toolCalls: 'Tool calls',
+    unnamedTool: 'Tool call',
+    status: {
+      pending: 'Pending',
+      awaiting_approval: 'Awaiting approval',
+      approved: 'Approved',
+      in_progress: 'In progress',
+      completed: 'Completed',
+      failed: 'Failed',
+      rejected: 'Rejected',
+      expired: 'Expired',
+      canceled: 'Canceled',
+    } as Record<string, string>,
+    kind: {
+      read: 'Read',
+      edit: 'Edit',
+      delete: 'Delete',
+      move: 'Move',
+      search: 'Search',
+      execute: 'Run',
+      think: 'Think',
+      fetch: 'Fetch',
+      switch_mode: 'Switch mode',
+      other: 'Other',
+    } as Record<string, string>,
+    diffLayout: 'Diff layout',
+    unified: 'Unified',
+    split: 'Split',
+    before: 'Before',
+    after: 'After',
+    changedFiles: 'Changed files',
+    changedFilesTotal: (n: number, added: number, removed: number) =>
+      `${n} ${n === 1 ? 'file' : 'files'} · +${added} −${removed}`,
+    timeline: 'Timeline',
+    timelineCount: (n: number) => `${n} tool ${n === 1 ? 'call' : 'calls'}`,
+    timelineFailed: (n: number) => `${n} failed`,
+    timelineRunning: (title: string) => `running: ${title}`,
+    summary: 'Turn summary',
+    summaryFiles: (n: number, added: number, removed: number) =>
+      n === 0
+        ? 'No files changed'
+        : `Changed ${n} ${n === 1 ? 'file' : 'files'} (+${added} −${removed})`,
+    summaryCommands: (n: number, failed: number) =>
+      n === 0
+        ? 'Ran no commands'
+        : `Ran ${n} ${n === 1 ? 'command' : 'commands'}${failed ? `, ${failed} failed` : ''}`,
+    summaryCalls: (n: number, failed: number) =>
+      `${n} tool ${n === 1 ? 'call' : 'calls'}${failed ? `, ${failed} failed` : ''}`,
+    summaryMore: (n: number) => `…and ${n} more`,
+    /** "Plan mode", "Ask mode", "Auto-edit mode", "Auto mode": the names the mode picker uses. */
+    modeLabel: (canonical: string) => {
+      const names: Record<string, string> = {
+        plan: 'Plan',
+        ask: 'Ask',
+        auto_edit: 'Auto-edit',
+        auto: 'Auto',
+      }
+      return `${names[canonical] ?? canonical} mode`
+    },
+    agentMode: (id: string) => `the agent's “${id}” mode`,
+    switchedNotice: (id: string) => `The agent switched to its “${id}” mode.`,
+    deniedNotice: (kind: string | undefined, reason: string) =>
+      `Refused ${kind ?? 'a call'}: ${reason}`,
+    thinking: 'Thinking',
+    statusPath: 'Status',
+    where: 'Where',
+    willDo: 'What it will do',
+    decision: 'Decision',
+    decisionText: (allowed: boolean, mode: string) =>
+      `${allowed ? 'Allowed' : 'Denied'} in ${mode} mode`,
+    decidedBy: { mode_gate: 'by the mode gate' } as Record<string, string>,
+    enforced: 'Nasiko enforces this.',
+    notEnforced: "Nasiko can't enforce this: the agent runs it itself.",
+    plan: 'Plan',
+    planProgress: (done: number, total: number) => `${done} of ${total} done`,
+    planStatus: {
+      completed: 'Done',
+      in_progress: 'In progress',
+      pending: 'To do',
+    } as Record<string, string>,
+    highPriority: 'High priority',
+    op: {
+      add: 'New file',
+      modify: 'Edit',
+      delete: 'Delete',
+      move: 'Move',
+    } as Record<string, string>,
+    paths: {
+      read: 'Reads',
+      search: 'Searches',
+      delete: 'Deletes',
+      move: 'Moves',
+    } as Record<string, string>,
+    pathCount: (shown: number, total: number) =>
+      shown < total ? `${shown} of ${total} paths` : `${total} ${total === 1 ? 'path' : 'paths'}`,
+    searchFor: (query: string) => `for “${query}”`,
+    matches: (n: number) => `${n} ${n === 1 ? 'match' : 'matches'}`,
+    movedFrom: (path: string) => `from ${path}`,
+    runsIn: (cwd: string) => `in ${cwd}`,
+    setsEnv: 'Sets',
+    approximatePosition: 'Approximate position: the agent gave no line numbers.',
+    changeCut: 'Part of this change is not shown.',
+    moreFiles: (n: number) => `${n} more ${n === 1 ? 'file' : 'files'} not shown`,
+    linesAdded: (n: number) => `${n} added`,
+    linesRemoved: (n: number) => `${n} removed`,
+    noChange: 'No changed lines to show.',
+    fetchTo: (domain: string) => `to ${domain}`,
+    defaultValue: (value: string) => `default ${value}`,
+    notGiven: 'not given',
+    formCut: 'Part of this form is not shown.',
+    rawCut: 'Cut to fit.',
+    binary: (size: string, mime: string) => `${size} of ${mime}`,
+    risk: {
+      none: 'No risk found',
+      low: 'Low risk',
+      medium: 'Medium risk',
+      high: 'High risk',
+    } as Record<string, string>,
+    riskReasons: 'Why',
+    mcpClass: {
+      read: 'Reads data',
+      write: 'Writes data',
+      destructive: 'Can destroy data',
+    } as Record<string, string>,
+    mcpExternal: 'Reaches outside the platform',
+    mcpUntrusted: 'Server not trusted',
+    mcpFrom: (server: string) => `from ${server}`,
   },
 } as const

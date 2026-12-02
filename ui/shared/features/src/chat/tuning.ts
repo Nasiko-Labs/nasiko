@@ -92,6 +92,15 @@ const DEFAULTS = {
   RESUME_FIRST_FRAME_MS: 90_000,
   /** Steps kept per turn; a stream with more is flooding (tool-call pairing is per step). */
   MAX_STEPS: 500,
+  /** A harness session's tool calls tracked per turn (their approval cards read them), and plan entries shown. */
+  MAX_CODING_TOOLS: 200,
+  MAX_PLAN_ENTRIES: 100,
+  /** Changed files (the server sends up to 200 per event), mode notices and characters of thoughts kept per turn. */
+  MAX_CHANGED_FILES: 200,
+  MAX_CODING_NOTICES: 50,
+  MAX_THOUGHT_CHARS: 8_000,
+  /** Turns whose tool calls, plan and changed files stay shown after the turn ends (in memory, never stored). */
+  CODING_MEMORY_MAX: 50,
   /** Turn ends kept per registry (NE-4); oldest first out. */
   TURN_ENDS_MAX: 200,
   /** Request ids the Waiting index keeps (v1c EN10); oldest first out. */

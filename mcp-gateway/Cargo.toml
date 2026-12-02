@@ -53,6 +53,8 @@ nasiko-savings.workspace = true
 # FlowContext::from_traceparent — reused (not reimplemented) to parse the
 # trace_id out of a forwarded `traceparent` header for HITL context resolution.
 nasiko-flow.workspace = true
+# MCP tool classes and the session-mode policy (tool_class.rs): classify() and decide().
+nasiko-types.workspace = true
 
 # ─── Bench binary only ──────────────────────────────────────────────────────
 clap = { workspace = true }

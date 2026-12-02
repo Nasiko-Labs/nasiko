@@ -26,9 +26,9 @@ use nasiko_hitl::rules::{self, RuleTarget, SigningRule};
 use nasiko_hitl::{
     AUTH_ACTION_CONFIRM, AUTH_ACTION_START, AUTH_OUTCOME_CONFIRMED, AUTH_OUTCOME_DENIED,
     DECISION_APPROVE, DECISION_REJECT, DecisionProvenance, DecisionSurface, ExpectedDecision,
-    GRANT_SCOPE_ONCE, GRANT_SCOPE_SESSION, HitlAction, HitlIdentity, HitlKind, HitlRequest,
-    HitlStatus, ResolveDecision, ResolveOutcome, ResumeStatus, SignedDecision, SignedRecord,
-    authorize_hitl_action, chain,
+    GRANT_SCOPE_ONCE, GRANT_SCOPE_SESSION, HitlAction, HitlIdentity, HitlKind, HitlOrigin,
+    HitlRequest, HitlStatus, ResolveDecision, ResolveOutcome, ResumeStatus, SignedDecision,
+    SignedRecord, authorize_hitl_action, chain,
 };
 
 use crate::auth::Claims;
@@ -83,9 +83,14 @@ pub(crate) struct HitlResolveRequest {
     custom_answer: Option<String>,
     auth_action: Option<String>,
     decision: Option<String>,
+    /// `tool_approval` only: `once` (the default) or `session`. A coding agent's approval is
+    /// always answered once, so there `session` is accepted as an alias of `once` and recorded as
+    /// `once`; any other value is a `400`.
     scope: Option<String>,
-    /// Free-form, audit-only note from the human — stored verbatim in `human_response` for
-    /// `tool_approval`, never interpreted by this handler.
+    /// Free-form note from the human, stored in `human_response` for `tool_approval` and never
+    /// interpreted by this handler. It is audit-only, except on a coding agent's rejection: there it
+    /// is the person's feedback, kept trimmed and masked (absent when blank), and the session's next
+    /// turn hands it to the agent (`coding::questions`).
     note: Option<String>,
     #[allow(dead_code)]
     message: Option<String>,
@@ -170,6 +175,39 @@ fn validate_resolve_payload_lengths(payload: &HitlResolveRequest) -> Result<(), 
         return Err("answer/custom_answer/note exceeds the maximum allowed length");
     }
     Ok(())
+}
+
+/// The scope a `tool_approval` resolve is recorded with, or the `400` message for one it refuses.
+///
+/// `session` is a standing grant, and only an MCP tool call has one (`mcp_session_tool_grants`,
+/// keyed by connector). A coding agent's approval is answered with one allow-once per call, so a
+/// `session` request on it — which the shipped web UI still sends — is honoured as `once`: the
+/// stored response, and the settled `approval` event built from it, then say what really happened.
+fn tool_approval_scope(
+    origin: HitlOrigin,
+    requested: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    match (requested, origin) {
+        (None | Some(GRANT_SCOPE_ONCE), _)
+        | (Some(GRANT_SCOPE_SESSION), HitlOrigin::CodingAgent) => Ok(GRANT_SCOPE_ONCE),
+        (Some(GRANT_SCOPE_SESSION), _) => Ok(GRANT_SCOPE_SESSION),
+        (Some(_), _) => Err("scope must be \"once\" or \"session\""),
+    }
+}
+
+/// The note a `tool_approval` resolve is stored with.
+///
+/// Every note is stored as sent, except a coding agent's rejection: its note is what the person
+/// tells the agent, which the session's next turn passes on (`coding::questions`), so it is trimmed,
+/// dropped when blank (nothing to pass on) and masked like everything else a coding session shows or
+/// sends (`coding::args::mask_text`). Approvals and every other origin keep their audit-only note.
+fn stored_note(origin: HitlOrigin, approve: bool, note: Option<String>) -> Option<String> {
+    if approve || !matches!(origin, HitlOrigin::CodingAgent) {
+        return note;
+    }
+    let note = note?;
+    let text = note.trim();
+    (!text.is_empty()).then(|| crate::coding::args::mask_text(text))
 }
 
 /// Validates and shapes a structured `input_required` answer into the exact `human_response` JSON
@@ -422,7 +460,8 @@ async fn resolve(
     }
     // The finalized three-action dialog: allow once, allow for this session, deny — no `always`.
     // `scope` only matters on `approve`; defaults to `once` when omitted, so an existing caller
-    // that never sends it keeps single-use behavior unchanged.
+    // that never sends it keeps single-use behavior unchanged. A coding agent's approval has no
+    // session grant to give: see `tool_approval_scope`.
     if row.kind == HitlKind::ToolApproval {
         let decision = match payload.decision.as_deref().and_then(ResolveDecision::parse) {
             Some(d) => d,
@@ -435,23 +474,16 @@ async fn resolve(
             }
         };
         let approve = decision == ResolveDecision::Approve;
-        let scope = match payload.scope.as_deref() {
-            None | Some(GRANT_SCOPE_ONCE) => GRANT_SCOPE_ONCE,
-            Some(GRANT_SCOPE_SESSION) => GRANT_SCOPE_SESSION,
-            Some(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "scope must be \"once\" or \"session\"",
-                )
-                    .into_response();
-            }
+        let scope = match tool_approval_scope(row.origin, payload.scope.as_deref()) {
+            Ok(scope) => scope,
+            Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
         };
 
         let status = decision.target_status();
         let human_response = json!({
             "decision": decision.as_str(),
             "scope": if approve { Some(scope) } else { None },
-            "note": payload.note,
+            "note": stored_note(row.origin, approve, payload.note),
         });
 
         let outcome = match state
@@ -998,11 +1030,12 @@ async fn verify_approvals(
 
 /// Best-effort: record the `mcp_session_tool_grants` row an approved `scope=session` decision
 /// promises. `connector_id`/`tool_name`/`context_id` are guaranteed present by
-/// `chk_hitl_tool_approval_identity` for any `kind=tool_approval` row, which the caller has
-/// already confirmed `row` is. A failure here is logged but never turned into an error response —
-/// the resolution itself already succeeded and is the authoritative outcome; worst case the
-/// agent's retry finds no grant and gets asked again, which is safe (never silently
-/// over-permissive), just not maximally convenient.
+/// `chk_hitl_tool_approval_identity` for any MCP-tool `tool_approval` row, which is the only kind
+/// the caller reaches this with: a coding agent's approval has no connector (migration `0064`) and
+/// is never given a `session` scope (`tool_approval_scope`). A failure here is logged but never
+/// turned into an error response — the resolution itself already succeeded and is the
+/// authoritative outcome; worst case the agent's retry finds no grant and gets asked again, which
+/// is safe (never silently over-permissive), just not maximally convenient.
 async fn grant_session_scope(state: &AppState, row: &HitlRequest) {
     let (Some(connector_id), Some(tool_name), Some(context_id)) = (
         row.connector_id,
@@ -1641,5 +1674,126 @@ mod structured_answer_tests {
         )
         .unwrap_err();
         assert!(err.contains("array"));
+    }
+}
+
+#[cfg(test)]
+mod tool_approval_scope_tests {
+    use super::*;
+
+    const REFUSAL: &str = "scope must be \"once\" or \"session\"";
+
+    #[test]
+    fn a_coding_agent_approval_takes_session_as_once() {
+        let scope = tool_approval_scope(HitlOrigin::CodingAgent, Some(GRANT_SCOPE_SESSION));
+        assert_eq!(scope, Ok(GRANT_SCOPE_ONCE));
+    }
+
+    #[test]
+    fn a_coding_agent_approval_defaults_to_once() {
+        assert_eq!(
+            tool_approval_scope(HitlOrigin::CodingAgent, None),
+            Ok(GRANT_SCOPE_ONCE)
+        );
+        assert_eq!(
+            tool_approval_scope(HitlOrigin::CodingAgent, Some(GRANT_SCOPE_ONCE)),
+            Ok(GRANT_SCOPE_ONCE)
+        );
+    }
+
+    #[test]
+    fn a_coding_agent_approval_refuses_the_turn_scope_and_any_other() {
+        for requested in ["turn", "always", ""] {
+            assert_eq!(
+                tool_approval_scope(HitlOrigin::CodingAgent, Some(requested)),
+                Err(REFUSAL),
+                "{requested:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_mcp_tool_approval_keeps_the_session_scope() {
+        assert_eq!(
+            tool_approval_scope(HitlOrigin::McpTool, Some(GRANT_SCOPE_SESSION)),
+            Ok(GRANT_SCOPE_SESSION)
+        );
+        assert_eq!(
+            tool_approval_scope(HitlOrigin::McpTool, Some(GRANT_SCOPE_ONCE)),
+            Ok(GRANT_SCOPE_ONCE)
+        );
+        assert_eq!(
+            tool_approval_scope(HitlOrigin::McpTool, None),
+            Ok(GRANT_SCOPE_ONCE)
+        );
+    }
+
+    #[test]
+    fn an_mcp_tool_approval_refuses_the_turn_scope() {
+        assert_eq!(
+            tool_approval_scope(HitlOrigin::McpTool, Some("turn")),
+            Err(REFUSAL)
+        );
+    }
+}
+
+#[cfg(test)]
+mod stored_note_tests {
+    use super::*;
+
+    fn note(text: &str) -> Option<String> {
+        Some(text.to_owned())
+    }
+
+    #[test]
+    fn a_coding_agent_rejection_keeps_its_note_trimmed() {
+        assert_eq!(
+            stored_note(
+                HitlOrigin::CodingAgent,
+                false,
+                note("  use the staging db \n")
+            ),
+            note("use the staging db")
+        );
+    }
+
+    #[test]
+    fn a_blank_coding_agent_rejection_note_is_dropped() {
+        for blank in ["", "   ", "\n\t "] {
+            assert_eq!(
+                stored_note(HitlOrigin::CodingAgent, false, note(blank)),
+                None,
+                "{blank:?}"
+            );
+        }
+        assert_eq!(stored_note(HitlOrigin::CodingAgent, false, None), None);
+    }
+
+    #[test]
+    fn a_coding_agent_rejection_note_is_masked() {
+        let stored = stored_note(
+            HitlOrigin::CodingAgent,
+            false,
+            note("use staging.\nAuthorization: Bearer abc.def-ghi"),
+        )
+        .expect("a note with text is kept");
+        assert!(stored.starts_with("use staging."), "{stored}");
+        assert!(!stored.contains("abc.def-ghi"), "{stored}");
+    }
+
+    #[test]
+    fn every_other_note_is_stored_as_sent() {
+        let sent = "  keep me  ";
+        // A coding agent's approval, and every other origin's approval or rejection.
+        assert_eq!(
+            stored_note(HitlOrigin::CodingAgent, true, note(sent)),
+            note(sent)
+        );
+        for origin in [HitlOrigin::McpTool, HitlOrigin::Orchestrator] {
+            for approve in [true, false] {
+                assert_eq!(stored_note(origin, approve, note(sent)), note(sent));
+            }
+        }
+        assert_eq!(stored_note(HitlOrigin::McpTool, false, note("")), note(""));
     }
 }

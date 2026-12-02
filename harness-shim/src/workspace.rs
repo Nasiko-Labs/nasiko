@@ -300,21 +300,19 @@ mod tests {
             path = askpass.path().to_owned();
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "owner only");
-            // Another test forking while the script was still open for writing leaves the child
-            // holding it open until it execs, and running it then fails with "Text file busy":
-            // retry that briefly.
+            // Another test thread that forks between this file's `open` and `close` holds its write
+            // fd until its own exec, and running the file then fails with ETXTBSY. It clears at once.
             let answer = |prompt: &str| {
-                let mut tries = 0;
-                let out = loop {
+                for _ in 0..20 {
                     match std::process::Command::new(&path).arg(prompt).output() {
-                        Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 50 => {
-                            tries += 1;
-                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(out) => return String::from_utf8(out.stdout).unwrap(),
+                        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
                         }
-                        result => break result.unwrap(),
+                        Err(e) => panic!("running the askpass file: {e}"),
                     }
-                };
-                String::from_utf8(out.stdout).unwrap()
+                }
+                panic!("the askpass file stayed busy");
             };
             assert_eq!(
                 answer("Username for 'https://github.com': "),

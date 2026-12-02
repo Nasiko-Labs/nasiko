@@ -5,7 +5,7 @@
  * The transcript is a plain region: nothing here is a live region; StatusAnnouncer speaks (§8.1).
  */
 import { ChevronDown, ChevronUp, FileDown, Loader2, Wrench } from 'lucide-react'
-import { memo, useId, useState } from 'react'
+import { memo, useEffect, useId, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { apiUrl } from '@nasiko/data-access/client'
@@ -28,8 +28,15 @@ import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnPart
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
-import { ParallelGroup } from './ParallelGroup'
 import { RequestCard, type RequestActions } from './RequestCard'
+import { CodingActivity } from './CodingActivity'
+import {
+  codingApprovalFor,
+  hasCodingContent,
+  type CodingApprovalView,
+  type CodingState,
+} from '../codingEvents'
+import { rememberCoding, useRecalledCoding } from '../codingMemory'
 import { ReplyConnect } from './AgentApps'
 import { useNow } from '../hooks'
 
@@ -62,11 +69,7 @@ function StepChip({ step }: { step: Step }) {
         aria-controls={step.detail ? detailId : undefined}
         onClick={() => setOpen((v) => !v)}
       >
-        <StepIcon status={step.status} /> <span className="truncate">
-          {step.name === 'delegate_parallel'
-            ? copy.delegateLabel(step.subTasks?.length ?? 0)
-            : step.name}
-        </span>
+        <StepIcon status={step.status} /> <span className="truncate">{step.name}</span>
         {step.durationMs ? (
           <span className="tabular-nums">{fmtLatency(step.durationMs)}</span>
         ) : null}
@@ -115,11 +118,6 @@ function StepChips({ steps, live }: { steps: Step[]; live: boolean }) {
           ))}
         </ul>
       ) : null}
-      {steps
-        .filter((s) => s.subTasks?.length)
-        .map((s) => (
-          <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
-        ))}
     </div>
   )
 }
@@ -249,11 +247,14 @@ function PendingRequests({
   agentName,
   actions,
   focusRequestId,
+  codingFor,
 }: {
   requests: HitlDto[]
   agentName: (r: HitlDto) => string
   actions: RequestActions
   focusRequestId?: string
+  /** A harness session's approval joined to its call, by request id, when the live stream has it. */
+  codingFor?: (id: string) => CodingApprovalView | undefined
 }) {
   const [index, setIndex] = useState(0)
   // A Waiting row asked for this request (v1c E5): the pager shows it.
@@ -302,6 +303,7 @@ function PendingRequests({
         agentName={agentName(r)}
         actions={actions}
         label={requests.length > 1 ? copy.request.pager(i + 1, requests.length) : undefined}
+        coding={codingFor?.(r.id)}
       />
     </div>
   )
@@ -353,6 +355,20 @@ function TurnViewBody({
   const liveFrame =
     liveRequest && !turn.requests.some((r) => r.id === liveRequest.id) ? liveRequest : undefined
   const liveText = live ? replyText(live.state) : ''
+  // A harness session's approval joined to the call it is about, from the live stream (`codingEvents.ts`).
+  const codingFor = (requestId: string): CodingApprovalView | undefined =>
+    (live && codingApprovalFor(live.state.coding, requestId)) || undefined
+  // What a harness turn did: from the live stream, and kept in memory once the registry forgets the turn (the
+  // reply is saved) so the tool list, changed files and summary stay after it. Keyed by the turn's saved user message.
+  const liveCoding = live?.state.coding
+  const userMessageId = turn.user?.id
+  const remembered = useRecalledCoding(userMessageId)
+  useEffect(() => {
+    if (userMessageId && liveCoding && hasCodingContent(liveCoding))
+      rememberCoding(userMessageId, liveCoding)
+  }, [userMessageId, liveCoding])
+  const coding: CodingState | undefined =
+    liveCoding && hasCodingContent(liveCoding) ? liveCoding : remembered
   const liveUsage = live ? usageFromMeta(live.state.usage) : null
   // no_reply has nothing to show but its notice (E5), which lives in this block too.
   const showLive =
@@ -474,6 +490,8 @@ function TurnViewBody({
         </div>
       ) : null}
 
+      {coding ? <CodingActivity coding={coding} turnOver={!liveNow} /> : null}
+
       {/* Replies and answered requests in the order they happened: a receipt sits where its
           question was asked, before the reply it unlocked (§6.8). */}
       {timeline(
@@ -567,6 +585,7 @@ function TurnViewBody({
         agentName={requestAgent}
         actions={handlers.requests}
         focusRequestId={focusRequestId}
+        codingFor={codingFor}
       />
       {/* A request history doesn't have yet; Go to request targets the first card only. */}
       {liveFrame ? (
@@ -575,6 +594,7 @@ function TurnViewBody({
           frame={liveFrame}
           agentName={frameAgent}
           actions={handlers.requests}
+          coding={codingFor(liveFrame.id)}
         />
       ) : null}
 

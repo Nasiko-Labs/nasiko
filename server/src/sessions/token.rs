@@ -302,7 +302,10 @@ pub async fn ensure_sandbox_token(needs: &TokenNeeds<'_>) -> Result<String, Codi
 
 /// The lease is renewed (so still ours), or the turn is superseded. An unreachable database does
 /// not stop the turn here; the fenced writes that follow are the real check.
-async fn confirm_lease(state: &AppState, lease: &TurnLease) -> Result<(), CodingTurnError> {
+pub(super) async fn confirm_lease(
+    state: &AppState,
+    lease: &TurnLease,
+) -> Result<(), CodingTurnError> {
     let budget =
         std::time::Duration::from_secs(state.config.coding_agent_lease_heartbeat_secs.max(1));
     match lifecycle::heartbeat_retrying(
@@ -418,6 +421,11 @@ mod tests {
             suspended_at: None,
             workspace_repo: None,
             pending_permission: None,
+            desired_mode: None,
+            current_agent_mode_id: None,
+            available_modes: None,
+            ask_posture: false,
+            sandbox_posture: None,
             created_at: Utc::now(),
         }
     }

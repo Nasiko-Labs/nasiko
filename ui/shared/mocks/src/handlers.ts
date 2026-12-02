@@ -127,6 +127,7 @@ import {
 import { composioHandlers, resetComposioMock } from './composio'
 import { buildMcpState, mcpHandlers, type McpState } from './mcp'
 import { optimizationHandlers, resetOptimizationMock } from './optimization'
+import { resetSessionModesMock, sessionModesHandlers } from './sessionModes'
 import { buildWorkflowsState, workflowHandlers, type WorkflowsState } from './workflows'
 import { buildFlowsState, flowHandlers, type FlowsState } from './flows'
 import { evalsHandlers, resetEvalsMock } from './evals'
@@ -729,6 +730,7 @@ export function resetAgentsMock() {
   assessmentBookings = []
   codingAgentsState = null
   resetOptimizationMock()
+  resetSessionModesMock()
   resetEvalsMock()
   resetChatMock()
   resetOverviewMock()
@@ -1012,6 +1014,11 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       }),
     ),
   ]),
+  // A harness session's mode (oss/server/src/sessions/modes.rs; mocks/sessionModes.ts): the picker's GET and PUT.
+  'session-modes': sessionModesHandlers({
+    loggedIn: () => loggedIn,
+    unauthorized: () => unauthorized(),
+  }),
   // Coding-agent sync progress (`coding_agent_onboarding.rs`: bare JSON, plain-text errors) and the desktop app's
   // own `/__nasiko/coding-agents/*` (a 404 unless a desktop variant is on).
   'coding-agents': codingAgentsHandlers({

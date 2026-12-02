@@ -121,6 +121,9 @@ pub struct AppState {
     /// cell (`SwappableAgentDeletionHook::install`, not a plain reassignment) for the same reason
     /// `prompt_context` does — see that field's doc comment and `agent_lifecycle` module docs.
     pub agent_deletion_hook: Arc<SwappableAgentDeletionHook>,
+    /// Where platform signals (a failed build, say) are recorded. Keeps nothing until a
+    /// distribution installs a sink in the cell.
+    pub signals: Arc<nasiko_types::signal::SwappableSignalSink>,
     /// Decides the replica bounds of every agent deploy and whether an autoscaler owns the
     /// count. A constructor argument (`from_config_with_scaling`), not a swappable cell: the
     /// build worker and HITL dispatcher copy `AppState` while it is built. OSS wires
@@ -136,8 +139,6 @@ pub struct AppState {
     /// `chat::turn_artifacts` module docs.
     pub turn_artifacts: Arc<SwappableTurnArtifactSource>,
     pub attachment_store: Arc<SwappableAttachmentStore>,
-    /// Edition-installed control-plane tools (EE: user workspace). OSS: none.
-    pub cp_extra_tools: Arc<crate::cp_mcp::extra::SwappableCpExtraTools>,
     pub marker_signer: Option<Arc<nasiko_llm_router::attachments::MarkerSigner>>,
     pub llm_config_cache: Arc<nasiko_llm_router::ConfigCache>,
     /// PACMS candidate/query embedding cache for the history enrichment done
@@ -576,6 +577,9 @@ impl AppState {
         // From here on, a rebuild on this replica also has every other replica rebuild.
         let invalidations = crate::invalidation::Invalidations::start(redis.clone());
         crate::mcp::search_sync::install(&mut mcp, db.clone(), &invalidations);
+        // And a connector whose server says its tools changed is re-synced, which rebuilds the
+        // index just wrapped above.
+        crate::mcp::list_changed::install(&mcp, config.mcp_list_changed_max_streams);
 
         let coding_agent_ingest = crate::coding_agent_ingest_guard::IngestGuard::new(
             &config.coding_agent_ingest,
@@ -618,12 +622,10 @@ impl AppState {
             maf_policy,
             prompt_context,
             agent_deletion_hook,
+            signals: Arc::default(),
             agent_scaling,
             turn_artifacts,
             attachment_store,
-            cp_extra_tools: Arc::new(crate::cp_mcp::extra::SwappableCpExtraTools::new(
-                Arc::new(crate::cp_mcp::extra::NoExtraCpTools),
-            )),
             marker_signer,
             llm_config_cache: Arc::new(nasiko_llm_router::ConfigCache::new(
                 std::time::Duration::from_secs(

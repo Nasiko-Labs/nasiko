@@ -23,6 +23,7 @@ import {
   TargetList,
 } from './components/NewChat'
 import { TargetPicker, type TargetChoice } from './components/TargetPicker'
+import { NewSessionModeSlot } from './components/NewSessionModeSlot'
 import { StatusAnnouncer } from './components/StatusAnnouncer'
 import { TurnView, type TurnHandlers } from './components/TurnView'
 import { copy } from './copy'
@@ -86,6 +87,9 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
   const [sendError, setSendError] = useState<unknown>(null)
   const [replaceWith, setReplaceWith] = useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
+  // A harness agent's session mode, picked before the first message (null: the server's default). The view remounts
+  // per target, so a pick never carries over to another agent.
+  const [pickedMode, setPickedMode] = useState<string | null>(null)
   const titlePrefix = useTitlePrefix()
   // A target choice that displaced a saved draft offers Undo here (DS-T1, E15). This view remounts per
   // target, so the offer is read once from drafts.ts.
@@ -233,6 +237,7 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
       onCreated,
       onCreateFailed,
       onStart,
+      ...(agent && pickedMode ? { mode: pickedMode } : {}),
     }
     const input: SendInput = agent
       ? { ...common, agentId: agent.id }
@@ -353,14 +358,17 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
       note={routed && live && isLivePhase(live.phase) ? copy.routedHint : undefined}
       targetSlot={
         centred && target.kind !== 'loading' ? (
-          <TargetPicker
-            current={identity}
-            agents={dir.data}
-            directory={directory}
-            open={pickerOpen}
-            onOpenChange={setPickerOpen}
-            onChoose={choose}
-          />
+          <>
+            <TargetPicker
+              current={identity}
+              agents={dir.data}
+              directory={directory}
+              open={pickerOpen}
+              onOpenChange={setPickerOpen}
+              onChoose={choose}
+            />
+            <NewSessionModeSlot agent={agent} picked={pickedMode} onPick={setPickedMode} />
+          </>
         ) : undefined
       }
       value={draft}

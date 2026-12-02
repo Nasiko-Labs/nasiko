@@ -20,7 +20,9 @@ use crate::provider::generic::LIST_TIMEOUT;
 use crate::repo;
 use crate::search::ToolSearchIndex;
 use crate::state::McpState;
+use crate::tool_class::ModeLimits;
 use crate::types::Stance;
+use nasiko_types::session_mode::{SessionMode, Verdict};
 
 /// One `{pattern, stance}` entry as stored in `mcp_agent_connector_access.tool_rules`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,10 +130,15 @@ impl PermissionContext {
 /// through [`EffectiveAccess::decide`], so a user's entitlement is checked
 /// BEFORE the agent's stance and before any approval (HITL) logic: an approval
 /// or session grant can never widen it.
+///
+/// A harness session's MCP calls also carry the session's mode ([`ModeLimits`], TECH-2026-019
+/// §6): the mode's verdict for the tool's class joins the agent's stance, and the stricter wins,
+/// so a mode never widens what the agent's own rules allow.
 #[derive(Debug, Clone, Copy)]
 pub struct EffectiveAccess<'a> {
     pub perms: &'a PermissionContext,
     pub entitlement: &'a UserEntitlement,
+    pub mode: Option<&'a ModeLimits>,
 }
 
 /// Shared by [`EffectiveAccess::unrestricted`] so it can hand out a reference.
@@ -139,7 +146,47 @@ static UNRESTRICTED: UserEntitlement = UserEntitlement::Unrestricted;
 
 impl<'a> EffectiveAccess<'a> {
     pub fn new(perms: &'a PermissionContext, entitlement: &'a UserEntitlement) -> Self {
-        Self { perms, entitlement }
+        Self {
+            perms,
+            entitlement,
+            mode: None,
+        }
+    }
+
+    /// Hold every decision to a harness session's mode as well.
+    pub fn with_mode(self, mode: Option<&'a ModeLimits>) -> Self {
+        Self { mode, ..self }
+    }
+
+    /// Why the tool is denied, for the caller: the mode's reason when the mode refuses it, else
+    /// the agent's rules. `tool_name` is the backend's name (what the decision keyed on), `shown`
+    /// the name the caller used.
+    pub fn denial(&self, connector_id: Uuid, tool_name: &str, shown: &str) -> String {
+        match self.mode.map(|m| m.verdict(connector_id, tool_name)) {
+            Some(Verdict::Deny) => {
+                let mode = self.mode.map(|m| m.mode.to_string()).unwrap_or_default();
+                format!("{mode} mode does not allow the tool '{shown}'.")
+            }
+            _ => format!("Tool '{shown}' is blocked or disabled for this agent."),
+        }
+    }
+
+    /// Whether a harness session's mode lets through a call no connector can be attributed to (a
+    /// Composio meta-tool that acts, or a batch entry whose toolkit maps to no connector). Such a
+    /// tool has no class, so it counts as destructive, and with no connector to put an approval
+    /// against, a mode below `auto` refuses it.
+    pub fn mode_allows_unattributed(&self) -> bool {
+        self.mode
+            .is_none_or(|limits| limits.mode == SessionMode::Auto)
+    }
+
+    /// Whether a harness session's mode lets the Composio meta-tool `name` be called. The ones
+    /// that only look tools up or connect an account act on no data and stay callable; the batch
+    /// executor is checked per entry; any other (a workbench, a shell) acts unattributed.
+    pub fn mode_allows_composio_meta_tool(&self, name: &str) -> bool {
+        MODE_NEUTRAL_COMPOSIO_META_TOOLS.contains(&name)
+            || name == "COMPOSIO_MULTI_EXECUTE_TOOL"
+            || self.mode_allows_unattributed()
     }
 
     /// Agent permissions only (no per-user restriction).
@@ -147,12 +194,17 @@ impl<'a> EffectiveAccess<'a> {
         Self::new(perms, &UNRESTRICTED)
     }
 
-    /// Entitlement first, then the agent's decision.
+    /// Entitlement first, then the agent's decision, held to the session's mode.
     pub fn decide(&self, connector_id: Uuid, tool_name: &str) -> ToolAccess {
         if !self.entitlement.allows(connector_id, tool_name) {
             return ToolAccess::Denied;
         }
-        self.perms.decide(connector_id, tool_name)
+        let agent = self.perms.decide(connector_id, tool_name);
+        match self.mode.map(|m| m.verdict(connector_id, tool_name)) {
+            Some(Verdict::Deny) => ToolAccess::Denied,
+            Some(Verdict::Ask) if agent == ToolAccess::Allowed => ToolAccess::Ask,
+            _ => agent,
+        }
     }
 
     /// Enabled for the agent AND the user has at least one tool on it.
@@ -166,14 +218,20 @@ impl<'a> EffectiveAccess<'a> {
         self.entitlement.is_restricted()
     }
 
-    /// Manifest cache-key signal covering both inputs. Unrestricted keeps the
+    /// Manifest cache-key signal covering every input that filters the list: the agent's rules,
+    /// the user's entitlement, and a harness session's mode. Unrestricted and unheld keeps the
     /// agent hash unchanged, so OSS cache keys are exactly as before.
     pub fn hash(&self) -> String {
-        if !self.is_restricted() {
-            return self.perms.hash.clone();
+        let base = if self.is_restricted() {
+            let combined = format!("{}:{}", self.perms.hash, self.entitlement.hash());
+            sha256_hex16(combined.as_bytes())
+        } else {
+            self.perms.hash.clone()
+        };
+        match self.mode {
+            Some(mode) => sha256_hex16(format!("{base}:{}", mode.cache_signal()).as_bytes()),
+            None => base,
         }
-        let combined = format!("{}:{}", self.perms.hash, self.entitlement.hash());
-        sha256_hex16(combined.as_bytes())
     }
 }
 
@@ -190,6 +248,14 @@ const RESTRICTED_COMPOSIO_META_TOOLS: [&str; 4] = [
     "COMPOSIO_SEARCH_TOOLS",
     "COMPOSIO_GET_TOOL_SCHEMAS",
     "COMPOSIO_MULTI_EXECUTE_TOOL",
+    "COMPOSIO_MANAGE_CONNECTIONS",
+];
+
+/// The Composio meta-tools that only look tools up or connect an account: no session mode holds
+/// them back.
+const MODE_NEUTRAL_COMPOSIO_META_TOOLS: [&str; 3] = [
+    "COMPOSIO_SEARCH_TOOLS",
+    "COMPOSIO_GET_TOOL_SCHEMAS",
     "COMPOSIO_MANAGE_CONNECTIONS",
 ];
 
@@ -822,6 +888,9 @@ async fn sync_connector_tools(state: &McpState, user_id: Uuid, connector_id: Uui
         .await?
         .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
 
+    // Each generic tool's `annotations`, kept so its class can be decided (TECH-2026-019 §6).
+    // Composio's catalog carries none.
+    let mut annotations: Vec<(String, Option<Value>)> = Vec::new();
     // (name, description, input_schema) — schema is only ever used as
     // LLM-fallback signal below, never persisted.
     let mut tools: Vec<(String, Option<String>, Option<Value>)> = if connector.is_composio() {
@@ -847,6 +916,11 @@ async fn sync_connector_tools(state: &McpState, user_id: Uuid, connector_id: Uui
                 .list_tools(cfg, LIST_TIMEOUT, None)
                 .await?
                 .into_iter()
+                .inspect(|t| {
+                    if let Some(name) = t.get("name").and_then(|n| n.as_str()) {
+                        annotations.push((name.to_string(), t.get("annotations").cloned()));
+                    }
+                })
                 .filter_map(|t| {
                     t.get("name").and_then(|n| n.as_str()).map(|name| {
                         (
@@ -908,6 +982,7 @@ async fn sync_connector_tools(state: &McpState, user_id: Uuid, connector_id: Uui
         }
 
         repo::upsert_connector_tools(&state.db, connector_id, &tools).await?;
+        crate::tool_class::store_annotations(&state.db, connector_id, &annotations).await?;
         // The catalog's cached tool count (catalog::cached_tool_count) would
         // otherwise keep serving whatever it saw before this sync — most
         // commonly a stale `0` — for up to toolcount_ttl_seconds.
@@ -1272,6 +1347,103 @@ mod tests {
         assert_eq!(enabled.decide(b, "blocked_tool"), ToolAccess::Denied);
         assert_eq!(enabled.decide(b, "ask_tool"), ToolAccess::Ask);
         assert_eq!(enabled.decide(b, "free_tool"), ToolAccess::Allowed); // default allow
+    }
+
+    #[test]
+    fn a_session_mode_joins_the_stance_and_the_stricter_wins() {
+        use nasiko_types::session_mode::SessionMode;
+        let c = Uuid::new_v4();
+        let perms = ctx(vec![rule(c, "ask_*", Stance::Ask)], &[]);
+        let entitlement = UserEntitlement::Unrestricted;
+        let read_only = json!({"readOnlyHint": true});
+        let classes = HashMap::from([
+            (
+                (c, "search".to_owned()),
+                crate::tool_class::class_from_row(true, Some(&read_only), None),
+            ),
+            (
+                (c, "ask_search".to_owned()),
+                crate::tool_class::class_from_row(true, Some(&read_only), None),
+            ),
+        ]);
+        let plan = ModeLimits::new(SessionMode::Plan, classes.clone());
+        let access = EffectiveAccess::new(&perms, &entitlement).with_mode(Some(&plan));
+        assert_eq!(access.decide(c, "search"), ToolAccess::Allowed);
+        assert_eq!(
+            access.decide(c, "ask_search"),
+            ToolAccess::Ask,
+            "a mode never widens the agent's own rules"
+        );
+        assert_eq!(
+            access.decide(c, "drop_table"),
+            ToolAccess::Denied,
+            "not in the catalog: destructive, refused in plan"
+        );
+        assert!(
+            access
+                .denial(c, "drop_table", "db__drop_table")
+                .contains("plan mode does not allow the tool 'db__drop_table'")
+        );
+
+        let ask = ModeLimits::new(SessionMode::Ask, classes);
+        let access = EffectiveAccess::new(&perms, &entitlement).with_mode(Some(&ask));
+        assert_eq!(access.decide(c, "drop_table"), ToolAccess::Ask);
+
+        let unheld = EffectiveAccess::new(&perms, &entitlement);
+        assert_eq!(unheld.decide(c, "drop_table"), ToolAccess::Allowed);
+        assert!(unheld.denial(c, "x", "x").contains("blocked or disabled"));
+    }
+
+    #[test]
+    fn below_auto_a_mode_holds_back_composio_tools_no_connector_can_answer_for() {
+        use crate::tool_class::ModeLimits;
+        let perms = ctx(vec![], &[]);
+        let entitlement = UserEntitlement::Unrestricted;
+        let unheld = EffectiveAccess::new(&perms, &entitlement);
+        assert!(unheld.mode_allows_unattributed());
+        assert!(unheld.mode_allows_composio_meta_tool("COMPOSIO_REMOTE_BASH_TOOL"));
+        for mode in [SessionMode::Plan, SessionMode::Ask, SessionMode::AutoEdit] {
+            let limits = ModeLimits::new(mode, HashMap::new());
+            let held = unheld.with_mode(Some(&limits));
+            assert!(!held.mode_allows_unattributed(), "{mode}");
+            assert!(
+                !held.mode_allows_composio_meta_tool("COMPOSIO_REMOTE_BASH_TOOL"),
+                "{mode}"
+            );
+            assert!(
+                !held.mode_allows_composio_meta_tool("COMPOSIO_REMOTE_WORKBENCH"),
+                "{mode}"
+            );
+            for neutral in MODE_NEUTRAL_COMPOSIO_META_TOOLS {
+                assert!(
+                    held.mode_allows_composio_meta_tool(neutral),
+                    "{mode} {neutral}"
+                );
+            }
+            // The batch executor is checked entry by entry instead.
+            assert!(held.mode_allows_composio_meta_tool("COMPOSIO_MULTI_EXECUTE_TOOL"));
+        }
+        let auto = ModeLimits::new(SessionMode::Auto, HashMap::new());
+        assert!(unheld.with_mode(Some(&auto)).mode_allows_unattributed());
+    }
+
+    #[test]
+    fn a_session_mode_is_part_of_the_manifest_cache_key() {
+        use crate::tool_class::ModeLimits;
+        use nasiko_types::session_mode::SessionMode;
+        let perms = ctx(vec![], &[]);
+        let entitlement = UserEntitlement::Unrestricted;
+        let unheld = EffectiveAccess::new(&perms, &entitlement);
+        let plan = ModeLimits::new(SessionMode::Plan, HashMap::new());
+        let auto = ModeLimits::new(SessionMode::Auto, HashMap::new());
+        let in_plan = unheld.with_mode(Some(&plan)).hash();
+        let in_auto = unheld.with_mode(Some(&auto)).hash();
+        assert_ne!(
+            in_plan, in_auto,
+            "a list filtered for plan is not served in auto"
+        );
+        assert_ne!(in_plan, unheld.hash());
+        assert_eq!(unheld.hash(), perms.hash, "an unheld access keeps its key");
     }
 
     #[test]

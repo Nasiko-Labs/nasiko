@@ -33,6 +33,9 @@ struct Spinner {
     /// printed this turn — the label goes out once, right before the first
     /// piece of real reply text, never before status/progress chatter.
     reply_started: bool,
+    /// A harness session's tool calls so far, so each shows once and later changes show as changes
+    /// (`crate::tool_calls`).
+    tool_calls: crate::tool_calls::ToolCalls,
 }
 
 impl Spinner {
@@ -44,6 +47,7 @@ impl Spinner {
             call_started: None,
             stdout_dirty: false,
             reply_started: false,
+            tool_calls: crate::tool_calls::ToolCalls::default(),
         }
     }
 
@@ -583,6 +587,10 @@ fn handle_sse_stream(
                 flush_reply(spin, &mut unprinted);
                 crate::hitl::prompt_and_resolve_hitl(&pause)?;
                 spin.set("resuming");
+                if pause.is_coding_agent_permission() {
+                    // The turn went on in this stream, which may bring the next request.
+                    continue;
+                }
                 let resumed = reconnect_after_hitl(endpoint, &pause.id)?;
                 let (resumed_text, resumed_session) = handle_sse_stream(resumed, spin, endpoint)?;
                 collected.push_str(&resumed_text);
@@ -856,7 +864,27 @@ fn handle_status_update(event: &serde_json::Value, spin: &mut Spinner) {
     }
 }
 
+/// A harness session's normalized event (tagged `event`, not `type`): today its tool calls, each
+/// shown with what is known of it as it becomes known. Its other events are not drawn here.
+fn render_coding_event(data: &serde_json::Value, spin: &mut Spinner) {
+    let lines = spin.tool_calls.apply(data);
+    if lines.is_empty() {
+        return;
+    }
+    spin.pause();
+    spin.close_sub();
+    spin.break_stdout();
+    for line in &lines {
+        eprintln!("{}", line.painted());
+    }
+    spin.set("working");
+}
+
 fn render_status_data(data: &serde_json::Value, spin: &mut Spinner) {
+    if data.get("event").is_some() {
+        render_coding_event(data, spin);
+        return;
+    }
     let event_type = data.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
     match event_type {

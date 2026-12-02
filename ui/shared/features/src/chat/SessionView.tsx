@@ -25,6 +25,7 @@ import {
 } from './api'
 import { Composer, type ComposerHandle, type ComposerMode } from './components/Composer'
 import { StatusAnnouncer } from './components/StatusAnnouncer'
+import { SessionModeSlot } from './components/SessionModeSlot'
 import { Transcript } from './components/Transcript'
 import { TraceSheet, type TraceTarget } from './components/TraceSheet'
 import { TurnView, type TurnHandlers } from './components/TurnView'
@@ -639,6 +640,7 @@ function SessionView({
           onChange={setDraft}
           onSend={onSend}
           onStop={() => registry.stop(sessionId)}
+          targetSlot={<SessionModeSlot agent={agent} sessionId={sessionId} />}
           onGoToRequest={goToRequest}
           onNewChat={() =>
             void navigate({

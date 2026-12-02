@@ -144,7 +144,7 @@ export function removeSessionRow(client: QueryClient, sessionId: string) {
 }
 
 export const createSession = async (
-  body: { session_id: string; agent_id?: string; first_prompt: string },
+  body: { session_id: string; agent_id?: string; first_prompt: string; mode?: string },
   signal?: AbortSignal,
 ) =>
   unwrapSession(
@@ -264,7 +264,12 @@ export function useDeleteChat(sessionId: string) {
 
 export type ResolveBody =
   | { answer: string | string[]; custom_answer?: string }
-  | { decision: 'approve' | 'reject'; scope?: 'once' | 'session' }
+  | {
+      decision: 'approve' | 'reject'
+      scope?: 'once' | 'session'
+      /** A coding agent approval's rejection only: why, which the agent reads with the next message. */
+      note?: string
+    }
   | { auth_action: 'start' | 'confirm' }
 
 export function useResolveRequest(sessionId: string) {

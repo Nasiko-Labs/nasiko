@@ -1475,7 +1475,7 @@ async fn resolve_agent(
     // exclusively through its own dedicated route, never here, or the
     // superuser-ACL-bypass would leak it into ordinary chat
     // history/usage tracking. The one exception is an internal agent that is
-    // `listed` (migration 0128): shown in the agent lists, so chatting with it by
+    // `listed` (migration 0131): shown in the agent lists, so chatting with it by
     // name is expected. Routing (`routable_agents` below) never picks one.
     //
     // Also reads the columns `agent_resolver` routes on, so the forward resolves from this row

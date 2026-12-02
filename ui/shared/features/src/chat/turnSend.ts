@@ -344,7 +344,12 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
               const row = await deps.createSession(
                 routed
                   ? { session_id: sessionId, first_prompt: text }
-                  : { session_id: sessionId, agent_id: input.agentId, first_prompt: text },
+                  : {
+                      session_id: sessionId,
+                      agent_id: input.agentId,
+                      first_prompt: text,
+                      ...(input.mode ? { mode: input.mode } : {}),
+                    },
                 ctrl.signal,
               )
               if (!isCurrent(sessionId, tid)) return
