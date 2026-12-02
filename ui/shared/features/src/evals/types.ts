@@ -264,6 +264,10 @@ export const evalDetailSchema = evalSummarySchema.extend({
   builders: z.array(z.string()),
   by_team: z.array(teamRowSchema).nullable(),
   connections: connectionsSchema.nullable(),
+  /** Whose eval it is, when an admin opens someone else's. */
+  owner: z.string().optional(),
+  /** Someone else's eval: the viewer reads it but can't change or run it. */
+  read_only: z.boolean().optional(),
 })
 export type EvalDetail = z.infer<typeof evalDetailSchema>
 

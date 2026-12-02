@@ -1,8 +1,7 @@
 /**
  * One eval on the home page (PRD "Eval card"): the whole card is a link to its results. Title, what it covered, the
  * cost-first headline, then a row per model: tasks solved, total cost, and the change against the baseline. With an
- * `owner` it is someone else's eval in an admin's team view: their results, no link, since the eval itself (requests,
- * fixes, agent steps) stays theirs.
+ * `owner` it is someone else's eval in an admin's team view, which opens read-only.
  */
 import { Link } from '@tanstack/react-router'
 import { ArrowRight } from 'lucide-react'
@@ -66,12 +65,10 @@ export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; own
           </span>
           {/* The card is the link; this only looks like a button, so nothing interactive nests in it (the user
               2026-12-02: the corner chevron alone didn't read as a way in). */}
-          {owner ? null : (
-            <span aria-hidden className={buttonVariants({ size: 'sm' })}>
-              {copy.home.viewResults}
-              <ArrowRight />
-            </span>
-          )}
+          <span aria-hidden className={buttonVariants({ size: 'sm' })}>
+            {copy.home.viewResults}
+            <ArrowRight />
+          </span>
         </div>
       </div>
       <p className="mt-3.5 max-w-[72ch] text-base leading-snug font-medium">{line}</p>
@@ -126,7 +123,6 @@ export function EvalCard({ ev, role, owner }: { ev: EvalSummary; role: Role; own
     </>
   )
   const card = 'block rounded-xl border border-border bg-card px-5 py-4'
-  if (owner) return <div className={card}>{body}</div>
   return (
     <Link
       to="/evals/$evalId"

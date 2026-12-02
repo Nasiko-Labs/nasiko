@@ -92,6 +92,17 @@ pub async fn others_datasets(
         .collect())
 }
 
+/// A person's name as the team view shows it: their display name, else their username.
+pub async fn user_name(db: &PgPool, id: Uuid) -> Result<String> {
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(display_name, ''), username) FROM users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(name.unwrap_or_default())
+}
+
 pub struct NewDataset<'a> {
     pub user_id: Uuid,
     pub harness: &'a str,

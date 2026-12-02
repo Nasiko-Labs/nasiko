@@ -135,12 +135,13 @@ export function useTaskDetail(id: string, task: string | null, run: string) {
   })
 }
 
-/** The models to test on `evalId`, its sessions' model as the baseline. */
-export function useModels(evalId: string) {
+/** The models to test on `evalId`, its sessions' model as the baseline (off for someone else's eval). */
+export function useModels(evalId: string, enabled = true) {
   return useQuery({
     queryKey: evalsKeys.models(evalId),
     queryFn: ({ signal }) =>
       apiData(`/api/evals/models?eval=${enc(evalId)}`, { signal, schema: modelsSchema }),
+    enabled,
   })
 }
 

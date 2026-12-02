@@ -103,6 +103,11 @@ pub struct EvalDetail {
     pub by_team: Option<Value>,
     #[schema(value_type = Option<Object>)]
     pub connections: Option<Value>,
+    /// Whose eval it is, when an admin is looking at someone else's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// The viewer may read the eval but not change or run it: it is someone else's.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -421,6 +426,8 @@ pub fn eval(input: &EvalInput) -> EvalDetail {
         builders: input.builders.clone(),
         by_team: None,
         connections: None,
+        owner: None,
+        read_only: false,
     }
 }
 

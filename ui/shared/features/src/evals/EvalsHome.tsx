@@ -122,7 +122,7 @@ function Home({ ctx, evals }: { ctx: EvalsContext; evals: EvalSummary[] }) {
   )
 }
 
-/** An admin's view of everyone else's evals: results and owner only, each card without a link. */
+/** An admin's view of everyone else's evals, each card naming its owner and opening it read-only. */
 function TeamEvals({ ctx, evals }: { ctx: EvalsContext; evals: TeamEval[] }) {
   return (
     <section className="mt-6">

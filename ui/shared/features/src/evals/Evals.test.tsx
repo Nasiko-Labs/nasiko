@@ -102,6 +102,18 @@ describe('Evals (docs/superpowers/specs/2026-11-27-evals-redesign.md)', () => {
     expect(screen.queryByText(copy.home.none)).toBeNull()
   })
 
+  it('an admin opens someone else’s eval as they see it, and can’t run or change it', async () => {
+    configureMocks({ evalsVariants: ['evals-empty', 'evals-admin'] })
+    renderApp('/evals')
+    // The second team eval has a run, so it opens on its results.
+    const [, card] = await screen.findAllByRole('link', { name: /Open results for/ }, T)
+    expect(card).toHaveTextContent(copy.home.by('Arjun Mehta'))
+    await userEvent.click(card!)
+    expect(await screen.findByText(copy.readOnly.banner('Arjun Mehta'), {}, T)).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: copy.results.compare })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: copy.results.testAnother })).toBeNull()
+  })
+
   it('a team lead over the limit asks an admin instead of building', async () => {
     configureMocks({ variant: 'evals-lead' })
     renderApp('/evals/new')

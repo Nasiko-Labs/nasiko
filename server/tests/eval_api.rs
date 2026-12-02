@@ -844,12 +844,13 @@ async fn the_monitor_card_counts_the_last_30_days_not_the_calendar_month() {
 
 #[tokio::test]
 #[serial]
-async fn an_admin_sees_everyones_results_but_not_their_content() {
+async fn an_admin_reads_everyones_evals_but_changes_none() {
     let server = start(true).await;
     let db = &server.db;
     let dev = seed_user(db, "dev").await;
     let admin = seed_user(db, "boss").await;
-    let (eval, _) = ready_eval(db, dev, "verified").await;
+    let peer = seed_user(db, "peer").await;
+    let (eval, task) = ready_eval(db, dev, "verified").await;
     // The admin's own eval is in their own list, not the team's.
     ready_eval(db, admin, "verified").await;
     let as_admin = |method: reqwest::Method, path: &str| {
@@ -899,10 +900,68 @@ async fn an_admin_sees_everyones_results_but_not_their_content() {
         "a summary only: {body}"
     );
 
-    // The eval itself, with the requests and fixes it holds, stays its owner's.
-    let response = as_admin(reqwest::Method::GET, &format!("/api/evals/{eval}"))
+    // The admin opens the eval and its task as the owner sees them, marked read-only.
+    let path = format!("/api/evals/{eval}");
+    let task_path = format!("{path}/tasks/{task}");
+    let response = as_admin(reqwest::Method::GET, &path).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["data"]["read_only"], true, "{body}");
+    assert_eq!(body["data"]["owner"], "dev");
+    assert_eq!(body["data"]["tasks_list"].as_array().unwrap().len(), 1);
+    let response = as_admin(reqwest::Method::GET, &task_path)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status().as_u16(), 404);
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["data"]["id"], task.to_string(), "{body}");
+
+    // The owner's own view is not read-only and names no owner.
+    let (_, body) = call(&server, dev, reqwest::Method::GET, &path, None).await;
+    assert_eq!(body["data"]["read_only"], false, "{body}");
+    assert!(body["data"].get("owner").is_none());
+
+    // Anyone else who is not an admin still finds nothing.
+    let (status, body) = call(&server, peer, reqwest::Method::GET, &path, None).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (404, Some("eval_not_found"))
+    );
+    let (status, _) = call(&server, peer, reqwest::Method::GET, &task_path, None).await;
+    assert_eq!(status, 404);
+
+    // Every write stays the owner's.
+    let writes = [
+        (
+            reqwest::Method::PATCH,
+            path.clone(),
+            json!({ "name": "mine now" }),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{path}/runs"),
+            json!({ "task_ids": [task], "models": ["anything"], "attempts": 1 }),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{task_path}/retry"),
+            json!({}),
+        ),
+        (reqwest::Method::DELETE, path.clone(), json!({})),
+    ];
+    for (method, path, body) in writes {
+        let response = as_admin(method.clone(), &path)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 404, "{method} {path}");
+    }
+    let name: String = sqlx::query_scalar("SELECT name FROM eval_datasets WHERE id = $1")
+        .bind(eval)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(name, "app · Nov 30");
 }

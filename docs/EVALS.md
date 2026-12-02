@@ -100,7 +100,7 @@ optimistic.
 | `GET /api/evals/sessions?include=` | Your newest Claude Code sessions (and `include`'s first), each with a label (`ready`, `no_tests`, `no_code`, `no_commit`), a status (`not_tried`, `building`, `in_eval`, `cant_use`) and an estimated kind of work |
 | `GET /api/evals/eligibility?ids=` | Labels for those sessions; another harness's are `codex`, an agent's chat `agent` |
 | `POST /api/evals` `{session_ids, name?, email_me?, rewriter?, reviewers?, gate_runs?}` | `201 {id}`: building starts. `sample` is `400 sample_unsupported` |
-| `GET /api/evals/team` | Admins only (who may manage users; `403 forbidden` otherwise): everyone else's evals as results only, each summary (models, solved, cost, the original sessions' cost) with its `owner`. The context's `can_view_team` says whether to show it |
+| `GET /api/evals/team` | Admins only (who may manage users; `403 forbidden` otherwise): everyone else's evals, each summary (models, solved, cost, the original sessions' cost) with its `owner`. Each opens read-only through `GET /api/evals/{id}`. The context's `can_view_team` says whether to show it |
 | `GET /api/evals`, `GET/PATCH/DELETE /api/evals/{id}` | Your evals; one with its build rows (one per task, and per session that gave none), tasks, runs and funnel; rename or `email_me`; delete one that is not building or running |
 | `POST /api/evals/{id}/runs` `{task_ids, models, attempts?}` | `201`, the eval with the new run first, `running` (models by name; the baseline first) |
 | `POST /api/evals/{id}/runs/{run}/cancel` | No new attempt starts |
@@ -114,10 +114,12 @@ optimistic.
 | `GET /api/evals/usage?run=`, `POST /api/evals/price` | The router's totals per attempt; a price for token counts it never saw (`nasiko eval local` uses both) |
 
 Every object is its owner's: another user's id reads as `404` with a code (`eval_not_found`,
-`task_not_found`), an admin's included. What a task asked, its fix and the agents' steps come
-from the owner's sessions, so an admin sees only the results (`GET /api/evals/team`), as they
-see spend but not conversations elsewhere. Asking to be emailed when tasks are ready (`email_me`) is stored; this
-server sends no mail.
+`task_not_found`). An admin (who may manage users) is the exception for reading: they open
+anyone's eval and its tasks (`GET /api/evals/{id}`, `GET /api/evals/{id}/tasks/{task}`) as its
+owner sees them, with what each task asked, its fix and the agents' steps; the eval then carries
+`owner` and `read_only: true`, and the server logs who read whose eval. Every write (rename,
+run, retry, review, cancel, delete) stays the owner's and reads as `404` to anyone else. Asking
+to be emailed when tasks are ready (`email_me`) is stored; this server sends no mail.
 
 ## What runs where
 

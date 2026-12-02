@@ -4,7 +4,7 @@
  * into the ready phase. When the build finishes the page says so with a toast.
  */
 import { Link, useNavigate } from '@tanstack/react-router'
-import { ChevronDown, ChevronLeft, Clock, Pencil, XCircle } from 'lucide-react'
+import { ChevronDown, ChevronLeft, Clock, Eye, Pencil, XCircle } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
@@ -36,7 +36,7 @@ import {
 } from './parts'
 import { Results } from './Results'
 import type { EvalSearch } from './search'
-import type { BuildRow, CantReason, EvalDetail, EvalTask } from './types'
+import type { BuildRow, CantReason, EvalDetail, EvalTask, Role } from './types'
 
 export function EvalPage({
   id,
@@ -49,7 +49,8 @@ export function EvalPage({
 }) {
   const ev = useEval(id)
   const ctx = useEvalsContext()
-  const models = useModels(id)
+  // Models are the viewer's own configs: nothing to pick on someone else's eval.
+  const models = useModels(id, ev.isSuccess && !ev.data.read_only)
   // Until the person picks, the server's suggestions are the picks.
   const [picked, setPicks] = useState<ModelPicks | null>(null)
   const picks = picked ?? defaultPicks(models.data)
@@ -69,6 +70,17 @@ export function EvalPage({
       </Page>
     )
   const d = ev.data
+  if (d.read_only)
+    return (
+      <Page trail={[d.name]}>
+        <ReadOnly
+          ev={d}
+          role={ctx.data?.role ?? 'engineer'}
+          search={search}
+          setSearch={setSearch}
+        />
+      </Page>
+    )
   const email = ctx.data?.email ?? ''
   const scoped = d.kind === 'sample'
   const phase =
@@ -124,6 +136,110 @@ function useReadyToast(ev: EvalDetail | undefined) {
       })
     was.current = ev.status
   }, [ev, navigate])
+}
+
+// --- Someone else's eval -------------------------------------------------------------------------------------------
+
+/**
+ * An admin's view of someone else's eval: the same results and task drawer the owner sees, or, before any run, its
+ * tasks as they build. Nothing on it changes the eval: no rename, run, retry or model picks.
+ */
+function ReadOnly({
+  ev,
+  role,
+  search,
+  setSearch,
+}: {
+  ev: EvalDetail
+  role: Role
+  search: EvalSearch
+  setSearch: (s: Partial<EvalSearch>) => void
+}) {
+  const banner = (
+    <Callout icon={Eye} tone="info">
+      <b className="font-semibold">{copy.readOnly.banner(ev.owner ?? '')}</b>{' '}
+      {copy.readOnly.bannerRest}
+    </Callout>
+  )
+  if (ev.runs.length)
+    return (
+      <>
+        {banner}
+        <Results
+          ev={ev}
+          role={role}
+          justRan={false}
+          search={search}
+          setSearch={setSearch}
+          readOnly
+        />
+      </>
+    )
+  const usable = ev.tasks_list.filter((t) => t.usable)
+  const [s1, s2, s3] = copy.ready.funnel(ev.funnel.sessions, ev.funnel.became, ev.funnel.ready)
+  return (
+    <>
+      <h1 className="text-2xl font-semibold tracking-tight">{ev.name}</h1>
+      {banner}
+      <p className="flex flex-wrap items-center gap-2 text-[15px]">
+        <span>{s1}</span>
+        <span aria-hidden className="text-muted-foreground">
+          →
+        </span>
+        <span>{s2}</span>
+        <span aria-hidden className="text-muted-foreground">
+          →
+        </span>
+        <b className="font-semibold">{s3}</b>
+      </p>
+      <Panel title={copy.build.tasks} hint={copy.readOnly.noRuns}>
+        {ev.status === 'building' ? (
+          <ul aria-live="polite">
+            {ev.build_rows.map((r) => (
+              <BuildRowItem key={r.task_id ?? r.session_id} r={r} />
+            ))}
+          </ul>
+        ) : (
+          <>
+            <SectionLabel>{copy.ready.readyToRun}</SectionLabel>
+            {usable.length ? (
+              <ul>
+                {usable.map((t) => (
+                  <TaskSummary key={t.id} t={t} />
+                ))}
+              </ul>
+            ) : (
+              <p className="px-4 pb-3 text-sm text-muted-foreground">{copy.ready.noReady}</p>
+            )}
+            {ev.build_rows.some((r) => r.state === 'cant_use') ? (
+              <ul className="border-t border-border">
+                {ev.build_rows
+                  .filter((r) => r.state === 'cant_use')
+                  .map((r) => (
+                    <BuildRowItem key={r.task_id ?? r.session_id} r={r} />
+                  ))}
+              </ul>
+            ) : null}
+          </>
+        )}
+      </Panel>
+    </>
+  )
+}
+
+/** A ready task as text: what it asks, how hard, its tests. */
+function TaskSummary({ t }: { t: EvalTask }) {
+  return (
+    <li className="border-b border-border px-4 pt-3 pb-3.5 last:border-b-0">
+      <div className="text-sm font-medium">{t.title}</div>
+      <div className="mt-2 text-xs text-muted-foreground">{copy.ready.requestLabel}</div>
+      <p className="mt-0.5 line-clamp-2 text-sm">{t.request}</p>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        {t.difficulty ? <Chip>{copy.difficulty[t.difficulty]}</Chip> : null}
+        <Chip>{copy.ready.tests(t.new_tests, t.keep_tests)}</Chip>
+      </div>
+    </li>
+  )
 }
 
 function stepsFor(scoped: boolean, sessions: number, second: string) {

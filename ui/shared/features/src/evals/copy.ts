@@ -43,7 +43,7 @@ export const copy = {
     by: (owner: string) => `by ${owner}`,
     teamEvals: 'Team evals',
     teamHint:
-      'Results of the evals other people ran. What each task asked, its fix and the agents’ steps come from their sessions, so only they can open them.',
+      'The evals other people ran. Open one to see it as they do; only they can change or run it.',
     against: (n: number, baseline: string) => `${s(n, 'model')} against ${baseline}`,
     vsOriginal: 'compared with the original session',
     baselineChip: 'Baseline',
@@ -70,6 +70,12 @@ export const copy = {
     readyToRun: (n: number) => `${s(n, 'task')} ready to run. Pick models and run them.`,
     today: 'Today',
     projected: (v: string) => ` Projected saving if teams move matching work: about ${v} a month.`,
+  },
+
+  readOnly: {
+    banner: (owner: string) => `${owner}’s eval.`,
+    bannerRest: 'You see it as they do; only they can rename it, run it or retry its tasks.',
+    noRuns: 'No models have been run on these tasks yet.',
   },
 
   coverage: {

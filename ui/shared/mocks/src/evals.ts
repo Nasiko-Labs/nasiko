@@ -931,6 +931,17 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
     return all().filter((e) => e.roles.includes(role))
   }
   const find = (id: string) => visible().find((e) => e.id === id)
+  // The team's evals for an admin: two seed evals under other people's names and ids of their own, opened read-only.
+  // The seed, not `all()`: an admin with no evals of their own (`evals-empty`) still sees the team's.
+  const team = (now: number) =>
+    seed(now)
+      .slice(0, 2)
+      .map((e, i) => ({
+        ev: { ...e, id: `team-${e.id}` },
+        owner: ['Priya Shah', 'Arjun Mehta'][i],
+      }))
+  const teamEval = (id: string) =>
+    roleOf(ctx) === 'admin' ? team(ctx.now()).find((t) => t.ev.id === id) : undefined
 
   return [
     http.get('/api/evals/context', () => gate() ?? data(context(ctx, ctx.now()))),
@@ -942,7 +953,7 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       return data({ evals: visible().map((e) => summary(e, now)) })
     }),
 
-    // Everyone else's evals as results only, for admins.
+    // Everyone else's evals, for admins.
     http.get('/api/evals/team', () => {
       const stop = gate()
       if (stop) return stop
@@ -952,13 +963,7 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
           { status: 403 },
         )
       const now = ctx.now()
-      const owners = ['Priya Shah', 'Arjun Mehta']
-      return data({
-        // The seed, not `all()`: an admin with no evals of their own (`evals-empty`) still sees the team's.
-        evals: seed(now)
-          .slice(0, 2)
-          .map((e, i) => ({ ...summary(e, now), owner: owners[i] })),
-      })
+      return data({ evals: team(now).map((t) => ({ ...summary(t.ev, now), owner: t.owner })) })
     }),
 
     http.get('/api/evals/sessions', ({ request }) => {
@@ -1131,7 +1136,11 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       const stop = gate()
       if (stop) return stop
       const ev = find(String(params.id))
-      return ev ? data(detail(ev, ctx.now())) : notFound('no such eval', 'eval_not_found')
+      if (ev) return data(detail(ev, ctx.now()))
+      const t = teamEval(String(params.id))
+      return t
+        ? data({ ...detail(t.ev, ctx.now()), owner: t.owner, read_only: true })
+        : notFound('no such eval', 'eval_not_found')
     }),
 
     http.patch('/api/evals/:id', async ({ params, request }) => {
@@ -1198,7 +1207,7 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
     http.get('/api/evals/:id/tasks/:task', ({ params, request }) => {
       const stop = gate()
       if (stop) return stop
-      const ev = find(String(params.id))
+      const ev = find(String(params.id)) ?? teamEval(String(params.id))?.ev
       if (!ev) return notFound('no such eval', 'eval_not_found')
       const runId = new URL(request.url).searchParams.get('run')
       const run = ev.runs.find((r) => r.id === runId) ?? ev.runs[0]

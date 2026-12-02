@@ -1,6 +1,8 @@
 //! The `/api/evals/*` handlers for the Evals section and `nasiko eval`. An eval is a dataset (the
 //! tasks built from the sessions a person picked) and its runs (the tasks replayed on models).
-//! Every object is the caller's own; another user's id reads as `404` with a code.
+//! Every object is the caller's own; another user's id reads as `404` with a code. An admin (who
+//! may manage users) also reads everyone's evals and their tasks, read-only: every write stays the
+//! owner's.
 //!
 //! Building an eval and running it take minutes to hours: creating one answers at once and the
 //! page polls `GET /api/evals/{id}` while it builds or runs.
@@ -103,6 +105,35 @@ async fn users_eval(state: &AppState, user_id: Uuid, id: Uuid) -> ApiResult<Data
         .await
         .map_err(internal)?
         .ok_or_else(no_eval)
+}
+
+/// An eval the caller may read: their own, or anyone's for whoever may see the team's evals. The
+/// owner's name comes with someone else's. Only reads resolve through here; every write goes
+/// through [`users_eval`], so it stays the owner's.
+async fn viewed_eval(
+    state: &AppState,
+    claims: &Claims,
+    user_id: Uuid,
+    id: Uuid,
+) -> ApiResult<(Dataset, Option<String>)> {
+    if let Some(d) = store::users_dataset(&state.db, id, user_id)
+        .await
+        .map_err(internal)?
+    {
+        return Ok((d, None));
+    }
+    if !can_view_team(state, claims).await {
+        return Err(no_eval());
+    }
+    let d = store::dataset(&state.db, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_eval)?;
+    let owner = store::user_name(&state.db, d.user_id)
+        .await
+        .map_err(internal)?;
+    tracing::info!(viewer = %user_id, owner = %d.user_id, eval = %id, "evals: an admin read another person's eval");
+    Ok((d, Some(owner)))
 }
 
 // ── Context, sessions, eligibility ───────────────────────────────────────────
@@ -457,12 +488,11 @@ pub(super) async fn can_view_team(state: &AppState, claims: &Claims) -> bool {
     state.auth.can_manage_users(&identity).await
 }
 
-/// Results only: each of everyone else's evals as its summary (models, solved, cost, the original
-/// sessions' cost) and its owner; the caller's own are in `GET /api/evals`. Requests, fixes, diffs
-/// and steps come from the owner's sessions and stay theirs: the eval itself still answers its
-/// owner alone.
+/// Everyone else's evals, each as its summary (models, solved, cost, the original sessions' cost)
+/// and its owner; the caller's own are in `GET /api/evals`. Each opens read-only through
+/// `GET /api/evals/{id}` and its tasks, as its owner sees it.
 #[utoipa::path(get, path = "/api/evals/team", tag = "evals",
-    responses((status = 200, description = "`{evals}`: everyone else's evals as results only, each summary with its `owner`, newest first", body = [EvalSummary]),
+    responses((status = 200, description = "`{evals}`: everyone else's evals, each summary with its `owner`, newest first", body = [EvalSummary]),
               (status = 403, description = "`forbidden`: not an admin")))]
 pub async fn list_team_evals(State(state): State<AppState>, claims: Claims) -> Response {
     respond(
@@ -494,7 +524,7 @@ pub async fn list_team_evals(State(state): State<AppState>, claims: Claims) -> R
 
 #[utoipa::path(get, path = "/api/evals/{id}", tag = "evals",
     params(("id" = Uuid, Path, description = "Eval id")),
-    responses((status = 200, description = "The eval: its build, tasks and runs", body = EvalDetail),
+    responses((status = 200, description = "The eval: its build, tasks and runs; an admin's view of someone else's carries `owner` and `read_only`", body = EvalDetail),
               (status = 404, description = "`eval_not_found`")))]
 pub async fn get_eval(
     State(state): State<AppState>,
@@ -504,8 +534,11 @@ pub async fn get_eval(
     respond(
         async {
             let user_id = user(&claims)?;
-            let d = users_eval(&state, user_id, id).await?;
-            Ok(data(detail(&state, user_id, &d).await?))
+            let (d, owner) = viewed_eval(&state, &claims, user_id, id).await?;
+            let mut detail = detail(&state, d.user_id, &d).await?;
+            detail.read_only = owner.is_some();
+            detail.owner = owner;
+            Ok(data(detail))
         }
         .await,
     )
@@ -772,6 +805,11 @@ pub async fn cancel_run(
 
 async fn eval_task(state: &AppState, user_id: Uuid, id: Uuid, task: &str) -> ApiResult<TaskRow> {
     users_eval(state, user_id, id).await?;
+    dataset_task(state, id, task).await
+}
+
+/// One task of eval `id`, whoever owns it: callers check who may see the eval first.
+async fn dataset_task(state: &AppState, id: Uuid, task: &str) -> ApiResult<TaskRow> {
     let task_id: Uuid = task.parse().map_err(|_| no_task())?;
     store::task(&state.db, task_id)
         .await
@@ -864,8 +902,10 @@ pub async fn get_task(
 ) -> Response {
     respond(
         async {
-            let user_id = user(&claims)?;
-            let row = eval_task(&state, user_id, id, &task).await?;
+            let (dataset, _) = viewed_eval(&state, &claims, user(&claims)?, id).await?;
+            let row = dataset_task(&state, id, &task).await?;
+            // The owner's runs and session title: an admin reads someone else's eval as they see it.
+            let user_id = dataset.user_id;
             let runs = store::users_runs(&state.db, user_id, Some(id), MAX_RUNS)
                 .await
                 .map_err(internal)?;

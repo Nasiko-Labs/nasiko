@@ -80,12 +80,15 @@ export function Results({
   justRan,
   search,
   setSearch,
+  readOnly = false,
 }: {
   ev: EvalDetail
   role: Role
   justRan: boolean
   search: EvalSearch
   setSearch: (s: Partial<EvalSearch>) => void
+  /** Someone else's eval: no new run, and no routing banner (that one is the viewer's own). */
+  readOnly?: boolean
 }) {
   const run = ev.runs.find((r) => r.id === search.run) ?? ev.runs[0]
   const [focusName, setFocusName] = useState<string | null>(null)
@@ -248,7 +251,7 @@ export function Results({
 
       {sample && ev.connections ? (
         <WhoRoutes c={ev.connections} lead={role === 'team_lead'} />
-      ) : (
+      ) : readOnly ? null : (
         <RoutingBanner models={run.models} />
       )}
 
@@ -269,10 +272,12 @@ export function Results({
           <Share2 aria-hidden />
           {copy.results.share}
         </Button>
-        <Button onClick={() => setSearch({ step: 'models', run: undefined })}>
-          <Plus aria-hidden />
-          {copy.results.testAnother}
-        </Button>
+        {readOnly ? null : (
+          <Button onClick={() => setSearch({ step: 'models', run: undefined })}>
+            <Plus aria-hidden />
+            {copy.results.testAnother}
+          </Button>
+        )}
       </ActionBar>
 
       <TaskDrawer
