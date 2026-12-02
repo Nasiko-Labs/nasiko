@@ -1,0 +1,77 @@
+# cargo-deny policy for the `nasiko` CLI: the dependency gate CI runs on every change to the CLI's
+# dependency tree, and the source of the "known vulnerabilities" list on the CLI security page.
+#
+#   cargo deny --manifest-path oss/cli/Cargo.toml check --config oss/cli/deny.toml
+#
+# It reads oss/Cargo.lock, the public workspace's lockfile, which is what the released CLI is built from.
+
+[graph]
+# The platforms the CLI is released for; a crate only another platform pulls in is not shipped.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-gnu",
+]
+# Test-only crates never reach the binary.
+exclude-dev = true
+
+[advisories]
+# Every vulnerability, unsound or yanked crate fails the gate unless it is listed below. "Unmaintained"
+# fails only for the CLI's direct dependencies: for a transitive one the fix belongs to its parent.
+# Each entry says why the CLI is not exposed (or why there is no fix yet), who reviewed it, and when to
+# look again. An entry whose advisory no longer matches is reported, so a fixed one gets removed.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # SQLite before 3.54.0 can return stale page-cache memory when it opens a database together with a
+    # crafted `-wal` file. The CLI opens only Codex's and Cursor's own local history databases, under the
+    # user's home directory, written by the user's own tools; an attacker who can write those files can
+    # already read the user's data. The fix (libsqlite3-sys 0.39, rusqlite 0.41) cannot land on its own:
+    # sqlx 0.8.0 elsewhere in the workspace pins libsqlite3-sys 0.28, and only one crate may link sqlite3.
+    # Reviewed 2026-11-30 (NAS-1834); revisit when sqlx is upgraded, or by 2027-02-28.
+    { id = "RUSTSEC-2026-0459", reason = "local-only, needs a crafted -wal beside the user's own coding-agent databases; blocked on the workspace sqlx upgrade" },
+    # chrono is marked unmaintained, with no replacement named and no vulnerability. It also reaches the
+    # CLI through a2a-lf, which we do not control. Reviewed 2026-11-30 (NAS-1834); revisit by 2027-02-28.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability, also pulled in by a2a-lf" },
+]
+
+[licenses]
+# Permissive licenses only, plus MPL-2.0 (file-level copyleft: it covers changes to the MPL files
+# themselves, never the rest of the binary).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# The workspace's own crates are not published to crates.io.
+ignore = true
+
+[bans]
+# Duplicate versions are reported, not failed: they cost size, not safety.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# a2a-lf, pinned by commit in the workspace manifest.
+allow-git = ["https://github.com/a2aproject/a2a-rs"]

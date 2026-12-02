@@ -134,6 +134,46 @@ pub fn active_url() -> Result<String> {
     Ok(entry.url)
 }
 
+/// Whether `endpoint` is on the active control plane, the only place its token may go: the same
+/// scheme, host and port, at or under its path. A text-prefix test is not enough:
+/// `https://cp.example.com.evil.tld/` and `https://cp.example.com@evil.tld/` both begin with
+/// `https://cp.example.com`.
+pub fn is_active_server(endpoint: &str) -> bool {
+    active_url()
+        .ok()
+        .is_some_and(|base| same_server(endpoint, &base))
+}
+
+fn same_server(endpoint: &str, base: &str) -> bool {
+    use ureq::http::Uri;
+    // Scheme, host and port; none for a URL with credentials in it (`user@host`), whose real host
+    // is easy to misread.
+    fn origin(uri: &Uri) -> Option<(String, String, u16)> {
+        let authority = uri.authority()?;
+        if authority.as_str().contains('@') {
+            return None;
+        }
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let port = match (uri.port_u16(), scheme.as_str()) {
+            (Some(port), _) => port,
+            (None, "https") => 443,
+            (None, "http") => 80,
+            _ => return None,
+        };
+        Some((scheme, authority.host().to_ascii_lowercase(), port))
+    }
+    let (Ok(endpoint), Ok(base)) = (endpoint.parse::<Uri>(), base.parse::<Uri>()) else {
+        return false;
+    };
+    match (origin(&endpoint), origin(&base)) {
+        (Some(e), Some(b)) if e == b => {}
+        _ => return false,
+    }
+    let base_path = base.path().trim_end_matches('/');
+    let path = endpoint.path();
+    base_path.is_empty() || path == base_path || path.starts_with(&format!("{base_path}/"))
+}
+
 /// Get the active cluster's token (if logged in).
 pub fn active_token() -> Result<Option<String>> {
     let (_, entry) = active_cluster()?;
@@ -328,6 +368,42 @@ pub fn clear_registry_url() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_goes_only_to_the_active_server() {
+        let base = "https://free.app.nasiko.com";
+        for same in [
+            "https://free.app.nasiko.com",
+            "https://free.app.nasiko.com/",
+            "https://free.app.nasiko.com/api/orchestrator/a2a",
+            "https://FREE.app.nasiko.com:443/api/orchestrator/a2a",
+        ] {
+            assert!(same_server(same, base), "{same}");
+        }
+        for other in [
+            "https://free.app.nasiko.com.evil.tld/api/orchestrator/a2a",
+            "https://free.app.nasiko.com@evil.tld/api/orchestrator/a2a",
+            "https://user@free.app.nasiko.com/api/orchestrator/a2a",
+            "http://free.app.nasiko.com/api/orchestrator/a2a",
+            "https://free.app.nasiko.com:8443/api/orchestrator/a2a",
+            "https://evil.tld/https://free.app.nasiko.com",
+            "not a url",
+        ] {
+            assert!(!same_server(other, base), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_server_under_a_path_keeps_its_token_under_that_path() {
+        let base = "http://127.0.0.1:8080/nasiko/";
+        assert!(same_server("http://127.0.0.1:8080/nasiko", base));
+        assert!(same_server("http://127.0.0.1:8080/nasiko/api/x", base));
+        assert!(!same_server(
+            "http://127.0.0.1:8080/nasiko-other/api/x",
+            base
+        ));
+        assert!(!same_server("http://127.0.0.1:8080/api/x", base));
+    }
 
     #[test]
     fn a_derived_name_never_replaces_another_control_plane() {

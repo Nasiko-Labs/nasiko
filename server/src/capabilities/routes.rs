@@ -217,7 +217,7 @@ fn extract_text_from_zip(data: &[u8]) -> Result<String, zip::result::ZipError> {
             continue;
         }
 
-        let name = file.name().to_string();
+        let name = file.name()?.into_owned();
         let file_name = name.rsplit('/').next().unwrap_or(&name);
 
         if !is_agent_source_file(file_name) {

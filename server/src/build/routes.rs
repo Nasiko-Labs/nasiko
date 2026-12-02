@@ -1014,7 +1014,9 @@ fn extract_source_text(data: &[u8]) -> Option<String> {
         if file.is_dir() || file.size() > 50_000 {
             continue;
         }
-        let name = file.name().to_string();
+        let Ok(name) = file.name().map(|n| n.into_owned()) else {
+            continue;
+        };
         let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
         if !code_extensions.contains(&ext.as_str()) && !name.to_lowercase().contains("dockerfile") {
             continue;

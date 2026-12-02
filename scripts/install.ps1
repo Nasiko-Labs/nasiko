@@ -4,13 +4,15 @@
 # Usage (PowerShell):
 #   irm https://registry.nasiko.com/r/nasiko/install-ps1 | iex
 #
+# What the CLI installs, changes and sends: https://registry.nasiko.com/security/cli
+#
 # Environment overrides (see docs/CLI_INSTALL.md):
 #   NASIKO_VERSION      version tag to install (default: latest)
 #   NASIKO_INSTALL_DIR  install destination (default: %LOCALAPPDATA%\Programs\nasiko)
 #   NASIKO_REGISTRY     registry host (default: registry.nasiko.com)
 #
 # Like install.sh: no administrator rights, anonymous pulls, the binary verified against its
-# content-addressed digest. Unlike install.sh it adds the install folder to the *user* PATH, the
+# content-addressed digest and its signature (Nasiko Inc, step 4b). Unlike install.sh it adds the install folder to the *user* PATH, the
 # Windows convention for per-user tools (rustup and scoop do the same); nothing machine-wide changes.
 
 $ErrorActionPreference = 'Stop'
@@ -51,19 +53,34 @@ $Layer = $Manifest.layers[0].digest
 if (-not $Layer) { Fail "manifest $Child has no layers" }
 
 # --- 4. download and verify against the content-addressed digest ---------------
-$Tmp = New-TemporaryFile
+# Into a folder of its own, under its real name: Authenticode is read from a file Windows sees as an .exe.
+$TmpDir = Join-Path ([IO.Path]::GetTempPath()) ("nasiko-install-" + [Guid]::NewGuid())
+New-Item -ItemType Directory -Path $TmpDir | Out-Null
+$Tmp = Join-Path $TmpDir 'nasiko.exe'
 try {
     Write-Host "→ downloading $Layer"
     Invoke-WebRequest -Uri "$Api/blobs/$Layer" -OutFile $Tmp -UseBasicParsing
     $Got = 'sha256:' + (Get-FileHash -Algorithm SHA256 $Tmp).Hash.ToLower()
     if ($Got -ne $Layer) { Fail "digest mismatch: expected $Layer, got $Got" }
 
+    # --- 4b. signed by Nasiko Inc ---------------------------------------------------
+    # The digest proves the file is the one the registry lists; the signature proves who built it:
+    # a valid Authenticode signature (a chain Windows trusts, intact, timestamped) whose signer is
+    # Nasiko Inc. The certificate itself renews every few days (Azure Artifact Signing), so the
+    # signer's name is what is checked, not a thumbprint. There is no switch to skip it.
+    $Sig = Get-AuthenticodeSignature -FilePath $Tmp
+    if ($Sig.Status -ne 'Valid') { Fail "signature check failed: $($Sig.Status) ($($Sig.StatusMessage))" }
+    if ($Sig.SignerCertificate.Subject -notmatch '(^|,\s*)CN="?Nasiko Inc"?(,|$)') {
+        Fail "signature check failed: signed by '$($Sig.SignerCertificate.Subject)', not Nasiko Inc"
+    }
+    Write-Host "→ signed by Nasiko Inc"
+
     # --- 5. install (per-user, no administrator) --------------------------------
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $Exe = Join-Path $Dir 'nasiko.exe'
     Move-Item -Force $Tmp $Exe
 } finally {
-    if (Test-Path $Tmp) { Remove-Item -Force $Tmp }
+    if (Test-Path $TmpDir) { Remove-Item -Recurse -Force $TmpDir }
 }
 
 # --- 6. user PATH, verify, hand off ---------------------------------------------

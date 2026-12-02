@@ -2,6 +2,7 @@
 name = "nasiko-types"
 edition.workspace = true
 version.workspace = true
+publish = false
 
 [dependencies]
 # Pinned by commit, not left floating — see the matching a2a entry in the root Cargo.toml for why.

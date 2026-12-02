@@ -17,6 +17,7 @@ use super::super::catalog::{self, AgentSpec, Support};
 use super::super::launcher;
 use super::super::model::{LlmCall, SessionSnapshot, ToolCall, Turn, subagent_parent};
 use super::super::state;
+use super::spool;
 
 pub const INSTALL_VERSION: u32 = 2;
 pub const SPEC: AgentSpec = AgentSpec {
@@ -130,7 +131,26 @@ pub fn installed_version() -> Option<u32> {
 }
 
 pub fn snapshot(raw: &str) -> Result<SessionSnapshot> {
-    snapshot_in(raw, &state::integrations_dir().join("events").join(SPEC.id))
+    snapshot_in(raw, &spool_dir())
+}
+
+fn spool_dir() -> PathBuf {
+    state::integrations_dir().join("events").join(SPEC.id)
+}
+
+/// Drops the spooled turn `raw` completed; it has been captured (`spool`).
+pub fn release_hook_turn(raw: &str) {
+    release_in(raw, &spool_dir());
+}
+
+fn release_in(raw: &str, spool_dir: &Path) {
+    if let Ok(payload) = serde_json::from_str::<HookPayload>(raw) {
+        spool::release(&spool_path(
+            spool_dir,
+            &payload.session_id,
+            &payload.turn_id,
+        ));
+    }
 }
 
 fn hooks_path(config: &Path) -> PathBuf {
@@ -292,6 +312,7 @@ fn snapshot_in(raw: &str, spool_dir: &Path) -> Result<SessionSnapshot> {
     // Keep complete turns available for retries. The shared delivery
     // watermarks, not this event spool, decide whether export is pending.
     atomic_write(&path, serde_json::to_vec(&pending)?.as_slice())?;
+    spool::sweep(spool_dir, std::time::SystemTime::now());
 
     // Only a completed turn is sent, so only then is it worth reading the rollout's meta: whether the
     // thread is a subagent's, and which provider served it.
@@ -944,6 +965,31 @@ pub(super) mod tests {
 
         // The model name alone says OpenAI; Bedrock prices it differently.
         assert_eq!(stopped.turns[0].calls[0].provider, "aws-bedrock");
+    }
+
+    #[test]
+    fn a_released_turn_leaves_no_text_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = |name: &str, extra: Value| {
+            let mut raw = json!({"session_id": "s", "turn_id": "t", "hook_event_name": name,
+                                 "model": "gpt-5-codex"});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            raw.to_string()
+        };
+        snapshot_in(
+            &event("UserPromptSubmit", json!({"prompt": "private notes"})),
+            dir.path(),
+        )
+        .unwrap();
+        let stop = event("Stop", json!({"last_assistant_message": "done"}));
+        assert_eq!(snapshot_in(&stop, dir.path()).unwrap().turns.len(), 1);
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_some());
+
+        release_in(&stop, dir.path());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

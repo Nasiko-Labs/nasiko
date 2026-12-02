@@ -5,6 +5,8 @@
 # Usage:
 #   curl -fsSL https://registry.nasiko.com/r/nasiko/install | bash
 #
+# What the CLI installs, changes and sends: https://registry.nasiko.com/security/cli
+#
 # Environment overrides (see docs/CLI_INSTALL.md):
 #   NASIKO_VERSION      version tag to install (default: latest)
 #   NASIKO_INSTALL_DIR  install destination (default: ~/.local/bin)
@@ -14,6 +16,8 @@
 #   - Never invokes sudo; writes only to mktemp and the user-owned install dir.
 #   - Never edits shell rc files; prints the PATH line instead.
 #   - Anonymous pulls only: the nasiko/nasiko repository is public-read.
+#   - On macOS the download must be signed by Nasiko Inc and notarized (step 4b); there is no switch
+#     to skip it. Releases before the first signed one fail it: install a signed release instead.
 set -euo pipefail
 
 REGISTRY="${NASIKO_REGISTRY:-registry.nasiko.com}"
@@ -94,6 +98,19 @@ echo "→ downloading ${layer}"
 curl -fsSL -o "$tmp" "${API}/blobs/${layer}" || fail "blob download failed"
 got="sha256:$(sha256_of "$tmp")"
 [ "$got" = "$layer" ] || fail "digest mismatch: expected ${layer}, got ${got}"
+
+# --- 4b. macOS: signed by Nasiko Inc and notarized by Apple ----------------------
+# The digest proves the file is the one the registry lists; the signature proves who built it.
+# curl sets no quarantine flag, so Gatekeeper never looks at this file: the check is ours to make.
+# The requirement: a Developer ID Application certificate that Apple issued to team UV259L8J7K
+# (Nasiko Inc), and Apple's notarization ticket (looked up online; a bare binary carries none).
+if [ "$os" = darwin ]; then
+  command -v codesign >/dev/null || fail "codesign (part of macOS) is required to check the download"
+  requirement='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "UV259L8J7K" and notarized'
+  codesign --verify --strict -R "=${requirement}" "$tmp" 2>/dev/null ||
+    fail "signature check failed: this build is not signed by Nasiko Inc (UV259L8J7K) and notarized by Apple"
+  echo "→ signed by Nasiko Inc (UV259L8J7K), notarized by Apple"
+fi
 
 # --- 5. install (user-owned prefix, never sudo) ---------------------------------
 dir="${NASIKO_INSTALL_DIR:-${HOME}/.local/bin}"

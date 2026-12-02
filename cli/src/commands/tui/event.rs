@@ -122,11 +122,10 @@ fn do_stream_request(
     let http =
         ureq::Agent::new_with_config(ureq::config::Config::builder().timeout_global(None).build());
 
-    let token = config::active_token().ok().flatten().filter(|_| {
-        config::active_url()
-            .ok()
-            .is_some_and(|u| endpoint.starts_with(&u))
-    });
+    let token = config::active_token()
+        .ok()
+        .flatten()
+        .filter(|_| config::is_active_server(endpoint));
 
     let span_id = &trace_id[..16];
     let traceparent = format!("00-{trace_id}-{span_id}-01");

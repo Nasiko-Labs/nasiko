@@ -152,9 +152,7 @@ pub fn create_local_session(endpoint: &str) -> LocalSession {
 // ─── CP API calls ───────────────────────────────────────────────────────────
 
 fn is_cp_endpoint(endpoint: &str) -> bool {
-    config::active_url()
-        .ok()
-        .is_some_and(|u| endpoint.starts_with(&u))
+    config::is_active_server(endpoint)
 }
 
 pub fn cp_credentials(endpoint: &str) -> Option<(String, String)> {
