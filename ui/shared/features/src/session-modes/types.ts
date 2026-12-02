@@ -1,7 +1,7 @@
 /**
  * Wire types for a harness session's mode: `GET /api/sessions/{id}/modes` and `PUT /api/sessions/{id}/mode`
  * (`oss/server/src/sessions/routes.rs`, `oss/server/src/sessions/modes.rs`; oss/docs/HARNESS_SESSIONS.md "Session modes").
- * Loose objects: the enterprise edition may add fields, never remove or reshape them (API_CONVENTIONS §5).
+ * Loose objects: another edition may add fields, never remove or reshape them (API_CONVENTIONS §5).
  */
 import { z } from 'zod'
 
