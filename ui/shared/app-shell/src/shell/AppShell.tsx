@@ -19,8 +19,11 @@ import { useAssessmentBanner } from './assessmentBanner'
 import { SidebarPanelContext } from '@nasiko/app-core/shell/panelSlot'
 import { readSidebarCookie } from '@nasiko/app-core/shell/sidebarState'
 
-/** Chat, Settings and Account own their scrolling (their section column stays put): the page fills the viewport (plan §7.1, EN20). */
-const FULL_HEIGHT = /^\/(chat|settings|account)(\/|$)/
+/**
+ * Chat, a coding session's workspace (`/code/<id>`), Settings and Account own their scrolling (their section column
+ * stays put): the page fills the viewport (plan §7.1, EN20).
+ */
+const FULL_HEIGHT = /^\/(chat|settings|account)(\/|$)|^\/code\/[^/]/
 /** Pages without the top bar from `md` up (phones keep it for the menu button). */
 const BARE = /^\/(chat\/?)?$/
 

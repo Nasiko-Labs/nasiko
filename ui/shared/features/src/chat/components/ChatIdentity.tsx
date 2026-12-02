@@ -3,7 +3,7 @@
  * the composer target. The agent status dot shows in the header, picker and target list, never on the
  * 20 px rail icon (DS2).
  */
-import { BotOff, Route, SquareTerminal } from 'lucide-react'
+import { BotOff, CodeXml, Route, SquareTerminal } from 'lucide-react'
 import { AgentLinkTo } from '@nasiko/features/agents/components/bits'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
@@ -65,6 +65,12 @@ export function IdentityIcon({
           <BotOff className={GLYPH[size]} />
         </span>
       )
+    case 'coding':
+      return (
+        <span aria-hidden className={cn(base, 'bg-muted text-foreground')}>
+          <CodeXml className={GLYPH[size]} />
+        </span>
+      )
   }
 }
 
@@ -87,7 +93,9 @@ export function StatusDot({ running }: { running: boolean }) {
 
 /**
  * The header chip (§5.5): agent = status dot + name linking to the agent; Orchestrator = its icon and
- * name; recorded = "Recorded". The §5.2 subline is the chip's description, read after its name (DS5).
+ * name; recorded = "Recorded"; a coding session = as an agent, named for its harness, without the dot: its harness
+ * agent is parked whenever no session runs, and the session's own state has a chip of its own. The §5.2 subline is the
+ * chip's description, read after its name (DS5).
  */
 export function IdentityChip({
   identity,
@@ -103,9 +111,12 @@ export function IdentityChip({
   const description = <span className="sr-only">, {identity.subline}</span>
   switch (identity.kind) {
     case 'agent':
+    case 'coding':
       return (
         <span className={chip} data-testid="identity-chip">
-          {identity.status ? <StatusDot running={identity.status === 'running'} /> : null}
+          {identity.status && identity.kind === 'agent' ? (
+            <StatusDot running={identity.status === 'running'} />
+          ) : null}
           {identity.agentId ? (
             <AgentLinkTo
               id={identity.agentId}

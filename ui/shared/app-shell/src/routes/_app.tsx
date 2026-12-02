@@ -4,6 +4,7 @@ import { useEffect, useSyncExternalStore } from 'react'
 import { productEvent } from '@nasiko/app-core/analytics'
 import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { AppShell } from '@nasiko/app-shell/shell/AppShell'
+import { useCodeNavHidden } from '@nasiko/features/code/nav'
 import { BuildToasts } from '@nasiko/features/deploy/components/BuildToasts'
 import { copy as deployCopy } from '@nasiko/features/deploy/copy'
 import { followedCount, subscribeFollower } from '@nasiko/features/deploy/follower'
@@ -69,6 +70,8 @@ function usePageViews() {
 function AppLayout() {
   const building = useSyncExternalStore(subscribeFollower, followedCount)
   const guideHidden = useGuideHiddenNav()
+  // Code, until the harness catalog lists a harness (coding sessions off or not set up hide it).
+  const codeHidden = useCodeNavHidden()
   // A layer's own hidden items (EE: Access control for members).
   const slots = useSlots()
   const { navHidden, shellEnd: ShellEnd, shellSplit } = slots
@@ -92,7 +95,7 @@ function AppLayout() {
             {ShellEnd ? <ShellEnd path={path} /> : null}
           </>
         }
-        hidden={[...guideHidden, ...layerHidden, ...budgetsHidden]}
+        hidden={[...guideHidden, ...codeHidden, ...layerHidden, ...budgetsHidden]}
         badges={
           building
             ? { '/agents': { count: building, label: deployCopy.toast.agentsBadge(building) } }

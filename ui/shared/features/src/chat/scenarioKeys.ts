@@ -45,6 +45,13 @@ export const CHAT_SCENARIO_KEYS = [
   'routed-reconnect-403',
   'create-slow',
   'direct-slow',
+  'coding-plain',
+  'coding-fails-midway',
+  'coding-session-limit',
+  'coding-start-failed',
+  'coding-busy',
+  'coding-sessions-off',
+  'coding-limit-refused',
 ] as const
 
 /**
@@ -61,4 +68,7 @@ export const CHAT_PAGE_VARIANT_KEYS = [
   'pending-fail',
   'pending-flaky',
   'transcribe-unconfigured',
+  'coding-off',
+  'coding-not-ready',
+  'coding-session',
 ] as const

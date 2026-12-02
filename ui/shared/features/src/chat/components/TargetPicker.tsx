@@ -1,8 +1,9 @@
 /**
  * Where a new chat sends (v1c §5.4): a combobox chip at the composer's bottom left, labelled "Send to".
  * The Orchestrator first, a divider, running agents by name, then stopped agents with a muted status
- * word (full-contrast names, still selectable, DS13). Harnesses never appear. Esc returns focus to the
- * chip; a choice returns it to the textarea (the page moves it).
+ * word (full-contrast names, still selectable, DS13), then the harnesses a coding session can be opened on (none
+ * while sessions are off or not set up): shortcuts into Code, where sessions start. Agents that are harnesses never
+ * appear. Esc returns focus to the chip; a choice returns it to the textarea (the page moves it).
  */
 import { ChevronDown, RotateCw, Route } from 'lucide-react'
 import { useRef, useState } from 'react'
@@ -22,15 +23,17 @@ import type { Agent } from '@nasiko/features/agents/types'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
 import { agentLabel, statusLabel } from '../format'
-import type { ChatIdentity } from '../identity'
+import type { ChatIdentity, HarnessName } from '../identity'
 import { pickerAgents } from '../target'
 import { IdentityIcon, StatusDot } from './ChatIdentity'
 
-export type TargetChoice = { kind: 'routed' } | { kind: 'agent'; agent: Agent }
+export type TargetChoice =
+  { kind: 'routed' } | { kind: 'agent'; agent: Agent } | { kind: 'coding'; harness: HarnessName }
 
 export function TargetPicker({
   current,
   agents,
+  harnesses = [],
   directory,
   open,
   onOpenChange,
@@ -38,6 +41,8 @@ export function TargetPicker({
 }: {
   current: ChatIdentity | null
   agents: readonly Agent[] | undefined
+  /** The harnesses to offer coding sessions on, each a shortcut into Code: empty hides the group. */
+  harnesses?: readonly HarnessName[]
   directory: { isPending: boolean; isError: boolean; retry(): void }
   open: boolean
   onOpenChange(open: boolean): void
@@ -165,6 +170,30 @@ export function TargetPicker({
                 ))}
               </CommandGroup>
             )}
+            {harnesses.length ? (
+              <>
+                <CommandSeparator />
+                <CommandGroup heading={copy.codingGroup}>
+                  {harnesses.map((h) => (
+                    <CommandItem
+                      key={h.id}
+                      value={`${h.name} ${h.id} ${copy.codingGroup}`}
+                      onSelect={() => choose({ kind: 'coding', harness: h })}
+                      className="pointer-coarse:min-h-11"
+                      title={h.name}
+                    >
+                      <IdentityIcon kind="coding" name={h.name} size={20} />
+                      <span className="flex min-w-0 flex-col">
+                        <span className="truncate">{h.name}</span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {copy.identityCodingSubline}
+                        </span>
+                      </span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              </>
+            ) : null}
           </CommandList>
         </Command>
       </PopoverContent>

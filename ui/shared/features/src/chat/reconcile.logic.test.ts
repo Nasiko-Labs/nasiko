@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { emptyTurn } from './a2aReducer'
 import {
   NO_RECHECKS,
+  reconcileCoding,
   reconcileDirect,
   reconcileRouted,
   routedMatches,
@@ -194,5 +195,89 @@ describe('reconcileDirect', () => {
       expect(reconcileDirect(input({ live: direct({ phase }) })).type).toBe('none')
       expect(reconcileDirect(input({ live: direct({ phase }), newReplies: 1 })).type).toBe('forget')
     }
+  })
+})
+
+describe('reconcileCoding', () => {
+  // A coding turn whose stream said "Done."; the server saves that text as its reply.
+  const coding = (over: Partial<LiveTurn> = {}) =>
+    live({
+      chatMode: 'direct',
+      coding: true,
+      state: { ...emptyTurn(), statusText: 'Done.' },
+      ...over,
+    })
+  const turnWith = (...replies: ChatMessage[]) => [{ key: 'u1', user, replies, requests: [] }]
+  const at = (dataUpdatedAt: number) => ({ dataUpdatedAt, errorUpdatedAt: 0, isError: false })
+
+  it('forgets a finished turn once history holds its reply, told by its text', () => {
+    const i = input({ live: coding(), turns: turnWith(reply({ content: ' Done.\n' })) })
+    expect(reconcileCoding(i, NO_RECHECKS).action).toEqual({ type: 'forget' })
+    // Not before history has caught up with the end, nor for any other kind of turn.
+    expect(reconcileCoding({ ...i, history: at(1_000) }, NO_RECHECKS).action.type).toBe('none')
+    expect(reconcileCoding({ ...i, endedAt: null }, NO_RECHECKS).action.type).toBe('none')
+    expect(
+      reconcileCoding({ ...i, live: coding({ phase: 'streaming' }) }, NO_RECHECKS).action.type,
+    ).toBe('none')
+    expect(
+      reconcileCoding({ ...i, live: live({ chatMode: 'direct' }) }, NO_RECHECKS).action.type,
+    ).toBe('none')
+  })
+
+  it('re-checks history with backoff while the server is still saving, once per update, then forgets', () => {
+    // An older reply under the same message (a Run again) is not this attempt's.
+    const turns = turnWith(reply({ content: 'Partial.' }))
+    let rechecks = NO_RECHECKS
+    const step = (dataUpdatedAt: number) => {
+      const out = reconcileCoding(
+        input({ live: coding(), turns, history: at(dataUpdatedAt) }),
+        rechecks,
+      )
+      rechecks = out.rechecks
+      return out.action
+    }
+    expect(step(2_000)).toEqual({ type: 'refetch', delayMs: tuning.CODING_RECHECK_MS })
+    expect(step(2_000)).toEqual({ type: 'none' })
+    expect(step(3_000)).toEqual({ type: 'refetch', delayMs: tuning.CODING_RECHECK_MS * 2 })
+    expect(step(4_000)).toEqual({ type: 'refetch', delayMs: tuning.CODING_RECHECK_MS * 4 })
+    expect(step(5_000)).toEqual({ type: 'forget' })
+    // A Run again of the same turn starts its own budget.
+    const rerun = reconcileCoding(
+      input({ live: coding({ attempt: 'rerun:1', startedAt: 200 }), turns, history: at(6_000) }),
+      rechecks,
+    )
+    expect(rerun.action).toEqual({ type: 'refetch', delayMs: tuning.CODING_RECHECK_MS })
+  })
+
+  it('keeps a failed turn, saved reply or not, so its notice stays', () => {
+    const failed = coding({ phase: 'error' })
+    expect(
+      reconcileCoding(
+        input({ live: failed, turns: turnWith(reply({ content: 'Done.' })) }),
+        NO_RECHECKS,
+      ).action,
+    ).toEqual({ type: 'none' })
+    expect(
+      reconcileCoding(
+        input({ live: coding({ phase: 'error', state: emptyTurn() }), newReplies: 1 }),
+        NO_RECHECKS,
+      ).action,
+    ).toEqual({ type: 'none' })
+    // Its partial reply is still fetched once saved; past the budget it stays.
+    let rechecks = NO_RECHECKS
+    const actions = [2_000, 3_000, 4_000, 5_000].map((t) => {
+      const out = reconcileCoding(input({ live: failed, history: at(t) }), rechecks)
+      rechecks = out.rechecks
+      return out.action.type
+    })
+    expect(actions).toEqual(['refetch', 'refetch', 'refetch', 'none'])
+  })
+
+  it('leaves a finished or failed coding turn to itself in reconcileDirect', () => {
+    for (const phase of ['done', 'error'] as const)
+      expect(reconcileDirect(input({ live: coding({ phase }), newReplies: 1 })).type).toBe('none')
+    expect(
+      reconcileDirect(input({ live: coding({ phase: 'no_reply' }), newReplies: 1 })).type,
+    ).toBe('forget')
   })
 })

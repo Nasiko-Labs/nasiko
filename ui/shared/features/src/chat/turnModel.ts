@@ -7,7 +7,8 @@
  *     requests attach to the turn whose user row is the latest one at or before them.
  *   live turn ─► attached to its user row once history has it (a resume: to the last turn from that row on,
  *     `ownTurn`); dropped once history holds
- *     its saved reply (persisted wins); otherwise appended as a pending turn.
+ *     its saved reply (persisted wins; a routed or coding turn once the registry forgets it); otherwise appended as
+ *     a pending turn.
  */
 import { tuning } from './tuning'
 import type { ChatMessage, HitlDto, MessagesPage } from './types'
@@ -19,6 +20,11 @@ export interface LiveRef {
   finalized: boolean
   /** Routed turns stay attached until the registry settles them on their own reply (v1b §5.4). */
   chatMode?: 'direct' | 'routed'
+  /**
+   * A coding session's turn stays attached until the registry forgets it: the server saves its reply, possibly after
+   * the stream ended, and a failed one keeps its notice beside that reply (`replySaved` says what history holds).
+   */
+  coding?: boolean
   /** Set on a resume: the request whose answer it continues. */
   resumedRequestId?: string
 }
@@ -82,7 +88,8 @@ export function mergeTurns<L extends LiveRef>(
   if (own) {
     // A routed attempt's own reply is matched by trace id, not by "any reply" (a rerun or resume
     // has older replies): the registry forgets it once settled, so keep it until then.
-    if (live.chatMode === 'routed' || !(live.finalized && own.replies.length)) own.live = live
+    if (live.chatMode === 'routed' || live.coding || !(live.finalized && own.replies.length))
+      own.live = live
     return turns
   }
   turns.push({
@@ -93,6 +100,18 @@ export function mergeTurns<L extends LiveRef>(
     live,
   })
   return turns
+}
+
+/**
+ * Whether history holds a reply with this text: a coding turn's reply is the server's to save, as the text the turn
+ * streamed (`coding/turn.rs`), so the saved row is told by its content (as `replyExists` and the server's own dedup do).
+ */
+export const replySaved = (
+  text: string,
+  replies: readonly Pick<ChatMessage, 'role' | 'content'>[],
+): boolean => {
+  const want = text.trim()
+  return !!want && replies.some((m) => m.role === 'assistant' && m.content.trim() === want)
 }
 
 /**

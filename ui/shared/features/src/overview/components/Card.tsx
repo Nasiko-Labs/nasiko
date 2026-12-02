@@ -33,7 +33,7 @@ export function Card({
   id: string
   title: string
   /** The owning page ("TokenOps →"). */
-  to?: '/tokenops' | '/agents' | '/harnesses' | '/sessions' | '/chat' | '/router'
+  to?: '/tokenops' | '/agents' | '/harnesses' | '/sessions' | '/chat' | '/router' | '/code'
   linkLabel?: string
   /** Search params for the owning-page link (Sessions opens on the card's own window). */
   linkSearch?: Record<string, unknown>

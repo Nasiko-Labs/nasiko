@@ -49,6 +49,24 @@ describe('env', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
+  it('coding-sessions needs chat (which needs agents and observability); alone it is dropped', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warn.mockClear()
+    const live = (mock: string) =>
+      readEnv({ VITE_NASIKO_API_MODE: 'live', VITE_NASIKO_MOCK: mock, DEV: true }).partialMocks
+    expect(live('coding-sessions,chat,agents,observability').sort()).toEqual([
+      'agents',
+      'chat',
+      'coding-sessions',
+      'observability',
+    ])
+    expect(warn).not.toHaveBeenCalled()
+    expect(live('coding-sessions')).toEqual([])
+    // chat without its own needs is dropped first, so coding-sessions goes with it.
+    expect(live('coding-sessions,chat,top-traces')).toEqual(['top-traces'])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"coding-sessions" needs "chat"'))
+  })
+
   it('router needs agents and providers; alone, only router is dropped, with the working value', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     warn.mockClear()

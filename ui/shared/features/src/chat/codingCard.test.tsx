@@ -5,7 +5,7 @@
  */
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   argsViewSchema,
   mcpInfoSchema,
@@ -475,6 +475,22 @@ describe('every tool call, whether or not anyone was asked', () => {
     expect(open(done)).toBe('true')
     await userEvent.click(within(live).getByRole('button'))
     expect(open(live)).toBe('false')
+  })
+
+  it('keeps where a call started as it settles, without the uncontrolled-Collapsible warning', () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const { rerender } = render(<ToolCallList tools={[full({ status: 'in_progress' })]} />)
+      rerender(<ToolCallList tools={[full({ status: 'completed', history: ['completed'] })]} />)
+      // Still open, as it started: the user, not the stream, closes it.
+      expect(within(screen.getByTestId('tool-call')).getByRole('button')).toHaveAttribute(
+        'aria-expanded',
+        'true',
+      )
+      expect(error.mock.calls.flat().join(' ')).not.toMatch(/changing the default open state/)
+    } finally {
+      error.mockRestore()
+    }
   })
 
   it('starts a call that waits for an answer closed, because its approval card shows the same details', () => {

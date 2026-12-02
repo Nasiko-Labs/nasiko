@@ -14,7 +14,7 @@ import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
 import { agentLabel, statusLabel } from '../format'
 import { focusIfIdle } from '../focus'
-import type { ChatIdentity } from '../identity'
+import type { ChatIdentity, HarnessName } from '../identity'
 import type { ChatCarry } from '../search'
 import type { ChatSessionRow } from '../types'
 import { IdentityIcon, StatusDot } from './ChatIdentity'
@@ -149,17 +149,20 @@ export function ExampleChips({
 
 /**
  * "Choose where to send" (§5.4, DS-T4): compact rows in a lifted panel, 2 columns from 640 px. A row
- * sets the target, as the picker does.
+ * sets the target, as the picker does. The harnesses a coding session can be opened on follow in a "Coding" panel
+ * (none while sessions are off or not set up): each is a shortcut into Code's launcher, where sessions start.
  */
 export function TargetList({
   agents,
   withOrchestrator,
+  harnesses = [],
   directory,
   onChoose,
   id,
 }: {
   agents: Agent[]
   withOrchestrator: boolean
+  harnesses?: readonly HarnessName[]
   directory: { isPending: boolean; isError: boolean; retry(): void }
   onChoose(choice: TargetChoice): void
   id?: string
@@ -167,8 +170,8 @@ export function TargetList({
   const shown = agents.slice(0, withOrchestrator ? TARGET_ROWS - 1 : TARGET_ROWS)
   const row =
     'h-auto w-full justify-start gap-3 px-2 py-2 text-left font-normal whitespace-normal hover:bg-muted focus-visible:ring-offset-card pointer-coarse:min-h-11'
-  return (
-    <section id={id} className={cn(LIFTED, 'p-3')} aria-labelledby="choose-where">
+  const list = (
+    <section className={cn(LIFTED, 'p-3')} aria-labelledby="choose-where">
       <h2 id="choose-where" className="px-2 pb-2 text-sm font-medium">
         {copy.chooseTarget}
       </h2>
@@ -259,6 +262,39 @@ export function TargetList({
         </Link>
       </div>
     </section>
+  )
+  return (
+    <div id={id} className="flex flex-col gap-6">
+      {list}
+      {/* Coding sessions in a panel of their own: a harness isn't an agent, and the agents' row cap stays theirs. */}
+      {harnesses.length ? (
+        <section className={cn(LIFTED, 'p-3')} aria-labelledby="choose-coding">
+          <h2 id="choose-coding" className="px-2 pb-2 text-sm font-medium">
+            {copy.codingGroup}
+          </h2>
+          <ul className="grid grid-cols-1 gap-x-3 gap-y-1 sm:grid-cols-2">
+            {harnesses.map((h) => (
+              <li key={h.id} className="min-w-0">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className={row}
+                  onClick={() => onChoose({ kind: 'coding', harness: h })}
+                >
+                  <IdentityIcon kind="coding" name={h.name} size={32} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">{h.name}</span>
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {copy.identityCodingSubline}
+                    </span>
+                  </span>
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+    </div>
   )
 }
 

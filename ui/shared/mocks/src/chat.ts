@@ -74,6 +74,71 @@ export const sseResponse = (frames: readonly MockFrame[], opts?: MockStreamOptio
     headers: { 'Content-Type': 'text/event-stream' },
   })
 
+/**
+ * A turn that runs on the server whoever reads it (a coding session's, sessions/turn.rs): the script plays on its own
+ * clock, each frame going to `onFrame` and, while the response is still read, to the response; then `onDone`. Its
+ * reader leaving changes nothing; only `interrupt` cuts it short, at once, with `ending` in place of what is left.
+ */
+export function serverTurnResponse(
+  frames: readonly MockFrame[],
+  opts: {
+    /** Each frame as the turn reaches it, read or not (a coding turn's mock follows its own progress). */
+    onFrame?(frame: MockFrame): void
+    /** The turn ended: what it said can be saved. */
+    onDone?(): void
+    /** Once `signal` aborts, the frames left are dropped and `ending` is sent instead (a cancelled task's terminal). */
+    interrupt?: { signal: AbortSignal; ending: readonly MockFrame[] }
+  },
+): Response {
+  let script = frames
+  let interrupted = false
+  const signal = opts.interrupt?.signal
+  /** A frame's delay, cut short by the interrupt. */
+  const wait = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const t = setTimeout(done, ms)
+      function done() {
+        clearTimeout(t)
+        signal?.removeEventListener('abort', done)
+        resolve()
+      }
+      signal?.addEventListener('abort', done, { once: true })
+    })
+  let reading = true
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (f: MockFrame) => {
+        if (!reading) return
+        try {
+          controller.enqueue(enc.encode(encodeFrame(f)))
+        } catch {
+          reading = false
+        }
+      }
+      void (async () => {
+        for (let i = 0; i < script.length; i++) {
+          const f = script[i]
+          if (f.delayMs && !interrupted) await wait(f.delayMs)
+          if (!interrupted && opts.interrupt && signal?.aborted) {
+            interrupted = true
+            script = opts.interrupt.ending
+            i = -1
+            continue
+          }
+          send(f)
+          opts.onFrame?.(f)
+        }
+        opts.onDone?.()
+        if (reading) controller.close()
+      })()
+    },
+    cancel() {
+      reading = false
+    },
+  })
+  return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+}
+
 // ── Frame builders (shapes from oss/types/src/a2a.rs and a2a_dispatch.rs) ─────────────────
 
 const TASK = 'task-5eed'
@@ -117,6 +182,23 @@ export type ChatScenario =
   | 'failed'
   | 'empty-reply'
   | RoutedScenario
+  | CodingScenario
+
+/**
+ * A coding session's turn (oss/docs/HARNESS_SESSIONS.md §3), sent to the user's own harness agent: the default
+ * (`coding-plain`, which the chat store opens with a `sandbox` frame while the session's sandbox isn't running), one
+ * that says part of its reply and then fails (`coding-fails-midway`, opened the same way), a turn that never starts
+ * (`coding-session-limit`, `coding-start-failed`), and three refusals before any frame (`coding-busy` HTTP 409
+ * `-32608`, `coding-sessions-off` HTTP 403 `-32610`, `coding-limit-refused` HTTP 409 `-32611`: every session busy).
+ */
+export type CodingScenario =
+  | 'coding-plain'
+  | 'coding-fails-midway'
+  | 'coding-session-limit'
+  | 'coding-start-failed'
+  | 'coding-busy'
+  | 'coding-sessions-off'
+  | 'coding-limit-refused'
 
 /** Routed-chat scenarios (v1b §5.13): the orchestrator's stream, no `agent_id` on dispatch. */
 type RoutedScenario =
@@ -242,6 +324,186 @@ export const failedWith = (text: string): MockFrame[] => [
   { data: status('TASK_STATE_WORKING') },
   { data: status('TASK_STATE_FAILED', [{ text }]) },
 ]
+
+// ── Coding sessions (nasiko-cloud-rs eadcdae1c oss/server/src/coding/sse.rs `frames`, coding/events.rs `Event`) ────
+
+/** Placeholders the chat store swaps for a coding turn's task id, its session, the harness id and the time. */
+export const CODING_TASK = '@coding-task@'
+export const CODING_SESSION = '@coding-session@'
+export const CODING_HARNESS = '@coding-harness@'
+export const CODING_TS = '@coding-ts@'
+
+/** `working_sse_tagged`: a WORKING status-update whose message carries `parts`, tagged `metadata.kind`. */
+const codingWorking = (kind: string, parts: unknown[]) => ({
+  statusUpdate: {
+    taskId: CODING_TASK,
+    contextId: CODING_SESSION,
+    status: {
+      state: 'TASK_STATE_WORKING',
+      message: { contextId: CODING_SESSION, taskId: CODING_TASK, role: 'ROLE_AGENT', parts },
+      timestamp: CODING_TS,
+    },
+    metadata: { kind },
+  },
+})
+
+/** `event_sse`: one normalized event (its envelope, `event`, its body) as a data part, after its text part if any. */
+const codingEvent = (
+  seq: number,
+  body: { event: string } & Record<string, unknown>,
+  text?: string,
+) =>
+  codingWorking(body.event, [
+    ...(text === undefined ? [] : [{ text }]),
+    dataPart({
+      schema_version: '1.0',
+      seq,
+      ts: CODING_TS,
+      session_id: CODING_SESSION,
+      turn_id: CODING_TASK,
+      ...body,
+    }),
+  ])
+
+/** The terminal frames (`completed_sse`, `failed_sse`, `canceled_sse`): no `metadata`. */
+const codingTerminal = (state: string, text?: string) => ({
+  statusUpdate: {
+    taskId: CODING_TASK,
+    contextId: CODING_SESSION,
+    status: {
+      state,
+      ...(text
+        ? {
+            message: {
+              contextId: CODING_SESSION,
+              taskId: CODING_TASK,
+              role: 'ROLE_AGENT',
+              parts: [{ text }],
+            },
+          }
+        : {}),
+      timestamp: CODING_TS,
+    },
+  },
+})
+
+/** `sandbox_starting_sse`: the first frame of a turn whose session's sandbox is not running. */
+export const codingSandboxFrame: MockFrame = {
+  data: codingWorking('sandbox', [dataPart({ event: 'starting' })]),
+}
+/** A cancelled turn's last frame (`tasks/cancel`). */
+export const codingCanceledFrame: MockFrame = { data: codingTerminal('TASK_STATE_CANCELED') }
+/** How long the mock's sandbox takes to start, so "Starting Codex…" shows. */
+export const CODING_SANDBOX_START_MS = 600
+
+/** `legacy_tool_call_sse`: the `tool_call` frame earlier clients read, sent before each `tool` event for one more release. */
+const legacyToolCall = (id: string, title: string | null, kind: string | null, status: string) =>
+  codingWorking('tool_call', [dataPart({ id, title, tool_kind: kind, status })])
+
+/** `not_started_sse`: the `error` event (the only event of its turn, `seq` 1), then `failed` with the same text. */
+const notStarted = (code: string, message: string, retryable: boolean): MockFrame[] => [
+  {
+    data: codingEvent(1, { event: 'error', code, message, retryable }),
+    delayMs: CODING_SANDBOX_START_MS,
+  },
+  { data: codingTerminal('TASK_STATE_FAILED', message), delayMs: 15 },
+]
+
+const CODING_FILE = '/workspace/src/date.ts'
+const codingThought =
+  'The question is whether the date helper handles time zones. I should read it before answering.'
+const codingChunks = [
+  'I read `src/date.ts`. ',
+  'It converts every date to UTC before formatting, so time zones are already handled and nothing needs to change.',
+]
+/** The reply the turn's `completed` carries and the server saves: every message chunk, in order. */
+export const CODING_REPLY = codingChunks.join('')
+const planEntries = (done: number) =>
+  ['Read the date helper', 'Check how it formats dates', 'Answer'].map((content, i) => ({
+    content,
+    priority: i === 2 ? 'low' : 'medium',
+    status: i < done ? 'completed' : i === done ? 'in_progress' : 'pending',
+  }))
+
+/**
+ * A turn on a running sandbox, frame for frame: the mode it runs in, a thought, the plan, a read and its completion,
+ * the plan again, the reply in chunks, the closing `final` message (the text after the last tool call, again) and the
+ * terminal `completed` with the whole reply.
+ */
+const codingPlain: MockFrame[] = [
+  { data: codingWorking('mode', [dataPart({ event: 'applied', canonical: 'ask', by: 'nasiko' })]) },
+  { data: codingEvent(1, { event: 'thought', text: codingThought }, codingThought), delayMs: 60 },
+  { data: codingEvent(2, { event: 'plan', entries: planEntries(0) }), delayMs: 40 },
+  { data: legacyToolCall('call-1', 'Read src/date.ts', 'read', 'in_progress'), delayMs: 40 },
+  {
+    data: codingEvent(3, {
+      event: 'tool',
+      tool_id: 'call-1',
+      tool_kind: 'read',
+      title: 'Read src/date.ts',
+      locations: [{ path: CODING_FILE }],
+      source: { agent: CODING_HARNESS },
+      status: 'in_progress',
+      args: { view: 'paths', op: 'read', paths: [{ path: CODING_FILE }], count: 1 },
+      risk: { severity: 'none', reasons: [] },
+      started_at: CODING_TS,
+    }),
+  },
+  { data: legacyToolCall('call-1', null, null, 'completed'), delayMs: 150 },
+  {
+    data: codingEvent(4, {
+      event: 'tool',
+      tool_id: 'call-1',
+      status: 'completed',
+      ended_at: CODING_TS,
+    }),
+  },
+  { data: codingEvent(5, { event: 'plan', entries: planEntries(2) }), delayMs: 40 },
+  ...codingChunks.map((text, i) => ({
+    data: codingEvent(6 + i, { event: 'message', text }, text),
+    delayMs: 80,
+  })),
+  {
+    data: codingEvent(6 + codingChunks.length, {
+      event: 'message',
+      text: CODING_REPLY,
+      final: true,
+    }),
+  },
+  { data: codingTerminal('TASK_STATE_COMPLETED', CODING_REPLY), delayMs: 15 },
+]
+
+/** `AcpError::ConnectionClosed`'s words (acp-client error.rs), which events.rs `error_code` calls `connection_lost`. */
+export const CODING_CONNECTION_LOST_TEXT = 'acp connection closed'
+
+/**
+ * A turn on a running sandbox that loses its agent part way: the first chunk of the reply, then the `error` event
+ * (retryable) and `failed` with the same text (coding/sse.rs `Ending::Failed`). The server still saves what was said.
+ */
+const codingFailsMidway: MockFrame[] = [
+  { data: codingWorking('mode', [dataPart({ event: 'applied', canonical: 'ask', by: 'nasiko' })]) },
+  {
+    data: codingEvent(1, { event: 'message', text: codingChunks[0] }, codingChunks[0]),
+    delayMs: 60,
+  },
+  {
+    data: codingEvent(2, {
+      event: 'error',
+      code: 'connection_lost',
+      message: CODING_CONNECTION_LOST_TEXT,
+      retryable: true,
+    }),
+    delayMs: 60,
+  },
+  { data: codingTerminal('TASK_STATE_FAILED', CODING_CONNECTION_LOST_TEXT), delayMs: 15 },
+]
+/** What a `coding-fails-midway` turn said before it failed: the server saves it as the reply. */
+export const CODING_PARTIAL_REPLY = codingChunks[0]
+
+/** The server's words (coding/turn.rs `CodingTurnError::SessionLimit`, sessions/turn.rs `not_started_reason`). */
+export const CODING_SESSION_LIMIT_TEXT =
+  'all your running sessions of this harness are in use; wait for one to finish or suspend one, then try again'
+export const CODING_START_FAILED_TEXT = "the session's sandbox could not be started"
 
 export const CHAT_SCENARIOS: Record<ChatScenario, MockFrame[]> = {
   'direct-plain': [
@@ -534,7 +796,27 @@ export const CHAT_SCENARIOS: Record<ChatScenario, MockFrame[]> = {
     { data: usageMeta(usage) },
     { data: status('TASK_STATE_COMPLETED') },
   ],
+
+  // ── Coding sessions: the chat store fills the placeholders and opens `coding-plain` with the sandbox frame when the
+  // session's sandbox isn't running. A turn that cannot start waits for its sandbox first, so it always does.
+  'coding-plain': codingPlain,
+  'coding-fails-midway': codingFailsMidway,
+  'coding-session-limit': [
+    codingSandboxFrame,
+    ...notStarted('session_limit', CODING_SESSION_LIMIT_TEXT, true),
+  ],
+  'coding-start-failed': [
+    codingSandboxFrame,
+    ...notStarted('start_failed', CODING_START_FAILED_TEXT, true),
+  ],
+  'coding-busy': NO_FRAMES,
+  'coding-sessions-off': NO_FRAMES,
+  'coding-limit-refused': NO_FRAMES,
 }
+
+/** The coding scenarios, for the chat store's dispatch. */
+export const isCodingScenario = (sc: ChatScenario | null | undefined): sc is CodingScenario =>
+  !!sc && sc.startsWith('coding-')
 
 /**
  * What a resolved routed request's continuation buffer holds (hitl/mod.rs): first the sub-agent's

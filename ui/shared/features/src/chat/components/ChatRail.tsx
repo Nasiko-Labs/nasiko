@@ -1,7 +1,7 @@
 /**
  * The chat rail (v1c §5.3): a header row with Search and New chat icon buttons, loaded rows grouped by
  * date, each with its identity icon, title, identity · time and a reserved indicator slot, then Load
- * more. Titles are owner text and render as text only.
+ * more. Titles are owner text and render as text only. Coding sessions are Code's (its own rail), never listed here.
  */
 import { Link } from '@tanstack/react-router'
 import {
@@ -107,7 +107,9 @@ export function ChatRail({
     if (userId) rememberRailView(userId, v)
   }
   const recorded = rows.filter((x) => x.identity.kind === 'recorded')
-  const live = rows.filter((x) => x.identity.kind !== 'recorded')
+  // Coding sessions live in Code's workspace (`/code/$sessionId`), their one home: no view lists them (Waiting still
+  // places their requests, and the titles below still name them).
+  const live = rows.filter((x) => x.identity.kind !== 'recorded' && x.identity.kind !== 'coding')
   // Opening a chat of the other kind shows its view, so the active row is always in the list.
   // (Adjusted while rendering, once per opened chat, so the list never flashes the wrong view.)
   const [synced, setSynced] = useState<string | undefined>(undefined)

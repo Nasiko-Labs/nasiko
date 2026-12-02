@@ -5,9 +5,10 @@
  */
 import { DRAFT_PREFIX } from '@nasiko/app-core/draftKeys'
 
+/** A new chat's target. Coding sessions start in Code, which remembers its own harness (`features/code`). */
 export type RememberedTarget = { kind: 'orchestrator' } | { kind: 'agent'; id: string }
 
-/** `${DRAFT_PREFIX}${sub}:meta:target` (E16); the value is `orchestrator` or an agent id. */
+/** `${DRAFT_PREFIX}${sub}:meta:target` (E16); the value is `orchestrator` or an agent id (a UUID, so never mistaken). */
 export const rememberedTargetKey = (sub: string) => `${DRAFT_PREFIX}${sub}:meta:target`
 
 const ORCHESTRATOR = 'orchestrator'
@@ -23,13 +24,13 @@ export function readRememberedTarget(sub: string): RememberedTarget | null {
   }
 }
 
+const storedValue = (target: RememberedTarget) =>
+  target.kind === 'orchestrator' ? ORCHESTRATOR : target.id
+
 /** Written when the user picks a target, and after a first send; arriving with `?agent=` alone doesn't. */
 export function rememberTarget(sub: string, target: RememberedTarget) {
   try {
-    globalThis.localStorage?.setItem(
-      rememberedTargetKey(sub),
-      target.kind === 'orchestrator' ? ORCHESTRATOR : target.id,
-    )
+    globalThis.localStorage?.setItem(rememberedTargetKey(sub), storedValue(target))
   } catch {
     // Blocked storage: nothing is remembered.
   }

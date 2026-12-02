@@ -4,10 +4,13 @@
  * rest dropped). The installer is the CLI guide's own. The connect names this page's own origin, since a fresh CLI
  * otherwise signs in to the control plane built into its release (NAS-1464). It is the last command (user request
  * 2026-11-15): `nasiko connect` signs in itself, through SSO where the server has it, and then asks which coding agents
- * to connect, offering to move any connected to another server.
+ * to connect, offering to move any connected to another server. While Code lists a harness, a link offers to run one on
+ * this server instead (`/code`).
  */
+import { Link } from '@tanstack/react-router'
 import { Bot, MessageSquare, SquareTerminal } from 'lucide-react'
-import { Button } from '@nasiko/ui/primitives/button'
+import { Button, asButton } from '@nasiko/ui/primitives/button'
+import { useCodeHarnesses } from '@nasiko/features/code/nav'
 import { copy as guideCopy } from './copy'
 import { HarnessSetupSteps } from './HarnessSetup'
 import { StepHeading } from './parts'
@@ -21,16 +24,41 @@ const CHOICES = [
   { to: '/agents', icon: Bot, key: 'agents' },
 ] as const
 
+/**
+ * Into Code, where a harness runs in a sandbox on this server; only while Code lists a harness (`code/nav.ts`). A link
+ * (a new tab works); a plain click leaves the guide the way its other ways out do.
+ */
+function RunHere({ onOpen }: { onOpen(): void }) {
+  if (!useCodeHarnesses()) return null
+  return (
+    <p className="text-sm text-muted-foreground">
+      {copy.runHere}{' '}
+      <Link
+        to="/code"
+        onClick={(e) => {
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+          e.preventDefault()
+          onOpen()
+        }}
+        {...asButton({ variant: 'link', className: 'h-auto p-0 pointer-coarse:min-h-11' })}
+      >
+        {copy.runOnOpenRuntime}
+      </Link>
+    </p>
+  )
+}
+
 export function HarnessStep({
   onOpen,
 }: {
   /** Out of the guide to one of these pages. */
-  onOpen: (to: '/harnesses' | '/agents' | '/chat') => void
+  onOpen: (to: '/harnesses' | '/agents' | '/chat' | '/code') => void
 }) {
   return (
     <div className="flex flex-col gap-6">
       <StepHeading title={copy.title} intro={copy.intro} />
       <HarnessSetupSteps />
+      <RunHere onOpen={() => onOpen('/code')} />
       <section className="flex flex-col gap-3">
         <h3 className="text-sm font-medium">{copy.next}</h3>
         <div className="grid grid-cols-[repeat(auto-fit,minmax(13rem,1fr))] gap-3">

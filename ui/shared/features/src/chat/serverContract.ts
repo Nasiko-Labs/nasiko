@@ -14,6 +14,13 @@ export const TRUNCATION_MARKER =
 /** The title the server gives a harness session it records (`observability/service.rs` `ensure_session`). */
 export const CODING_SESSION_TITLE = 'Coding session'
 
+/**
+ * Who writes a coding session's rows (HARNESS_SESSIONS.md §3): the server never writes the user row of a turn that
+ * carries `metadata.session_id` (the chat engine always sends it), and always writes a coding turn's reply, once the
+ * turn winds down (`coding/turn.rs`: after its last frame, so possibly just after the client saw the stream end).
+ */
+export const CODING_TRANSCRIPT = { user: 'client', assistant: 'server' } as const
+
 /** `question.kind` of a coding agent's permission request (`coding/permission.rs`); its row's origin is `coding_agent`. */
 export const CODING_PERMISSION_KIND = 'acp_tool_permission'
 

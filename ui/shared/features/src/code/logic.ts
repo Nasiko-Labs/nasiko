@@ -1,0 +1,44 @@
+/** Code's pure rules: which harness the launcher picks, and how a session reads in the list and the rail. */
+import type { CodingSession, Harness } from '@nasiko/features/chat/coding/api'
+import { repoLink, sessionState, type RuntimeState } from '@nasiko/features/chat/coding/session'
+import { harnessName } from '@nasiko/features/chat/identity'
+
+/**
+ * The launcher's harness: `asked` (`?harness=`) when the catalog lists it, else the one this person picked last, else
+ * the catalog's first. Null while the catalog lists none (sessions off or not set up).
+ */
+export function pickHarness(
+  catalog: readonly Harness[],
+  asked: string | undefined,
+  remembered: string | null,
+): Harness | null {
+  return (
+    catalog.find((h) => h.id === asked) ??
+    catalog.find((h) => h.id === remembered) ??
+    catalog[0] ??
+    null
+  )
+}
+
+/** A session's repository as `org/repo`, or null for none. */
+export const shortRepo = (repo: string | null | undefined): string | null =>
+  repo ? repoLink(repo).label : null
+
+/**
+ * When a session last did something: its last turn, else when it was opened (`created_at`; an older server sends none,
+ * and then a session with no turn has no time).
+ */
+export const lastActivity = (s: Pick<CodingSession, 'last_turn_at' | 'created_at'>) =>
+  s.last_turn_at ?? s.created_at ?? null
+
+/** A session's state as stored (the list's read), or null for one this client doesn't know. */
+export const storedState = (s: Pick<CodingSession, 'runtime_state'>): RuntimeState | null =>
+  sessionState(s.runtime_state, 0, undefined)
+
+/** A session's harness as people read it: the catalog's name, else the id made readable. */
+export const harnessLabel = (s: Pick<CodingSession, 'harness'>, catalog?: readonly Harness[]) =>
+  s.harness ? harnessName(s.harness, catalog) : null
+
+/** Running sessions among `sessions` (the count line). */
+export const runningCount = (sessions: readonly CodingSession[]) =>
+  sessions.filter((s) => storedState(s) === 'running').length

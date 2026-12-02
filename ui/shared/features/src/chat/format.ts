@@ -3,7 +3,7 @@ import { displayStatus, STATUS } from '@nasiko/features/agents/status'
 import type { Agent } from '@nasiko/features/agents/types'
 import { copy } from './copy'
 import { splitStopped, toNumber } from './normalize'
-import { isLivePhase, type LiveTurn } from './turnRegistry'
+import { codingStopped, isLivePhase, type LiveTurn } from './turnRegistry'
 import type { ChatMessage, ChatSessionRow, UsageMeta } from './types'
 
 const EXT: Record<string, string> = {
@@ -134,17 +134,19 @@ export function exportMarkdown(title: string, messages: readonly ChatMessage[]):
   return lines.join('\n')
 }
 
-export type ChatKind = 'direct' | 'routed' | 'recorded' | 'removed'
+export type ChatKind = 'direct' | 'routed' | 'recorded' | 'removed' | 'coding'
 
 /**
- * How Chat treats a chat (v1b plan §4, §2.8). A null `agent_id` is routed when the row says so:
- * `agent_url` is explicitly null (a routed create stores none) or the orchestrator. A null id
- * with an agent URL lost its agent, and an absent `agent_url` (the server always sends the key)
- * is never guessed as routed.
+ * How Chat treats a chat (v1b plan §4, §2.8). A row with a `harness` is a coding session (a normal, writable chat with
+ * the user's own harness agent); it is checked first, though the server never marks one `is_coding_agent`. A null
+ * `agent_id` is routed when the row says so: `agent_url` is explicitly null (a routed create stores none) or the
+ * orchestrator. A null id with an agent URL lost its agent, and an absent `agent_url` (the server always sends the
+ * key) is never guessed as routed.
  */
 export function chatKind(
-  row: Pick<ChatSessionRow, 'agent_id' | 'agent_url' | 'is_coding_agent'>,
+  row: Pick<ChatSessionRow, 'agent_id' | 'agent_url' | 'is_coding_agent' | 'harness'>,
 ): ChatKind {
+  if (row.harness) return 'coding'
   if (row.is_coding_agent) return 'recorded'
   if (row.agent_id) return 'direct'
   if (
@@ -172,7 +174,8 @@ export function announcement(
   if (!next || (prev && prev.id === next.id && prev.phase === next.phase)) return null
   switch (next.phase) {
     case 'done':
-      return prev && isLivePhase(prev.phase) ? copy.announceReply(agent) : null
+      if (!prev || !isLivePhase(prev.phase)) return null
+      return codingStopped(next) ? copy.turnStopped : copy.announceReply(agent)
     // A routed pause names the agent that asked (awaiting_human), not Open Runtime.
     // A chained pause has no awaiting_human: `askedBy` is the agent of the request being resumed.
     case 'paused':

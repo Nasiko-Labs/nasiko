@@ -14,6 +14,8 @@ const reasonList = (reasons: readonly { reason: string; count: number }[]) =>
 export const copy = {
   title: 'Coding harnesses',
   subtitle: 'Coding harnesses connected to Open Runtime',
+  /** The header's way into Code, while it lists a harness: run one in a sandbox on this server. */
+  runOnOpenRuntime: 'Run one on Open Runtime',
   loading: 'Loading harness usage',
   registered: 'Registered',
   registeredTip:

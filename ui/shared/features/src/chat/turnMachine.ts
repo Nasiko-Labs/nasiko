@@ -84,6 +84,11 @@ export interface LiveTurn {
   resumedRequestId?: string
   /** Who the chat talks to (EN-3). */
   chatMode: ChatMode
+  /**
+   * A coding session's turn (the user's own harness agent, a direct chat): it runs on the server until it ends or is
+   * cancelled, whether or not anyone reads its stream, so Stop cancels its task (`state.taskId`) as well.
+   */
+  coding?: boolean
   /** What started this attempt (EN-3). A `resume` reconnects after a request was answered; the server saves that reply (§3.3). */
   operation: Operation
   /** This attempt's label within its user message: `send`, `rerun:<n>` or `resume:<hitl id>` (§5.4). */
@@ -96,6 +101,13 @@ export interface LiveTurn {
    */
   baselineReplies?: number
 }
+
+/**
+ * A coding turn that was stopped: here (Stop), or elsewhere (another tab, the CLI, the server), which ends its task
+ * `canceled`. Either way it reads as stopped, never as failed: nobody's turn went wrong.
+ */
+export const codingStopped = (t: Pick<LiveTurn, 'coding' | 'stopped' | 'state'>) =>
+  !!t.coding && (t.stopped || t.state.taskState === 'canceled')
 
 /** The turn-end store key: user-message id plus the attempt label (§5.4). */
 export const attemptKeyOf = (t: Pick<LiveTurn, 'id' | 'userMessageId' | 'attempt'>) =>
@@ -315,7 +327,7 @@ export interface ChatDeps {
   userId: string
   /** No `agent_id` on a routed create (§2.2). */
   createSession(
-    body: { session_id: string; agent_id?: string; first_prompt: string; mode?: string },
+    body: { session_id: string; agent_id?: string; first_prompt: string },
     signal: AbortSignal,
   ): Promise<ChatSessionRow>
   saveMessage(sessionId: string, body: SaveMessageBody): Promise<ChatMessage>
@@ -333,6 +345,16 @@ export interface ChatDeps {
   onTurnEnd?(end: TurnEnd): void
   /** A direct reply's save settled (v1c E4): persistence refreshes apart from notification. */
   onDirectSaved?(sessionId: string): void
+  /**
+   * `tasks/cancel` for a coding turn's task, sent to the agent proxy (`POST /api/agents/{agentId}`). Resolves once the
+   * server answered; without it, Stop on a coding turn only stops reading.
+   */
+  cancelTask?(agentId: string, taskId: string, signal: AbortSignal): Promise<unknown>
+  /**
+   * The task id of the turn a coding session runs now (`GET /api/sessions/{id}` `running_turn_id`), null while none
+   * runs: what Stop cancels when its own stream never named its task.
+   */
+  runningTask?(sessionId: string, signal: AbortSignal): Promise<string | null>
 }
 
 interface SendCommon {
@@ -353,16 +375,17 @@ interface SendCommon {
   onCreateFailed?(sessionId: string, text: string): void
   /** Called synchronously once the turn exists, before create (placeholder rail row, EN8). */
   onStart?(sessionId: string): void
-  /**
-   * The session mode a new chat with a harness agent starts in, picked before the first message; sent with the create
-   * so the first turn already runs in it. Ignored for a chat that exists.
-   */
-  mode?: string
 }
 
-/** A direct send names its agent; a routed one never does (DX-1, EN-3). */
+/**
+ * A direct send names its agent; a routed one never does (DX-1, EN-3). `coding` marks a coding session's turn (`agentId`
+ * is the user's harness agent): Stop then cancels the turn's task on the server too.
+ */
 export type SendInput = SendCommon &
-  ({ chatMode?: 'direct'; agentId: string } | { chatMode: 'routed'; agentId?: never })
+  (
+    | { chatMode?: 'direct'; agentId: string; coding?: boolean }
+    | { chatMode: 'routed'; agentId?: never; coding?: never }
+  )
 
 /** A history turn with no reply and no live turn in this tab (after a reload), for Run again. */
 export interface RerunFrom {
@@ -371,4 +394,6 @@ export interface RerunFrom {
   chatMode?: ChatMode
   userText: string
   userMessageId: string
+  /** A coding session's turn (see `SendInput`). */
+  coding?: boolean
 }

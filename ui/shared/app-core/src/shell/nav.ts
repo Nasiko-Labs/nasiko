@@ -8,7 +8,7 @@
  */
 import {
   Bot,
-  Cloud,
+  CodeXml,
   DollarSign,
   FlaskConical,
   Gauge,
@@ -48,8 +48,8 @@ export interface NavItem {
   to:
     | '/'
     | '/chat'
+    | '/code'
     | '/agents'
-    | '/providers'
     | '/router'
     | '/mcp'
     | '/workflows'
@@ -72,6 +72,9 @@ export const NAV_ITEMS: readonly NavItem[] = [
   // Home, then Chat on its own, ahead of Fleet (user request 2026-11-05).
   { to: '/', label: copy.nav.home, icon: House, group: 'work', shared: false },
   { to: '/chat', label: copy.nav.chat, icon: MessageSquare, group: 'work', shared: false },
+  // Coding sessions' one home (`/code`, `/code/<id>`), right under Chat. Hidden while the harness catalog lists none
+  // (sessions off or not set up): the `_app` layout's `useCodeNavHidden`.
+  { to: '/code', label: copy.nav.code, icon: CodeXml, group: 'work', shared: false },
   // plans/feat-deploy.md §3: Deploy and Builds are Agents' sub-pages (its sub-nav and "Deploy an agent").
   {
     to: '/agents',
@@ -107,9 +110,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     shared: true,
     also: ['/settings/optimization'],
   },
-  // What agents can call: models, then tools (plans/feat-mcp.md §1). Models in the order they are set up: connect a
-  // provider, then use it in a config on the LLM router (plans/feat-llm-router.md §4).
-  { to: '/providers', label: copy.nav.providers, icon: Cloud, group: 'connect', shared: false },
+  // What agents can call: models (plans/feat-llm-router.md §4), then tools (plans/feat-mcp.md §1).
   { to: '/router', label: copy.nav.router, icon: Waypoints, group: 'connect', shared: false },
   { to: '/mcp', label: copy.nav.mcp, icon: Plug, group: 'connect', shared: false },
   // Workspace and Security settings; the account's own (Appearance, Password) are /account, from the account menu.

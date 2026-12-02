@@ -39,7 +39,8 @@ export type ComposerMode =
    * of sending: the no-target new chat opens the TargetPicker (DS3), a stopped agent announces why (E16).
    */
   | { kind: 'locked'; reason?: string; newChat?: boolean; blocked?(): void }
-  | { kind: 'streaming' }
+  /** `stopLabel`: what Stop says, "Stop receiving" unless set (a coding turn's Stop ends the turn itself). */
+  | { kind: 'streaming'; stopLabel?: string }
   | { kind: 'paused' }
 
 export interface ComposerHandle {
@@ -324,7 +325,7 @@ export function Composer({
                 onClick={onStop}
                 className="ml-auto shrink-0 md:ml-0 pointer-coarse:min-h-11"
               >
-                <Square aria-hidden /> {copy.stopReceiving}
+                <Square aria-hidden /> {mode.stopLabel ?? copy.stopReceiving}
               </Button>
             ) : (
               // Paused keeps Send in place, disabled (§7.7): sending is blocked, not gone.

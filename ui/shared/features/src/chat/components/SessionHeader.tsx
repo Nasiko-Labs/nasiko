@@ -1,9 +1,14 @@
-/** An open chat's header (§7.3, §6.10): identity, title (inline rename), totals, View session and the ⋯ menu. */
+/**
+ * An open chat's header (§7.3, §6.10): identity, title (inline rename), totals, View session and the ⋯ menu; a coding
+ * session's state and repository, and Suspend in its menu while it runs. In Code's workspace the breadcrumb starts at Code (the page's nav item) and the
+ * workspace brings its own Previous/Next.
+ */
 import { Link, useNavigate } from '@tanstack/react-router'
-import { Activity, MoreHorizontal } from 'lucide-react'
+import { Activity, FolderGit2, MoreHorizontal } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { PrevNext, type StepVia } from '@nasiko/ui/composites/prev-next'
+import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import {
   DropdownMenu,
@@ -15,6 +20,7 @@ import {
 } from '@nasiko/ui/primitives/dropdown-menu'
 import { Input } from '@nasiko/ui/primitives/input'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/tooltip'
+import { cn } from '@nasiko/ui/lib/utils'
 import { ApiError } from '@nasiko/data-access/client'
 import { siblingsAround } from '@nasiko/app-core/siblings'
 import { useRenameChat } from '../api'
@@ -22,6 +28,8 @@ import { copy } from '../copy'
 import { announce } from '../announce'
 import { fmtCostPerOp, fmtTokens } from '@nasiko/ui/lib/format'
 import { useRailOrder } from '../railOrder'
+import { repoLink, SESSION_STATE_BADGE, sessionStateLabel } from '../coding/session'
+import type { RuntimeState } from '../coding/types'
 import { chatTotals } from '../format'
 import type { ChatIdentity } from '../identity'
 import type { ChatMessage, ChatSessionRow } from '../types'
@@ -44,6 +52,8 @@ export function SessionHeader({
   onExport,
   deleteBlocked,
   onDelete,
+  coding,
+  code,
 }: {
   sessionId: string
   row: ChatSessionRow | undefined
@@ -60,6 +70,18 @@ export function SessionHeader({
   // quirk: §10.6 — delete fails on any request row (FK without cascade), so it is disabled up front.
   deleteBlocked: boolean
   onDelete(): void
+  /**
+   * A coding session's chat: its sandbox's state (none while unknown), the repository it cloned, if any, and Suspend
+   * (offered while it runs; `suspending` while one is under way).
+   */
+  coding?: {
+    state: RuntimeState | null
+    repo: string | null
+    onSuspend?(): void
+    suspending?: boolean
+  }
+  /** Shown in Code's workspace (`ViewProps.code`): its Previous/Next replaces the chat rail's. */
+  code?: { stepper: ReactNode }
 }) {
   const [editing, setEditing] = useState(false)
   /** Set while Rename is chosen from the menu, so the closing menu doesn't pull focus off the input. */
@@ -68,10 +90,13 @@ export function SessionHeader({
     // The app's top bar holds the chat's header: identity and title on the left, its actions, then Previous/Next.
     <TopBar
       pinActions
+      // In Code's workspace the page's own nav item (Code) starts the breadcrumb.
       root={
-        <Link to="/chat" search={{}}>
-          {copy.chatsNav}
-        </Link>
+        code ? undefined : (
+          <Link to="/chat" search={{}}>
+            {copy.chatsNav}
+          </Link>
+        )
       }
       trail={[
         <div key="chat" className="flex min-w-0 items-center gap-2">
@@ -96,6 +121,7 @@ export function SessionHeader({
           {identity ? (
             <IdentityChip identity={identity} className="hidden @min-[480px]:inline-flex" />
           ) : null}
+          {coding ? <CodingFacts state={coding.state} repo={coding.repo} /> : null}
         </div>,
       ]}
       actions={
@@ -152,6 +178,16 @@ export function SessionHeader({
               >
                 {copy.viewSession}
               </DropdownMenuItem>
+              {/* A coding session's sandbox can be put to sleep while it runs (HARNESS_SESSIONS.md §4). */}
+              {coding?.onSuspend && coding.state === 'running' ? (
+                <DropdownMenuItem
+                  className="pointer-coarse:min-h-11"
+                  disabled={coding.suspending}
+                  onClick={coding.onSuspend}
+                >
+                  {copy.sessionActions.suspend}
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuItem
                 className="pointer-coarse:min-h-11"
                 disabled={!row || readOnly}
@@ -187,8 +223,49 @@ export function SessionHeader({
           </DropdownMenu>
         </>
       }
-      stepper={<ChatSiblings sessionId={sessionId} />}
+      stepper={code ? code.stepper : <ChatSiblings sessionId={sessionId} />}
     />
+  )
+}
+
+/** A coding session's state chip and its repository (HARNESS_SESSIONS.md §2, §4), beside the identity. */
+function CodingFacts({ state, repo }: { state: RuntimeState | null; repo: string | null }) {
+  const link = repo ? repoLink(repo) : null
+  const repoClass =
+    'hidden min-w-0 max-w-[28ch] shrink items-center gap-1 text-xs text-muted-foreground @min-[640px]:inline-flex'
+  const repoBody = link ? (
+    <>
+      <FolderGit2 aria-hidden className="size-3.5 shrink-0" />
+      <span className="sr-only">{copy.sessionRepo} </span>
+      <span className="truncate">{link.label}</span>
+    </>
+  ) : null
+  return (
+    <>
+      {state ? (
+        <Badge variant={SESSION_STATE_BADGE[state]} data-testid="session-state">
+          {sessionStateLabel(state)}
+        </Badge>
+      ) : null}
+      {link?.href ? (
+        <a
+          href={link.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={repo ?? undefined}
+          className={cn(
+            repoClass,
+            'underline-offset-4 hover:text-foreground hover:underline pointer-coarse:min-h-11',
+          )}
+        >
+          {repoBody}
+        </a>
+      ) : link ? (
+        <span className={repoClass} title={repo ?? undefined}>
+          {repoBody}
+        </span>
+      ) : null}
+    </>
   )
 }
 

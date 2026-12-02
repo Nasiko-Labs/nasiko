@@ -57,6 +57,14 @@ export interface MockAgent {
   minimal_code_enabled?: boolean
   /** `agents.parking_policy` (column default `auto`); written by `PUT /api/agents/{id}`. */
   parking_policy?: 'auto' | 'resident'
+  /**
+   * `agents.workload_kind` (catalog/models.rs `Agent`, nasiko-cloud-rs eadcdae1c): absent reads as the column default
+   * `agent` (recorded coding agents included); `external` for an agent added by its card's URL, `harness` for a user's
+   * own harness agent (sessions/own_agent.rs, created by the coding-sessions mock).
+   */
+  workload_kind?: 'agent' | 'external' | 'harness'
+  /** `agents.harness_id`: the harness a `harness` agent runs sessions of; absent reads as null. */
+  harness_id?: string | null
 }
 
 export interface AgentsState {
@@ -331,8 +339,17 @@ const capabilities = (a: MockAgent) => ({
   ...a.capabilities,
 })
 
+/** `workload_kind` and `harness_id`, as list rows and the detail both send them (catalog/models.rs, routes.rs). */
+const workloadOf = (a: MockAgent) => ({
+  workload_kind: a.workload_kind ?? 'agent',
+  harness_id: a.harness_id ?? null,
+})
+
 /** A full `Agent` row; the generated type predates `compress_enabled` (catalog/models.rs at 05f22246). */
-export function listRow(a: MockAgent, now: number): S['Agent'] & { compress_enabled: boolean } {
+export function listRow(
+  a: MockAgent,
+  now: number,
+): S['Agent'] & { compress_enabled: boolean } & ReturnType<typeof workloadOf> {
   const row = {
     id: a.id,
     // `minimal_code_enabled` is part of the generated `Agent` now, so it belongs
@@ -361,8 +378,8 @@ export function listRow(a: MockAgent, now: number): S['Agent'] & { compress_enab
     icon_url: a.icon_url,
     documentation_url: a.documentation_url,
   } satisfies S['Agent']
-  // models.rs `Agent` serializes this column on list rows and the PUT reply.
-  return { ...row, compress_enabled: a.compress }
+  // models.rs `Agent` serializes these columns on list rows and the PUT reply; the generated type predates them.
+  return { ...row, compress_enabled: a.compress, ...workloadOf(a) }
 }
 
 /** `AgentDetailResponse`: camelCase except the renamed fields (catalog/routes.rs:616). Status NOT reconciled. */
@@ -411,6 +428,7 @@ export function detailBody(a: MockAgent, canManage: boolean) {
     parking_policy: a.parking_policy ?? 'auto',
     // AgentScaling::honours_resident_policy: true off the Free plane.
     resident_available: true,
+    ...workloadOf(a),
     has_coding_skills: a.skills.some((k) =>
       [k.id, k.name, ...(k.tags ?? [])].some((t) => mentionsCoding(t)),
     ),

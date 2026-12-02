@@ -20,12 +20,22 @@ import {
 } from '@nasiko/features/chat/serverContract'
 import { SHOWCASE_SESSION } from './observability'
 import { SPAWN_CALLS } from './subagents'
+import type { CodingSessionHandle } from './codingSessions'
 import {
   AGENT_1,
   AGENT_2,
   artifact,
   CHAT_SCENARIOS,
+  CODING_HARNESS,
+  CODING_SANDBOX_START_MS,
+  CODING_SESSION,
+  CODING_SESSION_LIMIT_TEXT,
+  CODING_TASK,
+  CODING_TS,
+  codingCanceledFrame,
+  codingSandboxFrame,
   failedWith,
+  isCodingScenario,
   ROUTED_TRACE,
   chainedQuestion,
   routedChainedContinuation,
@@ -33,9 +43,11 @@ import {
   routedReplyOf,
   routedUsage,
   SCENARIO_TRACE,
+  serverTurnResponse,
   sseResponse,
   status,
   type ChatScenario,
+  type CodingScenario,
   type MockFrame,
 } from './chat'
 
@@ -63,6 +75,16 @@ export interface ChatMockContext {
   hasVariant?(v: string): boolean
   /** The mock `me` is a superuser (the seed admin by default; `?superuser=0` or `configureMocks({ superuser })`). */
   superuser?(): boolean
+  /**
+   * The coding-sessions mock's session behind a coding chat (mocks/codingSessions.ts `codingSessionHandle`): the sandbox
+   * state a turn starts and the turn it runs. Null for any other chat; without it the chat row's `runtime_state` stands in.
+   */
+  codingSession?(sessionId: string): CodingSessionHandle | null
+  /**
+   * Called once as the chats are seeded: the coding-sessions mock adds its seeded session there (`?mock=coding-session`,
+   * mocks/codingSessions.ts `seedCodingSession`), whose chat it writes back through `chatMockOpenCodingSession`.
+   */
+  seedCoding?(): void
 }
 
 const withTrace = (ctx: ChatMockContext, frames: MockFrame[]): MockFrame[] => {
@@ -110,6 +132,22 @@ let waiting = false
 let standalonePending: { row: HitlDto; othersOnly: boolean }[] = []
 /** `pending-flaky`: polls answered so far (success once, fail the next 3, then work). */
 let pendingPolls = 0
+/**
+ * Coding turns by task id (sessions/tasks.rs): the running one, which `tasks/cancel` cuts short, and finished ones,
+ * which it refuses.
+ */
+let codingTasks = new Map<
+  string,
+  {
+    sessionId: string
+    agentId: string
+    live: boolean
+    /** Cuts the turn's stream short: its `canceled` frame goes out in place of what is left. */
+    cancel: AbortController
+    /** Ends the turn: no longer running, and what the agent said so far is saved. */
+    end(): void
+  }
+>()
 
 export function resetChatMock() {
   chats = new Map()
@@ -128,7 +166,18 @@ export function resetChatMock() {
   waiting = false
   standalonePending = []
   pendingPolls = 0
+  for (const t of codingTasks.values()) t.cancel.abort()
+  codingTasks = new Map()
 }
+
+/** Tests: the coding turns dispatched so far, oldest first, and whether each still runs. */
+export const chatMockCodingTasks = () =>
+  [...codingTasks.entries()].map(([taskId, t]) => ({
+    taskId,
+    sessionId: t.sessionId,
+    agentId: t.agentId,
+    live: t.live,
+  }))
 
 /** Tests: force a stream scenario, make assistant saves fail with a 500, or delay create. */
 export function configureChatMock(opts: {
@@ -160,6 +209,108 @@ export const chatMockRequests = (sessionId: string): HitlDto[] => chats.get(sess
 
 const isRoutedScenario = (sc: ChatScenario | null | undefined): sc is ChatScenario =>
   !!sc && (sc.startsWith('routed-') || sc === 'create-slow')
+
+/** A coding turn's frames with its own ids, harness and time in place of the scenario's placeholders. */
+function codingFrames(
+  frames: readonly MockFrame[],
+  ids: { taskId: string; sessionId: string; harness: string; ts: string },
+): MockFrame[] {
+  return frames.map((f) =>
+    f.data === undefined
+      ? f
+      : {
+          ...f,
+          data: JSON.parse(
+            JSON.stringify(f.data)
+              .replaceAll(CODING_TASK, ids.taskId)
+              .replaceAll(CODING_SESSION, ids.sessionId)
+              .replaceAll(CODING_HARNESS, ids.harness)
+              .replaceAll(CODING_TS, ids.ts),
+          ) as unknown,
+        },
+  )
+}
+
+/** `ensure_coding_chat_session`'s cut: 60 bytes of UTF-8 (Rust's `str::len`). */
+const CODING_TITLE_BYTES = 60
+const utf8 = new TextEncoder()
+
+/**
+ * a2a_dispatch.rs `ensure_coding_chat_session`: a session's title from its first message, trimmed, and past 60 UTF-8
+ * bytes cut on a character boundary at or below 60, with "…".
+ */
+export const codingTitle = (message: string) => {
+  const t = message.trim()
+  if (utf8.encode(t).length <= CODING_TITLE_BYTES) return t
+  let bytes = 0
+  let cut = ''
+  for (const ch of t) {
+    bytes += utf8.encode(ch).length
+    if (bytes > CODING_TITLE_BYTES) break
+    cut += ch
+  }
+  return `${cut}…`
+}
+
+/** coding/events.rs `ToolStatus` as the reply's saved tool calls record it (`CodingAgentToolCallStatus`). */
+const SAVED_TOOL_STATUS: Record<string, string> = {
+  pending: 'pending',
+  awaiting_approval: 'pending',
+  approved: 'running',
+  in_progress: 'running',
+  completed: 'succeeded',
+  failed: 'failed',
+  rejected: 'denied',
+  expired: 'timed_out',
+  canceled: 'cancelled',
+}
+
+/**
+ * A coding turn's tool calls as its saved reply carries them (coding/turn.rs `reply_metadata`): metadata only, no
+ * arguments or output, each call folded from its `tool` events by `tool_id`, in the order first seen.
+ */
+type SavedToolCall = Record<string, unknown> & { id: string }
+function foldToolEvent(calls: SavedToolCall[], d: Data) {
+  if (d.event !== 'tool' || typeof d.tool_id !== 'string') return
+  let call = calls.find((c) => c.id === d.tool_id)
+  if (!call) {
+    call = {
+      id: d.tool_id,
+      name: '',
+      kind: 'other',
+      status: 'unknown',
+      association: 'exact',
+      timestamp_quality: 'exact',
+    }
+    calls.push(call)
+  }
+  if (typeof d.title === 'string') call.name = d.title
+  if (typeof d.tool_kind === 'string') call.kind = d.tool_kind
+  if (typeof d.status === 'string') call.status = SAVED_TOOL_STATUS[d.status] ?? 'unknown'
+  if (typeof d.started_at === 'string') call.started_at = d.started_at
+  if (typeof d.ended_at === 'string') call.ended_at = d.ended_at
+  if (typeof call.started_at === 'string' && typeof call.ended_at === 'string')
+    call.duration_ms = Math.max(0, Date.parse(call.ended_at) - Date.parse(call.started_at))
+}
+
+/** A saved coding reply's `metadata`: its tool calls under `coding_agent`, or none when it made none. */
+const codingReplyMetadata = (calls: readonly SavedToolCall[]) =>
+  calls.length
+    ? {
+        coding_agent: {
+          capture_policy: 'metadata_only',
+          tool_calls: calls.map((c) => ({ ...c, name: c.name || String(c.kind) })),
+        },
+      }
+    : null
+
+/** coding/sse.rs `working_sse_tagged`'s `metadata.kind`, if the frame has one. */
+const frameKind = (f: MockFrame) =>
+  (f.data as { statusUpdate?: { metadata?: { kind?: string } } } | undefined)?.statusUpdate
+    ?.metadata?.kind
+
+/** sessions/admission.rs `SessionRefusal::sessions_disabled`. */
+const SESSIONS_OFF = 'coding sessions are not enabled on this server'
 
 /** The display form `tool_call.agent` carries (tool.rs:80-86 then react_loop.rs:817-820). */
 const displayName = (name: string) => name.replace(/[-_ ./]/g, '-')
@@ -270,6 +421,93 @@ export function chatMockProxyTurn(
   }
 }
 
+/** A seeded coding session's chat (`chatMockOpenCodingSession`'s `earlier`). */
+export interface CodingChatSeed {
+  title: string
+  at: number
+  runtimeState: string
+  turns: {
+    user: string
+    reply: string
+    at: number
+    /** The turn's tool calls, saved on its reply (coding/turn.rs `reply_metadata`), timed from `at`. */
+    toolCalls?: {
+      id: string
+      name: string
+      kind: string
+      status: string
+      afterMs: number
+      ms: number
+    }[]
+  }[]
+}
+
+/**
+ * The chat row `POST /api/sessions` writes (sessions/model.rs `SessionStore::create`): titled "Coding session", on the
+ * user's harness agent, with no `agent_url`; the list adds the agent's `harness` and the session's `runtime_state`
+ * (chat/routes.rs `SESSION_LIST_SELECT`), which the coding-sessions mock keeps in step through `setRuntimeState`.
+ */
+export function chatMockOpenCodingSession(
+  ctx: ChatMockContext,
+  session: {
+    sessionId: string
+    agent: { id: string; name: string }
+    harness: string
+    /** A seeded session's past (`seedCodingSession`): its title, when it opened, its sandbox now and its turns. */
+    earlier?: CodingChatSeed
+  },
+): { setRuntimeState(state: string): void; title(): string | null; remove(): void } {
+  seed(ctx)
+  const { earlier } = session
+  const at = earlier?.at ?? ctx.now()
+  const messages = (earlier?.turns ?? []).flatMap((t) => [
+    msg(session.sessionId, 'user', t.user, t.at),
+    {
+      ...msg(session.sessionId, 'assistant', t.reply, t.at + 60_000),
+      metadata: codingReplyMetadata(
+        (t.toolCalls ?? []).map(({ afterMs, ms, ...c }) => ({
+          ...c,
+          started_at: iso(t.at + afterMs),
+          ended_at: iso(t.at + afterMs + ms),
+          duration_ms: ms,
+          association: 'exact',
+          timestamp_quality: 'exact',
+        })),
+      ),
+    },
+  ])
+  const chat: StoredChat = {
+    row: {
+      ...row(
+        ctx,
+        session.sessionId,
+        session.agent.id,
+        session.agent.name,
+        earlier?.title ?? CODING_SESSION_TITLE,
+        at,
+        Date.parse(messages.at(-1)?.timestamp ?? '') || at,
+      ),
+      agent_url: null,
+      harness: session.harness,
+      runtime_state: earlier?.runtimeState ?? 'starting',
+    },
+    messages,
+    hitl: [],
+  }
+  chats.set(session.sessionId, chat)
+  return {
+    setRuntimeState: (state) => {
+      chat.row = { ...chat.row, runtime_state: state }
+    },
+    // The chat's title as the list has it now (the first message renames it), as the session list joins it in
+    // (sessions/model.rs `list_for_user`: `s.title`); null once the chat is gone.
+    title: () => chats.get(session.sessionId)?.row.title ?? null,
+    remove: () => {
+      chats.delete(session.sessionId)
+    },
+  }
+}
+
 const iso = (ms: number) => new Date(ms).toISOString()
 /**
  * The file parts of a multipart body, by hand: Node's `Request.formData()` rejects the bodies
@@ -361,6 +599,7 @@ function seed(ctx: ChatMockContext) {
   seeded = true
   // A workspace fresh from setup (`try-run`, mocks/tryRun.ts) has had no chats yet.
   if (ctx.hasVariant?.('try-run')) return
+  ctx.seedCoding?.()
   const now = ctx.now()
   const running = ctx.agents().filter((a) => a.running)
   const a = running[0]
@@ -940,6 +1179,9 @@ function row(
     updated_at: iso(updated),
     agent_name: agentName,
     is_coding_agent: false,
+    // `ChatSessionView` (chat/models.rs): set only on a coding session's row (`chatMockOpenCodingSession`).
+    harness: null,
+    runtime_state: null,
     last_message: null,
     message_count: 0,
     trace_count: 0,
@@ -1161,6 +1403,121 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     const c = chats.get(sid)
     return c && c.row.user_id === ctx.userId() ? c : null
   }
+  /** The caller's coding chat a message to `agentId` (the harness agent's id, or its name `harness-<id>`) goes to. */
+  const codingChat = (sessionId: string, agentId: string) => {
+    const c = own(sessionId)
+    return c?.row.harness && (c.row.agent_id === agentId || agentId === `harness-${c.row.harness}`)
+      ? c
+      : null
+  }
+  /**
+   * A coding session's turn (a2a_dispatch.rs coding dispatch, sessions/turn.rs `run_harness_turn_sse`). Refused before
+   * any frame while sessions are off (403 `-32610` under the request's id, sessions/admission.rs) or while a turn holds
+   * the session (409 `-32608`). Otherwise the chat is retitled from its first message while it has no reply
+   * (`ensure_coding_chat_session`), the user row is saved only when the client doesn't own it (no
+   * `metadata.session_id`), and the turn streams: opening with the `sandbox` frame while the session's sandbox isn't
+   * running (which then runs), and saving what the agent said when it ends (coding/turn.rs `drive_turn`), completed or
+   * cancelled, with its tool calls (`reply_metadata`). As the server's, a turn runs on when its reader stops reading;
+   * only `tasks/cancel` ends it early. Refused before any frame too when every session is in use (409 `-32611`).
+   */
+  const codingDispatch = (
+    c: StoredChat,
+    message: string,
+    clientOwnsUser: boolean,
+    rpcId: unknown,
+  ): Response => {
+    const sessionId = c.row.session_id
+    const picked = fixedScenario ?? ctx.scenario()
+    const scenario: CodingScenario = isCodingScenario(picked) ? picked : 'coding-plain'
+    if (scenario === 'coding-sessions-off' || ctx.hasVariant?.('coding-off'))
+      return HttpResponse.json(
+        {
+          jsonrpc: '2.0',
+          id: rpcId ?? null,
+          error: {
+            code: -32610,
+            message: SESSIONS_OFF,
+            data: { error: SESSIONS_OFF, code: 'harness_sessions_disabled' },
+          },
+        },
+        { status: 403 },
+      )
+    const busy = [...codingTasks.values()].some((t) => t.live && t.sessionId === sessionId)
+    if (scenario === 'coding-busy' || busy)
+      return rpcError(409, -32608, 'another turn is already running for this session')
+    // sessions/room.rs: every running session of the harness agent is mid-turn, so none could be suspended for room.
+    if (scenario === 'coding-limit-refused') return rpcError(409, -32611, CODING_SESSION_LIMIT_TEXT)
+    if (
+      c.row.title === CODING_SESSION_TITLE &&
+      message.trim() &&
+      !c.messages.some((m) => m.role === 'assistant')
+    )
+      c.row = { ...c.row, title: codingTitle(message) }
+    if (!clientOwnsUser) c.messages.push(msg(sessionId, 'user', message, ctx.now()))
+    const session = ctx.codingSession?.(sessionId) ?? null
+    const setState = (state: string) => {
+      if (session) session.setRuntimeState(state)
+      else c.row = { ...c.row, runtime_state: state }
+    }
+    // Only a turn that runs starts its sandbox; one that cannot start leaves the session as it was.
+    const runs = scenario === 'coding-plain' || scenario === 'coding-fails-midway'
+    const wakes = runs && (session?.runtimeState ?? c.row.runtime_state) !== 'running'
+    if (wakes) setState('starting')
+    const script = CHAT_SCENARIOS[scenario]
+    const taskId = id('0de')
+    const ids = { taskId, sessionId, harness: c.row.harness ?? '', ts: iso(ctx.now()) }
+    const frames = codingFrames(
+      wakes
+        ? [
+            codingSandboxFrame,
+            { ...script[0], delayMs: CODING_SANDBOX_START_MS },
+            ...script.slice(1),
+          ]
+        : script,
+      ids,
+    )
+    let reply = ''
+    const toolCalls: SavedToolCall[] = []
+    let started = !wakes
+    const task = {
+      sessionId,
+      agentId: c.row.agent_id ?? '',
+      live: true,
+      cancel: new AbortController(),
+      end() {
+        if (!task.live) return
+        task.live = false
+        session?.setRunningTurn(null)
+        // A turn that ran leaves its session running (an open answers `starting`; the first turn finds it up).
+        if (runs && (session?.runtimeState ?? c.row.runtime_state) === 'starting')
+          setState('running')
+        if (!reply.trim()) return
+        c.messages.push({
+          ...msg(sessionId, 'assistant', reply, ctx.now()),
+          metadata: codingReplyMetadata(toolCalls),
+        })
+        c.row = { ...c.row, updated_at: iso(ctx.now()) }
+      },
+    }
+    codingTasks.set(taskId, task)
+    session?.setRunningTurn(taskId)
+    // As the server's, the turn runs on when its reader leaves, until it ends or `tasks/cancel` cuts it short.
+    return serverTurnResponse(frames, {
+      interrupt: { signal: task.cancel.signal, ending: codingFrames([codingCanceledFrame], ids) },
+      onFrame: (f) => {
+        if (!started && frameKind(f) !== 'sandbox') {
+          started = true
+          setState('running')
+        }
+        for (const d of dataParts(f)) {
+          if (d.event === 'message' && d.final !== true && typeof d.text === 'string')
+            reply += d.text
+          foldToolEvent(toolCalls, d)
+        }
+      },
+      onDone: () => task.end(),
+    })
+  }
   /** Uploaded files by id, unattached until a message claims them (`chat_message_files`). */
   const files = new Map<string, { part: FilePart; sessionId: string; messageId: string | null }>()
   return [
@@ -1265,6 +1622,23 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       if (denied) return denied
       const c = own(String(params.id))
       if (!c) return new HttpResponse(null, { status: 404 })
+      // A coding session's chat is deleted as every harness session is (chat/routes.rs `delete_harness_session`,
+      // sessions/delete.rs): never while a turn holds it (409 `session_busy`), and with its session. Its approvals
+      // name no chat, so they never block it.
+      if (c.row.harness) {
+        const session = ctx.codingSession?.(c.row.session_id) ?? null
+        const running = [...codingTasks.values()].some(
+          (t) => t.live && t.sessionId === c.row.session_id,
+        )
+        if (running || session?.busy)
+          return HttpResponse.json(
+            { error: 'a turn is using this session', code: 'session_busy' },
+            { status: 409 },
+          )
+        if (session) session.remove()
+        else chats.delete(c.row.session_id)
+        return new HttpResponse(null, { status: 204 })
+      }
       if (c.hitl.length) return text('internal error', 500)
       chats.delete(String(params.id))
       return new HttpResponse(null, { status: 204 })
@@ -1630,11 +2004,51 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       return HttpResponse.json(h)
     }),
 
+    // POST /api/agents/{id}: the agent proxy, here only a harness agent's `tasks/cancel` (sessions/tasks.rs `handle`,
+    // `cancel`): the Task `canceled`; a turn that already ended is -32002, a task this caller can't see -32001, both
+    // HTTP 200. Any other agent, or method, is left to the handlers after this one (the body is read from a clone).
+    http.post('/api/agents/:id', async ({ params, request }) => {
+      const agentId = String(params.id)
+      if (![...chats.values()].some((c) => c.row.harness && c.row.agent_id === agentId))
+        return undefined
+      const body = (await request
+        .clone()
+        .json()
+        .catch(() => null)) as {
+        id?: unknown
+        method?: unknown
+        params?: { id?: unknown }
+      } | null
+      if (body?.method !== 'tasks/cancel' && body?.method !== 'CancelTask') return undefined
+      if (!ctx.loggedIn()) return unauthorized()
+      const rpcId = body.id ?? null
+      const answer = (result: object) => HttpResponse.json({ jsonrpc: '2.0', id: rpcId, ...result })
+      const taskId = typeof body.params?.id === 'string' ? body.params.id : ''
+      if (!taskId) return answer({ error: { code: -32602, message: 'params.id is required' } })
+      const task = codingTasks.get(taskId)
+      if (!task || task.agentId !== agentId || !own(task.sessionId))
+        return answer({ error: { code: -32001, message: `Task not found: ${taskId}` } })
+      // A turn that ended, or one already being cancelled, leaves nothing to cancel.
+      if (!task.live || task.cancel.signal.aborted)
+        return answer({ error: { code: -32002, message: `Task cannot be canceled: ${taskId}` } })
+      // The server answers once the turn has wound down, as canceled.
+      task.cancel.abort()
+      task.end()
+      return answer({
+        result: {
+          id: taskId,
+          contextId: task.sessionId,
+          status: { state: 'TASK_STATE_CANCELED', timestamp: iso(ctx.now()) },
+        },
+      })
+    }),
+
     // POST /api/orchestrator/a2a: always SSE; JSON-RPC errors before any frame (a2a_dispatch.rs:122).
     http.post('/api/orchestrator/a2a', async ({ request }) => {
       if (!ctx.loggedIn()) return unauthorized()
       seed(ctx)
       const body = (await request.json().catch(() => ({}))) as {
+        id?: unknown
         params?: {
           message?: { contextId?: string; parts?: { text?: string }[] }
           metadata?: Record<string, unknown>
@@ -1708,11 +2122,15 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       if (!text0.trim()) return rpcError(400, -32602, 'message has no text')
       // No agent_id (or "orchestrator"): the ReAct orchestrator (a2a_dispatch.rs:199, 584-592).
       if (!agentId || agentId === 'orchestrator') return routedDispatch(sessionId, text0)
+      // The user's own harness agent, under one of their coding sessions: a parked agent is no obstacle.
+      const coding = codingChat(String(body.params?.message?.contextId ?? sessionId), agentId)
+      if (coding) return codingDispatch(coding, text0, typeof meta.session_id === 'string', body.id)
       // resolve_agent filters on status = 'running' (a2a_dispatch.rs:1067-1074): a stopped agent is AgentNotFound too.
       const agent = ctx.agents().find((a) => (a.id === agentId || a.name === agentId) && a.running)
       if (!agent) return rpcError(404, -32604, `agent '${agentId}' not found or not running`)
       const picked = fixedScenario ?? ctx.scenario()
-      const scenario = picked && !isRoutedScenario(picked) ? picked : 'direct-steps'
+      const scenario =
+        picked && !isRoutedScenario(picked) && !isCodingScenario(picked) ? picked : 'direct-steps'
       const c = chats.get(sessionId)
       if (HITL_SCENARIOS[scenario] && c) {
         const hitlFrame = CHAT_SCENARIOS[scenario].find((f) =>

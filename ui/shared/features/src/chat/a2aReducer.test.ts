@@ -118,7 +118,7 @@ describe('classifyFrame shapes', () => {
   it('ignores a malformed hitl part', () => {
     expect(
       classifyFrame(status('TASK_STATE_WORKING', [dataPart({ type: 'hitl', kind: 'nope' })])),
-    ).toEqual([{ type: 'status', state: 'working', text: '' }])
+    ).toEqual([{ type: 'status', state: 'working', text: '', taskId: 'task-5eed' }])
   })
 
   it('ignores unknown shapes', () => {

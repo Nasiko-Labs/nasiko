@@ -46,7 +46,22 @@ const PUBLIC = {
     'sessionLookup',
     // Home's try-a-run card sends one real turn to the agent it offers.
     'runOnce',
+    // The Overview's recent chats name a coding session for its harness from the catalog, as the rail does.
+    'coding/api',
+    // Code (features/code), coding sessions' one home: it starts sessions with Chat's start flow, shows their state and
+    // repository as the chat header does, renders a session's conversation as Chat renders it, and speaks through
+    // Chat's one live region.
+    'coding/start',
+    'coding/session',
+    'CodingConversation',
+    'components/StatusAnnouncer',
+    'announce',
+    // A coding session's Suspend and Delete, the same calls and words in Code's lists as in the workspace header.
+    'coding/actions',
   ],
+  // Code: the shell's `_app` layout runs its nav rule; Home's card, Coding harnesses' button and the starting guide's
+  // link show only while it does (`useCodeHarnesses`).
+  code: ['nav'],
   // The onboarding guide's Coding harnesses step shows the CLI installer the CLI guide does.
   // Every guide that hands out the CLI connects it to this server first (`commands`).
   cli: ['copy', 'commands'],
@@ -187,8 +202,6 @@ const PUBLIC = {
   ],
   // The hairline rows every Settings page is built from (EE uses them too).
   settings: ['components/SettingRow', 'components/Chosen', 'components/tileStyles'],
-  // Evals' entry points: Observe › Sessions picks sessions to test, Monitor shows the Claude Code spend card.
-  evals: ['EntryPoints', 'picker'],
   sessions: ['api', 'search', 'LogDrawer'],
   tokenops: [
     'api',
@@ -202,15 +215,13 @@ const PUBLIC = {
     'series',
     // The budget burn's Table view shares the chart panels' table shell (plans/feat-budget-burn.md F1).
     'components/ChartTable',
-    // Evals' sort and filter switches (docs/superpowers/specs/2026-11-27-evals-redesign.md).
-    'components/Segmented',
   ],
   // The session ledger (PR1b) shares the session pages' breadcrumb.
   trace: ['api', 'Waterfall', 'Crumbs'],
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
-  // The chat's composer mounts the session-mode picker for a conversation with a harness agent.
-  'session-modes': ['SessionModePicker', 'NewSessionModePicker'],
+  // The session-mode picker: no page mounts it yet. The PR that does adds the modules it imports (`SessionModePicker`).
+  'session-modes': [],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */
@@ -467,10 +478,7 @@ export default tseslint.config(
       ],
     },
   },
-  {
-    files: ['shared/app-core/src/env.ts', '**/mobile/app/src/env.ts'],
-    rules: { 'no-restricted-syntax': 'off' },
-  },
+  { files: ['shared/app-core/src/env.ts'], rules: { 'no-restricted-syntax': 'off' } },
   {
     files: ['shared/app-shell/src/routes/**', '*/*/src/routes/**', '*/*/*/src/routes/**'],
     rules: { 'react-refresh/only-export-components': 'off' },

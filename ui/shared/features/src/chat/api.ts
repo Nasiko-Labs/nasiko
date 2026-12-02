@@ -18,6 +18,7 @@ import { createLimiter } from '@nasiko/features/observability/limiter'
 import { ApiError, apiFetch, withQuery } from '@nasiko/data-access/client'
 import { flowAgents, type FlowDetail } from './activity'
 import { unwrapMessagesPage, unwrapPending, unwrapSession, unwrapSessionsPage } from './normalize'
+import { codingSessionKeys } from './coding/api'
 import { chatKeys } from './keys'
 import { forgetSessionLookup } from './sessionLookup'
 import { tuning } from './tuning'
@@ -75,6 +76,19 @@ const historyQuery = (sessionId: string) =>
   })
 
 /** The chat routes' prefetch (plan §8 Phase 3): the rail's first page, and the open chat's newest history page. */
+/**
+ * The list as the server has it now, for code that must know (whether an open that got no clear answer created a
+ * session): its loaded pages read again, or its first page when nothing holds it yet.
+ */
+export const readChatSessionsNow = (client: QueryClient) =>
+  client.getQueryData(chatKeys.list)
+    ? client.refetchQueries({ queryKey: chatKeys.list, exact: true })
+    : client.fetchInfiniteQuery(sessionsQuery)
+
+/** The list, from the cache when it holds it, else read once. */
+export const ensureChatSessions = (client: QueryClient) =>
+  client.ensureInfiniteQueryData(sessionsQuery)
+
 export function prefetchChat(client: QueryClient, sessionId?: string) {
   void client.prefetchInfiniteQuery(sessionsQuery)
   if (sessionId) void client.prefetchInfiniteQuery(historyQuery(sessionId))
@@ -144,7 +158,7 @@ export function removeSessionRow(client: QueryClient, sessionId: string) {
 }
 
 export const createSession = async (
-  body: { session_id: string; agent_id?: string; first_prompt: string; mode?: string },
+  body: { session_id: string; agent_id?: string; first_prompt: string },
   signal?: AbortSignal,
 ) =>
   unwrapSession(
@@ -184,20 +198,6 @@ export async function uploadChatFiles(
     size: r.size_bytes,
     mime: r.mime_type,
   }))
-}
-
-/**
- * Ask the agent for the reply to a direct chat's failed last turn (`POST /api/chat/sessions/{id}/collect`,
- * `oss/server/src/chat/collect.rs`): a durable agent finishes a task cut off by a restart, and the server
- * writes its reply over the failed turn. True once history holds the reply. The server waits up to 75 s
- * for the task to settle, so this sets no deadline of its own.
- */
-export async function collectReply(sessionId: string): Promise<boolean> {
-  const body = await apiFetch<{ collected?: unknown }>(
-    `${SESSIONS}/${encodeURIComponent(sessionId)}/collect`,
-    { method: 'POST', timeout: 0 },
-  )
-  return body?.collected === true
 }
 
 /**
@@ -248,15 +248,33 @@ export function useRenameChat(sessionId: string) {
     // PUT returns a bare ChatSession (no agent_name, is_coding_agent or rollups): merge only the
     // title into the list row, or the rail would lose the agent and a recorded chat its badge.
     onSuccess: (row) => {
-      const prev = sessionRows(client.getQueryData(chatKeys.list)).find(
-        (r) => r.session_id === sessionId,
-      )
-      upsertSessionRow(
-        client,
-        prev ? { ...prev, title: row.title, updated_at: row.updated_at ?? prev.updated_at } : row,
-      )
+      const list = client.getQueryData<InfiniteData<CursorPage<ChatSessionRow>>>(chatKeys.list)
+      const prev = sessionRows(list).find((r) => r.session_id === sessionId)
+      // With no list loaded (Code renames from its own list) there is nothing to merge into: a one-row list made of
+      // the bare row would stand in for the whole list.
+      if (prev || list)
+        upsertSessionRow(
+          client,
+          prev ? { ...prev, title: row.title, updated_at: row.updated_at ?? prev.updated_at } : row,
+        )
+      // A coding session's title is its chat's: Code's list and the session read it from there.
+      void client.invalidateQueries({ queryKey: codingSessionKeys.list })
+      void client.invalidateQueries({ queryKey: codingSessionKeys.session(sessionId) })
     },
   })
+}
+
+/**
+ * Forget a deleted chat wherever it is cached: the list's row, its history, the lookup past the rail's pages, and the
+ * Sessions / trace page's Open chat probe (v1c §5.10).
+ */
+export function forgetChat(client: QueryClient, sessionId: string) {
+  removeSessionRow(client, sessionId)
+  client.removeQueries({ queryKey: chatKeys.history(sessionId) })
+  // A chat found past the rail must not come back from the lookup cache.
+  forgetSessionLookup(sessionId)
+  client.removeQueries({ queryKey: chatKeys.lookup(sessionId) })
+  client.removeQueries({ queryKey: chatKeys.probe(sessionId) })
 }
 
 export function useDeleteChat(sessionId: string) {
@@ -264,15 +282,7 @@ export function useDeleteChat(sessionId: string) {
   return useMutation({
     mutationFn: () =>
       apiFetch<unknown>(`${SESSIONS}/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
-    onSuccess: () => {
-      removeSessionRow(client, sessionId)
-      client.removeQueries({ queryKey: chatKeys.history(sessionId) })
-      // A chat found past the rail must not come back from the lookup cache.
-      forgetSessionLookup(sessionId)
-      client.removeQueries({ queryKey: chatKeys.lookup(sessionId) })
-      // Sessions and the trace page stop offering Open chat for it (v1c §5.10).
-      client.removeQueries({ queryKey: chatKeys.probe(sessionId) })
-    },
+    onSuccess: () => forgetChat(client, sessionId),
   })
 }
 

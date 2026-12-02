@@ -238,6 +238,7 @@ export function externalAgentHandlers(ctx: Ctx): HttpHandler[] {
         agentAcl: [],
         rollback: null,
         metadata: metadataFor(read),
+        workload_kind: 'external',
       }
       // A renamed card at the same endpoint: the owner's old agent there is marked (`mark_renamed`).
       for (const old of state.agents)

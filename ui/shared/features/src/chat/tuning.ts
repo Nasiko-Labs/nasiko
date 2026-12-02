@@ -34,6 +34,8 @@ const DEFAULTS = {
   STATUS_POLL_MS: 15_000,
   /** History refresh while a chat is waiting on a request (expiry unlocks it). */
   PENDING_POLL_MS: 30_000,
+  /** The coding harness catalog (`GET /api/harnesses`) is read again after this long; it changes with a server restart. */
+  HARNESSES_STALE_MS: 5 * 60_000,
   /** Unreadable `data:` lines skipped before the turn fails. */
   MAX_BAD_FRAMES: 20,
   /** One SSE event, in characters. */
@@ -85,6 +87,12 @@ const DEFAULTS = {
   /** After a routed turn ends, history re-checks for its saved reply: this many, backing off from ROUTED_RECHECK_MS. */
   ROUTED_RECHECKS: 3,
   ROUTED_RECHECK_MS: 1_500,
+  /**
+   * After a coding turn ends, history re-checks for the reply the server saves as the turn winds down (just after its
+   * last frame): this many, backing off from CODING_RECHECK_MS.
+   */
+  CODING_RECHECKS: 3,
+  CODING_RECHECK_MS: 500,
   /** A routed resume whose chat lock is held (release in flight, or another tab) retries this often, this many times. */
   RESUME_LOCK_RETRIES: 60,
   RESUME_LOCK_RETRY_MS: 500,
@@ -95,12 +103,19 @@ const DEFAULTS = {
   /** A harness session's tool calls tracked per turn (their approval cards read them), and plan entries shown. */
   MAX_CODING_TOOLS: 200,
   MAX_PLAN_ENTRIES: 100,
-  /** Changed files (the server sends up to 200 per event), mode notices and characters of thoughts kept per turn. */
-  MAX_CHANGED_FILES: 200,
-  MAX_CODING_NOTICES: 50,
-  MAX_THOUGHT_CHARS: 8_000,
-  /** Turns whose tool calls, plan and changed files stay shown after the turn ends (in memory, never stored). */
-  CODING_MEMORY_MAX: 50,
+  /** A harness session's turn warnings kept (the server sends one or two). */
+  MAX_CODING_WARNINGS: 20,
+  /**
+   * Stop on a coding turn waits this long for `tasks/cancel` before it stops reading anyway. The server answers once
+   * the turn winds down, within about 12 s (sessions/tasks.rs).
+   */
+  CANCEL_TASK_TIMEOUT_MS: 15_000,
+  /**
+   * An open of a coding session that got no clear answer is looked for in the chat list: a coding session of that
+   * harness the list didn't hold before the click, created no earlier than this before it (the server's clock, not
+   * this one, stamps `created_at`).
+   */
+  OPEN_SESSION_CLOCK_SLACK_MS: 10 * 60_000,
   /** Turn ends kept per registry (NE-4); oldest first out. */
   TURN_ENDS_MAX: 200,
   /** Request ids the Waiting index keeps (v1c EN10); oldest first out. */

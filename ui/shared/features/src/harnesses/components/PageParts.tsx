@@ -3,14 +3,16 @@
  * summary, the Individual level in its full form (usage endpoint) and its degraded form (live fallback).
  */
 import type { ReactNode } from 'react'
-import { AlertTriangle } from 'lucide-react'
+import { Link } from '@tanstack/react-router'
+import { AlertTriangle, CodeXml } from 'lucide-react'
 import { Alert, AlertDescription } from '@nasiko/ui/primitives/alert'
 import { Badge } from '@nasiko/ui/primitives/badge'
-import { Button } from '@nasiko/ui/primitives/button'
+import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
 import { Toggle } from '@nasiko/ui/primitives/toggle'
 import { harnessNarrative } from '@nasiko/features/narrative/harness'
 import type { ResolvedWindow } from '@nasiko/features/tokenops/window'
+import { useCodeHarnesses } from '@nasiko/features/code/nav'
 import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { Reveal, RevealItem } from '@nasiko/ui/composites/reveal'
@@ -135,7 +137,24 @@ function StatusLine({ notice }: { notice: Notice | null }) {
   )
 }
 
-/** Title, breadcrumb, window, Compare, the preview badge, at most one status line, and the refresh alert. */
+/**
+ * Into Code (`/code`), where a harness runs in a sandbox of its own on this server; only while Code lists a harness
+ * (`code/nav.ts`), as its sidebar item.
+ */
+function RunOnOpenRuntime() {
+  if (!useCodeHarnesses()) return null
+  return (
+    <Link
+      to="/code"
+      {...asButton({ variant: 'outline', size: 'sm', className: 'pointer-coarse:min-h-11' })}
+    >
+      <CodeXml aria-hidden />
+      {copy.runOnOpenRuntime}
+    </Link>
+  )
+}
+
+/** Title, breadcrumb, window, Compare, the preview badge, Run one on Open Runtime, at most one status line, and the refresh alert. */
 export function HarnessHeader({
   search,
   setSearch,
@@ -199,6 +218,7 @@ export function HarnessHeader({
                 {copy.previewBadge}
               </Badge>
             ) : null}
+            <RunOnOpenRuntime />
             {extra}
           </>
         }

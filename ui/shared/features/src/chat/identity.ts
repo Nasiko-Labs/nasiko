@@ -7,11 +7,11 @@ import { copy } from './copy'
 import { agentLabel, chatKind, statusLabel, type ChatKind } from './format'
 import type { ChatSessionRow } from './types'
 
-export type IdentityKind = 'agent' | 'orchestrator' | 'recorded' | 'removed'
+export type IdentityKind = 'agent' | 'orchestrator' | 'recorded' | 'removed' | 'coding'
 
 export interface ChatIdentity {
   kind: IdentityKind
-  /** The display name: the agent's, "Orchestrator", the harness agent's, or "Agent removed". */
+  /** The display name: the agent's, "Orchestrator", the harness agent's, a coding session's harness, or "Agent removed". */
   name: string
   /** Line 2 of a rail row: the name, or the kind in words for Recorded and Removed (DS7). */
   railLabel: string
@@ -27,6 +27,29 @@ const KIND: Record<ChatKind, IdentityKind> = {
   routed: 'orchestrator',
   recorded: 'recorded',
   removed: 'removed',
+  coding: 'coding',
+}
+
+/** A harness from the catalog (`GET /api/harnesses`), as far as a chat's identity needs it. */
+export interface HarnessName {
+  id: string
+  name: string
+}
+
+/**
+ * A coding session's harness as people read it: the catalog's name ("Codex"), else the id made readable
+ * (`claude-code` → "Claude Code"), so a harness the catalog no longer lists still has a name.
+ */
+export function harnessName(id: string, harnesses?: readonly HarnessName[]): string {
+  const listed = harnesses?.find((h) => h.id === id)?.name.trim()
+  if (listed) return listed
+  return (
+    id
+      .split(/[\s_.-]+/)
+      .filter(Boolean)
+      .map((w) => w[0].toUpperCase() + w.slice(1))
+      .join(' ') || id
+  )
 }
 
 /**
@@ -41,10 +64,18 @@ export function recordedName(raw: string | null | undefined, username?: string):
     : name
 }
 
+/**
+ * `harnesses` is the harness catalog (`useHarnesses`), which names a coding session's harness; without it the name is
+ * the id made readable.
+ */
 export function chatIdentity(
-  row: Pick<ChatSessionRow, 'agent_id' | 'agent_url' | 'is_coding_agent' | 'agent_name'>,
+  row: Pick<
+    ChatSessionRow,
+    'agent_id' | 'agent_url' | 'is_coding_agent' | 'agent_name' | 'harness'
+  >,
   byId: ReadonlyMap<string, Agent> | undefined,
   username?: string,
+  harnesses?: readonly HarnessName[],
 ): ChatIdentity {
   const kind = KIND[chatKind(row)]
   switch (kind) {
@@ -84,12 +115,28 @@ export function chatIdentity(
         railLabel: copy.identityRemoved,
         subline: copy.identityRemovedSubline,
       }
+    // A chat with the user's own harness agent, named for its harness: for now it otherwise behaves as a direct chat.
+    case 'coding': {
+      const a = row.agent_id ? byId?.get(row.agent_id) : undefined
+      const name = harnessName(row.harness ?? '', harnesses)
+      return {
+        kind,
+        name,
+        railLabel: name,
+        subline: copy.identityCodingSubline,
+        agentId: row.agent_id ?? undefined,
+        status: a?.status,
+      }
+    }
   }
 }
 
-/** The identity of a new chat's target (§5.4): an agent, the Orchestrator, or nothing chosen yet. */
+/** The identity of a new chat's target (§5.4): an agent, the Orchestrator, a coding session's harness. */
 export function targetIdentity(
-  target: { kind: 'direct'; agent: Agent } | { kind: 'routed' },
+  target:
+    | { kind: 'direct'; agent: Agent }
+    | { kind: 'routed' }
+    | { kind: 'coding'; harness: HarnessName },
 ): ChatIdentity {
   if (target.kind === 'routed')
     return {
@@ -98,6 +145,10 @@ export function targetIdentity(
       railLabel: copy.orchestratorName,
       subline: copy.identityOrchestratorSubline,
     }
+  if (target.kind === 'coding') {
+    const name = harnessName(target.harness.id, [target.harness])
+    return { kind: 'coding', name, railLabel: name, subline: copy.identityCodingSubline }
+  }
   const name = agentLabel(target.agent)
   return {
     kind: 'agent',

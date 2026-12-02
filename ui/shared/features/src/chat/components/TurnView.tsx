@@ -4,47 +4,40 @@
  * Each notice has one primary action.
  * The transcript is a plain region: nothing here is a live region; StatusAnnouncer speaks (§8.1).
  */
-import { ChevronDown, ChevronUp, FileDown, Loader2, Wrench } from 'lucide-react'
-import { memo, useEffect, useId, useState } from 'react'
+import { ChevronDown, ChevronRight, ChevronUp, FileDown, Loader2, Wrench } from 'lucide-react'
+import { memo, useId, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@nasiko/ui/primitives/collapsible'
 import { apiUrl } from '@nasiko/data-access/client'
 import { fmtLatency } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
 import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { replyText, type Step } from '../a2aReducer'
-import { copy } from '../copy'
+import { copy, type ErrorKey } from '../copy'
 import { refusalOf, savedTurnError, type ChatError } from '../errors'
+import { keyed } from '../keyed'
 import { agentLabel, usageFromMessage, usageFromMeta } from '../format'
 import { splitStopped } from '../normalize'
-import type { DisplayTurn, ReplyStatus } from '../turnModel'
-import { isLivePhase, type LiveTurn } from '../turnRegistry'
+import { replySaved, type DisplayTurn, type ReplyStatus } from '../turnModel'
+import { codingStopped, isLivePhase, type LiveTurn } from '../turnRegistry'
 import { tuning } from '../tuning'
 import { MessageAttachments } from './Attachments'
 import type { ChatMessage, FilePart, HitlDto } from '../types'
 import { Markdown } from './Markdown'
 import { KnownEmpty, RoutedLive, RoutedSavedReply, type RoutedContext } from './RoutedTurn'
-import {
-  CopyReply,
-  CopyTurnLink,
-  ErrorNotice,
-  UsageChip,
-  WaitingLine,
-  type NoticeAction,
-} from './turnParts'
-import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
+import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
+import { DISCLOSE, LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
-import { ParallelGroup } from './ParallelGroup'
 import { RequestCard, type RequestActions } from './RequestCard'
-import { CodingActivity } from './CodingActivity'
-import {
-  codingApprovalFor,
-  hasCodingContent,
-  type CodingApprovalView,
-  type CodingState,
-} from '../codingEvents'
-import { rememberCoding, useRecalledCoding } from '../codingMemory'
+import { PlanChecklist } from './PlanChecklist'
+import { ToolCallList } from './ToolCallList'
+import { codingApprovalFor, codingTools, type CodingApprovalView } from '../codingEvents'
 import { ReplyConnect } from './AgentApps'
 import { useNow } from '../hooks'
 
@@ -77,12 +70,7 @@ function StepChip({ step }: { step: Step }) {
         aria-controls={step.detail ? detailId : undefined}
         onClick={() => setOpen((v) => !v)}
       >
-        <StepIcon status={step.status} />{' '}
-        <span className="truncate">
-          {step.name === 'run_dynamic_workflow'
-            ? copy.delegateLabel(step.subTasks?.length ?? 0)
-            : step.name}
-        </span>
+        <StepIcon status={step.status} /> <span className="truncate">{step.name}</span>
         {step.durationMs ? (
           <span className="tabular-nums">{fmtLatency(step.durationMs)}</span>
         ) : null}
@@ -131,11 +119,6 @@ function StepChips({ steps, live }: { steps: Step[]; live: boolean }) {
           ))}
         </ul>
       ) : null}
-      {steps
-        .filter((s) => s.subTasks?.length)
-        .map((s) => (
-          <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
-        ))}
     </div>
   )
 }
@@ -166,21 +149,51 @@ function FileChips({ files }: { files: FilePart[] }) {
 function Waiting({
   live,
   agentName,
+  harness,
   now: fixed,
 }: {
   live: LiveTurn
   agentName: string
+  harness?: string
   now?: number
 }) {
   const now = useNow(1000, fixed)
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
-  const label = live.phase === 'creating' ? copy.phaseStarting : copy.phaseWaiting(agentName)
-  return <WaitingLine label={label} secs={secs} />
+  // A coding turn waiting for its session's sandbox to start or resume (HARNESS_SESSIONS.md §3).
+  const label =
+    live.state.sandbox === 'starting'
+      ? harness
+        ? copy.phaseStartingHarness(harness)
+        : copy.phaseStartingSession
+      : live.phase === 'creating'
+        ? copy.phaseStarting
+        : copy.phaseWaiting(agentName)
+  return (
+    <div className="flex items-center gap-2 text-sm text-muted-foreground">
+      <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> {label}
+      {secs * 1000 >= tuning.SLOW_MS ? (
+        <span className="tabular-nums">{copy.elapsed(secs)}</span>
+      ) : null}
+      {secs * 1000 >= tuning.LONG_MS ? <span>{copy.phaseStillWorking}</span> : null}
+    </div>
+  )
 }
+
+/** A coding turn the server refused, or that could not start: no agent ran, so no agent page or logs help. */
+const CODING_REFUSALS: ReadonlySet<ErrorKey> = new Set([
+  'codingSessionLimit',
+  'codingSessionBusy',
+  'codingTurnRunning',
+  'codingSessionsOff',
+  'codingNotConfigured',
+  'codingStartFailed',
+  'codingSessionGone',
+])
 
 /**
  * The §6.6 actions for an error. Rejected-before-run errors each get their own way out:
- * 400 edit and send, 403 the agent's page, 404/503 Agents, 429 retry.
+ * 400 edit and send, 403 the agent's page, 404/503 Agents, 429 retry, a coding refusal Retry when it may work. An
+ * error the server said won't work again (`retryable: false`) offers no Run again or Retry.
  */
 function errorActions(
   error: ChatError,
@@ -190,7 +203,12 @@ function errorActions(
 ): { actions: NoticeAction[]; links?: React.ReactNode } {
   if (error.certainty === 'not-dispatched')
     return { actions: [{ label: copy.tryAgain, onClick: handlers.tryAgain, primary: true }] }
+  const again = error.retryable !== false
   if (error.certainty === 'rejected-before-run') {
+    if (CODING_REFUSALS.has(error.key))
+      return {
+        actions: again ? [{ label: copy.retry, onClick: handlers.runAgain, primary: true }] : [],
+      }
     switch (error.key) {
       case 'rateLimited':
         return { actions: [{ label: copy.retry, onClick: handlers.runAgain, primary: true }] }
@@ -232,9 +250,26 @@ function errorActions(
   return {
     actions: [
       { label: copy.refreshStatus, onClick: handlers.refresh, primary: true },
-      { label: copy.runAgain, onClick: handlers.runAgain },
+      ...(again ? [{ label: copy.runAgain, onClick: handlers.runAgain }] : []),
     ],
   }
+}
+
+/** A coding turn's thinking, collapsed: the agent's own words, read on request. Mounted only while open. */
+function Thinking({ text, live }: { text: string; live: boolean }) {
+  return (
+    <Collapsible className="text-xs text-muted-foreground" data-testid="thinking">
+      <CollapsibleTrigger
+        render={<Button variant="ghost" size="xs" className={cn(DISCLOSE, TOUCH)} />}
+      >
+        <ChevronRight aria-hidden />
+        {copy.thinking}
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-1 border-l border-border pl-3">
+        <Markdown text={text} live={live} className="text-xs break-words text-muted-foreground" />
+      </CollapsibleContent>
+    </Collapsible>
+  )
 }
 
 type TimelineItem =
@@ -331,11 +366,16 @@ function TurnViewBody({
   routed,
   recorded = false,
   focusRequestId,
-  linked = false,
+  harness,
 }: {
   turn: DisplayTurn<LiveTurn>
   latest: boolean
   agentName: string
+  /**
+   * A coding session's harness, by its display name (its chat identity's `name`, "Codex"): "Starting Codex…" while
+   * the session's sandbox starts, and the session-limit error names it. Unset on every other chat.
+   */
+  harness?: string
   agentId: string | null
   sessionId: string
   /** A fixed clock (tests). Without it only the parts that show time tick, each on its own. */
@@ -344,12 +384,13 @@ function TurnViewBody({
   handlers: TurnHandlers
   /** A routed chat: the v1b anatomy (answer first, Activity, attribution, §5.5 end states). */
   routed?: RoutedContext
-  /** A recorded harness chat: each reply's tool calls show as chips above its text (v1c §5.7). */
+  /**
+   * A recorded harness chat: each reply's tool calls show as chips above its text (v1c §5.7). A coding session's saved
+   * replies (`harness`) show theirs the same way, so a turn's calls outlast its live block.
+   */
   recorded?: boolean
   /** A request a Waiting row opened this chat for (v1c E5). */
   focusRequestId?: string
-  /** The turn a `?turn=` link opened this chat at: marked, and the page scrolls to it. */
-  linked?: boolean
 }) {
   const { chatRefusal } = useSlots()
   const live = turn.live
@@ -371,18 +412,12 @@ function TurnViewBody({
   // A harness session's approval joined to the call it is about, from the live stream (`codingEvents.ts`).
   const codingFor = (requestId: string): CodingApprovalView | undefined =>
     (live && codingApprovalFor(live.state.coding, requestId)) || undefined
-  // What a harness turn did: from the live stream, and kept in memory once the registry forgets the turn (the
-  // reply is saved) so the tool list, changed files and summary stay after it. Keyed by the turn's saved user message.
-  const liveCoding = live?.state.coding
-  const userMessageId = turn.user?.id
-  const remembered = useRecalledCoding(userMessageId)
-  useEffect(() => {
-    if (userMessageId && liveCoding && hasCodingContent(liveCoding))
-      rememberCoding(userMessageId, liveCoding)
-  }, [userMessageId, liveCoding])
-  const coding: CodingState | undefined =
-    liveCoding && hasCodingContent(liveCoding) ? liveCoding : remembered
   const liveUsage = live ? usageFromMeta(live.state.usage) : null
+  // A coding turn's reply is the server's to save (it stays attached until the registry forgets it): once history
+  // holds it, the saved row shows it and the live block keeps only what history lacks, a failure's notice.
+  const codingSaved = !!live?.coding && !liveNow && replySaved(liveText, saved)
+  // A coding turn stopped here or elsewhere: its line stays beside whatever the server saved of it.
+  const stoppedCoding = !!live && !liveNow && codingStopped(live)
   // no_reply has nothing to show but its notice (E5), which lives in this block too.
   const showLive =
     !routed &&
@@ -391,7 +426,9 @@ function TurnViewBody({
       live.phase === 'unsaved' ||
       live.phase === 'error' ||
       live.phase === 'no_reply' ||
-      (!saved.length && !!liveText))
+      stoppedCoding ||
+      (!saved.length && !!liveText) ||
+      (!!live.coding && !codingSaved && !!liveText))
   const traceId = saved[saved.length - 1]?.trace_id ?? live?.state.traceId ?? null
   // EN-5: this tab saw the attempt end empty, so history's missing reply isn't a lost one.
   // Only the newest turn: Run again re-sends the chat's latest message, never an older one.
@@ -447,6 +484,7 @@ function TurnViewBody({
         key={key}
         error={error}
         refusal={refusal}
+        harness={harness}
         actions={actions}
         links={
           <>
@@ -466,7 +504,10 @@ function TurnViewBody({
                 {copy.viewTrace}
               </Button>
             ) : null}
-            {agentId && error.certainty !== 'not-dispatched' && !refusal ? (
+            {agentId &&
+            error.certainty !== 'not-dispatched' &&
+            !refusal &&
+            !CODING_REFUSALS.has(error.key) ? (
               <Link
                 to="/agents/$agentId"
                 params={{ agentId }}
@@ -482,19 +523,8 @@ function TurnViewBody({
     )
   }
 
-  const link = userMessageId ? <CopyTurnLink sessionId={sessionId} turnId={userMessageId} /> : null
   return (
-    <div
-      id={userMessageId ? `turn-${userMessageId}` : undefined}
-      // Focusable only so a `?turn=` link can move focus here; the ring marks the linked turn.
-      tabIndex={linked ? -1 : undefined}
-      className={cn(
-        'scroll-mt-6 space-y-3 outline-none',
-        linked && 'rounded-lg ring-2 ring-primary/40 ring-offset-4 ring-offset-background',
-      )}
-      data-testid="turn"
-      data-linked={linked || undefined}
-    >
+    <div className="space-y-3" data-testid="turn">
       {turn.boundary ? (
         <div className="text-center text-xs text-muted-foreground">{copy.earlierMessages}</div>
       ) : null}
@@ -513,8 +543,6 @@ function TurnViewBody({
           </div>
         </div>
       ) : null}
-
-      {coding ? <CodingActivity coding={coding} turnOver={!liveNow} /> : null}
 
       {/* Replies and answered requests in the order they happened: a receipt sits where its
           question was asked, before the reply it unlocked (§6.8). */}
@@ -553,7 +581,6 @@ function TurnViewBody({
               now={now}
               ctx={routed}
               handlers={handlers}
-              link={link}
             />
           )
         const { text, stopped } = splitStopped(m)
@@ -561,7 +588,10 @@ function TurnViewBody({
         const traceId = m.trace_id
         return (
           <div key={m.id} className="space-y-2">
-            {recorded && m.role === 'assistant' ? <RecordedCallsFor message={m} now={now} /> : null}
+            {/* A recorded chat's calls, and a coding session's, which the server saves with each reply. */}
+            {(recorded || !!harness) && m.role === 'assistant' ? (
+              <RecordedCallsFor message={m} now={now} />
+            ) : null}
             <Markdown text={text} />
             {stopped ? (
               <p className="text-xs text-muted-foreground">{copy.receivingStopped}</p>
@@ -583,7 +613,6 @@ function TurnViewBody({
               )}
             >
               <CopyReply text={text} />
-              {link}
               {usage ? <UsageChip usage={usage} /> : null}
               {traceId ? (
                 <Button
@@ -626,9 +655,24 @@ function TurnViewBody({
 
       {showLive && live ? (
         <div className="space-y-2">
-          {live.state.steps.length ? <StepChips steps={live.state.steps} live={liveNow} /> : null}
-          {liveText ? <Markdown text={liveText} live={liveNow} /> : null}
-          {liveNow && !liveText ? <Waiting live={live} agentName={agentName} now={now} /> : null}
+          {codingSaved ? null : (
+            <>
+              {live.state.coding.thought ? (
+                <Thinking text={live.state.coding.thought} live={liveNow} />
+              ) : null}
+              {live.state.coding.plan?.length ? (
+                <PlanChecklist entries={live.state.coding.plan} />
+              ) : null}
+              <ToolCallList tools={codingTools(live.state.coding)} />
+              {live.state.steps.length ? (
+                <StepChips steps={live.state.steps} live={liveNow} />
+              ) : null}
+              {liveText ? <Markdown text={liveText} live={liveNow} /> : null}
+            </>
+          )}
+          {liveNow && !liveText ? (
+            <Waiting live={live} agentName={agentName} harness={harness} now={now} />
+          ) : null}
           {live.idle && liveNow ? (
             <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
               {copy.idleNotice}{' '}
@@ -637,10 +681,14 @@ function TurnViewBody({
               </Button>
             </div>
           ) : null}
-          {live.phase === 'done' && live.stopped ? (
+          {stoppedCoding ? (
+            <p className="text-xs text-muted-foreground" data-testid="turn-stopped">
+              {copy.turnStopped}
+            </p>
+          ) : live.phase === 'done' && live.stopped ? (
             <p className="text-xs text-muted-foreground">{copy.receivingStopped}</p>
           ) : null}
-          {!liveNow && liveUsage ? <UsageChip usage={liveUsage} /> : null}
+          {!liveNow && liveUsage && !codingSaved ? <UsageChip usage={liveUsage} /> : null}
           {live.phase === 'unsaved' && live.error ? (
             <ErrorNotice
               error={live.error}
@@ -671,6 +719,14 @@ function TurnViewBody({
             />
           ) : null}
         </div>
+      ) : null}
+      {/* A coding turn's facts about itself (`changes_incomplete`), in the server's words: quiet lines under the turn. */}
+      {!routed && live?.state.coding.warnings.length ? (
+        <ul className="space-y-1 text-xs text-muted-foreground" data-testid="turn-warnings">
+          {keyed(live.state.coding.warnings, 'w').map((w) => (
+            <li key={w.key}>{w.message}</li>
+          ))}
+        </ul>
       ) : null}
 
       {routed && live ? (

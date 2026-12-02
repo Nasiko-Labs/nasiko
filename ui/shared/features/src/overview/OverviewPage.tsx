@@ -9,7 +9,8 @@
  * The grids follow the page area's width, not the viewport, because the sidebar changes it (design review 1A). The summary
  * is a bento: the headline in a lead card beside the KPI tiles (2×2) from 1100 px of content, stacked below (tiles 2
  * across from 560 px). Below it, from 1100 px, twelve columns: Needs you and Spend each span the row, then Fleet health
- * beside Recent sessions and Recent chats; 2 columns from 700 px, 1 below. DOM order stays the priority order (Needs you first); wide layouts place cards
+ * beside Recent sessions and Recent chats; 2 columns from 700 px, 1 below. "Run a coding agent" (Code's way in) follows the
+ * harness activity while coding sessions can run. DOM order stays the priority order (Needs you first); wide layouts place cards
  * explicitly, so nothing leaves a hole. A card below Needs you with nothing to show steps out (user 2026-11-06).
  *
  * Restored at `/` on 2026-10-17 in place of the agent-centric Home (its table, scope switch and chart band are gone),
@@ -42,7 +43,7 @@ import { useChatSessions } from '@nasiko/features/chat/api'
 import { overviewNarrative } from '@nasiko/features/narrative/overview'
 import { usePersona } from '@nasiko/features/onboarding/api'
 import { homeScopeFor } from '@nasiko/features/onboarding/logic'
-import { canManageUsers, meQuery, type Me } from '@nasiko/data-access/auth'
+import { meQuery, type Me } from '@nasiko/data-access/auth'
 import { DRAFT_PREFIX } from '@nasiko/app-core/draftKeys'
 import { isEndpointAbsent } from '@nasiko/data-access/detect'
 import { useReturnTick } from '@nasiko/app-core/useReturnTick'
@@ -63,6 +64,7 @@ import { NeedsYou } from './components/NeedsYou'
 import { usePausedFlows } from '@nasiko/features/flows/paused'
 import { RecentChats } from './components/RecentChats'
 import { RecentSessions } from './components/RecentSessions'
+import { RunCodingAgent } from './components/RunCodingAgent'
 import { SavedByAgent } from './components/SavedByAgent'
 import { SetupGuide } from './components/SetupGuide'
 import { SetUpNow } from './components/SetUpNow'
@@ -253,6 +255,7 @@ const PLACE = {
   saved: '@[1100px]/overview:flex-5',
   chats: FULL,
   harness: FULL,
+  code: FULL,
 } as const
 
 export function OverviewPage({
@@ -395,7 +398,7 @@ function Overview({
 
   // The canvas's estate: the server's (OV-1), or one built from the fleet when the endpoint is absent. Read only while
   // the canvas shows, so the summary never waits for it.
-  const admin = canManageUsers(me)
+  const admin = me.is_superuser
   const estateQ = useEstate(range, !firstRun && canvas)
   const absent = estateQ.data === null || (estateQ.isError && isEndpointAbsent(estateQ.error))
   const v = useEstateView({
@@ -621,6 +624,8 @@ function Overview({
         {harnesses.ownOnly || harnesses.notVisible ? null : (
           <HarnessActivity data={harnesses} days={days} className={PLACE.harness} />
         )}
+        {/* Code's way in from Home, beside the harnesses' own card; only while the catalog lists a harness. */}
+        <RunCodingAgent className={PLACE.code} />
         {burn.node ? <div className={PLACE.burn}>{burn.node}</div> : null}
         {/* Each card below renders nothing when it has nothing to show (user 2026-11-06); elsewhere (Weave) they keep
             their quiet states. */}

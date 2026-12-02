@@ -1,7 +1,8 @@
 /**
  * Composer drafts per `userId:chat` (plan §6.5): memory first, mirrored to localStorage
  * (try/catch, capped at DRAFT_MAX_CHARS). A new chat's draft is keyed `new:<agentId>`,
- * `new:choose` on the chooser and `new:routed` on the routed empty state (v1b §5.1).
+ * `new:choose` on the chooser and `new:routed` on the routed empty state (v1b §5.1); Code's launcher keeps a new coding
+ * session's first message under `new:code` (`CODE_DRAFT_KEY`).
  */
 import { DRAFT_PREFIX as PREFIX } from '@nasiko/app-core/draftKeys'
 import { tuning } from './tuning'
@@ -56,6 +57,12 @@ export function clearDrafts(userId?: string) {
 export const newChatDraftKey = (
   target: { routed: true } | { agentId: string | null | undefined },
 ) => ('routed' in target ? 'new:routed' : `new:${target.agentId ?? ''}`)
+
+/**
+ * The first message of a new coding session in Code's launcher, whichever harness is picked: New chat's Coding
+ * shortcuts move a typed draft here (`moveDraft`), so the text follows the person into Code.
+ */
+export const CODE_DRAFT_KEY = 'new:code'
 
 /**
  * Move a new-chat draft between entry points (v1b §5.1, G-19): an empty source moves nothing; a

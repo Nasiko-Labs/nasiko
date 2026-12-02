@@ -1,7 +1,8 @@
 /**
  * Recent chats: the viewer's newest chats (the chat rail's own list and cache, so Chat opens warm), each with who it
  * talks to, named by chat's `chatIdentity` exactly as the rail names it. Recorded harness chats stay in Chat's Recorded
- * view. The dot is the agent's status in the directory (the Orchestrator's is its own colour); the name beside it says who.
+ * view; a coding session is listed too and opens in Code, its home. The dot is the agent's status in the directory (the
+ * Orchestrator's is its own colour); the name beside it says who.
  */
 import { Link } from '@tanstack/react-router'
 import { useRef } from 'react'
@@ -11,6 +12,7 @@ import { relTime } from '@nasiko/features/agents/format'
 import { displayStatus } from '@nasiko/features/agents/status'
 import type { Agent } from '@nasiko/features/agents/types'
 import { sessionRows, useChatSessions } from '@nasiko/features/chat/api'
+import { useHarnesses } from '@nasiko/features/chat/coding/api'
 import { chatIdentity } from '@nasiko/features/chat/identity'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
@@ -39,8 +41,11 @@ export function RecentChats({
 }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
   const chats = useChatSessions()
-  const rows = sessionRows(chats.data)
-    .map((r) => ({ row: r, who: chatIdentity(r, byId, username) }))
+  const all = sessionRows(chats.data)
+  // The harness catalog names a coding session as Chat does ("OpenCode"), read only when one is listed.
+  const harnesses = useHarnesses(all.some((r) => !!r.harness))
+  const rows = all
+    .map((r) => ({ row: r, who: chatIdentity(r, byId, username, harnesses.data) }))
     .filter((c) => c.who.kind !== 'recorded')
     .slice(0, RECENT_SESSION_ROWS)
   if (hideEmpty && !chats.isPending && !chats.isError && !rows.length) return null
@@ -91,7 +96,7 @@ export function RecentChats({
                 )}
               />
               <Link
-                to="/chat/$sessionId"
+                to={who.kind === 'coding' ? '/code/$sessionId' : '/chat/$sessionId'}
                 params={{ sessionId: row.session_id }}
                 className="min-w-0 flex-1 truncate font-medium underline-offset-4 hover:underline"
               >

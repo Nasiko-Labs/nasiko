@@ -188,6 +188,9 @@ export const copy = {
     // `nasiko connect` signs in and asks about the coding agents itself (user request 2026-11-15): no sign-in step.
     after:
       'Connecting signs you in, then asks which coding agents to connect; one connected to another server is offered to move here. Your next session in any of them shows up in Coding harnesses, next to your agents.',
+    /** Into Code, while it lists a harness: a coding agent run here, in a sandbox of its own. */
+    runHere: 'Or let Open Runtime run one for you, in a sandbox of its own.',
+    runOnOpenRuntime: 'Run one on Open Runtime',
     // Ways on from the guide's end (user request 2026-11-05): more than the harnesses.
     next: 'Or jump straight in',
     choices: {

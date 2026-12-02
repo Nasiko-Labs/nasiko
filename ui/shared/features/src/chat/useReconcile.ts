@@ -1,11 +1,12 @@
 /**
  * Applies `reconcile.ts`'s decisions for the open chat (EN14, §5.4): when its live turn ends, when history
- * moves, and the routed re-check backoff. The decisions are pure; this only schedules and dispatches them.
+ * moves, and the routed and coding re-check backoffs. The decisions are pure; this only schedules and dispatches them.
  */
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useEffectEvent, useRef } from 'react'
 import {
   NO_RECHECKS,
+  reconcileCoding,
   reconcileDirect,
   reconcileRouted,
   routedMatches,
@@ -26,14 +27,15 @@ export function useReconcile(
   // When this view saw the turn end, and the routed re-check budget: per view, never rendered.
   const endedAt = useRef<number | null>(null)
   const rechecks = useRef(NO_RECHECKS)
+  const codingRechecks = useRef(NO_RECHECKS)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(timer.current), [])
 
   const dispatch = (action: ReconcileAction) => {
     if (action.type === 'forget') registry.forget(sessionId)
     else if (action.type === 'reconcile') registry.reconcile(sessionId, action.result)
-    else if (action.type === 'recheck') {
-      registry.reconcile(sessionId, 'no_match')
+    else if (action.type === 'recheck' || action.type === 'refetch') {
+      if (action.type === 'recheck') registry.reconcile(sessionId, 'no_match')
       clearTimeout(timer.current)
       timer.current = setTimeout(refetchHistory, action.delayMs)
     }
@@ -55,6 +57,11 @@ export function useReconcile(
   const onDirect = useEffectEvent(() =>
     dispatch(reconcileDirect({ ...view, endedAt: endedAt.current })),
   )
+  const onCoding = useEffectEvent(() => {
+    const out = reconcileCoding({ ...view, endedAt: endedAt.current }, codingRechecks.current)
+    codingRechecks.current = out.rechecks
+    dispatch(out.action)
+  })
 
   const phase = view.live?.phase
   const { dataUpdatedAt, errorUpdatedAt } = view.history
@@ -68,4 +75,5 @@ export function useReconcile(
     () => onDirect(),
     [phase, dataUpdatedAt, view.pending, view.newReplies, registry, sessionId],
   )
+  useEffect(() => onCoding(), [phase, dataUpdatedAt, registry, sessionId])
 }

@@ -52,6 +52,9 @@ export const MOCKABLE = [
   'overview',
   // A harness session's mode (oss/server/src/sessions/modes.rs): `GET …/modes` and `PUT …/mode`, for the session-mode picker.
   'session-modes',
+  // Coding sessions (oss/server/src/sessions/routes.rs): the harness catalog, `POST /api/sessions` and `GET /api/sessions/{id}`.
+  // The open writes the user's harness agent and the session's chat, so it needs `agents` and `chat` too.
+  'coding-sessions',
   // The proposed evals routes (docs/superpowers/specs/2026-11-23-evals-design.md).
   'evals',
 ] as const
@@ -187,6 +190,15 @@ function resolvePartialMocks(env: RawEnv): Mockable[] {
     partialMocks = partialMocks.filter(
       (s) => s !== 'chat' && s !== 'agents' && s !== 'observability',
     )
+  }
+
+  // Opening a coding session writes a mock harness agent and a mock chat: without the chat mocks (and so agents),
+  // the session's first message would go to a real server that never heard of either.
+  if (partialMocks.includes('coding-sessions') && !partialMocks.includes('chat')) {
+    console.warn(
+      '[ui-lab] VITE_NASIKO_MOCK: "coding-sessions" needs "chat" (with "agents" and "observability"); ignoring "coding-sessions".',
+    )
+    partialMocks = partialMocks.filter((s) => s !== 'coding-sessions')
   }
 
   // Router mocks read seed agents and the seed catalog: without `agents` and `providers` they would route

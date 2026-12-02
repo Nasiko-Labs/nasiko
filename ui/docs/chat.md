@@ -6,7 +6,10 @@ Routes:
 - `/chat`: a new chat. Choose where to send with the chip in the composer or the **Choose where to send** list: the Orchestrator or an agent (see [New chat](#new-chat-v1c));
 - `/chat?agent=<uuid or name>`: a new direct chat;
 - `/chat?auto=1`: a new chat with the Orchestrator (opt-in, see [Why routed is opt-in](#why-routed-is-opt-in)). The `auto` key is a URL contract and stays;
-- `/chat/$sessionId`: an existing chat. An Orchestrator chat shows the Orchestrator's icon and chip and has no Stop.
+- `/chat?harness=<id>`: an older link for a coding session; it opens Code's launcher on that harness (`/code?harness=<id>`);
+- `/chat/$sessionId`: an existing chat. An Orchestrator chat shows the Orchestrator's icon and chip and has no Stop. A coding session's address moves to `/code/$sessionId` (history replaced, a Waiting row's request kept), so old links keep working.
+
+Coding sessions (Codex, Claude Code, OpenCode) have one home, **Code** in the sidebar (`/code`, `/code/$sessionId`): it starts them and lists them, and a session's conversation there is this page's own view. New chat's **Coding** group and the picker's are shortcuts into Code; the rail never lists a coding session.
 
 Entry points: the Chat nav link, and **Try it** on a running agent's page.
 
@@ -69,6 +72,15 @@ Every stream scenario from `shared/mocks/src/chat.ts` works with `?mock=` (full 
 | `routed-reconnect-403` | `/chat?auto=1&mock=routed-reconnect-403` | send, answer | "This reply was started by another sign-in…" |
 | `create-slow` | `/chat?auto=1&mock=create-slow` | send | create takes 25 s: the retry notice after 20 s |
 | `direct-slow` | `/chat?agent=<id>&mock=direct-slow` | send, then open another chat | the reply streams for about a second: the rail row spins, then shows a new-reply dot |
+| `coding-plain` | `/code/<coding session id>?mock=coding-plain` | send anything | "Starting Codex…" while the session's sandbox starts (first turn only), a collapsed Thinking, the plan, a read, then the reply streaming in (the coding default) |
+| `coding-fails-midway` | `/code/<coding session id>?mock=coding-fails-midway` | send | the first words of the reply, then "The agent reported an error." (`acp connection closed`) with Run again; the words stay once the server's saved row replaces them |
+| `coding-session-limit` | `/code/<coding session id>?mock=coding-session-limit` | send | "Starting Codex…", then "All your running Codex sessions are busy." with Retry |
+| `coding-start-failed` | `/code/<coding session id>?mock=coding-start-failed` | send | "Starting Codex…", then "Couldn't start the session." with Retry |
+| `coding-busy` | `/code/<coding session id>?mock=coding-busy` | send | HTTP 409 `-32608`: "A turn is already running in this session." |
+| `coding-sessions-off` | `/code/<coding session id>?mock=coding-sessions-off` | send | HTTP 403 `-32610`: "Coding sessions are turned off on this server.", no Retry (also under the `coding-off` variant) |
+| `coding-limit-refused` | `/code/<coding session id>?mock=coding-limit-refused` | send | HTTP 409 `-32611` before the stream opens: "All your running Codex sessions are busy." with Retry |
+
+A coding session's chat is opened with `POST /api/sessions` (the mock's `codingSessionsMockState()` lists them); its messages go to the user's own harness agent, and Stop sends `tasks/cancel` to `POST /api/agents/<harness agent id>`, which ends the mock's stream with `canceled`; the turn then reads "This turn was stopped." (a turn cancelled in another tab or by the CLI reads the same, never as an error). Stop before the turn's first frame reads on until a frame names the task, then cancels it; with no frame within 15 s it cancels the turn the session reports as running (`GET /api/sessions/<id>` `running_turn_id`). As on the server, a mock turn runs on when its page stops reading. Each saved reply shows the turn's tool calls as chips above it, as recorded chats do (metadata only: no arguments or output). To start one, open **Code** (`/code`, or `/code?harness=codex`; New chat's Coding group goes there too, taking your typed text along as the first message), pick the harness, optionally give a repository (`https://github.com/…` or `ssh://git@github.com/…`; `git@github.com:org/repo.git` offers its ssh form), write the first message and press **Start session**: the page opens the session, then sends the message into it and moves to `/code/<session id>`. A seeded one, with a turn done, a repository and its sandbox asleep, is `/code/5eed0022-0000-4000-8000-00000000c0de?mock=coding-session` (add a stream scenario after a comma); `/code?mock=coding-session` lists it under **Your sessions**. Its header names the harness, links the repository and shows the session's state (Starting, Running, Going to sleep, Sleeping); a sleeping session says so at the end of the thread, and the next message wakes it. Each session's ⋯ menu (on its row in **Your sessions**, in the workspace's rail, and the header's) offers **Suspend** while it runs (it goes to sleep, files kept; "A turn is running. Stop it or wait." while one does), **Rename** and **Delete** (after a confirm; "Stop the running turn first." while a turn runs; deleting the open session goes back to `/code`). Home's **Run a coding agent** card, Coding harnesses' **Run one on Open Runtime** and the starting guide's link of the same name lead into Code while it lists a harness (none under `?mock=coding-off`).
 
 Dev aids (dev and mock builds only; production strips them):
 - `&debug=turn` shows the raw frames this tab received and, on a routed turn, its mode, operation, attempt, settle key (the trace id) and the agents asked. **Copy details** on a notice points here.
@@ -87,14 +99,14 @@ Dev aids (dev and mock builds only; production strips them):
 ### New chat (v1c)
 
 - **Layout:** a hero for the target, the composer, then suggestions below it and **Pick up where you left off**. The first send opens the chat with the composer docked at the bottom.
-- **Choosing a target:** the chip at the composer's bottom left ("Choose where to send ▾") opens a searchable list, labelled "Send to": the Orchestrator, then running agents, then stopped ones (selectable; Send then says why it can't send). Harness agents never appear. With no target, Enter or Send opens the list and keeps your text.
+- **Choosing a target:** the chip at the composer's bottom left ("Choose where to send ▾") opens a searchable list, labelled "Send to": the Orchestrator, then running agents, then stopped ones (selectable; Send then says why it can't send), then the **Coding** harnesses this server offers (none while sessions are off or not set up), which open Code's launcher on that harness with your text as its first message (unless the launcher holds a draft already). Harness agents never appear. With no target, Enter or Send opens the list and keeps your text.
 - **Default target:** the last target you chose is remembered per user (`ui-lab:chat-draft:<sub>:meta:target`, cleared on sign-out). A remembered Orchestrator is chosen at once; a remembered agent once the directory shows it running. With nothing remembered and exactly one running agent, that agent is chosen (not remembered). Nothing is chosen once you've typed.
 - **Your text follows a choice** you make (picker or list row). If the new target already had a saved draft, "Replaced your saved draft · Undo" shows for 10 s; Undo swaps them back. Back/Forward, a preselect and `?agent=` resolving never move text.
 - **Suggestions:** an agent shows up to 3 of its skill examples; the Orchestrator shows up to 3 examples, one per running agent, else the agent list; no target shows the Orchestrator and up to 5 running agents.
 
 ### The rail and the sidebar
 
-The rail groups loaded chats by day (Today, Yesterday, Previous 7 days, Older, local time). Each row shows the chat's kind: an agent's monogram, the Orchestrator's route icon, a terminal icon for recorded harness chats, a crossed-out bot for a removed agent. Search (the magnifier) filters loaded rows only; Esc closes it when empty. Hovering a row shows the start of its last message. With no `sidebar_state` cookie, `/chat` opens the app sidebar as its icon rail (not stored); a cookie always wins.
+The rail groups loaded chats by day (Today, Yesterday, Previous 7 days, Older, local time); coding sessions are Code's and never listed here. Each row shows the chat's kind: an agent's monogram, the Orchestrator's route icon, a terminal icon for recorded harness chats, a crossed-out bot for a removed agent. Search (the magnifier) filters loaded rows only; Esc closes it when empty. Hovering a row shows the start of its last message. With no `sidebar_state` cookie, `/chat` opens the app sidebar as its icon rail (not stored); a cookie always wins.
 
 ### Try it (v1c M0)
 
@@ -181,6 +193,9 @@ The one-running-agent preselect can't be set up from the URL; `ChatPage.v1c.test
 | `pending-fail` | every pending poll fails with a 500 |
 | `pending-flaky` | the first poll works, the next 3 fail, then it works again |
 | `transcribe-unconfigured` | dictation's `POST /api/transcribe` answers 503, as a server without an OpenAI key does |
+| `coding-off` | coding sessions switched off (`HARNESS_SESSIONS_ENABLED`): `GET /api/harnesses` lists none (the sidebar's Code item hides), `POST /api/sessions` answers 403 `harness_sessions_disabled` |
+| `coding-not-ready` | coding sessions on but unable to run: no harnesses listed, `POST /api/sessions` answers 503 `harness_not_ready` |
+| `coding-session` | a seeded Codex session (`5eed0022-0000-4000-8000-00000000c0de`): one turn done, a repository, its sandbox asleep and its harness agent parked |
 
 ### Dictation
 

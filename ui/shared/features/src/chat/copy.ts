@@ -9,6 +9,9 @@ export interface ErrorCopy {
   action: string
 }
 
+/** A coding session's harness at its limit; `harness` is its display name ("Codex"), or "coding". */
+const sessionsAllBusy = (harness: string) => `All your running ${harness} sessions are busy.`
+
 export const errorCopy = {
   createFailed: {
     problem: 'Not sent.',
@@ -230,6 +233,44 @@ export const errorCopy = {
     cause: "Open Runtime didn't answer.",
     action: 'Try again.',
   },
+  // Coding sessions (oss/docs/HARNESS_SESSIONS.md §3): a turn refused before it ran, or that could not start.
+  // `errors.ts` `errorWords` puts the harness's name in `codingSessionLimit`.
+  codingSessionLimit: {
+    problem: sessionsAllBusy('coding'),
+    cause: 'Each one is in the middle of a turn, so none could be paused to make room.',
+    action: 'Wait for a turn to finish or stop one, then send again.',
+  },
+  codingSessionBusy: {
+    problem: 'This session is busy.',
+    cause: 'It was being paused or still starting when your message arrived.',
+    action: 'Try again in a moment.',
+  },
+  codingTurnRunning: {
+    problem: 'A turn is already running in this session.',
+    cause: 'A session runs one turn at a time.',
+    action: 'Wait for it to finish or stop it.',
+  },
+  codingSessionsOff: {
+    problem: 'Coding sessions are turned off on this server.',
+    cause: 'An admin switched them off.',
+    action: 'Ask your admin to turn them on.',
+  },
+  // The reason under it is the server's, and says what to change.
+  codingNotConfigured: {
+    problem: "This coding session can't run as the server is set up.",
+    cause: 'Open Runtime refused to start it.',
+    action: 'Ask your admin to fix what the reason says.',
+  },
+  codingStartFailed: {
+    problem: "Couldn't start the session.",
+    cause: "Its sandbox didn't start.",
+    action: 'Try again.',
+  },
+  codingSessionGone: {
+    problem: 'This session no longer exists.',
+    cause: 'It was deleted, or it belongs to another account.',
+    action: 'Start a new session from New chat.',
+  },
 } satisfies Record<string, ErrorCopy>
 
 /** `policy_rejected` copy per FlowGuard limit (v1b §5.6). */
@@ -250,6 +291,8 @@ export type ErrorKey = keyof typeof errorCopy
 
 export const copy = {
   receivingStopped: 'Receiving stopped. The agent may still be running tools.',
+  /** A coding turn stopped (Stop here, or cancelled in another tab, the CLI or by the server). */
+  turnStopped: 'This turn was stopped.',
   // Attachments (§7.7). `attach` names the control; the rejection lines each say which file and why.
   attach: 'Attach files',
   attachHint: (max: number, media: string, text: string, other: string) =>
@@ -393,6 +436,47 @@ export const copy = {
   identityRecordedSubline: 'Recorded from a coding harness',
   identityRemoved: 'Agent removed',
   identityRemovedSubline: 'This agent no longer exists',
+  identityCodingSubline: 'Coding session',
+  /**
+   * Opening a coding session (`POST /api/sessions`; `errors.ts` `openSessionFailure` picks one). `name` is the
+   * harness's name ("Codex"), `id` its id (`codex`): the user's harness agent is named `harness-<id>`.
+   */
+  openSession: {
+    unknownHarness: (name: string) => `${name} is no longer available.`,
+    disabled: errorCopy.codingSessionsOff.problem,
+    notReady: "Coding sessions aren't set up on this server yet.",
+    nameTaken: (id: string, name: string) =>
+      `You already have an agent named harness-${id}. Rename or delete it to start ${name} sessions.`,
+    agentDeleted: (name: string) =>
+      `Your ${name} agent was deleted while the session opened. Try again.`,
+    failed: "Couldn't start the session.",
+  },
+  /** A coding session's sandbox (`runtime_state`, HARNESS_SESSIONS.md §2), as its chat's header says it. */
+  sessionState: {
+    starting: 'Starting',
+    running: 'Running',
+    stopping: 'Going to sleep',
+    parked: 'Sleeping',
+  },
+  /** The quiet line at the end of a sleeping session's thread. */
+  sessionSleeping: 'Sleeping. Files are kept; your next message wakes it.',
+  /** Before the repository link in a coding session's header, for screen readers. */
+  sessionRepo: 'Repository:',
+  /** The composer of a coding session the server refused because sessions are switched off. */
+  lockedSessionsOff: errorCopy.codingSessionsOff.problem,
+  /** New chat's group of harnesses a coding session can be opened on (`GET /api/harnesses`): shortcuts into Code. */
+  codingGroup: 'Coding',
+  /** A coding session's page goes back to Code's launcher, where sessions start (a deleted or missing session). */
+  newCodingSession: 'New session',
+  /** What's wrong with the repository a new coding session clones (`coding/repo.ts`, routes.rs `valid_repo`). */
+  repo: {
+    tooLong: 'A repository URL can be up to 2,048 characters.',
+    notUrl: 'Enter the repository as an https:// or ssh:// URL.',
+    scpLike: 'Write it as a URL.',
+    useFix: (fix: string) => `Use ${fix}`,
+    scheme: 'Use an https:// or ssh:// URL.',
+    credentials: 'Leave passwords and tokens out of the URL.',
+  },
   // The rail (v1c §5.3).
   searchChats: 'Search chats',
   groupToday: 'Today',
@@ -463,7 +547,6 @@ export const copy = {
   lastChecked: (ago: string) => `Last checked ${ago}`,
   requestCount: (n: number) => `${n} requests`,
   requestGone: 'That request was already answered or has expired.',
-  turnGone: "Couldn't find that message in this chat. It may have been deleted.",
   // Background-turn signals (v1c §5.8).
   replyReadyIn: 'Reply ready in',
   dismissReplyReady: 'Dismiss',
@@ -494,14 +577,21 @@ export const copy = {
   routedMetric: (m: { total: number; zero: number; one: number; twoPlus: number; empty: number }) =>
     `routed metric · ${m.total} ${m.total === 1 ? 'turn' : 'turns'} · 0 agents ${m.zero} · 1 agent ${m.one} · 2+ agents ${m.twoPlus} · empty ${m.empty}`,
   stopReceiving: 'Stop receiving',
+  /** A coding turn's Stop: it ends the turn on the server, not only the reading. */
+  stopTurn: 'Stop',
   goToRequest: 'Go to request',
   startNewChat: 'Start a new chat',
   replaceDraft: 'Replace your draft?',
   phaseStarting: 'Starting chat…',
   phaseWaiting: (agent: string) => `Waiting for ${agent}…`,
-  phaseStillWorking: 'Still working',
-  phaseStillWorkingDetail:
-    'You can leave this page; the reply keeps coming while this tab is open.',
+  /** A coding turn waiting for its session's sandbox: the harness's display name, when the page knows it. */
+  phaseStartingHarness: (harness: string) => `Starting ${harness}…`,
+  phaseStartingSession: 'Starting the session…',
+  sessionsAllBusy,
+  /** A coding turn's thinking, collapsed under this. */
+  thinking: 'Thinking',
+  phaseStillWorking:
+    'Still working. You can leave this page; the reply keeps coming while this tab is open.',
   elapsed: (s: number) => `${s}s`,
   notSent: 'Not sent',
   tryAgain: 'Try again',
@@ -521,28 +611,11 @@ export const copy = {
   agentLogs: 'Agent logs',
   copyReply: 'Copy',
   copied: 'Copied',
-  copyLink: 'Copy link',
   download: 'Download',
   copyCode: 'Copy code',
   imageLink: (alt: string) => (alt ? `Image: ${alt}` : 'Image'),
   tools: (n: number) => (n === 1 ? '1 tool' : `${n} tools`),
   steps: 'Steps',
-  parallelTasks: (n: number) => (n === 1 ? '1 parallel task' : `${n} parallel tasks`),
-  subTaskStatus: {
-    started: 'Running',
-    working: 'Running',
-    success: 'Done',
-    failed: 'Failed',
-    awaiting_human: 'Waiting for you',
-  } as Record<'started' | 'working' | 'success' | 'failed' | 'awaiting_human', string>,
-  parallelAgents: (n: number) => (n === 1 ? '1 agent' : `${n} agents in parallel`),
-  delegateLabel: (n: number) =>
-    n ? `Running ${n === 1 ? '1 agent' : `${n} agents in parallel`}` : 'Running agents in parallel',
-  agentTools: (tools: readonly string[]) =>
-    Array.isArray(tools) ? tools.join(' · ') : String(tools ?? ''),
-  subTaskTokens: (inp: number, out: number) => `${inp} in · ${out} out`,
-  viewRun: 'View run',
-  runId: (id: string) => `Run ${id.slice(0, 8)}`,
   stepRunning: 'running',
   stepFailed: 'failed',
   stepDone: 'done',
@@ -640,45 +713,6 @@ export const copy = {
       switch_mode: 'Switch mode',
       other: 'Other',
     } as Record<string, string>,
-    diffLayout: 'Diff layout',
-    unified: 'Unified',
-    split: 'Split',
-    before: 'Before',
-    after: 'After',
-    changedFiles: 'Changed files',
-    changedFilesTotal: (n: number, added: number, removed: number) =>
-      `${n} ${n === 1 ? 'file' : 'files'} · +${added} −${removed}`,
-    timeline: 'Timeline',
-    timelineCount: (n: number) => `${n} tool ${n === 1 ? 'call' : 'calls'}`,
-    timelineFailed: (n: number) => `${n} failed`,
-    timelineRunning: (title: string) => `running: ${title}`,
-    summary: 'Turn summary',
-    summaryFiles: (n: number, added: number, removed: number) =>
-      n === 0
-        ? 'No files changed'
-        : `Changed ${n} ${n === 1 ? 'file' : 'files'} (+${added} −${removed})`,
-    summaryCommands: (n: number, failed: number) =>
-      n === 0
-        ? 'Ran no commands'
-        : `Ran ${n} ${n === 1 ? 'command' : 'commands'}${failed ? `, ${failed} failed` : ''}`,
-    summaryCalls: (n: number, failed: number) =>
-      `${n} tool ${n === 1 ? 'call' : 'calls'}${failed ? `, ${failed} failed` : ''}`,
-    summaryMore: (n: number) => `…and ${n} more`,
-    /** "Plan mode", "Ask mode", "Auto-edit mode", "Auto mode": the names the mode picker uses. */
-    modeLabel: (canonical: string) => {
-      const names: Record<string, string> = {
-        plan: 'Plan',
-        ask: 'Ask',
-        auto_edit: 'Auto-edit',
-        auto: 'Auto',
-      }
-      return `${names[canonical] ?? canonical} mode`
-    },
-    agentMode: (id: string) => `the agent's “${id}” mode`,
-    switchedNotice: (id: string) => `The agent switched to its “${id}” mode.`,
-    deniedNotice: (kind: string | undefined, reason: string) =>
-      `Refused ${kind ?? 'a call'}: ${reason}`,
-    thinking: 'Thinking',
     statusPath: 'Status',
     where: 'Where',
     willDo: 'What it will do',
@@ -742,5 +776,28 @@ export const copy = {
     mcpExternal: 'Reaches outside the platform',
     mcpUntrusted: 'Server not trusted',
     mcpFrom: (server: string) => `from ${server}`,
+  },
+  /**
+   * A coding session's actions (Code's lists and the workspace header): Suspend (`POST /api/sessions/{id}/suspend`) and
+   * Delete (`DELETE /api/sessions/{id}`); `errors.ts` `suspendSessionFailure` / `deleteSessionFailure` word refusals.
+   */
+  sessionActions: {
+    suspend: 'Suspend',
+    /** 204: the sandbox is asleep (or had nothing to suspend). */
+    suspended: 'Suspended. Files are kept; your next message wakes it.',
+    /** 202: another suspend is finishing. */
+    alreadySuspending: 'Already going to sleep',
+    /** 409 `session_busy`. */
+    suspendBusy: 'A turn is running. Stop it or wait.',
+    /** 502 `sandbox_error`, and any other failure. */
+    suspendFailed: "Couldn't suspend. Try again.",
+    /** 404: deleted elsewhere (another tab, the CLI): its row goes. */
+    gone: 'This session no longer exists.',
+    deleteTitle: 'Delete this session?',
+    deleteBody: "Deletes this conversation and the session's files. This can't be undone.",
+    /** 409 `session_busy`: a turn runs, or a suspend is finishing. */
+    deleteBusy: 'Stop the running turn first.',
+    deleteFailed: "Couldn't delete this session. Try again.",
+    deleted: 'Session deleted.',
   },
 } as const

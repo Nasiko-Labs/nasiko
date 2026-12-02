@@ -31,6 +31,12 @@ export interface ViewProps {
   newChatRef: RefObject<HTMLAnchorElement | null>
   /** For recorded chats' names (the list prefixes harness names with `<username>-`, §2.2). */
   username?: string
+  /**
+   * The conversation is shown in Code's workspace (`/code/$sessionId`, `CodingConversation`), the one home of coding
+   * sessions: the breadcrumb starts at Code, `stepper` steps through Code's rail, and Delete or a missing session go
+   * back to `/code`. Absent, it is Chat's (`/chat/$sessionId`).
+   */
+  code?: { stepper: ReactNode }
 }
 
 export function ConfirmDialog({

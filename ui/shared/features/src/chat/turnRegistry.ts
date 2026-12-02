@@ -23,6 +23,7 @@
  */
 import type { Step } from './a2aReducer'
 import { createCore } from './turnCore'
+import { tuning } from './tuning'
 import {
   endOf,
   isLivePhase,
@@ -45,6 +46,102 @@ export function createTurnRegistry(deps: ChatDeps) {
   const routed = createRouted(core)
   const sending = createSend(core, routed)
   const { resume } = createResume(core, sending.stream)
+
+  /**
+   * Cancel a coding turn's task, then close its stream (`ctrl`). The stream usually ends first, with the turn's
+   * `canceled` frame; closing it after that is a no-op.
+   */
+  function cancelThenClose(
+    cancelTask: NonNullable<ChatDeps['cancelTask']>,
+    agentId: string,
+    taskId: string,
+    ctrl: AbortController,
+  ) {
+    const deadline = new AbortController()
+    let closed = false
+    const close = () => {
+      if (closed) return
+      closed = true
+      clearTimeout(timer)
+      ctrl.abort()
+    }
+    const timer = setTimeout(() => {
+      deadline.abort()
+      close()
+    }, tuning.CANCEL_TASK_TIMEOUT_MS)
+    void cancelTask(agentId, taskId, deadline.signal).then(close, (err: unknown) => {
+      core.expired(err)
+      deps.warn?.('chat: could not cancel the coding turn; stopped reading it', { taskId })
+      close()
+    })
+  }
+
+  /**
+   * Stop on a coding turn whose stream hasn't named its task yet (the server mints it, and the first frame carries it):
+   * keep reading until a frame does, then cancel that task. When the stream ends without one, or none comes within
+   * CANCEL_TASK_TIMEOUT_MS, cancel the task the session says runs now (`runningTask`) instead. A turn refused before it
+   * ran, aborted (delete, sign-out) or replaced cancels nothing.
+   */
+  function cancelOnceNamed(
+    cancelTask: NonNullable<ChatDeps['cancelTask']>,
+    sessionId: string,
+    turnId: string,
+    agentId: string,
+    ctrl: AbortController,
+  ) {
+    const generation = core.generation
+    let waiting = true
+    const stopWaiting = () => {
+      waiting = false
+      clearTimeout(timer)
+      unsubscribe()
+    }
+    /** The session's own record of its running turn, cancelled; without one there is nothing left to stop. */
+    const fromSession = () => {
+      const deadline = new AbortController()
+      const giveUp = setTimeout(() => deadline.abort(), tuning.CANCEL_TASK_TIMEOUT_MS)
+      const read = deps.runningTask?.(sessionId, deadline.signal) ?? Promise.resolve(null)
+      void read
+        .then(
+          (taskId) => {
+            if (generation !== core.generation) return
+            if (taskId) cancelThenClose(cancelTask, agentId, taskId, ctrl)
+            else ctrl.abort()
+          },
+          (err: unknown) => {
+            core.expired(err)
+            deps.warn?.('chat: could not find the coding turn to cancel; stopped reading it', {
+              sessionId,
+            })
+            ctrl.abort()
+          },
+        )
+        .finally(() => clearTimeout(giveUp))
+    }
+    const check = () => {
+      if (!waiting) return
+      const t = turns.get(sessionId)
+      if (!t || t.id !== turnId || t.phase === 'aborted' || generation !== core.generation)
+        return stopWaiting()
+      if (t.state.taskId) {
+        stopWaiting()
+        cancelThenClose(cancelTask, agentId, t.state.taskId, ctrl)
+        return
+      }
+      if (isLivePhase(t.phase)) return
+      stopWaiting()
+      // Refused before it ran: the session's running turn, if any, is someone else's (another tab's).
+      if (t.phase === 'error' && t.error?.certainty !== 'unknown') return
+      fromSession()
+    }
+    const unsubscribe = store.subscribe(check)
+    const timer = setTimeout(() => {
+      if (!waiting) return
+      stopWaiting()
+      fromSession()
+    }, tuning.CANCEL_TASK_TIMEOUT_MS)
+    check()
+  }
 
   const registry = {
     get: (sessionId: string): LiveTurn | undefined => turns.get(sessionId),
@@ -72,8 +169,13 @@ export function createTurnRegistry(deps: ChatDeps) {
     /** Save again after a failed assistant save. Unknown outcomes check history first (EN7). */
     saveAgain: sending.saveAgain,
 
-    /** Stop receiving (direct chats only; the UI hides it elsewhere). Saves the partial once. */
-    // quirk: §10.3 — no cancel endpoint: Stop receiving only stops reading; the agent keeps running.
+    /**
+     * Stop receiving (direct chats only; the UI hides it elsewhere). Saves the partial once. A coding turn runs on
+     * after its stream closes, so its task is cancelled first (`tasks/cancel`), and the stream is closed once the server
+     * answers, the cancel fails, or CANCEL_TASK_TIMEOUT_MS passes: whatever happens to the cancel, the turn ends. Before
+     * its first frame the task has no id here yet: the stream is read until one names it (`cancelOnceNamed`).
+     */
+    // quirk: §10.3 — no cancel endpoint for a plain agent: Stop receiving only stops reading; the agent keeps running.
     stop(sessionId: string) {
       const t = turns.get(sessionId)
       const ctrl = controllers.get(sessionId)
@@ -86,6 +188,15 @@ export function createTurnRegistry(deps: ChatDeps) {
         (t.phase !== 'waiting' && t.phase !== 'streaming')
       )
         return
+      if (t.coding && t.agentId && deps.cancelTask) {
+        // A cancel is already on its way.
+        if (t.stopped) return
+        update(sessionId, { stopped: true })
+        const taskId = t.state.taskId
+        if (taskId) cancelThenClose(deps.cancelTask, t.agentId, taskId, ctrl)
+        else cancelOnceNamed(deps.cancelTask, sessionId, t.id, t.agentId, ctrl)
+        return
+      }
       update(sessionId, { stopped: true })
       ctrl.abort()
     },

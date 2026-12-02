@@ -4,7 +4,7 @@
  * and says why, and never falls back to a routed chat.
  */
 import type { useAgentsDirectory } from '@nasiko/features/agents/api'
-import { isHarness } from '@nasiko/features/agents/status'
+import { isHarness, isHarnessAgent } from '@nasiko/features/agents/status'
 import type { Agent, Skill } from '@nasiko/features/agents/types'
 import { agentLabel, chatKind } from './format'
 import { exampleTexts, isUuid } from '@nasiko/features/agents/normalize'
@@ -39,7 +39,11 @@ interface Directory {
   byNameAll: Map<string, Agent[]>
 }
 
-const chattable = (a: Agent) => !isHarness(a)
+/**
+ * What New chat offers as an agent: never a recorded local coding agent, nor a user's own harness agent, which a
+ * coding session reaches through its harness in Code instead (an existing coding chat still resolves it, `fromAgentId`).
+ */
+const chattable = (a: Agent) => !isHarness(a) && !isHarnessAgent(a)
 
 /** Longest `?agent=` value treated as an id or name; longer is the banner (DX-1). */
 const AGENT_PARAM_MAX = 200
@@ -81,7 +85,14 @@ export function resolveChatTarget(
     if (kind === 'routed') return { kind: 'routed' }
     if (kind === 'recorded') return { kind: 'readonly', why: kind, agentId: row.agent_id }
     if (kind === 'removed') return { kind: 'readonly', why: 'removed' }
-    // chatKind says direct only with an agent_id.
+    // A coding session: a direct chat with the user's own harness agent, whether or not the directory lists it yet.
+    const agentId = row.agent_id
+    if (kind === 'coding' && agentId)
+      return {
+        kind: 'direct',
+        agent: dir.byId.get(agentId) ?? harnessAgentOf({ ...row, agent_id: agentId }),
+      }
+    // Direct: chatKind says so only with an agent_id.
     return row.agent_id ? fromAgentId(row.agent_id, dir) : { kind: 'readonly', why: 'removed' }
   }
   if (requests.some((r) => r.execution.origin === 'orchestrator')) return { kind: 'routed' }
@@ -95,6 +106,52 @@ function fromAgentId(agentId: string, dir: Directory): Target {
   const a = dir.byId.get(agentId)
   return a ? { kind: 'direct', agent: a } : { kind: 'readonly', why: 'removed', agentId }
 }
+
+/**
+ * A coding chat's harness agent as its row describes it, for while the directory doesn't list it: a session opened in
+ * another tab, the CLI or on another device after the directory was read (it is kept `DIRECTORY_STALE_MS`). A coding
+ * turn needs only the agent's id, the chat is named for its harness, and a harness agent's status never holds the
+ * composer, so nothing reads the rest. Parked, as a harness agent is whenever none of its sessions runs.
+ */
+function harnessAgentOf(
+  row: Pick<ChatSessionRow, 'agent_name' | 'harness' | 'created_at' | 'updated_at'> & {
+    agent_id: string
+  },
+): Agent {
+  return {
+    id: row.agent_id,
+    name: row.agent_name?.trim() || `harness-${row.harness ?? ''}`,
+    status: 'parked',
+    owner_id: '',
+    workload_kind: 'harness',
+    harness_id: row.harness ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at ?? row.created_at,
+    capabilities: {},
+    default_input_modes: [],
+    default_output_modes: [],
+    metadata: null,
+    minimal_code_enabled: false,
+    preferred_transport: '',
+    protocol_version: '',
+    security_schemes: null,
+    skills: [],
+    tags: [],
+    version: '',
+  }
+}
+
+/**
+ * A chat whose messages are coding turns: a coding session's row, or, before its row loads, a target that is a user's
+ * own harness agent (a pending request's): every message to a harness agent is a coding turn, whose reply the server
+ * saves.
+ */
+export const isCodingChat = (
+  row: Pick<ChatSessionRow, 'agent_id' | 'agent_url' | 'is_coding_agent' | 'harness'> | undefined,
+  target: Target,
+) =>
+  (!!row && chatKind(row) === 'coding') ||
+  (target.kind === 'direct' && isHarnessAgent(target.agent))
 
 /** The agents the chooser offers: running or parked A2A agents only, never harnesses. */
 export function chooserAgents(rows: readonly Agent[] | undefined): Agent[] {
@@ -119,10 +176,10 @@ export function resolveAskedAgent(
 export type Preselect = { kind: 'routed' } | { kind: 'agent'; id: string } | null
 
 /**
- * What `/chat` with no `?agent=` or `?auto=1` preselects, re-evaluated as the directory loads. Nothing
- * once the user has typed (their text belongs to "no target"). A remembered Orchestrator needs no
- * directory row; a remembered agent must be present, running and not a harness. Otherwise exactly
- * one running agent is preselected; with none or several the user chooses (UC1).
+ * What `/chat` with no `?agent=` or `?auto=1` preselects, re-evaluated as the directory loads. Nothing once the user
+ * has typed (their text belongs to "no target"). A remembered Orchestrator needs no directory row; a remembered agent
+ * must be present, running and not a harness. Otherwise exactly one running agent is preselected; with none or several
+ * the user chooses (UC1).
  */
 export function preselectTarget(o: {
   remembered: RememberedTarget | null

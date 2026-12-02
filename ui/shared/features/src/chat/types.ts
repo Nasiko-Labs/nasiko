@@ -23,7 +23,16 @@ export interface ChatSessionRow {
   /** Absent on the create response (`ChatSession` has no updated_at). */
   updated_at?: string
   agent_name?: string | null
+  /** A recorded local coding agent's chat (`coding_agent_integration_id`): read-only, `chatKind` 'recorded'. */
   is_coding_agent?: boolean
+  /**
+   * A coding session's harness id (`codex`, `claude-code`, `opencode`), from `ChatSessionView.harness` (chat/models.rs,
+   * nasiko-cloud-rs eadcdae1c): set only when the chat's agent is a user's own harness agent, null for any other chat.
+   * Absent (an older server, or a create/rename response, which never carries it) reads as null.
+   */
+  harness?: string | null
+  /** A coding session's sandbox state (`parked`, `starting`, `running`, `stopping`); null or absent for any other chat. */
+  runtime_state?: string | null
   last_message?: string | null
   message_count?: number | null
   trace_count?: number | null

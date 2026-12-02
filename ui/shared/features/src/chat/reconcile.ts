@@ -4,9 +4,11 @@
  * otherwise a turn paused on a request handled elsewhere, or an "unsaved" reply that actually committed, would
  * lock the composer forever. The page reports what it saw and dispatches the returned action.
  */
-import { ownTurn, type DisplayTurn } from './turnModel'
+import { replyText } from './a2aReducer'
+import { ownTurn, replySaved, type DisplayTurn } from './turnModel'
 import {
   attemptKeyOf,
+  codingStopped,
   isLivePhase,
   routedSettles,
   type LiveTurn,
@@ -49,6 +51,8 @@ export type ReconcileAction =
   | { type: 'reconcile'; result: HistoryResult }
   /** `no_match` now, then refetch history after `delayMs` (the bounded backoff). */
   | { type: 'recheck'; delayMs: number }
+  /** Refetch history after `delayMs`, nothing more: a coding turn's reply the server may still be saving. */
+  | { type: 'refetch'; delayMs: number }
 
 const NONE: ReconcileAction = { type: 'none' }
 const FORGET: ReconcileAction = { type: 'forget' }
@@ -133,6 +137,8 @@ export function reconcileDirect(i: ReconcileInput): ReconcileAction {
   const { live, endedAt, history } = i
   if (!live || live.chatMode === 'routed' || endedAt === null || history.dataUpdatedAt <= endedAt)
     return NONE
+  // A finished or failed coding turn is `reconcileCoding`'s.
+  if (live.coding && (live.phase === 'done' || live.phase === 'error')) return NONE
   const settled =
     live.phase === 'done' ||
     // Not while an answer or dismissal is in flight: its refetch can land before the resume starts.
@@ -140,4 +146,40 @@ export function reconcileDirect(i: ReconcileInput): ReconcileAction {
     ((live.phase === 'unsaved' || live.phase === 'error' || live.phase === 'no_reply') &&
       i.newReplies > 0)
   return settled ? FORGET : NONE
+}
+
+/**
+ * A coding turn after its end (HARNESS_SESSIONS.md §3). The server saves its reply as the turn winds down, possibly
+ * just after the client saw the stream end, so history is re-checked a few times with backoff until it holds that
+ * reply (`replySaved`): a finished turn is then forgotten (and past the re-checks too: history is the truth, and the
+ * reply status takes over). A failed or stopped one never is: its notice stays beside what the server saved.
+ */
+export function reconcileCoding(
+  i: ReconcileInput,
+  rechecks: Rechecks,
+): { action: ReconcileAction; rechecks: Rechecks } {
+  const { live, endedAt, history } = i
+  const keep = (action: ReconcileAction) => ({ action, rechecks })
+  if (
+    !live?.coding ||
+    (live.phase !== 'done' && live.phase !== 'error') ||
+    endedAt === null ||
+    history.dataUpdatedAt <= endedAt
+  )
+    return keep(NONE)
+  const settled = live.phase === 'error' || codingStopped(live) ? NONE : FORGET
+  const text = replyText(live.state)
+  if (!text.trim() || replySaved(text, ownTurn(i.turns, live)?.replies ?? [])) return keep(settled)
+  // Per attempt: a Run again keeps the turn id but gets its own re-check budget.
+  const attempt = `${attemptKeyOf(live)}:${live.startedAt}`
+  if (rechecks.attempt === attempt && rechecks.seenAt === history.dataUpdatedAt) return keep(NONE)
+  const seen: Rechecks = {
+    ...(rechecks.attempt === attempt ? rechecks : { attempt, n: 0 }),
+    seenAt: history.dataUpdatedAt,
+  }
+  if (seen.n >= tuning.CODING_RECHECKS) return { action: settled, rechecks: seen }
+  return {
+    action: { type: 'refetch', delayMs: tuning.CODING_RECHECK_MS * 2 ** seen.n },
+    rechecks: { ...seen, n: seen.n + 1 },
+  }
 }

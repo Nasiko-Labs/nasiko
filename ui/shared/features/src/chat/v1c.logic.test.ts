@@ -67,6 +67,7 @@ describe('chatIdentity (test 1, §5.2)', () => {
       is_coding_agent: true,
     }),
     removed: row({ agent_id: null, agent_url: '/api/agents/gone' }),
+    coding: row({ agent_id: 'h2', agent_name: 'harness-codex', harness: 'codex' }),
   }
 
   it('names each kind and gives its subline', () => {
@@ -109,6 +110,7 @@ describe('chatIdentity (test 1, §5.2)', () => {
       routed: 'orchestrator',
       recorded: 'recorded',
       removed: 'removed',
+      coding: 'coding',
     } as const
     for (const r of Object.values(rows)) expect(chatIdentity(r, dir).kind).toBe(kinds[chatKind(r)])
   })

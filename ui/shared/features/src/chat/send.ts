@@ -5,8 +5,19 @@
  *   routed: dispatch body ─► stream ─► TurnState ─► stepRouted ─► the server saves at Done; never the client
  */
 import { replyText, type TurnState } from './a2aReducer'
+import { ChatError } from './errors'
 import { RECEIVING_STOPPED_MARKER } from './normalize'
+import { tuning } from './tuning'
 import type { SaveMessageBody, TranscriptOwnership } from './types'
+
+/**
+ * A message too long to send (`MESSAGE_MAX_CHARS`), refused before anything is dispatched; null when it fits. Checked
+ * by the registry's send, and by New chat before it opens a coding session, which an unsent message would leave empty.
+ */
+export const tooLongToSend = (text: string): ChatError | null =>
+  text.trim().length > tuning.MESSAGE_MAX_CHARS
+    ? new ChatError({ phase: 'save-user', key: 'tooLong', certainty: 'not-dispatched' })
+    : null
 
 export type ChatTargetMode = { chatMode: 'direct'; agentId: string } | { chatMode: 'routed' }
 

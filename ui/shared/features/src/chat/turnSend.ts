@@ -6,13 +6,21 @@ import { productEvent } from '@nasiko/app-core/analytics'
 import { emptyTurn, reduceSseEvent } from './a2aReducer'
 import { readSse, SseOverflowError } from '@nasiko/data-access/sse'
 import { asFileParts } from './attachments'
-import { ChatError, dispatchError, failedTurnError, restError } from './errors'
-import { clientWrites, dispatchBody, outcomeOf, resumeBody } from './send'
+import { ChatError, dispatchError, restError, turnFailure } from './errors'
+import {
+  clientWrites,
+  dispatchBody,
+  outcomeOf,
+  resumeBody,
+  tooLongToSend,
+  type Outcome,
+} from './send'
 import { tuning } from './tuning'
 import type { SaveMessageBody } from './types'
 import type { Core } from './turnCore'
 import {
   attemptKeyOf,
+  codingStopped,
   fileIdsOf,
   isLivePhase,
   type LiveTurn,
@@ -39,8 +47,22 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
     const t = turns.get(sessionId)
     if (!t || t.finalized || t.phase === 'aborted') return
     update(sessionId, { finalized: true })
-    const outcome = outcomeOf(t.state, t.stopped)
+    // A coding turn's reply is always the server's (CODING_TRANSCRIPT), whatever this chat's row says.
+    const clientSaves = !t.coding && clientWrites(transcripts.get(sessionId), 'assistant')
     if (t.stopped) unknown.add(sessionId)
+    // A coding turn stopped here or cancelled elsewhere (its task `canceled`) is stopped, never failed, with or without
+    // a reply: the server saves what it said. Its `canceled` frame's text is no agent's error.
+    if (codingStopped(t) && t.operation !== 'resume' && !t.state.request) {
+      update(sessionId, { phase: 'done' })
+      return
+    }
+    const base = outcomeOf(t.state, t.stopped)
+    // A coding turn that said part of its reply and then failed still failed: the server saves what it said, and the
+    // notice says why it stopped (its `error` event). Only a real failure: its `error` event or a failed task.
+    const outcome: Outcome =
+      base.kind === 'save' && t.coding && !t.stopped && (t.state.coding.failure || t.state.error)
+        ? { kind: 'agent-failed' }
+        : base
     if (t.operation === 'resume') {
       // The server saves the resumed reply; history is the truth. A silent or cut-short
       // resume reconciles through history too (EN9), so nothing here marks it failed.
@@ -56,18 +78,20 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         update(sessionId, { phase: 'no_reply' })
         return
       case 'agent-failed': {
-        unknown.add(sessionId)
         const message = t.state.error?.message
-        update(sessionId, { phase: 'error', error: failedTurnError('agentFailed', message) })
+        // A coding turn says why it failed (its `error` event); one that never started ran nothing.
+        const error = turnFailure(t.state.coding.failure, message)
+        if (error.certainty === 'unknown') unknown.add(sessionId)
+        update(sessionId, { phase: 'error', error })
         // Kept so a reload shows the failure, not "no reply". Best effort: the card already says it.
-        if (message && clientWrites(transcripts.get(sessionId), 'assistant'))
+        if (message && clientSaves)
           void deps
             .saveMessage(sessionId, { role: 'assistant', content: '', error: { message } })
             .catch(() => undefined)
         return
       }
       case 'save': {
-        if (!clientWrites(transcripts.get(sessionId), 'assistant')) {
+        if (!clientSaves) {
           update(sessionId, { phase: 'done' })
           return
         }
@@ -210,7 +234,11 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
       } catch {
         /* plain text body */
       }
-      const error = dispatchError(res.status, body)
+      const error = dispatchError(res.status, body, {
+        chatMode: 'direct',
+        operation: t.operation,
+        coding: !!t.coding,
+      })
       if (error.certainty === 'unknown') unknown.add(sessionId)
       update(sessionId, { phase: 'error', finalized: true, error })
       return
@@ -282,10 +310,8 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         new ChatError({ phase: 'save-user', key: 'saveUserFailed', certainty: 'not-dispatched' }),
       )
     productEvent('chat_message_sent', { mode: input.chatMode ?? 'direct' })
-    if (text.length > tuning.MESSAGE_MAX_CHARS)
-      return Promise.reject(
-        new ChatError({ phase: 'save-user', key: 'tooLong', certainty: 'not-dispatched' }),
-      )
+    const tooLong = tooLongToSend(text)
+    if (tooLong) return Promise.reject(tooLong)
     const isNew = input.create === true || !input.sessionId
     const sessionId = input.sessionId ?? deps.newId()
     const routed = input.chatMode === 'routed'
@@ -331,6 +357,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
           pendingSave: null,
           frames: [],
           chatMode: routed ? 'routed' : 'direct',
+          ...(!routed && input.coding ? { coding: true } : {}),
           operation: 'send',
           attempt: 'send',
         })
@@ -344,12 +371,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
               const row = await deps.createSession(
                 routed
                   ? { session_id: sessionId, first_prompt: text }
-                  : {
-                      session_id: sessionId,
-                      agent_id: input.agentId,
-                      first_prompt: text,
-                      ...(input.mode ? { mode: input.mode } : {}),
-                    },
+                  : { session_id: sessionId, agent_id: input.agentId, first_prompt: text },
                 ctrl.signal,
               )
               if (!isCurrent(sessionId, tid)) return
@@ -465,6 +487,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         pendingSave: null,
         frames: [],
         chatMode: from.chatMode === 'routed' ? 'routed' : 'direct',
+        ...(from.chatMode !== 'routed' && from.coding ? { coding: true } : {}),
         operation: 'send',
         attempt: 'send',
       }

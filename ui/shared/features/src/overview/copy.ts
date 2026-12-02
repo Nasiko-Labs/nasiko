@@ -246,6 +246,22 @@ export const copy = {
     what: 'recent chats',
     none: 'No chats yet.',
   },
+  /** "Run a coding agent" (`components/RunCodingAgent.tsx`): a way into Code, shown while it lists a harness. */
+  code: {
+    title: 'Run a coding agent',
+    link: 'Code',
+    line: 'A harness works on your repository in a sandbox of its own, with your models and tools.',
+    /** One button per harness, named for it ("Codex"). */
+    harnesses: 'Harnesses',
+    /** Over the caller's loaded sessions: "1 session running · 3 sleeping"; null when none is either. */
+    counts: (running: number, sleeping: number): string | null => {
+      const noun = (n: number) => (n === 1 ? 'session' : 'sessions')
+      if (running && sleeping) return `${running} ${noun(running)} running · ${sleeping} sleeping`
+      if (running) return `${running} ${noun(running)} running`
+      if (sleeping) return `${sleeping} ${noun(sleeping)} sleeping`
+      return null
+    },
+  },
   needs: {
     title: 'Needs your attention',
     what: 'what needs your attention',

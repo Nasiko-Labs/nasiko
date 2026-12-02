@@ -5,12 +5,14 @@ import { copyDetails } from './copyDetails'
 import {
   ChatError,
   dispatchError,
+  errorWords,
   failedTurnError,
   needsRunAgainConfirm,
   refusalOf,
   savedTurnError,
   restError,
   sendErrorText,
+  sessionsOff,
 } from './errors'
 
 describe('error copy', () => {
@@ -229,5 +231,70 @@ describe('Copy details (§5.6)', () => {
         'more: reopen the chat with ?debug=turn',
       ].join('\n'),
     )
+  })
+})
+
+describe('a coding session’s refusals (a2a_dispatch.rs `answer`, sessions/admission.rs)', () => {
+  const rpc = (code: number, message: string) => ({
+    jsonrpc: '2.0',
+    id: null,
+    error: { code, message },
+  })
+
+  it('409 -32608: a turn is already running, known (never "cut off"), Retry allowed', () => {
+    const e = dispatchError(409, rpc(-32608, 'another turn is already running for this session'))
+    expect(e).toMatchObject({
+      key: 'codingTurnRunning',
+      certainty: 'rejected-before-run',
+      status: 409,
+      rpcCode: -32608,
+      retryable: true,
+      serverDetail: undefined,
+    })
+    expect(needsRunAgainConfirm(e)).toBe(false)
+    expect(errorWords(e)).toMatchObject({
+      problem: 'A turn is already running in this session.',
+      action: 'Wait for it to finish or stop it.',
+    })
+  })
+
+  it('409 -32611: every running session of the harness is busy, named by the harness', () => {
+    const e = dispatchError(
+      409,
+      rpc(-32611, 'all your running sessions of this harness are in use'),
+    )
+    expect(e).toMatchObject({ key: 'codingSessionLimit', retryable: true })
+    expect(errorWords(e, 'Codex')).toMatchObject({
+      problem: 'All your running Codex sessions are busy.',
+      action: 'Wait for a turn to finish or stop one, then send again.',
+    })
+    expect(errorWords(e).problem).toBe('All your running coding sessions are busy.')
+  })
+
+  it('403 -32610: sessions are off, no Retry, and the composer is told', () => {
+    const body = {
+      jsonrpc: '2.0',
+      id: 'r1',
+      error: {
+        code: -32610,
+        message: 'coding sessions are not enabled on this server',
+        data: {
+          error: 'coding sessions are not enabled on this server',
+          code: 'harness_sessions_disabled',
+        },
+      },
+    }
+    const e = dispatchError(403, body)
+    expect(e).toMatchObject({ key: 'codingSessionsOff', retryable: false })
+    expect(errorWords(e).problem).toBe('Coding sessions are turned off on this server.')
+    expect(sessionsOff(e)).toBe(true)
+    expect(sessionsOff(dispatchError(403, rpc(-32605, 'no')))).toBe(false)
+    expect(sessionsOff(new Error('codingSessionsOff'))).toBe(false)
+  })
+
+  it('a plain chat’s 409 and 403 keep their meaning', () => {
+    expect(dispatchError(409, null)).toMatchObject({ key: 'cutOff', certainty: 'unknown' })
+    expect(dispatchError(403, rpc(-32605, 'forbidden'))).toMatchObject({ key: 'forbidden' })
+    expect(dispatchError(403, rpc(-32605, 'forbidden')).retryable).toBeUndefined()
   })
 })
