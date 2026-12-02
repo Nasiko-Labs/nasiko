@@ -189,6 +189,54 @@ pub trait LlmBackend: Send + Sync {
         true
     }
 
+    /// `texts` as vectors to search an index with: in the space of [`Self::search_identity`],
+    /// and marked when the provider was down and a local model made them. Default: the
+    /// provider's vectors, as [`LlmBackend::embed`] returns them.
+    async fn embed_for_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+        _role: EmbedRole,
+    ) -> Result<SearchEmbeddings, String> {
+        Ok(SearchEmbeddings {
+            vectors: self.embed(call, model, texts).await?,
+            local: false,
+        })
+    }
+
+    /// `texts` as vectors to store, with the identity to store them under. Default: the
+    /// provider's vectors under [`LlmBackend::embedding_identity`].
+    async fn embed_for_storage(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<StoredEmbeddings, String> {
+        Ok(StoredEmbeddings {
+            vectors: self.embed(call, model, texts).await?,
+            identity: self.embedding_identity(model),
+        })
+    }
+
+    /// The space search vectors for `model` live in: what [`Self::embed_for_search`] returns and
+    /// [`Self::to_search_space`] makes. Query caches key by it. Default: the provider identity.
+    fn search_identity(&self, model: &str) -> String {
+        self.embedding_identity(model)
+    }
+
+    /// Identities a stored vector for `model` may carry and still be current, so a store doesn't
+    /// re-embed it. Default: the provider identity alone.
+    fn stored_identities(&self, model: &str) -> Vec<String> {
+        vec![self.embedding_identity(model)]
+    }
+
+    /// A stored vector, carrying one of [`Self::stored_identities`], as an index vector in the
+    /// space of [`Self::search_identity`]. `None` if it can't be used. Default: unchanged.
+    fn to_search_space(&self, _identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
+        Some(stored)
+    }
+
     /// Speech to text. `mime_type` is the upload content type (e.g. `audio/webm`).
     /// The default rejects, so backends without audio support need no change.
     async fn transcribe(
@@ -205,3 +253,23 @@ pub trait LlmBackend: Send + Sync {
 }
 
 pub type SharedLlmBackend = Arc<dyn LlmBackend>;
+
+pub use nasiko_embedder::EmbedRole;
+
+/// Vectors to search with, from [`LlmBackend::embed_for_search`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchEmbeddings {
+    pub vectors: Vec<Vec<f32>>,
+    /// The provider was down and a local model made them. They are as comparable as the
+    /// provider's, but a little less accurate, so callers don't cache them.
+    pub local: bool,
+}
+
+/// Vectors to store, from [`LlmBackend::embed_for_storage`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEmbeddings {
+    pub vectors: Vec<Vec<f32>>,
+    /// The identity to store them under: the provider's, or one that marks them as made while
+    /// the provider was down.
+    pub identity: String,
+}

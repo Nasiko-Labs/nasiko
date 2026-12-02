@@ -182,32 +182,12 @@ fn short_sha(sha256_hex: &str) -> &str {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    /// A full-rank `4 × 64` shrink matrix with weights `q × 0.5`, `q` in `-7..=7`.
-    pub(crate) fn sample_q() -> Vec<Vec<i8>> {
-        (0..4)
-            .map(|i| {
-                (0..64)
-                    .map(|j| ((i * 5 + j * 3 + i * j) % 15) as i8 - 7)
-                    .collect()
-            })
-            .collect()
-    }
+    use crate::testing::{sample_q, sample_rotation};
 
     fn matrix(rows: usize, cols: usize, values: Vec<f32>) -> Matrix {
         Matrix { rows, cols, values }
-    }
-
-    /// A signed permutation: orthogonal, so it keeps lengths and dot products.
-    pub(crate) fn sample_rotation() -> Vec<f32> {
-        vec![
-            0.0, 1.0, 0.0, 0.0, //
-            -1.0, 0.0, 0.0, 0.0, //
-            0.0, 0.0, 0.0, 1.0, //
-            0.0, 0.0, 1.0, 0.0,
-        ]
     }
 
     fn space() -> ProviderSpace {

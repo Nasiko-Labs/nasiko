@@ -84,13 +84,16 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
-    /// Told of every stored Agent X-ray report. OSS wires `NoReportAudit`, which records
-    /// nothing; an edition with an audit trail installs its own into this cell (the build worker's
-    /// clone of the state is taken before any composition root runs).
-    pub xray_audit: Arc<crate::agents::xray::SwappableReportAudit>,
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
+    /// Inspects and redacts/rejects LLM-gateway request/response content for PII and secrets.
+    /// The trait lives in the standalone `nasiko-content-guardrail` crate, reusable beyond the
+    /// LLM gateway; `nasiko_llm_router::guardrail` is just the adapter that walks the chat IR.
+    /// OSS wires `NoGuardrail`, which never acts; the EE composition root may replace it, the
+    /// same way it replaces `shared_call_payer` — both must be set before the app build, which
+    /// copies them into the router's context.
+    pub content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail>,
     /// Asked before a harness session is opened and before each of its turns starts. OSS wires
     /// `AdmitEverySession`; an edition whose sessions can add an agent installs its limit check
     /// through this cell (`SwappableSessionAdmission::install`), once it has what that needs.
@@ -179,6 +182,10 @@ pub struct AppState {
     /// Runs replay evals' containers. Refuses every job until the composition root installs a
     /// backend (`evals::runner`).
     pub batch_runner: Arc<crate::evals::runner::SwappableBatchRunner>,
+    /// The embedding fallback behind `llm_backend`'s embedding calls. Empty, so every call passes
+    /// through, until a composition root that carries the model and matrices installs one
+    /// (`llm_router::fallback_backend`).
+    pub embedding_fallback: Arc<crate::llm_router::fallback_backend::EmbeddingFallbackSlot>,
     /// Wakes the eval worker when a job is enqueued (`evals::jobs`).
     pub eval_jobs: Arc<tokio::sync::Notify>,
     /// Wakes the build worker immediately when a new job is enqueued.
@@ -438,14 +445,22 @@ impl AppState {
 
         // Platform-key embeddings and agent selection go through the in-process LLM router,
         // so any configured provider (OpenAI, Vertex, ...) serves them and the router alone
-        // writes their usage.
+        // writes their usage. Its embedding calls pass through the fallback slot, which stays
+        // empty unless the composition root installs the assets.
+        let embedding_fallback =
+            Arc::new(crate::llm_router::fallback_backend::EmbeddingFallbackSlot::default());
         let routing_backend: nasiko_orchestrator::llm_backend::SharedLlmBackend =
-            Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
-                nasiko_llm_router::platform::PlatformLlm::new(nasiko_llm_router::LlmRouterCtx {
-                    ledger: usage_tracker.ledger(),
-                    payer: Arc::new(nasiko_llm_router::payer::CallerPays),
-                    ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
-                }),
+            Arc::new(crate::llm_router::fallback_backend::FallbackBackend::new(
+                Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
+                    nasiko_llm_router::platform::PlatformLlm::new(
+                        nasiko_llm_router::LlmRouterCtx {
+                            ledger: usage_tracker.ledger(),
+                            payer: Arc::new(nasiko_llm_router::payer::CallerPays),
+                            ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
+                        },
+                    ),
+                )),
+                Arc::clone(&embedding_fallback),
             ));
         let routing_engine: Arc<dyn RoutingEngine> = Arc::new(
             nasiko_orchestrator::OssRoutingEngine::from_config(&config, http_client.clone())
@@ -455,6 +470,8 @@ impl AppState {
             Arc::new(crate::orchestrator_policy::NoOrchestratorPolicy);
         let spend_gate: Arc<dyn crate::spend_gate::SpendGate> =
             Arc::new(crate::spend_gate::NoSpendGate);
+        let content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail> =
+            Arc::new(nasiko_content_guardrail::NoGuardrail);
         let session_admission =
             Arc::new(crate::sessions::admission::SwappableSessionAdmission::new(
                 Arc::new(crate::sessions::admission::AdmitEverySession),
@@ -629,10 +646,8 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
-            xray_audit: Arc::new(crate::agents::xray::SwappableReportAudit::new(Arc::new(
-                crate::agents::xray::NoReportAudit,
-            ))),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
+            content_guardrail,
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),
             tiering_hold,
@@ -663,6 +678,7 @@ impl AppState {
             batch_runner: Arc::new(crate::evals::runner::SwappableBatchRunner::unavailable(
                 "no container backend runs batch jobs on this server (EVAL_ENABLED is off)",
             )),
+            embedding_fallback,
             eval_jobs: Arc::new(tokio::sync::Notify::new()),
             build_tx,
             hitl_store,
@@ -766,13 +782,6 @@ impl AppState {
                 std::time::Duration::from_secs(state.config.container_hours_poll_secs),
             ));
         }
-
-        // Doctor: deletes upload files kept for a choice once their 24 hours are up. Runs whether
-        // or not X-ray is on, so files kept before X-ray was turned off are still deleted.
-        tokio::spawn(crate::agents::doctor::run_sweeper(state.clone()));
-
-        // Agent X-ray: a new rules version re-checks every deployed agent from its image.
-        tokio::spawn(crate::agents::xray_recheck::run_at_startup(state.clone()));
 
         // Trace-usage materializer: reads recent traces from Tempo, extracts
         // FinOps metrics, and upserts into trace_usage so dashboard queries

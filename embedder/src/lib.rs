@@ -15,6 +15,8 @@ mod local;
 mod manifest;
 mod matrix;
 mod space;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use assets::{AssetError, EmbeddingAssets};
 pub use breaker::Breaker;

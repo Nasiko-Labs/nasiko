@@ -366,72 +366,8 @@ fn rotation_error(entry: &ManifestEntry, reason: &str) -> AssetError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix::tests::encode_int4;
-    use crate::space::tests::{sample_q, sample_rotation};
+    use crate::testing::{TINY_SOURCE_IDENTITY as OPENAI, TinyAssets as Sample};
     use serde_json::{Value, json};
-
-    const OPENAI: &str = "openai/text-embedding-3-small";
-    const HALF_SCALE_BITS: u16 = 0x3800;
-
-    struct Sample {
-        manifest: Value,
-        files: Vec<(&'static str, Vec<u8>)>,
-    }
-
-    impl Sample {
-        fn new() -> Self {
-            let model = b"model bytes".to_vec();
-            let tokenizer = b"tokenizer bytes".to_vec();
-            let shrink = encode_int4(&sample_q(), HALF_SCALE_BITS);
-            let dequantized = decode_int4(&shrink, 4, 64)
-                .expect("valid sample")
-                .to_le_bytes();
-            let rotation: Vec<u8> = sample_rotation()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            let manifest = json!({ "files": [
-                { "name": "model.onnx", "role": "local_model", "bytes": model.len(), "sha256": sha256_hex(&model),
-                  "query_prefix": "query: ", "max_tokens": 512, "pooling": "cls", "dim": 4 },
-                { "name": "tokenizer.json", "role": "local_model_tokenizer", "bytes": tokenizer.len(),
-                  "sha256": sha256_hex(&tokenizer) },
-                { "name": "P_openai.bin", "role": "shrink_openai", "bytes": shrink.len(), "sha256": sha256_hex(&shrink),
-                  "shape": [4, 64], "dtype": "int4",
-                  "quantization": { "bits": 4, "group": 32, "scale_dtype": "float16", "symmetric": true },
-                  "source_identity": OPENAI, "dequantized_sha256": sha256_hex(&dequantized) },
-                { "name": "R_O.bin", "role": "rotation_openai", "bytes": rotation.len(), "sha256": sha256_hex(&rotation),
-                  "shape": [4, 4], "dtype": "float32",
-                  "fitted_on": { "shrink": sha256_hex(&shrink), "local_model": sha256_hex(&model) } },
-            ]});
-            Self {
-                manifest,
-                files: vec![
-                    ("model.onnx", model),
-                    ("tokenizer.json", tokenizer),
-                    ("P_openai.bin", shrink),
-                    ("R_O.bin", rotation),
-                ],
-            }
-        }
-
-        fn entry(&mut self, name: &str) -> &mut Value {
-            self.manifest["files"]
-                .as_array_mut()
-                .expect("files array")
-                .iter_mut()
-                .find(|entry| entry["name"] == name)
-                .expect("sample entry")
-        }
-
-        fn load(self) -> Result<EmbeddingAssets, AssetError> {
-            let files: Vec<(&str, &'static [u8])> = self
-                .files
-                .into_iter()
-                .map(|(name, bytes)| (name, &*Box::leak(bytes.into_boxed_slice())))
-                .collect();
-            EmbeddingAssets::from_bytes(&self.manifest.to_string(), files)
-        }
-    }
 
     #[test]
     fn a_valid_set_loads_into_one_space_per_shrink_matrix() {
