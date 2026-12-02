@@ -230,7 +230,9 @@ pub const EXIT_NO_TESTS: i32 = 13;
 
 /// The grading script run in a fresh container. It applies `/eval/model.patch` (when present),
 /// then `/eval/test.patch`, compiles, and runs the tests. SWE-bench keeps the same script per
-/// row as `eval_script`.
+/// row as `eval_script`. The tests write to one stream: cargo names each test binary on stderr
+/// and the tests report on stdout, and the log reader names a result after the binary last
+/// named, which two streams merged out of order get wrong.
 pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
     format!(
         "#!/bin/bash\nset -uo pipefail\ncd /testbed\n\
@@ -240,7 +242,7 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
          if [ \"${{PIPESTATUS[0]}}\" -ne 0 ]; then\n  \
          grep -q 'no test target named' /tmp/build.log && exit {EXIT_NO_TESTS}\n  \
          exit {EXIT_BUILD}\nfi\n\
-         {test}\n",
+         {test} 2>&1\n",
         build = with_scope(&spec.build_cmd, scope),
         test = with_scope(&spec.test_cmd, scope),
     )
@@ -405,7 +407,8 @@ mod tests {
         let build = script.find("--no-run").expect("builds");
         let test = script.find("--no-fail-fast").expect("tests");
         assert!(apply < build && build < test);
-        assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast"));
+        // One stream, so each result follows the line naming its test binary.
+        assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast 2>&1\n"));
         // The old code without the task's tests has no target a new test file names.
         assert!(script.contains(&format!(
             "'no test target named' /tmp/build.log && exit {EXIT_NO_TESTS}"
