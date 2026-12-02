@@ -33,7 +33,6 @@ pub mod coding_agent_turn_summary_backfill;
 mod coding_agent_usage;
 pub mod composio_settings;
 pub mod context_selection;
-pub mod cp_mcp;
 pub mod current_time;
 pub mod dashboard_limit;
 pub mod embedding_change;
@@ -466,7 +465,6 @@ where
         .merge(auth::login::protected_router(change_password_limiter))
         .merge(transcribe::router())
         .merge(mcp::router())
-        .merge(cp_mcp::router())
         .merge(mcp_upload_routes)
         .layer(middleware::from_fn_with_state(
             state.clone(),

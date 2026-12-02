@@ -1,5 +1,4 @@
 pub mod a2a_dispatch;
-pub mod delegate_tool;
 pub mod devices;
 pub mod hitl;
 pub mod usage_meta;
