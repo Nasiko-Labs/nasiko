@@ -229,6 +229,17 @@ export const ROUTER_PAGE_VARIANTS = [
  * - `alerts-nowhere`: no channel reaches anyone — the empty state and F5's "Nowhere";
  * - `alerts-failing`: a channel at three consecutive failures, for the warning F7 puts where alerts are read.
  */
+/** Evals states (mocks/evals.ts): they combine like the chat page variants. */
+export const EVALS_PAGE_VARIANTS = [
+  'evals-absent',
+  'evals-admin',
+  'evals-lead',
+  'evals-default',
+  'evals-empty',
+  'evals-routing-connected',
+  'evals-routing-in-router',
+  'evals-no-baseline',
+] as const
 export const BUDGETS_PAGE_VARIANTS = [
   'budgets-empty',
   'budgets-fail',
@@ -242,6 +253,7 @@ export const BUDGETS_PAGE_VARIANTS = [
 /** Page variants combine (read through hasVariant) instead of taking the single degraded-state slot. */
 // The village's paid plan combines with any state (`?mock=village-unlimited,overview-quiet`).
 const PAGE_VARIANTS: readonly string[] = [
+  ...EVALS_PAGE_VARIANTS,
   ...CHAT_PAGE_VARIANTS,
   ...ROUTER_PAGE_VARIANTS,
   ...BUDGETS_PAGE_VARIANTS,
@@ -324,12 +336,17 @@ export const MOCK_VARIANTS = [
   // Flows (plans/feat-flows.md §2a): no flows yet (first run), or a server without /api/flows (bare 404).
   'flows-empty',
   'flows-absent',
-  // Evals (docs/superpowers/specs/2026-11-23-evals-design.md): a server without /api/evals (bare 404).
+  // Evals (docs/superpowers/specs/2026-11-27-evals-redesign.md): a server without /api/evals (bare 404); the role
+  // (engineer by default); no evals yet; the routing banner's states; Anthropic not connected (no baseline re-run).
+  // They combine, and stick for the tab once opened (mocks/evals.ts), so a demo can click around freely.
   'evals-absent',
-  // Evals: a viewer whose GitHub is not connected (sessions say so; building a dataset is refused).
-  'evals-github-off',
-  // Evals: a dataset built without a reviewer model, so its kept tasks wait for a person to approve them.
-  'evals-review',
+  'evals-admin',
+  'evals-lead',
+  'evals-default',
+  'evals-empty',
+  'evals-routing-connected',
+  'evals-routing-in-router',
+  'evals-no-baseline',
   // Agent hub (plans/feat-agent-centric.md DX mocks): the gate's dashboard read for one agent answers 404 "agent not
   // found" (not visible), 500, or 400 (unknown or deleted); every marker read fails; this agent has no savings row;
   // an agent with more builds in the window than the read returns; a server without the proposed event log.
@@ -722,6 +739,7 @@ export function resetAgentsMock() {
   workflowsState = null
   flowsState = null
   settingsRow = null
+  resetEvalsMock()
   resetComposioMock()
   secretValues = new Map()
   mockPassword = null
@@ -764,6 +782,8 @@ export function configureMocks(
     routerVariants?: readonly (typeof ROUTER_PAGE_VARIANTS)[number][]
     /** Budget page variants that combine, e.g. `['budgets-empty']` (plans/feat-budget-burn.md). */
     budgetVariants?: readonly (typeof BUDGETS_PAGE_VARIANTS)[number][]
+    /** Evals page variants that combine, e.g. `['evals-empty', 'evals-admin']`. */
+    evalsVariants?: readonly (typeof EVALS_PAGE_VARIANTS)[number][]
     /** An edition's session (EE: the seed admin whatever the persona); null returns to the viewer. */
     session?: (() => SessionUser) | null
     /** The caller's onboarding row, e.g. `{ persona: null, completed: false }` for a first-time user. */
@@ -784,6 +804,7 @@ export function configureMocks(
     ])
   }
   if (opts.chatVariants !== undefined) setFamily(CHAT_PAGE_VARIANTS, opts.chatVariants)
+  if (opts.evalsVariants !== undefined) setFamily(EVALS_PAGE_VARIANTS, opts.evalsVariants)
   if (opts.routerVariants !== undefined) {
     setFamily(ROUTER_PAGE_VARIANTS, opts.routerVariants)
     routerState = null
@@ -2186,15 +2207,13 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
   // and the `?mock=budgets-*` variants keep working in both editions' harnesses.
   budgets: [],
   'budgets-fill': [],
-  // Evals (mocks/evals.ts): the viewer's harnesses and sessions from the harness seed.
+  // Evals (mocks/evals.ts): the redesigned flow on the mockups' own data.
   evals: evalsHandlers({
     loggedIn: () => loggedIn,
     unauthorized: () => unauthorized(),
-    absent: () => hasVariant('evals-absent'),
-    githubOff: () => hasVariant('evals-github-off'),
-    review: () => hasVariant('evals-review'),
-    harnessSeed: () => harnessData(),
-    viewerId: () => viewer().id,
+    hasVariant: (v) => hasVariant(v as MockVariant),
+    entries: () => mockEntries(),
+    now: () => nowFn(),
   }),
   // Set after chatCtx below, like chat: its estate reads the other groups' state.
   overview: [],
