@@ -13,6 +13,12 @@ RUN apt-get update \
 # Pinned to a concrete release (checked on npm); `just build-harness-images` passes the same pin.
 ARG OPENCODE_VERSION=1.19.5
 RUN npm install -g opencode-ai@${OPENCODE_VERSION}
+# The plugin package OpenCode would otherwise install from npm at every start, at the same pinned
+# version; the wrapper first on PATH points each session's config folder at it (see the script).
+RUN npm install --prefix /opt/opencode-plugin --save-exact --no-audit --no-fund \
+        @opencode-ai/plugin@${OPENCODE_VERSION} \
+    && npm cache clean --force
+COPY --chmod=755 opencode-wrapper.sh /usr/local/sbin/opencode
 
 COPY harness-shim /usr/local/bin/harness-shim
 # One shim per session in a shared pod; a provider using it overrides the command (ENTRYPOINT stays the shim).
