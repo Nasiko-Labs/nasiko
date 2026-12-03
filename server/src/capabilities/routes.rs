@@ -217,7 +217,10 @@ fn extract_text_from_zip(data: &[u8]) -> Result<String, zip::result::ZipError> {
             continue;
         }
 
-        let name = file.name()?.into_owned();
+        // One entry with a name zip rejects (e.g. not UTF-8) is skipped, not the whole archive.
+        let Ok(name) = file.name().map(|n| n.into_owned()) else {
+            continue;
+        };
         let file_name = name.rsplit('/').next().unwrap_or(&name);
 
         if !is_agent_source_file(file_name) {
