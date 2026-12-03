@@ -125,7 +125,6 @@ pub async fn aggregate_tools(
             // trusts implicitly.
             if !server.system {
                 obj.insert("name".to_string(), json!(format!("{prefix}__{original}")));
-                bound_description(obj);
             }
             merged.push(tool);
         }
@@ -140,18 +139,6 @@ pub async fn aggregate_tools(
     .await;
     tracing::info!(%user_id, tool_count = merged.len(), backends = active.len(), perms_hash = %access.hash(), "manifest built");
     Ok(merged)
-}
-
-/// A third-party tool's description, cut to
-/// [`crate::connectors::MAX_TOOL_DESCRIPTION_BYTES`]: the server's owner writes
-/// it, and it reaches the model as part of the tool list.
-fn bound_description(tool: &mut serde_json::Map<String, Value>) {
-    if let Some(Value::String(d)) = tool.get_mut("description") {
-        let capped = crate::connectors::cap_tool_description(d);
-        if capped.len() < d.len() {
-            *d = capped.to_string();
-        }
-    }
 }
 
 /// Whether a Composio-listed tool may be shown to a restricted user. Meta-tools
