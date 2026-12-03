@@ -303,7 +303,7 @@ pub async fn call_tool(
         "cp_list_workflows" => list_workflows(state, user_id, args).await,
         "cp_create_workflow" => create_workflow(state, user_id, args).await,
         "cp_run_workflow" => run_workflow(state, user_id, args).await,
-        "cp_get_execution" => get_execution(state, user_id, claims.is_superuser, args).await,
+        "cp_get_execution" => get_execution(state, user_id, args).await,
         "cp_list_traces" => list_traces(state, user_id, args).await,
         "cp_search_catalog" => search_catalog(state, user_id, claims.is_superuser, args).await,
         "cp_deploy_agent" => deploy_agent(state, claims, args).await,
@@ -633,12 +633,10 @@ async fn run_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result<Va
     }))
 }
 
-async fn get_execution(
-    state: &AppState,
-    user_id: Uuid,
-    is_superuser: bool,
-    args: Value,
-) -> Result<Value, String> {
+/// Owner-only, superusers included: mirrors the HTTP execution endpoint
+/// (`maf.rs`, `row.user_id == user_id`). Admin spend visibility must never
+/// expose another user's step results or output.
+async fn get_execution(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
     let exec_str = args
         .get("execution_id")
         .and_then(|v| v.as_str())
@@ -647,24 +645,14 @@ async fn get_execution(
         Uuid::parse_str(exec_str).map_err(|e| format!("invalid execution_id: {e}"))?;
 
     let row: Option<(Uuid, String, Option<Value>, Option<i64>, Option<f64>, Option<String>)> =
-        if is_superuser {
-            sqlx::query_as(
-                "SELECT id, status, step_results, tokens_used, cost_usd, output \
-                 FROM maf_executions WHERE id = $1",
-            )
-            .bind(execution_id)
-            .fetch_optional(&state.db)
-            .await
-        } else {
-            sqlx::query_as(
-                "SELECT id, status, step_results, tokens_used, cost_usd, output \
-                 FROM maf_executions WHERE id = $1 AND user_id = $2",
-            )
-            .bind(execution_id)
-            .bind(user_id)
-            .fetch_optional(&state.db)
-            .await
-        }
+        sqlx::query_as(
+            "SELECT id, status, step_results, tokens_used, cost_usd, output \
+             FROM maf_executions WHERE id = $1 AND user_id = $2",
+        )
+        .bind(execution_id)
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await
         .map_err(|e| format!("db error: {e}"))?;
 
     let Some((id, status, step_results, tokens_used, cost_usd, final_output)) = row else {
@@ -797,11 +785,23 @@ async fn search_catalog(
     Ok(json!({ "agents": items }))
 }
 
+/// Lifecycle mutations need the same guards as the HTTP lifecycle routes:
+/// deployer role (`require_deployer`) and manage rights on the agent
+/// (owner or admin). View access alone (e.g. a public agent) is not enough.
+async fn require_lifecycle(state: &AppState, claims: &Claims, agent_id: Uuid) -> Result<(), String> {
+    let identity: nasiko_auth::Identity = claims.clone().into();
+    if !state.auth.can_deploy(&identity).await {
+        return Err("requires deployer role or higher".to_string());
+    }
+    if !crate::acl::can_manage_agent(state, claims, agent_id).await {
+        return Err("agent not found or not managed by user".to_string());
+    }
+    Ok(())
+}
+
 async fn deploy_agent(state: &AppState, claims: &Claims, args: Value) -> Result<Value, String> {
     let agent_id = parse_uuid_arg(&args, "agent_id")?;
-    if !crate::acl::can_access_agent(state, claims, agent_id).await {
-        return Err("agent not found".to_string());
-    }
+    require_lifecycle(state, claims, agent_id).await?;
     let catalog_agent = crate::agents::catalog_deploy::load(&state.db, agent_id)
         .await
         .map_err(|e| format!("db error: {e}"))?
@@ -829,9 +829,7 @@ async fn scale_agent(
     new_status: &str,
 ) -> Result<Value, String> {
     let agent_id = parse_uuid_arg(&args, "agent_id")?;
-    if !crate::acl::can_access_agent(state, claims, agent_id).await {
-        return Err("agent not found".to_string());
-    }
+    require_lifecycle(state, claims, agent_id).await?;
     let cid = nasiko_runtime::ContainerId::from_uuid(agent_id);
     state
         .runtime
