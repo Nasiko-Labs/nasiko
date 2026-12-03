@@ -44,7 +44,7 @@ type ParamFix = (String, Value);
 /// Run a non-streaming chat with ordered fallbacks. Returns the response and the
 /// effective `(provider, model)`. The whole chain shares one deadline
 /// ([`within_provider_deadline`]), and each attempt gets a fair share of what is left of it
-/// ([`attempt_budget`]).
+/// ([`attempt_deadline`]).
 pub async fn execute_chat(
     http: &reqwest::Client,
     cfg: &GatewayConfig,
@@ -116,7 +116,7 @@ pub async fn execute_chat_stream(
 }
 
 /// Bound a whole attempt chain — every fallback and parameter-fix retry — by `deadline`.
-/// Each attempt is already held to its share ([`attempt_budget`]); this is the backstop, so a
+/// Each attempt is already held to its share ([`attempt_deadline`]); this is the backstop, so a
 /// chain can never outlast the calling agent's own timeout and have the agent retry while the
 /// router still waits.
 async fn within_provider_deadline<T>(
@@ -141,34 +141,43 @@ async fn within_provider_deadline<T>(
         .unwrap_or_else(|_| Err(timed_out()))
 }
 
-/// A fair share of what is left before `deadline` for the attempt about to run, with
-/// `attempts_left` attempts (this one included) still to go. Recomputed per attempt, so a
-/// model that fails fast leaves its unused time to the next, and a stalled one is cut off
-/// before it can starve the fallbacks.
-fn attempt_budget(deadline: Instant, attempts_left: usize) -> Duration {
+/// When the attempt about to run must have answered: a fair share of what is left before
+/// `deadline`, with `attempts_left` attempts (this one included) still to go. Recomputed per
+/// attempt, so a model that fails fast leaves its unused time to the next, and a stalled one
+/// is cut off before it can starve the fallbacks.
+///
+/// An instant, not a duration, and never after `deadline`. The last attempt's share is all
+/// that is left, so it ends on `deadline` itself. A duration would be counted from wherever
+/// its timer started, a moment after this clock reading, and so end just past the chain's
+/// backstop ([`within_provider_deadline`]), which would then report the stall without naming
+/// the model.
+fn attempt_deadline(deadline: Instant, attempts_left: usize) -> Instant {
+    let now = Instant::now();
     let left = u32::try_from(attempts_left.max(1)).unwrap_or(u32::MAX);
-    deadline.saturating_duration_since(Instant::now()) / left
+    (now + deadline.saturating_duration_since(now) / left).min(deadline)
 }
 
-/// Run one provider call, giving up on it once `budget` has passed.
+/// Run one provider call, giving up on it at `ends` ([`attempt_deadline`]).
 ///
-/// The last attempt's budget can equal the client's read timeout, and the two timers then
-/// race: a read timeout surfaces as a bare transport error. A transport error that arrives
-/// only once the budget is spent is that same stall, so it is reported as the timeout.
+/// The last attempt ends with the chain deadline and, often, with the client's read timeout.
+/// The chain's backstop polls the attempts before its own timer, so an attempt ending on the
+/// same instant is the one that reports. A read timeout surfaces as a bare transport error; a
+/// transport error that arrives only once the attempt's time is spent is that same stall, so
+/// it is reported as the timeout.
 async fn within_attempt_budget<T>(
     model: &str,
-    budget: Duration,
+    ends: Instant,
     call: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
+    let budget = ends.saturating_duration_since(Instant::now());
     let timed_out = || {
         ProviderError::TimedOut(format!(
             "model {model} did not answer within {:.1}s",
             budget.as_secs_f64()
         ))
     };
-    let started = Instant::now();
-    match tokio::time::timeout(budget, call).await {
-        Ok(Err(ProviderError::Transport(_))) if started.elapsed() >= budget => Err(timed_out()),
+    match tokio::time::timeout_at(ends, call).await {
+        Ok(Err(ProviderError::Transport(_))) if Instant::now() >= ends => Err(timed_out()),
         Ok(result) => result,
         Err(_) => Err(timed_out()),
     }
@@ -205,8 +214,8 @@ async fn chat_attempts(
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
             log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
-            let budget = attempt_budget(deadline, total - i);
-            match within_attempt_budget(&attempt.model, budget, provider.chat(&work_req, &work_cfg))
+            let ends = attempt_deadline(deadline, total - i);
+            match within_attempt_budget(&attempt.model, ends, provider.chat(&work_req, &work_cfg))
                 .await
             {
                 Ok(resp) => {
@@ -352,10 +361,10 @@ async fn chat_stream_attempts(
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
             log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
-            let budget = attempt_budget(deadline, total - i);
+            let ends = attempt_deadline(deadline, total - i);
             match within_attempt_budget(
                 &attempt.model,
-                budget,
+                ends,
                 provider.chat_stream(&work_req, &work_cfg),
             )
             .await
@@ -1928,6 +1937,54 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("did not answer within"), "{err}");
+    }
+
+    /// The last attempt ends on the chain deadline itself, however long the chain took to
+    /// reach it. Its own timeout is the one reported: the backstop's cannot name the model.
+    #[tokio::test]
+    async fn the_last_attempt_reports_its_own_timeout_not_the_chain_deadline() {
+        let cfg = GatewayConfig::default();
+        for _ in 0..20 {
+            let deadline = Instant::now() + Duration::from_millis(40);
+            let err = within_provider_deadline(&cfg, deadline, async {
+                let ends = attempt_deadline(deadline, 1);
+                assert_eq!(ends, deadline);
+                // Work between reading the clock and starting the call.
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                let stalled = std::future::pending::<Result<(), ProviderError>>();
+                within_attempt_budget("gpt-4o", ends, stalled)
+                    .await
+                    .map_err(GatewayError::from)
+            })
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                err.status(),
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "{err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("model gpt-4o did not answer within"),
+                "{err}"
+            );
+        }
+    }
+
+    /// A share never reaches past the chain deadline, and a spent deadline leaves none.
+    #[tokio::test]
+    async fn an_attempts_share_never_outlasts_the_chain_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        let first_of_three = attempt_deadline(deadline, 3);
+        assert!(first_of_three > now && first_of_three < deadline);
+        assert!(first_of_three <= now + Duration::from_millis(1100));
+        assert_eq!(attempt_deadline(deadline, 1), deadline);
+        assert_eq!(attempt_deadline(deadline, 0), deadline);
+
+        let spent = now - Duration::from_millis(5);
+        assert_eq!(attempt_deadline(spent, 2), spent);
     }
 
     /// A stalled primary is cut off at its share, and the healthy fallback answers well
