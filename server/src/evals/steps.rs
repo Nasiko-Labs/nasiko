@@ -25,9 +25,16 @@ pub async fn gave_up(state: &AppState, job: &Job, error: &str) {
     let db = &state.db;
     let result: Result<()> = async {
         match job.kind() {
-            Some(JobKind::Harvest) => {
-                store::set_dataset_status(db, need(job.dataset_id)?, "failed", Some(error)).await
-            }
+            // A one-session retry leaves the rest of the dataset as it was.
+            Some(JobKind::Harvest) => match &job.session_id {
+                Some(session) => {
+                    store::set_outcome(db, need(job.dataset_id)?, session, "unreadable").await
+                }
+                None => {
+                    store::set_dataset_status(db, need(job.dataset_id)?, "failed", Some(error))
+                        .await
+                }
+            },
             Some(JobKind::TaskRewrite | JobKind::TaskBuild | JobKind::TaskScreen) => {
                 let task = store::task(db, need(job.task_id)?)
                     .await?

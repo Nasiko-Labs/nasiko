@@ -1645,7 +1645,7 @@ fn same_family(surface: &str, provider: &str) -> bool {
 /// [`crate::providers::provider_for`] (which client runs it). `openrouter` was missing
 /// here while present in both of those, so a config naming it resolved to
 /// "not a registered custom provider" despite the rest of the stack supporting it.
-pub fn is_builtin_provider(provider: &str) -> bool {
+fn is_builtin_provider(provider: &str) -> bool {
     matches!(
         provider,
         "openai" | "anthropic" | "gemini" | "vertex" | "openrouter"

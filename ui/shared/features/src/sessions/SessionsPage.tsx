@@ -57,6 +57,7 @@ import { env } from '@nasiko/app-core/env'
 import { cn } from '@nasiko/ui/lib/utils'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
 import { isHarness } from '@nasiko/features/agents/status'
+import { useEvalPicker, type EvalRowKind } from '@nasiko/features/evals/picker'
 import { frozenNow, tempoSafeStart, useDayScan, useFleetSessions, useSessionStatuses } from './api'
 import { useLiveFeed } from './live'
 import { SessionRow } from './SessionRow'
@@ -163,6 +164,17 @@ export function SessionsPage({
   })
   // Previous/Next on the trace walks these rows as shown when one is clicked (loaded rows only: it never pages).
   const linkState = useSiblingState(shown.map((s) => s.session_id))
+  // Evals' way in (docs/superpowers/specs/2026-11-27-evals-redesign.md): tick Claude Code sessions to test them on
+  // other models. Only Claude Code sessions can become tasks today; other rows say why not.
+  const evalKind = (s: SessionSummary): EvalRowKind =>
+    !isHarnessRow(s)
+      ? 'agent'
+      : /claude/i.test(`${s.agent_id} ${display(s)}`)
+        ? 'claude'
+        : 'other-harness'
+  const claudeIds = shown.filter((s) => evalKind(s) === 'claude').map((s) => s.session_id)
+  const picker = useEvalPicker(claudeIds)
+  const picking = claudeIds.length > 0
 
   // Day mode: an empty first page is not "no sessions" while later pages are still coming.
   const scanning =
@@ -479,7 +491,12 @@ export function SessionsPage({
             </div>
             {shown.length ? (
               <>
-                <div className="hidden grid-cols-[5.5rem_10rem_minmax(0,1fr)_5rem_4.5rem_8.5rem_2.75rem] gap-x-3 border-b border-border px-2 py-2 text-xs text-muted-foreground @[672px]:grid">
+                <div
+                  className={cn(
+                    'hidden grid-cols-[5.5rem_10rem_minmax(0,1fr)_5rem_4.5rem_8.5rem_2.75rem] gap-x-3 border-b border-border px-2 py-2 text-xs text-muted-foreground @[672px]:grid',
+                    picking && 'pl-11',
+                  )}
+                >
                   <span>{dayMode ? 'Time (UTC)' : 'Started (UTC)'}</span>
                   <span>Agent</span>
                   <span>First input</span>
@@ -505,9 +522,16 @@ export function SessionsPage({
                       linkState={linkState}
                       fresh={live.fresh.has(s.session_id)}
                       harness={isHarnessRow(s)}
+                      pick={
+                        picking ? picker.pick(s.session_id, display(s), evalKind(s)) : undefined
+                      }
+                      evalLabel={
+                        picking ? picker.label(s.session_id, evalKind(s), display(s)) : undefined
+                      }
                     />
                   ))}
                 </ul>
+                {picker.bar}
               </>
             ) : (
               <EmptyState

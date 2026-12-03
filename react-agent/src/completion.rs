@@ -161,11 +161,7 @@ impl UsageModel {
         let provider: String = gateway.default_provider.clone();
         // The orchestrator is the platform's own call: its key, not the one agents fall back to,
         // which the Free plane leaves empty.
-        let custom = config.custom_provider.as_ref();
-        let api_key: String = match custom {
-            Some(c) => c.api_key.clone(),
-            None => gateway.service_key_for(&provider).to_string(),
-        };
+        let api_key: String = gateway.service_key_for(&provider).to_string();
         if api_key.is_empty() {
             if provider == "openai" {
                 return Err(NO_KEY_MESSAGE.to_string());
@@ -175,31 +171,16 @@ impl UsageModel {
             ));
         }
         let model: String = if config.model.trim().is_empty() {
-            custom
-                .and_then(|c| c.default_model.clone())
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| gateway.default_model.clone())
+            gateway.default_model.clone()
         } else {
             config.model.clone()
         };
         let http = reqwest::Client::new();
-        let endpoint = custom.map(|c| nasiko_llm_router::resolver::CustomEndpoint {
-            base_url: c.base_url.clone(),
-            dialect: c.dialect.clone(),
-            public_only: false,
-        });
-        let client = nasiko_llm_router::providers::provider_for(
-            &provider,
-            endpoint.as_ref(),
-            &http,
-            &gateway,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut resolved = Self::resolved(provider.clone(), model, api_key);
-        resolved.custom_endpoint = endpoint;
+        let client = nasiko_llm_router::providers::provider_for(&provider, None, &http, &gateway)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             provider: Arc::from(client),
-            config: resolved,
+            config: Self::resolved(provider.clone(), model, api_key),
             wording: FailureWording {
                 key_source: config.api_key_source,
                 provider_is_openai: provider == "openai",
@@ -226,10 +207,7 @@ impl UsageModel {
             .filter(|url| url.host_str() == Some("api.openai.com"))
             .map(|_| "openai".to_owned());
         Self {
-            provider: Arc::new(OpenAiProvider::new(
-                http_with_headers(&config.llm_headers),
-                base,
-            )),
+            provider: Arc::new(OpenAiProvider::new(reqwest::Client::new(), base)),
             config: Self::resolved("openai".into(), model, api_key),
             wording: FailureWording {
                 key_source: config.api_key_source,
@@ -240,29 +218,6 @@ impl UsageModel {
     }
 
     fn resolved(provider: String, model: String, api_key: String) -> ResolvedConfig {
-        Self::resolved_inner(provider, model, api_key)
-    }
-}
-
-/// HTTP client that sends `headers` on every request; invalid pairs are skipped.
-pub(crate) fn http_with_headers(headers: &[(String, String)]) -> reqwest::Client {
-    let mut map = reqwest::header::HeaderMap::new();
-    for (k, v) in headers {
-        if let (Ok(name), Ok(value)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            map.insert(name, value);
-        }
-    }
-    reqwest::Client::builder()
-        .default_headers(map)
-        .build()
-        .unwrap_or_default()
-}
-
-impl UsageModel {
-    fn resolved_inner(provider: String, model: String, api_key: String) -> ResolvedConfig {
         ResolvedConfig {
             provider,
             litellm_model: model.clone(),

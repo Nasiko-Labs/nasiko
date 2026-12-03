@@ -80,7 +80,7 @@ async fn load_all_tools(db: &PgPool) -> Result<Vec<ToolEntry>> {
         .map(|(cid, name, desc, schema)| ToolEntry {
             connector_id: cid,
             tool_name: name,
-            description: desc,
+            description: desc.map(|d| crate::connectors::cap_tool_description(&d).to_string()),
             input_schema: schema,
         })
         .collect())

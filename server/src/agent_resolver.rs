@@ -230,9 +230,7 @@ async fn resolve(
     if let Some(early) = route_without_endpoint(row)? {
         return Ok(early);
     }
-    // A URL-only registration (no image) has no workload either: route it like an external agent,
-    // so the runtime's forwarding decorator (the EE injection proxy) still sees the forward.
-    let endpoint = if row.workload_kind == EXTERNAL_KIND || external_url(row).is_some() {
+    let endpoint = if row.workload_kind == EXTERNAL_KIND {
         external_target(state, row).await?
     } else if row.status == "parked" {
         // The wake this request asked for first did not leave the agent running.
@@ -298,23 +296,8 @@ async fn resolve_after_park(
     workload_endpoint(state, &current).await
 }
 
-/// An external A2A agent: registered by URL with no image, so the runtime has no workload for it
-/// and the stored URL is the only address. Pure, so the rule is unit-tested.
-fn external_url(row: &AgentRow) -> Option<&str> {
-    let no_image = row.image.as_deref().is_none_or(|i| i.trim().is_empty());
-    row.url
-        .as_deref()
-        .filter(|url| no_image && !url.trim().is_empty())
-}
-
 async fn workload_endpoint(state: &AppState, row: &AgentRow) -> Result<Endpoint, ResolveError> {
     let mount = mount_path(row.transport_path.as_deref()).to_owned();
-    if let Some(url) = external_url(row) {
-        return Ok(Endpoint {
-            base: ForwardTarget::from(url.trim_end_matches('/').to_owned()),
-            mount,
-        });
-    }
     // Prefer the live runtime endpoint (Docker port mapping can change on restart).
     // `forwarding_endpoint()`, not `endpoint()`: this resolves the address an actual outbound
     // A2A call goes to (a no-op alias for `endpoint()` on OSS/no-memory EE; the EE injection
@@ -394,9 +377,7 @@ pub async fn external_base(
 ) -> Result<Option<ForwardTarget>, ResolveError> {
     let url: Option<Option<String>> = sqlx::query_scalar(
         "SELECT url FROM agents \
-         WHERE id = $1 AND deleted_at IS NULL \
-           AND (workload_kind = $2 \
-                OR (COALESCE(btrim(image), '') = '' AND COALESCE(btrim(url), '') <> ''))",
+         WHERE id = $1 AND workload_kind = $2 AND deleted_at IS NULL",
     )
     .bind(agent_id)
     .bind(EXTERNAL_KIND)
@@ -612,17 +593,6 @@ mod tests {
                 other => panic!("{status}: {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn only_url_without_image_is_external() {
-        let mut r = row("running", "container");
-        r.url = Some("http://127.0.0.1:9101".into());
-        assert_eq!(external_url(&r), None, "image wins");
-        r.image = None;
-        assert_eq!(external_url(&r), Some("http://127.0.0.1:9101"));
-        r.url = Some(" ".into());
-        assert_eq!(external_url(&r), None);
     }
 
     #[test]

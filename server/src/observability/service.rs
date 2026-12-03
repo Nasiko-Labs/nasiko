@@ -4072,6 +4072,7 @@ impl ObservabilityService {
     /// sort/pagination so a table sort/page click doesn't re-run the
     /// KPI/timeseries work.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_finops_attributions(
         &self,
         start_time: Option<&str>,
