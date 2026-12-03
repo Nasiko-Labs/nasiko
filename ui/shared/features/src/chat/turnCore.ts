@@ -18,7 +18,7 @@ import {
   type TurnEnd,
 } from './turnMachine'
 
-export type StartKind = 'send' | 'resume' | 'runAgain'
+export type StartKind = 'send' | 'resume' | 'runAgain' | 'reattach'
 
 /** Replies whose tool steps a tab keeps for the finished-turn chip (ISSUE-001). */
 const SAVED_STEPS_MAX = 200

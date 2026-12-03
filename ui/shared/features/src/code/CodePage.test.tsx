@@ -430,7 +430,7 @@ describe('a refused open', () => {
 })
 
 describe('the mode', () => {
-  it('before a first session offers the four modes, Ask by default, and sends one only once picked', async () => {
+  it('before a first session offers the modes, Ask by default, Auto held back, and sends one only once picked', async () => {
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
     const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
@@ -440,7 +440,9 @@ describe('the mode', () => {
         .map((r) => r.closest('label')?.textContent),
     ).toEqual(['Plan', 'Ask', 'Auto-edit', 'Auto'])
     expect(within(group).getByRole('radio', { name: 'Ask' })).toBeChecked()
-    expect(screen.getByText(copy.start.modeHint)).toBeInTheDocument()
+    // The server refuses Auto on a first session every time (no cap set yet), so it isn't offered; the hint says why.
+    expect(within(group).getByRole('radio', { name: 'Auto' })).toBeDisabled()
+    expect(group).toHaveAccessibleDescription(expect.stringContaining(copy.start.modeHint))
     // Never asked of an agent that doesn't exist yet.
     expect(rec.requests.some((r) => r.url.pathname.startsWith('/api/harness-agents/'))).toBe(false)
     await userEvent.click(within(group).getByRole('radio', { name: 'Plan' }))
@@ -454,11 +456,24 @@ describe('the mode', () => {
     rec.stop()
   })
 
-  it('a mode the agent doesn’t allow is refused under the pick; another pick opens the session', async () => {
+  it('a mode the server refuses is shown under the pick; another pick opens the session', async () => {
+    // An agent whose settings allow less than a new one's (refused as the server words it).
+    let refused = false
+    server.use(
+      http.post('/api/sessions', async ({ request }) => {
+        const body = (await request.clone().json()) as { mode?: string }
+        if (body.mode !== 'auto_edit' || refused) return undefined
+        refused = true
+        return HttpResponse.json(
+          { error: 'that mode is above what this agent allows', code: 'mode_above_ceiling' },
+          { status: 403 },
+        )
+      }),
+    )
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
     const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
-    await userEvent.click(within(group).getByRole('radio', { name: 'Auto' }))
+    await userEvent.click(within(group).getByRole('radio', { name: 'Auto-edit' }))
     await start('Fix everything')
     expect(await screen.findByTestId('mode-problem')).toHaveTextContent(
       chatCopy.openSession.modeAboveCeiling,
@@ -469,14 +484,14 @@ describe('the mode', () => {
     expect(screen.queryByTestId('open-session-error')).toBeNull()
     expect(codingSessionsMockState().sessions).toEqual([])
     expect(message()).toHaveValue('Fix everything')
-    await userEvent.click(within(group).getByRole('radio', { name: 'Auto-edit' }))
+    await userEvent.click(within(group).getByRole('radio', { name: 'Ask' }))
     expect(screen.queryByTestId('mode-problem')).toBeNull()
     await userEvent.click(startButton())
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
-      { harness: 'codex', mode: 'auto' },
       { harness: 'codex', mode: 'auto_edit' },
+      { harness: 'codex', mode: 'ask' },
     ])
     rec.stop()
   })

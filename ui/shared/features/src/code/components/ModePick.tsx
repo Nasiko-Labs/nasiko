@@ -3,8 +3,10 @@
  * section of oss/docs/HARNESS_SESSIONS.md). With the person's harness agent for the picked harness already there (the
  * agents directory or a listed session names it: `ownHarnessAgent`), it is Chat's `NewSessionModePicker`, which reads
  * the modes that agent offers (`GET /api/harness-agents/{id}/modes`). Before a first session there is no agent to ask,
- * so the four Nasiko modes are offered as a choice, Ask by default, and the server checks the pick when the session
- * opens. Nothing is sent until the person picks (`picked` stays null).
+ * so the four Nasiko modes are offered as a choice, Ask by default, with Auto held back: the agent a first session
+ * creates has no cap set, so the most it allows is Auto-edit until an administrator raises it (sessions/modes.rs
+ * `DEFAULT_PICK_CEILING`), and the server refuses Auto there every time. The server still checks the pick when the
+ * session opens. Nothing is sent until the person picks (`picked` stays null).
  */
 import { useId } from 'react'
 import { AnnounceContext } from '@nasiko/ui/composites/announce'
@@ -22,6 +24,8 @@ import { ownHarnessAgent } from '../logic'
 
 /** What a session that never picked runs in (sessions/modes.rs `DEFAULT_MODE`). */
 const DEFAULT_MODE: SessionMode = 'ask'
+/** Above what a new agent allows (sessions/modes.rs `DEFAULT_PICK_CEILING`, Auto-edit): never offered before one exists. */
+const HELD_BACK: SessionMode = 'auto'
 
 const LABEL = 'font-nds-body text-nds-body-secondary font-bold text-nds-primary'
 
@@ -97,7 +101,12 @@ export function ModePick({
         disabled={disabled}
       >
         {SESSION_MODES.map((mode) => (
-          <NdsChoice key={mode} value={mode} className="pointer-coarse:min-h-11">
+          <NdsChoice
+            key={mode}
+            value={mode}
+            disabled={mode === HELD_BACK}
+            className="pointer-coarse:min-h-11"
+          >
             {MODE_COPY[mode].name}
           </NdsChoice>
         ))}

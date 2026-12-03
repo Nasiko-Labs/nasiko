@@ -139,6 +139,53 @@ export function serverTurnResponse(
   return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
 }
 
+/**
+ * A server turn's later readers (`tasks/resubscribe`, sessions/live.rs `sse`): each gets the frames the turn sends
+ * after it subscribed, none from before, and its stream ends with the turn's.
+ */
+export function turnSubscribers() {
+  const readers = new Set<ReadableStreamDefaultController<Uint8Array>>()
+  let ended = false
+  return {
+    push(f: MockFrame) {
+      for (const reader of readers) {
+        try {
+          reader.enqueue(enc.encode(encodeFrame(f)))
+        } catch {
+          readers.delete(reader)
+        }
+      }
+    },
+    end() {
+      ended = true
+      for (const reader of readers) {
+        try {
+          reader.close()
+        } catch {
+          /* the reader left */
+        }
+      }
+      readers.clear()
+    },
+    subscribe(): Response {
+      let own: ReadableStreamDefaultController<Uint8Array> | null = null
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (ended) controller.close()
+          else {
+            own = controller
+            readers.add(controller)
+          }
+        },
+        cancel() {
+          if (own) readers.delete(own)
+        },
+      })
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    },
+  }
+}
+
 // ── Frame builders (shapes from oss/types/src/a2a.rs and a2a_dispatch.rs) ─────────────────
 
 const TASK = 'task-5eed'

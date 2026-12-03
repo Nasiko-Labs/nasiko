@@ -71,4 +71,5 @@ export const CHAT_PAGE_VARIANT_KEYS = [
   'coding-off',
   'coding-not-ready',
   'coding-session',
+  'coding-turn-running',
 ] as const

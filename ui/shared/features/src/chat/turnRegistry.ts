@@ -45,7 +45,7 @@ export function createTurnRegistry(deps: ChatDeps) {
     core
   const routed = createRouted(core)
   const sending = createSend(core, routed)
-  const { resume } = createResume(core, sending.stream)
+  const { resume, reattach } = createResume(core, sending.stream)
 
   /**
    * Cancel a coding turn's task, then close its stream (`ctrl`). The stream usually ends first, with the turn's
@@ -164,6 +164,11 @@ export function createTurnRegistry(deps: ChatDeps) {
      * resume per request id; the server saves the reply, so this never POSTs a message.
      */
     resume,
+    /**
+     * A coding turn already running when the page loaded (`running_turn_id`): read it from now on into this chat's
+     * turn (`tasks/resubscribe`). The server saves its reply, so this never POSTs a message.
+     */
+    reattach,
     /** Re-dispatch the same message without a new user row. The UI confirms first when needed. */
     runAgain: sending.runAgain,
     /** Save again after a failed assistant save. Unknown outcomes check history first (EN7). */
@@ -192,7 +197,8 @@ export function createTurnRegistry(deps: ChatDeps) {
         // A cancel is already on its way.
         if (t.stopped) return
         update(sessionId, { stopped: true })
-        const taskId = t.state.taskId
+        // A turn picked up running knows its task before any frame names it.
+        const taskId = t.state.taskId ?? t.reattachTaskId
         if (taskId) cancelThenClose(deps.cancelTask, t.agentId, taskId, ctrl)
         else cancelOnceNamed(deps.cancelTask, sessionId, t.id, t.agentId, ctrl)
         return

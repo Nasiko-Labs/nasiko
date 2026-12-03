@@ -72,7 +72,7 @@ function rpcError(body: unknown): { code?: number; message?: string } {
 /** Which request failed: routed chats, reconnects and coding sessions get their own copy (v1b §5.6). */
 export interface DispatchContext {
   chatMode: 'direct' | 'routed'
-  operation: 'send' | 'rerun' | 'resume'
+  operation: 'send' | 'rerun' | 'resume' | 'reattach'
   /** A coding session's turn (the user's own harness agent): its refusals are the session's, never an agent's. */
   coding?: boolean
 }

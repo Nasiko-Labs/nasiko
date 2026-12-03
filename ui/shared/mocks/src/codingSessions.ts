@@ -55,6 +55,8 @@ export interface CodingSessionsCtx {
   hasVariant(v: string): boolean
   /** Under `coding-session`, seeds the chats (and with them `seedCodingSession`), so a session read first finds it. */
   ensureSeed?(): void
+  /** Starts a coding turn nobody reads (chatStore.ts `chatMockStartCodingTurn`): `coding-turn-running`'s. */
+  startTurn?(sessionId: string, text: string): void
 }
 
 /** `harness_catalog` (oss/migrations/0081_harness_sessions.sql), enabled rows by id. */
@@ -152,7 +154,8 @@ export const SEEDED_CODING_TURN = {
  * The chat mock calls it as it seeds its chats (`ChatMockContext.seedCoding`).
  */
 export function seedCodingSession(ctx: CodingSessionsCtx) {
-  if (seeded || !ctx.hasVariant('coding-session')) return
+  if (seeded || (!ctx.hasVariant('coding-session') && !ctx.hasVariant('coding-turn-running')))
+    return
   seeded = true
   clock = () => ctx.now()
   const harness = MOCK_HARNESSES.find((h) => h.id === 'codex')
@@ -184,7 +187,13 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
     },
   })
   sessions.set(SEEDED_CODING_SESSION, { view, userId: ctx.userId(), createdAt: at, chat })
+  // A second turn, running as the page loads (another tab's, or this page's before a reload).
+  if (ctx.hasVariant('coding-turn-running'))
+    ctx.startTurn?.(SEEDED_CODING_SESSION, RUNNING_TURN_TEXT)
 }
+
+/** `coding-turn-running`'s message. */
+export const RUNNING_TURN_TEXT = 'Now add a test for the leap-year case'
 
 /** Tests: the sessions opened so far, and ways to move one's sandbox (its chat row follows) or hold it with a turn. */
 export const codingSessionsMockState = () => ({

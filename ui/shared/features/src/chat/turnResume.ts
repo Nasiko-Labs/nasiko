@@ -1,6 +1,7 @@
 /**
  * Resuming after a request is answered (§3.3, EN9; routed §5.4, EN-4, NE-3): stream the continuation into the
- * chat's turn. The server saves a resumed reply, so this never POSTs a message.
+ * chat's turn. The server saves a resumed reply, so this never POSTs a message. Also picking up a coding turn that was
+ * already running when the page loaded (`reattach`), whose reply the server saves too.
  */
 import { emptyTurn } from './a2aReducer'
 import { tuning } from './tuning'
@@ -128,7 +129,63 @@ export function createResume(core: Core, stream: (sessionId: string) => Promise<
     })
   }
 
+  /**
+   * Pick up a coding turn that was already running when the page loaded (its session's `running_turn_id`, HARNESS_SESSIONS.md
+   * §3 "Tasks"): read it through `tasks/resubscribe` into this chat's turn, from now on. Once per task; never while this
+   * tab runs a turn here or just ran that one, and not while another tab holds the chat (that tab reads it; a later
+   * session read may try again). The server saves the reply, so this never POSTs a message.
+   */
+  async function reattach(
+    sessionId: string,
+    from: { agentId: string; taskId: string; userMessageId?: string; userText: string },
+  ): Promise<void> {
+    const key = `reattach:${from.taskId}`
+    if (reconnected.has(key)) return
+    const t = turns.get(sessionId)
+    if (
+      (t && (isLivePhase(t.phase) || t.state.taskId === from.taskId)) ||
+      starting.has(sessionId) ||
+      releases.has(sessionId)
+    )
+      return
+    reconnected.add(key)
+    await claim(sessionId, 'reattach', async () => {
+      const releaseLock = await acquire(sessionId)
+      if (!releaseLock) {
+        reconnected.delete(key)
+        return undefined
+      }
+      const runId = deps.newId()
+      hold(sessionId, runId, releaseLock)
+      turns.set(sessionId, {
+        id: deps.newId(),
+        sessionId,
+        agentId: from.agentId,
+        userText: from.userText,
+        userMessageId: from.userMessageId,
+        phase: 'waiting',
+        state: emptyTurn(),
+        startedAt: deps.now(),
+        idle: false,
+        stopped: false,
+        finalized: false,
+        error: null,
+        saved: null,
+        pendingSave: null,
+        frames: [],
+        chatMode: 'direct',
+        coding: true,
+        operation: 'reattach',
+        reattachTaskId: from.taskId,
+        attempt: key,
+      })
+      notify()
+      void run(sessionId, runId, () => stream(sessionId))
+      return started(sessionId)
+    })
+  }
+
   core.startQueuedResume = (sessionId, q) =>
     void resumeRouted(sessionId, q.requestId, q.userMessageId, q.baselineReplies)
-  return { resume }
+  return { resume, reattach }
 }

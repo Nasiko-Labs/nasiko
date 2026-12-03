@@ -595,6 +595,9 @@ export const copy = {
   /** A coding turn waiting for its session's sandbox: the harness's display name, when the page knows it. */
   phaseStartingHarness: (harness: string) => `Starting ${harness}…`,
   phaseStartingSession: 'Starting the session…',
+  /** A coding turn this page picked up already running (`tasks/resubscribe` replays nothing sent before it). */
+  turnReattached: (agent: string) =>
+    `${agent} was already working on this. Its output shows from here, and its full reply when it finishes.`,
   sessionsAllBusy,
   phaseStillWorking:
     'Still working. You can leave this page; the reply keeps coming while this tab is open.',

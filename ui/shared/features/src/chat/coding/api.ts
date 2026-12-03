@@ -12,7 +12,7 @@ import {
   type InfiniteData,
   type QueryClient,
 } from '@tanstack/react-query'
-import { apiData, apiFetch, withQuery } from '@nasiko/data-access/client'
+import { apiData, apiFetch, fetchApi, withQuery } from '@nasiko/data-access/client'
 import { tuning } from '../tuning'
 import {
   codingSessionSchema,
@@ -144,6 +144,31 @@ export const cancelCodingTask = (
     }),
     signal,
     timeout: tuning.CANCEL_TASK_TIMEOUT_MS,
+  })
+
+/**
+ * Reads a coding turn that is already running: JSON-RPC `tasks/resubscribe {id: taskId}` to the agent proxy, `POST
+ * /api/agents/{agentId}`, never to dispatch (the same reason as `cancelCodingTask`). The answer is the turn's frames
+ * as SSE, from the moment it subscribes onward (HARNESS_SESSIONS.md §3 "Tasks"), or, when there is nothing to join, a
+ * JSON-RPC error with HTTP 200: `-32001` for a turn that already ended, `-32603` with `data.retryable` for one this
+ * server is still starting. The raw response: the turn engine reads it as it reads a stream it started.
+ */
+export const resubscribeCodingTask = (
+  agentId: string,
+  taskId: string,
+  rpcId: string,
+  signal?: AbortSignal,
+) =>
+  fetchApi(`/api/agents/${encodeURIComponent(agentId)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: rpcId,
+      method: 'tasks/resubscribe',
+      params: { id: taskId },
+    }),
+    signal,
   })
 
 /** `GET /api/sessions/{id}`, a plain async call (Stop reads `running_turn_id` from it outside React). */

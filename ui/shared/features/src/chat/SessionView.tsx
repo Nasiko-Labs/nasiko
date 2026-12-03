@@ -365,6 +365,25 @@ function SessionView({
     if (status === 'unconfirmed') void refetchHistory()
   }, [status, refetchHistory])
 
+  // A coding turn already running when this page loaded (another tab, the CLI, or this page before a reload): read it
+  // from now on, under the message waiting for its reply (HARNESS_SESSIONS.md §3 "Tasks"). Not while this tab runs a
+  // turn here; the registry also skips a turn this tab just ran, and reads each task once.
+  const runningTurn = codingChat ? (codingSession.data?.running_turn_id ?? null) : null
+  const sessionAgent = codingSession.data?.agent_id ?? agent?.id ?? null
+  const awaiting =
+    !lastTurn?.live && lastTurn?.user && lastTurn.replies.length === 0 ? lastTurn.user : null
+  const awaitingId = awaiting?.id
+  const awaitingText = awaiting?.content ?? ''
+  useEffect(() => {
+    if (!runningTurn || !sessionAgent || !awaitingId || liveNow) return
+    void registry.reattach(sessionId, {
+      agentId: sessionAgent,
+      taskId: runningTurn,
+      userMessageId: awaitingId,
+      userText: awaitingText,
+    })
+  }, [registry, sessionId, runningTurn, sessionAgent, awaitingId, awaitingText, liveNow])
+
   const refresh = () => void invalidateChat(client, sessionId)
   const lastUser = [...turns].reverse().find((t) => t.user)?.user ?? null
 

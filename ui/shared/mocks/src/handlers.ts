@@ -105,6 +105,7 @@ import {
   chatMockMessages,
   chatMockListRows,
   chatMockOpenCodingSession,
+  chatMockStartCodingTurn,
   chatMockRows,
   ensureChatSeed,
   resetChatMock,
@@ -188,8 +189,12 @@ const setLoggedIn = (value: boolean) => {
  *   `coding-not-ready`: on but unable to run (no `AGENT_JWT_SECRET` or sandbox provider): no harnesses, opens 503
  *   (mocks/codingSessions.ts).
  * - `coding-session`: a seeded Codex session with a past: one turn done, a repository, its sandbox asleep and its
- *   harness agent parked (mocks/codingSessions.ts `seedCodingSession`).
+ *   harness agent parked (mocks/codingSessions.ts `seedCodingSession`); `coding-turn-running` adds a second turn
+ *   already running when the page loads, slowed to about 20 s, which only `tasks/resubscribe` shows.
  */
+/** The seeded coding session is on: alone, or with a turn running in it. */
+const codingSeeded = () => hasVariant('coding-session') || hasVariant('coding-turn-running')
+
 /** `/api/agents/<segment>` routes that aren't an agent id (`agents/mod.rs` router). */
 const AGENTS_STATIC = new Set(['uploads', 'deployments', 'external'])
 
@@ -205,6 +210,7 @@ export const CHAT_PAGE_VARIANTS = [
   'coding-off',
   'coding-not-ready',
   'coding-session',
+  'coding-turn-running',
 ] as const
 
 /**
@@ -540,7 +546,7 @@ const getAgents = (): AgentsState => {
     const size = hasVariant('fleet-1000') ? 1000 : hasVariant('fleet-100') ? 100 : 0
     agentsState = freshlyImported(size ? withFleetSize(built, size) : built)
     // The seeded coding session's harness agent is the agents' too, whichever is read first (`coding-session`).
-    if (hasVariant('coding-session')) ensureChatSeed(chatCtx)
+    if (codingSeeded()) ensureChatSeed(chatCtx)
   }
   // Uploads that finished since the last read change their agent rows (plans/feat-deploy.md §9).
   if (deployState?.pending.length) settleUploads(deployState, agentsState, nowFn())
@@ -932,8 +938,9 @@ const codingCtx: CodingSessionsCtx = {
   openChat: (session) => chatMockOpenCodingSession(chatCtx, session),
   hasVariant: (v) => hasVariant(v as MockVariant),
   ensureSeed: () => {
-    if (hasVariant('coding-session')) ensureChatSeed(chatCtx)
+    if (codingSeeded()) ensureChatSeed(chatCtx)
   },
+  startTurn: (sessionId, text) => void chatMockStartCodingTurn(sessionId, text),
 }
 
 export const handlerGroups: Record<Mockable, HttpHandler[]> = {

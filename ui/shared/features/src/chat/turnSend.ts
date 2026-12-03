@@ -31,12 +31,46 @@ import type { createRouted } from './turnRouted'
 
 class Unreadable extends Error {}
 
+/** Wait `ms`, or reject with an AbortError once `signal` aborts. */
+const pause = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(done, ms)
+    function done() {
+      signal.removeEventListener('abort', abort)
+      resolve()
+    }
+    function abort() {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', abort, { once: true })
+  })
+
 export function createSend(core: Core, routed: ReturnType<typeof createRouted>) {
   const { deps, turns, controllers, unknown, transcripts, directEnds, capped, capTimers, saving } =
     core
   const { update, notify, isCurrent, expired, acquire, hold, armIdle, pushFrame, keepSteps } = core
   const { claim, run, started, putDirectEnd, reruns } = core
   const { routedStep, streamRouted } = routed
+  /** A direct turn's request: its message, or a resume's continuation after a request was answered. */
+  const dispatchOrResumeBody = (t: LiveTurn, sessionId: string) =>
+    t.operation === 'resume' && t.resumedRequestId
+      ? resumeBody({
+          rpcId: deps.newId(),
+          messageId: deps.newId(),
+          sessionId,
+          requestId: t.resumedRequestId,
+        })
+      : dispatchBody({
+          rpcId: deps.newId(),
+          messageId: deps.newId(),
+          sessionId,
+          chatMode: 'direct',
+          agentId: t.agentId ?? '',
+          text: t.userText,
+          fileIds: fileIdsOf(t),
+        })
+
   const liveCount = () => {
     let n = 0
     for (const t of turns.values()) if (isLivePhase(t.phase)) n++
@@ -63,9 +97,13 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
       base.kind === 'save' && t.coding && !t.stopped && (t.state.coding.failure || t.state.error)
         ? { kind: 'agent-failed' }
         : base
-    if (t.operation === 'resume') {
-      // The server saves the resumed reply; history is the truth. A silent or cut-short
-      // resume reconciles through history too (EN9), so nothing here marks it failed.
+    // The server saves the resumed reply; history is the truth. A silent or cut-short
+    // resume reconciles through history too (EN9), so nothing here marks it failed. So does a coding turn this page
+    // picked up running (`reattach`), except one that says it failed: that notice is the turn's own.
+    if (
+      t.operation === 'resume' ||
+      (t.operation === 'reattach' && outcome.kind !== 'agent-failed')
+    ) {
       update(sessionId, { phase: outcome.kind === 'paused' ? 'paused' : 'done' })
       return
     }
@@ -161,6 +199,26 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
     }
   }
 
+  /**
+   * The stream of a coding turn already running (`tasks/resubscribe`), or null when there is nothing to join: the turn
+   * ended (or the server cannot find it), or it is still being set up on its server after REATTACH_RETRIES asks. A
+   * JSON answer is JSON-RPC's, with HTTP 200; a stream is the turn's frames from now on; any other answer is returned
+   * as it came, for the checks every stream goes through.
+   */
+  async function openReattach(t: LiveTurn, signal: AbortSignal): Promise<Response | null> {
+    const resubscribe = deps.resubscribeTask
+    if (!resubscribe || !t.agentId || !t.reattachTaskId) return null
+    for (let attempt = 0; ; attempt++) {
+      const res = await resubscribe(t.agentId, t.reattachTaskId, signal)
+      if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return res
+      const answer = (await res.json().catch(() => null)) as {
+        error?: { data?: { retryable?: unknown } }
+      } | null
+      if (answer?.error?.data?.retryable !== true || attempt >= tuning.REATTACH_RETRIES) return null
+      await pause(tuning.REATTACH_RETRY_MS, signal)
+    }
+  }
+
   async function stream(sessionId: string) {
     const t = turns.get(sessionId)
     if (!t || t.phase === 'aborted') return
@@ -177,25 +235,24 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
       error: null,
     })
     let res: Response
+    // A reconnect, or a resume: the server saves the reply, so a refusal or a cut stream is settled through history.
+    const serverSaves = t.operation === 'resume' || t.operation === 'reattach'
     try {
-      const body =
-        t.operation === 'resume' && t.resumedRequestId
-          ? resumeBody({
-              rpcId: deps.newId(),
-              messageId: deps.newId(),
-              sessionId,
-              requestId: t.resumedRequestId,
-            })
-          : dispatchBody({
-              rpcId: deps.newId(),
-              messageId: deps.newId(),
-              sessionId,
-              chatMode: 'direct',
-              agentId: t.agentId ?? '',
-              text: t.userText,
-              fileIds: fileIdsOf(t),
-            })
-      res = await deps.dispatch(body, ctrl.signal)
+      if (t.operation === 'reattach') {
+        const joined = await openReattach(t, ctrl.signal)
+        if (!isCurrent(sessionId, tid)) {
+          void joined?.body?.cancel().catch(() => undefined)
+          return
+        }
+        if (!joined) {
+          // Nothing to join (it ended between the session's read and this one): its saved reply is history's.
+          update(sessionId, { phase: 'done', finalized: true })
+          return
+        }
+        res = joined
+      } else {
+        res = await deps.dispatch(dispatchOrResumeBody(t, sessionId), ctrl.signal)
+      }
       if (!isCurrent(sessionId, tid)) {
         void res.body?.cancel().catch(() => undefined)
         return
@@ -203,6 +260,11 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
     } catch (err) {
       if ((err as { name?: string }).name === 'AbortError') {
         if (turns.get(sessionId)?.stopped) await finalize(sessionId)
+        return
+      }
+      // A reconnect that could not be made runs nothing: the turn goes on, and history shows its reply.
+      if (t.operation === 'reattach') {
+        update(sessionId, { phase: 'done', finalized: true })
         return
       }
       unknown.add(sessionId)
@@ -220,8 +282,8 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
       update(sessionId, { phase: 'aborted', finalized: true })
       return
     }
-    if (!res.ok && turns.get(sessionId)?.operation === 'resume') {
-      // 404/409/429 on a resume: reconcile through history instead of a generic error (EN9).
+    if (!res.ok && serverSaves) {
+      // 404/409/429 on a resume or a reconnect: reconcile through history instead of a generic error (EN9).
       void res.body?.cancel().catch(() => undefined)
       update(sessionId, { phase: 'done', finalized: true })
       return
@@ -281,7 +343,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         if (cur.stopped) await finalize(sessionId)
         return
       }
-      if (cur.operation === 'resume') {
+      if (cur.operation === 'resume' || cur.operation === 'reattach') {
         update(sessionId, { phase: 'done', finalized: true })
         return
       }

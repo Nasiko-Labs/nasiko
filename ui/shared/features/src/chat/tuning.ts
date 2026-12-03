@@ -111,6 +111,12 @@ const DEFAULTS = {
    */
   CANCEL_TASK_TIMEOUT_MS: 15_000,
   /**
+   * Picking up a coding turn already running (`tasks/resubscribe`): the server answers "not streamable yet; retry" while
+   * the turn is still being set up on its replica, so ask again this many times, this far apart.
+   */
+  REATTACH_RETRIES: 3,
+  REATTACH_RETRY_MS: 1_000,
+  /**
    * An open of a coding session that got no clear answer is looked for in the chat list: a coding session of that
    * harness the list didn't hold before the click, created no earlier than this before it (the server's clock, not
    * this one, stamps `created_at`).

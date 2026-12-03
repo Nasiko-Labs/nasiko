@@ -24,8 +24,9 @@ export const copy = {
     /** The session's mode (`components/ModePick.tsx`). */
     mode: 'Mode',
     modesLoading: 'Loading modes',
-    /** Under the four modes offered before a first session: the server judges the pick (`POST /api/sessions` `mode`). */
-    modeHint: 'Open Runtime checks the mode against what your agent allows when the session opens.',
+    /** Under the modes offered before a first session, Auto held back (`components/ModePick.tsx`). */
+    modeHint:
+      'Auto isn’t available for a first session: an administrator can allow it for your agent once it exists.',
     submit: 'Start session',
     starting: (harness: string) => `Starting ${harness}…`,
     retry: 'Retry',

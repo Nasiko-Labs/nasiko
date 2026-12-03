@@ -44,7 +44,7 @@ const LIVE: ReadonlySet<Phase> = new Set([
 export const isLivePhase = (p: Phase) => LIVE.has(p)
 
 export type ChatMode = 'direct' | 'routed'
-type Operation = 'send' | 'rerun' | 'resume'
+type Operation = 'send' | 'rerun' | 'resume' | 'reattach'
 
 export interface LiveTurn {
   id: string
@@ -89,8 +89,17 @@ export interface LiveTurn {
    * cancelled, whether or not anyone reads its stream, so Stop cancels its task (`state.taskId`) as well.
    */
   coding?: boolean
-  /** What started this attempt (EN-3). A `resume` reconnects after a request was answered; the server saves that reply (§3.3). */
+  /**
+   * What started this attempt (EN-3). A `resume` reconnects after a request was answered; the server saves that reply
+   * (§3.3). A `reattach` reads a coding turn that was already running when this page loaded (`reattachTaskId`): the
+   * server saves its reply too.
+   */
   operation: Operation
+  /**
+   * A `reattach`'s task: the coding session's `running_turn_id`, read through `tasks/resubscribe` from the moment this
+   * page subscribed (what the turn said before that is not replayed; its saved reply has all of it).
+   */
+  reattachTaskId?: string
   /** This attempt's label within its user message: `send`, `rerun:<n>` or `resume:<hitl id>` (§5.4). */
   attempt: string
   /** The stream was cut short on purpose (drain, ceiling, truncation): its text is partial, never "no reply". */
@@ -355,6 +364,12 @@ export interface ChatDeps {
    * runs: what Stop cancels when its own stream never named its task.
    */
   runningTask?(sessionId: string, signal: AbortSignal): Promise<string | null>
+  /**
+   * `tasks/resubscribe` for a coding turn already running, sent to the agent proxy (`POST /api/agents/{agentId}`): an
+   * SSE of the turn's frames from now on, or a JSON-RPC answer (HTTP 200) when there is nothing to join. Without it, a
+   * page never picks up a turn it did not start.
+   */
+  resubscribeTask?(agentId: string, taskId: string, signal: AbortSignal): Promise<Response>
 }
 
 interface SendCommon {

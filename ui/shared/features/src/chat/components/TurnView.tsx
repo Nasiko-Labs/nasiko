@@ -652,6 +652,12 @@ function TurnViewBody({
 
       {showLive && live ? (
         <div className="space-y-2">
+          {/* Read from the moment this page subscribed: what came before is in the reply it saves. */}
+          {live.operation === 'reattach' && liveNow ? (
+            <p className="text-xs text-muted-foreground" data-testid="turn-reattached">
+              {copy.turnReattached(harness ?? agentName)}
+            </p>
+          ) : null}
           {codingSaved ? null : (
             <>
               {live.state.steps.length ? (

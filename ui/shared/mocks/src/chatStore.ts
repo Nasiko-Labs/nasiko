@@ -46,6 +46,7 @@ import {
   serverTurnResponse,
   sseResponse,
   status,
+  turnSubscribers,
   type ChatScenario,
   type CodingScenario,
   type MockFrame,
@@ -146,10 +147,31 @@ let codingTasks = new Map<
     cancel: AbortController
     /** Ends the turn: no longer running, and what the agent said so far is saved. */
     end(): void
+    /** `tasks/resubscribe`'s readers: the frames from when each joined. */
+    subscribers: ReturnType<typeof turnSubscribers>
   }
 >()
 
+/**
+ * Starts a coding turn on a session as another reader would (another tab, the CLI, this page before a reload): the
+ * user row saved, then the turn run with nobody reading its stream, so only `tasks/resubscribe` shows it. Each frame
+ * waits `stretchMs` more than its scenario says. Set by `chatHandlers`; the task's id, or null when the chat is unknown.
+ */
+let startCodingTurn:
+  ((sessionId: string, text: string, stretchMs: number) => string | null) | null = null
+/** `coding-turn-running`'s turn: this much more per frame, about 20 s in all; tests shorten it (`configureChatMock`). */
+const RUNNING_TURN_STRETCH_MS = 1_200
+let runningTurnStretchMs = RUNNING_TURN_STRETCH_MS
+
+/** Tests, and `?mock=coding-turn-running`: a coding turn already running when the page loads (`startCodingTurn`). */
+export const chatMockStartCodingTurn = (
+  sessionId: string,
+  text: string,
+  stretchMs = runningTurnStretchMs,
+) => startCodingTurn?.(sessionId, text, stretchMs) ?? null
+
 export function resetChatMock() {
+  runningTurnStretchMs = RUNNING_TURN_STRETCH_MS
   chats = new Map()
   seeded = false
   fixedScenario = null
@@ -189,7 +211,10 @@ export function configureChatMock(opts: {
   waiting?: boolean
   /** The agent's own words when the `failed` scenario ends (e.g. an error a layer recognises). */
   failureText?: string | null
+  /** How much each frame of a turn started by `chatMockStartCodingTurn` waits beyond its scenario's delay. */
+  runningTurnStretchMs?: number
 }) {
+  if (opts.runningTurnStretchMs !== undefined) runningTurnStretchMs = opts.runningTurnStretchMs
   if (opts.failureText !== undefined) failureText = opts.failureText
   if (opts.waiting !== undefined) waiting = opts.waiting
   if (opts.manyChats !== undefined) manyChats = opts.manyChats
@@ -1425,6 +1450,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     message: string,
     clientOwnsUser: boolean,
     rpcId: unknown,
+    stretchMs = 0,
   ): Response => {
     const sessionId = c.row.session_id
     const picked = fixedScenario ?? ctx.scenario()
@@ -1475,7 +1501,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
           ]
         : script,
       ids,
-    )
+    ).map((f) => (stretchMs ? { ...f, delayMs: (f.delayMs ?? 0) + stretchMs } : f))
     let reply = ''
     const toolCalls: SavedToolCall[] = []
     let started = !wakes
@@ -1484,6 +1510,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       agentId: c.row.agent_id ?? '',
       live: true,
       cancel: new AbortController(),
+      subscribers: turnSubscribers(),
       end() {
         if (!task.live) return
         task.live = false
@@ -1505,6 +1532,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     return serverTurnResponse(frames, {
       interrupt: { signal: task.cancel.signal, ending: codingFrames([codingCanceledFrame], ids) },
       onFrame: (f) => {
+        task.subscribers.push(f)
         if (!started && frameKind(f) !== 'sandbox') {
           started = true
           setState('running')
@@ -1515,8 +1543,21 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
           foldToolEvent(toolCalls, d)
         }
       },
-      onDone: () => task.end(),
+      onDone: () => {
+        task.end()
+        task.subscribers.end()
+      },
     })
+  }
+  startCodingTurn = (sessionId, text, stretchMs) => {
+    const c = chats.get(sessionId)
+    if (!c?.row.harness) return null
+    c.messages.push(msg(sessionId, 'user', text, ctx.now()))
+    // Its reader leaves at once; as the server's, the turn runs on.
+    void codingDispatch(c, text, true, null, stretchMs).body?.cancel()
+    return (
+      [...codingTasks.entries()].find(([, t]) => t.live && t.sessionId === sessionId)?.[0] ?? null
+    )
   }
   /** Uploaded files by id, unattached until a message claims them (`chat_message_files`). */
   const files = new Map<string, { part: FilePart; sessionId: string; messageId: string | null }>()
@@ -2006,7 +2047,8 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
 
     // POST /api/agents/{id}: the agent proxy, here only a harness agent's `tasks/cancel` (sessions/tasks.rs `handle`,
     // `cancel`): the Task `canceled`; a turn that already ended is -32002, a task this caller can't see -32001, both
-    // HTTP 200. Any other agent, or method, is left to the handlers after this one (the body is read from a clone).
+    // HTTP 200. And `tasks/resubscribe` (`resubscribe`): the running turn's frames from now on, -32001 for one that
+    // ended. Any other agent, or method, is left to the handlers after this one (the body is read from a clone).
     http.post('/api/agents/:id', async ({ params, request }) => {
       const agentId = String(params.id)
       if (![...chats.values()].some((c) => c.row.harness && c.row.agent_id === agentId))
@@ -2019,15 +2061,19 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
         method?: unknown
         params?: { id?: unknown }
       } | null
-      if (body?.method !== 'tasks/cancel' && body?.method !== 'CancelTask') return undefined
+      const method = body?.method
+      const resubscribe = method === 'tasks/resubscribe' || method === 'SubscribeToTask'
+      if (!body || (method !== 'tasks/cancel' && method !== 'CancelTask' && !resubscribe))
+        return undefined
       if (!ctx.loggedIn()) return unauthorized()
       const rpcId = body.id ?? null
       const answer = (result: object) => HttpResponse.json({ jsonrpc: '2.0', id: rpcId, ...result })
       const taskId = typeof body.params?.id === 'string' ? body.params.id : ''
       if (!taskId) return answer({ error: { code: -32602, message: 'params.id is required' } })
       const task = codingTasks.get(taskId)
-      if (!task || task.agentId !== agentId || !own(task.sessionId))
+      if (!task || task.agentId !== agentId || !own(task.sessionId) || (resubscribe && !task.live))
         return answer({ error: { code: -32001, message: `Task not found: ${taskId}` } })
+      if (resubscribe) return task.subscribers.subscribe()
       // A turn that ended, or one already being cancelled, leaves nothing to cancel.
       if (!task.live || task.cancel.signal.aborted)
         return answer({ error: { code: -32002, message: `Task cannot be canceled: ${taskId}` } })
