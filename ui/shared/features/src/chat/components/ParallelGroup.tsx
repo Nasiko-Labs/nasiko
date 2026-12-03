@@ -38,19 +38,21 @@ export function ParallelGroup({ tasks, executionId }: { tasks: SubTask[]; execut
         {tasks.map((t) => (
           <li key={t.stepIndex} className="rounded-md bg-card px-2 py-1.5 text-xs">
             <div className="flex items-center gap-2">
-            <StepIcon status={ICON[t.status]} />
-            <span className="min-w-0 flex-1 truncate font-medium">
-              {t.agent || `#${t.stepIndex}`}
-            </span>
-            <span className="text-muted-foreground">{copy.subTaskStatus[t.status]}</span>
-            {t.durationMs !== undefined ? (
-              <span className="tabular-nums text-muted-foreground">{fmtLatency(t.durationMs)}</span>
-            ) : null}
-            {t.inputTokens !== undefined || t.outputTokens !== undefined ? (
-              <span className="tabular-nums text-muted-foreground">
-                {copy.subTaskTokens(t.inputTokens ?? 0, t.outputTokens ?? 0)}
+              <StepIcon status={ICON[t.status]} />
+              <span className="min-w-0 flex-1 truncate font-medium">
+                {t.agent || `#${t.stepIndex}`}
               </span>
-            ) : null}
+              <span className="text-muted-foreground">{copy.subTaskStatus[t.status]}</span>
+              {t.durationMs !== undefined ? (
+                <span className="text-muted-foreground tabular-nums">
+                  {fmtLatency(t.durationMs)}
+                </span>
+              ) : null}
+              {t.inputTokens !== undefined || t.outputTokens !== undefined ? (
+                <span className="text-muted-foreground tabular-nums">
+                  {copy.subTaskTokens(t.inputTokens ?? 0, t.outputTokens ?? 0)}
+                </span>
+              ) : null}
             </div>
             {t.tools?.length ? (
               <div

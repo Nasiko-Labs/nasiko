@@ -87,7 +87,10 @@ describe('sub_task nesting', () => {
       sub({ status: 'working', tool: 'usda' }),
       sub({ status: 'working', tool: 'web_search' }),
     ])
-    expect(s.steps[0].subTasks?.[0]).toMatchObject({ status: 'working', tools: ['web_search', 'usda'] })
+    expect(s.steps[0].subTasks?.[0]).toMatchObject({
+      status: 'working',
+      tools: ['web_search', 'usda'],
+    })
   })
 
   it('a late working never reopens a finished lane but keeps its tools', () => {

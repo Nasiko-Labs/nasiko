@@ -26,7 +26,14 @@ import {
   statusLine,
   type FlowStep,
 } from './activity'
-import { emptyTurn, reduceSseEvent, replyText, routedReplyText, type Step, type TurnState } from './a2aReducer'
+import {
+  emptyTurn,
+  reduceSseEvent,
+  replyText,
+  routedReplyText,
+  type Step,
+  type TurnState,
+} from './a2aReducer'
 import { copy, errorCopy, policyCopy } from './copy'
 import { clearDrafts, moveDraft, readDraft, writeDraft } from './drafts'
 import { dispatchError } from './errors'

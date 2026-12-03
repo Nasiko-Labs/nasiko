@@ -16,7 +16,8 @@ const t = (stepIndex: number, agent: string, over: Partial<SubTask> = {}): SubTa
   ...over,
 })
 
-const shot = (name: string): StoryObj['play'] =>
+const shot =
+  (name: string): StoryObj['play'] =>
   async ({ canvasElement }) => {
     const el = canvasElement.querySelector('[data-testid="parallel-group"]') as HTMLElement
     await expect(el).toBeTruthy()
@@ -39,8 +40,18 @@ export const Done: StoryObj = {
   render: () => (
     <Frame
       tasks={[
-        t(0, 'research', { status: 'success', durationMs: 2400, inputTokens: 812, outputTokens: 140 }),
-        t(1, 'billing', { status: 'success', durationMs: 1800, inputTokens: 401, outputTokens: 96 }),
+        t(0, 'research', {
+          status: 'success',
+          durationMs: 2400,
+          inputTokens: 812,
+          outputTokens: 140,
+        }),
+        t(1, 'billing', {
+          status: 'success',
+          durationMs: 1800,
+          inputTokens: 401,
+          outputTokens: 96,
+        }),
       ]}
     />
   ),
@@ -69,7 +80,12 @@ export const OneFailed: StoryObj = {
   render: () => (
     <Frame
       tasks={[
-        t(0, 'research', { status: 'success', durationMs: 2400, inputTokens: 812, outputTokens: 140 }),
+        t(0, 'research', {
+          status: 'success',
+          durationMs: 2400,
+          inputTokens: 812,
+          outputTokens: 140,
+        }),
         t(1, 'billing', { status: 'failed', durationMs: 900 }),
         t(2, 'shipping'),
       ]}
