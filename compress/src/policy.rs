@@ -126,6 +126,13 @@ pub struct Policy<'r> {
     /// compressor is one linear pass; head and tail alone would drop the failure in the middle.
     pub max_log_bytes: usize,
 
+    /// The most a log over `max_input_bytes` may send. Compressed whole, a log of several MiB can
+    /// still keep hundreds of thousands of tokens — more than a model's context, so the request
+    /// would fail where head and tail alone used to fit. Above this, the compressed log is cut to
+    /// its first and last lines within the budget, so it still sends far more of the failure than
+    /// head and tail of the raw input. Logs under `max_input_bytes` are not affected.
+    pub max_log_output_bytes: usize,
+
     pub types: TypeMask,
     pub level: Level,
 
@@ -145,6 +152,7 @@ impl Default for Policy<'_> {
             min_bytes: 2048,
             max_input_bytes: 1 << 20,
             max_log_bytes: 16 << 20,
+            max_log_output_bytes: 256 << 10,
             types: TypeMask::DEFAULT,
             level: Level::Conservative,
             dry_run: false,
