@@ -1461,6 +1461,10 @@ async fn trigger_new_orchestrator_turn(
         state,
         OrchestratorTurn {
             query: &query,
+            // Still the one-text form. Its prompt tells the model not to call any agent, so the
+            // previous question has nothing to be re-asked of (NAS-1855 is about the user path).
+            prior_turns: Vec::new(),
+            request: &query,
             raw_text: &continuation,
             task_id: &new_task_id,
             context_id: &chat_session_id,

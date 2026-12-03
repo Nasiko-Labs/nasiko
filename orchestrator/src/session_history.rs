@@ -721,24 +721,37 @@ impl SessionHistory {
             .join("\n")
     }
 
+    /// The history ahead of `query`, without a trailing user turn that *is* `query`.
+    ///
+    /// `agent_proxy` persists the incoming message from a `tokio::spawn`, so whether it has
+    /// landed by the time history is read is a race: when the insert wins, the message comes back
+    /// as history and is then sent again as the current message, so the whole payload goes twice.
+    /// On an 80 KB log that doubled the turn's input tokens. Deduplicating on content makes the
+    /// result identical either way, rather than depending on which task won.
+    fn before(&self, query: &str) -> &[ChatMessage] {
+        match self.messages.split_last() {
+            Some((last, rest)) if last.role == "user" && last.content == query => rest,
+            _ => &self.messages,
+        }
+    }
+
+    /// The history ahead of `query` as separate messages, deduplicated as
+    /// [`Self::with_current_query`] does. For a model that is sent the history as its own
+    /// messages and `query` alone as the current request, rather than one text where many models
+    /// act on the first `user:` line (NAS-1855).
+    pub fn messages_before(&self, query: &str) -> Vec<LlmMessage> {
+        self.before(query)
+            .iter()
+            .map(|m| LlmMessage {
+                role: m.role.clone(),
+                content: m.content.clone(),
+            })
+            .collect()
+    }
+
     /// Build the full query string: history context + current message.
     pub fn with_current_query(&self, query: &str) -> String {
-        // Drop a trailing user turn that *is* `query`. `agent_proxy` persists the incoming
-        // message from a `tokio::spawn`, so whether it has landed by the time history is read is
-        // a race: when the insert wins, the message comes back as history and is then appended
-        // again here, sending the whole payload twice. On an 80 KB log that doubled the turn's
-        // input tokens. Deduplicating on content makes the result identical either way, rather
-        // than depending on which task won.
-        let deduped: Vec<&ChatMessage> = {
-            let mut msgs: Vec<&ChatMessage> = self.messages.iter().collect();
-            if msgs
-                .last()
-                .is_some_and(|m| m.role == "user" && m.content == query)
-            {
-                msgs.pop();
-            }
-            msgs
-        };
+        let deduped = self.before(query);
 
         if deduped.is_empty() {
             query.to_string()
@@ -1032,6 +1045,30 @@ mod current_query_dedupe_tests {
     fn history_of_only_the_duplicate_returns_the_bare_query() {
         let h = history(vec![msg("user", "hello")]);
         assert_eq!(h.with_current_query("hello"), "hello");
+    }
+
+    fn pairs(messages: Vec<LlmMessage>) -> Vec<(String, String)> {
+        messages.into_iter().map(|m| (m.role, m.content)).collect()
+    }
+
+    #[test]
+    fn messages_before_drops_the_raced_copy_of_the_current_message() {
+        let base = vec![msg("user", "q1"), msg("assistant", "a1")];
+        let mut raced = base.clone();
+        raced.push(msg("user", "current"));
+
+        let expected = vec![
+            ("user".to_string(), "q1".to_string()),
+            ("assistant".to_string(), "a1".to_string()),
+        ];
+        assert_eq!(pairs(history(base).messages_before("current")), expected);
+        assert_eq!(pairs(history(raced).messages_before("current")), expected);
+    }
+
+    #[test]
+    fn messages_before_keeps_an_earlier_identical_question() {
+        let h = history(vec![msg("user", "status?"), msg("assistant", "green")]);
+        assert_eq!(h.messages_before("status?").len(), 2);
     }
 }
 
