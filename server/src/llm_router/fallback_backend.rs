@@ -10,9 +10,12 @@
 //! - an item to store, provider down: the local vector lifted to the provider's width, under
 //!   the space's lifted identity, so it is never re-embedded and shrinks back to its rotation.
 //!
-//! "Down" means the call failed or took longer than the timeout; after that, every call goes
-//! straight to the local model for the breaker's window. With nothing installed, or for a
-//! provider the assets don't cover, every call passes through unchanged.
+//! "Down" means the call failed or took longer than its time limit: the provider timeout for a
+//! question, plus [`STORAGE_TIME_PER_TEXT`] for each item stored, so a large batch on a healthy
+//! provider is never taken for an outage. After that, calls of the same kind (questions, or items
+//! to store) go straight to the local model for the breaker's window; each kind has its own
+//! breaker, so a slow storage batch never moves questions to the local model. With nothing
+//! installed, or for a provider the assets don't cover, every call passes through unchanged.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -24,14 +27,34 @@ use nasiko_orchestrator::llm_backend::{
     LlmBackend, LlmCallContext, LlmError, SearchEmbeddings, SharedLlmBackend, StoredEmbeddings,
 };
 
+/// Extra time a storage call gets for each text, on top of the provider timeout. A healthy
+/// provider took 4.6-7.8 s for a 256-text batch (about 0.03 s per text), so a full batch gets
+/// 10 s + 25.6 s = 35.6 s before the provider counts as down.
+pub const STORAGE_TIME_PER_TEXT: Duration = Duration::from_millis(100);
+
+/// One breaker per call kind, so a failure of one kind never moves the other to the local model.
+struct Breakers {
+    search: Breaker,
+    storage: Breaker,
+}
+
+impl Breakers {
+    fn new(open_for: Duration) -> Self {
+        Self {
+            search: Breaker::new(open_for),
+            storage: Breaker::new(open_for),
+        }
+    }
+}
+
 /// The verified assets, the local model, and when to use it.
 pub struct EmbeddingFallback {
     assets: EmbeddingAssets,
     local_model: Arc<dyn LocalModel>,
-    /// The platform provider's breaker. A backend wrapped through
-    /// [`LlmBackend::wrap_embeddings`] (a user's own key) keeps its own, so one failing key never
+    /// The platform provider's breakers. A backend wrapped through
+    /// [`LlmBackend::wrap_embeddings`] (a user's own key) has its own, so one failing key never
     /// sends everyone else's calls to the local model.
-    breaker: Breaker,
+    breakers: Breakers,
     breaker_open: Duration,
     provider_timeout: Duration,
 }
@@ -68,7 +91,7 @@ impl EmbeddingFallback {
         Self {
             assets,
             local_model,
-            breaker: Breaker::new(breaker_open),
+            breakers: Breakers::new(breaker_open),
             breaker_open,
             provider_timeout,
         }
@@ -78,9 +101,17 @@ impl EmbeddingFallback {
         self.assets.space_storing(identity)
     }
 
+    /// How long storing `texts` items may take before the provider counts as down.
+    fn storage_timeout(&self, texts: usize) -> Duration {
+        let per_text = u32::try_from(texts).unwrap_or(u32::MAX);
+        self.provider_timeout
+            .saturating_add(STORAGE_TIME_PER_TEXT.saturating_mul(per_text))
+    }
+
     async fn ask_provider(
         &self,
         breaker: &Breaker,
+        timeout: Duration,
         provider: &dyn LlmBackend,
         call: &LlmCallContext,
         model: &str,
@@ -89,8 +120,7 @@ impl EmbeddingFallback {
         if !breaker.should_try_provider() {
             return ProviderAnswer::Skipped;
         }
-        match tokio::time::timeout(self.provider_timeout, provider.embed(call, model, texts)).await
-        {
+        match tokio::time::timeout(timeout, provider.embed(call, model, texts)).await {
             Ok(Ok(vectors)) => {
                 breaker.record_success();
                 ProviderAnswer::Vectors(vectors)
@@ -101,10 +131,7 @@ impl EmbeddingFallback {
             }
             Err(_) => {
                 breaker.record_failure();
-                ProviderAnswer::Failed(format!(
-                    "no answer within {} s",
-                    self.provider_timeout.as_secs_f32()
-                ))
+                ProviderAnswer::Failed(format!("no answer within {} s", timeout.as_secs_f32()))
             }
         }
     }
@@ -146,9 +173,9 @@ impl EmbeddingFallbackSlot {
 pub struct FallbackBackend {
     inner: SharedLlmBackend,
     slot: Arc<EmbeddingFallbackSlot>,
-    /// Set for a backend wrapped through [`LlmBackend::wrap_embeddings`]: its own breaker, so its
+    /// Set for a backend wrapped through [`LlmBackend::wrap_embeddings`]: its own breakers, so its
     /// failures don't open the platform's. `None` uses the installed fallback's.
-    own_breaker: Option<Breaker>,
+    own_breakers: Option<Breakers>,
 }
 
 impl FallbackBackend {
@@ -156,12 +183,12 @@ impl FallbackBackend {
         Self {
             inner,
             slot,
-            own_breaker: None,
+            own_breakers: None,
         }
     }
 
-    fn breaker<'a>(&'a self, fallback: &'a EmbeddingFallback) -> &'a Breaker {
-        self.own_breaker.as_ref().unwrap_or(&fallback.breaker)
+    fn breakers<'a>(&'a self, fallback: &'a EmbeddingFallback) -> &'a Breakers {
+        self.own_breakers.as_ref().unwrap_or(&fallback.breakers)
     }
 
     /// The installed fallback, if its assets cover `model`'s provider: the fallback and that
@@ -226,7 +253,14 @@ impl LlmBackend for FallbackBackend {
             .space(&identity)
             .expect("covering checked the space");
         match fallback
-            .ask_provider(self.breaker(&fallback), &*self.inner, call, model, texts)
+            .ask_provider(
+                &self.breakers(&fallback).search,
+                fallback.provider_timeout,
+                &*self.inner,
+                call,
+                model,
+                texts,
+            )
             .await
         {
             ProviderAnswer::Vectors(vectors) => Ok(SearchEmbeddings {
@@ -259,7 +293,14 @@ impl LlmBackend for FallbackBackend {
             .space(&identity)
             .expect("covering checked the space");
         match fallback
-            .ask_provider(self.breaker(&fallback), &*self.inner, call, model, texts)
+            .ask_provider(
+                &self.breakers(&fallback).storage,
+                fallback.storage_timeout(texts.len()),
+                &*self.inner,
+                call,
+                model,
+                texts,
+            )
             .await
         {
             ProviderAnswer::Vectors(vectors) => Ok(StoredEmbeddings { vectors, identity }),
@@ -310,16 +351,16 @@ impl LlmBackend for FallbackBackend {
         }
     }
 
-    /// `other` behind the same installed fallback, with a breaker of its own: a user's key that
-    /// fails opens only its own window.
+    /// `other` behind the same installed fallback, with breakers of its own: a user's key that
+    /// fails opens only its own windows.
     fn wrap_embeddings(&self, other: SharedLlmBackend) -> SharedLlmBackend {
         Arc::new(FallbackBackend {
             inner: other,
             slot: Arc::clone(&self.slot),
-            own_breaker: self
+            own_breakers: self
                 .slot
                 .current()
-                .map(|fallback| Breaker::new(fallback.breaker_open)),
+                .map(|fallback| Breakers::new(fallback.breaker_open)),
         })
     }
 
@@ -355,11 +396,13 @@ mod tests {
 
     use super::*;
 
-    /// A provider whose embeddings work, fail or hang on demand, and count their calls.
+    /// A provider whose embeddings work, fail, hang or take a set time on demand, and count their
+    /// calls.
     struct FakeProvider {
         identity: String,
         failing: AtomicBool,
         hanging: AtomicBool,
+        delay: Mutex<Duration>,
         calls: AtomicUsize,
     }
 
@@ -369,8 +412,17 @@ mod tests {
                 identity: identity.to_owned(),
                 failing: AtomicBool::new(false),
                 hanging: AtomicBool::new(false),
+                delay: Mutex::new(Duration::ZERO),
                 calls: AtomicUsize::new(0),
             })
+        }
+
+        fn answer_after(&self, delay: Duration) {
+            *self.delay.lock().unwrap() = delay;
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
         }
     }
 
@@ -399,6 +451,10 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.hanging.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            let delay = *self.delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
             if self.failing.load(Ordering::SeqCst) {
                 return Err("provider is down".into());
@@ -443,15 +499,25 @@ mod tests {
     }
 
     fn setup(identity: &str, installed: bool) -> Setup {
+        let timings = installed.then_some((Duration::from_millis(100), Duration::from_secs(60)));
+        build(identity, timings)
+    }
+
+    /// The fallback installed for the tiny assets' provider, with these timings.
+    fn setup_with(provider_timeout: Duration, breaker_open: Duration) -> Setup {
+        build(TINY_SOURCE_IDENTITY, Some((provider_timeout, breaker_open)))
+    }
+
+    fn build(identity: &str, timings: Option<(Duration, Duration)>) -> Setup {
         let provider = FakeProvider::new(identity);
         let local = Arc::new(FakeLocalModel::default());
         let slot = Arc::new(EmbeddingFallbackSlot::default());
-        if installed {
+        if let Some((provider_timeout, breaker_open)) = timings {
             slot.install(EmbeddingFallback::with_timings(
                 tiny_assets(),
                 Arc::clone(&local) as Arc<dyn LocalModel>,
-                Duration::from_millis(100),
-                Duration::from_secs(60),
+                provider_timeout,
+                breaker_open,
             ));
         }
         let backend = FallbackBackend::new(Arc::clone(&provider) as SharedLlmBackend, slot);
@@ -654,5 +720,144 @@ mod tests {
         assert_eq!(result, Err("provider is down".to_owned()));
         assert_eq!(s.backend.search_identity("m"), "vertex/text-embedding-005");
         assert!(s.local.roles.lock().unwrap().is_empty());
+    }
+
+    /// The production defaults: 10 s for a question, 60 s windows.
+    const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
+    const BREAKER_OPEN: Duration = Duration::from_secs(60);
+    /// A full tool-index batch, and the time it gets: 10 s + 256 × 0.1 s.
+    const BATCH: usize = 256;
+    const BATCH_TIMEOUT: Duration = Duration::from_millis(35_600);
+
+    fn batch() -> Vec<String> {
+        (0..BATCH).map(|i| format!("tool {i}")).collect()
+    }
+
+    async fn store(s: &Setup, texts: &[String]) -> StoredEmbeddings {
+        s.backend
+            .embed_for_storage(&call(), "m", texts)
+            .await
+            .unwrap()
+    }
+
+    async fn search(s: &Setup) -> SearchEmbeddings {
+        s.backend
+            .embed_for_search(&call(), "m", &texts(), EmbedRole::Query)
+            .await
+            .unwrap()
+    }
+
+    fn lifted_identity() -> String {
+        space()
+            .space_storing(TINY_SOURCE_IDENTITY)
+            .unwrap()
+            .lifted_identity()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_storage_call_gets_the_provider_timeout_plus_time_per_text() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        let fallback = s.backend.slot.current().unwrap();
+        assert_eq!(fallback.storage_timeout(1), Duration::from_millis(10_100));
+        assert_eq!(fallback.storage_timeout(BATCH), BATCH_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_but_healthy_storage_batch_is_stored_as_the_providers() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.answer_after(Duration::from_secs(12));
+        let stored = store(&s, &batch()).await;
+        assert_eq!(stored.identity, TINY_SOURCE_IDENTITY);
+        assert_eq!(stored.vectors[1], stored_vector(1));
+
+        s.provider.answer_after(Duration::ZERO);
+        assert_eq!(
+            store(&s, &texts()).await.identity,
+            TINY_SOURCE_IDENTITY,
+            "the storage breaker stayed closed"
+        );
+        assert!(!search(&s).await.local, "the search breaker stayed closed");
+        assert_eq!(s.provider.calls(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_storage_batch_that_never_answers_is_lifted_after_its_scaled_timeout() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.answer_after(Duration::from_secs(3600));
+        let started = tokio::time::Instant::now();
+        let stored = store(&s, &batch()).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= BATCH_TIMEOUT && waited < BATCH_TIMEOUT + Duration::from_millis(100),
+            "waited {waited:?}"
+        );
+        assert_eq!(stored.identity, lifted_identity());
+        assert_eq!(stored.vectors.len(), BATCH);
+
+        s.provider.answer_after(Duration::ZERO);
+        assert_eq!(
+            store(&s, &texts()).await.identity,
+            lifted_identity(),
+            "the storage breaker is open: lifted without asking the provider"
+        );
+        assert_eq!(s.provider.calls(), 1);
+        assert!(!search(&s).await.local, "the search breaker stayed closed");
+        assert_eq!(s.provider.calls(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_storage_timeout_questions_still_reach_a_healthy_provider() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.answer_after(Duration::from_secs(3600));
+        store(&s, &batch()).await;
+
+        s.provider.answer_after(Duration::ZERO);
+        let found = search(&s).await;
+        assert!(!found.local);
+        let assets = space();
+        let tiny = assets.space_storing(TINY_SOURCE_IDENTITY).unwrap();
+        assert!(close(
+            &found.vectors[0],
+            &tiny.shrink(&stored_vector(0)).unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_an_outage_each_kind_stops_asking_after_its_own_failure() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.failing.store(true, Ordering::SeqCst);
+
+        assert_eq!(store(&s, &texts()).await.identity, lifted_identity());
+        assert_eq!(store(&s, &texts()).await.identity, lifted_identity());
+        assert_eq!(s.provider.calls(), 1, "the second batch didn't ask");
+
+        assert!(search(&s).await.local);
+        assert!(search(&s).await.local);
+        assert_eq!(s.provider.calls(), 2, "one question asked, the next didn't");
+    }
+
+    /// The breakers read the system clock, not tokio's, so this one waits out a short window.
+    #[tokio::test]
+    async fn each_breaker_recovers_on_its_own_after_its_window() {
+        let window = Duration::from_millis(50);
+        let s = setup_with(Duration::from_millis(100), window);
+        s.provider.failing.store(true, Ordering::SeqCst);
+        assert_eq!(store(&s, &texts()).await.identity, lifted_identity());
+
+        s.provider.failing.store(false, Ordering::SeqCst);
+        assert!(!search(&s).await.local, "the search breaker never opened");
+        assert_eq!(
+            store(&s, &texts()).await.identity,
+            lifted_identity(),
+            "the storage breaker is still open"
+        );
+        assert_eq!(s.provider.calls(), 2);
+
+        tokio::time::sleep(window + Duration::from_millis(20)).await;
+        assert_eq!(store(&s, &texts()).await.identity, TINY_SOURCE_IDENTITY);
+        assert_eq!(store(&s, &texts()).await.identity, TINY_SOURCE_IDENTITY);
+        assert_eq!(s.provider.calls(), 4, "the storage breaker closed");
+        assert!(!search(&s).await.local, "the search breaker is unchanged");
     }
 }

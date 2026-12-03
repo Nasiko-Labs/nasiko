@@ -24,11 +24,13 @@ pub struct EmbeddingFallbackConfig {
     /// `EMBEDDING_FALLBACK`, default `false` (today's behaviour), so an install takes it on only
     /// when its operator sets `true`.
     pub enabled: bool,
-    /// How long an embedding call waits for the provider before it falls back.
+    /// How long a question waits for the provider before it falls back; a call that stores items
+    /// also gets a little time per item, so a large healthy batch isn't taken for an outage.
     /// `EMBEDDING_PROVIDER_TIMEOUT_SECS`, default 10, clamped to 1-120.
     pub provider_timeout: Duration,
-    /// How long every call goes straight to the local model after a provider failure, before the
-    /// provider is tried again. `EMBEDDING_BREAKER_OPEN_SECS`, default 60, clamped to 1-3600.
+    /// How long calls of one kind (questions, or items to store) go straight to the local model
+    /// after one of them failed, before the provider is tried again; each kind keeps its own
+    /// window. `EMBEDDING_BREAKER_OPEN_SECS`, default 60, clamped to 1-3600.
     pub breaker_open: Duration,
 }
 
