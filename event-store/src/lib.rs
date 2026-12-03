@@ -731,6 +731,18 @@ impl EventStore {
         if hot.is_some() {
             return Ok(hot);
         }
+        // Tiering never deletes a flow's row: it slims it and sets `tiered_at` once the cold
+        // copy is committed (`finish_flows_batch`). A flow with no such row has no cold copy,
+        // so the cold store isn't asked (NAS-1917).
+        let tiered: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM flows WHERE flow_id = $1 AND tiered_at IS NOT NULL)",
+        )
+        .bind(flow_id)
+        .fetch_one(&self.db)
+        .await?;
+        if !tiered {
+            return Ok(None);
+        }
         let filter = format!("flow_id = {}", cold::lit(flow_id));
         let cold = hot_only_on_error(flows::TABLE, self.cold_flows(&filter).await);
         Ok(cold.into_iter().next())
@@ -747,6 +759,18 @@ impl EventStore {
         .fetch_all(&self.db)
         .await?;
 
+        // Only a session with a tiered flow has anything in the cold store (see `load_flow`).
+        // Asking anyway costs an object-store round trip per view, and before the first flow is
+        // tiered the dataset doesn't exist and Lance logs every attempt as an error.
+        let any_tiered: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM flows WHERE session_id = $1 AND tiered_at IS NOT NULL)",
+        )
+        .bind(session_id)
+        .fetch_one(&self.db)
+        .await?;
+        if !any_tiered {
+            return Ok(hot);
+        }
         let filter = format!("session_id = {}", cold::lit(session_id));
         let cold = hot_only_on_error(flows::TABLE, self.cold_flows(&filter).await);
         Ok(flows::merge(hot, cold))
