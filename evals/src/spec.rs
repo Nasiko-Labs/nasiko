@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn a_fix_across_packages_builds_only_the_named_tests_not_every_touched_package() {
         let server = "oss/server/Cargo.toml";
-        let ee = "ee/server/Cargo.toml";
+        let worker = "oss/worker/Cargo.toml";
         let files = [
             owned(
                 "oss/config/src/lib.rs",
@@ -304,9 +304,9 @@ mod tests {
                 true,
             ),
             owned(
-                "ee/server/tests/common/mod.rs",
-                "nasiko-server-ee",
-                ee,
+                "oss/worker/tests/common/mod.rs",
+                "nasiko-worker",
+                worker,
                 true,
             ),
             owned("oss/server/tests/window.rs", "nasiko-server", server, true),
@@ -317,13 +317,13 @@ mod tests {
         );
         let two = [
             owned("oss/server/tests/a.rs", "nasiko-server", server, true),
-            owned("ee/server/tests/b.rs", "nasiko-server-ee", ee, true),
+            owned("oss/worker/tests/b.rs", "nasiko-worker", worker, true),
         ];
         assert_eq!(
             task_test_scope(&two).unwrap(),
             [
                 "-p nasiko-server",
-                "-p nasiko-server-ee",
+                "-p nasiko-worker",
                 "--test a",
                 "--test b"
             ]
