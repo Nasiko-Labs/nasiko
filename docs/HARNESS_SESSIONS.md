@@ -1231,7 +1231,7 @@ point it there — and sends it with the rest of the sandbox's configuration:
 
 | Harness | What the profile sets |
 |---------|-----------------------|
-| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI-compatible provider (`openai-chat`) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on or the session is held to a [mode](#session-modes) below `auto`, `edit`/`bash`/`webfetch` permissions set to `ask` |
+| OpenCode | `OPENCODE_CONFIG_CONTENT`: the router registered as an OpenAI provider on the Responses API (`nasiko`, `@ai-sdk/openai`: Chat Completions refuses tools for a model that only reasons) at `OPENAI_BASE_URL`, authenticated with `OPENAI_API_KEY`; `model` and `small_model`; `autoupdate: false`; and, when HITL is on or the session is held to a [mode](#session-modes) below `auto`, `edit`/`bash`/`webfetch` permissions set to `ask` |
 | Codex | `~/.codex/config.toml` (Codex's default `$HOME/.codex`; `CODEX_HOME` is not set, so it follows the session's own HOME) naming the router as a Responses-API provider (`nasiko`) read from `OPENAI_API_KEY`, plus `model`. The approval flags (HITL, or a session mode below `auto`) stay on the command line and win over the file |
 | Claude Code | `ANTHROPIC_MODEL` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; the router is reached through `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` from the base env |
 

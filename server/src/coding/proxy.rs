@@ -257,8 +257,8 @@ pub fn opencode_hitl_env() -> std::collections::HashMap<String, String> {
 ///
 /// Routing itself — the router base URL and the session-token key — is injected
 /// by the proxy, and every coding-agent image now bakes its own default model
-/// (the `openai-chat/gpt-4o` provider for OpenCode, the `nasiko` provider for
-/// Codex, pure env for Claude Code), so there is nothing to inject for routing.
+/// (the `nasiko` provider for OpenCode and for Codex, pure env for Claude
+/// Code), so there is nothing to inject for routing.
 ///
 /// The one thing that cannot live in the image is the HITL permission flip:
 /// `hitl_enabled` is a per-agent toggle (the same image is deployed with HITL on

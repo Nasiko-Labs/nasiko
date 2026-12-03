@@ -31,7 +31,7 @@ use crate::coding::proxy::CodingAgentKind;
 pub const FILES_ENV: &str = "HARNESS_FILES";
 
 /// The OpenCode provider id the rendered config registers the router under.
-const OPENCODE_PROVIDER: &str = "openai-chat";
+const OPENCODE_PROVIDER: &str = "nasiko";
 /// The Codex provider id the rendered config registers the router under.
 const CODEX_PROVIDER: &str = "nasiko";
 const ROUTER_DISPLAY_NAME: &str = "Nasiko LLM router";
@@ -173,14 +173,13 @@ pub fn render(inputs: ProfileInputs<'_>) -> HarnessProfile {
         CodingAgentKind::OpenCode => opencode(inputs),
         CodingAgentKind::Codex => codex(inputs),
         CodingAgentKind::ClaudeCode => claude_code(inputs),
-        CodingAgentKind::Nasiko => nasiko(inputs),
     }
 }
 
 /// The provider dialect a harness speaks to the router, by the router's provider label.
 fn dialect(kind: CodingAgentKind) -> &'static str {
     match kind {
-        CodingAgentKind::OpenCode | CodingAgentKind::Codex | CodingAgentKind::Nasiko => "openai",
+        CodingAgentKind::OpenCode | CodingAgentKind::Codex => "openai",
         CodingAgentKind::ClaudeCode => "anthropic",
     }
 }
@@ -223,7 +222,9 @@ fn router_v1(llm_base_url: &str) -> Option<String> {
 }
 
 /// OpenCode: one inline config (`OPENCODE_CONFIG_CONTENT`) that registers the router as an
-/// OpenAI-compatible provider, selects the model, and flips permissions to `ask` when HITL is on.
+/// OpenAI provider on the Responses API, selects the model, and flips permissions to `ask` when
+/// HITL is on. Responses, not Chat Completions: OpenAI refuses function tools on Chat Completions
+/// for a model that only reasons, and OpenCode always sends its tools.
 fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
     let mut config = serde_json::Map::new();
     config.insert("$schema".into(), "https://opencode.ai/config.json".into());
@@ -236,7 +237,7 @@ fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
             "provider".into(),
             serde_json::json!({
                 OPENCODE_PROVIDER: {
-                    "npm": "@ai-sdk/openai-compatible",
+                    "npm": "@ai-sdk/openai",
                     "name": ROUTER_DISPLAY_NAME,
                     "options": {
                         "baseURL": base_url,
@@ -316,26 +317,6 @@ fn claude_code(inputs: ProfileInputs<'_>) -> HarnessProfile {
     }
 }
 
-/// Nasiko's harness: env only. `OPENAI_API_KEY` (the session token) comes from the base env;
-/// this pins the router endpoint and model, and turns on read-only mode when HITL is on.
-fn nasiko(inputs: ProfileInputs<'_>) -> HarnessProfile {
-    let mut env = HashMap::new();
-    if let Some(base_url) = router_v1(inputs.llm_base_url) {
-        env.insert("OPENAI_BASE_URL".to_owned(), base_url);
-    }
-    if let Some(model) = model_for(&inputs) {
-        env.insert("NASIKO_HARNESS_MODEL".to_owned(), model);
-    }
-    env.insert(
-        "NASIKO_HARNESS_READ_ONLY".to_owned(),
-        if inputs.hitl { "1" } else { "0" }.to_owned(),
-    );
-    HarnessProfile {
-        env,
-        files: Vec::new(),
-    }
-}
-
 /// A TOML basic string: quoted, with the characters TOML requires escaped.
 fn toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
@@ -393,42 +374,16 @@ mod tests {
     }
 
     #[test]
-    fn nasiko_renders_router_model_and_read_only_env() {
-        let user = choice("openai", "gpt-4o", ModelSource::Configured);
-        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), false));
-        assert!(profile.files.is_empty());
-        assert_eq!(
-            profile.env["OPENAI_BASE_URL"],
-            "https://cp.example/api/llm/v1"
-        );
-        assert_eq!(profile.env["NASIKO_HARNESS_MODEL"], "gpt-4o");
-        assert_eq!(profile.env["NASIKO_HARNESS_READ_ONLY"], "0");
-        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), true));
-        assert_eq!(profile.env["NASIKO_HARNESS_READ_ONLY"], "1");
-    }
-
-    #[test]
-    fn nasiko_off_dialect_model_falls_back_to_platform_default() {
-        let user = choice("anthropic", "claude-sonnet-4-6", ModelSource::Configured);
-        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), false));
-        assert_eq!(profile.env["NASIKO_HARNESS_MODEL"], "gpt-4o-mini");
-        let plat = platform();
-        let mut i = inputs(CodingAgentKind::Nasiko, &user, &plat, false);
-        i.llm_base_url = "";
-        assert!(!render(i).env.contains_key("OPENAI_BASE_URL"));
-    }
-
-    #[test]
     fn opencode_registers_the_router_and_selects_the_users_model() {
         let user = choice("openai", "gpt-4o", ModelSource::Configured);
         let profile = render(inputs(CodingAgentKind::OpenCode, &user, &platform(), false));
         assert!(profile.files.is_empty());
         let config = opencode_config(&profile);
-        assert_eq!(config["model"], "openai-chat/gpt-4o");
-        assert_eq!(config["small_model"], "openai-chat/gpt-4o");
+        assert_eq!(config["model"], "nasiko/gpt-4o");
+        assert_eq!(config["small_model"], "nasiko/gpt-4o");
         assert_eq!(config["autoupdate"], false);
-        let provider = &config["provider"]["openai-chat"];
-        assert_eq!(provider["npm"], "@ai-sdk/openai-compatible");
+        let provider = &config["provider"]["nasiko"];
+        assert_eq!(provider["npm"], "@ai-sdk/openai");
         assert_eq!(
             provider["options"]["baseURL"],
             "https://cp.example/api/llm/v1"
@@ -447,7 +402,7 @@ mod tests {
         assert_eq!(config["permission"]["bash"], "ask");
         assert_eq!(config["permission"]["webfetch"], "ask");
         assert_eq!(config["permission"]["websearch"], "ask");
-        assert_eq!(config["model"], "openai-chat/gpt-4o");
+        assert_eq!(config["model"], "nasiko/gpt-4o");
         // The agent `auto_edit` maps to: edits allowed, any outside directory asked about.
         let auto_edit = &config["agent"]["auto-edit"];
         assert_eq!(auto_edit["mode"], "primary");
@@ -467,10 +422,7 @@ mod tests {
     fn a_model_off_the_harness_dialect_falls_back_to_the_platform_default() {
         let user = choice("anthropic", "claude-sonnet-4-6", ModelSource::Configured);
         let profile = render(inputs(CodingAgentKind::OpenCode, &user, &platform(), false));
-        assert_eq!(
-            opencode_config(&profile)["model"],
-            "openai-chat/gpt-4o-mini"
-        );
+        assert_eq!(opencode_config(&profile)["model"], "nasiko/gpt-4o-mini");
 
         // And when the platform default is off it too, nothing is rendered.
         let gemini = choice("gemini", "gemini-2.5-pro", ModelSource::PlatformDefault);
