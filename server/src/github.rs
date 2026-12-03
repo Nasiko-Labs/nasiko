@@ -228,16 +228,41 @@ async fn issue_start_code(
     Ok(code)
 }
 
-/// The user a start code was issued for, consuming it.
+/// What opening a start code as a signed-in user did to it.
+#[derive(Debug, PartialEq, Eq)]
+enum StartCode {
+    /// Issued to this user: consumed.
+    Taken,
+    /// Expired, already used, or never issued.
+    Unknown,
+    /// Issued to someone else: left for its own user.
+    OtherUser,
+}
+
+/// Consumes a start code only when it was issued to `user_id`, in one step,
+/// so a browser signed in as someone else (or a link preview) cannot spend it.
 async fn take_start_code(
     redis: &nasiko_redis::SharedRedis,
     code: &str,
-) -> redis::RedisResult<Option<String>> {
+    user_id: &str,
+) -> redis::RedisResult<StartCode> {
+    const TAKE_IF_OWNED: &str = "local v = redis.call('GET', KEYS[1]) \
+        if not v then return 0 end \
+        if v ~= ARGV[1] then return 2 end \
+        redis.call('DEL', KEYS[1]) return 1";
     let mut conn = redis.connection().await?;
-    redis::cmd("GETDEL")
+    let outcome: i64 = redis::cmd("EVAL")
+        .arg(TAKE_IF_OWNED)
+        .arg(1)
         .arg(start_link_key(code))
+        .arg(user_id)
         .query_async(&mut conn)
-        .await
+        .await?;
+    Ok(match outcome {
+        1 => StartCode::Taken,
+        2 => StartCode::OtherUser,
+        _ => StartCode::Unknown,
+    })
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -335,22 +360,35 @@ struct StartQuery {
 /// their link to another person, whose GitHub account would then be connected
 /// to theirs. The session cookie is `SameSite=Strict`, so it rides a link
 /// opened from a terminal or typed in, but not one followed from another site.
+/// The session is checked before the link is spent, so opening it in the wrong
+/// browser (or a link preview fetching it) leaves it usable by its own user.
 async fn github_start(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<StartQuery>,
 ) -> axum::response::Response {
+    const WRONG_BROWSER: &str = "sign in to Nasiko in this browser as the user who ran \
+         `nasiko github connect`, then open the link again";
     let Some(svc) = state.github_svc.as_ref() else {
         return (StatusCode::SERVICE_UNAVAILABLE, GITHUB_NOT_CONFIGURED).into_response();
     };
-    let user = match take_start_code(&state.redis, &query.code).await {
-        Ok(Some(user)) => user,
-        Ok(None) => {
+    let Ok(claims) = crate::auth::middleware::validate_bearer(&state, &headers).await else {
+        warn!("GitHub start link opened without a session — refusing, link kept");
+        return (StatusCode::FORBIDDEN, WRONG_BROWSER).into_response();
+    };
+    let user = claims.sub;
+    match take_start_code(&state.redis, &query.code, &user).await {
+        Ok(StartCode::Taken) => {}
+        Ok(StartCode::Unknown) => {
             return (
                 StatusCode::BAD_REQUEST,
                 "this link has expired or was already used; run `nasiko github connect` again",
             )
                 .into_response();
+        }
+        Ok(StartCode::OtherUser) => {
+            warn!(user = %user, "GitHub start link opened by another user's session — refusing, link kept");
+            return (StatusCode::FORBIDDEN, WRONG_BROWSER).into_response();
         }
         Err(e) => {
             warn!(%e, "could not read a GitHub start link");
@@ -360,18 +398,6 @@ async fn github_start(
             )
                 .into_response();
         }
-    };
-    let signed_in = crate::auth::middleware::validate_bearer(&state, &headers)
-        .await
-        .is_ok_and(|claims| claims.sub == user);
-    if !signed_in {
-        warn!(user = %user, "GitHub start link opened without that user's session — refusing");
-        return (
-            StatusCode::FORBIDDEN,
-            "sign in to Nasiko in this browser as the user who ran `nasiko github connect`, \
-             then run it again",
-        )
-            .into_response();
     }
     let (nonce, cookie) = new_oauth_binding(&headers);
     match svc.authorization_url(&user, &nonce) {

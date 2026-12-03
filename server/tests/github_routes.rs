@@ -172,21 +172,19 @@ async fn test_github_start_link_works_once_and_only_for_its_own_user() {
         req.send()
     };
 
-    // Not signed in, or signed in as someone else: refused, and the link is spent.
+    // Not signed in (a link preview, the wrong browser), or signed in as someone else: refused,
+    // and the link is kept for its own user.
     let link = new_link().await;
     assert_eq!(open(link.clone(), None).await.unwrap().status(), 403);
     assert_eq!(
-        open(link, Some(admin_token.clone()))
+        open(link.clone(), Some(other_token))
             .await
             .unwrap()
             .status(),
-        400
+        403
     );
-    let link = new_link().await;
-    assert_eq!(open(link, Some(other_token)).await.unwrap().status(), 403);
 
     // Its own user's browser goes to GitHub with the binding cookie set.
-    let link = new_link().await;
     let res = open(link.clone(), Some(admin_token.clone())).await.unwrap();
     assert!(res.status().is_redirection(), "{}", res.status());
     let location = res.headers()[reqwest::header::LOCATION].to_str().unwrap();

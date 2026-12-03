@@ -31,8 +31,11 @@ pub fn is_private_ip(addr: IpAddr) -> bool {
 
 /// Whether a request made on a customer's behalf must never reach `ip`: the
 /// [`is_private_ip`] ranges, plus `0.0.0.0/8`, benchmarking (`198.18.0.0/15`),
-/// broadcast, multicast, the unspecified address, IPv6 link-local, and an
-/// IPv4-mapped IPv6 address judged as the IPv4 it carries.
+/// reserved `240.0.0.0/4` (broadcast included), multicast, the unspecified
+/// address, IPv6 link-local, local-use NAT64 (`64:ff9b:1::/48`), and an IPv6
+/// address that carries an IPv4 one — mapped, compatible, NAT64
+/// (`64:ff9b::/96`), 6to4 (`2002::/16`) or Teredo — judged as that IPv4: a
+/// DNS64 resolver or a relay delivers it there.
 pub fn is_never_public_ip(ip: IpAddr) -> bool {
     if is_private_ip(ip) || ip.is_unspecified() || ip.is_multicast() {
         return true;
@@ -40,15 +43,38 @@ pub fn is_never_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
-            v4.is_broadcast() || a == 0 || (a == 198 && (b & 0xfe) == 18)
+            a == 0 || a >= 240 || (a == 198 && (b & 0xfe) == 18)
         }
         IpAddr::V6(v6) => {
-            (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| is_never_public_ip(IpAddr::V4(v4)))
+            let s = v6.segments();
+            let local_nat64 = s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1;
+            (s[0] & 0xffc0) == 0xfe80
+                || local_nat64
+                || embedded_ipv4(v6).is_some_and(|v4| is_never_public_ip(IpAddr::V4(v4)))
         }
     }
+}
+
+/// The IPv4 address an IPv6 one delivers to, for the forms that embed one:
+/// IPv4-mapped and -compatible (`::ffff:a.b.c.d`, `::a.b.c.d`), well-known
+/// NAT64 (`64:ff9b::/96`), 6to4 (`2002:aabb:ccdd::/48`) and Teredo
+/// (`2001:0::/32`, the client address stored inverted in the last 32 bits).
+fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    let from = |hi: u16, lo: u16| std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+    if let Some(v4) = v6.to_ipv4() {
+        return Some(v4);
+    }
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(from(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return Some(from(s[1], s[2]));
+    }
+    if s[0] == 0x2001 && s[1] == 0 {
+        return Some(from(!s[6], !s[7]));
+    }
+    None
 }
 
 /// Whether a host (optionally `host:port`) is a loopback name or a literal
@@ -143,10 +169,30 @@ mod tests {
             "fe80::1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.1",
+            "240.0.0.1",
+            "250.1.2.3",
+            // IPv4-compatible, NAT64, local-use NAT64, 6to4 and Teredo forms of internal addresses.
+            "::a9fe:a9fe",
+            "::10.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::8.8.8.8",
+            "2002:a9fe:a9fe::1",
+            "2002:0a00:0001::",
+            "2001:0:4136:e378:8000:63bf:5601:5601",
         ] {
             assert!(is_never_public_ip(blocked.parse().unwrap()), "{blocked}");
         }
-        for public in ["8.8.8.8", "1.1.1.1", "198.20.0.1", "2606:4700:4700::1111"] {
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "198.20.0.1",
+            "223.1.1.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::808:808",
+            "2002:0808:0808::1",
+            "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
+        ] {
             assert!(!is_never_public_ip(public.parse().unwrap()), "{public}");
         }
     }
