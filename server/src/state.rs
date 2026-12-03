@@ -854,6 +854,20 @@ impl AppState {
         state
     }
 
+    /// Installs the embedding fallback, then rebuilds the MCP tool index. The index was built
+    /// with the state, before any fallback: its rows are at the provider's full width, while
+    /// every query from here on is in the fallback's smaller space, and vectors of different
+    /// widths score 0 against each other.
+    pub async fn install_embedding_fallback(
+        &self,
+        fallback: crate::llm_router::fallback_backend::EmbeddingFallback,
+    ) {
+        self.embedding_fallback.install(fallback);
+        if let Err(e) = self.mcp.search_index.rebuild(&self.db).await {
+            tracing::error!(%e, "tool search index rebuild after installing the embedding fallback failed");
+        }
+    }
+
     /// Run one-time initialization: bootstrap admin user, spawn seed agents in background,
     /// reconcile any `running` agent with no live runtime resource, and start periodic
     /// materialized view refresh.

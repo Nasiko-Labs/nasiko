@@ -365,3 +365,124 @@ async fn a_to_a_stored_and_searched_during_an_outage_openai_workspace() {
 async fn a_to_a_stored_and_searched_during_an_outage_gemini_workspace() {
     case(GEMINI, true, true).await;
 }
+
+/// The tool searched first for `query` by the server's own index, and its score.
+async fn server_top_match(
+    state: &nasiko_server::state::AppState,
+    connector_id: Uuid,
+    query: &str,
+) -> (String, f32) {
+    let perms = PermissionContext {
+        agent_id: Uuid::nil(),
+        enabled_connectors: HashSet::from([connector_id]),
+        rules: vec![],
+        hash: "h".into(),
+    };
+    let found = state
+        .mcp
+        .search_index
+        .search_tools(
+            query,
+            &[connector_id],
+            &EffectiveAccess::unrestricted(&perms),
+            1,
+        )
+        .await;
+    let top = found
+        .first()
+        .unwrap_or_else(|| panic!("no tool found for {query:?}"));
+    (top.tool_name.clone(), top.score)
+}
+
+/// A server builds its tool index with its state, before the composition root installs the
+/// fallback, so that index holds every row at the provider's full width. Installing the fallback
+/// through `AppState::install_embedding_fallback` must rebuild it into the fallback's space;
+/// installing into the slot alone leaves it as it was, and every query, now at the smaller width,
+/// scores 0 against every tool.
+#[tokio::test]
+async fn installing_the_fallback_rebuilds_the_index_the_server_built_before_it() {
+    // A model no provider serves: every provider call fails without leaving the machine, so each
+    // query is embedded by the local model.
+    let server = common::TestServer::start_with(|config| {
+        config.embedding_model = "fallback-test-model".into();
+    })
+    .await;
+    let state = &server.state;
+    let identity = state
+        .llm_backend
+        .embedding_identity(&state.config.embedding_model);
+
+    let connector_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO mcp_connectors (provider_type, name, url) \
+         VALUES ('mcp_server', 'fallback-install', 'http://127.0.0.1:1/mcp') RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .expect("seed connector");
+    for (i, (word, _)) in TOPICS.iter().enumerate() {
+        let tool = format!("{word}_tool");
+        sqlx::query(
+            "INSERT INTO mcp_connector_tools (connector_id, tool_name, description) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(connector_id)
+        .bind(&tool)
+        .bind(format!("everything about {word}"))
+        .execute(&state.db)
+        .await
+        .expect("seed tool");
+        let bytes: Vec<u8> = provider_vector(i)
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        sqlx::query(
+            "INSERT INTO mcp_tool_embeddings (connector_id, tool_name, embedding, model) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(connector_id)
+        .bind(&tool)
+        .bind(bytes)
+        .bind(&identity)
+        .execute(&state.db)
+        .await
+        .expect("seed provider vector");
+    }
+    // The index as the server's state builds it: no fallback yet, so rows stay at full width.
+    state
+        .mcp
+        .search_index
+        .rebuild(&state.db)
+        .await
+        .expect("rebuild");
+
+    let fallback = || {
+        EmbeddingFallback::new(
+            assets_for(&identity),
+            Arc::new(AlignedLocalModel {
+                assets: assets_for(&identity),
+                identity: identity.clone(),
+            }),
+            &EmbeddingFallbackConfig {
+                enabled: true,
+                provider_timeout: Duration::from_secs(5),
+                breaker_open: Duration::ZERO,
+            },
+        )
+    };
+
+    state.embedding_fallback.install(fallback());
+    let (_, score) = server_top_match(state, connector_id, "anything on rain?").await;
+    assert_eq!(
+        score, 0.0,
+        "without a rebuild, a smaller query scores 0 against the full-width index"
+    );
+
+    state.install_embedding_fallback(fallback()).await;
+    for (word, synonym) in TOPICS {
+        let (tool, score) =
+            server_top_match(state, connector_id, &format!("anything on {synonym}?")).await;
+        assert_eq!(tool, format!("{word}_tool"));
+        assert!(score > 0.0, "{tool} scored {score}");
+    }
+    server.cleanup().await;
+}
