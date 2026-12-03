@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec};
+use nasiko_evals::spec::{
+    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec,
+};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
 use super::containers::{Containers, ImageBuild, JobLimits, JobSpec, Mount, Network};
@@ -126,13 +128,14 @@ fn build_task(
             context: dir,
         })?;
     }
-    let task_tag = images::task_image_tag(&spec, &task.base_commit, &scope);
+    let task_tag = images::task_image_tag(&spec, &task.base_commit, &scope, &task.test_patch);
     if !containers.image_exists(&task_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "task-image")?;
         repo.archive(&task.base_commit, &dir.join("source.tar"))?;
+        fs::write(dir.join("test.patch"), &task.test_patch)?;
         fs::write(
             dir.join("Dockerfile"),
-            images::task_dockerfile(&env_tag, &spec, &scope),
+            images::task_dockerfile(&env_tag, &spec, &scope, &task.test_patch),
         )?;
         containers.build(&ImageBuild {
             tag: task_tag.clone(),
@@ -275,6 +278,14 @@ impl GateCtx<'_> {
                 setup.name(),
                 dir.join("output.log").display()
             );
+        }
+        // The task's tests are new files, so the old code alone has none of them: it built, and
+        // none of them passed.
+        if outcome.exit_code == Some(EXIT_NO_TESTS) {
+            return Ok(RunOutcome {
+                built: true,
+                results: Default::default(),
+            });
         }
         let built = outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD);
         Ok(RunOutcome {

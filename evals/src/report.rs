@@ -253,6 +253,7 @@ mod tests {
                 p2p_passed: 0,
                 p2p_total: 0,
                 failure: (!resolved).then_some(FailureClass::TestsFailed),
+                failed_tests: Vec::new(),
             },
             usage: None,
             cost_usd: Some(cost),

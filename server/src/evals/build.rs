@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::spec::{self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH, EnvSpec};
+use nasiko_evals::spec::{
+    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec,
+};
 use nasiko_evals::{TaskInstance, TaskStatus, diff, images, testlog};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchOutcome, BatchRunner};
 use serde_json::json;
@@ -49,11 +51,13 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         store::save_task(&state.db, row.id, &task, "done").await?;
         return Ok(());
     };
-    task.image = build_image(state, &forge, &spec, &task.base_commit, &scope).await?;
+    task.image = build_image(state, &forge, &spec, &task, &scope).await?;
     task.eval_script = spec::eval_script(&spec, &scope);
     task.log_parser = spec.log_parser.swebench_name().to_string();
     task.eval_type = "pass_and_fail".to_string();
     task.x_nasiko.test_scope = scope;
+    // The code is built; checking the tests is the next step a person sees.
+    store::save_task(&state.db, row.id, &task, "gate").await?;
 
     let runs = dataset.gate_runs.max(1) as u32;
     let label = format!("eval-gate-{}", row.id);
@@ -142,26 +146,29 @@ async fn test_scope(forge: &Forge, task: &TaskInstance) -> Result<Option<Vec<Str
 }
 
 /// The task image: the env and task recipes in one Dockerfile, with the repository at
-/// `base_commit` next to it. Skipped when an image with the tag exists (tags name contents).
+/// `base_commit` and the task's tests next to it. Skipped when an image with the tag exists
+/// (tags name contents).
 async fn build_image(
     state: &AppState,
     forge: &Forge,
     spec: &EnvSpec,
-    base_commit: &str,
+    task: &TaskInstance,
     scope: &[String],
 ) -> Result<String> {
-    let tag = images::task_image_tag(spec, base_commit, scope);
-    let source = forge.archive(base_commit).await?;
-    let context = build_context(&images::combined_dockerfile(spec, scope), &source)?;
+    let tag = images::task_image_tag(spec, &task.base_commit, scope, &task.test_patch);
+    let source = forge.archive(&task.base_commit).await?;
+    let dockerfile = images::combined_dockerfile(spec, scope, &task.test_patch);
+    let context = build_context(&dockerfile, &source, &task.test_patch)?;
     Ok(state.batch_runner.build_image(&context, &tag).await?)
 }
 
-/// A build context: a tar holding the `Dockerfile` and `source.tar`.
-fn build_context(dockerfile: &str, source: &[u8]) -> Result<Vec<u8>> {
+/// A build context: a tar holding the `Dockerfile`, `source.tar` and `test.patch`.
+fn build_context(dockerfile: &str, source: &[u8], test_patch: &str) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
     for (name, bytes) in [
         ("Dockerfile", dockerfile.as_bytes()),
         ("source.tar", source),
+        ("test.patch", test_patch.as_bytes()),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o644);
@@ -259,6 +266,14 @@ fn read_gate_run(setup: Setup, outcome: &BatchOutcome, spec: &EnvSpec) -> Result
     if matches!(outcome.exit_code, Some(EXIT_MODEL_PATCH | EXIT_TEST_PATCH)) {
         bail!("the {} patch did not apply in the task image", setup.name());
     }
+    // The task's tests are new files, so the old code alone has none of them: it built, and
+    // none of them passed.
+    if outcome.exit_code == Some(EXIT_NO_TESTS) {
+        return Ok(RunOutcome {
+            built: true,
+            results: Default::default(),
+        });
+    }
     Ok(RunOutcome {
         built: outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD),
         results: testlog::parse(spec.log_parser, &outcome.logs),
@@ -285,14 +300,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_build_context_holds_the_recipe_and_the_source() {
-        let ctx = build_context("FROM x\n", b"src").unwrap();
+    fn the_build_context_holds_the_recipe_the_source_and_the_tests() {
+        let ctx = build_context("FROM x\n", b"src", "").unwrap();
         let mut archive = tar::Archive::new(ctx.as_slice());
         let names: Vec<String> = archive
             .entries()
             .unwrap()
             .map(|e| e.unwrap().path().unwrap().display().to_string())
             .collect();
-        assert_eq!(names, vec!["Dockerfile", "source.tar"]);
+        assert_eq!(names, vec!["Dockerfile", "source.tar", "test.patch"]);
     }
 }

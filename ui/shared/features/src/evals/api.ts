@@ -1,183 +1,237 @@
-/** Evals reads and writes (docs/superpowers/specs/2026-11-23-evals-design.md). Every key starts with ['evals']. */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+/** Evals reads and writes (docs/superpowers/specs/2026-11-27-evals-redesign.md). Every key starts with ['evals']. */
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiData } from '@nasiko/data-access/client'
-import { isEndpointAbsent } from '@nasiko/data-access/detect'
 import {
-  benchmarksSchema,
-  datasetSchema,
-  runSchema,
-  runsSchema,
+  contextSchema,
+  eligibilitySchema,
+  evalDetailSchema,
+  evalListSchema,
+  modelsSchema,
+  monitorHintSchema,
+  routingSchema,
+  scheduleSchema,
+  scopeSchema,
   sessionsSchema,
-  setupSchema,
-  type EvalBenchmark,
-  type EvalDataset,
-  type EvalRun,
-  type EvalRunSummary,
-  type EvalSession,
-  type EvalSetup,
+  settingsSchema,
+  taskDetailSchema,
+  teamListSchema,
+  type EvalDetail,
+  type EvalSettings,
 } from './types'
-
-/** How often a dataset being built, or a run going, is read again. */
-export const EVALS_POLL_MS = 3000
 
 export const evalsKeys = {
   all: ['evals'] as const,
-  setup: ['evals', 'harnesses'] as const,
-  sessions: (harness: string) => ['evals', 'sessions', harness] as const,
-  benchmarks: ['evals', 'benchmarks'] as const,
-  dataset: (id: string) => ['evals', 'dataset', id] as const,
-  run: (id: string) => ['evals', 'run', id] as const,
-  runs: ['evals', 'runs'] as const,
+  context: ['evals', 'context'] as const,
+  list: ['evals', 'list'] as const,
+  team: ['evals', 'team'] as const,
+  sessions: (include: string) => ['evals', 'sessions', include] as const,
+  eligibility: (ids: string) => ['evals', 'eligibility', ids] as const,
+  scope: (q: string) => ['evals', 'scope', q] as const,
+  detail: (id: string) => ['evals', 'detail', id] as const,
+  task: (id: string, task: string, run: string) => ['evals', 'task', id, task, run] as const,
+  models: (evalId: string) => ['evals', 'models', evalId] as const,
+  routing: ['evals', 'routing'] as const,
+  hint: ['evals', 'monitor-hint'] as const,
+  settings: ['evals', 'settings'] as const,
 }
 
-const post = (body: unknown): RequestInit => ({
-  method: 'POST',
+const json = (method: string, body: unknown): RequestInit => ({
+  method,
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 })
+const enc = encodeURIComponent
 
-/** What building evals needs: GitHub, chat history, a server that runs them. */
-export function useEvalSetup() {
+/** Who's looking: the role decides the flow (engineer: three steps; admin and team lead: scope first). */
+export function useEvalsContext() {
   return useQuery({
-    queryKey: evalsKeys.setup,
-    queryFn: ({ signal }) =>
-      apiData<EvalSetup>('/api/evals/harnesses', { signal, schema: setupSchema }),
+    queryKey: evalsKeys.context,
+    queryFn: ({ signal }) => apiData('/api/evals/context', { signal, schema: contextSchema }),
+    staleTime: 60_000,
   })
 }
 
-/** The harness's sessions; a coded 404 `harness_not_connected` when it isn't connected. */
-export function useEvalSessions(harness: string) {
+/** Every eval the viewer may see. Polls while one is building, so "Building now" moves. */
+export function useEvalList() {
   return useQuery({
-    queryKey: evalsKeys.sessions(harness),
-    queryFn: ({ signal }) =>
-      apiData<{ sessions: EvalSession[] }>(
-        `/api/evals/harnesses/${encodeURIComponent(harness)}/sessions`,
-        { signal, schema: sessionsSchema },
-      ),
-    select: (d) => d.sessions,
+    queryKey: evalsKeys.list,
+    queryFn: ({ signal }) => apiData('/api/evals', { signal, schema: evalListSchema }),
+    select: (d) => d.evals,
+    refetchInterval: (q) =>
+      q.state.data?.evals.some((e) => e.status === 'building') ? 1_000 : false,
   })
 }
 
-/**
- * The pre-defined SWE benchmarks, read only when the harness has no sessions to build from. A server without the route
- * offers none.
- */
-export function useEvalBenchmarks(enabled: boolean) {
+/** Everyone else's evals as results only, for admins (`enabled` = the context's `can_view_team`). */
+export function useTeamEvals(enabled: boolean) {
   return useQuery({
-    queryKey: evalsKeys.benchmarks,
-    queryFn: async ({ signal }) => {
-      try {
-        return await apiData<{ benchmarks: EvalBenchmark[] }>('/api/evals/benchmarks', {
-          signal,
-          schema: benchmarksSchema,
-        })
-      } catch (e) {
-        if (isEndpointAbsent(e)) return { benchmarks: [] }
-        throw e
-      }
-    },
-    select: (d) => d.benchmarks,
+    queryKey: evalsKeys.team,
+    queryFn: ({ signal }) => apiData('/api/evals/team', { signal, schema: teamListSchema }),
+    select: (d) => d.evals,
     enabled,
   })
 }
 
-const datasetBusy = (d: EvalDataset | undefined) =>
-  d?.status === 'harvesting' || d?.status === 'preparing'
-
-/** A dataset, read again while it is being built. */
-export function useEvalDataset(id: string | undefined) {
+export function useEvalSessions(include: readonly string[]) {
+  const key = include.join(',')
   return useQuery({
-    queryKey: evalsKeys.dataset(id ?? ''),
-    enabled: !!id,
+    queryKey: evalsKeys.sessions(key),
     queryFn: ({ signal }) =>
-      apiData<EvalDataset>(`/api/evals/datasets/${encodeURIComponent(id ?? '')}`, {
+      apiData(`/api/evals/sessions${key ? `?include=${enc(key)}` : ''}`, {
         signal,
-        schema: datasetSchema,
+        schema: sessionsSchema,
       }),
-    refetchInterval: (q) => (datasetBusy(q.state.data) ? EVALS_POLL_MS : false),
   })
 }
 
-/** A dataset from the ticked sessions, or from the picked benchmarks (one of the two lists, never both). */
-export interface DatasetSource {
-  harness: string
-  session_ids?: string[]
-  benchmark_ids?: string[]
+/** "Can it become a task?" for Observe › Sessions rows. */
+export function useEligibility(ids: readonly string[]) {
+  const key = [...ids].sort().join(',')
+  return useQuery({
+    queryKey: evalsKeys.eligibility(key),
+    queryFn: ({ signal }) =>
+      apiData(`/api/evals/eligibility?ids=${enc(key)}`, { signal, schema: eligibilitySchema }),
+    select: (d) => d.labels,
+    enabled: ids.length > 0,
+    placeholderData: keepPreviousData,
+  })
 }
 
-export function useGenerateDataset() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (v: DatasetSource) =>
-      apiData<EvalDataset>('/api/evals/datasets', { ...post(v), schema: datasetSchema }),
-    onSuccess: (d) => qc.setQueryData(evalsKeys.dataset(d.id), d),
+export function useScope(teams: readonly string[], repos: readonly string[], days: string) {
+  const q = `teams=${enc(teams.join(','))}&repos=${enc(repos.join(','))}&days=${days}`
+  return useQuery({
+    queryKey: evalsKeys.scope(q),
+    queryFn: ({ signal }) => apiData(`/api/evals/scope?${q}`, { signal, schema: scopeSchema }),
+    placeholderData: keepPreviousData,
   })
 }
 
 /**
- * A person's verdict on a task the gate kept but no reviewer model judged (the dataset had none): approving verifies
- * it, so it can run; rejecting takes it out. The server answers with the task; the dataset is read again.
+ * One eval. Polls each second while it builds, so the stages move and the page learns when tasks are ready, and every
+ * few seconds while its latest run is still going.
  */
-export function useReviewTask(datasetId: string) {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: ({ taskId, approve }: { taskId: string; approve: boolean }) =>
-      apiData<unknown>(`/api/evals/tasks/${encodeURIComponent(taskId)}/review`, {
-        ...post({
-          clarity: 0,
-          test_validity: 0,
-          other_problems: approve ? [] : ['rejected by a person'],
-          effort: '15 min - 1 hour',
-        }),
-      }),
-    onSettled: () => qc.invalidateQueries({ queryKey: evalsKeys.dataset(datasetId) }),
-  })
-}
-
-const runBusy = (r: EvalRun | undefined) =>
-  r?.status === 'queued' || r?.status === 'running' || r?.status === 'finalizing'
-
-/** A run, read again until it ends. */
-export function useEvalRun(id: string | undefined) {
+export function useEval(id: string) {
   return useQuery({
-    queryKey: evalsKeys.run(id ?? ''),
-    enabled: !!id,
-    queryFn: ({ signal }) =>
-      apiData<EvalRun>(`/api/evals/runs/${encodeURIComponent(id ?? '')}`, {
-        signal,
-        schema: runSchema,
-      }),
-    refetchInterval: (q) => (runBusy(q.state.data) ? EVALS_POLL_MS : false),
+    queryKey: evalsKeys.detail(id),
+    queryFn: ({ signal }) => apiData(`/api/evals/${enc(id)}`, { signal, schema: evalDetailSchema }),
+    refetchInterval: (q) =>
+      q.state.data?.status === 'building'
+        ? 1_000
+        : q.state.data?.runs[0]?.status === 'running'
+          ? 3_000
+          : false,
   })
 }
 
-export function useRunEvals() {
+export function useTaskDetail(id: string, task: string | null, run: string) {
+  return useQuery({
+    queryKey: evalsKeys.task(id, task ?? '', run),
+    queryFn: ({ signal }) =>
+      apiData(`/api/evals/${enc(id)}/tasks/${enc(task ?? '')}?run=${enc(run)}`, {
+        signal,
+        schema: taskDetailSchema,
+      }),
+    enabled: !!task,
+  })
+}
+
+/** The models to test on `evalId`, its sessions' model as the baseline (off for someone else's eval). */
+export function useModels(evalId: string, enabled = true) {
+  return useQuery({
+    queryKey: evalsKeys.models(evalId),
+    queryFn: ({ signal }) =>
+      apiData(`/api/evals/models?eval=${enc(evalId)}`, { signal, schema: modelsSchema }),
+    enabled,
+  })
+}
+
+export function useRouting() {
+  return useQuery({
+    queryKey: evalsKeys.routing,
+    queryFn: ({ signal }) => apiData('/api/evals/routing', { signal, schema: routingSchema }),
+  })
+}
+
+/** Monitor's entry card: this month's Claude Code spend. */
+export function useMonitorHint() {
+  return useQuery({
+    queryKey: evalsKeys.hint,
+    queryFn: ({ signal }) =>
+      apiData('/api/evals/monitor-hint', { signal, schema: monitorHintSchema }),
+    retry: false,
+  })
+}
+
+export function useEvalSettings() {
+  return useQuery({
+    queryKey: evalsKeys.settings,
+    queryFn: ({ signal }) => apiData('/api/evals/settings', { signal, schema: settingsSchema }),
+  })
+}
+
+/** Start building: picked sessions, or a sample of a scope (admins and leads). */
+export interface NewEval {
+  name?: string
+  email_me?: boolean
+  session_ids?: string[]
+  sample?: { size: number; teams: string[]; repos: string[] }
+}
+
+export function useCreateEval() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({
-      datasetId,
-      ...body
-    }: {
-      datasetId: string
-      task_ids: string[]
-      model_ids: string[]
-    }) =>
-      apiData<EvalRun>(`/api/evals/datasets/${encodeURIComponent(datasetId)}/runs`, {
-        ...post(body),
-        schema: runSchema,
-      }),
-    onSuccess: (r) => {
-      qc.setQueryData(evalsKeys.run(r.id), r)
-      void qc.invalidateQueries({ queryKey: evalsKeys.runs })
+    mutationFn: (v: NewEval) => apiData<{ id: string }>('/api/evals', json('POST', v)),
+    onSuccess: () => qc.invalidateQueries({ queryKey: evalsKeys.list }),
+  })
+}
+
+/** Writes that answer with the eval: rename, email me, run, retry. They update its cache in place. */
+function useEvalWrite<V>(id: string, request: (v: V) => [string, RequestInit]) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (v: V) => {
+      const [path, init] = request(v)
+      return apiData<EvalDetail>(path, { ...init, schema: evalDetailSchema })
+    },
+    onSuccess: (d) => {
+      qc.setQueryData(evalsKeys.detail(id), d)
+      void qc.invalidateQueries({ queryKey: evalsKeys.list })
     },
   })
 }
 
-/** The viewer's saved runs, newest first. */
-export function useEvalRuns() {
-  return useQuery({
-    queryKey: evalsKeys.runs,
-    queryFn: ({ signal }) =>
-      apiData<EvalRunSummary[]>('/api/evals/runs', { signal, schema: runsSchema }),
+export const useUpdateEval = (id: string) =>
+  useEvalWrite(id, (v: { name?: string; email_me?: boolean }) => [
+    `/api/evals/${enc(id)}`,
+    json('PATCH', v),
+  ])
+
+export const useRetryTask = (id: string) =>
+  useEvalWrite(id, (task: string) => [
+    `/api/evals/${enc(id)}/tasks/${enc(task)}/retry`,
+    { method: 'POST' },
+  ])
+
+export const useRunEval = (id: string) =>
+  useEvalWrite(id, (v: { task_ids: string[]; models: string[]; attempts: number }) => [
+    `/api/evals/${enc(id)}/runs`,
+    json('POST', v),
+  ])
+
+export function useSaveSettings() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (v: Partial<EvalSettings>) =>
+      apiData('/api/evals/settings', { ...json('PUT', v), schema: settingsSchema }),
+    onSuccess: (d) => qc.setQueryData(evalsKeys.settings, d),
+  })
+}
+
+export function usePauseSchedule() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiData(`/api/evals/schedules/${enc(id)}/pause`, { method: 'POST', schema: scheduleSchema }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: evalsKeys.context }),
   })
 }

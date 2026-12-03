@@ -23,6 +23,30 @@ impl FileDiff {
             .or(self.old_path.as_deref())
             .unwrap_or_default()
     }
+
+    /// The lines of its hunks, without the headers: `(' ' | '+' | '-', text)`.
+    pub fn hunk_lines(&self) -> Vec<(char, &str)> {
+        let mut in_hunk = false;
+        let mut lines = Vec::new();
+        for line in self.text.lines().skip(1) {
+            if line.starts_with("@@") {
+                in_hunk = true;
+                continue;
+            }
+            if !in_hunk {
+                continue;
+            }
+            let mut chars = line.chars();
+            match chars.next() {
+                Some(op @ (' ' | '+' | '-')) => lines.push((op, chars.as_str())),
+                // An empty context line, as some tools write it.
+                None => lines.push((' ', "")),
+                // `\ No newline at end of file`
+                Some(_) => {}
+            }
+        }
+        lines
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -230,6 +254,20 @@ new file mode 100644
         assert_eq!(files[1].old_path, None);
         assert_eq!(files[1].path(), "tests/it.rs");
         assert_eq!(join(&files), DIFF);
+    }
+
+    #[test]
+    fn hunk_lines_drop_the_headers() {
+        let files = parse_unified(DIFF).expect("valid diff");
+        assert_eq!(
+            files[0].hunk_lines(),
+            vec![
+                (' ', "fn a() {}"),
+                ('+', "fn b() {}"),
+                ('+', "#[cfg(test)]")
+            ]
+        );
+        assert_eq!(files[1].hunk_lines(), vec![('+', "#[test] fn t() {}")]);
     }
 
     #[test]

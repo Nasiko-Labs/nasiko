@@ -138,13 +138,16 @@ pub struct OwnedFile {
     pub in_tests: bool,
 }
 
-/// The Cargo test scope of a task: the packages its fix and tests change ([`cargo_scope`]), or,
-/// when they are one package and every test file is one of its integration tests
-/// (`tests/<name>.rs` or `tests/<name>/main.rs`), just those test targets. A package's
-/// integration tests are each a binary linking the whole package, so building all of them for a
-/// task that changes one can outgrow the image builder; SWE-bench runs only the tests a task
-/// names, too. `None` when no package owns any of the files: the task's tests would then be the
-/// whole workspace's, which proves nothing about the task and can outgrow any builder.
+/// The Cargo test scope of a task: when its tests are integration tests (`tests/<name>.rs` or
+/// `tests/<name>/main.rs`), just those test targets in the packages that own them, whatever
+/// packages the fix changes (they build as those tests' dependencies); else the packages its fix
+/// and tests change ([`cargo_scope`]). A package's integration tests are each a binary linking
+/// the whole package, so building all of them, or every touched package's, for a task that
+/// changes one can outgrow the image builder; SWE-bench runs only the tests a task names, too.
+/// A shared helper under `tests/` (`tests/common/mod.rs`) widens nothing; a test changed in a
+/// package's sources (an inline test module) keeps the package scope, so its unit tests run.
+/// `None` when no package owns any of the files: the task's tests would then be the whole
+/// workspace's, which proves nothing about the task and can outgrow any builder.
 pub fn task_test_scope(files: &[OwnedFile]) -> Option<Vec<String>> {
     let mut packages: Vec<String> = files.iter().map(|f| f.package.clone()).collect();
     packages.sort();
@@ -152,37 +155,47 @@ pub fn task_test_scope(files: &[OwnedFile]) -> Option<Vec<String>> {
     if packages.is_empty() {
         return None;
     }
-    if let [package] = packages.as_slice() {
-        let targets: Option<Vec<String>> = files
-            .iter()
-            .filter(|f| f.in_tests)
-            .map(integration_test_target)
-            .collect();
-        if let Some(mut targets) = targets.filter(|t| !t.is_empty()) {
-            targets.sort();
-            targets.dedup();
-            let mut scope = vec![format!("-p {package}")];
-            scope.extend(targets.iter().map(|t| format!("--test {t}")));
-            return Some(scope);
-        }
+    let tests: Vec<&OwnedFile> = files.iter().filter(|f| f.in_tests).collect();
+    let all_under_tests = tests
+        .iter()
+        .all(|f| package_relative(f).is_some_and(|r| r.starts_with("tests/")));
+    let mut targets: Vec<(String, String)> = tests
+        .iter()
+        .filter_map(|f| integration_test_target(f).map(|t| (f.package.clone(), t)))
+        .collect();
+    if all_under_tests && !targets.is_empty() {
+        targets.sort();
+        targets.dedup();
+        let mut owners: Vec<String> = targets.iter().map(|(p, _)| p.clone()).collect();
+        owners.dedup();
+        let mut scope = cargo_scope(&owners);
+        let mut names: Vec<String> = targets.into_iter().map(|(_, t)| t).collect();
+        names.sort();
+        names.dedup();
+        scope.extend(names.iter().map(|t| format!("--test {t}")));
+        return Some(scope);
     }
     Some(cargo_scope(&packages))
+}
+
+/// `file`'s path from its package's folder, when it is under it.
+fn package_relative(file: &OwnedFile) -> Option<&str> {
+    let dir = file
+        .manifest
+        .strip_suffix("Cargo.toml")?
+        .trim_end_matches('/');
+    if dir.is_empty() {
+        Some(file.path.as_str())
+    } else {
+        file.path.strip_prefix(dir)?.strip_prefix('/')
+    }
 }
 
 /// The integration test target `file` is, when it is one: `tests/<name>.rs` or
 /// `tests/<name>/main.rs` under its package's folder. A shared helper (`tests/common/mod.rs`)
 /// or an inline test module is none.
 fn integration_test_target(file: &OwnedFile) -> Option<String> {
-    let dir = file
-        .manifest
-        .strip_suffix("Cargo.toml")?
-        .trim_end_matches('/');
-    let rel = if dir.is_empty() {
-        file.path.as_str()
-    } else {
-        file.path.strip_prefix(dir)?.strip_prefix('/')?
-    };
-    let rest = rel.strip_prefix("tests/")?;
+    let rest = package_relative(file)?.strip_prefix("tests/")?;
     let name = match rest.split('/').collect::<Vec<_>>().as_slice() {
         [file] => file.strip_suffix(".rs")?,
         [name, "main.rs"] => name,
@@ -211,17 +224,25 @@ pub fn manifests_above(path: &str) -> Vec<String> {
 pub const EXIT_MODEL_PATCH: i32 = 10;
 pub const EXIT_TEST_PATCH: i32 = 11;
 pub const EXIT_BUILD: i32 = 12;
+/// The build named a test target the code does not have: the old code, run without the task's
+/// tests, when those tests are new files. Nothing was tested, which is not a build failure.
+pub const EXIT_NO_TESTS: i32 = 13;
 
 /// The grading script run in a fresh container. It applies `/eval/model.patch` (when present),
 /// then `/eval/test.patch`, compiles, and runs the tests. SWE-bench keeps the same script per
-/// row as `eval_script`.
+/// row as `eval_script`. The tests write to one stream: cargo names each test binary on stderr
+/// and the tests report on stdout, and the log reader names a result after the binary last
+/// named, which two streams merged out of order get wrong.
 pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
     format!(
         "#!/bin/bash\nset -uo pipefail\ncd /testbed\n\
          if [ -s /eval/model.patch ]; then git apply --whitespace=nowarn /eval/model.patch || exit {EXIT_MODEL_PATCH}; fi\n\
          if [ -s /eval/test.patch ]; then git apply --whitespace=nowarn /eval/test.patch || exit {EXIT_TEST_PATCH}; fi\n\
-         {build} || exit {EXIT_BUILD}\n\
-         {test}\n",
+         {build} 2>&1 | tee /tmp/build.log\n\
+         if [ \"${{PIPESTATUS[0]}}\" -ne 0 ]; then\n  \
+         grep -q 'no test target named' /tmp/build.log && exit {EXIT_NO_TESTS}\n  \
+         exit {EXIT_BUILD}\nfi\n\
+         {test} 2>&1\n",
         build = with_scope(&spec.build_cmd, scope),
         test = with_scope(&spec.test_cmd, scope),
     )
@@ -265,7 +286,52 @@ mod tests {
     }
 
     #[test]
-    fn inline_tests_shared_helpers_and_several_packages_keep_the_package_scope() {
+    fn a_fix_across_packages_builds_only_the_named_tests_not_every_touched_package() {
+        let server = "oss/server/Cargo.toml";
+        let worker = "oss/worker/Cargo.toml";
+        let files = [
+            owned(
+                "oss/config/src/lib.rs",
+                "nasiko-config",
+                "oss/config/Cargo.toml",
+                false,
+            ),
+            owned("oss/server/src/state.rs", "nasiko-server", server, false),
+            owned(
+                "oss/server/tests/common/mod.rs",
+                "nasiko-server",
+                server,
+                true,
+            ),
+            owned(
+                "oss/worker/tests/common/mod.rs",
+                "nasiko-worker",
+                worker,
+                true,
+            ),
+            owned("oss/server/tests/window.rs", "nasiko-server", server, true),
+        ];
+        assert_eq!(
+            task_test_scope(&files).unwrap(),
+            ["-p nasiko-server", "--test window"]
+        );
+        let two = [
+            owned("oss/server/tests/a.rs", "nasiko-server", server, true),
+            owned("oss/worker/tests/b.rs", "nasiko-worker", worker, true),
+        ];
+        assert_eq!(
+            task_test_scope(&two).unwrap(),
+            [
+                "-p nasiko-server",
+                "-p nasiko-worker",
+                "--test a",
+                "--test b"
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_tests_and_shared_helpers_alone_keep_the_package_scope() {
         let server = "oss/server/Cargo.toml";
         let inline = [owned("oss/server/src/a.rs", "nasiko-server", server, true)];
         assert_eq!(task_test_scope(&inline).unwrap(), ["-p nasiko-server"]);
@@ -276,12 +342,12 @@ mod tests {
             true,
         )];
         assert_eq!(task_test_scope(&helper).unwrap(), ["-p nasiko-server"]);
-        let two = [
+        let mixed = [
             owned("oss/server/tests/a.rs", "nasiko-server", server, true),
-            owned("oss/cli/src/b.rs", "nasiko", "oss/cli/Cargo.toml", false),
+            owned("oss/cli/src/b.rs", "nasiko", "oss/cli/Cargo.toml", true),
         ];
         assert_eq!(
-            task_test_scope(&two).unwrap(),
+            task_test_scope(&mixed).unwrap(),
             ["-p nasiko", "-p nasiko-server"]
         );
         let root = [owned("tests/smoke.rs", "app", "Cargo.toml", true)];
@@ -341,7 +407,13 @@ mod tests {
         let build = script.find("--no-run").expect("builds");
         let test = script.find("--no-fail-fast").expect("tests");
         assert!(apply < build && build < test);
-        assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast"));
+        // One stream, so each result follows the line naming its test binary.
+        assert!(script.contains("cargo test -p nasiko-compress --no-fail-fast 2>&1\n"));
+        // The old code without the task's tests has no target a new test file names.
+        assert!(script.contains(&format!(
+            "'no test target named' /tmp/build.log && exit {EXIT_NO_TESTS}"
+        )));
+        assert!(script.contains(&format!("exit {EXIT_BUILD}")));
         assert_eq!(cargo_scope(&[]), vec!["--workspace"]);
     }
 }

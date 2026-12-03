@@ -4,7 +4,7 @@
 //! Nasiko router; the router serves whatever model is pinned on the eval identity, so the model
 //! opencode names is just `router` (the same pattern `nasiko connect opencode` uses).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cost::TokenUsage;
@@ -128,6 +128,116 @@ pub fn parse_export(text: &str) -> Result<AgentRecord, serde_json::Error> {
     Ok(record)
 }
 
+/// One line of what the agent did, for a person reading the attempt: a tool call (depth 0) or
+/// the text it wrote when it called no tool, and under it (depth 1) a tool's error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub depth: u8,
+    pub text: String,
+    /// Wall time of the tool call, when the export records it.
+    pub secs: Option<f64>,
+    /// Tokens (input, output and cache) of the model step that made the call; on the step's
+    /// first line only.
+    pub tokens: Option<u64>,
+    /// A failed tool call's error line.
+    pub warn: bool,
+}
+
+/// Longest line kept from a tool title, a command or the agent's text.
+const STEP_TEXT_CHARS: usize = 160;
+
+/// The agent's steps from `opencode export <session>`: per model step, one line per tool call
+/// (its title, else the tool and its main argument), else its text; a failed call adds its
+/// error under it.
+pub fn steps(text: &str) -> Result<Vec<Step>, serde_json::Error> {
+    let export: Export = serde_json::from_str(text)?;
+    let mut steps = Vec::new();
+    for message in &export.messages {
+        if message.info.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let mut lines: Vec<Step> = Vec::new();
+        let mut said = String::new();
+        for part in &message.parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("tool") => lines.extend(tool_lines(part)),
+                Some("text") if said.is_empty() => {
+                    said = first_line(part["text"].as_str().unwrap_or_default());
+                }
+                Some("step-finish") => {
+                    if lines.is_empty() && !said.is_empty() {
+                        lines.push(line(0, std::mem::take(&mut said), None));
+                    }
+                    let tokens = step_tokens(part);
+                    if let Some(first) = lines.iter_mut().find(|l| l.depth == 0) {
+                        first.tokens = Some(
+                            tokens.input + tokens.output + tokens.cache_read + tokens.cache_write,
+                        );
+                    }
+                    steps.append(&mut lines);
+                    said.clear();
+                }
+                _ => {}
+            }
+        }
+        // A message cut off before its step finished still shows what it did.
+        steps.append(&mut lines);
+    }
+    Ok(steps)
+}
+
+fn tool_lines(part: &Value) -> Vec<Step> {
+    let state = &part["state"];
+    let tool = part["tool"].as_str().unwrap_or("tool");
+    let title = state["title"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .map(first_line)
+        .unwrap_or_else(|| {
+            let input = &state["input"];
+            let arg = ["command", "filePath", "pattern", "path", "url"]
+                .iter()
+                .find_map(|k| input[*k].as_str());
+            first_line(&match arg {
+                Some(arg) => format!("{tool} {arg}"),
+                None => tool.to_string(),
+            })
+        });
+    let time = &state["time"];
+    let secs = match (time["start"].as_f64(), time["end"].as_f64()) {
+        (Some(start), Some(end)) if end >= start => Some((end - start) / 1000.0),
+        _ => None,
+    };
+    let mut lines = vec![line(0, title, secs)];
+    if state["status"].as_str() == Some("error") {
+        let error = first_line(state["error"].as_str().unwrap_or("failed"));
+        lines.push(Step {
+            warn: true,
+            ..line(1, error, None)
+        });
+    }
+    lines
+}
+
+fn line(depth: u8, text: String, secs: Option<f64>) -> Step {
+    Step {
+        depth,
+        text,
+        secs,
+        tokens: None,
+        warn: false,
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+    let line = line.unwrap_or_default();
+    match line.char_indices().nth(STEP_TEXT_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
+    }
+}
+
 fn step_tokens(part: &Value) -> TokenUsage {
     let t = &part["tokens"];
     let n = |v: &Value| v.as_f64().unwrap_or(0.0) as u64;
@@ -199,6 +309,40 @@ mod tests {
         assert_eq!(r.usage.input, 120);
         assert_eq!(r.usage.cache_read, 200);
         assert!(!r.hit_step_limit);
+    }
+
+    #[test]
+    fn steps_list_tool_calls_with_their_time_tokens_and_errors() {
+        let export = r#"{"info":{},"messages":[
+          {"info":{"role":"user"},"parts":[{"type":"text","text":"fix it"}]},
+          {"info":{"role":"assistant"},"parts":[
+            {"type":"step-start"},
+            {"type":"text","text":"Let me look.\nMore."},
+            {"type":"tool","tool":"read","state":{"status":"completed","title":"src/lib.rs",
+              "input":{"filePath":"/testbed/src/lib.rs"},"time":{"start":1000,"end":3500}}},
+            {"type":"tool","tool":"bash","state":{"status":"error","input":{"command":"cargo test"},
+              "error":"exit 101\nmore","time":{"start":4000,"end":64000}}},
+            {"type":"step-finish","reason":"tool-calls","tokens":{"input":100,"output":10,"reasoning":5,"cache":{"read":50,"write":0}}},
+            {"type":"step-start"},
+            {"type":"text","text":"Done: the fix is in."},
+            {"type":"step-finish","reason":"stop","tokens":{"input":20,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}
+          ]}]}"#;
+        let s = steps(export).expect("parses");
+        let texts: Vec<(u8, &str)> = s.iter().map(|l| (l.depth, l.text.as_str())).collect();
+        assert_eq!(
+            texts,
+            vec![
+                (0, "src/lib.rs"),
+                (0, "bash cargo test"),
+                (1, "exit 101"),
+                (0, "Done: the fix is in."),
+            ]
+        );
+        assert_eq!(s[0].secs, Some(2.5));
+        assert_eq!(s[0].tokens, Some(160));
+        assert_eq!(s[1].tokens, None);
+        assert!(s[2].warn);
+        assert_eq!(s[3].tokens, Some(24));
     }
 
     #[test]
