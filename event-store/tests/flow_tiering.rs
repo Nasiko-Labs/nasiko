@@ -209,3 +209,68 @@ async fn test_tier_flows_and_participants_lifecycle() {
     assert!(single_hot.is_some());
     assert_eq!(single_hot.unwrap().title.as_deref(), Some("Recent Flow"));
 }
+
+/// NAS-1917: a session (or flow) with nothing tiered never asks the cold store. A cold row is planted
+/// for the session to prove it: reading the cold store would return it.
+#[tokio::test]
+async fn flows_that_were_never_tiered_are_not_read_from_the_cold_store() {
+    let db = fresh_db().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = make_store(&db, &dir);
+    let user_id = create_user(&db).await;
+    let session_id = "sess-never-tiered";
+    let root_agent_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agents (id, owner_id, name) VALUES ($1, $2, 'root-agent')")
+        .bind(root_agent_id)
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO flows (flow_id, session_id, user_id, root_agent_id, title, status, created_at, completed_at)
+         VALUES ('flow-hot', $1, $2, $3, 'Hot Flow', 'completed', now(), now())",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(root_agent_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let hot: nasiko_event_store::flows::FlowRow = sqlx::query_as(&format!(
+        "SELECT {} FROM flows WHERE flow_id = 'flow-hot'",
+        nasiko_event_store::flows::COLUMNS
+    ))
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let mut planted = hot.clone();
+    planted.id = Uuid::new_v4();
+    planted.flow_id = "flow-planted".into();
+    let batch = nasiko_event_store::flows::to_record_batch(&[planted], Uuid::new_v4()).unwrap();
+    let uri = cold::dataset_uri(
+        dir.path().to_str().unwrap(),
+        nasiko_event_store::flows::TABLE,
+    );
+    cold::append(uri.as_str(), batch, &nasiko_event_store::flows::INDEXES)
+        .await
+        .unwrap();
+    let filter = format!("session_id = {}", cold::lit(session_id));
+    assert_eq!(
+        store.cold_flows(&filter).await.unwrap().len(),
+        1,
+        "the planted cold row is readable"
+    );
+
+    let flows = store.load_flows_for_session(session_id).await.unwrap();
+    assert_eq!(
+        flows.iter().map(|f| f.flow_id.as_str()).collect::<Vec<_>>(),
+        ["flow-hot"],
+        "no flow of the session is tiered, so the cold store is not read"
+    );
+    assert!(
+        store.load_flow("flow-planted").await.unwrap().is_none(),
+        "a flow with no tiered row is not looked up in the cold store"
+    );
+    assert!(store.load_flow("flow-hot").await.unwrap().is_some());
+}
