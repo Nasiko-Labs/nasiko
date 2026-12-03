@@ -2078,6 +2078,40 @@ async fn deleting_a_parked_session_releases_its_sandbox_revokes_its_token_and_re
     server.cleanup().await;
 }
 
+/// A session that asked for an approval deletes like any other; the approval stays, without
+/// its session (`0131_hitl_chat_session_set_null.sql`).
+#[tokio::test]
+#[serial]
+async fn deleting_a_session_with_an_approval_keeps_the_approval_without_the_session() {
+    let server = sessions_server().await;
+    let admin = init_admin(&server).await;
+    let sid = &parked_session(&server, &admin, "codex").await;
+    // What a coding turn's permission prompt writes (`NewHitlRequest::coding_agent`), answered.
+    let approval: Uuid = sqlx::query_scalar(
+        "INSERT INTO hitl_requests (kind, origin, agent_id, owner_user_id, context_id, \
+                                    chat_session_id, tool_name, question, status) \
+         SELECT 'tool_approval', 'coding_agent', agent_id, user_id, session_id, session_id, \
+                'edit', '{}'::jsonb, 'resolved' \
+           FROM chat_sessions WHERE session_id = $1 \
+         RETURNING id",
+    )
+    .bind(sid)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+
+    assert_eq!(delete_as_admin(&server, &admin, sid).await.status(), 204);
+
+    let session: Option<String> =
+        sqlx::query_scalar("SELECT chat_session_id FROM hitl_requests WHERE id = $1")
+            .bind(approval)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(session, None);
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn deleting_during_a_live_lease_is_busy_and_changes_nothing() {
