@@ -18,9 +18,9 @@ use crate::guard::CallGuard;
 use crate::policy::DelegationPolicy;
 use crate::registry::{AgentInfo, AgentRegistry, RegistrySource};
 use crate::tool::with_call_target;
-use tracing::Instrument as _;
 use crate::tool::{A2aTool, A2aToolError};
 use nasiko_types::agent_call::AgentCallHandle;
+use tracing::Instrument as _;
 
 /// The outcome of one `toolset.call()`, with a real pause recovered from `rig`'s type-erased
 /// `Result<String, ToolSetError>` instead of being indistinguishable from an ordinary failure.
@@ -131,16 +131,28 @@ mod agent_tool_gate_tests {
     #[test]
     fn cp_call_tool_shows_the_inner_tool_name() {
         let args = serde_json::json!({"name": "cp_deploy_agent", "arguments": {}});
-        assert_eq!(super::call_display_name("cp_call_tool", &args), "cp_deploy_agent");
+        assert_eq!(
+            super::call_display_name("cp_call_tool", &args),
+            "cp_deploy_agent"
+        );
         let none = serde_json::json!({});
-        assert_eq!(super::call_display_name("cp_call_tool", &none), "cp_call_tool");
+        assert_eq!(
+            super::call_display_name("cp_call_tool", &none),
+            "cp_call_tool"
+        );
         assert_eq!(super::call_display_name("call_agent_paper", &none), "paper");
     }
 
     #[test]
     fn display_name_folds_agents_but_keeps_tool_names() {
-        assert_eq!(super::display_name("call_agent_meeting_notes"), "meeting-notes");
-        assert_eq!(super::display_name("delegate_parallel"), "delegate_parallel");
+        assert_eq!(
+            super::display_name("call_agent_meeting_notes"),
+            "meeting-notes"
+        );
+        assert_eq!(
+            super::display_name("delegate_parallel"),
+            "delegate_parallel"
+        );
         assert_eq!(super::display_name("cp_deploy_agent"), "cp_deploy_agent");
     }
 
@@ -267,10 +279,13 @@ fn retry_limit_reason() -> String {
 /// Event/UI name for one call: like [`display_name`], but the `cp_call_tool` meta tool shows the
 /// tool it runs (`arguments.name`, e.g. `cp_deploy_agent`) so rows name the real action.
 pub(crate) fn call_display_name(name: &str, args: &serde_json::Value) -> String {
-    if name == "cp_call_tool" {
-        if let Some(inner) = args.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            return inner.to_string();
-        }
+    if name == "cp_call_tool"
+        && let Some(inner) = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        return inner.to_string();
     }
     display_name(name)
 }
@@ -522,7 +537,9 @@ fn native_turn_messages(text: &str, tool_calls: &[ToolCall], results: &[String])
     use rig::completion::message::{Text, ToolResult, ToolResultContent, UserContent};
     let mut assistant: Vec<AssistantContent> = Vec::new();
     if !text.trim().is_empty() {
-        assistant.push(AssistantContent::Text(Text { text: text.to_string() }));
+        assistant.push(AssistantContent::Text(Text {
+            text: text.to_string(),
+        }));
     }
     assistant.extend(tool_calls.iter().cloned().map(AssistantContent::ToolCall));
     let user: Vec<UserContent> = tool_calls
@@ -930,14 +947,13 @@ impl Orchestrator {
                     tracing::info!(turn = turn_idx + 1, tool = %name, "executing tool");
 
                     let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result =
-                        traced_tool_call(
-                            name,
-                            &tc.id,
-                            args_str.len(),
-                            with_call_target(target, toolset.call(name, args_str)),
-                        )
-                            .await;
+                    let result = traced_tool_call(
+                        name,
+                        &tc.id,
+                        args_str.len(),
+                        with_call_target(target, toolset.call(name, args_str)),
+                    )
+                    .await;
                     finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to trace or reason over — stop the whole run
@@ -1087,7 +1103,10 @@ impl Orchestrator {
         &mut self,
         user_query: &str,
         file_parts: Vec<nasiko_types::a2a::Part>,
-    ) -> (mpsc::Receiver<OrchestratorEvent>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        mpsc::Receiver<OrchestratorEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, rx) = mpsc::channel(64);
         let query = query_with_attachment_note(user_query, &file_parts);
 
@@ -1296,8 +1315,8 @@ async fn run_stream_inner(
             } else {
                 model.completion_request(Message::user(&user_prompt))
             })
-                .preamble(preamble.clone())
-                .tools(tool_defs.clone());
+            .preamble(preamble.clone())
+            .tools(tool_defs.clone());
 
             // Nothing the policy will accept from an undelegated turn is long,
             // and anything long is about to be discarded — so stop paying to
@@ -1448,14 +1467,13 @@ async fn run_stream_inner(
 
                     let started = std::time::Instant::now();
                     let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result =
-                        traced_tool_call(
-                            name,
-                            &tc.id,
-                            args_str.len(),
-                            with_call_target(target, toolset.call(name, args_str)),
-                        )
-                            .await;
+                    let result = traced_tool_call(
+                        name,
+                        &tc.id,
+                        args_str.len(),
+                        with_call_target(target, toolset.call(name, args_str)),
+                    )
+                    .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
                     finish_agent_call(call_handle, &result);
 
@@ -1574,8 +1592,8 @@ async fn run_stream_inner(
             } else {
                 model.completion_request(Message::user(&user_prompt))
             })
-                .preamble(preamble.clone())
-                .tools(tool_defs.clone());
+            .preamble(preamble.clone())
+            .tools(tool_defs.clone());
 
             // Nothing the policy will accept from an undelegated turn is long,
             // and anything long is about to be discarded — so stop paying to
@@ -1724,14 +1742,13 @@ async fn run_stream_inner(
 
                     let started = std::time::Instant::now();
                     let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result =
-                        traced_tool_call(
-                            name,
-                            &tc.id,
-                            args_str.len(),
-                            with_call_target(target, toolset.call(name, args_str)),
-                        )
-                            .await;
+                    let result = traced_tool_call(
+                        name,
+                        &tc.id,
+                        args_str.len(),
+                        with_call_target(target, toolset.call(name, args_str)),
+                    )
+                    .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
                     finish_agent_call(call_handle, &result);
 

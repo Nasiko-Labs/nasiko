@@ -623,9 +623,9 @@ impl AppState {
             agent_scaling,
             turn_artifacts,
             attachment_store,
-            cp_extra_tools: Arc::new(crate::cp_mcp::extra::SwappableCpExtraTools::new(
-                Arc::new(crate::cp_mcp::extra::NoExtraCpTools),
-            )),
+            cp_extra_tools: Arc::new(crate::cp_mcp::extra::SwappableCpExtraTools::new(Arc::new(
+                crate::cp_mcp::extra::NoExtraCpTools,
+            ))),
             cp_tool_admission: Arc::new(crate::cp_mcp::extra::SwappableCpToolAdmission::new(
                 Arc::new(crate::cp_mcp::extra::AdmitAllCpTools),
             )),

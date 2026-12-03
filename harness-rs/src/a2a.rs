@@ -148,7 +148,8 @@ async fn rpc(
         t.status = a::working(&mapper.task_id, &mapper.context_id).status;
         s.store.lock().unwrap().put_task(t, cancel.clone());
     }
-    let mut run = match crate::runner::run_prompt(&s.app.cfg, task_root, &prompt, traceparent).await {
+    let mut run = match crate::runner::run_prompt(&s.app.cfg, task_root, &prompt, traceparent).await
+    {
         Ok(run) => run,
         Err(e) => {
             if let Some(dir) = &isolated_root {
@@ -286,7 +287,12 @@ mod tests {
 
     #[test]
     fn roles_accept_both_spellings() {
-        for (inp, out) in [("user", "ROLE_USER"), ("ROLE_USER", "ROLE_USER"), ("agent", "ROLE_AGENT"), ("other", "other")] {
+        for (inp, out) in [
+            ("user", "ROLE_USER"),
+            ("ROLE_USER", "ROLE_USER"),
+            ("agent", "ROLE_AGENT"),
+            ("other", "other"),
+        ] {
             let v = normalize_roles(serde_json::json!({"message": {"role": inp}}));
             assert_eq!(v["message"]["role"], out);
         }

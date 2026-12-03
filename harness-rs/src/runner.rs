@@ -90,10 +90,10 @@ pub async fn run_prompt_with_gateway(
         .map(|tp| ("traceparent".to_string(), tp.clone()))
         .collect();
     // Read-only runs never get `ws_fetch` / `ws_save`: both write (local or shared workspace).
-    if !cfg.read_only {
-        if let Some(gw) = gateway {
-            boxed.extend(gateway_tools(ws, gw));
-        }
+    if !cfg.read_only
+        && let Some(gw) = gateway
+    {
+        boxed.extend(gateway_tools(ws, gw));
     }
     let tools: Vec<Arc<dyn ToolDyn>> = boxed.into_iter().map(Arc::from).collect();
     let oc = OrchestratorConfig {

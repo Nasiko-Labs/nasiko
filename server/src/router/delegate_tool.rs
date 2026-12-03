@@ -404,7 +404,11 @@ mod tests {
     #[test]
     fn sub_task_part_shape() {
         let id = Uuid::nil();
-        let v = sub_task_part(3, id, &finished(1, "weather", StepStatus::Success, 120, 10, 5, 7));
+        let v = sub_task_part(
+            3,
+            id,
+            &finished(1, "weather", StepStatus::Success, 120, 10, 5, 7),
+        );
         assert_eq!(
             v,
             serde_json::json!({
@@ -417,7 +421,11 @@ mod tests {
         assert_eq!(s["status"], "started");
         assert!(s["duration_ms"].is_null());
         assert_eq!(parent_id(0), "delegate_parallel:0");
-        let f = sub_task_part(0, id, &finished(0, "a", StepStatus::AwaitingHuman, 1, 0, 0, 0));
+        let f = sub_task_part(
+            0,
+            id,
+            &finished(0, "a", StepStatus::AwaitingHuman, 1, 0, 0, 0),
+        );
         assert_eq!(f["status"], "awaiting_human");
     }
 

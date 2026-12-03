@@ -795,7 +795,11 @@ pub(crate) async fn orchestrator_stream(
         native_history: true,
         max_turns: 10,
         // Newer Anthropic models on Bedrock refuse `temperature` (HTTP 400): omit it there.
-        temperature: if custom_provider.is_some() { None } else { Some(0.2) },
+        temperature: if custom_provider.is_some() {
+            None
+        } else {
+            Some(0.2)
+        },
         policy: policy.clone(),
         preamble,
         outbound_prefix: org_context,

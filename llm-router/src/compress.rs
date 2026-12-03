@@ -878,12 +878,12 @@ mod tests {
         let stats = apply(&mut r, &on(), None);
 
         assert_eq!(stats.messages_touched, 1);
-        for i in 0..3 {
+        for (i, m) in r.messages.iter().take(3).enumerate() {
             assert_eq!(
-                r.messages[i].content.as_ref().unwrap().as_str().unwrap(),
+                m.content.as_ref().unwrap().as_str().unwrap(),
                 log,
                 "message {i} ({}) was compressed",
-                r.messages[i].role
+                m.role
             );
         }
         let tool = r.messages[3].content.as_ref().unwrap().as_str().unwrap();

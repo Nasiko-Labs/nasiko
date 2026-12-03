@@ -25,7 +25,12 @@ pub trait CpExtraTools: Send + Sync {
 #[async_trait]
 pub trait CpToolAdmission: Send + Sync {
     /// `workflow_id` is the workflow the tool targets, when it targets an existing one.
-    async fn admit(&self, user_id: Uuid, tool: &str, workflow_id: Option<Uuid>) -> Result<(), String>;
+    async fn admit(
+        &self,
+        user_id: Uuid,
+        tool: &str,
+        workflow_id: Option<Uuid>,
+    ) -> Result<(), String>;
 }
 
 pub struct AdmitAllCpTools;
@@ -49,7 +54,10 @@ impl SwappableCpToolAdmission {
     }
 
     pub fn get(&self) -> Arc<dyn CpToolAdmission> {
-        self.0.read().expect("cp tool admission lock poisoned").clone()
+        self.0
+            .read()
+            .expect("cp tool admission lock poisoned")
+            .clone()
     }
 }
 
@@ -104,7 +112,19 @@ mod tests {
         assert!(earlier.get().definitions().is_empty());
         cell.install(Arc::new(One));
         assert_eq!(earlier.get().definitions().len(), 1);
-        assert!(earlier.get().call(Uuid::nil(), "cp_ws_list", json!({})).await.is_some());
-        assert!(earlier.get().call(Uuid::nil(), "other", json!({})).await.is_none());
+        assert!(
+            earlier
+                .get()
+                .call(Uuid::nil(), "cp_ws_list", json!({}))
+                .await
+                .is_some()
+        );
+        assert!(
+            earlier
+                .get()
+                .call(Uuid::nil(), "other", json!({}))
+                .await
+                .is_none()
+        );
     }
 }

@@ -933,7 +933,12 @@ pub(crate) async fn import_registry_reference(
     claims: Claims,
     reference: String,
 ) -> Response {
-    detached(registry_import(state, claims, RegistryImportRequest { reference })).await
+    detached(registry_import(
+        state,
+        claims,
+        RegistryImportRequest { reference },
+    ))
+    .await
 }
 
 async fn registry_import(state: AppState, claims: Claims, req: RegistryImportRequest) -> Response {

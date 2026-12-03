@@ -6,14 +6,14 @@ mod text;
 mod tools;
 mod workspace;
 
+pub use gateway::{
+    Gateway, WsFetchArgs, WsFetchItem, WsFetchTool, WsSaveArgs, WsSaveItem, WsSaveTool,
+    gateway_tools, parse_result, resolve_fetch_items, resolve_save_items, rpc_request,
+};
 pub use text::{OUTPUT_CAP, apply_edit, glob_to_regex, number_lines, truncate_output};
 pub use tools::{
     BashArgs, BashTool, EditFileArgs, EditFileTool, GlobArgs, GlobTool, GrepArgs, GrepTool,
     ReadFileArgs, ReadFileTool, WriteFileArgs, WriteFileTool, walk_files,
-};
-pub use gateway::{
-    Gateway, WsFetchArgs, WsFetchItem, WsFetchTool, WsSaveArgs, WsSaveItem, WsSaveTool,
-    gateway_tools, parse_result, resolve_fetch_items, resolve_save_items, rpc_request,
 };
 pub use workspace::{Workspace, resolve_lexical};
 

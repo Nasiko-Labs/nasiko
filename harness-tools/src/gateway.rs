@@ -22,14 +22,27 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    pub fn new(url: impl Into<String>, token: impl Into<String>, traceparent: Option<String>) -> Self {
-        Self { url: url.into(), token: token.into(), traceparent, http: reqwest::Client::new() }
+    pub fn new(
+        url: impl Into<String>,
+        token: impl Into<String>,
+        traceparent: Option<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            token: token.into(),
+            traceparent,
+            http: reqwest::Client::new(),
+        }
     }
 
     /// From `MCP_GATEWAY_URL` / `MCP_GATEWAY_TOKEN`; `None` when either is unset or empty.
     pub fn from_env(traceparent: Option<String>) -> Option<Self> {
-        let url = std::env::var("MCP_GATEWAY_URL").ok().filter(|s| !s.trim().is_empty())?;
-        let token = std::env::var("MCP_GATEWAY_TOKEN").ok().filter(|s| !s.trim().is_empty())?;
+        let url = std::env::var("MCP_GATEWAY_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())?;
+        let token = std::env::var("MCP_GATEWAY_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())?;
         Some(Self::new(url, token, traceparent))
     }
 
@@ -42,7 +55,10 @@ impl Gateway {
         if let Some(tp) = &self.traceparent {
             req = req.header("traceparent", tp);
         }
-        let resp = req.send().await.map_err(|e| ToolError::Gateway(e.to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ToolError::Gateway(e.to_string()))?;
         let status = resp.status();
         resp.json()
             .await
@@ -77,7 +93,9 @@ impl Gateway {
             FetchedContent::Bytes(bytes) => Ok(bytes),
             FetchedContent::DownloadUrl(url) => self.download(&url).await,
             FetchedContent::NeedsDownloadUrl => {
-                let url_body = self.call_raw("get_download_url", json!({"path": remote})).await?;
+                let url_body = self
+                    .call_raw("get_download_url", json!({"path": remote}))
+                    .await?;
                 let url = parse_download_url(&url_body)?;
                 self.download(&url).await
             }
@@ -103,15 +121,26 @@ pub fn build_save_args(remote: &str, bytes: &[u8]) -> Value {
 
 fn check_rpc_error(body: &Value) -> Result<&Value, ToolError> {
     if let Some(err) = body.get("error") {
-        let msg = err.get("message").and_then(Value::as_str).unwrap_or("gateway error");
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway error");
         return Err(ToolError::Gateway(msg.to_string()));
     }
     let result = body
         .get("result")
         .ok_or_else(|| ToolError::Gateway("response has no result".into()))?;
-    if result.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+    if result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         let text = joined_text(result);
-        return Err(ToolError::Gateway(if text.is_empty() { "tool error".into() } else { text }));
+        return Err(ToolError::Gateway(if text.is_empty() {
+            "tool error".into()
+        } else {
+            text
+        }));
     }
     Ok(result)
 }
@@ -140,19 +169,23 @@ pub fn parse_fetch_result(body: &Value) -> Result<FetchedContent, ToolError> {
         if let Some(url) = structured.get("url").and_then(Value::as_str) {
             return Ok(FetchedContent::DownloadUrl(url.to_string()));
         }
-        if structured.get("reference").and_then(Value::as_str).is_some() {
+        if structured
+            .get("reference")
+            .and_then(Value::as_str)
+            .is_some()
+        {
             return Ok(FetchedContent::NeedsDownloadUrl);
         }
     }
     if let Some(blocks) = result.get("content").and_then(Value::as_array) {
         for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("image") {
-                if let Some(data) = block.get("data").and_then(Value::as_str) {
-                    let bytes = B64
-                        .decode(data)
-                        .map_err(|e| ToolError::Gateway(format!("invalid base64 image: {e}")))?;
-                    return Ok(FetchedContent::Bytes(bytes));
-                }
+            if block.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(data) = block.get("data").and_then(Value::as_str)
+            {
+                let bytes = B64
+                    .decode(data)
+                    .map_err(|e| ToolError::Gateway(format!("invalid base64 image: {e}")))?;
+                return Ok(FetchedContent::Bytes(bytes));
             }
         }
     }
@@ -179,7 +212,10 @@ pub fn rpc_request(tool: &str, args: Value) -> Value {
 /// Prefers `structuredContent.content` (raw file text) over the joined text blocks.
 pub fn parse_result(body: &Value) -> Result<String, ToolError> {
     if let Some(err) = body.get("error") {
-        let msg = err.get("message").and_then(Value::as_str).unwrap_or("gateway error");
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway error");
         return Err(ToolError::Gateway(msg.to_string()));
     }
     let result = body
@@ -196,8 +232,16 @@ pub fn parse_result(body: &Value) -> Result<String, ToolError> {
                 .join("\n")
         })
         .unwrap_or_default();
-    if result.get("isError").and_then(Value::as_bool).unwrap_or(false) {
-        return Err(ToolError::Gateway(if text.is_empty() { "tool error".into() } else { text }));
+    if result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(ToolError::Gateway(if text.is_empty() {
+            "tool error".into()
+        } else {
+            text
+        }));
     }
     if let Some(c) = result
         .get("structuredContent")
@@ -290,7 +334,9 @@ pub struct WsSaveArgs {
 pub fn resolve_fetch_items(a: WsFetchArgs) -> Result<Vec<(String, String)>, ToolError> {
     if let Some(files) = a.files {
         if files.is_empty() {
-            return Err(ToolError::Gateway("ws_fetch `files` must not be empty".into()));
+            return Err(ToolError::Gateway(
+                "ws_fetch `files` must not be empty".into(),
+            ));
         }
         return Ok(files
             .into_iter()
@@ -315,7 +361,9 @@ pub fn resolve_fetch_items(a: WsFetchArgs) -> Result<Vec<(String, String)>, Tool
 pub fn resolve_save_items(a: WsSaveArgs) -> Result<Vec<(String, String)>, ToolError> {
     if let Some(files) = a.files {
         if files.is_empty() {
-            return Err(ToolError::Gateway("ws_save `files` must not be empty".into()));
+            return Err(ToolError::Gateway(
+                "ws_save `files` must not be empty".into(),
+            ));
         }
         return Ok(files
             .into_iter()
@@ -345,10 +393,11 @@ impl Tool for WsFetchTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         ToolDefinition {
             name: Self::NAME.into(),
-            description: "Download one or more files (text or binary) from the user's shared workspace \
+            description:
+                "Download one or more files (text or binary) from the user's shared workspace \
                 (shared by all agents and the orchestrator) into the local workspace. Prefer \
                 passing `files` to fetch multiple files in a single parallel call."
-                .into(),
+                    .into(),
             parameters: json!({"type":"object","properties":{
                 "remote":{"type":"string","description":"single-file path in the shared workspace, e.g. runs/r1/in/svc_01.py"},
                 "local":{"type":"string","description":"single-file local path (default: same as remote)"},
@@ -386,7 +435,11 @@ impl Tool for WsFetchTool {
                     .map_err(|e| ToolError::Io(e.to_string()))?;
                 Ok::<(usize, String), ToolError>((
                     idx,
-                    format!("fetched {remote} ({} bytes) to {}", bytes.len(), ws.relative(&dest)),
+                    format!(
+                        "fetched {remote} ({} bytes) to {}",
+                        bytes.len(),
+                        ws.relative(&dest)
+                    ),
                 ))
             });
         }
@@ -397,7 +450,11 @@ impl Tool for WsFetchTool {
             lines.push((idx, line));
         }
         lines.sort_by_key(|(idx, _)| *idx);
-        Ok(lines.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n"))
+        Ok(lines
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }
 
@@ -410,10 +467,11 @@ impl Tool for WsSaveTool {
     async fn definition(&self, _prompt: String) -> ToolDefinition {
         ToolDefinition {
             name: Self::NAME.into(),
-            description: "Upload one or more local files (text or binary) to the user's shared workspace so \
+            description:
+                "Upload one or more local files (text or binary) to the user's shared workspace so \
                 the orchestrator and other agents can read them. Prefer passing `files` to upload \
                 multiple files in a single parallel call."
-                .into(),
+                    .into(),
             parameters: json!({"type":"object","properties":{
                 "local":{"type":"string","description":"single-file local path"},
                 "remote":{"type":"string","description":"single-file shared-workspace path (default: same as local), e.g. runs/r1/out/svc_01.py"},
@@ -457,7 +515,11 @@ impl Tool for WsSaveTool {
             lines.push((idx, line));
         }
         lines.sort_by_key(|(idx, _)| *idx);
-        Ok(lines.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n"))
+        Ok(lines
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }
 
@@ -490,7 +552,8 @@ mod tests {
 
     #[test]
     fn text_blocks_joined() {
-        let b = json!({"result":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}});
+        let b =
+            json!({"result":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}});
         assert_eq!(parse_result(&b).unwrap(), "a\nb");
     }
 
@@ -519,14 +582,20 @@ mod tests {
     #[test]
     fn parse_fetch_result_handles_text_image_url_and_reference() {
         let text = json!({"result":{"structuredContent":{"content":"abc"}}});
-        assert_eq!(parse_fetch_result(&text).unwrap(), FetchedContent::Bytes(b"abc".to_vec()));
+        assert_eq!(
+            parse_fetch_result(&text).unwrap(),
+            FetchedContent::Bytes(b"abc".to_vec())
+        );
 
         let img_bytes = vec![0x89, 0x50, 0x4e, 0x47];
         let img = json!({"result":{"content":[
             {"type":"text","text":"image"},
             {"type":"image","data":B64.encode(&img_bytes),"mimeType":"image/png"}
         ],"structuredContent":{"path":"a.png","size":4,"mime":"image/png"}}});
-        assert_eq!(parse_fetch_result(&img).unwrap(), FetchedContent::Bytes(img_bytes));
+        assert_eq!(
+            parse_fetch_result(&img).unwrap(),
+            FetchedContent::Bytes(img_bytes)
+        );
 
         let url = json!({"result":{"structuredContent":{"url":"https://example.com/clip.mp4"}}});
         assert_eq!(
@@ -535,7 +604,10 @@ mod tests {
         );
 
         let reference = json!({"result":{"structuredContent":{"reference":"tok-123"}}});
-        assert_eq!(parse_fetch_result(&reference).unwrap(), FetchedContent::NeedsDownloadUrl);
+        assert_eq!(
+            parse_fetch_result(&reference).unwrap(),
+            FetchedContent::NeedsDownloadUrl
+        );
 
         let dl = json!({"result":{"structuredContent":{"path":"clip.mp4","url":"https://s3/x"}}});
         assert_eq!(parse_download_url(&dl).unwrap(), "https://s3/x");
@@ -544,7 +616,10 @@ mod tests {
     #[test]
     fn resolve_fetch_items_single_and_batch() {
         let single: WsFetchArgs = serde_json::from_value(json!({"remote": "a/b.py"})).unwrap();
-        assert_eq!(resolve_fetch_items(single).unwrap(), vec![("a/b.py".into(), "a/b.py".into())]);
+        assert_eq!(
+            resolve_fetch_items(single).unwrap(),
+            vec![("a/b.py".into(), "a/b.py".into())]
+        );
 
         let batch: WsFetchArgs = serde_json::from_value(json!({
             "files": ["a.py", {"remote": "r/b.py", "local": "l/b.py"}, {"remote": "c.py"}]
@@ -570,7 +645,10 @@ mod tests {
     fn resolve_save_items_single_and_batch() {
         let single: WsSaveArgs =
             serde_json::from_value(json!({"local": "a.py", "remote": "out/a.py"})).unwrap();
-        assert_eq!(resolve_save_items(single).unwrap(), vec![("a.py".into(), "out/a.py".into())]);
+        assert_eq!(
+            resolve_save_items(single).unwrap(),
+            vec![("a.py".into(), "out/a.py".into())]
+        );
 
         let batch: WsSaveArgs = serde_json::from_value(json!({
             "files": ["a.py", {"local": "l/b.py", "remote": "r/b.py"}, {"local": "c.py"}]
@@ -615,7 +693,10 @@ mod tests {
                 local: None,
                 files: Some(vec![
                     WsFetchItem::Path("ok.py".into()),
-                    WsFetchItem::Pair { remote: "x".into(), local: Some("../escape.py".into()) },
+                    WsFetchItem::Pair {
+                        remote: "x".into(),
+                        local: Some("../escape.py".into()),
+                    },
                 ]),
             })
             .await
@@ -631,7 +712,11 @@ mod tests {
             Gateway::new("http://127.0.0.1:1", "t", None),
         );
         let e = t
-            .call(WsSaveArgs { local: Some("missing.py".into()), remote: None, files: None })
+            .call(WsSaveArgs {
+                local: Some("missing.py".into()),
+                remote: None,
+                files: None,
+            })
             .await
             .unwrap_err();
         assert!(matches!(e, ToolError::Io(_)));

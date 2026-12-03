@@ -151,14 +151,23 @@ mod tests {
         let e = finished(1, "b", StepStatus::AwaitingHuman, 42, 3, 4, 7);
         assert_eq!(e.status.as_str(), "awaiting_human");
         assert_eq!(e.duration_ms, Some(42));
-        assert_eq!(serde_json::to_value(&e).unwrap()["status"], "awaiting_human");
+        assert_eq!(
+            serde_json::to_value(&e).unwrap()["status"],
+            "awaiting_human"
+        );
     }
 
     #[test]
     fn tool_of_reads_tool_calls_only() {
         use serde_json::json;
-        assert_eq!(tool_of(&json!({"type":"tool_call","tool":"web_search"})).as_deref(), Some("web_search"));
-        assert_eq!(tool_of(&json!({"type":"tool_call","agent":"paper"})).as_deref(), Some("paper"));
+        assert_eq!(
+            tool_of(&json!({"type":"tool_call","tool":"web_search"})).as_deref(),
+            Some("web_search")
+        );
+        assert_eq!(
+            tool_of(&json!({"type":"tool_call","agent":"paper"})).as_deref(),
+            Some("paper")
+        );
         assert_eq!(tool_of(&json!({"type":"thinking","tool":"x"})), None);
         assert_eq!(tool_of(&json!({"type":"tool_call","tool":" "})), None);
     }
@@ -167,7 +176,11 @@ mod tests {
     async fn tap_reports_inside_scope_only() {
         tap_status_data(&serde_json::json!({"type":"tool_call","tool":"t"}));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let tap = StepTap { sink: tx, step_index: 2, agent: "a".into() };
+        let tap = StepTap {
+            sink: tx,
+            step_index: 2,
+            agent: "a".into(),
+        };
         STEP_TAP
             .scope(tap, async {
                 tap_status_data(&serde_json::json!({"type":"tool_call","tool":"usda"}));
@@ -175,7 +188,10 @@ mod tests {
             })
             .await;
         let e = rx.recv().await.unwrap();
-        assert_eq!((e.step_index, e.status, e.tool.as_deref()), (2, StepStatus::Working, Some("usda")));
+        assert_eq!(
+            (e.step_index, e.status, e.tool.as_deref()),
+            (2, StepStatus::Working, Some("usda"))
+        );
         assert!(rx.try_recv().is_err());
     }
 

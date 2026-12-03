@@ -188,9 +188,13 @@ impl UsageModel {
             dialect: c.dialect.clone(),
             public_only: false,
         });
-        let client =
-            nasiko_llm_router::providers::provider_for(&provider, endpoint.as_ref(), &http, &gateway)
-                .map_err(|e| e.to_string())?;
+        let client = nasiko_llm_router::providers::provider_for(
+            &provider,
+            endpoint.as_ref(),
+            &http,
+            &gateway,
+        )
+        .map_err(|e| e.to_string())?;
         let mut resolved = Self::resolved(provider.clone(), model, api_key);
         resolved.custom_endpoint = endpoint;
         Ok(Self {
@@ -222,7 +226,10 @@ impl UsageModel {
             .filter(|url| url.host_str() == Some("api.openai.com"))
             .map(|_| "openai".to_owned());
         Self {
-            provider: Arc::new(OpenAiProvider::new(http_with_headers(&config.llm_headers), base)),
+            provider: Arc::new(OpenAiProvider::new(
+                http_with_headers(&config.llm_headers),
+                base,
+            )),
             config: Self::resolved("openai".into(), model, api_key),
             wording: FailureWording {
                 key_source: config.api_key_source,

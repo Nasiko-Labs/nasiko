@@ -89,9 +89,7 @@ async fn fake_llm() -> String {
             static PLANNER_CALLS: AtomicUsize = AtomicUsize::new(0);
             let first = PLANNER_CALLS.fetch_add(1, Ordering::SeqCst) == 0;
             let after_tool = !first
-                || body["messages"]
-                .as_array()
-                .is_some_and(|m| {
+                || body["messages"].as_array().is_some_and(|m| {
                     m.iter().any(|m| {
                         m["role"] == "tool"
                             || m.get("tool_calls").is_some()

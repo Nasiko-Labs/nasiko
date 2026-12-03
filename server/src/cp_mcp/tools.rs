@@ -293,9 +293,7 @@ pub async fn call_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let user_id = claims
-        .user_uuid()
-        .map_err(|(_, msg)| msg.to_string())?;
+    let user_id = claims.user_uuid().map_err(|(_, msg)| msg.to_string())?;
 
     if matches!(
         name,
@@ -352,7 +350,11 @@ pub fn all_definitions(state: &AppState) -> Vec<Value> {
 }
 
 /// Registry origin + path, like the Marketplace proxy: bare host means HTTPS.
-fn registry_endpoint(configured: &str, segments: &[&str], query: &[(&str, &str)]) -> Option<reqwest::Url> {
+fn registry_endpoint(
+    configured: &str,
+    segments: &[&str],
+    query: &[(&str, &str)],
+) -> Option<reqwest::Url> {
     let c = configured.trim();
     if c.is_empty() {
         return None;
@@ -377,7 +379,12 @@ async fn search_registry(state: &AppState, args: Value) -> Result<Value, String>
             .await
             .map_err(|e| format!("db error: {e}"))?
             .flatten();
-    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let q = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let (segments, query): (&[&str], Vec<(&str, &str)>) = if q.is_empty() {
         (&["v1", "browse"], vec![])
     } else {
@@ -399,14 +406,21 @@ async fn search_registry(state: &AppState, args: Value) -> Result<Value, String>
         .await
         .map_err(|_| "cannot reach the registry".to_string())?;
     let status = res.status();
-    let body: Value = res.json().await.map_err(|_| "registry returned invalid JSON".to_string())?;
+    let body: Value = res
+        .json()
+        .await
+        .map_err(|_| "registry returned invalid JSON".to_string())?;
     if !status.is_success() {
         return Err(format!("registry returned {status}: {body}"));
     }
     Ok(json!({ "registry": configured, "results": body }))
 }
 
-async fn deploy_from_registry(state: &AppState, claims: &Claims, args: Value) -> Result<Value, String> {
+async fn deploy_from_registry(
+    state: &AppState,
+    claims: &Claims,
+    args: Value,
+) -> Result<Value, String> {
     let reference = args
         .get("reference")
         .and_then(|v| v.as_str())
@@ -414,7 +428,9 @@ async fn deploy_from_registry(state: &AppState, claims: &Claims, args: Value) ->
         .filter(|s| !s.is_empty())
         .ok_or("missing reference")?
         .to_string();
-    let resp = crate::catalog::import::import_registry_reference(state.clone(), claims.clone(), reference).await;
+    let resp =
+        crate::catalog::import::import_registry_reference(state.clone(), claims.clone(), reference)
+            .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
         .await
@@ -434,8 +450,15 @@ mod registry_tests {
 
     #[test]
     fn bare_host_goes_https_and_query_is_encoded() {
-        let u = registry_endpoint("reg.example.com:5000/x", &["v1", "search"], &[("q", "weave agent")]);
-        assert_eq!(u.unwrap().as_str(), "https://reg.example.com:5000/v1/search?q=weave+agent");
+        let u = registry_endpoint(
+            "reg.example.com:5000/x",
+            &["v1", "search"],
+            &[("q", "weave agent")],
+        );
+        assert_eq!(
+            u.unwrap().as_str(),
+            "https://reg.example.com:5000/v1/search?q=weave+agent"
+        );
     }
 
     #[test]
@@ -482,16 +505,18 @@ async fn list_agents(
 
     let agents: Vec<Value> = rows
         .into_iter()
-        .map(|(id, name, display_name, status, workload_kind, owner_id)| {
-            json!({
-                "id": id,
-                "name": name,
-                "display_name": display_name,
-                "status": status,
-                "workload_kind": workload_kind,
-                "owner_id": owner_id,
-            })
-        })
+        .map(
+            |(id, name, display_name, status, workload_kind, owner_id)| {
+                json!({
+                    "id": id,
+                    "name": name,
+                    "display_name": display_name,
+                    "status": status,
+                    "workload_kind": workload_kind,
+                    "owner_id": owner_id,
+                })
+            },
+        )
         .collect();
 
     Ok(json!({ "agents": agents }))
@@ -615,14 +640,13 @@ async fn run_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result<Va
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing prompt".to_string())?;
 
-    let exists: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM mafs WHERE id = $1 AND user_id = $2",
-    )
-    .bind(workflow_id)
-    .bind(user_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| format!("db error: {e}"))?;
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM mafs WHERE id = $1 AND user_id = $2")
+            .bind(workflow_id)
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| format!("db error: {e}"))?;
 
     if exists.is_none() {
         return Err("workflow not found".to_string());
@@ -659,16 +683,23 @@ async fn get_execution(state: &AppState, user_id: Uuid, args: Value) -> Result<V
     let execution_id =
         Uuid::parse_str(exec_str).map_err(|e| format!("invalid execution_id: {e}"))?;
 
-    let row: Option<(Uuid, String, Option<Value>, Option<i64>, Option<f64>, Option<String>)> =
-        sqlx::query_as(
-            "SELECT id, status, step_results, tokens_used, cost_usd, output \
+    type ExecRow = (
+        Uuid,
+        String,
+        Option<Value>,
+        Option<i64>,
+        Option<f64>,
+        Option<String>,
+    );
+    let row: Option<ExecRow> = sqlx::query_as(
+        "SELECT id, status, step_results, tokens_used, cost_usd, output \
              FROM maf_executions WHERE id = $1 AND user_id = $2",
-        )
-        .bind(execution_id)
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| format!("db error: {e}"))?;
+    )
+    .bind(execution_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| format!("db error: {e}"))?;
 
     let Some((id, status, step_results, tokens_used, cost_usd, final_output)) = row else {
         return Err("execution not found".to_string());
@@ -735,7 +766,8 @@ async fn search_catalog(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{s}%"));
 
-    let rows: Vec<(Uuid, String, Option<String>, Option<String>, String, bool)> = match (is_superuser, &pattern) {
+    type AgentRow = (Uuid, String, Option<String>, Option<String>, String, bool);
+    let rows: Vec<AgentRow> = match (is_superuser, &pattern) {
         (true, Some(pat)) => {
             sqlx::query_as(
                 "SELECT id, name, display_name, description, status, is_public \
@@ -803,7 +835,11 @@ async fn search_catalog(
 /// Lifecycle mutations need the same guards as the HTTP lifecycle routes:
 /// deployer role (`require_deployer`) and manage rights on the agent
 /// (owner or admin). View access alone (e.g. a public agent) is not enough.
-async fn require_lifecycle(state: &AppState, claims: &Claims, agent_id: Uuid) -> Result<(), String> {
+async fn require_lifecycle(
+    state: &AppState,
+    claims: &Claims,
+    agent_id: Uuid,
+) -> Result<(), String> {
     let identity: nasiko_auth::Identity = claims.clone().into();
     if !state.auth.can_deploy(&identity).await {
         return Err("requires deployer role or higher".to_string());
@@ -927,10 +963,10 @@ async fn update_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .or(cur_desc);
-    if let Some(steps) = args.get("steps").filter(|v| v.is_array()) {
-        if let Some(obj) = cur_json.as_object_mut() {
-            obj.insert("steps".to_string(), steps.clone());
-        }
+    if let Some(steps) = args.get("steps").filter(|v| v.is_array())
+        && let Some(obj) = cur_json.as_object_mut()
+    {
+        obj.insert("steps".to_string(), steps.clone());
     }
     if let Some(obj) = cur_json.as_object_mut() {
         obj.insert("name".to_string(), json!(name));
@@ -978,7 +1014,8 @@ async fn list_executions(state: &AppState, user_id: Uuid, args: Value) -> Result
         .transpose()
         .map_err(|e| format!("invalid workflow_id: {e}"))?;
 
-    let rows: Vec<(Uuid, Uuid, String, Option<i64>, Option<f64>)> = match wf_filter {
+    type ExecSummaryRow = (Uuid, Uuid, String, Option<i64>, Option<f64>);
+    let rows: Vec<ExecSummaryRow> = match wf_filter {
         Some(wf_id) => {
             sqlx::query_as(
                 "SELECT id, maf_id, status, tokens_used, cost_usd FROM maf_executions \
@@ -1035,11 +1072,7 @@ async fn stop_execution(state: &AppState, user_id: Uuid, args: Value) -> Result<
     Ok(json!({ "execution_id": execution_id, "status": "stopped" }))
 }
 
-async fn list_hitl_requests(
-    state: &AppState,
-    user_id: Uuid,
-    args: Value,
-) -> Result<Value, String> {
+async fn list_hitl_requests(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
     let limit = args
         .get("limit")
         .and_then(|v| v.as_i64())
@@ -1084,13 +1117,12 @@ async fn respond_hitl(state: &AppState, user_id: Uuid, args: Value) -> Result<Va
 }
 
 async fn list_secrets(state: &AppState, user_id: Uuid) -> Result<Value, String> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, name FROM user_secrets WHERE user_id = $1 ORDER BY name",
-    )
-    .bind(user_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| format!("db error: {e}"))?;
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM user_secrets WHERE user_id = $1 ORDER BY name")
+            .bind(user_id)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| format!("db error: {e}"))?;
     let secrets: Vec<Value> = rows
         .into_iter()
         .map(|(id, name)| json!({ "id": id, "name": name }))
@@ -1210,7 +1242,11 @@ pub fn search_tool_defs(defs: &[Value], query: &str, limit: usize) -> Vec<Value>
         .enumerate()
         .filter_map(|(i, d)| {
             let name = d.get("name")?.as_str()?.to_lowercase();
-            let desc = d.get("description").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let desc = d
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
             let score: usize = words
                 .iter()
                 .map(|w| {
@@ -1222,7 +1258,11 @@ pub fn search_tool_defs(defs: &[Value], query: &str, limit: usize) -> Vec<Value>
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.into_iter().take(limit).map(|(_, _, d)| d.clone()).collect()
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, d)| d.clone())
+        .collect()
 }
 
 /// Parse `cp_call_tool` arguments into `(name, args)` — pure, no IO.
@@ -1288,7 +1328,11 @@ impl CpMcpReactTool {
         if name == SEARCH_TOOLS {
             let v: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
             let query = v.get("query").and_then(Value::as_str).unwrap_or("");
-            let limit = v.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
+            let limit = v
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+                .clamp(1, 30) as usize;
             let tools: Vec<Value> = search_tool_defs(&all_definitions(&state), query, limit)
                 .into_iter()
                 .map(|d| json!({ "name": d["name"], "description": d["description"], "input_schema": d["inputSchema"] }))
@@ -1370,7 +1414,8 @@ mod meta_tests {
     fn parse_call_args_accepts_object_or_string_args() {
         let (n, a) = parse_call_args(r#"{"name":"cp_get_agent","arguments":{"id":"x"}}"#).unwrap();
         assert_eq!((n.as_str(), a["id"].as_str()), ("cp_get_agent", Some("x")));
-        let (_, a) = parse_call_args(r#"{"name":"cp_get_agent","arguments":"{\"id\":\"y\"}"}"#).unwrap();
+        let (_, a) =
+            parse_call_args(r#"{"name":"cp_get_agent","arguments":"{\"id\":\"y\"}"}"#).unwrap();
         assert_eq!(a["id"], "y");
         let (_, a) = parse_call_args(r#"{"name":"cp_list_agents"}"#).unwrap();
         assert_eq!(a, json!({}));

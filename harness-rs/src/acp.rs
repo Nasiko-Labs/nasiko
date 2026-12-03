@@ -114,7 +114,10 @@ async fn run_prompt(
     record_turn(
         &mut histories.lock().unwrap(),
         req.session_id.0.as_ref(),
-        Turn { user: text, agent: reply },
+        Turn {
+            user: text,
+            agent: reply,
+        },
     );
     Ok(StopReason::EndTurn)
 }
@@ -139,11 +142,10 @@ where
                    responder: Responder<InitializeResponse>,
                    _cx: ConnectionTo<Client>| {
                 responder.respond(
-                    InitializeResponse::new(req.protocol_version)
-                        .agent_capabilities(
-                            AgentCapabilities::default()
-                                .mcp_capabilities(McpCapabilities::default().http(true)),
-                        ),
+                    InitializeResponse::new(req.protocol_version).agent_capabilities(
+                        AgentCapabilities::default()
+                            .mcp_capabilities(McpCapabilities::default().http(true)),
+                    ),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -183,7 +185,11 @@ where
                     .get(req.session_id.0.as_ref())
                     .cloned()
                     .unwrap_or_default();
-                let gw = g_prompt.lock().unwrap().get(req.session_id.0.as_ref()).cloned();
+                let gw = g_prompt
+                    .lock()
+                    .unwrap()
+                    .get(req.session_id.0.as_ref())
+                    .cloned();
                 cx.spawn(async move {
                     let result = tokio::select! {
                         _ = token.cancelled() => Ok(StopReason::Cancelled),
@@ -236,7 +242,14 @@ mod tests {
     fn history_is_per_session_and_bounded() {
         let mut m = HashMap::new();
         for n in 0..MAX_TURNS_PER_CONTEXT + 2 {
-            record_turn(&mut m, "s", Turn { user: format!("u{n}"), agent: format!("a{n}") });
+            record_turn(
+                &mut m,
+                "s",
+                Turn {
+                    user: format!("u{n}"),
+                    agent: format!("a{n}"),
+                },
+            );
         }
         let h = &m["s"];
         assert_eq!(h.len(), MAX_TURNS_PER_CONTEXT);

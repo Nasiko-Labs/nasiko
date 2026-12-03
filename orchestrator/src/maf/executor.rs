@@ -343,10 +343,7 @@ fn format_direct_output(step_results: &[StepResult]) -> String {
     step_results
         .iter()
         .map(|r| {
-            let body = r
-                .extracted_info
-                .as_deref()
-                .unwrap_or("(no output)");
+            let body = r.extracted_info.as_deref().unwrap_or("(no output)");
             format!("## Step {} ({})\n{}", r.step_index, r.agent_name, body)
         })
         .collect::<Vec<_>>()
