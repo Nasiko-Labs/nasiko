@@ -19,14 +19,14 @@ own machine, for repositories that are not on GitHub (see the end of this page).
 | Step | What happens |
 |---|---|
 | Sessions | Your Claude Code sessions, synced with chat history (`nasiko integration sync`). Each carries where it ran: its folder, branch and repository (read from local git when syncing; only the host and `owner/name` leave your machine). |
-| Eval | You pick sessions and the server builds an eval from them: its tasks, then its runs. For each session, the server lists the commits made during it (and up to two hours after) on every branch it worked on and the default branch, through your connected GitHub account, and links the session to the commit (or unbroken run of commits) that is its work. A long session whose matching commits are not one short run gives one task per commit, each from the request that led to it. The commit is split into the fix (gold patch) and its tests (test patch), Rust inline `#[cfg(test)]` modules included. A commit that changes no test, or only shared test helpers (`tests/common/mod.rs`), gives no task (`no_tests`): nothing could show the work was done. |
+| Dataset | You pick sessions. For each, the server lists the commits made during it (and up to two hours after) on every branch it worked on and the default branch, through your connected GitHub account, and links the session to the commit (or unbroken run of commits) that is its work. A long session whose matching commits are not one short run gives one task per commit, each from the request that led to it. The commit is split into the fix (gold patch) and its tests (test patch), Rust inline `#[cfg(test)]` modules included. A commit that changes no test, or only shared test helpers (`tests/common/mod.rs`), gives no task (`no_tests`): nothing could show the work was done. |
 | Rewrite (P1) | A model rewrites the session's request as an issue. |
-| Build and gate | The server builds an image per task (the repository at the commit before the fix, as a fresh one-commit repository, with opencode at the OpenCode harness image's version) and runs the tests several times: old code, old code + new tests, fix + new tests. This fills `FAIL_TO_PASS` and `PASS_TO_PASS` and drops flaky tests. When the task's tests are integration tests (`tests/<name>.rs`), only those test targets are built and run, whatever packages the fix changes (a shared helper such as `tests/common/mod.rs` widens nothing); otherwise the packages the task changes are; a task no Cargo package owns is rejected rather than built as the whole workspace. |
-| Screen (P3) | Reviewer models judge each task the way SWE-bench Verified did: is the request clear, would the tests accept any correct fix, how long would it take. A task is kept only if every score is 0 or 1 and nothing is flagged; a task no reviewer could judge waits for a person (`nasiko eval review`). A person's verdict overrides the models', so a task the reviewers rejected after the gate kept it can still be approved. |
+| Build and gate | The server builds an image per task (the repository at the commit before the fix, as a fresh one-commit repository, with opencode at the OpenCode harness image's version) and runs the tests several times: old code, old code + new tests, fix + new tests. This fills `FAIL_TO_PASS` and `PASS_TO_PASS` and drops flaky tests. Only the packages the task changes are built, and only the integration tests it changes when they are all one package's; a task no Cargo package owns is rejected rather than built as the whole workspace. |
+| Screen (P3) | Reviewer models judge each task the way SWE-bench Verified did: is the request clear, would the tests accept any correct fix, how long would it take. A task is kept only if every score is 0 or 1 and nothing is flagged; a task no reviewer could judge waits for a person (Approve or Reject beside it on the Evals page, or `nasiko eval review`). A person's verdict overrides the models', so a task the reviewers rejected after the gate kept it can still be approved (Approve beside it). |
 | Run | You pick verified tasks and models. Each model is one of your LLM configs. A preflight call per model must come back priced. Then opencode replays every task per model in the task image, and each attempt is graded in a fresh container with no network: resolved only if every `FAIL_TO_PASS` and `PASS_TO_PASS` test passes (SWE-bench's rule). |
 | Report | Resolved rate, match rate, cost, saving against the original sessions (and against the original model re-run, when you picked it), results by difficulty, and why attempts failed, each rate with a 95% range. Saved with the run. |
 
-Building an eval's tasks and running them take minutes to hours. Both are a durable job queue
+Building a dataset and running one take minutes to hours. Both are a durable job queue
 (`eval_jobs`): any server with evals on claims the jobs, a long build or attempt keeps a
 heartbeat, and a job whose server stopped is taken over.
 
@@ -63,63 +63,47 @@ heartbeat, and a job whose server stopped is taken over.
 
 ## In the UI
 
-Evals (`/evals`) lists your evals, cost first, and what is building now. **New eval** has three
-steps: pick sessions (each labelled: can it become a task, or why not; New eval says when GitHub
-is not connected) → wait while the tasks are built (five stages per task, with the reason a task
-can't be used and Retry for a temporary failure; you can pick models meanwhile) → pick tasks and
-models (your LLM configs with their prices; the sessions' model is the baseline) and run. The
-results page compares each model with the baseline and the original sessions, task by task, and
-opens one task's drawer: the request, the real fix next to the model's, the tests, the agent's
-steps and its cost. Observe › Sessions labels Claude Code sessions and starts an eval from them;
-TokenOps › Monitor suggests one when the month's Claude Code spend is large.
+Evals is a three-step stepper over Claude Code's sessions: tick sessions (the ones that can't
+become a task say why) → Generate evals dataset → wait while it is built → tick tasks and
+models (the sessions' own model is ticked: the fair comparison) → Run evals → the task × model
+table, with the original session as a column. The dataset and run are in the URL, and saved
+runs are listed under the sessions.
 
 ## With the CLI
 
 ```sh
-nasiko eval sessions --limit 20
-nasiko eval new --limit 10 --wait                        # the newest sessions ready to become tasks
-nasiko eval new --session <id> --session <id> --name "router fixes" --reviewer opus --wait
-nasiko eval ls | show <eval> | task <eval> <task>
-nasiko eval review <eval> <task> --clarity 0 --validity 1 --effort "15 min - 1 hour"
-nasiko eval retry <eval> <task or session>
-nasiko eval run <eval> --model claude-haiku-4-5 --model claude-opus-5-5 --wait
-nasiko eval report <eval> [--run <run>] [--format text|json|md]
-nasiko eval rename <eval> <name> | cancel <eval> <run> | rm <eval>
+nasiko eval harnesses
+nasiko eval sessions --harness claude --limit 20
+nasiko eval datasets create --limit 20 --wait            # newest usable sessions
+nasiko eval datasets create --session <id> --session <id> --reviewer opus --wait
+nasiko eval tasks <dataset>
+nasiko eval review <task> --clarity 0 --validity 1 --effort "15 min - 1 hour"
+nasiko eval runs create --dataset <dataset> --model haiku --model opus --wait
+nasiko eval runs ls | show <run> | cancel <run> | rm <run>
+nasiko eval report <run> [--format text|json|md]
 ```
 
-Models, rewriters and reviewers are named as the page names them: the model, or the LLM
-config's name. The rewriter and reviewers default to the config of the model the sessions
-mostly used: a model that rewrote or screened the tasks still runs, and its scores are marked
-optimistic.
+Models, rewriters and reviewers are named by LLM config name (or id). The rewriter and
+reviewers default to the config of the model the sessions mostly used: a model that rewrote or
+screened the tasks still runs, and its scores are marked optimistic.
 
 ## API
 
 | Route | What it does |
 |---|---|
-| `GET /api/evals/context` | Who is looking (`role: engineer` on this server), and whether GitHub is connected, chat history is kept and the server runs evals |
-| `GET /api/evals/sessions?include=` | Your newest Claude Code sessions (and `include`'s first), each with a label (`ready`, `no_tests`, `no_code`, `no_commit`), a status (`not_tried`, `building`, `in_eval`, `cant_use`) and an estimated kind of work |
-| `GET /api/evals/eligibility?ids=` | Labels for those sessions; another harness's are `codex`, an agent's chat `agent` |
-| `POST /api/evals` `{session_ids, name?, email_me?, rewriter?, reviewers?, gate_runs?}` | `201 {id}`: building starts. `sample` is `400 sample_unsupported` |
-| `GET /api/evals/team` | Admins only (who may manage users; `403 forbidden` otherwise): everyone else's evals, each summary (models, solved, cost, the original sessions' cost) with its `owner`. Each opens read-only through `GET /api/evals/{id}`. The context's `can_view_team` says whether to show it |
-| `GET /api/evals`, `GET/PATCH/DELETE /api/evals/{id}` | Your evals; one with its build rows (one per task, and per session that gave none), tasks, runs and funnel; rename or `email_me`; delete one that is not building or running |
-| `POST /api/evals/{id}/runs` `{task_ids, models, attempts?}` | `201`, the eval with the new run first, `running` (models by name; the baseline first) |
-| `POST /api/evals/{id}/runs/{run}/cancel` | No new attempt starts |
-| `GET /api/evals/{id}/tasks/{task}?run=` | The request, the real fix, and each model's first attempt: tests, diff, steps, tokens, cost |
-| `POST /api/evals/{id}/tasks/{task}/retry`, `…/review` | Build again a task (or a session that gave none) that failed for a reason that may pass; a person's verdict, on any task the gate found reproducible |
-| `GET /api/evals/models?eval=` | The baseline (the sessions' model) and your configs, with prices and a rough cost per task; the two cheapest are `suggested` |
-| `GET /api/evals/routing?eval=` | Whether your Claude Code goes through a router, the models it routes to, requests since, the saving against the baseline's price and how often a call fell back |
-| `GET /api/evals/monitor-hint` | Your Claude Code spend and sessions over the last 30 days (`show` when there is any) |
-| `GET/PUT /api/evals/settings`, `GET /api/evals/scope`, `POST /api/evals/schedules/{id}/pause` | Organisation features: `403 forbidden` / `404 schedule_not_found` on this server |
+| `GET /api/evals/harnesses` | Your connected harnesses, and whether GitHub is connected, chat history is kept and the server runs evals |
+| `GET /api/evals/harnesses/{id}/sessions` | Its newest sessions, each eligible or with the reason it is not |
+| `POST /api/evals/datasets` `{harness, session_ids, rewriter_id?, reviewer_ids?, gate_runs?}` | `202`, the dataset, harvesting |
+| `GET /api/evals/datasets[/{id}]` | Your datasets; one with its tasks, the outcome per session and the models you can test |
+| `GET /api/evals/tasks/{id}`, `POST /api/evals/tasks/{id}/review` | A task in full; a person's verdict, on any task the gate found reproducible (`reviewable`) |
 | `GET/PUT /api/evals/specs/{owner}/{repo}` | The repository's build and test settings, proposed on first use |
-| `GET /api/evals/usage?run=`, `POST /api/evals/price` | The router's totals per attempt; a price for token counts it never saw (`nasiko eval local` uses both) |
+| `POST /api/evals/datasets/{id}/runs` `{task_ids, model_ids, attempts?}` | `202`, the run, queued |
+| `GET /api/evals/runs[/{id}]` | Your runs; one with a result per attempt (score, resolved, cost, time, failure) and its report |
+| `GET /api/evals/runs/{id}/attempts/{attempt_id}` | The graded patch, the grade and the logs |
+| `POST /api/evals/runs/{id}/cancel`, `DELETE …` | Cancel a run; delete a run or a dataset |
+| `GET /api/evals/usage?run=`, `POST /api/evals/price` | The router's totals per attempt; a price for token counts it never saw |
 
-Every object is its owner's: another user's id reads as `404` with a code (`eval_not_found`,
-`task_not_found`). An admin (who may manage users) is the exception for reading: they open
-anyone's eval and its tasks (`GET /api/evals/{id}`, `GET /api/evals/{id}/tasks/{task}`) as its
-owner sees them, with what each task asked, its fix and the agents' steps; the eval then carries
-`owner` and `read_only: true`, and the server logs who read whose eval. Every write (rename,
-run, retry, review, cancel, delete) stays the owner's and reads as `404` to anyone else. Asking
-to be emailed when tasks are ready (`email_me`) is stored; this server sends no mail.
+Every object is its owner's: another user's id reads as `404`.
 
 ## What runs where
 

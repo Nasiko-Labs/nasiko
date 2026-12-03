@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::spec::{EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH};
+use crate::spec::{EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_TEST_PATCH};
 use crate::testlog::{TestResults, TestStatus};
 
 /// How the agent's run ended.
@@ -50,10 +50,6 @@ pub struct Grade {
     pub p2p_passed: u32,
     pub p2p_total: u32,
     pub failure: Option<FailureClass>,
-    /// The FAIL_TO_PASS and PASS_TO_PASS tests that did not pass, in list order. Empty in grades
-    /// saved before it was recorded.
-    #[serde(default)]
-    pub failed_tests: Vec<String>,
 }
 
 /// Everything grading needs about one attempt.
@@ -88,13 +84,6 @@ pub fn grade(input: &GradeInput) -> Grade {
     };
     let resolved = resolution == Resolution::Full && !input.patch_is_empty;
     let failure = (!resolved).then(|| failure_class(input, p2p_passed < p2p_total));
-    let failed_tests = input
-        .fail_to_pass
-        .iter()
-        .chain(input.pass_to_pass)
-        .filter(|n| input.results.get(*n) != Some(&TestStatus::Passed))
-        .cloned()
-        .collect();
     Grade {
         resolution,
         resolved,
@@ -103,7 +92,6 @@ pub fn grade(input: &GradeInput) -> Grade {
         p2p_passed,
         p2p_total,
         failure,
-        failed_tests,
     }
 }
 
@@ -119,7 +107,7 @@ fn failure_class(input: &GradeInput, broke_something: bool) -> FailureClass {
         },
         (_, Some(EXIT_MODEL_PATCH)) => FailureClass::PatchFailed,
         (_, Some(EXIT_TEST_PATCH)) => FailureClass::PatchFailed,
-        (_, Some(EXIT_BUILD | EXIT_NO_TESTS)) => FailureClass::BuildFailed,
+        (_, Some(EXIT_BUILD)) => FailureClass::BuildFailed,
         _ if broke_something => FailureClass::Regression,
         _ => FailureClass::TestsFailed,
     }
@@ -165,7 +153,6 @@ mod tests {
             (g.resolution, g.failure),
             (Resolution::No, Some(FailureClass::Regression))
         );
-        assert_eq!(g.failed_tests, vec!["old".to_string()]);
     }
 
     #[test]

@@ -20,7 +20,6 @@ use super::super::launcher::{
 };
 use super::super::model::{LlmCall, SessionSnapshot, ToolCall, Turn};
 use super::super::state;
-use super::spool;
 
 pub const INSTALL_VERSION: u32 = 2;
 pub const SPEC: AgentSpec = AgentSpec {
@@ -284,20 +283,8 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     atomic_write(path, serde_json::to_string_pretty(value)?.as_bytes())
 }
 
-fn spool_dir() -> PathBuf {
-    state::integrations_dir().join("events").join(SPEC.id)
-}
-
-/// Drops the spooled turn `raw` completed; it has been captured (`spool`).
-pub fn release_hook_turn(raw: &str) {
-    if let Ok(payload) = serde_json::from_str::<HookPayload>(raw) {
-        let name = spool_name(&payload.conversation_id, &payload.generation_id);
-        spool::release(&spool_dir().join(format!("{name}.json")));
-    }
-}
-
 fn assemble_spooled(payload: HookPayload) -> Result<Vec<Turn>> {
-    let directory = spool_dir();
+    let directory = state::integrations_dir().join("events").join(SPEC.id);
     let name = spool_name(&payload.conversation_id, &payload.generation_id);
     let path = directory.join(format!("{name}.json"));
     let lock_path = directory.join(format!("{name}.lock"));
@@ -315,7 +302,6 @@ fn assemble_spooled(payload: HookPayload) -> Result<Vec<Turn>> {
     let mut pending = read_pending(&path)?;
     let turns = apply_event(&mut pending, &payload, Utc::now());
     atomic_write(&path, serde_json::to_vec(&pending)?.as_slice())?;
-    spool::sweep(&directory, std::time::SystemTime::now());
     Ok(turns)
 }
 

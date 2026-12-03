@@ -27,18 +27,10 @@ pub fn run(agent: Agent) -> Result<()> {
     let mut queued_any = false;
     let mut first_error = None;
     for snapshot in agent.hook_snapshots(&raw, deadline)? {
-        // A snapshot has turns only when the event completed one; once that turn is captured (queued,
-        // or captured before), the hook's spooled copy of it has served its purpose.
-        let completed = snapshot.as_ref().is_ok_and(|s| !s.turns.is_empty());
         match snapshot
             .and_then(|snapshot| capture_snapshot(agent, snapshot, deadline, CaptureMode::Hook))
         {
-            Ok(captured) => {
-                queued_any |= !captured.queued.is_empty();
-                if completed {
-                    agent.release_hook_turn(&raw);
-                }
-            }
+            Ok(captured) => queued_any |= !captured.queued.is_empty(),
             Err(error) => {
                 log(&format!("capture failed: {error:#}"));
                 first_error.get_or_insert(error);

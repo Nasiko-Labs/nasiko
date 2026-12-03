@@ -58,14 +58,8 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
 }
 
 /// `source.tar` (the repo at the base commit: a `git archive`, or the forge's tarball, either
-/// unpacked into the build root) and `test.patch` (the task's tests, possibly empty) sit next to
-/// this Dockerfile.
-pub fn task_dockerfile(
-    env_image: &str,
-    spec: &EnvSpec,
-    scope: &[String],
-    test_patch: &str,
-) -> String {
+/// unpacked into the build root) sits next to this Dockerfile.
+pub fn task_dockerfile(env_image: &str, spec: &EnvSpec, scope: &[String]) -> String {
     let mut df = format!(
         "FROM {env_image}\n\
          WORKDIR /testbed\n\
@@ -77,11 +71,8 @@ pub fn task_dockerfile(
     for cmd in &spec.setup {
         let _ = writeln!(df, "RUN {cmd}");
     }
-    // Warm the build of the affected crates at the base commit, with the task's tests applied:
-    // a test the task adds is a target the scope names, which the old code alone does not have.
-    // The tests are taken out again, so the image is the base commit; what they built stays in
-    // `target/`, which git ignores. A failure here is fine (the gate will report it), it only
-    // means the cache is colder.
+    // Warm the build of the affected crates at the base commit; a failure here is fine (the
+    // gate will report it), it only means the cache is colder.
     let jobs = if is_cargo(spec) {
         format!("CARGO_BUILD_JOBS={WARM_BUILD_JOBS} ")
     } else {
@@ -89,13 +80,7 @@ pub fn task_dockerfile(
     };
     let _ = writeln!(
         df,
-        "# The task's tests: {}\n\
-         COPY test.patch /tmp/test.patch\n\
-         RUN applied=; git apply --whitespace=nowarn /tmp/test.patch && applied=1; \\\n    \
-         {jobs}{} || true; \\\n    \
-         if [ -n \"$applied\" ]; then git apply -R --whitespace=nowarn /tmp/test.patch || exit 1; fi; \\\n    \
-         rm /tmp/test.patch",
-        short_hash(test_patch),
+        "RUN {jobs}{} || true",
         spec::with_scope(&spec.build_cmd, scope)
     );
     // No `CARGO_NET_OFFLINE` here: the containers that use this image already have no network,
@@ -108,8 +93,8 @@ pub fn task_dockerfile(
 /// The env and task images as one Dockerfile, for builders that cannot base one local build
 /// on another (a cluster's BuildKit pulls `FROM` images from a registry). The env steps come
 /// first, so the builder's layer cache still shares them between a repo's tasks.
-pub fn combined_dockerfile(spec: &EnvSpec, scope: &[String], test_patch: &str) -> String {
-    let task = task_dockerfile("env", spec, scope, test_patch);
+pub fn combined_dockerfile(spec: &EnvSpec, scope: &[String]) -> String {
+    let task = task_dockerfile("env", spec, scope);
     let steps = task.split_once('\n').map_or("", |(_, rest)| rest);
     format!("{}{steps}", env_dockerfile(spec))
 }
@@ -122,24 +107,13 @@ pub fn env_image_tag(spec: &EnvSpec) -> String {
     )
 }
 
-pub fn task_image_tag(
-    spec: &EnvSpec,
-    base_commit: &str,
-    scope: &[String],
-    test_patch: &str,
-) -> String {
+pub fn task_image_tag(spec: &EnvSpec, base_commit: &str, scope: &[String]) -> String {
     let base = base_commit.get(..12).unwrap_or(base_commit);
     format!(
         "nasiko-eval/task-{}:{base}-{}",
         slug(&spec.repo),
-        // The whole recipe (the tests' hash too), so a change to it (or to the env image) never
-        // reuses a stale image.
-        short_hash(&task_dockerfile(
-            &env_image_tag(spec),
-            spec,
-            scope,
-            test_patch
-        ))
+        // The whole recipe, so a change to it (or to the env image) never reuses a stale image.
+        short_hash(&task_dockerfile(&env_image_tag(spec), spec, scope))
     )
 }
 
@@ -185,26 +159,15 @@ mod tests {
 
     #[test]
     fn task_image_is_a_fresh_repo_with_warm_build() {
-        let df = task_dockerfile("env:1", &rust_spec(), &["-p nasiko-compress".into()], "");
+        let df = task_dockerfile("env:1", &rust_spec(), &["-p nasiko-compress".into()]);
         assert!(df.starts_with("FROM env:1\n"));
         assert!(df.contains("git init -q"));
         assert!(df.contains("RUN cargo fetch"));
-        assert!(df.contains("CARGO_BUILD_JOBS=2 cargo test -p nasiko-compress --no-run || true"));
+        assert!(
+            df.contains("RUN CARGO_BUILD_JOBS=2 cargo test -p nasiko-compress --no-run || true")
+        );
         // Changing it after the warm build would re-run build scripts that watch it, offline.
         assert!(!df.contains("CARGO_NET_OFFLINE"));
-    }
-
-    #[test]
-    fn the_warm_build_has_the_tasks_tests_and_takes_them_out_again() {
-        let scope = ["-p nasiko-server".into(), "--test window".into()];
-        let df = task_dockerfile("env:1", &rust_spec(), &scope, "diff --git a/t b/t\n");
-        let apply = df
-            .find("git apply --whitespace=nowarn /tmp/test.patch")
-            .expect("applies");
-        let build = df.find("--test window --no-run").expect("builds");
-        let revert = df.find("git apply -R").expect("reverts");
-        assert!(df.contains("COPY test.patch /tmp/test.patch"));
-        assert!(apply < build && build < revert);
     }
 
     #[test]
@@ -217,7 +180,7 @@ mod tests {
     #[test]
     fn the_combined_recipe_is_env_then_task_steps() {
         let s = rust_spec();
-        let df = combined_dockerfile(&s, &["-p a".into()], "");
+        let df = combined_dockerfile(&s, &["-p a".into()]);
         assert!(df.starts_with(&env_dockerfile(&s)));
         assert_eq!(
             df.matches("FROM ").count(),
@@ -231,19 +194,12 @@ mod tests {
     fn tags_name_their_contents() {
         let s = rust_spec();
         assert!(env_image_tag(&s).starts_with("nasiko-eval/env-nasiko-cloud-rs:"));
-        let a = task_image_tag(&s, "0123456789abcdef", &["-p a".into()], "");
-        let b = task_image_tag(&s, "0123456789abcdef", &["-p b".into()], "");
+        let a = task_image_tag(&s, "0123456789abcdef", &["-p a".into()]);
+        let b = task_image_tag(&s, "0123456789abcdef", &["-p b".into()]);
         assert!(a.starts_with("nasiko-eval/task-nasiko-cloud-rs:0123456789ab-"));
         assert_ne!(a, b);
         let mut t = rust_spec();
         t.setup.push("cargo build".into());
-        assert_ne!(
-            a,
-            task_image_tag(&t, "0123456789abcdef", &["-p a".into()], "")
-        );
-        assert_ne!(
-            a,
-            task_image_tag(&s, "0123456789abcdef", &["-p a".into()], "x")
-        );
+        assert_ne!(a, task_image_tag(&t, "0123456789abcdef", &["-p a".into()]));
     }
 }
