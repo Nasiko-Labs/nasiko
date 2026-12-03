@@ -325,11 +325,13 @@ fn send_message(endpoint: &str, text: &str, session_id: Option<&str>) -> Result<
             .build(),
     );
 
-    // Attach auth token only when the endpoint is on the active cluster
-    let token = config::active_token()
-        .ok()
-        .flatten()
-        .filter(|_| config::is_active_server(endpoint));
+    // Attach auth token if endpoint matches the active cluster
+    let token = config::active_token().ok().flatten().filter(|_| {
+        config::active_url()
+            .ok()
+            .map(|u| endpoint.starts_with(&u))
+            .unwrap_or(false)
+    });
 
     // Catch a locally-detectable expired token before making the request —
     // the server would only answer with an opaque 401.

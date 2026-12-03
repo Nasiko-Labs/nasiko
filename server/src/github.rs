@@ -6,6 +6,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -17,6 +18,7 @@ use std::collections::HashMap;
 use crate::agent_scaling::{ParkingPolicy, save_parking_policy};
 use crate::agents::upload::BuildJobPayload;
 use crate::agents::utils::set_upload_status;
+use crate::auth::login::request_is_https;
 use nasiko_secrets::SecretsCrypto;
 
 use crate::{auth::Claims, state::AppState};
@@ -31,12 +33,14 @@ pub fn public_router() -> Router<AppState> {
         // can open GitHub consent in a new tab without holding a session token.
         .route("/api/auth/github/login-user", get(github_login_user))
         .route("/api/auth/github/status", get(github_login_configured))
+        .route(GITHUB_START_PATH, get(github_start))
 }
 
 /// Protected routes — served under /api/v1 with require_auth middleware.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/github/login", get(github_login))
+        .route("/github/login-link", get(github_login_link))
         .route("/auth/github/token", get(github_token))
         .route("/github/user", get(github_status))
         .route("/github/repositories", get(github_repos))
@@ -121,6 +125,121 @@ async fn consume_oauth_state(
     Ok(set.is_some())
 }
 
+/// The cookie that binds an OAuth `state` to the browser that asked for it.
+/// GitHub's callback carries the state, so without this anyone can hand their
+/// own consent link to someone else: the victim's GitHub token would then be
+/// stored on the attacker's account (connect), or the victim signed in as the
+/// attacker (login). The value is only ever set in a response to the browser
+/// that started the flow, and the callback refuses a state it does not match.
+const OAUTH_BINDING_COOKIE: &str = "github_oauth";
+
+/// `__Host-` over https, so a sibling host cannot plant the cookie.
+fn binding_cookie_name(secure: bool) -> String {
+    if secure {
+        format!("__Host-{OAUTH_BINDING_COOKIE}")
+    } else {
+        OAUTH_BINDING_COOKIE.to_owned()
+    }
+}
+
+/// Host-only, `HttpOnly`, and `Lax` so it rides the top-level navigation back
+/// from GitHub (and the relay's redirect), which a `Strict` cookie does not.
+fn binding_cookie(value: &str, secure: bool, max_age_secs: i64) -> String {
+    let secure_attr = if secure { " Secure;" } else { "" };
+    format!(
+        "{}={value}; HttpOnly;{secure_attr} Path=/; SameSite=Lax; Max-Age={max_age_secs}",
+        binding_cookie_name(secure)
+    )
+}
+
+/// 32 random bytes as URL-safe base64.
+fn new_browser_nonce() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn binding_cookie_value(headers: &HeaderMap, secure: bool) -> Option<&str> {
+    let name = binding_cookie_name(secure);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|part| part.trim().strip_prefix(name.as_str())?.strip_prefix('='))
+        .filter(|v| !v.is_empty())
+}
+
+/// Whether the browser presenting the callback is the one the state was
+/// minted for. Compares digests, so there is no byte-by-byte early exit.
+fn browser_matches_state(headers: &HeaderMap, state_nonce: &str) -> bool {
+    binding_cookie_value(headers, request_is_https(headers))
+        .is_some_and(|cookie| Sha256::digest(cookie) == Sha256::digest(state_nonce))
+}
+
+/// A fresh browser binding for a GitHub OAuth flow: the nonce to put in the
+/// state, and the `Set-Cookie` value that hands it to the browser starting the
+/// flow. For a flow started by a redirect rather than the JSON routes here (EE's
+/// `/api/auth/github` and `/api/auth/github/connect`); the callback is this one.
+pub fn new_oauth_binding(headers: &HeaderMap) -> (String, String) {
+    let nonce = new_browser_nonce();
+    let cookie = binding_cookie(&nonce, request_is_https(headers), OAUTH_STATE_TTL_SECS);
+    (nonce, cookie)
+}
+
+/// The JSON `{auth_url}` answer that also sets the binding cookie.
+fn auth_url_response(url: String, nonce: &str, headers: &HeaderMap) -> axum::response::Response {
+    let cookie = binding_cookie(nonce, request_is_https(headers), OAUTH_STATE_TTL_SECS);
+    (
+        AppendHeaders([(header::SET_COOKIE, cookie)]),
+        Json(serde_json::json!({"auth_url": url})),
+    )
+        .into_response()
+}
+
+/// Where a start link opens: it sets the binding cookie in whichever browser
+/// opens it, then continues to GitHub.
+const GITHUB_START_PATH: &str = "/api/auth/github/start";
+
+/// How long a start link stays usable. It is single-use too.
+const START_LINK_TTL_SECS: u64 = 300;
+
+fn start_link_key(code: &str) -> String {
+    format!(
+        "oauth:github:start:{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(code.as_bytes()))
+    )
+}
+
+/// Records a one-time start code for `user_id`.
+async fn issue_start_code(
+    redis: &nasiko_redis::SharedRedis,
+    user_id: &str,
+) -> redis::RedisResult<String> {
+    let code = new_browser_nonce();
+    let mut conn = redis.connection().await?;
+    let () = redis::cmd("SET")
+        .arg(start_link_key(&code))
+        .arg(user_id)
+        .arg("EX")
+        .arg(START_LINK_TTL_SECS)
+        .query_async(&mut conn)
+        .await?;
+    Ok(code)
+}
+
+/// The user a start code was issued for, consuming it.
+async fn take_start_code(
+    redis: &nasiko_redis::SharedRedis,
+    code: &str,
+) -> redis::RedisResult<Option<String>> {
+    let mut conn = redis.connection().await?;
+    redis::cmd("GETDEL")
+        .arg(start_link_key(code))
+        .query_async(&mut conn)
+        .await
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 /// `GET /api/github/login`
@@ -135,7 +254,11 @@ const GITHUB_CREDENTIALS_REJECTED: &str = "GitHub rejected this server's OAuth c
 
 /// Returns the GitHub OAuth authorization URL as JSON so the client can open
 /// it in a new tab/popup for the connect flow.
-async fn github_login(State(state): State<AppState>, claims: Claims) -> impl IntoResponse {
+async fn github_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    claims: Claims,
+) -> impl IntoResponse {
     let Some(svc) = state.github_svc.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -144,13 +267,124 @@ async fn github_login(State(state): State<AppState>, claims: Claims) -> impl Int
             .into_response();
     };
 
-    match svc.authorization_url(&claims.sub) {
-        Ok(url) => Json(serde_json::json!({"auth_url": url})).into_response(),
+    let nonce = new_browser_nonce();
+    match svc.authorization_url(&claims.sub, &nonce) {
+        Ok(url) => auth_url_response(url, &nonce, &headers),
         Err(e) => {
             warn!(user = %claims.sub, %e, "failed to build GitHub authorization URL");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "failed to generate authorization URL"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `GET /api/github/login-link`
+///
+/// For a client that opens the consent page in a browser other than its own,
+/// such as the CLI: a one-time link to this server that, opened in a browser
+/// signed in as the caller, sets the binding cookie there and continues to
+/// GitHub. `/github/login`'s cookie would land on the client, not the browser.
+async fn github_login_link(State(state): State<AppState>, claims: Claims) -> impl IntoResponse {
+    let Some(svc) = state.github_svc.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": GITHUB_NOT_CONFIGURED})),
+        )
+            .into_response();
+    };
+    let origin = match svc.callback_origin() {
+        Ok(origin) => origin,
+        Err(e) => {
+            warn!(%e, "GitHub callback URL unusable for a start link");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to generate authorization URL"})),
+            )
+                .into_response();
+        }
+    };
+    match issue_start_code(&state.redis, &claims.sub).await {
+        Ok(code) => Json(serde_json::json!({
+            "auth_url": format!("{origin}{GITHUB_START_PATH}?code={code}"),
+            "expires_in": START_LINK_TTL_SECS,
+        }))
+        .into_response(),
+        Err(e) => {
+            warn!(user = %claims.sub, %e, "could not record a GitHub start link");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "could not start GitHub sign-in, please retry"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StartQuery {
+    code: String,
+}
+
+/// `GET /api/auth/github/start?code=…` (public)
+///
+/// Opens a start link from `/github/login-link`. The browser must be signed in
+/// to Nasiko as the user the link was issued to: otherwise someone could hand
+/// their link to another person, whose GitHub account would then be connected
+/// to theirs. The session cookie is `SameSite=Strict`, so it rides a link
+/// opened from a terminal or typed in, but not one followed from another site.
+async fn github_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<StartQuery>,
+) -> axum::response::Response {
+    let Some(svc) = state.github_svc.as_ref() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, GITHUB_NOT_CONFIGURED).into_response();
+    };
+    let user = match take_start_code(&state.redis, &query.code).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "this link has expired or was already used; run `nasiko github connect` again",
+            )
+                .into_response();
+        }
+        Err(e) => {
+            warn!(%e, "could not read a GitHub start link");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GitHub sign-in is temporarily unavailable, please retry",
+            )
+                .into_response();
+        }
+    };
+    let signed_in = crate::auth::middleware::validate_bearer(&state, &headers)
+        .await
+        .is_ok_and(|claims| claims.sub == user);
+    if !signed_in {
+        warn!(user = %user, "GitHub start link opened without that user's session — refusing");
+        return (
+            StatusCode::FORBIDDEN,
+            "sign in to Nasiko in this browser as the user who ran `nasiko github connect`, \
+             then run it again",
+        )
+            .into_response();
+    }
+    let (nonce, cookie) = new_oauth_binding(&headers);
+    match svc.authorization_url(&user, &nonce) {
+        Ok(url) => (
+            AppendHeaders([(header::SET_COOKIE, cookie)]),
+            Redirect::to(&url),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!(user = %user, %e, "failed to build GitHub authorization URL");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to generate authorization URL",
             )
                 .into_response()
         }
@@ -174,7 +408,7 @@ async fn github_login_configured(State(state): State<AppState>) -> impl IntoResp
 /// it in a new tab for SSO login. Uses `flow="login"` in the state so the
 /// callback handler knows to find/create a user rather than linking an
 /// existing one.
-async fn github_login_user(State(state): State<AppState>) -> impl IntoResponse {
+async fn github_login_user(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let Some(svc) = state.github_svc.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -183,8 +417,9 @@ async fn github_login_user(State(state): State<AppState>) -> impl IntoResponse {
             .into_response();
     };
 
-    match svc.login_authorization_url() {
-        Ok(url) => Json(serde_json::json!({"auth_url": url})).into_response(),
+    let nonce = new_browser_nonce();
+    match svc.login_authorization_url(&nonce) {
+        Ok(url) => auth_url_response(url, &nonce, &headers),
         Err(e) => {
             warn!(%e, "failed to build GitHub login authorization URL");
             (
@@ -265,6 +500,20 @@ async fn github_callback(
     headers: HeaderMap,
     Query(params): Query<CallbackQuery>,
 ) -> impl IntoResponse {
+    // The binding cookie is single-use like the state: cleared on every outcome.
+    let clear = binding_cookie("", request_is_https(&headers), 0);
+    let mut response = complete_github_callback(state, &headers, params).await;
+    if let Ok(value) = header::HeaderValue::from_str(&clear) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+async fn complete_github_callback(
+    state: AppState,
+    headers: &HeaderMap,
+    params: CallbackQuery,
+) -> axum::response::Response {
     let Some(svc) = state.github_svc.as_ref() else {
         return (StatusCode::SERVICE_UNAVAILABLE, GITHUB_NOT_CONFIGURED).into_response();
     };
@@ -282,6 +531,17 @@ async fn github_callback(
         Ok(id) => id,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid user_id in state").into_response(),
     };
+
+    // Checked before the state is consumed, so a link opened in the wrong
+    // browser cannot burn the owner's still-pending attempt.
+    if !browser_matches_state(headers, &oauth_claims.nonce) {
+        warn!(user_id = %user_id, "GitHub OAuth callback: state not started in this browser — rejecting");
+        return (
+            StatusCode::BAD_REQUEST,
+            "this GitHub sign-in was started in a different browser; start it again from Nasiko",
+        )
+            .into_response();
+    }
 
     // Single-use enforcement: a validly signed, non-expired `state` must still
     // only be usable ONCE. Without this, a captured `state` (e.g. via referrer
@@ -329,7 +589,7 @@ async fn github_callback(
     // Dispatch on flow: "login" = SSO sign-in, anything else = connect existing account.
     let flow = oauth_claims.flow.as_deref().unwrap_or("connect");
     if flow == "login" {
-        return github_callback_login(state, token, github_user, &headers).await;
+        return github_callback_login(state, token, github_user, headers).await;
     }
 
     // ── connect flow ─────────────────────────────────────────────────────────
@@ -1000,6 +1260,68 @@ fn connected_page() -> axum::response::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn headers(cookie: Option<&str>, https: bool) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(c) = cookie {
+            h.insert(header::COOKIE, c.parse().unwrap());
+        }
+        if https {
+            h.insert("x-forwarded-proto", "https".parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn the_callback_accepts_only_the_browser_that_started_the_flow() {
+        // The browser that asked for the link carries the nonce the state names.
+        let own = headers(Some("other=1; github_oauth=nonce-a"), false);
+        assert!(browser_matches_state(&own, "nonce-a"));
+        // Someone else's browser has no cookie, or the cookie of its own attempt.
+        assert!(!browser_matches_state(&headers(None, false), "nonce-a"));
+        assert!(!browser_matches_state(
+            &headers(Some("github_oauth=nonce-b"), false),
+            "nonce-a"
+        ));
+        assert!(!browser_matches_state(
+            &headers(Some("github_oauth="), false),
+            ""
+        ));
+    }
+
+    #[test]
+    fn over_https_only_the_host_prefixed_cookie_counts() {
+        let secure = headers(Some("__Host-github_oauth=nonce-a"), true);
+        assert!(browser_matches_state(&secure, "nonce-a"));
+        // A plain-named cookie a sibling host could plant is ignored over https.
+        let planted = headers(Some("github_oauth=nonce-a"), true);
+        assert!(!browser_matches_state(&planted, "nonce-a"));
+    }
+
+    #[test]
+    fn the_binding_cookie_is_host_only_http_only_and_lax() {
+        let (nonce, cookie) = new_oauth_binding(&headers(None, true));
+        assert_eq!(nonce.len(), 43);
+        assert!(
+            cookie.starts_with(&format!("__Host-github_oauth={nonce};")),
+            "{cookie}"
+        );
+        for attr in [
+            "HttpOnly",
+            "Secure",
+            "Path=/",
+            "SameSite=Lax",
+            "Max-Age=600",
+        ] {
+            assert!(cookie.contains(attr), "{cookie} lacks {attr}");
+        }
+        assert!(!cookie.contains("Domain"), "{cookie}");
+        let (_, plain) = new_oauth_binding(&headers(None, false));
+        assert!(
+            plain.starts_with("github_oauth=") && !plain.contains("Secure"),
+            "{plain}"
+        );
+    }
 
     #[tokio::test]
     async fn connected_page_closes_itself_under_its_own_policy() {

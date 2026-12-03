@@ -958,7 +958,7 @@ owner or a superuser via `DELETE`.
 | GET | `/api/mcp/connectors/uploads/{upload_id}` | One upload's durable status (survives the connector's deletion on a failed build) |
 | GET / PATCH / DELETE | `/api/mcp/connectors/{id}` | Read / update / delete an owned connector |
 | GET | `/api/mcp/connectors/{id}/grants` | List an owned connector's grants |
-| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with / unshare from everyone |
+| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with everyone (admin only: `403` for anyone else) / unshare (owner or admin) |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/users/{user_id}` | Share with / unshare from one user |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/agents/{agent_id}` | Share with / unshare from one agent |
 | GET | `/api/mcp/share-targets` | Search users to share a connector with (`?q=`) |
