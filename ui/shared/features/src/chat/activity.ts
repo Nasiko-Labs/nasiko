@@ -37,7 +37,9 @@ export const agentsAsked = (state: Pick<TurnState, 'steps'>): string[] =>
   distinctNames(
     state.steps.flatMap((s) =>
       s.name === DELEGATE_PARALLEL
-        ? (s.subTasks ?? []).map((t) => t.agent).filter(Boolean)
+        ? s.via
+          ? []
+          : (s.subTasks ?? []).map((t) => t.agent).filter(Boolean)
         : topLevelSteps([s]).map((x) => x.name),
     ),
   )

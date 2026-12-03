@@ -104,6 +104,8 @@ pub async fn run_prompt_with_gateway(
         preamble: Some(PREAMBLE.to_string()),
         llm_headers,
         native_history: true,
+        // Some Bedrock models reject `temperature`; don't send the default one.
+        temperature: None,
         ..Default::default()
     };
     let mut orch =

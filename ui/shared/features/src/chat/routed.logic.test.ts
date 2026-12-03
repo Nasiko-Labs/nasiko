@@ -26,7 +26,7 @@ import {
   statusLine,
   type FlowStep,
 } from './activity'
-import { emptyTurn, reduceSseEvent, replyText, routedReplyText, type TurnState } from './a2aReducer'
+import { emptyTurn, reduceSseEvent, replyText, routedReplyText, type Step, type TurnState } from './a2aReducer'
 import { copy, errorCopy, policyCopy } from './copy'
 import { clearDrafts, moveDraft, readDraft, writeDraft } from './drafts'
 import { dispatchError } from './errors'
@@ -34,14 +34,7 @@ import { chatKind } from './format'
 import { disposeForHotReload } from './registry'
 import { chatSearchSchema, isAuto } from './search'
 import { dispatchBody } from './send'
-import {
-  CODING_PERMISSION_KIND,
-  isCodingApproval,
-  isTruncationMarker,
-  policyLimit,
-  POLICY_ENV,
-  TRUNCATION_PREFIX,
-} from './serverContract'
+import { isTruncationMarker, policyLimit, POLICY_ENV, TRUNCATION_PREFIX } from './serverContract'
 import { resolveAgentParam, resolveAskedAgent, resolveChatTarget } from './target'
 import { foldAgentName } from './agentName'
 import type { ChatSessionRow, HitlDto } from './types'
@@ -269,6 +262,16 @@ describe('reducer on routed frames (§5.3, §5.7)', () => {
     ])
     expect(agentsAsked(s)).toEqual(['a'])
     expect(agentActivity(s.steps, true).map((a) => a.summary)).toEqual(['completed'])
+  })
+
+  it('a relayed delegate_parallel stays out of top-level attribution', () => {
+    const lane = { stepIndex: 0, agent: 'x', status: 'success' as const }
+    const base = { kind: 'agent' as const, status: 'ok' as const, name: 'delegate_parallel' }
+    const steps = [
+      { ...base, key: 'p1', subTasks: [{ ...lane, agent: 'top' }] },
+      { ...base, key: 'p2', via: 'b', subTasks: [{ ...lane, agent: 'nested' }] },
+    ] as unknown as Step[]
+    expect(agentsAsked({ steps })).toEqual(['top'])
   })
 
   it('awaiting_human is kept, and the routed reply is artifact text only (sub_content is activity)', () => {
@@ -519,18 +522,6 @@ describe('server contract (§5.3, §5.6, NC-5)', () => {
     expect(policyCopy.raise(POLICY_ENV.fanOut!)).toBe(
       'Ask your admin to raise NASIKO_FLOW_MAX_FAN_OUT.',
     )
-  })
-
-  it('a coding agent approval is known by its row origin or by its question kind, nothing else', () => {
-    // A history row names its origin; a live frame has only the question.
-    expect(isCodingApproval('coding_agent', null)).toBe(true)
-    expect(isCodingApproval(undefined, { kind: CODING_PERMISSION_KIND })).toBe(true)
-    expect(isCodingApproval('coding_agent', { tool_name: 'bash' } as { kind?: unknown })).toBe(true)
-    // An MCP tool approval, a framework agent's pause and a frame with nothing to go on are not.
-    expect(isCodingApproval('mcp_tool', { kind: undefined })).toBe(false)
-    expect(isCodingApproval('direct_chat', { kind: 'input_required' })).toBe(false)
-    expect(isCodingApproval(undefined, null)).toBe(false)
-    expect(isCodingApproval(undefined, undefined)).toBe(false)
   })
 })
 

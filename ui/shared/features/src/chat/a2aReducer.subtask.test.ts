@@ -101,6 +101,21 @@ describe('sub_task nesting', () => {
     expect(s.steps[0].subTasks?.[0].tools).toContain('usda')
   })
 
+  it('a late started/working keeps the finished lane token totals', () => {
+    const s = run([
+      call,
+      sub({ status: 'success', input_tokens: 10, output_tokens: 5 }),
+      sub({ input_tokens: 0, output_tokens: 0 }),
+      sub({ status: 'working', tool: 'late', input_tokens: 0, output_tokens: 0 }),
+    ])
+    expect(s.steps[0].subTasks?.[0]).toMatchObject({
+      status: 'success',
+      inputTokens: 10,
+      outputTokens: 5,
+      tools: ['late'],
+    })
+  })
+
   it('ignores an unknown parent', () => {
     const s = run([call, sub({ parent_id: 'nope' })])
     expect(s.steps[0].subTasks).toBeUndefined()

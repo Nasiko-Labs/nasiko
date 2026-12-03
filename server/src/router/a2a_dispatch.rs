@@ -765,6 +765,7 @@ pub(crate) async fn orchestrator_stream(
     } else {
         nasiko_react_agent::ApiKeySource::Server
     };
+    let custom_provider = platform_custom_provider(&state.db).await;
     let mut config = OrchestratorConfig {
         // `state.config.openai_model` is already loaded via `env_or("OPENAI_MODEL",
         // "gpt-4o-mini")` (oss/config/src/lib.rs) — read that shared, validated
@@ -789,8 +790,12 @@ pub(crate) async fn orchestrator_stream(
         // `OPENAI_API_KEY`) are picked by the router via `DEFAULT_PROVIDER`.
         api_key: saved_key,
         api_key_source,
+        llm_headers: Vec::new(),
+        custom_provider: custom_provider.clone(),
+        native_history: true,
         max_turns: 10,
-        temperature: Some(0.2),
+        // Newer Anthropic models on Bedrock refuse `temperature` (HTTP 400): omit it there.
+        temperature: if custom_provider.is_some() { None } else { Some(0.2) },
         policy: policy.clone(),
         preamble,
         outbound_prefix: org_context,
@@ -948,9 +953,49 @@ pub(crate) async fn orchestrator_stream(
     // Each agent the orchestrator calls authenticates to /api/mcp with its own
     // deploy-time MCP_GATEWAY_TOKEN; the user binding rides the forwarded
     // traceparent + the flow_participants record `CpCallGuard` writes per leg.
+    // `delegate_parallel` (opt-in): fans independent tasks out through the MAF DAG driver.
+    // Never on a continuation, which may not reach any agent.
+    // Its step progress reaches the stream below as `sub_task` parts over this side channel.
+    let (delegate_tx, mut delegate_rx) =
+        tokio::sync::mpsc::unbounded_channel::<super::delegate_tool::DelegateProgress>();
+    let mut extra_tools: Vec<Arc<dyn nasiko_react_agent::ToolDyn>> = if kind == TurnKind::User
+        && super::delegate_tool::offered(
+            std::env::var(super::delegate_tool::ENV_FLAG)
+                .ok()
+                .as_deref(),
+            agents.len(),
+        ) {
+        let roster = agents
+            .iter()
+            .filter_map(|a| {
+                Some(nasiko_orchestrator::maf::delegate::DelegateAgent {
+                    id: Uuid::parse_str(&a.id).ok()?,
+                    name: a.name.clone(),
+                    endpoint: String::new(),
+                })
+            })
+            .collect();
+        let deps = super::delegate_tool::DelegateDeps::from_state(state, user_id).await;
+        vec![Arc::new(
+            super::delegate_tool::DelegateParallelTool::new(deps, roster, user_id)
+                .with_progress(delegate_tx),
+        )]
+    } else {
+        Vec::new()
+    };
+    if kind == TurnKind::User {
+        let cp_claims = crate::auth::Claims {
+            sub: user_id.to_string(),
+            username: String::new(),
+            is_superuser: false,
+            device_id: None,
+        };
+        extra_tools.extend(crate::cp_mcp::tools::build_react_tools(state, &cp_claims));
+    }
     let mut orchestrator = Orchestrator::new(config, RegistrySource::Static(agents))
         .with_a2a_client(a2a_client)
-        .with_guard(guard);
+        .with_guard(guard)
+        .with_extra_tools(extra_tools);
     orchestrator
         .init()
         .await
@@ -985,6 +1030,9 @@ pub(crate) async fn orchestrator_stream(
     // Accumulated orchestrator-turn usage for the terminal `usage_meta` event.
     let mut turn_usage = super::usage_meta::TurnUsage::default();
     let pricing = state.pricing.clone();
+    // Turn of the latest `delegate_parallel` tool_call and the execution id its run reported.
+    let mut delegate_turn: usize = 0;
+    let mut delegate_execution: Option<Uuid> = None;
 
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(to_sse(a2a::status_event(a2a::working(&task_id, &context_id))));
@@ -1043,6 +1091,10 @@ pub(crate) async fn orchestrator_stream(
                             // Record agent invocation in OTel
                             genai_metrics.record_invocation(&agent, "");
 
+                            if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
+                                delegate_turn = turn;
+                                delegate_execution = None;
+                            }
                             let mut payload = json!({
                                 "type": "tool_call",
                                 "agent": agent,
@@ -1076,14 +1128,26 @@ pub(crate) async fn orchestrator_stream(
                             .execute(&db)
                             .await;
 
-                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                            let mut payload = json!({
                                 "type": "tool_result",
                                 "agent": agent,
                                 "result": result,
                                 "success": success,
                                 "turn": turn,
                                 "duration_ms": duration_ms,
-                            })));
+                            });
+                            if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
+                                // Drain anything still queued so the id is present.
+                                while let Ok(p) = delegate_rx.try_recv() {
+                                    if let super::delegate_tool::DelegateProgress::Started { execution_id } = p {
+                                        delegate_execution = Some(execution_id);
+                                    }
+                                }
+                                if let Some(id) = delegate_execution.take() {
+                                    payload["execution_id"] = json!(id.to_string());
+                                }
+                            }
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(payload));
                             yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
                         }
                         OrchestratorEvent::SubStatus { agent, message } => {
@@ -1374,6 +1438,19 @@ pub(crate) async fn orchestrator_stream(
                     }
                 }
 
+                Some(p) = delegate_rx.recv() => {
+                    match p {
+                        super::delegate_tool::DelegateProgress::Started { execution_id } => {
+                            delegate_execution = Some(execution_id);
+                        }
+                        super::delegate_tool::DelegateProgress::Step { execution_id, event } => {
+                            let part = super::delegate_tool::sub_task_part(delegate_turn, execution_id, &event);
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(part));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                    }
+                }
+
                 flow_event = flow_rx.recv() => {
                     let Ok(fe) = flow_event else { continue };
                     yield Ok(flow_event_frame(&task_id, &context_id, &fe));
@@ -1530,6 +1607,28 @@ fn append_current_time_part(
     let tagging = nasiko_agent_proxy::context_part::tagging_for_method(&req.method);
     if let Some(message) = req.params.as_mut().and_then(|p| p.get_mut("message")) {
         crate::current_time::append_current_time(message, clock, tagging);
+    }
+}
+
+/// The `custom_providers` row behind a non-built-in `DEFAULT_PROVIDER` (e.g. `aws-bedrock`),
+/// so the orchestrator's platform call reaches it. `None` for built-ins or on read failure.
+async fn platform_custom_provider(
+    db: &sqlx::PgPool,
+) -> Option<nasiko_llm_router::resolver::CustomProvider> {
+    use nasiko_llm_router::resolver::RegistryStore;
+    let provider = nasiko_llm_router::config::GatewayConfig::from_env().default_provider;
+    if nasiko_llm_router::resolver::is_builtin_provider(&provider) {
+        return None;
+    }
+    match nasiko_llm_router::resolver::PgRegistry::new(db.clone())
+        .fetch_custom_provider(&provider, None)
+        .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(error = %e, provider = %provider, "custom provider read failed");
+            None
+        }
     }
 }
 
@@ -2977,7 +3076,12 @@ fn with_attachment_list<'q>(
     });
     let chips = files
         .iter()
-        .filter(|file| matches!(file.reference, AttachmentRef::Workspace { .. }))
+        .filter(|file| {
+            matches!(
+                file.reference,
+                AttachmentRef::Workspace { .. } | AttachmentRef::UserWorkspace { .. }
+            )
+        })
         .map(|file| describe_file(&file.filename, &file.media_type, file.size_bytes));
     let listed: Vec<String> = inline.chain(chips).collect();
     if listed.is_empty() {

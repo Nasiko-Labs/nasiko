@@ -38,6 +38,7 @@ import { isLivePhase, type LiveTurn, type TurnEnd } from '../turnRegistry'
 import { tuning } from '../tuning'
 import type { ChatMessage } from '../types'
 import { Markdown } from './Markdown'
+import { ParallelGroup } from './ParallelGroup'
 import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 
@@ -280,7 +281,12 @@ export function Activity({
   // "Didn't finish" is its own summary, not a failure.
   const failed =
     rows.filter((r) => r.summary === 'failed' || r.summary === 'mixed').length + policies.length
-  if (!count && !policies.length && !flows?.failed) return null
+  // delegate_parallel lanes: task cards + View run, shown outside the collapsed list (as StepChips).
+  const parallel = (state?.steps ?? []).filter((s) => !s.via && s.subTasks?.length)
+  const lanes = parallel.map((s) => (
+    <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
+  ))
+  if (!count && !policies.length && !parallel.length && !flows?.failed) return null
   if (flows?.failed && !count) {
     return (
       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
@@ -315,6 +321,7 @@ export function Activity({
           </span>
         ) : null}
       </Button>
+      {lanes}
       {open ? (
         <div id={listId} className="space-y-1">
           {/* The turn as a flow: every agent call on one time axis (plans/feat-flows.md F19). */}

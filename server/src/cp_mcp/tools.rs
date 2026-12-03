@@ -297,6 +297,21 @@ pub async fn call_tool(
         .user_uuid()
         .map_err(|(_, msg)| msg.to_string())?;
 
+    if matches!(
+        name,
+        "cp_create_workflow" | "cp_update_workflow" | "cp_delete_workflow" | "cp_run_workflow"
+    ) {
+        let workflow_id = args
+            .get("workflow_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        state
+            .cp_tool_admission
+            .get()
+            .admit(user_id, name, workflow_id)
+            .await?;
+    }
+
     match name {
         "cp_list_agents" => list_agents(state, user_id, claims.is_superuser, args).await,
         "cp_get_agent" => get_agent(state, claims, args).await,

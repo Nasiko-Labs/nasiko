@@ -18,6 +18,41 @@ pub trait CpExtraTools: Send + Sync {
     async fn call(&self, user_id: Uuid, name: &str, args: Value) -> Option<Result<Value, String>>;
 }
 
+/// Feature admission for the built-in control-plane tools that write or run workflows
+/// (`cp_create_workflow`, `cp_update_workflow`, `cp_delete_workflow`, `cp_run_workflow`). The HTTP
+/// `/api/maf/*` routes are gated by edition middleware; the tools write `mafs` directly, so the
+/// edition gets the same say here. `Err` is the message the tool call fails with.
+#[async_trait]
+pub trait CpToolAdmission: Send + Sync {
+    /// `workflow_id` is the workflow the tool targets, when it targets an existing one.
+    async fn admit(&self, user_id: Uuid, tool: &str, workflow_id: Option<Uuid>) -> Result<(), String>;
+}
+
+pub struct AdmitAllCpTools;
+
+#[async_trait]
+impl CpToolAdmission for AdmitAllCpTools {
+    async fn admit(&self, _: Uuid, _: &str, _: Option<Uuid>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub struct SwappableCpToolAdmission(RwLock<Arc<dyn CpToolAdmission>>);
+
+impl SwappableCpToolAdmission {
+    pub fn new(initial: Arc<dyn CpToolAdmission>) -> Self {
+        Self(RwLock::new(initial))
+    }
+
+    pub fn install(&self, new: Arc<dyn CpToolAdmission>) {
+        *self.0.write().expect("cp tool admission lock poisoned") = new;
+    }
+
+    pub fn get(&self) -> Arc<dyn CpToolAdmission> {
+        self.0.read().expect("cp tool admission lock poisoned").clone()
+    }
+}
+
 pub struct NoExtraCpTools;
 
 #[async_trait]

@@ -663,8 +663,9 @@ function applySubTask(s: TurnState, parentId: string, turn: string, task: SubTas
       agent: task.agent || prev.agent,
       executionId: task.executionId || prev.executionId,
       durationMs: task.durationMs ?? prev.durationMs,
-      inputTokens: task.inputTokens ?? prev.inputTokens,
-      outputTokens: task.outputTokens ?? prev.outputTokens,
+      // A late started/working frame carries zero totals: keep the finished lane's usage.
+      inputTokens: keepPrev ? prev.inputTokens : (task.inputTokens ?? prev.inputTokens),
+      outputTokens: keepPrev ? prev.outputTokens : (task.outputTokens ?? prev.outputTokens),
       ...(tools.length ? { tools } : {}),
     }
   }
