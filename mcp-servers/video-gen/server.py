@@ -39,6 +39,19 @@ DEFAULT_BG_COLOR = "#0F172A"
 DEFAULT_ACCENT_COLOR = "#38BDF8"
 DEFAULT_FADE_S = 0.4
 
+# Resource bounds: a single call may not ask for unbounded CPU/memory.
+MAX_WIDTH = 3840
+MAX_HEIGHT = 2160
+MAX_FPS = 60
+MAX_DURATION_S = 120.0
+MAX_BODY_BYTES = 8 * 1024 * 1024
+SUBPROCESS_TIMEOUT_S = float(os.environ.get("VIDEO_GEN_TIMEOUT_S", "300"))
+
+
+def _root() -> Path:
+    """All file paths a tool touches must live under this directory."""
+    return Path(os.environ.get("VIDEO_GEN_ROOT", tempfile.gettempdir())).resolve()
+
 
 class ToolValidationError(ValueError):
     """Raised when tool arguments fail validation."""
@@ -46,6 +59,26 @@ class ToolValidationError(ValueError):
 
 class ToolExecutionError(RuntimeError):
     """Raised when ffmpeg/ffprobe or rendering fails."""
+
+
+def confine_path(path_str: str, root: Path | None = None) -> str:
+    """Resolves `path_str` (relative paths are taken from the root) and refuses
+    anything outside the root, including `..` and symlink escapes."""
+    base = (root or _root()).resolve()
+    p = Path(path_str)
+    resolved = (p if p.is_absolute() else base / p).resolve()
+    if not resolved.is_relative_to(base):
+        raise ToolValidationError(f"path is outside the allowed root: {path_str}")
+    return str(resolved)
+
+
+def check_render_bounds(width: int, height: int, fps: int, duration_s: float) -> None:
+    if width > MAX_WIDTH or height > MAX_HEIGHT:
+        raise ToolValidationError(f"width/height must be <= {MAX_WIDTH}x{MAX_HEIGHT}")
+    if fps > MAX_FPS:
+        raise ToolValidationError(f"fps must be <= {MAX_FPS}")
+    if duration_s > MAX_DURATION_S:
+        raise ToolValidationError(f"duration_s must be <= {MAX_DURATION_S}")
 
 
 # ---------------------------------------------------------------------------
@@ -490,9 +523,12 @@ def _run_subprocess(cmd: list[str], stdin_bytes: bytes | None = None) -> subproc
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
+            timeout=SUBPROCESS_TIMEOUT_S,
         )
     except FileNotFoundError as exc:
         raise ToolExecutionError(f"Required binary not found: {cmd[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ToolExecutionError(f"{cmd[0]} timed out after {SUBPROCESS_TIMEOUT_S}s") from exc
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ToolExecutionError(f"{cmd[0]} failed (exit {proc.returncode}): {err}")
@@ -521,6 +557,8 @@ def tool_render_slide_clip(args: dict[str, Any]) -> dict[str, Any]:
     if bullets is not None and (not isinstance(bullets, list) or not all(isinstance(b, str) for b in bullets)):
         raise ToolValidationError("bullets must be a list of strings")
 
+    output_path = confine_path(output_path)
+    check_render_bounds(width, height, fps, duration_s)
     cmd = build_render_ffmpeg_cmd(
         output_path=output_path,
         width=width,
@@ -543,22 +581,30 @@ def tool_render_slide_clip(args: dict[str, Any]) -> dict[str, Any]:
     )
     total_frames = max(1, int(round(duration_s * fps)))
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdin is not None
-    try:
-        for _ in range(total_frames):
-            proc.stdin.write(frame_bytes)
-        proc.stdin.close()
-        stderr = proc.stderr.read() if proc.stderr else b""
-        rc = proc.wait()
-    except BrokenPipeError:
-        stderr = proc.stderr.read() if proc.stderr else b""
-        rc = proc.wait()
+    # stdout/stderr go to a file, never an unread pipe: ffmpeg filling a 64 KB
+    # pipe buffer while we block on stdin would deadlock both processes.
+    with tempfile.TemporaryFile() as err_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=err_file,
+        )
+        assert proc.stdin is not None
+        try:
+            for _ in range(total_frames):
+                proc.stdin.write(frame_bytes)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            rc = proc.wait(timeout=SUBPROCESS_TIMEOUT_S)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            raise ToolExecutionError(f"ffmpeg timed out after {SUBPROCESS_TIMEOUT_S}s") from exc
+        err_file.seek(0)
+        stderr = err_file.read()[-8192:]
     if rc != 0:
         raise ToolExecutionError(f"ffmpeg failed (exit {rc}): {stderr.decode('utf-8', errors='replace').strip()}")
 
@@ -581,6 +627,8 @@ def tool_concat_videos(args: dict[str, Any]) -> dict[str, Any]:
         raise ToolValidationError("input_paths must be a non-empty list of strings")
     if not isinstance(output_path, str) or not output_path.strip():
         raise ToolValidationError("output_path must be a non-empty string")
+    input_paths = [confine_path(p) for p in input_paths]
+    output_path = confine_path(output_path)
     for p in input_paths:
         if not os.path.exists(p):
             raise ToolValidationError(f"Input file does not exist: {p}")
@@ -610,6 +658,7 @@ def tool_probe_video(args: dict[str, Any]) -> dict[str, Any]:
     input_path = args.get("input_path")
     if not isinstance(input_path, str) or not input_path.strip():
         raise ToolValidationError("input_path must be a non-empty string")
+    input_path = confine_path(input_path)
     if not os.path.exists(input_path):
         raise ToolValidationError(f"Input file does not exist: {input_path}")
 
@@ -628,6 +677,8 @@ def tool_extract_frame(args: dict[str, Any]) -> dict[str, Any]:
         raise ToolValidationError("input_path must be a non-empty string")
     if not isinstance(output_path, str) or not output_path.strip():
         raise ToolValidationError("output_path must be a non-empty string")
+    input_path = confine_path(input_path)
+    output_path = confine_path(output_path)
     if not os.path.exists(input_path):
         raise ToolValidationError(f"Input file does not exist: {input_path}")
 
@@ -763,7 +814,18 @@ class McpHttpHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
+        token = os.environ.get("VIDEO_GEN_TOKEN")
+        if token and self.headers.get("Authorization") != f"Bearer {token}":
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, _jsonrpc_error(None, -32600, "Bad Content-Length"))
+            return
         raw = self.rfile.read(length)
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -786,7 +848,8 @@ class McpHttpHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    host = os.environ.get("HOST", "0.0.0.0")
+    # Loopback by default; exposing it (HOST=0.0.0.0) should go with VIDEO_GEN_TOKEN.
+    host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer((host, port), McpHttpHandler)
     print(f"{SERVER_NAME} listening on http://{host}:{port}/mcp", flush=True)

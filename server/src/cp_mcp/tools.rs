@@ -649,7 +649,7 @@ async fn get_execution(
     let row: Option<(Uuid, String, Option<Value>, Option<i64>, Option<f64>, Option<String>)> =
         if is_superuser {
             sqlx::query_as(
-                "SELECT id, status, step_results, tokens_used, cost_usd, final_output \
+                "SELECT id, status, step_results, tokens_used, cost_usd, output \
                  FROM maf_executions WHERE id = $1",
             )
             .bind(execution_id)
@@ -657,7 +657,7 @@ async fn get_execution(
             .await
         } else {
             sqlx::query_as(
-                "SELECT id, status, step_results, tokens_used, cost_usd, final_output \
+                "SELECT id, status, step_results, tokens_used, cost_usd, output \
                  FROM maf_executions WHERE id = $1 AND user_id = $2",
             )
             .bind(execution_id)

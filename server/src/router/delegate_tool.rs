@@ -192,7 +192,10 @@ impl ToolDyn for DelegateParallelTool {
         let progress = self.progress.clone();
         let handle =
             tokio::spawn(async move { run_one(deps, agents, user_id, &args, progress).await });
+        // Dropping the caller's future (client gone, turn cancelled) aborts the run.
+        let abort = AbortOnDrop(handle.abort_handle());
         Box::pin(async move {
+            let _abort = abort;
             match handle.await {
                 Ok(text) => Ok(text),
                 Err(e) => Ok(format!("delegate_parallel failed: {e}")),
@@ -273,9 +276,69 @@ async fn run_one(
         user_id,
         progress: step_tx.as_ref(),
     };
+    let mut guard = RunGuard {
+        db: deps.db.clone(),
+        execution_id,
+        done: false,
+    };
     let outcome =
         delegate::run_delegation(deps.executor.as_ref(), &ctx, &tasks, &agents, None).await;
-    finish(&deps.db, execution_id, outcome).await
+    let text = finish(&deps.db, execution_id, outcome).await;
+    guard.done = true;
+    text
+}
+
+/// Aborts the spawned run when the caller's future is dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Marks a still-`running` execution `failed` (with spend) if the run panics or is aborted.
+struct RunGuard {
+    db: PgPool,
+    execution_id: Uuid,
+    done: bool,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let reason = if std::thread::panicking() {
+            "delegate_parallel run panicked"
+        } else {
+            "delegate_parallel run aborted"
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(execution_id = %self.execution_id, reason, "delegate_parallel: no runtime to record failure");
+            return;
+        };
+        let db = self.db.clone();
+        let execution_id = self.execution_id;
+        rt.spawn(mark_abandoned(db, execution_id, reason));
+    }
+}
+
+async fn mark_abandoned(db: PgPool, execution_id: Uuid, reason: &'static str) {
+    let spend = nasiko_orchestrator::maf::executor::platform_spend(&db, execution_id).await;
+    let written = sqlx::query(
+        "UPDATE maf_executions SET status = 'failed', error = $1, tokens_used = $2, \
+         cost_usd = $3, completed_at = now() WHERE id = $4 AND status = 'running'",
+    )
+    .bind(reason)
+    .bind(spend.total_tokens)
+    .bind(spend.total_cost_usd)
+    .bind(execution_id)
+    .execute(&db)
+    .await;
+    if let Err(e) = written {
+        tracing::warn!(%execution_id, error = %e, "delegate_parallel: abandoned run not recorded");
+    }
 }
 
 /// Records the outcome on the execution row (as the MAF worker does) and words it for the planner.
