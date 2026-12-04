@@ -48,7 +48,8 @@ export function ParallelGroup({ tasks, executionId }: { tasks: SubTask[]; execut
                   {fmtLatency(t.durationMs)}
                 </span>
               ) : null}
-              {t.inputTokens !== undefined || t.outputTokens !== undefined ? (
+              {/* The step's agent-call tokens are often unreported (0/0): show only real counts. */}
+              {(t.inputTokens ?? 0) > 0 || (t.outputTokens ?? 0) > 0 ? (
                 <span className="text-muted-foreground tabular-nums">
                   {copy.subTaskTokens(t.inputTokens ?? 0, t.outputTokens ?? 0)}
                 </span>

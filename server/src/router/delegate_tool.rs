@@ -116,6 +116,28 @@ pub fn sub_task_part(turn: usize, execution_id: Uuid, e: &StepEvent) -> serde_js
     part
 }
 
+/// Metadata key on a routed assistant row holding its saved `sub_task` lanes.
+pub const SAVED_LANES_KEY: &str = "sub_tasks";
+
+fn is_terminal(status: Option<&str>) -> bool {
+    matches!(status, Some("success" | "failed"))
+}
+
+/// Keep the latest part per (execution, step). A late `started`/`working` never replaces a
+/// finished lane, the same rule the live UI reducer applies.
+pub fn upsert_lane(lanes: &mut Vec<serde_json::Value>, part: &serde_json::Value) {
+    let key = |p: &serde_json::Value| (p["execution_id"].clone(), p["step_index"].clone());
+    match lanes.iter_mut().find(|l| key(l) == key(part)) {
+        Some(l) => {
+            let done = is_terminal(l["status"].as_str());
+            if !done || is_terminal(part["status"].as_str()) {
+                *l = part.clone();
+            }
+        }
+        None => lanes.push(part.clone()),
+    }
+}
+
 fn sub_task_base(turn: usize, execution_id: Uuid, e: &StepEvent) -> serde_json::Value {
     serde_json::json!({
         "type": "sub_task",
@@ -438,5 +460,19 @@ mod tests {
         assert!(!offered(None, 1));
         assert!(offered(Some("true"), 2));
         assert!(offered(Some(" ON "), 3));
+    }
+
+    #[test]
+    fn upsert_lane_keeps_latest_and_never_unfinishes() {
+        let p = |step: u64, status: &str, out: u64| serde_json::json!({"execution_id": "e", "step_index": step, "status": status, "output_tokens": out});
+        let mut lanes = Vec::new();
+        super::upsert_lane(&mut lanes, &p(0, "started", 0));
+        super::upsert_lane(&mut lanes, &p(1, "started", 0));
+        super::upsert_lane(&mut lanes, &p(0, "success", 42));
+        super::upsert_lane(&mut lanes, &p(0, "working", 0));
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0]["status"], "success");
+        assert_eq!(lanes[0]["output_tokens"], 42);
+        assert_eq!(lanes[1]["status"], "started");
     }
 }

@@ -39,6 +39,7 @@ import { tuning } from '../tuning'
 import type { ChatMessage } from '../types'
 import { Markdown } from './Markdown'
 import { ParallelGroup } from './ParallelGroup'
+import { savedParallelSteps } from '../recorded'
 import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 
@@ -277,7 +278,16 @@ export function Activity({
           failed: 0 as const,
         }))
       : []
-  const count = rows.length || nameRows.length
+  // delegate_parallel lanes and the flows names count too: a reloaded parallel turn has no agent rows.
+  const count = new Set(
+    [
+      ...rows.map((r) => r.name),
+      ...nameRows.map((r) => r.name),
+      ...(state ? agentsAsked(state) : []),
+      ...(names ?? []),
+    ],
+  ).size
+
   // "Didn't finish" is its own summary, not a failure.
   const failed =
     rows.filter((r) => r.summary === 'failed' || r.summary === 'mixed').length + policies.length
@@ -405,13 +415,15 @@ export function RoutedSavedReply({
   handlers: RoutedHandlers
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const steps = handlers.stepsFor?.(m.id, m.trace_id)
+  const memSteps = handlers.stepsFor?.(m.id, m.trace_id)
+  // After a reload the in-memory steps are gone; rebuild parallel lanes from the saved row.
+  const steps = memSteps?.length ? memSteps : savedParallelSteps(m.metadata)
   const seen = useSeen(ref)
-  const flows = useFlowAgents(m.trace_id, seen && !steps?.length)
+  const flows = useFlowAgents(m.trace_id, seen && !memSteps?.length)
   const { text, stopped } = splitStopped(m)
   const usage = usageFromMessage(m)
   const traceId = m.trace_id
-  const names = steps?.length ? agentsAsked({ steps }) : (flows.data ?? [])
+  const names = memSteps?.length ? agentsAsked({ steps: memSteps }) : (flows.data ?? [])
   const state = steps?.length ? { steps, agentNotes: {} } : undefined
   return (
     <div ref={ref} className="space-y-2">
@@ -446,7 +458,7 @@ export function RoutedSavedReply({
       <Activity
         state={state}
         live={false}
-        names={state ? undefined : flows.data}
+        names={flows.data}
         agents={ctx.agents}
         traceId={m.trace_id ?? null}
         onViewTrace={(id) => handlers.viewTrace(id, false)}

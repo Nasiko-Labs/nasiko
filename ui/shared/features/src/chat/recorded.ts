@@ -160,6 +160,37 @@ export function subTasksOf(raw: unknown, fallbackExec?: string): SubTask[] | und
   return out.length ? out : undefined
 }
 
+/**
+ * A routed reply's saved `delegate_parallel` lanes (`metadata.sub_tasks`, written by the server), one
+ * step per execution so `ParallelGroup` draws the same cards a live turn showed. Empty → [].
+ */
+export function savedParallelSteps(metadata: unknown): Step[] {
+  if (!isObject(metadata) || !Array.isArray(metadata.sub_tasks)) return []
+  const byExec = new Map<string, unknown[]>()
+  for (const t of metadata.sub_tasks) {
+    if (!isObject(t)) continue
+    const exec = typeof t.execution_id === 'string' ? t.execution_id : ''
+    byExec.set(exec, [...(byExec.get(exec) ?? []), t])
+  }
+  const steps: Step[] = []
+  for (const [exec, raw] of byExec) {
+    const subTasks = subTasksOf(raw, exec)
+    if (!subTasks) continue
+    const failed = subTasks.some((s) => s.status === 'failed')
+    steps.push({
+      key: `saved-parallel-${exec || steps.length}`,
+      kind: 'tool',
+      name: 'delegate_parallel',
+      status: failed ? 'error' : 'ok',
+      association: 'exact',
+      sections: [],
+      ...(exec ? { executionId: exec } : {}),
+      subTasks,
+    } as Step)
+  }
+  return steps
+}
+
 /** Empty: nothing to show but "No output". */
 export const isEmptyValue = (v: unknown) =>
   v === null ||
