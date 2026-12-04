@@ -8,6 +8,8 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState, type HistoryState } from '@tanstack/react-router'
 import { Bot, MoreHorizontal } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import type { ParkedWords } from '@nasiko/app-core/edition/edition'
+import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
   DropdownMenu,
@@ -79,12 +81,14 @@ type Tab = (typeof MINE_TABS)[number]
 /** Columns shown from 640 px; below it the row's summary line carries them. */
 const WIDE = 'hidden sm:table-cell'
 
-const tabLabel = (t: Tab) =>
+const tabLabel = (t: Tab, parked: ParkedWords | null) =>
   t === 'all'
     ? copy.tabAll
     : t === 'harnesses'
       ? copy.tabHarnesses
-      : STATUS[t as DisplayStatus].label
+      : t === 'parked' && parked
+        ? parked.tab
+        : STATUS[t as DisplayStatus].label
 
 export function MyAgentsPage({
   search,
@@ -95,6 +99,8 @@ export function MyAgentsPage({
 }) {
   const me = useQuery(meQuery).data
   const superuser = !!me?.is_superuser
+  // A layer whose plan meters compute names the Parked tab its own way (edition `useParkedWords`).
+  const parked = useSlots().useParkedWords()
   const owner = (superuser && search.owner) || me?.sub
   // Polling follows the watch store, and the page (not each row) steps them:
   // a row that leaves the visible tab or unmounts is still checked until its watch ends.
@@ -241,7 +247,7 @@ export function MyAgentsPage({
                 >
                   {(['all', ...TAB_STATUSES, 'harnesses'] as Tab[]).map((t) => (
                     <TabsTrigger key={t} value={t} aria-controls="your-agents-table">
-                      {tabLabel(t)}{' '}
+                      {tabLabel(t, parked)}{' '}
                       <span className="text-xs text-muted-foreground tabular-nums">{count(t)}</span>
                     </TabsTrigger>
                   ))}
@@ -304,7 +310,7 @@ export function MyAgentsPage({
             ) : (
               <EmptyState
                 icon={Bot}
-                title={copy.noAgentsInTab(tabLabel(tab))}
+                title={copy.noAgentsInTab(tabLabel(tab, parked))}
                 className="border-0"
                 action={
                   <Button size="sm" variant="outline" onClick={() => setSearch({ tab: undefined })}>

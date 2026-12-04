@@ -1614,7 +1614,6 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
           effective_from: priced ? new Date(nowFn() - daysAgo * 86_400_000).toISOString() : null,
           effective_until: null,
           pricing_available: priced,
-          is_voice: false,
         })
         const rows = [row(m.model, 1)]
         // The server returns two open pricing rows for some models (a boot-seed row and a named one); mirror one.
