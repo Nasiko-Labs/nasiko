@@ -38,7 +38,7 @@ import { isLivePhase, type LiveTurn, type TurnEnd } from '../turnRegistry'
 import { tuning } from '../tuning'
 import type { ChatMessage } from '../types'
 import { Markdown } from './Markdown'
-import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
+import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 
 /** What a routed turn needs from its page beyond the v1a handlers. */
@@ -102,21 +102,7 @@ function RoutedStatusLine({ live, now: fixed }: { live: LiveTurn; now?: number }
         ? copy.statusWriting
         : copy.statusWorking
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
-  return (
-    <div
-      className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
-      data-testid="routed-status"
-    >
-      <Spinner />{' '}
-      <span className="min-w-0 truncate" title={text}>
-        {text}
-      </span>
-      {secs * 1000 >= tuning.SLOW_MS ? (
-        <span className="tabular-nums">{copy.elapsed(secs)}</span>
-      ) : null}
-      {secs * 1000 >= tuning.LONG_MS ? <span>{copy.phaseStillWorking}</span> : null}
-    </div>
-  )
+  return <WaitingLine label={text} secs={secs} testId="routed-status" />
 }
 
 /** One agent: summary row, expandable to its calls, its latest excerpt and the links (§5.7). */

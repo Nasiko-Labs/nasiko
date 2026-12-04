@@ -1,8 +1,9 @@
 /**
  * Pieces shared by the direct and routed turn views (plan §7.4; v1b §5.5-§5.7): the usage chip,
- * Copy, and the error notice with its one primary action.
+ * Copy, the live waiting line, and the error notice with its one primary action.
  */
-import { Check, ChevronRight, CircleAlert, Copy } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, Copy, Info, Loader2 } from 'lucide-react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
   Collapsible,
@@ -15,6 +16,7 @@ import { useCopy } from '@nasiko/ui/lib/useCopy'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy, errorCopy } from '../copy'
 import { docAnchor } from '../copyDetails'
+import { tuning } from '../tuning'
 import type { ChatRefusal } from '@nasiko/app-core/edition/edition'
 import type { ChatError } from '../errors'
 import type { TurnUsage } from '../format'
@@ -54,6 +56,93 @@ export function UsageChip({ usage }: { usage: TurnUsage }) {
       </TooltipTrigger>
       {detail ? <TooltipContent>{detail}</TooltipContent> : null}
     </Tooltip>
+  )
+}
+
+/** Whether `ref`'s text is cut off, kept current as the box resizes or the text changes. */
+function useIsCut(ref: RefObject<HTMLElement | null>, text: string): boolean {
+  const [cut, setCut] = useState(false)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const check = () => setCut(el.scrollWidth > el.clientWidth)
+    check()
+    if (typeof ResizeObserver !== 'function') return
+    const ro = new ResizeObserver(check)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [ref, text])
+  return cut
+}
+
+/** One line of the waiting status: ellipsized when the row is narrow, the full text on hover or focus then. */
+function TruncatedText({ text, className }: { text: string; className?: string }) {
+  const ref = useRef<HTMLSpanElement>(null)
+  const cut = useIsCut(ref, text)
+  return (
+    <Tooltip disabled={!cut}>
+      <TooltipTrigger
+        render={
+          <span
+            ref={ref}
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- focusable only while cut off, so keyboard users can read the full text; it has no action, so no button role
+            tabIndex={cut ? 0 : undefined}
+            className={cn('min-w-0 truncate', className)}
+          />
+        }
+      >
+        {text}
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">{text}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+/**
+ * The live "waiting" line under a turn: spinner, what is happening, the elapsed time once slow and the
+ * still-working badge once long. One line; the texts ellipsize instead of wrapping into narrow columns.
+ */
+export function WaitingLine({
+  label,
+  secs,
+  testId,
+}: {
+  label: string
+  secs: number
+  testId?: string
+}) {
+  return (
+    <div
+      className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground"
+      data-testid={testId}
+    >
+      <Loader2 className="size-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
+      <TruncatedText text={label} />
+      {secs * 1000 >= tuning.SLOW_MS ? (
+        <span className="shrink-0 tabular-nums">{copy.elapsed(secs)}</span>
+      ) : null}
+      {secs * 1000 >= tuning.LONG_MS ? (
+        <Tooltip>
+          <TooltipTrigger
+            // A neutral status tag (reassurance, not a warning), plus an info icon and help cursor so the tooltip is discoverable. Focusable only so keyboard users can
+            // open the detail tooltip; it has no action, so no button role.
+            render={
+              <span
+                // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- see above
+                tabIndex={0}
+                className="inline-flex shrink-0 cursor-help items-center gap-1 rounded-sm border border-border bg-muted px-1.5 text-xs leading-5 font-medium text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              />
+            }
+          >
+            {copy.phaseStillWorking}
+            {/* Says the badge has more to read on hover or focus. */}
+            <Info className="size-3" aria-hidden />
+            <span className="sr-only">. {copy.phaseStillWorkingDetail}</span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs">{copy.phaseStillWorkingDetail}</TooltipContent>
+        </Tooltip>
+      ) : null}
+    </div>
   )
 }
 

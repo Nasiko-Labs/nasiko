@@ -10,7 +10,7 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { render, screen, within } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
@@ -171,7 +171,7 @@ describe('RoutedLive resume end states (§5.4: a resume never re-runs)', () => {
 })
 
 describe('RoutedLive while live (§5.5)', () => {
-  it('the status line shows the elapsed time past SLOW_MS and the still-working note past LONG_MS', async () => {
+  it('the status line shows the elapsed time past SLOW_MS and the still-working badge past LONG_MS', async () => {
     await inRouter(
       <RoutedLive
         live={live({ phase: 'streaming', startedAt: 0 })}
@@ -187,6 +187,33 @@ describe('RoutedLive while live (§5.5)', () => {
     expect(line).toHaveTextContent('Working')
     expect(line).toHaveTextContent(`${Math.floor((tuning.LONG_MS + 1000) / 1000)}s`)
     expect(line).toHaveTextContent(/Still working/)
+  })
+
+  it('a status text is a tooltip trigger only while it is cut off', async () => {
+    const tree = (
+      <RoutedLive
+        live={live({ phase: 'streaming', startedAt: 0 })}
+        sessionId="s1"
+        hasSaved={false}
+        now={tuning.LONG_MS + 1000}
+        ctx={ctx}
+        handlers={handlers()}
+        tryAgain={vi.fn()}
+      />
+    )
+    const note = () => screen.findByText('Working on your request…')
+    await inRouter(tree)
+    expect(await note()).not.toHaveAttribute('tabindex')
+    cleanup()
+    const wide = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(500)
+    const narrow = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(100)
+    try {
+      await inRouter(tree)
+      expect(await note()).toHaveAttribute('tabindex', '0')
+    } finally {
+      wide.mockRestore()
+      narrow.mockRestore()
+    }
   })
 
   it('an idle stream says so, with Refresh status', async () => {
