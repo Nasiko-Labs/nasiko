@@ -38,9 +38,7 @@ import { isLivePhase, type LiveTurn, type TurnEnd } from '../turnRegistry'
 import { tuning } from '../tuning'
 import type { ChatMessage } from '../types'
 import { Markdown } from './Markdown'
-import { ParallelGroup } from './ParallelGroup'
-import { savedParallelSteps } from '../recorded'
-import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
+import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 
 /** What a routed turn needs from its page beyond the v1a handlers. */
@@ -104,21 +102,7 @@ function RoutedStatusLine({ live, now: fixed }: { live: LiveTurn; now?: number }
         ? copy.statusWriting
         : copy.statusWorking
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
-  return (
-    <div
-      className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
-      data-testid="routed-status"
-    >
-      <Spinner />{' '}
-      <span className="min-w-0 truncate" title={text}>
-        {text}
-      </span>
-      {secs * 1000 >= tuning.SLOW_MS ? (
-        <span className="tabular-nums">{copy.elapsed(secs)}</span>
-      ) : null}
-      {secs * 1000 >= tuning.LONG_MS ? <span>{copy.phaseStillWorking}</span> : null}
-    </div>
-  )
+  return <WaitingLine label={text} secs={secs} testId="routed-status" />
 }
 
 /** One agent: summary row, expandable to its calls, its latest excerpt and the links (§5.7). */
@@ -278,25 +262,11 @@ export function Activity({
           failed: 0 as const,
         }))
       : []
-  // delegate_parallel lanes and the flows names count too: a reloaded parallel turn has no agent rows.
-  const count = new Set(
-    [
-      ...rows.map((r) => r.name),
-      ...nameRows.map((r) => r.name),
-      ...(state ? agentsAsked(state) : []),
-      ...(names ?? []),
-    ],
-  ).size
-
+  const count = rows.length || nameRows.length
   // "Didn't finish" is its own summary, not a failure.
   const failed =
     rows.filter((r) => r.summary === 'failed' || r.summary === 'mixed').length + policies.length
-  // delegate_parallel lanes: task cards + View run, shown outside the collapsed list (as StepChips).
-  const parallel = (state?.steps ?? []).filter((s) => !s.via && s.subTasks?.length)
-  const lanes = parallel.map((s) => (
-    <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
-  ))
-  if (!count && !policies.length && !parallel.length && !flows?.failed) return null
+  if (!count && !policies.length && !flows?.failed) return null
   if (flows?.failed && !count) {
     return (
       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
@@ -331,7 +301,6 @@ export function Activity({
           </span>
         ) : null}
       </Button>
-      {lanes}
       {open ? (
         <div id={listId} className="space-y-1">
           {/* The turn as a flow: every agent call on one time axis (plans/feat-flows.md F19). */}
@@ -415,15 +384,13 @@ export function RoutedSavedReply({
   handlers: RoutedHandlers
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const memSteps = handlers.stepsFor?.(m.id, m.trace_id)
-  // After a reload the in-memory steps are gone; rebuild parallel lanes from the saved row.
-  const steps = memSteps?.length ? memSteps : savedParallelSteps(m.metadata)
+  const steps = handlers.stepsFor?.(m.id, m.trace_id)
   const seen = useSeen(ref)
-  const flows = useFlowAgents(m.trace_id, seen && !memSteps?.length)
+  const flows = useFlowAgents(m.trace_id, seen && !steps?.length)
   const { text, stopped } = splitStopped(m)
   const usage = usageFromMessage(m)
   const traceId = m.trace_id
-  const names = memSteps?.length ? agentsAsked({ steps: memSteps }) : (flows.data ?? [])
+  const names = steps?.length ? agentsAsked({ steps }) : (flows.data ?? [])
   const state = steps?.length ? { steps, agentNotes: {} } : undefined
   return (
     <div ref={ref} className="space-y-2">
@@ -458,7 +425,7 @@ export function RoutedSavedReply({
       <Activity
         state={state}
         live={false}
-        names={flows.data}
+        names={state ? undefined : flows.data}
         agents={ctx.agents}
         traceId={m.trace_id ?? null}
         onViewTrace={(id) => handlers.viewTrace(id, false)}

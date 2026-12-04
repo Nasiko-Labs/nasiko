@@ -245,7 +245,7 @@ describe('live turn details', () => {
     expect(await screen.findByText(/Raw frames \(debug\) · error · [1-9]\d*/)).toBeInTheDocument()
   })
 
-  it('a slow agent shows the elapsed seconds, then the still-working note', async () => {
+  it('a slow agent shows the elapsed seconds, then the still-working badge', async () => {
     server.use(
       http.post(
         '/api/orchestrator/a2a',
@@ -263,9 +263,9 @@ describe('live turn details', () => {
     expect(screen.queryByText(/^\d+s$/)).toBeNull()
     await vi.advanceTimersByTimeAsync(9_000)
     expect(await screen.findByText(/^\d+s$/)).toBeInTheDocument()
-    expect(screen.queryByText(/^Still working\./)).toBeNull()
+    expect(screen.queryByText(/^Still working$/)).toBeNull()
     await vi.advanceTimersByTimeAsync(22_000)
-    expect(await screen.findByText(/^Still working\./)).toBeInTheDocument()
+    expect(await screen.findByText(/^Still working$/)).toBeInTheDocument()
   })
 
   it('a pending request polls history every PENDING_POLL_MS', async () => {

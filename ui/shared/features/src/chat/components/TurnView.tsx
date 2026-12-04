@@ -24,7 +24,7 @@ import { MessageAttachments } from './Attachments'
 import type { ChatMessage, FilePart, HitlDto } from '../types'
 import { Markdown } from './Markdown'
 import { KnownEmpty, RoutedLive, RoutedSavedReply, type RoutedContext } from './RoutedTurn'
-import { CopyReply, ErrorNotice, UsageChip, type NoticeAction } from './turnParts'
+import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
@@ -157,15 +157,7 @@ function Waiting({
   const now = useNow(1000, fixed)
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
   const label = live.phase === 'creating' ? copy.phaseStarting : copy.phaseWaiting(agentName)
-  return (
-    <div className="flex items-center gap-2 text-sm text-muted-foreground">
-      <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> {label}
-      {secs * 1000 >= tuning.SLOW_MS ? (
-        <span className="tabular-nums">{copy.elapsed(secs)}</span>
-      ) : null}
-      {secs * 1000 >= tuning.LONG_MS ? <span>{copy.phaseStillWorking}</span> : null}
-    </div>
-  )
+  return <WaitingLine label={label} secs={secs} />
 }
 
 /**

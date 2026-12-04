@@ -498,8 +498,9 @@ export const copy = {
   replaceDraft: 'Replace your draft?',
   phaseStarting: 'Starting chat…',
   phaseWaiting: (agent: string) => `Waiting for ${agent}…`,
-  phaseStillWorking:
-    'Still working. You can leave this page; the reply keeps coming while this tab is open.',
+  phaseStillWorking: 'Still working',
+  phaseStillWorkingDetail:
+    'You can leave this page; the reply keeps coming while this tab is open.',
   elapsed: (s: number) => `${s}s`,
   notSent: 'Not sent',
   tryAgain: 'Try again',
