@@ -8,10 +8,12 @@ use async_trait::async_trait;
 use nasiko_llm_router::error::GatewayError;
 use nasiko_llm_router::inbound::{InboundFormat, inbound_for};
 use nasiko_llm_router::ir::{ChatRequest, EmbeddingsRequest, EmbeddingsResponse};
-use nasiko_llm_router::platform::{PlatformCall, PlatformLlm, TranscribeRequest, Transcript};
+use nasiko_llm_router::platform::{
+    EmbeddingRoute, PlatformCall, PlatformLlm, TranscribeRequest, Transcript,
+};
 use nasiko_llm_router::providers::upstream_status;
 use nasiko_orchestrator::llm_backend::{
-    EmbedFailure, EmbedFailureKind, LlmBackend, LlmCallContext, LlmError,
+    EmbedFailure, EmbedFailureKind, LlmBackend, LlmCallContext, LlmError, provider_model_identity,
 };
 
 pub struct RouterBackend {
@@ -52,6 +54,11 @@ fn sorted_failure(error: GatewayError) -> EmbedFailure {
         None => EmbedFailureKind::Outage,
     };
     EmbedFailure::new(kind, error.to_string())
+}
+
+/// The identity of the provider and model an embedding call was routed to.
+fn route_identity(route: &EmbeddingRoute) -> String {
+    provider_model_identity(&route.provider, &route.model)
 }
 
 /// Vectors from an OpenAI-shaped embeddings response, in input order.
@@ -122,8 +129,7 @@ impl LlmBackend for RouterBackend {
     }
 
     fn embedding_identity(&self, model: &str) -> String {
-        let route = self.llm.resolve_embedding(model);
-        format!("{}/{}", route.provider, route.model)
+        route_identity(&self.llm.resolve_embedding(model))
     }
 
     fn can_embed(&self, model: &str) -> bool {
@@ -185,6 +191,31 @@ mod tests {
         let no_key =
             GatewayError::BadRequest("no platform credentials for provider 'openai'".into());
         assert_eq!(sorted_failure(no_key).kind, EmbedFailureKind::Setup);
+    }
+
+    /// A user's own OpenAI key and the router serving the same OpenAI model must name it the
+    /// same way, or that user's vectors look stale to the platform and lose the fallback.
+    #[test]
+    fn a_users_own_key_and_the_router_give_one_identity() {
+        use nasiko_llm_router::GatewayConfig;
+        use nasiko_llm_router::platform::embedding_route;
+        use nasiko_orchestrator::direct_backend::DirectOpenAiBackend;
+
+        let model = "text-embedding-3-small";
+        let own_key = DirectOpenAiBackend::new(reqwest::Client::new(), "sk".into(), String::new());
+        for chat_provider in ["openai", "gemini"] {
+            let cfg = GatewayConfig {
+                default_provider: chat_provider.into(),
+                platform_openai_api_key: "sk".into(),
+                platform_gemini_api_key: "g".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                route_identity(&embedding_route(&cfg, model)),
+                own_key.embedding_identity(model),
+                "chat on {chat_provider}"
+            );
+        }
     }
 
     fn resp(items: serde_json::Value) -> EmbeddingsResponse {

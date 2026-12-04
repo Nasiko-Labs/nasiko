@@ -9,7 +9,9 @@ use std::hash::{Hash, Hasher};
 use async_trait::async_trait;
 use reqwest::Client;
 
-use crate::llm_backend::{EmbedFailure, LlmBackend, LlmCallContext, LlmError};
+use crate::llm_backend::{
+    EmbedFailure, LlmBackend, LlmCallContext, LlmError, provider_model_identity,
+};
 
 /// The OpenAI embeddings API with a user's key. Embeddings only: the router serves chat.
 pub struct DirectOpenAiBackend {
@@ -71,7 +73,7 @@ impl LlmBackend for DirectOpenAiBackend {
     /// `openai/<model>`, the identity the router gives the same OpenAI model, so the two paths'
     /// vectors share one space.
     fn embedding_identity(&self, model: &str) -> String {
-        format!("openai/{model}")
+        provider_model_identity(&self.provider(), model)
     }
 
     fn can_embed(&self, _model: &str) -> bool {
