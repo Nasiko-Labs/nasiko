@@ -19,7 +19,8 @@
     { "id": "tokenops.day", "values": true, "feature": "tokenops", "method": "GET", "path": "/api/observability/finops/spend-calendar/day", "query": { "date": "{prevDay}" } },
     { "id": "tokenops.providers", "feature": "tokenops", "method": "GET", "path": "/api/llm-router/providers", "allow": [
       { "path": "$.data[].display_name", "reason": "only custom-provider groups carry it (ProviderCatalog skip_serializing_if, llm_router/providers.rs ea233d20); only the mock seeds custom providers (5eed0008)", "since": "2026-09-28" },
-      { "path": "$.data[].provider_id", "reason": "only custom-provider groups carry it (ProviderCatalog skip_serializing_if, llm_router/providers.rs ea233d20); only the mock seeds custom providers (5eed0008)", "since": "2026-09-28" }
+      { "path": "$.data[].provider_id", "reason": "only custom-provider groups carry it (ProviderCatalog skip_serializing_if, llm_router/providers.rs ea233d20); only the mock seeds custom providers (5eed0008)", "since": "2026-09-28" },
+      { "path": "$.data[].models[].is_voice", "reason": "added to every model entry after this recording (ModelEntry::is_voice, llm_router/providers.rs 90d78ca28); re-record with a server that has it", "since": "2026-12-04" }
     ] },
     { "id": "tokenops.top-traces", "feature": "tokenops", "method": "GET", "path": "/api/observability/finops/top-traces", "query": { "range": "30d", "sort_by": "cost", "limit": "25" }, "absent": true },
 
