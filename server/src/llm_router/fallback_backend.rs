@@ -63,10 +63,10 @@ impl Breakers {
         }
     }
 
-    /// Both would try the provider: closed, or past their window. Idle breakers act exactly as
-    /// new ones, so dropping them loses nothing.
+    /// Both idle: closed, or past their window with no probe out. Idle breakers act exactly as new
+    /// ones, so dropping them loses nothing.
     fn idle(&self) -> bool {
-        self.search.should_try_provider() && self.storage.should_try_provider()
+        self.search.is_idle() && self.storage.is_idle()
     }
 }
 
@@ -1322,5 +1322,31 @@ mod tests {
             "key 2's breakers lived for its request only"
         );
         assert_eq!(key_two.calls(), 1);
+    }
+
+    /// Searches arriving together after a window send one probe to the provider; the others go
+    /// to the local model at once instead of each waiting on a provider that may still hang.
+    #[tokio::test]
+    async fn after_a_window_one_call_probes_and_the_others_stay_local() {
+        let window = Duration::from_millis(50);
+        let s = setup_with(Duration::from_secs(1), window);
+        s.provider.failing.store(true, Ordering::SeqCst);
+        assert!(search(&s).await.local);
+        assert_eq!(s.provider.calls(), 1);
+
+        tokio::time::sleep(window + Duration::from_millis(20)).await;
+        s.provider.failing.store(false, Ordering::SeqCst);
+        s.provider.answer_after(Duration::from_millis(200));
+        let (probe, second, third) = tokio::join!(search(&s), search(&s), search(&s));
+        assert!(
+            !probe.local,
+            "the probe waited for the provider and got its answer"
+        );
+        assert!(second.local && third.local, "the others didn't wait");
+        assert_eq!(s.provider.calls(), 2, "one probe, not one call per search");
+
+        s.provider.answer_after(Duration::ZERO);
+        assert!(!search(&s).await.local, "the probe closed the breaker");
+        assert_eq!(s.provider.calls(), 3);
     }
 }
