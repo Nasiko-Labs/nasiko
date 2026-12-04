@@ -104,3 +104,42 @@ async fn a_listed_internal_agent_is_in_the_list_for_whoever_may_access_it_only()
     );
     server.cleanup().await;
 }
+
+/// Direct chat to a listed internal agent is a superuser's only: one that a member could otherwise
+/// access (here public, as an edition's grant would make it) is still answered as not found.
+#[tokio::test]
+#[serial]
+async fn only_a_superuser_reaches_a_listed_internal_agent_by_direct_chat() {
+    let server = common::TestServer::start().await;
+    let root = user(&server, "chat-root", true).await;
+    let member = user(&server, "chat-member", false).await;
+    internal_agent(&server, "chat-observer", root, true).await;
+    sqlx::query("UPDATE agents SET is_public = true WHERE name = 'chat-observer'")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "1",
+        "method": "message/send",
+        "params": {
+            "message": {
+                "messageId": Uuid::new_v4().to_string(),
+                "role": "ROLE_USER",
+                "parts": [{ "text": "hello" }]
+            },
+            "metadata": { "agent_id": "chat-observer" }
+        }
+    });
+    let res = common::as_member(
+        server.client.post(server.url("/api/orchestrator/a2a")),
+        &member.to_string(),
+        "chat-member",
+    )
+    .json(&body)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 404);
+    server.cleanup().await;
+}

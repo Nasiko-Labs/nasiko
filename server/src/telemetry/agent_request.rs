@@ -188,14 +188,27 @@ impl AgentCallMeter for AgentRequestMetrics {
     }
 }
 
-/// Whether an agent's JSON-RPC reply (or one event of its stream) reports a failure: a JSON-RPC
-/// `error`, or a task that ended failed, canceled or rejected. The task state is read with the
-/// wire-shape classifier the streaming relays end their exchange on, which also reads the
-/// task-wrapped reply a non-streaming agent sends.
+/// Whether an agent's JSON-RPC reply (or one event of its stream), already parsed, reports a
+/// failure of the agent's own: a task that ended failed or rejected, or a JSON-RPC `error` the
+/// caller did not cause. A canceled task is someone pressing Stop, and a parse error, an unknown
+/// method, bad params or a task that is gone or cannot be canceled answer a bad request, so none
+/// of those is the agent failing.
 pub fn reports_failure(reply: &serde_json::Value) -> bool {
-    reply.get("error").is_some()
-        || nasiko_types::a2a::classify_stream_disposition(&reply.to_string())
-            == nasiko_types::a2a::StreamDisposition::Failed
+    if let Some(error) = reply.get("error") {
+        return !is_callers_error(error);
+    }
+    nasiko_types::a2a::reported_task_state(reply)
+        .is_some_and(|state| state.contains("failed") || state.contains("rejected"))
+}
+
+/// JSON-RPC error codes that answer a request the caller got wrong: parse error, invalid request,
+/// method not found, invalid params, and A2A's task not found, task not cancelable, push
+/// notifications not supported, unsupported operation and content type not supported.
+fn is_callers_error(error: &serde_json::Value) -> bool {
+    matches!(
+        error.get("code").and_then(serde_json::Value::as_i64),
+        Some(-32700 | -32600 | -32601 | -32602 | -32005..=-32001)
+    )
 }
 
 /// Holds one in-flight count. Dropping it on any path (normal return, `?`, a streamed body that
@@ -263,7 +276,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reply_is_ok_only_without_an_error_or_a_failed_task() {
+    fn a_reply_is_ok_unless_the_agent_reports_its_own_failure() {
         let completed = serde_json::json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
             "id": "t", "status": {"state": "TASK_STATE_COMPLETED"}}}});
         let flat_message = serde_json::json!({"jsonrpc": "2.0", "id": "1",
@@ -273,6 +286,12 @@ mod tests {
         let failed_event = serde_json::json!({"jsonrpc": "2.0", "id": "1", "result": {
             "kind": "status-update", "final": true, "status": {"state": "failed"}}});
         let rpc_error = serde_json::json!({"jsonrpc": "2.0", "id": "1",
+            "error": {"code": -32603, "message": "internal error"}});
+        let canceled = serde_json::json!({"jsonrpc": "2.0", "id": "1", "result": {
+            "kind": "status-update", "final": true, "status": {"state": "canceled"}}});
+        let task_not_found = serde_json::json!({"jsonrpc": "2.0", "id": "1",
+            "error": {"code": -32001, "message": "task not found"}});
+        let method_not_found = serde_json::json!({"jsonrpc": "2.0", "id": "1",
             "error": {"code": -32601, "message": "method not found"}});
 
         assert_eq!(
@@ -299,6 +318,14 @@ mod tests {
             RequestOutcome::from_reply(true, &rpc_error),
             RequestOutcome::Error
         );
+        // Someone pressing Stop, or a request the caller got wrong, is not the agent failing.
+        for not_the_agents in [&canceled, &task_not_found, &method_not_found] {
+            assert_eq!(
+                RequestOutcome::from_reply(true, not_the_agents),
+                RequestOutcome::Ok,
+                "{not_the_agents}"
+            );
+        }
     }
 
     fn metrics() -> AgentRequestMetrics {

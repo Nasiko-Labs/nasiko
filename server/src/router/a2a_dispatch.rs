@@ -244,7 +244,7 @@ pub async fn a2a_dispatch_handler(
         // authorize on the resolved id unconditionally. Gating the authz check
         // behind "does target happen to parse as a UUID" let any name-addressed
         // request (the common case from the UI/CLI) skip the check entirely.
-        let agent = resolve_agent(&state, target, user_id).await?;
+        let agent = resolve_agent(&state, target, user_id, claims.is_superuser).await?;
         // Edition-aware view access (superuser short-circuit lives inside the check).
         //
         // Deliberately returns the SAME AgentNotFound response as "no such agent"
@@ -765,7 +765,6 @@ pub(crate) async fn orchestrator_stream(
     } else {
         nasiko_react_agent::ApiKeySource::Server
     };
-    let custom_provider = platform_custom_provider(&state.db).await;
     let mut config = OrchestratorConfig {
         // `state.config.openai_model` is already loaded via `env_or("OPENAI_MODEL",
         // "gpt-4o-mini")` (oss/config/src/lib.rs) — read that shared, validated
@@ -790,16 +789,8 @@ pub(crate) async fn orchestrator_stream(
         // `OPENAI_API_KEY`) are picked by the router via `DEFAULT_PROVIDER`.
         api_key: saved_key,
         api_key_source,
-        llm_headers: Vec::new(),
-        custom_provider: custom_provider.clone(),
-        native_history: true,
         max_turns: 10,
-        // Newer Anthropic models on Bedrock refuse `temperature` (HTTP 400): omit it there.
-        temperature: if custom_provider.is_some() {
-            None
-        } else {
-            Some(0.2)
-        },
+        temperature: Some(0.2),
         policy: policy.clone(),
         preamble,
         outbound_prefix: org_context,
@@ -957,49 +948,9 @@ pub(crate) async fn orchestrator_stream(
     // Each agent the orchestrator calls authenticates to /api/mcp with its own
     // deploy-time MCP_GATEWAY_TOKEN; the user binding rides the forwarded
     // traceparent + the flow_participants record `CpCallGuard` writes per leg.
-    // `delegate_parallel` (opt-in): fans independent tasks out through the MAF DAG driver.
-    // Never on a continuation, which may not reach any agent.
-    // Its step progress reaches the stream below as `sub_task` parts over this side channel.
-    let (delegate_tx, mut delegate_rx) =
-        tokio::sync::mpsc::unbounded_channel::<super::delegate_tool::DelegateProgress>();
-    let mut extra_tools: Vec<Arc<dyn nasiko_react_agent::ToolDyn>> = if kind == TurnKind::User
-        && super::delegate_tool::offered(
-            std::env::var(super::delegate_tool::ENV_FLAG)
-                .ok()
-                .as_deref(),
-            agents.len(),
-        ) {
-        let roster = agents
-            .iter()
-            .filter_map(|a| {
-                Some(nasiko_orchestrator::maf::delegate::DelegateAgent {
-                    id: Uuid::parse_str(&a.id).ok()?,
-                    name: a.name.clone(),
-                    endpoint: String::new(),
-                })
-            })
-            .collect();
-        let deps = super::delegate_tool::DelegateDeps::from_state(state, user_id).await;
-        vec![Arc::new(
-            super::delegate_tool::DelegateParallelTool::new(deps, roster, user_id)
-                .with_progress(delegate_tx),
-        )]
-    } else {
-        Vec::new()
-    };
-    if kind == TurnKind::User {
-        let cp_claims = crate::auth::Claims {
-            sub: user_id.to_string(),
-            username: String::new(),
-            is_superuser: false,
-            device_id: None,
-        };
-        extra_tools.extend(crate::cp_mcp::tools::build_react_tools(state, &cp_claims));
-    }
     let mut orchestrator = Orchestrator::new(config, RegistrySource::Static(agents))
         .with_a2a_client(a2a_client)
-        .with_guard(guard)
-        .with_extra_tools(extra_tools);
+        .with_guard(guard);
     orchestrator
         .init()
         .await
@@ -1034,475 +985,436 @@ pub(crate) async fn orchestrator_stream(
     // Accumulated orchestrator-turn usage for the terminal `usage_meta` event.
     let mut turn_usage = super::usage_meta::TurnUsage::default();
     let pricing = state.pricing.clone();
-    // Turn of the latest `delegate_parallel` tool_call and the execution id its run reported.
-    let mut delegate_turn: usize = 0;
-    let mut delegate_execution: Option<Uuid> = None;
-    // Last `sub_task` part per (execution, step): saved on the reply so a reloaded chat keeps its lanes.
-    let mut saved_lanes: Vec<serde_json::Value> = Vec::new();
 
     let stream = async_stream::stream! {
-            yield Ok::<_, Infallible>(to_sse(a2a::status_event(a2a::working(&task_id, &context_id))));
+        yield Ok::<_, Infallible>(to_sse(a2a::status_event(a2a::working(&task_id, &context_id))));
 
-            // Emit trace_id so the UI can link this response to its distributed trace.
-            {
-                let meta_msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
-                    "type": "trace_meta", "trace_id": flow_id,
-                })));
-                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, meta_msg))));
-            }
+        // Emit trace_id so the UI can link this response to its distributed trace.
+        {
+            let meta_msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                "type": "trace_meta", "trace_id": flow_id,
+            })));
+            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, meta_msg))));
+        }
 
-            let mut content_started = false;
-            // Persist on Usage, before yielding a terminal event. Only attribution
-            // waits for the next ToolCall; client disconnect cannot lose a pending row.
-            let mut pending_usage: Option<crate::usage::TraceUsageKey> = None;
+        let mut content_started = false;
+        // Persist on Usage, before yielding a terminal event. Only attribution
+        // waits for the next ToolCall; client disconnect cannot lose a pending row.
+        let mut pending_usage: Option<crate::usage::TraceUsageKey> = None;
 
-            loop {
-                tokio::select! {
-                    biased;
+        loop {
+            tokio::select! {
+                biased;
 
-                    maybe_event = rx.recv() => {
-                        let Some(event) = maybe_event else { break };
-                        match event {
-                            OrchestratorEvent::Thinking { content } => {
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({"type": "thinking", "content": content})));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                maybe_event = rx.recv() => {
+                    let Some(event) = maybe_event else { break };
+                    match event {
+                        OrchestratorEvent::Thinking { content } => {
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({"type": "thinking", "content": content})));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                        OrchestratorEvent::ToolCall { agent, message, turn, policy_score } => {
+                            if let Some(key) = pending_usage.take() {
+                                // By the candidate's id, not a name lookup: a name is only unique per owner.
+                                let result = sqlx::query(
+                                    "UPDATE trace_usage SET agent_id = COALESCE(agent_id, $3) WHERE trace_id = $1 AND agent_name = $2 AND user_id = $4",
+                                ).bind(&key.trace_id).bind(&key.agent_name).bind(candidates.get(&agent)).bind(user_id).execute(&db).await;
+                                if let Err(error) = result {
+                                    tracing::warn!(%error, "failed to attribute orchestrator usage");
+                                }
                             }
-                            OrchestratorEvent::ToolCall { agent, message, turn, policy_score } => {
-                                if let Some(key) = pending_usage.take() {
-                                    // By the candidate's id, not a name lookup: a name is only unique per owner.
-                                    let result = sqlx::query(
-                                        "UPDATE trace_usage SET agent_id = COALESCE(agent_id, $3) WHERE trace_id = $1 AND agent_name = $2 AND user_id = $4",
-                                    ).bind(&key.trace_id).bind(&key.agent_name).bind(candidates.get(&agent)).bind(user_id).execute(&db).await;
-                                    if let Err(error) = result {
-                                        tracing::warn!(%error, "failed to attribute orchestrator usage");
-                                    }
-                                }
 
-                                // An earlier pause's `awaiting_human` step is closed by
-                                // `hitl/mod.rs::close_resumed_flow_step`, not here: a resumed turn is a
-                                // new `orchestrator_stream` call with its own flow id, so keying on
-                                // this turn's matched nothing — and the orchestrator usually answers
-                                // directly after a resume, so no ToolCall arrives at all.
-    // Built-in tools are not agents: no flow step (parallel lanes live on the reply).
-    if !is_builtin_tool(&agent) {
-                                let _ = sqlx::query(
-                                    r#"INSERT INTO flow_steps (flow_id, step_order, depth, agent_name, caller_agent_name, input_summary, status, created_at)
-                                       VALUES ($1, $2, 1, $3, 'orchestrator', $4, 'running', now())"#,
-                                )
-                                .bind(&flow_id_cleanup)
-                                .bind(turn as i32)
-                                .bind(&agent)
-                                .bind(&message)
-                                .execute(&db)
-                                .await;
+                            // An earlier pause's `awaiting_human` step is closed by
+                            // `hitl/mod.rs::close_resumed_flow_step`, not here: a resumed turn is a
+                            // new `orchestrator_stream` call with its own flow id, so keying on
+                            // this turn's matched nothing — and the orchestrator usually answers
+                            // directly after a resume, so no ToolCall arrives at all.
+                            let _ = sqlx::query(
+                                r#"INSERT INTO flow_steps (flow_id, step_order, depth, agent_name, caller_agent_name, input_summary, status, created_at)
+                                   VALUES ($1, $2, 1, $3, 'orchestrator', $4, 'running', now())"#,
+                            )
+                            .bind(&flow_id_cleanup)
+                            .bind(turn as i32)
+                            .bind(&agent)
+                            .bind(&message)
+                            .execute(&db)
+                            .await;
 
-                                }
-    // Record agent invocation in OTel
-                                genai_metrics.record_invocation(&agent, "");
+                            // Record agent invocation in OTel
+                            genai_metrics.record_invocation(&agent, "");
 
-                                if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
-                                    delegate_turn = turn;
-                                    delegate_execution = None;
-                                }
-                                let mut payload = json!({
-                                    "type": "tool_call",
-                                    "agent": agent,
-                                    "message": message,
-                                    "turn": turn,
-                                });
-                                // Whatever score the operator's policy attached to this
-                                // delegation — on the wire so it is visible in the UI's step
-                                // row, not only in server logs. Added only when there is one,
-                                // rather than sent as an explicit null, so an unconfigured
-                                // deployment emits exactly the event it emitted before this
-                                // seam existed.
-                                if let Some(score) = policy_score {
-                                    payload["policy_score"] = json!(score);
-                                }
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(payload));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                            let mut payload = json!({
+                                "type": "tool_call",
+                                "agent": agent,
+                                "message": message,
+                                "turn": turn,
+                            });
+                            // Whatever score the operator's policy attached to this
+                            // delegation — on the wire so it is visible in the UI's step
+                            // row, not only in server logs. Added only when there is one,
+                            // rather than sent as an explicit null, so an unconfigured
+                            // deployment emits exactly the event it emitted before this
+                            // seam existed.
+                            if let Some(score) = policy_score {
+                                payload["policy_score"] = json!(score);
                             }
-                            OrchestratorEvent::ToolResult { agent, result, success, turn, duration_ms } => {
-                                let status_str = if success { "completed" } else { "failed" };
-                                let _ = sqlx::query(
-                                    r#"UPDATE flow_steps SET status = $3, output_summary = $4,
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(payload));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                        OrchestratorEvent::ToolResult { agent, result, success, turn, duration_ms } => {
+                            let status_str = if success { "completed" } else { "failed" };
+                            let _ = sqlx::query(
+                                r#"UPDATE flow_steps SET status = $3, output_summary = $4,
                                    latency_ms = EXTRACT(EPOCH FROM (now() - created_at))::integer * 1000,
                                    completed_at = now()
                                    WHERE flow_id = $1 AND step_order = $2"#,
-                                )
-                                .bind(&flow_id_cleanup)
-                                .bind(turn as i32)
-                                .bind(status_str)
-                                .bind(&result)
-                                .execute(&db)
-                                .await;
+                            )
+                            .bind(&flow_id_cleanup)
+                            .bind(turn as i32)
+                            .bind(status_str)
+                            .bind(&result)
+                            .execute(&db)
+                            .await;
 
-                                let mut payload = json!({
-                                    "type": "tool_result",
-                                    "agent": agent,
-                                    "result": result,
-                                    "success": success,
-                                    "turn": turn,
-                                    "duration_ms": duration_ms,
-                                });
-                                if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
-                                    // Drain anything still queued so the id is present.
-                                    while let Ok(p) = delegate_rx.try_recv() {
-                                        if let super::delegate_tool::DelegateProgress::Started { execution_id } = p {
-                                            delegate_execution = Some(execution_id);
-                                        }
-                                    }
-                                    if let Some(id) = delegate_execution.take() {
-                                        payload["execution_id"] = json!(id.to_string());
-                                    }
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                                "type": "tool_result",
+                                "agent": agent,
+                                "result": result,
+                                "success": success,
+                                "turn": turn,
+                                "duration_ms": duration_ms,
+                            })));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                        OrchestratorEvent::SubStatus { agent, message } => {
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                                "type": "sub_status",
+                                "agent": agent,
+                                "message": message,
+                            })));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                        OrchestratorEvent::SubContent { agent, content } => {
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                                "type": "sub_content",
+                                "agent": agent,
+                                "content": content,
+                            })));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                        OrchestratorEvent::SubData { via_agent, data } => {
+                            // Relay the nested agent's own structured step
+                            // (already tagged with its own `type`, e.g.
+                            // weave's `agent_invoke`/`agent_result` for its
+                            // sub-agents) instead of leaving it collapsed
+                            // inside the single opaque ToolCall/ToolResult
+                            // above — this is what lets the UI show a called
+                            // orchestrator's own sub-agent spawn/finish.
+                            // `via_agent` is added for attribution only;
+                            // every other field is exactly what the nested
+                            // agent sent, unmodified.
+                            let mut payload = data;
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.entry("via_agent").or_insert_with(|| json!(via_agent));
+                            }
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(payload));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                        OrchestratorEvent::PolicyRejected { agent, reason, turn, kind } => {
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                                "type": "policy_rejected",
+                                "agent": agent,
+                                "reason": reason,
+                                "turn": turn,
+                                "kind": kind,
+                            })));
+                            yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
+                        }
+                        OrchestratorEvent::Usage { usage } => {
+                            let input_tokens = usage.input_tokens;
+                            let output_tokens = usage.output_tokens;
+                            let model = usage.model.clone();
+                            let priced = super::usage_meta::PricedTurn::price(&pricing, usage).await;
+                            turn_usage.add(&priced);
+
+                            pending_usage = match priced.persist(&usage_tracker, user_id, &flow_id_cleanup, None, key_source).await {
+                                Ok(id) => Some(id),
+                                Err(error) => {
+                                    tracing::warn!(%error, "failed to persist orchestrator usage");
+                                    None
                                 }
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(payload));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
-                            }
-                            OrchestratorEvent::SubStatus { agent, message } => {
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
-                                    "type": "sub_status",
-                                    "agent": agent,
-                                    "message": message,
-                                })));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
-                            }
-                            OrchestratorEvent::SubContent { agent, content } => {
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
-                                    "type": "sub_content",
-                                    "agent": agent,
-                                    "content": content,
-                                })));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
-                            }
-                            OrchestratorEvent::SubData { via_agent, data } => {
-                                // Relay the nested agent's own structured step
-                                // (already tagged with its own `type`, e.g.
-                                // weave's `agent_invoke`/`agent_result` for its
-                                // sub-agents) instead of leaving it collapsed
-                                // inside the single opaque ToolCall/ToolResult
-                                // above — this is what lets the UI show a called
-                                // orchestrator's own sub-agent spawn/finish.
-                                // `via_agent` is added for attribution only;
-                                // every other field is exactly what the nested
-                                // agent sent, unmodified.
-                                let mut payload = data;
-                                if let Some(obj) = payload.as_object_mut() {
-                                    obj.entry("via_agent").or_insert_with(|| json!(via_agent));
-                                }
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(payload));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
-                            }
-                            OrchestratorEvent::PolicyRejected { agent, reason, turn, kind } => {
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
-                                    "type": "policy_rejected",
-                                    "agent": agent,
-                                    "reason": reason,
-                                    "turn": turn,
-                                    "kind": kind,
-                                })));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
-                            }
-                            OrchestratorEvent::Usage { usage } => {
-                                let input_tokens = usage.input_tokens;
-                                let output_tokens = usage.output_tokens;
-                                let model = usage.model.clone();
-                                let priced = super::usage_meta::PricedTurn::price(&pricing, usage).await;
-                                turn_usage.add(&priced);
+                            };
 
-                                pending_usage = match priced.persist(&usage_tracker, user_id, &flow_id_cleanup, None, key_source).await {
-                                    Ok(id) => Some(id),
-                                    Err(error) => {
-                                        tracing::warn!(%error, "failed to persist orchestrator usage");
-                                        None
-                                    }
-                                };
-
-                                // Also record in OTel GenAI metrics
-                                genai_metrics.record_tokens(
-                                    input_tokens,
-                                    output_tokens,
-                                    &model,
-                                    "orchestrator",
-                                    "",
-                                );
-                            }
-                            OrchestratorEvent::Content { content } => {
-                                full_reply.push_str(&content);
-                                yield Ok(to_sse(a2a::artifact_event(a2a::text_chunk(
-                                    &task_id, &context_id, &artifact_id, &content, content_started, false,
-                                ))));
-                                content_started = true;
-                            }
-                            OrchestratorEvent::AwaitingHuman { agent, agent_id, pause } => {
-                                // Close out the flow_steps row this pause interrupted instead of
-                                // leaving it at 'running' forever — only ToolResult (never sent on a
-                                // pause) closed it before. This event carries no turn/step_order (unlike
-                                // ToolCall/ToolResult), so matching by (flow_id, agent_name, running)
-                                // alone would be ambiguous if the same agent was called more than once
-                                // earlier in this flow and an earlier call's own close-out silently
-                                // failed (these UPDATEs are fire-and-forget) — that stale 'running' row
-                                // could then be the one this UPDATE hits instead of the current call's.
-                                // The subquery picks only the most recently inserted still-running row
-                                // for this agent (highest step_order), which is always the current call.
-                                let _ = sqlx::query(
-                                    "UPDATE flow_steps SET status = 'awaiting_human', completed_at = now()
+                            // Also record in OTel GenAI metrics
+                            genai_metrics.record_tokens(
+                                input_tokens,
+                                output_tokens,
+                                &model,
+                                "orchestrator",
+                                "",
+                            );
+                        }
+                        OrchestratorEvent::Content { content } => {
+                            full_reply.push_str(&content);
+                            yield Ok(to_sse(a2a::artifact_event(a2a::text_chunk(
+                                &task_id, &context_id, &artifact_id, &content, content_started, false,
+                            ))));
+                            content_started = true;
+                        }
+                        OrchestratorEvent::AwaitingHuman { agent, agent_id, pause } => {
+                            // Close out the flow_steps row this pause interrupted instead of
+                            // leaving it at 'running' forever — only ToolResult (never sent on a
+                            // pause) closed it before. This event carries no turn/step_order (unlike
+                            // ToolCall/ToolResult), so matching by (flow_id, agent_name, running)
+                            // alone would be ambiguous if the same agent was called more than once
+                            // earlier in this flow and an earlier call's own close-out silently
+                            // failed (these UPDATEs are fire-and-forget) — that stale 'running' row
+                            // could then be the one this UPDATE hits instead of the current call's.
+                            // The subquery picks only the most recently inserted still-running row
+                            // for this agent (highest step_order), which is always the current call.
+                            let _ = sqlx::query(
+                                "UPDATE flow_steps SET status = 'awaiting_human', completed_at = now()
                                  WHERE id = (
                                      SELECT id FROM flow_steps
                                       WHERE flow_id = $1 AND agent_name = $2 AND status = 'running'
                                       ORDER BY step_order DESC
                                       LIMIT 1
                                  )",
-                                )
-                                .bind(&flow_id_cleanup)
-                                .bind(&agent)
-                                .execute(&db)
-                                .await;
+                            )
+                            .bind(&flow_id_cleanup)
+                            .bind(&agent)
+                            .execute(&db)
+                            .await;
 
-                                let hitl_kind = match pause.kind {
-                                    a2a::AwaitingHumanKind::InputRequired => nasiko_hitl::HitlKind::InputRequired,
-                                    a2a::AwaitingHumanKind::AuthRequired => nasiko_hitl::HitlKind::AuthRequired,
-                                };
+                            let hitl_kind = match pause.kind {
+                                a2a::AwaitingHumanKind::InputRequired => nasiko_hitl::HitlKind::InputRequired,
+                                a2a::AwaitingHumanKind::AuthRequired => nasiko_hitl::HitlKind::AuthRequired,
+                            };
 
-                                // hitl_requests.agent_id is a real FK to agents(id) — agent_id here is
-                                // always the sub-agent's own UUID string (AgentInfo::id, set from the
-                                // agents-table row this orchestrator discovered, never a display name).
-                                // Goes through the real `HitlStore` (not raw SQL) so a duplicate pause
-                                // for the same task_id is handled idempotently — `create()` catches the
-                                // uq_hitl_pending_per_task collision and returns the existing row
-                                // instead of erroring — and so `expires_at` gets a real TTL instead of
-                                // never expiring.
-                                let persisted = match Uuid::parse_str(&agent_id) {
-                                    Ok(sub_agent_id) => {
-                                        // `pause_question`, not an inline `json!` — direct chat and
-                                        // the orchestrator's own follow-up pauses (`hitl/mod.rs`) both
-                                        // go through it (via `build_pause_question`), hoisting
-                                        // `auth_url`/`provider`/`expected_input` (and the
-                                        // selectable-options extension) to the top level; building
-                                        // this row's `question` by hand instead meant a consumer
-                                        // reading `question.auth_url` got the OAuth link on one row
-                                        // in a paused chain but not another, and every
-                                        // orchestrator-origin options question rendered as a plain
-                                        // text box.
-                                        let question = a2a::pause_question(
-                                            &pause.message,
-                                            (!pause.metadata.is_null()).then(|| pause.metadata.clone()),
-                                            Some(pause.task_id.as_str()),
-                                        );
-                                        hitl_store
-                                            .create(nasiko_hitl::NewHitlRequest::orchestrator(
-                                                hitl_kind,
-                                                sub_agent_id,
-                                                user_id,
-                                                pause.task_id.clone(),
-                                                pause.context_id.clone(),
-                                                context_id.clone(),
-                                                question,
-                                            ))
-                                            .await
-                                            .map_err(|e| e.to_string())
-                                    }
-                                    Err(e) => Err(e.to_string()),
-                                };
+                            // hitl_requests.agent_id is a real FK to agents(id) — agent_id here is
+                            // always the sub-agent's own UUID string (AgentInfo::id, set from the
+                            // agents-table row this orchestrator discovered, never a display name).
+                            // Goes through the real `HitlStore` (not raw SQL) so a duplicate pause
+                            // for the same task_id is handled idempotently — `create()` catches the
+                            // uq_hitl_pending_per_task collision and returns the existing row
+                            // instead of erroring — and so `expires_at` gets a real TTL instead of
+                            // never expiring.
+                            let persisted = match Uuid::parse_str(&agent_id) {
+                                Ok(sub_agent_id) => {
+                                    // `pause_question`, not an inline `json!` — direct chat and
+                                    // the orchestrator's own follow-up pauses (`hitl/mod.rs`) both
+                                    // go through it (via `build_pause_question`), hoisting
+                                    // `auth_url`/`provider`/`expected_input` (and the
+                                    // selectable-options extension) to the top level; building
+                                    // this row's `question` by hand instead meant a consumer
+                                    // reading `question.auth_url` got the OAuth link on one row
+                                    // in a paused chain but not another, and every
+                                    // orchestrator-origin options question rendered as a plain
+                                    // text box.
+                                    let question = a2a::pause_question(
+                                        &pause.message,
+                                        (!pause.metadata.is_null()).then(|| pause.metadata.clone()),
+                                        Some(pause.task_id.as_str()),
+                                    );
+                                    hitl_store
+                                        .create(nasiko_hitl::NewHitlRequest::orchestrator(
+                                            hitl_kind,
+                                            sub_agent_id,
+                                            user_id,
+                                            pause.task_id.clone(),
+                                            pause.context_id.clone(),
+                                            context_id.clone(),
+                                            question,
+                                        ))
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            };
 
-                                // Never report a fake success: if the pending question couldn't be
-                                // recorded, the human will never see it, so the turn must fail loudly
-                                // rather than silently close the stream as if it were fine.
-                                let hitl_row = match persisted {
-                                    Ok(row) => row,
-                                    Err(e) => {
-                                        tracing::error!(error = %e, %agent, "failed to persist HITL pending question");
-                                        let _ = sqlx::query(
-                                            "UPDATE flows SET status = 'failed', error_message = $2 WHERE flow_id = $1",
-                                        )
-                                        .bind(&flow_id_cleanup)
-                                        .bind(&e)
-                                        .execute(&db)
-                                        .await;
-                                        yield Ok(to_sse(a2a::status_event(a2a::failed(
-                                            &task_id, &context_id,
-                                            &format!("could not record pending question for {agent}: {e}"),
-                                        ))));
-                                        break;
-                                    }
-                                };
-
-                                // Mirrors `persist_direct_chat_pause`'s convention — a paused flow is
-                                // not a completed one. Guarded (`status = 'running'`) at the shared
-                                // epilogue below so this stamp isn't immediately overwritten back to
-                                // 'completed'.
-                                let _ = sqlx::query("UPDATE flows SET status = 'paused' WHERE flow_id = $1")
+                            // Never report a fake success: if the pending question couldn't be
+                            // recorded, the human will never see it, so the turn must fail loudly
+                            // rather than silently close the stream as if it were fine.
+                            let hitl_row = match persisted {
+                                Ok(row) => row,
+                                Err(e) => {
+                                    tracing::error!(error = %e, %agent, "failed to persist HITL pending question");
+                                    let _ = sqlx::query(
+                                        "UPDATE flows SET status = 'failed', error_message = $2 WHERE flow_id = $1",
+                                    )
                                     .bind(&flow_id_cleanup)
+                                    .bind(&e)
                                     .execute(&db)
                                     .await;
-                                // Stash the original flow_id for the resume dispatcher (same
-                                // rationale as `persist_direct_chat_pause`).
-                                let _ = sqlx::query(
-                                    "UPDATE hitl_requests SET resume_state = resume_state || $2 WHERE id = $1",
-                                )
-                                .bind(hitl_row.id)
-                                .bind(serde_json::json!({ "flow_id": &flow_id_cleanup }))
+                                    yield Ok(to_sse(a2a::status_event(a2a::failed(
+                                        &task_id, &context_id,
+                                        &format!("could not record pending question for {agent}: {e}"),
+                                    ))));
+                                    break;
+                                }
+                            };
+
+                            // Mirrors `persist_direct_chat_pause`'s convention — a paused flow is
+                            // not a completed one. Guarded (`status = 'running'`) at the shared
+                            // epilogue below so this stamp isn't immediately overwritten back to
+                            // 'completed'.
+                            let _ = sqlx::query("UPDATE flows SET status = 'paused' WHERE flow_id = $1")
+                                .bind(&flow_id_cleanup)
                                 .execute(&db)
                                 .await;
+                            // Stash the original flow_id for the resume dispatcher (same
+                            // rationale as `persist_direct_chat_pause`).
+                            let _ = sqlx::query(
+                                "UPDATE hitl_requests SET resume_state = resume_state || $2 WHERE id = $1",
+                            )
+                            .bind(hitl_row.id)
+                            .bind(serde_json::json!({ "flow_id": &flow_id_cleanup }))
+                            .execute(&db)
+                            .await;
 
-                                // NOTE: no chat_messages checkpoint is written here yet — how a
-                                // resumed-turn checkpoint should be tagged in chat_messages is still
-                                // an open decision (tracker's "Open decision 3" / review finding S5);
-                                // writing one now would mean guessing a shape the resume dispatcher
-                                // (Step 7, not yet built) might not actually read.
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
-                                    "type": "awaiting_human",
-                                    "agent": agent,
-                                    "message": pause.message,
-                                })));
-                                yield Ok(to_sse(a2a::status_event(a2a::awaiting_human(&task_id, &context_id, pause.kind, msg))));
-                                // Frontend discovery (matches direct chat's own convention, §"deliver
-                                // pause metadata on the live stream"): carries `hitl_row.id`, minted
-                                // and durably committed by `hitl_store.create()` above, so the id on
-                                // the wire always already exists in Postgres by the time a client can
-                                // observe it. `Some(&agent)` — unlike direct chat, which never sends
-                                // this because its one stream is always with the one agent the human
-                                // is already talking to, the orchestrator can delegate to any of
-                                // several agents, so the frontend needs to know which one is asking.
-                                yield Ok(build_hitl_stream_event(&hitl_store, &task_id, &context_id, &hitl_row, Some(&agent)).await);
-                                break;
+                            // NOTE: no chat_messages checkpoint is written here yet — how a
+                            // resumed-turn checkpoint should be tagged in chat_messages is still
+                            // an open decision (tracker's "Open decision 3" / review finding S5);
+                            // writing one now would mean guessing a shape the resume dispatcher
+                            // (Step 7, not yet built) might not actually read.
+                            let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(json!({
+                                "type": "awaiting_human",
+                                "agent": agent,
+                                "message": pause.message,
+                            })));
+                            yield Ok(to_sse(a2a::status_event(a2a::awaiting_human(&task_id, &context_id, pause.kind, msg))));
+                            // Frontend discovery (matches direct chat's own convention, §"deliver
+                            // pause metadata on the live stream"): carries `hitl_row.id`, minted
+                            // and durably committed by `hitl_store.create()` above, so the id on
+                            // the wire always already exists in Postgres by the time a client can
+                            // observe it. `Some(&agent)` — unlike direct chat, which never sends
+                            // this because its one stream is always with the one agent the human
+                            // is already talking to, the orchestrator can delegate to any of
+                            // several agents, so the frontend needs to know which one is asking.
+                            yield Ok(build_hitl_stream_event(&hitl_store, &task_id, &context_id, &hitl_row, Some(&agent)).await);
+                            break;
+                        }
+                        OrchestratorEvent::Done { .. } => {
+                            if content_started {
+                                yield Ok(to_sse(a2a::artifact_event(a2a::text_chunk(
+                                    &task_id, &context_id, &artifact_id, "", true, true,
+                                ))));
                             }
-                            OrchestratorEvent::Done { .. } => {
-                                if content_started {
-                                    yield Ok(to_sse(a2a::artifact_event(a2a::text_chunk(
-                                        &task_id, &context_id, &artifact_id, "", true, true,
-                                    ))));
-                                }
 
-                                let summary = super::usage_meta::summarize_flow_usage(
+                            let summary = super::usage_meta::summarize_flow_usage(
+                                &db,
+                                observability.as_ref(),
+                                &flow_id_cleanup,
+                                &turn_usage,
+                                orchestrator_start.elapsed().as_millis() as i64,
+                            )
+                            .await;
+
+                            // Mirrors `agent_proxy.rs` persisting the agent's reply after
+                            // a completed turn — without this, `--session-id` resume has
+                            // no recorded history to actually resume, even though the
+                            // session row and user message (above) now exist.
+                            if !full_reply.is_empty() {
+                                // A refusal is persisted so the human still sees it, but
+                                // tagged so it never re-enters the next turn's reasoning —
+                                // otherwise the model reads its own refusal back as this
+                                // conversation's established behaviour and keeps refusing.
+                                // The policy that produced the text is the one asked to
+                                // recognise it, so this cannot drift from what was emitted.
+                                let is_refusal = policy_for_persist
+                                    .as_ref()
+                                    .is_some_and(|p| p.is_refusal(&full_reply));
+                                super::usage_meta::insert_assistant_message(
                                     &db,
-                                    observability.as_ref(),
+                                    &context_id,
+                                    &full_reply,
+                                    &summary,
                                     &flow_id_cleanup,
-                                    &turn_usage,
-                                    orchestrator_start.elapsed().as_millis() as i64,
+                                    is_refusal,
                                 )
                                 .await;
+                            }
 
-                                // Mirrors `agent_proxy.rs` persisting the agent's reply after
-                                // a completed turn — without this, `--session-id` resume has
-                                // no recorded history to actually resume, even though the
-                                // session row and user message (above) now exist.
-                                if !full_reply.is_empty() {
-                                    // A refusal is persisted so the human still sees it, but
-                                    // tagged so it never re-enters the next turn's reasoning —
-                                    // otherwise the model reads its own refusal back as this
-                                    // conversation's established behaviour and keeps refusing.
-                                    // The policy that produced the text is the one asked to
-                                    // recognise it, so this cannot drift from what was emitted.
-                                    let is_refusal = policy_for_persist
-                                        .as_ref()
-                                        .is_some_and(|p| p.is_refusal(&full_reply));
-                                    super::usage_meta::insert_assistant_message(
-                                        &db,
-                                        &context_id,
-                                        &full_reply,
-                                        &summary,
-                                        &flow_id_cleanup,
-                                        is_refusal,
-                                        &saved_lanes,
-                                    )
-                                    .await;
-                                }
+                            // Terminal usage summary — the UI renders this as the
+                            // message's token/duration/cost chips.
+                            {
+                                let usage_msg = a2a::agent_message(&context_id, &task_id,
+                                    a2a::data_part(summary.to_data_part(&flow_id_cleanup)));
+                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, usage_msg))));
+                            }
 
-                                // Terminal usage summary — the UI renders this as the
-                                // message's token/duration/cost chips.
-                                {
-                                    let usage_msg = a2a::agent_message(&context_id, &task_id,
-                                        a2a::data_part(summary.to_data_part(&flow_id_cleanup)));
-                                    yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, usage_msg))));
-                                }
-
-                                // Record the final reply on the dispatch span
-                                // (moved into this stream so it also spans the
-                                // full streamed exchange, not just the handler).
-                                if capture_content && !full_reply.is_empty() {
-                                    dispatch_span.record(
-                                        "gen_ai.output.messages",
-                                        crate::telemetry::genai_text_message("assistant", &full_reply)
-                                            .as_str(),
-                                    );
-                                }
-
-                                // Record overall operation duration in OTel
-                                genai_metrics.record_operation(
-                                    orchestrator_start.elapsed().as_secs_f64(),
-                                    "orchestrate",
-                                    &orchestrator_model,
-                                    "orchestrator",
-                                    "",
+                            // Record the final reply on the dispatch span
+                            // (moved into this stream so it also spans the
+                            // full streamed exchange, not just the handler).
+                            if capture_content && !full_reply.is_empty() {
+                                dispatch_span.record(
+                                    "gen_ai.output.messages",
+                                    crate::telemetry::genai_text_message("assistant", &full_reply)
+                                        .as_str(),
                                 );
+                            }
 
-                                yield Ok(to_sse(a2a::status_event(a2a::completed(&task_id, &context_id))));
-                                break;
-                            }
-                            OrchestratorEvent::Error { message } => {
-                                super::usage_meta::insert_turn_error(&db, &context_id, &message, &flow_id_cleanup).await;
-                                yield Ok(to_sse(a2a::status_event(a2a::failed(&task_id, &context_id, &message))));
-                                break;
-                            }
+                            // Record overall operation duration in OTel
+                            genai_metrics.record_operation(
+                                orchestrator_start.elapsed().as_secs_f64(),
+                                "orchestrate",
+                                &orchestrator_model,
+                                "orchestrator",
+                                "",
+                            );
+
+                            yield Ok(to_sse(a2a::status_event(a2a::completed(&task_id, &context_id))));
+                            break;
                         }
-                    }
-
-                    Some(p) = delegate_rx.recv() => {
-                        match p {
-                            super::delegate_tool::DelegateProgress::Started { execution_id } => {
-                                delegate_execution = Some(execution_id);
-                            }
-                            super::delegate_tool::DelegateProgress::Step { execution_id, event } => {
-                                let part = super::delegate_tool::sub_task_part(delegate_turn, execution_id, &event);
-                                super::delegate_tool::upsert_lane(&mut saved_lanes, &part);
-                                let msg = a2a::agent_message(&context_id, &task_id, a2a::data_part(part));
-                                yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, msg))));
-                            }
+                        OrchestratorEvent::Error { message } => {
+                            super::usage_meta::insert_turn_error(&db, &context_id, &message, &flow_id_cleanup).await;
+                            yield Ok(to_sse(a2a::status_event(a2a::failed(&task_id, &context_id, &message))));
+                            break;
                         }
-                    }
-
-                    flow_event = flow_rx.recv() => {
-                        let Ok(fe) = flow_event else { continue };
-                        yield Ok(flow_event_frame(&task_id, &context_id, &fe));
                     }
                 }
+
+                flow_event = flow_rx.recv() => {
+                    let Ok(fe) = flow_event else { continue };
+                    yield Ok(flow_event_frame(&task_id, &context_id, &fe));
+                }
             }
+        }
 
-            // IP-3's turn-level saving. Emitted here rather than at each `push_tool_result` because
-            // the loop's spawned task is finished by the time this line runs — the stream exits when
-            // the orchestrator's channel closes — so the tally is complete and this is the one point
-            // where it and the request's identity are both in scope. A pause (HITL) reaches here too,
-            // and the results compressed before the pause are a real saving that the resumed turn does
-            // not re-compress, so it is recorded rather than discarded.
-            crate::telemetry::record_tool_result_savings(
-                &db,
-                &dispatch_span,
-                &compression_tally,
-                crate::telemetry::ToolResultRecord {
-                    user_id,
-                    agent_id: None,
-                    session_id: Some(context_id.clone()),
-                    flow_id: Some(flow_id_cleanup.clone()),
-                },
-            );
+        // IP-3's turn-level saving. Emitted here rather than at each `push_tool_result` because
+        // the loop's spawned task is finished by the time this line runs — the stream exits when
+        // the orchestrator's channel closes — so the tally is complete and this is the one point
+        // where it and the request's identity are both in scope. A pause (HITL) reaches here too,
+        // and the results compressed before the pause are a real saving that the resumed turn does
+        // not re-compress, so it is recorded rather than discarded.
+        crate::telemetry::record_tool_result_savings(
+            &db,
+            &dispatch_span,
+            &compression_tally,
+            crate::telemetry::ToolResultRecord {
+                user_id,
+                agent_id: None,
+                session_id: Some(context_id.clone()),
+                flow_id: Some(flow_id_cleanup.clone()),
+            },
+        );
 
-            // Guarded on `status = 'running'` so a pause (which already stamped 'paused'/'failed'
-            // above, before breaking the loop) isn't immediately overwritten back to 'completed' —
-            // Done/Error never change `flows.status` before reaching here, so this is a no-op change
-            // in behavior for either of those.
-            let _ = sqlx::query(
-                r#"UPDATE flows SET status = 'completed',
+        // Guarded on `status = 'running'` so a pause (which already stamped 'paused'/'failed'
+        // above, before breaking the loop) isn't immediately overwritten back to 'completed' —
+        // Done/Error never change `flows.status` before reaching here, so this is a no-op change
+        // in behavior for either of those.
+        let _ = sqlx::query(
+            r#"UPDATE flows SET status = 'completed',
                duration_ms = EXTRACT(EPOCH FROM (now() - created_at))::bigint * 1000,
                completed_at = now()
                WHERE flow_id = $1 AND status = 'running'"#,
-            )
-            .bind(&flow_id_cleanup)
-            .execute(&db)
-            .await;
+        )
+        .bind(&flow_id_cleanup)
+        .execute(&db)
+        .await;
 
-            flow_events.remove(&flow_id_cleanup).await;
-        };
+        flow_events.remove(&flow_id_cleanup).await;
+    };
 
     Ok(Sse::new(stream).into_response())
 }
@@ -1556,13 +1468,18 @@ async fn resolve_agent(
     state: &AppState,
     target: &str,
     caller: Uuid,
+    caller_is_superuser: bool,
 ) -> Result<AgentRow, A2aDispatchError> {
-    // Excludes `is_internal` agents unconditionally, including for the owning
+    // Excludes `is_internal` agents, including for the owning
     // superuser — this is the platform's only generic A2A entry point, and an
     // internal agent (e.g. Weave's dashboard-generator) must be reachable
     // exclusively through its own dedicated route, never here, or the
     // superuser-ACL-bypass would leak it into ordinary chat
-    // history/usage tracking.
+    // history/usage tracking. The one exception is an internal agent that is
+    // `listed` (migration 0131), for a superuser: shown in their agent lists, so
+    // chatting with it by name is expected. Anyone else never reaches one here,
+    // whatever grant an edition wrote for it. Routing (`routable_agents` below)
+    // never picks one.
     //
     // Also reads the columns `agent_resolver` routes on, so the forward resolves from this row
     // instead of reading it again. `keeps_session_memory` is only ever true for an internal
@@ -1573,13 +1490,15 @@ async fn resolve_agent(
                 is_internal, false AS keeps_session_memory \
          FROM agents \
          WHERE (id::text = $1 OR (name = $1 AND (workload_kind <> $3 OR owner_id = $2))) \
-           AND status IN ('running', 'parked') AND NOT is_internal AND deleted_at IS NULL \
+           AND status IN ('running', 'parked') AND (NOT is_internal OR (listed AND $4)) \
+           AND deleted_at IS NULL \
          ORDER BY id::text = $1 DESC, owner_id = $2 DESC, created_at, id \
          LIMIT 1",
     )
     .bind(target)
     .bind(caller)
     .bind(nasiko_auth::sharing::HARNESS_WORKLOAD_KIND)
+    .bind(caller_is_superuser)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| A2aDispatchError::Internal(e.to_string()))?
@@ -1618,28 +1537,6 @@ fn append_current_time_part(
     let tagging = nasiko_agent_proxy::context_part::tagging_for_method(&req.method);
     if let Some(message) = req.params.as_mut().and_then(|p| p.get_mut("message")) {
         crate::current_time::append_current_time(message, clock, tagging);
-    }
-}
-
-/// The `custom_providers` row behind a non-built-in `DEFAULT_PROVIDER` (e.g. `aws-bedrock`),
-/// so the orchestrator's platform call reaches it. `None` for built-ins or on read failure.
-async fn platform_custom_provider(
-    db: &sqlx::PgPool,
-) -> Option<nasiko_llm_router::resolver::CustomProvider> {
-    use nasiko_llm_router::resolver::RegistryStore;
-    let provider = nasiko_llm_router::config::GatewayConfig::from_env().default_provider;
-    if nasiko_llm_router::resolver::is_builtin_provider(&provider) {
-        return None;
-    }
-    match nasiko_llm_router::resolver::PgRegistry::new(db.clone())
-        .fetch_custom_provider(&provider, None)
-        .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            tracing::warn!(error = %e, provider = %provider, "custom provider read failed");
-            None
-        }
     }
 }
 
@@ -2318,7 +2215,7 @@ async fn agent_stream(
         // much as it does to the streaming branch; without this check the pause was silently
         // flattened into `extract_text`'s ordinary-reply fallback and lost entirely.
         // A transport or parse failure above returned early with the guard still `Error`.
-        request_guard.set_outcome(non_streaming_reply_outcome(reply_status_ok, &resp_body));
+        request_guard.set_outcome(RequestOutcome::from_reply(reply_status_ok, &resp_body));
 
         crate::agents::open_tasks::note_response(&db, agent_id_for_hitl, &resp_body).await;
 
@@ -3087,12 +2984,7 @@ fn with_attachment_list<'q>(
     });
     let chips = files
         .iter()
-        .filter(|file| {
-            matches!(
-                file.reference,
-                AttachmentRef::Workspace { .. } | AttachmentRef::UserWorkspace { .. }
-            )
-        })
+        .filter(|file| matches!(file.reference, AttachmentRef::Workspace { .. }))
         .map(|file| describe_file(&file.filename, &file.media_type, file.size_bytes));
     let listed: Vec<String> = inline.chain(chips).collect();
     if listed.is_empty() {
@@ -3295,7 +3187,7 @@ async fn harness_task_reply(
         Ok(id) => id,
         Err(e) => return Ok(Some(e.into_response())),
     };
-    let agent = resolve_agent(state, target, caller).await?;
+    let agent = resolve_agent(state, target, caller, claims.is_superuser).await?;
     // The same answer as an unknown agent when the caller may not see this one.
     if !crate::acl::can_access_agent(state, claims, agent.id).await {
         return Err(A2aDispatchError::AgentNotFound(target.to_string()));
@@ -3533,18 +3425,6 @@ async fn ensure_coding_chat_session(
 /// resolved by id in `CpCallGuard::before_call`.
 const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
 
-/// Normalize a Python a2a-sdk JSONRPC event to CP native StreamResponse format.
-/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
-/// The per-agent metrics outcome of a non-streaming agent reply: a success status, no JSON-RPC
-/// `error`, and a task that did not end failed. The task state is read with the same wire-shape
-/// classifier the streaming relay ends its exchange on, which (unlike `extract_failure_message`)
-/// also reads the task-wrapped reply a non-streaming agent sends.
-fn non_streaming_reply_outcome(status_ok: bool, body: &serde_json::Value) -> RequestOutcome {
-    let task_failed =
-        a2a::classify_stream_disposition(&body.to_string()) == a2a::StreamDisposition::Failed;
-    RequestOutcome::from_success(status_ok && body.get("error").is_none() && !task_failed)
-}
-
 /// Why the agent's reply stream ended before its final event, in words for the user.
 fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     if err.is_timeout() {
@@ -3556,6 +3436,7 @@ fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     }
 }
 
+/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
 fn extract_failure_message(data: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(data).ok()?;
     let status_update = parsed
@@ -3887,27 +3768,6 @@ pub(crate) fn normalize_agent_event(data: &str, task_id: &str, context_id: &str)
 }
 
 /// A direct agent narrates each tool call as a free-form Working-status message of the form
-/// Orchestrator tools that are built in, not agents. Add every new built-in here.
-/// `matches!` on consts: compiles to string compares, no allocation or table.
-fn is_builtin_tool(name: &str) -> bool {
-    use crate::cp_mcp::tools::{CALL_TOOL, SEARCH_TOOLS};
-    use nasiko_orchestrator::maf::delegate::TOOL_NAME as DELEGATE;
-    matches!(name, DELEGATE | SEARCH_TOOLS | CALL_TOOL)
-}
-
-#[cfg(test)]
-mod builtin_tool_tests {
-    use super::is_builtin_tool;
-
-    #[test]
-    fn builtins_are_not_agents() {
-        assert!(is_builtin_tool("delegate_parallel"));
-        assert!(is_builtin_tool("cp_search_tools"));
-        assert!(is_builtin_tool("cp_call_tool"));
-        assert!(!is_builtin_tool("legal-agent"));
-    }
-}
-
 /// `"{tool_name}: {preview}"` (`oss/agents/*/src/main.rs::status_working`), rather than the
 /// structured `tool_call` data part the orchestrator emits and the chat renders as a tool row.
 /// Split that convention back out — `(tool_name, preview)` — so the dispatch loop can synthesise
@@ -4286,44 +4146,6 @@ mod build_preamble_tests {
             preamble.matches("##").count(),
             1,
             "agent_facts must not be re-headed: {preamble:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod reply_outcome_tests {
-    use super::*;
-
-    #[test]
-    fn a_non_streaming_reply_is_ok_only_without_an_error_or_a_failed_task() {
-        let completed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
-            "id": "t", "status": {"state": "TASK_STATE_COMPLETED"}}}});
-        let flat_message = json!({"jsonrpc": "2.0", "id": "1",
-            "result": {"kind": "message", "parts": [{"kind": "text", "text": "ok"}]}});
-        let failed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
-            "id": "t", "status": {"state": "TASK_STATE_FAILED"}}}});
-        let rpc_error = json!({"jsonrpc": "2.0", "id": "1",
-            "error": {"code": -32601, "message": "method not found"}});
-
-        assert_eq!(
-            non_streaming_reply_outcome(true, &completed),
-            RequestOutcome::Ok
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &flat_message),
-            RequestOutcome::Ok
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(false, &completed),
-            RequestOutcome::Error
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &failed),
-            RequestOutcome::Error
-        );
-        assert_eq!(
-            non_streaming_reply_outcome(true, &rpc_error),
-            RequestOutcome::Error
         );
     }
 }
