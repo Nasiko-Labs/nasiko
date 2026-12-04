@@ -8,6 +8,7 @@ import {
   lastActivity,
   ownHarnessAgent,
   pickHarness,
+  repoInTask,
   runningCount,
   shortRepo,
 } from './logic'
@@ -85,5 +86,35 @@ describe('ownHarnessAgent', () => {
     expect(ownHarnessAgent('codex', undefined, [{ harness: 'codex', agent_id: 's1' }])).toBe('s1')
     expect(ownHarnessAgent('codex', [], [{ harness: 'codex', agent_id: null }])).toBeNull()
     expect(ownHarnessAgent('claude-code', [agent('h1', 'codex')], [])).toBeNull()
+  })
+})
+
+describe('repoInTask', () => {
+  it.each([
+    ['Add tests in https://github.com/acme/web please', 'https://github.com/acme/web'],
+    ['Fix https://github.com/acme/web.', 'https://github.com/acme/web'],
+    ['Fix https://github.com/acme/web/ now', 'https://github.com/acme/web/'],
+    ['Look at https://gitlab.example.com/acme/web.git', 'https://gitlab.example.com/acme/web.git'],
+    ['Clone git@github.com:org/repo.git and fix it', 'git@github.com:org/repo.git'],
+    ['Clone ssh://git@github.com/org/repo.git', 'ssh://git@github.com/org/repo.git'],
+    // Its own words are checked afterwards (repoWords): found as written.
+    ['http://github.com/org/repo', 'http://github.com/org/repo'],
+    ['https://me:token@github.com/org/repo', 'https://me:token@github.com/org/repo'],
+    // The first that reads as a repository, past a docs link.
+    [
+      'See https://docs.example.com/guide then fix (https://github.com/a/b)',
+      'https://github.com/a/b',
+    ],
+  ])('%s → %s', (task, repo) => {
+    expect(repoInTask(task)).toBe(repo)
+  })
+
+  it.each([
+    'Add tests for the date helper',
+    'See https://github.com/acme/web/issues/12',
+    'Read https://docs.example.com/guide',
+    'https://github.com/acme',
+  ])('%s names none', (task) => {
+    expect(repoInTask(task)).toBeNull()
   })
 })

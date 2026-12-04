@@ -4,7 +4,7 @@ export const copy = {
   /** The launcher's heading and what a session is, for someone who has never run one. */
   heading: 'Start a coding session',
   subline:
-    'Describe a task and a coding agent works on it in a private sandbox: it reads and edits files and runs commands. Add a repository to work on your own code. Files are kept between sessions.',
+    'Describe a task and a coding agent works on it in a private sandbox: it reads and edits files and runs commands. Paste a repository link in the task to work on your own code. Files are kept between sessions.',
   loading: 'Loading coding sessions',
   /** The launcher (`components/Launcher.tsx`): Chat's query box, with the agent, mode and repository as chips. */
   start: {
@@ -18,20 +18,14 @@ export const copy = {
     unavailable: "Coding sessions aren't available on this server.",
     unavailableHint:
       'An administrator needs to switch them on. Your past sessions are still listed below.',
-    /** The repository chip and its popover. */
-    repo: 'Repository',
-    repoAdd: 'Add a repository',
-    repoChip: (label: string) => `Repository: ${label}`,
-    repoLabel: 'Repository to work on',
-    repoPlaceholder: 'https://github.com/org/repo',
-    repoHint:
-      'The agent clones it into its sandbox. Private GitHub repositories need GitHub connected. Leave it empty to start in an empty folder.',
-    repoDone: 'Done',
-    repoClear: 'Remove',
+    /** The repository a pasted link names (`repoInTask`), shown as a chip in the box: "Repository: acme/web". */
+    repoFound: 'Repository:',
+    /** The paperclip, held: a coding session's turn is text only (the ACP prompt carries one text block). */
+    attachUnavailable: "Coding sessions can't take files yet",
     /** The query box's accessible name and placeholder. */
     message: (harness: string) => `Task for ${harness}`,
     messagePlaceholder: (harness: string) =>
-      `Describe the task for ${harness}, e.g. “Add tests for the date helper and fix what fails”`,
+      `Describe the task for ${harness}. To work on your code, paste its repository link, e.g. “Add tests for the date helper in https://github.com/acme/web”`,
     /** The session's mode (`components/ModePick.tsx`). */
     mode: 'Mode',
     modesLoading: 'Loading modes',
@@ -45,7 +39,6 @@ export const copy = {
     /** Over the loaded rows: "4 sessions · 1 running", "50+ sessions". */
     count: (n: number, more: boolean, running: number) =>
       `${n}${more ? '+' : ''} ${n === 1 && !more ? 'session' : 'sessions'}${running ? ` · ${running} running` : ''}`,
-    empty: 'No sessions yet. Describe a task above to start one.',
     failed: "Couldn't load your sessions.",
     loadMore: 'Load more',
     loadingMore: 'Loading…',

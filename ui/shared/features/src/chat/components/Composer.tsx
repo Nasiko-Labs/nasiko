@@ -3,8 +3,8 @@
  * chip, the key hint and Send inside it. Locked means Send is disabled; the textarea stays editable and
  * Enter keeps the draft. IME composition Enter is ignored. While a turn streams, Stop receiving takes
  * Send's slot (direct chats only). While a request is pending, Go to request and Start a new chat show
- * inside the card. `/` focuses the box when nothing else takes typing. Where the browser can record, a mic dictates
- * into the box at the cursor (DictateButton).
+ * inside the card. `/` focuses the box when nothing else takes typing. Where the browser can record, a mic beside Send
+ * dictates into the box at the cursor (DictateButton).
  */
 import { ArrowUp, Paperclip, Square } from 'lucide-react'
 import {
@@ -72,6 +72,8 @@ export function Composer({
   inline = false,
   targetSlot,
   attachments,
+  attachUnavailable,
+  textareaClassName,
   value,
   onChange,
   onSend,
@@ -94,6 +96,13 @@ export function Composer({
   targetSlot?: ReactNode
   /** Attachments; omitted where they don't apply, and the paperclip isn't shown (§7.7). */
   attachments?: ComposerAttachments
+  /**
+   * Where files can't be sent at all (a coding session's turn is text only): the paperclip stays, held, and its name and
+   * tooltip say why. Ignored when `attachments` is given.
+   */
+  attachUnavailable?: string
+  /** The box's own size (Code's launcher is taller). */
+  textareaClassName?: string
   value: string
   onChange(v: string): void
   onSend(): void
@@ -236,7 +245,10 @@ export function Composer({
               reason ? 'chat-composer-hint chat-composer-keys' : 'chat-composer-keys'
             }
             aria-invalid={tooLong || undefined}
-            className="field-sizing-content max-h-44 min-h-11 resize-none rounded-xl border-0 bg-transparent px-3 pt-3 shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent"
+            className={cn(
+              'field-sizing-content max-h-44 min-h-11 resize-none rounded-xl border-0 bg-transparent px-3 pt-3 shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 dark:bg-transparent',
+              textareaClassName,
+            )}
           />
           {(mode.kind === 'locked' && mode.newChat) || mode.kind === 'paused' ? (
             <div className="flex flex-wrap items-center gap-2 px-3 pt-1">
@@ -308,8 +320,21 @@ export function Composer({
                   <Paperclip aria-hidden />
                 </Button>
               </>
+            ) : attachUnavailable ? (
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                // Focusable, so its reason can be read: held, never disabled.
+                aria-disabled
+                aria-label={`${copy.attach}: ${attachUnavailable}`}
+                title={attachUnavailable}
+                className="shrink-0 cursor-not-allowed opacity-50 pointer-coarse:size-11"
+                data-testid="attach-unavailable"
+              >
+                <Paperclip aria-hidden />
+              </Button>
             ) : null}
-            {canDictate ? <DictateButton onText={dictated} onError={setDictationError} /> : null}
             {targetSlot}
             <span
               id="chat-composer-keys"
@@ -317,13 +342,18 @@ export function Composer({
             >
               {copy.composerHint}
             </span>
+            {canDictate ? (
+              <span className="ml-auto flex shrink-0 md:ml-0">
+                <DictateButton onText={dictated} onError={setDictationError} />
+              </span>
+            ) : null}
             {mode.kind === 'streaming' ? (
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
                 onClick={onStop}
-                className="ml-auto shrink-0 md:ml-0 pointer-coarse:min-h-11"
+                className={cn('shrink-0 pointer-coarse:min-h-11', !canDictate && 'ml-auto md:ml-0')}
               >
                 <Square aria-hidden /> {mode.stopLabel ?? copy.stopReceiving}
               </Button>
@@ -335,7 +365,8 @@ export function Composer({
                 aria-disabled={!canSend && blocked ? true : undefined}
                 aria-label={copy.send}
                 className={cn(
-                  'ml-auto size-8 shrink-0 rounded-lg p-0 md:ml-0 pointer-coarse:size-11',
+                  'size-8 shrink-0 rounded-lg p-0 pointer-coarse:size-11',
+                  !canDictate && 'ml-auto md:ml-0',
                   !canSend && blocked && 'opacity-50',
                 )}
               >

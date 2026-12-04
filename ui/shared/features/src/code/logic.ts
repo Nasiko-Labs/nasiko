@@ -25,6 +25,29 @@ export function pickHarness(
   )
 }
 
+/** A URL-like run in a task, up to whitespace or a quote or bracket that would close it. */
+const URL_LIKE = /\b(?:(?:https?|ssh):\/\/|git@)[^\s<>"'`()[\]{}]+/gi
+/** Sentence punctuation a pasted link picks up at its end. */
+const TRAILING = /[.,;:!?]+$/
+
+/**
+ * The repository a task names, for the session to clone (`POST /api/sessions` `repo`): the first link in it that reads
+ * as one, as the person pasted it. A repository link is `ssh://…`, `git@host:org/repo`, one ending in `.git`, or an
+ * `http(s)` link to exactly `host/org/repo`, so a link to an issue, a file or a docs page is not one. Its own words
+ * (the scheme, credentials, length) are checked afterwards by `repoWords`, as the server checks them. Null when the
+ * task names none.
+ */
+export function repoInTask(task: string): string | null {
+  for (const [raw] of task.matchAll(URL_LIKE)) {
+    const link = raw.replace(TRAILING, '')
+    if (/^ssh:\/\//i.test(link) || /^git@[^:]+:.+/i.test(link) || /\.git\/?$/i.test(link))
+      return link
+    const path = /^https?:\/\/[^/]+(\/[^?#]*)?$/i.exec(link)?.[1] ?? ''
+    if (path.split('/').filter(Boolean).length === 2) return link
+  }
+  return null
+}
+
 /** A session's repository as `org/repo`, or null for none. */
 export const shortRepo = (repo: string | null | undefined): string | null =>
   repo ? repoLink(repo).label : null

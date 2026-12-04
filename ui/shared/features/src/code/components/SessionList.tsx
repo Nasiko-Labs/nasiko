@@ -10,7 +10,6 @@ import { useRef, useState } from 'react'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
-import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { StateCard } from '@nasiko/ui/composites/state-card'
 import { useFrozenNow } from '@nasiko/app-core/useReturnTick'
 import { relTime } from '@nasiko/features/agents/format'
@@ -40,6 +39,8 @@ export function SessionList({
   const more = !!list.hasNextPage
   // A deleted row takes its menu with it: focus lands on the list's heading.
   const heading = useRef<HTMLHeadingElement>(null)
+  // Nothing until there is a session to show: the launcher above is the whole page for a first visit.
+  if (list.isPending || (!rows.length && !list.isError)) return null
   return (
     <section aria-labelledby="code-sessions" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-baseline justify-between gap-3">
@@ -57,14 +58,7 @@ export function SessionList({
           </span>
         ) : null}
       </div>
-      {list.isPending ? (
-        <div className="space-y-1" aria-busy>
-          <span className="sr-only">{copy.list.loading}</span>
-          {[0, 1, 2].map((i) => (
-            <Skeleton key={i} className="h-12 rounded-md motion-reduce:animate-none" />
-          ))}
-        </div>
-      ) : list.isError && !rows.length ? (
+      {list.isError && !rows.length ? (
         <StateCard
           tone="error"
           title={copy.list.failed}
@@ -79,14 +73,6 @@ export function SessionList({
             </Button>
           }
         />
-      ) : !rows.length ? (
-        <Card
-          render={<p />}
-          className="border-dashed px-4 py-6 text-center text-sm text-muted-foreground shadow-none"
-          data-testid="sessions-empty"
-        >
-          {copy.list.empty}
-        </Card>
       ) : (
         <Card render={<ul />} className="gap-0 divide-y overflow-hidden py-0">
           {rows.map((s) => (
@@ -96,7 +82,13 @@ export function SessionList({
               catalog={catalog}
               carry={carry}
               now={now}
-              onRemoved={() => heading.current?.focus()}
+              onRemoved={() =>
+                // The last one gone takes the list with it: focus goes to the launcher's box instead.
+                (rows.length > 1
+                  ? heading.current
+                  : document.getElementById('chat-composer')
+                )?.focus()
+              }
             />
           ))}
         </Card>

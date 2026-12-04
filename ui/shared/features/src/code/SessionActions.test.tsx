@@ -156,7 +156,9 @@ describe('"Your sessions": Suspend', () => {
     const row = await listRow()
     await fetch(url(SESSION_PATH), { method: 'DELETE' })
     await pick(row, words.suspend)
-    expect(await screen.findByTestId('sessions-empty')).toBeInTheDocument()
+    // The last session gone, the list goes with it: only the launcher.
+    await waitFor(() => expect(screen.queryByTestId('code-session')).toBeNull())
+    expect(screen.getByRole('textbox', { name: /^Task for / })).toHaveFocus()
     await said(words.gone)
   })
 })
@@ -204,7 +206,9 @@ describe('"Your sessions": Delete', () => {
     renderApp('/code')
     await pick(await listRow(), copy.actions.delete)
     await confirmDelete()
-    expect(await screen.findByTestId('sessions-empty')).toBeInTheDocument()
+    // The last session gone, the list goes with it: only the launcher.
+    await waitFor(() => expect(screen.queryByTestId('code-session')).toBeNull())
+    expect(screen.getByRole('textbox', { name: /^Task for / })).toHaveFocus()
     await said(words.deleted)
     expect(codingSessionsMockState().sessions).toEqual([])
     await rec.flush()
@@ -233,7 +237,9 @@ describe('"Your sessions": Delete', () => {
     await fetch(url(SESSION_PATH), { method: 'DELETE' })
     await pick(row, copy.actions.delete)
     await confirmDelete()
-    expect(await screen.findByTestId('sessions-empty')).toBeInTheDocument()
+    // The last session gone, the list goes with it: only the launcher.
+    await waitFor(() => expect(screen.queryByTestId('code-session')).toBeNull())
+    expect(screen.getByRole('textbox', { name: /^Task for / })).toHaveFocus()
     await said(words.gone)
   })
 })
@@ -247,7 +253,9 @@ describe('the workspace', () => {
     await pick(rail, copy.actions.delete)
     await confirmDelete()
     await waitFor(() => expect(router.state.location.pathname).toBe('/code'))
-    expect(await screen.findByTestId('sessions-empty')).toBeInTheDocument()
+    // The last session gone, the list goes with it: only the launcher.
+    expect(await screen.findByRole('textbox', { name: /^Task for / })).toBeInTheDocument()
+    expect(screen.queryByTestId('code-session')).toBeNull()
   })
 
   it("the header's menu offers Suspend while the session runs, and it puts it to sleep", async () => {

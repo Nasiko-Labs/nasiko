@@ -51,24 +51,6 @@ const harnessChip = (name: string) =>
 const modeChip = (name: string) =>
   screen.findByRole('button', { name: modeCopy.triggerLabel(name) })
 
-/** The repository field, in the repository chip's popover (opened first unless it already is). */
-async function repoField() {
-  const open = screen.queryByRole('textbox', { name: copy.start.repoLabel })
-  if (open) return open
-  await userEvent.click(await screen.findByTestId('repo-chip'))
-  return screen.findByRole('textbox', { name: copy.start.repoLabel })
-}
-
-/** Set the repository and close its popover (Done). */
-async function setRepo(value: string, paste = false) {
-  const field = await repoField()
-  if (paste) {
-    await userEvent.click(field)
-    await userEvent.paste(value)
-  } else await userEvent.type(field, value)
-  await userEvent.click(screen.getByRole('button', { name: copy.start.repoDone }))
-}
-
 /** Pick a coding agent from the chip's menu. */
 async function pickHarness(from: string, to: string) {
   await userEvent.click(await harnessChip(from))
@@ -146,7 +128,12 @@ describe('the launcher', () => {
     )
     await userEvent.keyboard('{Escape}')
     expect(message()).toHaveAttribute('placeholder', copy.start.messagePlaceholder('Claude Code'))
-    expect(await repoField()).toHaveAccessibleDescription(copy.start.repoHint)
+    // Files can't reach a coding agent yet: the paperclip says so instead of taking them.
+    expect(screen.getByTestId('attach-unavailable')).toHaveAccessibleName(
+      `${chatCopy.attach}: ${copy.start.attachUnavailable}`,
+    )
+    // No sessions yet: nothing but the launcher.
+    expect(screen.queryByRole('heading', { name: copy.list.title })).toBeNull()
   })
 
   it('?harness=claude-code picks it; a pick is the URL’s and is remembered', async () => {
@@ -332,18 +319,14 @@ describe('an open with no clear answer', () => {
 })
 
 describe('the repository', () => {
-  it('is optional, checked before opening, and a scp-like URL gets its ssh form in one click', async () => {
+  it('is the link the task names, shown in the box; a scp-like one gets its ssh form in one click', async () => {
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
-    await userEvent.type(await findMessage(), 'look')
-    await setRepo('git@github.com:org/repo.git')
+    await userEvent.type(await findMessage(), 'look at git@github.com:org/repo.git')
+    expect(screen.getByTestId('repo-found')).toHaveTextContent('git@github.com:org/repo.git')
     await userEvent.click(startButton())
     const problem = await screen.findByTestId('repo-problem')
     expect(problem).toHaveTextContent(chatCopy.repo.scpLike)
-    // The popover opens again on the field, marked invalid and described by the problem.
-    const field = await screen.findByRole('textbox', { name: copy.start.repoLabel })
-    expect(field).toHaveAttribute('aria-invalid', 'true')
-    expect(field).toHaveAccessibleDescription(expect.stringContaining(chatCopy.repo.scpLike))
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/)).toEqual([])
     await userEvent.click(
@@ -351,10 +334,9 @@ describe('the repository', () => {
         name: chatCopy.repo.useFix('ssh://git@github.com/org/repo.git'),
       }),
     )
-    expect(await repoField()).toHaveValue('ssh://git@github.com/org/repo.git')
+    // The fix takes the link's place in the task.
+    expect(message()).toHaveValue('look at ssh://git@github.com/org/repo.git')
     expect(screen.queryByTestId('repo-problem')).toBeNull()
-    await userEvent.click(screen.getByRole('button', { name: copy.start.repoDone }))
-    expect(screen.getByTestId('repo-chip')).toHaveAccessibleName(copy.start.repoChip('org/repo'))
     await userEvent.click(startButton())
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     await rec.flush()
@@ -364,15 +346,26 @@ describe('the repository', () => {
     rec.stop()
   })
 
+  it('a task without a repository link opens a session with none', async () => {
+    const rec = recordRequestBodies()
+    const { router } = renderApp('/code?harness=codex')
+    await start('Read https://docs.example.com/guide and summarise it')
+    expect(screen.queryByTestId('repo-found')).toBeNull()
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
+    await rec.flush()
+    expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([{ harness: 'codex' }])
+    rec.stop()
+  })
+
   it.each([
     ['http://github.com/org/repo', chatCopy.repo.scheme],
     ['https://me:token@github.com/org/repo', chatCopy.repo.credentials],
-    [`https://github.com/${'a'.repeat(2048)}`, chatCopy.repo.tooLong],
+    [`https://github.com/org/${'a'.repeat(2048)}`, chatCopy.repo.tooLong],
   ])('%s is refused in the browser', async (value, words) => {
     renderApp('/code?harness=codex')
-    await userEvent.type(await findMessage(), 'hi')
     // Pasted: typing 2,000 characters one by one is slow.
-    await setRepo(value, true)
+    await userEvent.click(await findMessage())
+    await userEvent.paste(`fix ${value}`)
     await userEvent.click(startButton())
     expect(await screen.findByTestId('repo-problem')).toHaveTextContent(words)
     expect(codingSessionsMockState().sessions).toEqual([])
@@ -380,16 +373,14 @@ describe('the repository', () => {
 
   it("the server's refusal shows under the box, and the message stays", async () => {
     renderApp('/code?harness=codex')
-    await userEvent.type(await findMessage(), 'clone it')
-    await setRepo('https://example.com/org/repo.git')
-    await userEvent.click(startButton())
+    await start('clone https://example.com/org/repo.git')
     expect(await screen.findByTestId('repo-problem')).toHaveTextContent(
       'repo host is not in the allowed list',
     )
     expect(screen.queryByTestId('open-session-error')).toBeNull()
-    expect(message()).toHaveValue('clone it')
+    expect(message()).toHaveValue('clone https://example.com/org/repo.git')
     // An edit clears it.
-    await userEvent.type(await repoField(), 'x')
+    await userEvent.type(message(), ' now')
     expect(screen.queryByTestId('repo-problem')).toBeNull()
   })
 })
@@ -601,9 +592,16 @@ describe('your sessions', () => {
     )
   })
 
-  it('says none yet when there are none', async () => {
+  it('shows nothing while there are none: only the launcher', async () => {
+    const rec = recordRequests()
     renderApp('/code')
-    expect(await screen.findByTestId('sessions-empty')).toHaveTextContent(copy.list.empty)
+    await findMessage()
+    await waitFor(() => expect(rec.urls.some((u) => u.pathname === '/api/sessions')).toBe(true))
+    // Proves an absence (no late list once the empty page lands).
+    await new Promise((r) => setTimeout(r, 50))
+    expect(screen.queryByRole('heading', { name: copy.list.title })).toBeNull()
+    expect(screen.queryByTestId('code-session')).toBeNull()
+    rec.stop()
   })
 
   it('loads more while the server has more', async () => {
