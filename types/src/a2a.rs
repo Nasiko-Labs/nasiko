@@ -714,22 +714,6 @@ pub enum StreamDisposition {
     Paused,
 }
 
-/// The task state an A2A payload reports, lowercased as sent (`failed`, `task_state_canceled`, ...), from any of
-/// the wire shapes: JSON-RPC-wrapped or bare, `statusUpdate`-nested or flat, or the v1.0 task-wrapped reply (a full
-/// `Task` snapshot with its own `status.state` and no `statusUpdate` wrapper, which a non-streaming agent sends).
-pub fn reported_task_state(parsed: &serde_json::Value) -> Option<String> {
-    let result = parsed.get("result").unwrap_or(parsed);
-    let status_update = result
-        .get("statusUpdate")
-        .or_else(|| parsed.get("statusUpdate"))
-        .or_else(|| result.get("task"))
-        .unwrap_or(result);
-    status_update
-        .pointer("/status/state")
-        .and_then(|s| s.as_str())
-        .map(str::to_ascii_lowercase)
-}
-
 /// Classify one A2A SSE `data:` JSON payload's stream disposition. Supersedes the old
 /// `is_terminal_event` boolean check that only this crate's callers used to have — same JSON
 /// navigation (JSONRPC-wrapped or bare, `statusUpdate`-nested or flat, the 0.3-dialect `final`
@@ -738,16 +722,26 @@ pub fn reported_task_state(parsed: &serde_json::Value) -> Option<String> {
 /// done" — today `input-required` falls through as non-terminal and the caller hangs waiting for
 /// a stream close that never comes.
 pub fn classify_stream_disposition(data: &str) -> StreamDisposition {
-    match serde_json::from_str::<serde_json::Value>(data) {
-        Ok(parsed) => classify_disposition(&parsed),
-        Err(_) => StreamDisposition::Continue,
-    }
-}
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else {
+        return StreamDisposition::Continue;
+    };
+    let result = parsed.get("result").unwrap_or(&parsed);
+    // `.task` handles the non-streaming, v1.0 task-wrapped dialect (a full `Task` snapshot with
+    // its own `status.state`, no `statusUpdate` event wrapper at all) — same fallback
+    // `extract_text` already has, needed here too or a non-streaming pause is never classified
+    // as `Paused` at all (confirmed live: this exact gap let a real agent_proxy.rs pause through
+    // undetected before this fallback was added).
+    let status_update = result
+        .get("statusUpdate")
+        .or_else(|| parsed.get("statusUpdate"))
+        .or_else(|| result.get("task"))
+        .unwrap_or(result);
 
-/// [`classify_stream_disposition`] for a payload the caller has already parsed.
-pub fn classify_disposition(parsed: &serde_json::Value) -> StreamDisposition {
-    let result = parsed.get("result").unwrap_or(parsed);
-    if let Some(state) = reported_task_state(parsed) {
+    if let Some(state) = status_update
+        .pointer("/status/state")
+        .and_then(|s| s.as_str())
+    {
+        let state = state.to_ascii_lowercase();
         if state.contains("input_required") || state.contains("input-required") {
             return StreamDisposition::Paused;
         }
