@@ -324,6 +324,7 @@ function RunCard({
       <CollapsibleContent className="flex flex-col gap-3 border-t px-4 pt-4 pb-2">
         <RunSteps
           steps={run.step_results ?? []}
+          labels={run.step_labels ?? undefined}
           totalTokens={run.tokens_used ?? 0}
           hitl={hitl}
           onHitlChange={onHitlChange}

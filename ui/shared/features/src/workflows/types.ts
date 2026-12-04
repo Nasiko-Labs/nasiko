@@ -108,6 +108,10 @@ export type Execution = z.infer<typeof executionSchema>
 const executionRowSchema = executionSchema.extend({
   workflow_name: nullableString,
   workflow_status: nullableString,
+  /** `dynamic`: an orchestrator `run_dynamic_workflow` run, no saved workflow behind it. */
+  kind: z.enum(['workflow', 'dynamic']).optional(),
+  /** Dynamic runs only: `step_id` → task, from the run's inline definition. */
+  step_labels: z.record(z.string(), z.string()).optional(),
 })
 export type ExecutionRow = z.infer<typeof executionRowSchema>
 

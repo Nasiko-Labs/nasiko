@@ -145,6 +145,11 @@ describe('filterRuns', () => {
     expect(isOrphan(exec({ maf_id: null }))).toBe(true)
     expect(isOrphan(exec({ workflow_status: 'active' }))).toBe(false)
   })
+  it('an orchestrator dynamic run is not an orphan and reads as such', () => {
+    const d = exec({ maf_id: null, workflow_name: null, kind: 'dynamic' })
+    expect(isOrphan(d)).toBe(false)
+    expect(runTitle(d)).toBe('Dynamic workflow #7')
+  })
 })
 
 describe('run helpers', () => {

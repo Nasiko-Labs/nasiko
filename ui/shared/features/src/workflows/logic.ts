@@ -105,10 +105,11 @@ const STATUS_FILTER: Record<Exclude<RunStatusFilter, 'all'>, string[]> = {
 const AGE_DAYS: Record<Exclude<RunAgeFilter, 'any'>, number> = { '1d': 1, '7d': 7, '30d': 30 }
 
 /** The runs list's card title; a gone workflow reads as such (and is searchable as such). */
+export const isDynamic = (r: ExecutionRow) => r.kind === 'dynamic'
 export const runTitle = (r: ExecutionRow) =>
-  `${r.workflow_name || 'Deleted workflow'} #${r.execution_number}`
+  `${r.workflow_name || (isDynamic(r) ? 'Dynamic workflow' : 'Deleted workflow')} #${r.execution_number}`
 export const isOrphan = (r: ExecutionRow) =>
-  !r.maf_id || !r.workflow_name || r.workflow_status === 'deleted'
+  !isDynamic(r) && (!r.maf_id || !r.workflow_name || r.workflow_status === 'deleted')
 
 /** Client-side, over the fetched page only. */
 export function filterRuns(
