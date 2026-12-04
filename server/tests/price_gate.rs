@@ -237,9 +237,11 @@ async fn catalog_models_of(server: &common::TestServer, admin: Uuid, label: &str
     models
 }
 
+/// The gate decides tier routing and calls, not what the picker shows: a gated provider lists
+/// every model it serves, whatever priced it and whether anything did.
 #[tokio::test]
 #[serial]
-async fn the_model_picker_hides_what_a_gated_provider_has_no_trusted_price_for() {
+async fn the_model_picker_lists_everything_a_gated_provider_serves() {
     let server = common::TestServer::start().await;
     let admin = seed_provider(&server, "own-together", TOGETHER_BASE).await;
     for model in [
@@ -264,11 +266,20 @@ async fn the_model_picker_hides_what_a_gated_provider_has_no_trusted_price_for()
 
     let shown = catalog_models_of(&server, admin, "own-together").await;
 
-    assert_eq!(shown, names(&["corrected", "from-the-list"]));
+    assert_eq!(
+        shown,
+        names(&[
+            "by-hand",
+            "corrected",
+            "from-portkey",
+            "from-the-list",
+            "unpriced"
+        ])
+    );
     server.cleanup().await;
 }
 
-/// The same rows under a provider the gate does not cover: everything it serves is listed.
+/// A provider the gate does not cover: likewise everything it serves is listed.
 #[tokio::test]
 #[serial]
 async fn the_model_picker_lists_everything_an_ungated_provider_serves() {
@@ -283,22 +294,5 @@ async fn the_model_picker_lists_everything_an_ungated_provider_serves() {
     let shown = catalog_models_of(&server, admin, "my-gateway").await;
 
     assert_eq!(shown, names(&["from-portkey", "trusted", "unpriced"]));
-    server.cleanup().await;
-}
-
-/// A gated provider whose first sync has not run has nothing to be judged by: it is listed whole.
-#[tokio::test]
-#[serial]
-async fn the_model_picker_lists_a_gated_provider_whole_until_a_trusted_price_exists() {
-    let server = common::TestServer::start().await;
-    let admin = seed_provider(&server, "own-together", TOGETHER_BASE).await;
-    for model in ["from-portkey", "unpriced"] {
-        seed_served(&server, "own-together", model).await;
-    }
-    seed_price(&server, "own-together", "from-portkey", PORTKEY).await;
-
-    let shown = catalog_models_of(&server, admin, "own-together").await;
-
-    assert_eq!(shown, names(&["from-portkey", "unpriced"]));
     server.cleanup().await;
 }

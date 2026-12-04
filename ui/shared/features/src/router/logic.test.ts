@@ -6,6 +6,7 @@ import createHelp from './__fixtures__/nasiko-llm-config-create-help.txt?raw'
 import attachHelp from './__fixtures__/nasiko-llm-config-attach-help.txt?raw'
 import { copy, RETIRED } from './copy'
 import { keySaveFailed, routerError } from './errors'
+import { modelPriceLabel } from './format'
 import {
   affects,
   attachedAgents,
@@ -70,18 +71,14 @@ const ok = (r: AgentRouting): RowRead => ({ state: 'ok', routing: r })
 const catalog: ProviderCatalog[] = [
   {
     provider: 'openai',
-    price_gated: false,
-    hidden_models: 0,
     models: [
-      { model: 'gpt-4o', pricing_available: true },
-      { model: 'gpt-4o-mini', pricing_available: true },
+      { model: 'gpt-4o', pricing_available: true, is_voice: false },
+      { model: 'gpt-4o-mini', pricing_available: true, is_voice: false },
     ],
   },
   {
     provider: 'anthropic',
-    price_gated: false,
-    hidden_models: 0,
-    models: [{ model: 'claude-sonnet-4', pricing_available: true }],
+    models: [{ model: 'claude-sonnet-4', pricing_available: true, is_voice: false }],
   },
 ]
 const idx = catalogIndex(catalog)
@@ -580,5 +577,50 @@ describe('groupAgentRows (Your agents folding)', () => {
     )
     expect(matchesAgent({ name: 'x', display_name: 'Y' }, 'z')).toBe(false)
     expect(matchesAgent({ name: 'x' }, '  ')).toBe(true)
+  })
+})
+
+describe('modelPriceLabel (voice models show their per-unit price, never a token price)', () => {
+  const none = { pricing_available: false, is_voice: false }
+  it('shows the token price when one backs the model', () => {
+    expect(
+      modelPriceLabel({
+        ...none,
+        pricing_available: true,
+        input_price_per_1m: 2.5,
+        output_price_per_1m: 10,
+      }),
+    ).toBe('$2.5 / $10')
+  })
+  it('shows "no price" when the model states none', () => {
+    expect(modelPriceLabel(none)).toBe(copy.noPrice)
+    expect(modelPriceLabel({ ...none, unit_price: null, price_unit: null })).toBe(copy.noPrice)
+  })
+  it('marks a voice model and shows its per-minute or per-character price with its unit', () => {
+    expect(
+      modelPriceLabel({ ...none, is_voice: true, unit_price: 0.0015, price_unit: 'audio_minute' }),
+    ).toBe('voice · $0.0015 / audio min')
+    expect(
+      modelPriceLabel({ ...none, is_voice: true, unit_price: 65, price_unit: '1m_characters' }),
+    ).toBe('voice · $65 / 1M chars')
+  })
+  it('keeps a voice model with no stated price at "no price"', () => {
+    expect(modelPriceLabel({ ...none, is_voice: true })).toBe(`voice · ${copy.noPrice}`)
+  })
+  it('never shows a unit price whose unit it does not know (it would read as a token price)', () => {
+    expect(modelPriceLabel({ ...none, unit_price: 3, price_unit: 'audio_hour' })).toBe(copy.noPrice)
+    expect(modelPriceLabel({ ...none, unit_price: 3 })).toBe(copy.noPrice)
+  })
+  it('prefers a token price over a unit price', () => {
+    expect(
+      modelPriceLabel({
+        ...none,
+        pricing_available: true,
+        input_price_per_1m: 1,
+        output_price_per_1m: 2,
+        unit_price: 9,
+        price_unit: 'audio_minute',
+      }),
+    ).toBe('$1 / $2')
   })
 })

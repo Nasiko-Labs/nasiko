@@ -68,6 +68,88 @@ fn string<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
     entry.get(key)?.as_str()
 }
 
+/// What a price is per, for a model not billed per token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PriceUnit {
+    /// USD per minute of audio (speech-to-text).
+    AudioMinute,
+    /// USD per 1M input characters (text-to-speech).
+    MillionCharacters,
+}
+
+impl PriceUnit {
+    /// The value stored in `provider_models.price_unit` and returned by the catalog API.
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::AudioMinute => "audio_minute",
+            Self::MillionCharacters => "1m_characters",
+        }
+    }
+}
+
+/// A price a list states for a model not billed per token. Display only: it is stored on
+/// the catalog row, never in `model_pricing`, so the price gate, tier ranking and cost math
+/// never see it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct UnitPrice {
+    pub amount: f64,
+    pub unit: PriceUnit,
+}
+
+impl UnitPrice {
+    /// `None` unless `amount` is a positive, finite, plausible rate. Rounded to 6 places, the
+    /// precision `provider_models.unit_price` stores (a per-minute rate is a fraction of a cent).
+    fn new(amount: f64, unit: PriceUnit) -> Option<Self> {
+        if !amount.is_finite() || amount >= 1_000_000.0 {
+            return None;
+        }
+        // Round first: a rate too small for six places must not be stored as a zero price.
+        let amount = (amount * 1_000_000.0).round() / 1_000_000.0;
+        (amount > 0.0).then_some(Self { amount, unit })
+    }
+}
+
+impl ListingKind {
+    /// The per-unit prices this provider's list states, by model id. Only Together states any
+    /// today; the other lists price per token or not at all.
+    pub(super) fn unit_prices(self, body: &Value) -> HashMap<String, UnitPrice> {
+        match self {
+            Self::Together => together_unit_prices(body),
+            Self::Novita | Self::Mistral => HashMap::new(),
+        }
+    }
+}
+
+/// Together prices its audio models outside the token rates, and states them two ways:
+/// - `type: "transcribe"` (speech-to-text) carries `pricing.transcribe.price_per_minute`. Its
+///   `pricing.input` / `output` are leftovers (Whisper lists 0.27 / 0.85) and are not read.
+/// - `type: "audio"` (text-to-speech) carries the rate in `pricing.input`, USD per 1M characters
+///   (Kokoro 4, Cartesia Sonic 65, Qwen3-TTS 20, matching Together's serverless model table).
+///   A zero is "not stated" (MiniMax, Rime Mist, Deepgram Aura list 0), never a free model.
+fn together_unit_prices(body: &Value) -> HashMap<String, UnitPrice> {
+    model_entries(body)
+        .iter()
+        .filter_map(|m| {
+            let pricing = m.get("pricing")?;
+            let price = match string(m, "type")? {
+                "transcribe" => UnitPrice::new(
+                    pricing
+                        .get("transcribe")?
+                        .get("price_per_minute")?
+                        .as_f64()?,
+                    PriceUnit::AudioMinute,
+                ),
+                "audio" => UnitPrice::new(
+                    pricing.get("input")?.as_f64()?,
+                    PriceUnit::MillionCharacters,
+                ),
+                _ => None,
+            }?;
+            Some((string(m, "id")?.to_string(), price))
+        })
+        .collect()
+}
+
 /// One model's rates as its provider's list states them, USD per 1M tokens.
 struct Listed {
     input: f64,
@@ -271,6 +353,112 @@ mod tests {
             together_prices(&together_list())["BAAI/bge-base-en-v1.5"],
             prices(0.008, 0.008, None)
         );
+    }
+
+    /// Audio entries as Together's live list states them (trimmed). Kept apart from
+    /// `together_list()`, whose per-token tests count its entries.
+    fn together_audio_list() -> Value {
+        let zeros = |input: f64, transcribe: Value| {
+            json!({"hourly": 0, "input": input, "output": 0, "base": 0, "finetune": 0,
+                   "image_pixel": 0, "transcribe": transcribe, "image": 0, "video": 0})
+        };
+        let per_minute = || json!({"price_per_minute": 0.0015});
+        json!([
+            {"id": "hexgrad/Kokoro-82M", "type": "audio", "pricing": zeros(4.0, json!(0))},
+            {"id": "cartesia/sonic-3", "type": "audio", "pricing": zeros(65.0, json!(0))},
+            {"id": "Qwen/Qwen3-TTS-12Hz-1.7B", "type": "audio", "pricing": zeros(20.0, json!(0))},
+            // Lists no rate: MiniMax, Rime Mist and Deepgram Aura all state 0.
+            {"id": "deepgram/aura-2", "type": "audio", "pricing": zeros(0.0, json!(0))},
+            // Speech-to-text: the per-minute rate is the price; `input` / `output` are leftovers.
+            {"id": "openai/whisper-large-v3", "type": "transcribe",
+             "pricing": {"input": 0.27, "output": 0.85, "transcribe": per_minute()}},
+            {"id": "deepgram/nova-3-en", "type": "transcribe",
+             "pricing": zeros(0.0, per_minute())},
+            // A transcribe entry that states no per-minute rate has no price.
+            {"id": "acme/asr-unpriced", "type": "transcribe", "pricing": zeros(0.0, json!(0))},
+            // Chat and image entries are not read here, whatever else they list.
+            {"id": "moonshotai/Kimi-K3", "type": "chat", "pricing": {"input": 3, "output": 15}},
+            {"id": "black-forest-labs/FLUX.1-kontext-pro", "type": "image",
+             "pricing": {"input": 0, "output": 0, "image": 0.04}}
+        ])
+    }
+
+    fn unit(amount: f64, unit: PriceUnit) -> UnitPrice {
+        UnitPrice { amount, unit }
+    }
+
+    #[test]
+    fn together_text_to_speech_is_priced_per_million_characters_from_input() {
+        let listed = together_unit_prices(&together_audio_list());
+        assert_eq!(
+            listed["hexgrad/Kokoro-82M"],
+            unit(4.0, PriceUnit::MillionCharacters)
+        );
+        assert_eq!(
+            listed["cartesia/sonic-3"],
+            unit(65.0, PriceUnit::MillionCharacters)
+        );
+        assert_eq!(
+            listed["Qwen/Qwen3-TTS-12Hz-1.7B"],
+            unit(20.0, PriceUnit::MillionCharacters)
+        );
+    }
+
+    #[test]
+    fn together_speech_to_text_is_priced_per_minute_and_ignores_leftover_token_rates() {
+        let listed = together_unit_prices(&together_audio_list());
+        assert_eq!(
+            listed["openai/whisper-large-v3"],
+            unit(0.0015, PriceUnit::AudioMinute),
+            "not the 0.27 / 0.85 token leftovers"
+        );
+        assert_eq!(
+            listed["deepgram/nova-3-en"],
+            unit(0.0015, PriceUnit::AudioMinute)
+        );
+    }
+
+    #[test]
+    fn together_audio_entries_that_state_no_rate_get_no_unit_price() {
+        let listed = together_unit_prices(&together_audio_list());
+        assert!(!listed.contains_key("deepgram/aura-2"), "states 0");
+        assert!(
+            !listed.contains_key("acme/asr-unpriced"),
+            "no per-minute rate"
+        );
+    }
+
+    #[test]
+    fn together_unit_prices_leave_chat_and_image_entries_alone() {
+        let listed = together_unit_prices(&together_audio_list());
+        assert!(!listed.contains_key("moonshotai/Kimi-K3"));
+        assert!(!listed.contains_key("black-forest-labs/FLUX.1-kontext-pro"));
+        assert_eq!(listed.len(), 5);
+    }
+
+    #[test]
+    fn unit_prices_reject_rates_that_are_not_plausible() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1_000_000.0] {
+            assert_eq!(UnitPrice::new(bad, PriceUnit::AudioMinute), None, "{bad}");
+        }
+        // A per-minute rate is a fraction of a cent: it keeps six places.
+        assert_eq!(
+            UnitPrice::new(0.0015, PriceUnit::AudioMinute),
+            Some(unit(0.0015, PriceUnit::AudioMinute))
+        );
+        assert_eq!(
+            UnitPrice::new(0.000_000_4, PriceUnit::AudioMinute),
+            None,
+            "rounds to zero at six places, which is no price"
+        );
+    }
+
+    #[test]
+    fn only_together_states_unit_prices() {
+        let body = together_audio_list();
+        assert!(!ListingKind::Together.unit_prices(&body).is_empty());
+        assert!(ListingKind::Novita.unit_prices(&body).is_empty());
+        assert!(ListingKind::Mistral.unit_prices(&body).is_empty());
     }
 
     #[test]

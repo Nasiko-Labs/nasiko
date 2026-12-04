@@ -59,10 +59,21 @@ pub trait TierRegistry: Send + Sync {
     async fn model_for(&self, provider: &str, tier: Tier, needs_tools: bool) -> Option<String>;
 }
 
+/// The tokens of a lowercased model name, split on `/ - _ . :` and whitespace.
+fn name_tokens(lowercased: &str) -> impl Iterator<Item = &str> {
+    lowercased.split(|c: char| matches!(c, '/' | '-' | '_' | '.' | ':') || c.is_whitespace())
+}
+
 /// Model names that are never chat-completion models — excluded from tier candidacy.
-/// Provider catalogs mix modalities (embeddings, images, audio); without this filter a
-/// cheap embedding model would win Tier 3 and break every classified chat request.
+/// Provider catalogs mix modalities (embeddings, images, video, audio); without this filter a
+/// cheap embedding model would win Tier 3 and break every classified chat request. This is the
+/// backstop for a listing that states no model kind: the provider's own `supports_chat` flag
+/// decides first.
 fn is_chat_model(model: &str) -> bool {
+    /// Image and video generators, matched as whole name tokens like [`is_voice_model`]: a
+    /// substring `video` or `flux` would also catch chat models that merely read video or
+    /// carry the letters inside another word.
+    const NON_CHAT_TOKENS: &[&str] = &["video", "flux", "diffusion"];
     const NON_CHAT: &[&str] = &[
         "embed",
         "whisper",
@@ -79,6 +90,39 @@ fn is_chat_model(model: &str) -> bool {
     ];
     let m = model.to_ascii_lowercase();
     !NON_CHAT.iter().any(|s| m.contains(s))
+        && !name_tokens(&m).any(|token| NON_CHAT_TOKENS.contains(&token))
+}
+
+/// Whether `model` is a dedicated voice model (speech-to-text or text-to-speech), so the
+/// catalog can mark it for the user. Display only: tier eligibility is decided by the
+/// provider's own `supports_chat` flag and [`is_chat_model`], never by this.
+///
+/// Matches whole name tokens (split on `/ - _ . :` and whitespace), not substrings, so `tts`
+/// never fires inside another word. A model published under a vendor that makes only voice
+/// models (`deepgram/nova-3-en`, `rime-labs/rime-mist-v3`) is also a voice model, since its
+/// own name need not say so and a token like `nova` or `mist` would catch chat models too.
+/// Chat models that merely take audio input (`gpt-4o-audio-preview`) and chat models in voice
+/// families (`voxtral-small`) are deliberately not voice models.
+pub fn is_voice_model(model: &str) -> bool {
+    /// Vendors whose whole catalog is voice models.
+    const VOICE_VENDORS: &[&str] = &["deepgram/", "rime-labs/", "cartesia/", "elevenlabs/"];
+    const VOICE_TOKENS: &[&str] = &[
+        "whisper",
+        "tts",
+        "stt",
+        "asr",
+        "transcribe",
+        "transcription",
+        "speech",
+        "kokoro",
+        "orpheus",
+        "parakeet",
+        "sonic",
+        "arcana",
+    ];
+    let m = model.to_ascii_lowercase();
+    VOICE_VENDORS.iter().any(|vendor| m.starts_with(vendor))
+        || name_tokens(&m).any(|token| VOICE_TOKENS.contains(&token))
 }
 
 /// Pick tier models from a price-ranked catalog (sorted by price DESC).
@@ -332,6 +376,52 @@ mod tests {
     }
 
     #[test]
+    fn voice_models_are_detected_by_whole_token() {
+        for id in [
+            "voxtral-mini-tts-3-0",
+            "voxtral-mini-transcribe-3-0",
+            "whisper-v3",
+            "Whisper-V3",
+            "fireworks-asr-large",
+            "speech-02-hd",
+            "minimax-speech-2.8-turbo",
+            "cartesia/sonic",
+            "canopylabs/orpheus-3b-0.1-ft",
+            "kokoro",
+            // Voice-only vendors, whose model names say nothing about voice.
+            "deepgram/aura-2",
+            "deepgram/flux",
+            "deepgram/nova-3-en",
+            "deepgram/nova-3-multi",
+            "rime-labs/rime-mist-v2",
+            "rime-labs/rime-mist-v3-omni",
+            "Deepgram/Nova-3-EN",
+        ] {
+            assert!(is_voice_model(id), "{id} should be a voice model");
+        }
+    }
+
+    #[test]
+    fn chat_and_other_models_are_not_voice_models() {
+        for id in [
+            "gpt-4o",
+            "gpt-4o-audio-preview",
+            "voxtral-small-latest",
+            "mistral-small-latest",
+            "qwen/qwen3-omni-30b-a3b-thinking",
+            "text-embedding-3-small",
+            "amazon.nova-pro",
+            "outstanding-model",
+            // Same words as voice models, but not a voice vendor's models.
+            "black-forest-labs/FLUX.2-pro",
+            "mistralai/mist-chat",
+            "someone/deepgram-clone",
+        ] {
+            assert!(!is_voice_model(id), "{id} should not be a voice model");
+        }
+    }
+
+    #[test]
     fn a_video_model_never_wins_a_tier() {
         assert!(!is_chat_model("sora-2"));
         assert!(!is_chat_model("Sora-2-Pro"));
@@ -343,6 +433,29 @@ mod tests {
         let (t1, _, t3) = tiers_from_priced_catalog(priced).unwrap();
         assert_eq!(t1, "gpt-5.5");
         assert_eq!(t3, "gpt-4o-mini");
+    }
+
+    /// A listing that states no model kind leaves the name as the only signal, so image and
+    /// video generators are caught by whole name tokens; chat models that share letters with
+    /// those words are not.
+    #[test]
+    fn image_and_video_generators_are_caught_by_name_token() {
+        for id in [
+            "black-forest-labs/FLUX.1-schnell",
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            "minimax/video-01",
+            "Wan-AI/Wan2.2-T2V-A14B-video",
+        ] {
+            assert!(!is_chat_model(id), "{id} should not be a chat model");
+        }
+        for id in [
+            "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            "openai/gpt-oss-120b",
+            "deepseek-ai/DeepSeek-V3",
+            "mistral-small-latest",
+        ] {
+            assert!(is_chat_model(id), "{id} should be a chat model");
+        }
     }
 
     #[test]

@@ -3313,20 +3313,32 @@ export interface components {
             effective_until?: string | null;
             /** Format: double */
             input_price_per_1m?: number | null;
+            /**
+             * @description Whether this is a dedicated voice (speech-to-text / text-to-speech) model, so the UI
+             *     can mark it. Derived from the model name on read; display only, never a routing gate.
+             */
+            is_voice: boolean;
             model: string;
             notes?: string | null;
             /** Format: double */
             output_price_per_1m?: number | null;
+            /**
+             * @description What `unit_price` is per: `audio_minute` (speech-to-text) or `1m_characters`
+             *     (text-to-speech).
+             */
+            price_unit?: string | null;
             /**
              * @description Whether a currently-effective price row backs this model. `false` ⇒ the model is
              *     served but its cost is not tracked (shown as "cost not tracked" in the UI, not $0).
              */
             pricing_available: boolean;
             /**
-             * @description Whether the model can call tools, as the provider's own listing states it. Absent
-             *     when the listing says nothing (most providers), which is not a "no".
+             * Format: double
+             * @description The price the provider's list states for a model not billed per token, in USD per
+             *     `price_unit`. Display only: it is not a token price, so `pricing_available` stays false
+             *     for a model that has only this, and cost is still not tracked for it.
              */
-            supports_tools?: boolean | null;
+            unit_price?: number | null;
         };
         /** @description A single `(provider, tier)` → model row. */
         ModelMapping: {
@@ -3416,14 +3428,7 @@ export interface components {
         ProviderCatalog: {
             /** @description Human-friendly name of the custom provider, if this is a DB-registered custom endpoint. */
             display_name?: string | null;
-            /**
-             * Format: int32
-             * @description How many models the provider serves that the price gate left out of `models`.
-             */
-            hidden_models: number;
             models: components["schemas"]["ModelEntry"][];
-            /** @description Whether the price gate is narrowing this provider to the models a trusted source prices. */
-            price_gated: boolean;
             provider: string;
             /**
              * Format: uuid

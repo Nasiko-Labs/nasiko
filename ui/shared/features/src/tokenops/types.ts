@@ -332,6 +332,10 @@ export const providerCatalogSchema = z.looseObject({
           input_price_per_1m: num.nullish(),
           output_price_per_1m: num.nullish(),
           effective_from: z.string().nullish(),
+          // Speech models (providers.rs `ModelEntry`): absent from an older server's answer.
+          is_voice: z.boolean().optional(),
+          unit_price: num.nullish(),
+          price_unit: z.string().nullish(),
         }),
       ),
     }),

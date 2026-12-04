@@ -20,6 +20,7 @@ use utoipa::ToSchema;
 
 use crate::auth::Claims;
 use crate::auth::rbac::require_superuser;
+use crate::llm_router::chat_models;
 use crate::mcp::ApiResponse;
 use crate::state::AppState;
 
@@ -128,6 +129,12 @@ pub(crate) async fn upsert_mapping(
     let model = body.model.trim();
     if model.is_empty() {
         return (StatusCode::BAD_REQUEST, "model is required").into_response();
+    }
+    // An override is honored without any catalog check at routing time, so a model the provider
+    // lists as not serving chat would be sent every request of that tier.
+    let refusals = chat_models::refusals(&state.db, &provider, &[model]).await;
+    if !refusals.is_empty() {
+        return (StatusCode::BAD_REQUEST, refusals.join("; ")).into_response();
     }
 
     let result = sqlx::query_as::<_, ModelMapping>(

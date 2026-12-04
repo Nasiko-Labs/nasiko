@@ -8,9 +8,9 @@
 //!
 //! A custom provider is **gated** when its Portkey slug is in [`GATED_SLUGS`]: it has such a
 //! source. On a gated provider a model is **admitted** only when its own price row is trusted
-//! ([`is_trusted`]); a model that is not is hidden from the catalog and tier routing and
-//! refused at call time. Every other provider is untouched, since it has nothing to be
-//! judged against.
+//! ([`is_trusted`]); a model that is not is skipped by tier routing and refused at call time (the
+//! user-facing catalog still lists it, unpriced). Every other provider is untouched, since it has
+//! nothing to be judged against.
 //!
 //! The gate fails open where it cannot judge: a gated provider with no trusted price at all
 //! (its first sync has not run, or its list is unreachable) is treated as ungated, so a fresh
@@ -46,7 +46,7 @@ pub fn is_gated(label: &str, base_url: &str) -> bool {
 /// How the gateway applies the gate, from `PRICE_GATE_MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GateMode {
-    /// Hide a model without a trusted price and refuse calls to it.
+    /// Skip a model without a trusted price in tier routing and refuse calls to it.
     #[default]
     Enforce,
     /// Change nothing, but log each call that `enforce` would have refused, so an operator

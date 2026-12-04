@@ -272,3 +272,70 @@ async fn switching_an_agents_config_applies_to_its_next_call() {
     }
     server.cleanup().await;
 }
+
+/// A model the provider's own list says serves no chat can still be typed by hand into a config,
+/// an operator tier override or the provider's default model, none of which the tier query's
+/// `supports_chat` filter reaches. Each write is refused with a 400 naming the model; a chat
+/// model on the same provider is saved as before.
+#[tokio::test]
+#[serial]
+async fn a_model_the_provider_lists_as_not_chat_is_refused_where_it_is_named_by_hand() {
+    let upstream = Upstream::start().await;
+    let mut portkey = mockito::Server::new_async().await;
+    let (server, label) = boot(&upstream, &mut portkey).await;
+    let admin = seed_user(&server, "chat-admin", true).await;
+    let as_admin =
+        |rb: reqwest::RequestBuilder| common::as_superuser(rb, &admin.to_string(), "chat-admin");
+    let provider_id: Uuid = sqlx::query_scalar("SELECT id FROM custom_providers WHERE label = $1")
+        .bind(&label)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+
+    for (field, model, expected) in [("tier1_model", VECTORS, 400), ("tier1_model", STRONG, 201)] {
+        let res = as_admin(server.client.post(server.url("/api/llm-configs")))
+            .json(&json!({"name": format!("cfg-{expected}"), "provider": label, field: model}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected, "config naming {model}");
+        if expected == 400 {
+            let body = res.text().await.unwrap();
+            assert!(body.contains(model), "the refusal names the model: {body}");
+        }
+    }
+
+    for (model, expected) in [(VECTORS, 400), (STRONG, 200)] {
+        let res = as_admin(server.client.put(server.url("/api/model-registry")))
+            .json(&json!({"provider": label, "tier": 1, "model": model}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected, "tier override naming {model}");
+    }
+
+    for (model, expected) in [(VECTORS, 400), (MID, 200)] {
+        let res = as_admin(
+            server
+                .client
+                .patch(server.url(&format!("/api/custom-providers/{provider_id}"))),
+        )
+        .json(&json!({"default_model": model}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(res.status(), expected, "default model {model}");
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT default_model FROM custom_providers WHERE id = $1")
+            .bind(provider_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some(MID),
+        "the refused default never reached the row"
+    );
+    server.cleanup().await;
+}
