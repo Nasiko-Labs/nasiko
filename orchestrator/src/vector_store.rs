@@ -5,6 +5,7 @@ use dashmap::DashMap;
 use reqwest::Client;
 use serde::Deserialize;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::error::RouterError;
 use crate::llm_backend::{
@@ -61,6 +62,16 @@ pub type TextEmbeddingCache = Arc<DashMap<i64, CachedTextEmbedding>>;
 /// The shortlist floor for full-size provider vectors: when the best agent scores below it, no
 /// agent counts as a match and every agent goes to the routing model.
 pub const DEFAULT_SCORE_FLOOR: f32 = 0.2;
+
+/// Agents' index vectors by (agent id, the content hash its stored vector was saved under, the
+/// search space): a stored vector shrunk into a smaller space once, then reused by every later
+/// store build until the agent's card or stored vector changes (its content hash) or the space
+/// does. The routing engine keeps one across requests.
+pub type IndexVectorCache = Arc<DashMap<(Uuid, i64, String), Vec<f32>>>;
+
+/// Index vectors an [`IndexVectorCache`] keeps at most; past it the cache starts over. 384 numbers
+/// each, so about 30 MB at the limit.
+const MAX_CACHED_INDEX_VECTORS: usize = 20_000;
 
 const EMBEDDING_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -220,7 +231,7 @@ impl VectorStore {
         model: String,
         pool: &PgPool,
     ) -> Self {
-        Self::build_with(agents, api_key, base_url, model, None, pool).await
+        Self::build_with(agents, api_key, base_url, model, None, None, pool).await
     }
 
     /// [`Self::build`] with embeddings served by the in-process router.
@@ -236,6 +247,28 @@ impl VectorStore {
             String::new(),
             model,
             Some(routed),
+            None,
+            pool,
+        )
+        .await
+    }
+
+    /// [`Self::build_routed`], reusing the index vectors in `cache` and adding the ones it makes,
+    /// so an agent's stored vector is shrunk once rather than on every build.
+    pub async fn build_routed_cached(
+        agents: Vec<AgentCard>,
+        routed: RoutedEmbedder,
+        model: String,
+        cache: IndexVectorCache,
+        pool: &PgPool,
+    ) -> Self {
+        Self::build_with(
+            agents,
+            String::new(),
+            String::new(),
+            model,
+            Some(routed),
+            Some(cache),
             pool,
         )
         .await
@@ -247,6 +280,7 @@ impl VectorStore {
         base_url: String,
         model: String,
         routed: Option<RoutedEmbedder>,
+        cache: Option<IndexVectorCache>,
         pool: &PgPool,
     ) -> Self {
         let can_embed: bool = match &routed {
@@ -271,12 +305,23 @@ impl VectorStore {
 
         for agent in &agents {
             let prompt = agent_prompt(agent);
-            let current = match (&agent.embedding, agent.embedding_content_hash) {
+            let stored = match (&agent.embedding, agent.embedding_content_hash) {
                 (Some(emb), Some(stored_hash)) => identities
                     .iter()
                     .find(|identity| agent_content_hash(&prompt, identity) == stored_hash)
-                    .and_then(|identity| index_vector(&routed, identity, emb.clone())),
+                    .map(|identity| (identity, stored_hash, emb.clone())),
                 _ => None,
+            };
+            let current = match stored {
+                Some((identity, stored_hash, emb)) => {
+                    let indexed = IndexedAgent {
+                        agent_id: agent.id,
+                        content_hash: stored_hash,
+                        identity,
+                    };
+                    index_vector(&routed, cache.as_ref(), &model, indexed, emb).await
+                }
+                None => None,
             };
             if let Some(embedding) = current {
                 stored_hits += 1;
@@ -290,15 +335,25 @@ impl VectorStore {
             stored_misses += 1;
             let embed_start = Instant::now();
             let result: Result<Vec<f32>, RouterError> = match &routed {
-                Some(r) => embed_and_store_agent_routed_tagged(pool, agent, r, &model)
-                    .await
-                    .and_then(|(identity, stored)| {
-                        index_vector(&routed, &identity, stored).ok_or_else(|| {
-                            RouterError::Embedding(format!(
-                                "a vector stored as {identity} doesn't fit the search space"
-                            ))
-                        })
-                    }),
+                Some(r) => {
+                    match embed_and_store_agent_routed_tagged(pool, agent, r, &model).await {
+                        Ok((identity, stored)) => {
+                            let indexed = IndexedAgent {
+                                agent_id: agent.id,
+                                content_hash: agent_content_hash(&prompt, &identity),
+                                identity: &identity,
+                            };
+                            index_vector(&routed, cache.as_ref(), &model, indexed, stored)
+                                .await
+                                .ok_or_else(|| {
+                                    RouterError::Embedding(format!(
+                                        "a vector stored as {identity} doesn't fit the search space"
+                                    ))
+                                })
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 None => embed_and_store_agent(pool, agent, &api_key, &base_url, &model).await,
             };
             match result {
@@ -632,17 +687,50 @@ impl VectorStore {
     }
 }
 
+/// Which agent a stored vector belongs to, and what it was stored as: the key of its index vector.
+struct IndexedAgent<'a> {
+    agent_id: Uuid,
+    content_hash: i64,
+    identity: &'a str,
+}
+
 /// A stored vector as an index vector: through the router, in the backend's search space (`None`
 /// if it can't be used there); on the direct path, unchanged.
-fn index_vector(
+///
+/// Shrinking into a smaller space is CPU work (about 0.3 ms a vector), so it runs on a blocking
+/// thread rather than an async worker, and with a `cache` it happens once per agent, content and
+/// space instead of on every build. A vector searched as stored needs neither.
+async fn index_vector(
     routed: &Option<RoutedEmbedder>,
-    identity: &str,
+    cache: Option<&IndexVectorCache>,
+    model: &str,
+    indexed: IndexedAgent<'_>,
     stored: Vec<f32>,
 ) -> Option<Vec<f32>> {
-    match routed {
-        Some(r) => r.backend.to_search_space(identity, stored),
-        None => Some(stored),
+    let Some(r) = routed else {
+        return Some(stored);
+    };
+    let space = r.backend.search_identity(model);
+    if space == indexed.identity {
+        return r.backend.to_search_space(indexed.identity, stored);
     }
+    let key = (indexed.agent_id, indexed.content_hash, space);
+    if let Some(vector) = cache.and_then(|cache| cache.get(&key).map(|hit| hit.clone())) {
+        return Some(vector);
+    }
+    let backend = Arc::clone(&r.backend);
+    let identity = indexed.identity.to_owned();
+    let vector = tokio::task::spawn_blocking(move || backend.to_search_space(&identity, stored))
+        .await
+        .ok()
+        .flatten()?;
+    if let Some(cache) = cache {
+        if cache.len() >= MAX_CACHED_INDEX_VECTORS {
+            cache.clear();
+        }
+        cache.insert(key, vector.clone());
+    }
+    Some(vector)
 }
 
 pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -768,6 +856,182 @@ pub(crate) async fn embed_texts_sorted(
     }
 
     Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
+}
+
+#[cfg(test)]
+mod index_vector_cache_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::llm_backend::{LlmBackend, LlmError};
+
+    /// Stored vectors of 4 numbers, stored as `p/m`, searched in `space`; counts the shrinks.
+    struct ShrinkingBackend {
+        space: String,
+        shrinks: AtomicUsize,
+    }
+
+    impl ShrinkingBackend {
+        fn in_space(space: &str) -> Arc<Self> {
+            Arc::new(Self {
+                space: space.into(),
+                shrinks: AtomicUsize::new(0),
+            })
+        }
+
+        fn shrinks(&self) -> usize {
+            self.shrinks.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LlmBackend for ShrinkingBackend {
+        async fn chat(
+            &self,
+            _call: &LlmCallContext,
+            _body: serde_json::Value,
+        ) -> Result<serde_json::Value, LlmError> {
+            Err(LlmError::failed(None, "no chat"))
+        }
+
+        async fn embed(
+            &self,
+            _call: &LlmCallContext,
+            _model: &str,
+            _texts: &[String],
+        ) -> Result<Vec<Vec<f32>>, String> {
+            Err("every agent has a stored vector".into())
+        }
+
+        fn embedding_identity(&self, _model: &str) -> String {
+            "p/m".into()
+        }
+
+        fn search_identity(&self, _model: &str) -> String {
+            self.space.clone()
+        }
+
+        fn to_search_space(&self, identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
+            if identity == self.space {
+                return Some(stored);
+            }
+            self.shrinks.fetch_add(1, Ordering::SeqCst);
+            Some(stored[..2].to_vec())
+        }
+
+        fn provider(&self) -> String {
+            "fake".into()
+        }
+    }
+
+    fn card(name: &str, description: &str) -> AgentCard {
+        let mut card = AgentCard {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            description: description.into(),
+            skills: vec![],
+            tags: vec![],
+            url: None,
+            embedding: Some(vec![1.0, 2.0, 3.0, 4.0]),
+            embedding_content_hash: None,
+        };
+        card.embedding_content_hash = Some(agent_content_hash(&agent_prompt(&card), "p/m"));
+        card
+    }
+
+    fn routed(backend: &Arc<ShrinkingBackend>) -> RoutedEmbedder {
+        RoutedEmbedder {
+            backend: Arc::clone(backend) as SharedLlmBackend,
+            call: LlmCallContext {
+                user_id: Uuid::nil(),
+                component: "test".into(),
+                session_id: None,
+            },
+        }
+    }
+
+    /// Never connects: every agent has a current stored vector, so nothing is embedded or saved.
+    fn pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@localhost/unused")
+            .expect("lazy pool")
+    }
+
+    async fn build(
+        backend: &Arc<ShrinkingBackend>,
+        agents: &[AgentCard],
+        cache: &IndexVectorCache,
+    ) -> VectorStore {
+        VectorStore::build_routed_cached(
+            agents.to_vec(),
+            routed(backend),
+            "m".into(),
+            Arc::clone(cache),
+            &pool(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_cached_build_shrinks_each_agent_once() {
+        let backend = ShrinkingBackend::in_space("p/m+small");
+        let cache: IndexVectorCache = Arc::new(DashMap::new());
+        let agents = [card("weather", "forecasts"), card("books", "novels")];
+
+        let first = build(&backend, &agents, &cache).await;
+        assert_eq!(backend.shrinks(), 2);
+        assert!(first.agents.iter().all(|a| a.embedding.len() == 2));
+
+        let second = build(&backend, &agents, &cache).await;
+        assert_eq!(backend.shrinks(), 2, "the second build reused both");
+        assert!(second.agents.iter().all(|a| a.embedding.len() == 2));
+    }
+
+    #[tokio::test]
+    async fn an_edited_agent_or_another_space_is_shrunk_again() {
+        let backend = ShrinkingBackend::in_space("p/m+small");
+        let cache: IndexVectorCache = Arc::new(DashMap::new());
+        let mut agents = [card("weather", "forecasts"), card("books", "novels")];
+        build(&backend, &agents, &cache).await;
+
+        let edited = card("books", "novels and poems");
+        agents[1] = AgentCard {
+            id: agents[1].id,
+            ..edited
+        };
+        build(&backend, &agents, &cache).await;
+        assert_eq!(backend.shrinks(), 3, "only the edited agent");
+
+        let other_space = ShrinkingBackend::in_space("p/m+other");
+        build(&other_space, &agents, &cache).await;
+        assert_eq!(
+            other_space.shrinks(),
+            2,
+            "nothing from another space is reused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vector_searched_as_stored_is_neither_shrunk_nor_cached() {
+        let backend = ShrinkingBackend::in_space("p/m");
+        let cache: IndexVectorCache = Arc::new(DashMap::new());
+        let store = build(&backend, &[card("weather", "forecasts")], &cache).await;
+        assert_eq!(backend.shrinks(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(store.agents[0].embedding.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_uncached_build_shrinks_every_time() {
+        let backend = ShrinkingBackend::in_space("p/m+small");
+        let agents = [card("weather", "forecasts")];
+        for _ in 0..2 {
+            VectorStore::build_routed(agents.to_vec(), routed(&backend), "m".into(), &pool()).await;
+        }
+        assert_eq!(backend.shrinks(), 2);
+    }
 }
 
 #[cfg(test)]

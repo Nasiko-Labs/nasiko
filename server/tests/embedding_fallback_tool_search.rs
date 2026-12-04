@@ -486,3 +486,115 @@ async fn installing_the_fallback_rebuilds_the_index_the_server_built_before_it()
     }
     server.cleanup().await;
 }
+
+/// The fallback backend, counting the stored vectors it turns into index vectors.
+struct CountingShrinks {
+    inner: SharedLlmBackend,
+    shrinks: AtomicUsize,
+}
+
+#[async_trait]
+impl LlmBackend for CountingShrinks {
+    async fn chat(
+        &self,
+        call: &LlmCallContext,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, LlmError> {
+        self.inner.chat(call, body).await
+    }
+
+    async fn embed(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        self.inner.embed(call, model, texts).await
+    }
+
+    async fn embed_for_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<nasiko_orchestrator::llm_backend::SearchEmbeddings, String> {
+        self.inner.embed_for_search(call, model, texts, role).await
+    }
+
+    async fn embed_for_storage(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<nasiko_orchestrator::llm_backend::StoredEmbeddings, String> {
+        self.inner.embed_for_storage(call, model, texts).await
+    }
+
+    fn embedding_identity(&self, model: &str) -> String {
+        self.inner.embedding_identity(model)
+    }
+
+    fn search_identity(&self, model: &str) -> String {
+        self.inner.search_identity(model)
+    }
+
+    fn stored_identities(&self, model: &str) -> Vec<String> {
+        self.inner.stored_identities(model)
+    }
+
+    fn to_search_space(&self, identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
+        self.shrinks.fetch_add(1, Ordering::SeqCst);
+        self.inner.to_search_space(identity, stored)
+    }
+
+    fn provider(&self) -> String {
+        self.inner.provider()
+    }
+}
+
+/// A rebuild turns only stored rows that changed into index vectors: the rest keep the vectors the
+/// previous build made, and every query still finds its tool.
+#[tokio::test]
+async fn a_rebuild_shrinks_only_the_tools_whose_stored_vector_changed() {
+    let world = World::new(OPENAI).await;
+    let counting = Arc::new(CountingShrinks {
+        inner: Arc::clone(&world.backend),
+        shrinks: AtomicUsize::new(0),
+    });
+    let shrinks = || counting.shrinks.load(Ordering::SeqCst);
+    let redis =
+        nasiko_redis::SharedRedis::new(redis::Client::open("redis://127.0.0.1:1").expect("url"));
+    let index = SemanticSearchIndex::new(
+        redis,
+        Arc::clone(&counting) as SharedLlmBackend,
+        MODEL.into(),
+    );
+
+    index.rebuild(&world.db).await.expect("first rebuild");
+    assert_eq!(shrinks(), TOPICS.len(), "every new tool's vector, once");
+
+    index.rebuild(&world.db).await.expect("second rebuild");
+    assert_eq!(shrinks(), TOPICS.len(), "nothing changed, nothing shrunk");
+
+    let changed: Vec<u8> = provider_vector(2)
+        .iter()
+        .map(|v| v * 0.5)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    sqlx::query("UPDATE mcp_tool_embeddings SET embedding = $1 WHERE tool_name = 'books_tool'")
+        .bind(changed)
+        .execute(&world.db)
+        .await
+        .expect("change one stored vector");
+    index.rebuild(&world.db).await.expect("third rebuild");
+    assert_eq!(shrinks(), TOPICS.len() + 1, "only the changed tool");
+
+    for (word, synonym) in TOPICS {
+        let found = world
+            .top_tool(&index, &format!("anything on {synonym}?"))
+            .await;
+        assert_eq!(found, format!("{word}_tool"));
+    }
+    world.cleanup().await;
+}

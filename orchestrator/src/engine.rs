@@ -72,6 +72,9 @@ pub struct OssRoutingEngine {
     /// without this `SessionHistory::fetch_pacms` would re-embed the same
     /// messages on every call. See `TextEmbeddingCache` docs.
     history_embedding_cache: TextEmbeddingCache,
+    /// Agents' index vectors shared across `route()` calls: each agent's stored vector is shrunk
+    /// into the search space once, not on every call. See `IndexVectorCache` docs.
+    index_vector_cache: crate::vector_store::IndexVectorCache,
     /// In-process LLM router for platform-key calls (embeddings + selector).
     backend: Option<crate::llm_backend::SharedLlmBackend>,
 }
@@ -129,6 +132,7 @@ impl OssRoutingEngine {
             base_url,
             embedding_model,
             history_embedding_cache: Arc::new(DashMap::new()),
+            index_vector_cache: Arc::new(DashMap::new()),
             backend: None,
         }
     }
@@ -250,8 +254,14 @@ impl RoutingEngine for OssRoutingEngine {
             tracing::info!("routing_engine: stage 1 (shortlist) — building vector store");
             match &embedder {
                 Some((embedder, model)) => {
-                    VectorStore::build_routed(agents.clone(), embedder.clone(), model.clone(), pool)
-                        .await
+                    VectorStore::build_routed_cached(
+                        agents.clone(),
+                        embedder.clone(),
+                        model.clone(),
+                        Arc::clone(&self.index_vector_cache),
+                        pool,
+                    )
+                    .await
                 }
                 None => {
                     VectorStore::build(

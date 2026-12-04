@@ -10,6 +10,7 @@
 //! metric because two-level approaches are capped by connector recall.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::RwLock;
 
 use async_trait::async_trait;
@@ -410,6 +411,83 @@ fn check_count(returned: usize, sent: usize) -> std::result::Result<(), String> 
 struct SemanticInner {
     tools: Vec<ToolEntry>,
     embeddings: Vec<Vec<f32>>,
+    /// Where each vector in `embeddings` came from, when a stored row was turned into it.
+    origins: Vec<Option<VectorOrigin>>,
+    /// The search space `embeddings` are in.
+    space: String,
+}
+
+/// The stored row an index vector was made from: the identity it was stored under and a hash of
+/// its stored numbers. A rebuild in the same search space reuses the vector while both match.
+#[derive(Clone, PartialEq, Eq)]
+struct VectorOrigin {
+    identity: String,
+    stored_hash: u64,
+}
+
+type ToolKey = (Uuid, String);
+
+/// An index vector, keyed by its tool, with the stored row it was made from.
+type IndexVectors = HashMap<ToolKey, (VectorOrigin, Vec<f32>)>;
+
+/// A hash of a stored vector's numbers, so a rebuild can tell an unchanged stored row from one
+/// that was re-embedded.
+fn hash_values(values: &[f32]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for value in values {
+        value.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Stored rows (`key`, identity, stored numbers) as index vectors in `space`.
+///
+/// A row stored in `space` is used as it is. Otherwise a vector the previous build made from the
+/// same row (same identity and numbers) is reused, and the rest are shrunk on a blocking thread:
+/// that's CPU work (about 0.3 ms a vector), which on an async worker would hold up other requests.
+async fn index_vectors(
+    backend: &SharedLlmBackend,
+    space: &str,
+    previous: &IndexVectors,
+    rows: Vec<(ToolKey, String, Vec<f32>)>,
+) -> IndexVectors {
+    let mut vectors: IndexVectors = HashMap::with_capacity(rows.len());
+    let mut to_shrink: Vec<(ToolKey, VectorOrigin, Vec<f32>)> = Vec::new();
+    for (key, identity, stored) in rows {
+        let origin = VectorOrigin {
+            stored_hash: hash_values(&stored),
+            identity,
+        };
+        if origin.identity == space {
+            if let Some(vector) = backend.to_search_space(&origin.identity, stored) {
+                vectors.insert(key, (origin, vector));
+            }
+        } else if let Some((_, vector)) = previous
+            .get(&key)
+            .filter(|(previous_origin, _)| *previous_origin == origin)
+        {
+            let vector = vector.clone();
+            vectors.insert(key, (origin, vector));
+        } else {
+            to_shrink.push((key, origin, stored));
+        }
+    }
+    if !to_shrink.is_empty() {
+        let backend = std::sync::Arc::clone(backend);
+        let shrunk = tokio::task::spawn_blocking(move || {
+            to_shrink
+                .into_iter()
+                .filter_map(|(key, origin, stored)| {
+                    let vector = backend.to_search_space(&origin.identity, stored)?;
+                    Some((key, (origin, vector)))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        vectors.extend(shrunk);
+    }
+    vectors
 }
 
 /// Flat semantic search using embedding cosine similarity. Falls back to BM25
@@ -429,12 +507,35 @@ impl SemanticSearchIndex {
             inner: RwLock::new(SemanticInner {
                 tools: Vec::new(),
                 embeddings: Vec::new(),
+                origins: Vec::new(),
+                space: String::new(),
             }),
             rebuild_lock: tokio::sync::Mutex::new(()),
             bm25: Bm25SearchIndex::new(),
             client: EmbeddingClient { backend, model },
             redis,
         }
+    }
+
+    /// The current index's vectors that were shrunk from stored rows, by tool, if they're in
+    /// `space`: a rebuild reuses each while its stored row is unchanged. Vectors used as stored
+    /// aren't kept, since the stored row is at hand anyway.
+    fn previous_index_vectors(&self, space: &str) -> IndexVectors {
+        let inner = self.inner.read().unwrap();
+        if inner.space != space {
+            return HashMap::new();
+        }
+        inner
+            .tools
+            .iter()
+            .zip(&inner.embeddings)
+            .zip(&inner.origins)
+            .filter_map(|((tool, vector), origin)| {
+                let origin = origin.as_ref().filter(|origin| origin.identity != space)?;
+                let key = (tool.connector_id, tool.tool_name.clone());
+                Some((key, (origin.clone(), vector.clone())))
+            })
+            .collect()
     }
 
     /// Embed a query, using Redis cache to avoid redundant API calls during
@@ -554,36 +655,39 @@ impl ToolSearchIndex for SemanticSearchIndex {
         let _serialized = self.rebuild_lock.lock().await;
         let tools = load_all_tools(db).await?;
         self.bm25.index(tools.clone());
-        if tools.is_empty() {
-            let mut inner = self.inner.write().unwrap();
-            inner.tools = Vec::new();
-            inner.embeddings = Vec::new();
-            tracing::info!("semantic search index rebuilt (empty)");
-            return Ok(());
-        }
-
         // Stored rows record the identity they were stored under; one that's no longer current
         // (a provider switch) re-embeds. A vector made while the provider was down stays current.
         let backend = &self.client.backend;
         let identities: Vec<String> = backend.stored_identities(&self.client.model);
+        let space = backend.search_identity(&self.client.model);
+        if tools.is_empty() {
+            let mut inner = self.inner.write().unwrap();
+            inner.tools = Vec::new();
+            inner.embeddings = Vec::new();
+            inner.origins = Vec::new();
+            inner.space = space;
+            tracing::info!("semantic search index rebuilt (empty)");
+            return Ok(());
+        }
+        let previous = self.previous_index_vectors(&space);
 
         // Load existing embeddings from DB, keeping only current ones, as index vectors, so a
         // failed re-embed never ranks new-model queries against old-model vectors.
-        let existing_model: HashMap<(Uuid, String), String> = load_embedding_models(db).await?;
-        let existing: HashMap<(Uuid, String), Vec<f32>> =
+        let existing_model: HashMap<ToolKey, String> = load_embedding_models(db).await?;
+        let stored_rows: Vec<(ToolKey, String, Vec<f32>)> =
             reusable_vectors(load_embeddings(db).await?, &existing_model, &identities)
                 .into_iter()
                 .filter_map(|(key, stored)| {
-                    let identity = existing_model.get(&key)?;
-                    backend
-                        .to_search_space(identity, stored)
-                        .map(|vector| (key, vector))
+                    let identity = existing_model.get(&key)?.clone();
+                    Some((key, identity, stored))
                 })
                 .collect();
+        let mut vectors: IndexVectors =
+            index_vectors(backend, &space, &previous, stored_rows).await;
         let mut texts_to_embed: Vec<(usize, String)> = Vec::new();
         for (i, tool) in tools.iter().enumerate() {
             let key = (tool.connector_id, tool.tool_name.clone());
-            if !existing.contains_key(&key) {
+            if !vectors.contains_key(&key) {
                 texts_to_embed.push((
                     i,
                     tool_search_text(&tool.tool_name, tool.description.as_deref()),
@@ -592,13 +696,13 @@ impl ToolSearchIndex for SemanticSearchIndex {
         }
 
         // Embed missing tools.
-        let mut new_embeddings: HashMap<usize, Vec<f32>> = HashMap::new();
         if !texts_to_embed.is_empty() {
             tracing::info!(count = texts_to_embed.len(), "embedding new/changed tools");
             let texts: Vec<String> = texts_to_embed.iter().map(|(_, t)| t.clone()).collect();
             match self.client.embed_for_storage(&texts).await {
                 Ok(embeddings) => {
                     let mut db_rows: Vec<(Uuid, String, Vec<u8>, String)> = Vec::new();
+                    let mut new_rows: Vec<(ToolKey, String, Vec<f32>)> = Vec::new();
                     for ((idx, _), (identity, emb)) in texts_to_embed.iter().zip(embeddings) {
                         let tool = &tools[*idx];
                         db_rows.push((
@@ -607,13 +711,12 @@ impl ToolSearchIndex for SemanticSearchIndex {
                             f32_vec_to_bytes(&emb),
                             identity.clone(),
                         ));
-                        if let Some(vector) = backend.to_search_space(&identity, emb) {
-                            new_embeddings.insert(*idx, vector);
-                        }
+                        new_rows.push(((tool.connector_id, tool.tool_name.clone()), identity, emb));
                     }
                     if let Err(e) = upsert_embeddings(db, &db_rows).await {
                         tracing::warn!(error = %e, "failed to persist tool embeddings");
                     }
+                    vectors.extend(index_vectors(backend, &space, &HashMap::new(), new_rows).await);
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "embedding API call failed during index rebuild");
@@ -622,19 +725,17 @@ impl ToolSearchIndex for SemanticSearchIndex {
             }
         }
 
-        // Build the parallel embeddings vec.
-        let embeddings: Vec<Vec<f32>> = tools
+        // Build the parallel embeddings and origins.
+        let (embeddings, origins): (Vec<Vec<f32>>, Vec<Option<VectorOrigin>>) = tools
             .iter()
-            .enumerate()
-            .map(|(i, tool)| {
-                if let Some(emb) = new_embeddings.remove(&i) {
-                    emb
-                } else {
-                    let key = (tool.connector_id, tool.tool_name.clone());
-                    existing.get(&key).cloned().unwrap_or_default()
+            .map(|tool| {
+                let key = (tool.connector_id, tool.tool_name.clone());
+                match vectors.remove(&key) {
+                    Some((origin, vector)) => (vector, Some(origin)),
+                    None => (Vec::new(), None),
                 }
             })
-            .collect();
+            .unzip();
 
         let tool_count = tools.len();
         let embedded_count = embeddings.iter().filter(|e| !e.is_empty()).count();
@@ -642,6 +743,8 @@ impl ToolSearchIndex for SemanticSearchIndex {
         let mut inner = self.inner.write().unwrap();
         inner.tools = tools;
         inner.embeddings = embeddings;
+        inner.origins = origins;
+        inner.space = space;
 
         tracing::info!(
             tools = tool_count,
