@@ -9,7 +9,6 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
-import { NdsCaption } from '@nasiko/ui/nasiko/typography'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
@@ -687,10 +686,7 @@ function SessionView({
       {suspendNote && harness ? (
         <p
           role="note"
-          className={cn(
-            CHAT_COLUMN,
-            'mt-3 font-nds-body text-nds-body-tertiary text-nds-secondary',
-          )}
+          className={cn(CHAT_COLUMN, 'mt-3 text-xs text-muted-foreground')}
           data-testid="session-action-note"
         >
           {suspendNote}
@@ -769,9 +765,9 @@ function SessionView({
             />
           ))}
           {shownState === 'parked' && !liveNow ? (
-            <NdsCaption role="note" data-testid="session-sleeping">
+            <p role="note" className="text-xs text-muted-foreground" data-testid="session-sleeping">
               {copy.sessionSleeping}
-            </NdsCaption>
+            </p>
           ) : null}
         </Transcript>
       )}

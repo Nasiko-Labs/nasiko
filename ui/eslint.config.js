@@ -58,6 +58,8 @@ const PUBLIC = {
     'announce',
     // A coding session's Suspend and Delete, the same calls and words in Code's lists as in the workspace header.
     'coding/actions',
+    // Code's rail draws its rows as Chat's rail does.
+    'components/turnStyles',
   ],
   // Code: the shell's `_app` layout runs its nav rule; Home's card, Coding harnesses' button and the starting guide's
   // link show only while it does (`useCodeHarnesses`).

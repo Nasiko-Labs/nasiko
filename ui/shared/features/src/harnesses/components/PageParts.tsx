@@ -7,10 +7,9 @@ import { Link } from '@tanstack/react-router'
 import { AlertTriangle, CodeXml } from 'lucide-react'
 import { Alert, AlertDescription } from '@nasiko/ui/primitives/alert'
 import { Badge } from '@nasiko/ui/primitives/badge'
-import { Button } from '@nasiko/ui/primitives/button'
+import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
 import { Toggle } from '@nasiko/ui/primitives/toggle'
-import { asNdsButton } from '@nasiko/ui/nasiko/button'
 import { harnessNarrative } from '@nasiko/features/narrative/harness'
 import type { ResolvedWindow } from '@nasiko/features/tokenops/window'
 import { useCodeHarnesses } from '@nasiko/features/code/nav'
@@ -140,14 +139,14 @@ function StatusLine({ notice }: { notice: Notice | null }) {
 
 /**
  * Into Code (`/code`), where a harness runs in a sandbox of its own on this server; only while Code lists a harness
- * (`code/nav.ts`), as its sidebar item. Code's own way in, so it is the Nasiko UI Design System's secondary button.
+ * (`code/nav.ts`), as its sidebar item.
  */
 function RunOnOpenRuntime() {
   if (!useCodeHarnesses()) return null
   return (
     <Link
       to="/code"
-      {...asNdsButton({ variant: 'secondary', size: 'sm', className: 'pointer-coarse:min-h-11' })}
+      {...asButton({ variant: 'outline', size: 'sm', className: 'pointer-coarse:min-h-11' })}
     >
       <CodeXml aria-hidden />
       {copy.runOnOpenRuntime}

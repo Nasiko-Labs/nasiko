@@ -8,9 +8,6 @@
    variants (Base UI marks orientation with `data-orientation`), `data-open`/`data-checked`/… that read Base UI's
    attributes, and the accordion keyframes on Base UI's `--accordion-panel-height`. */
 @import "./shadcn-tailwind.css";
-/* The Nasiko UI Design System's tokens and utilities (`--nds-*`, `bg-nds-*`, …), used by the `Nds*` primitives in
-   src/nasiko/ only; its fonts download only where its text renders. Nothing in it changes the app's own tokens. */
-@import "./nasiko-ds.css";
 
 /* Hanken Grotesk (UI) and JetBrains Mono (figures and ids), Latin subset only (@fontsource-variable,
    self-hosted; docs/lab-vs-react-migration-review.md §6.4). The packages' full CSS also pulls other

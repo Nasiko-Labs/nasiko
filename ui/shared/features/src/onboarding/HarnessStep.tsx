@@ -10,8 +10,6 @@
 import { Link } from '@tanstack/react-router'
 import { Bot, MessageSquare, SquareTerminal } from 'lucide-react'
 import { Button } from '@nasiko/ui/primitives/button'
-import { NDS_LINK } from '@nasiko/ui/nasiko/typography'
-import { cn } from '@nasiko/ui/lib/utils'
 import { useCodeHarnesses } from '@nasiko/features/code/nav'
 import { copy as guideCopy } from './copy'
 import { HarnessSetupSteps } from './HarnessSetup'
@@ -42,8 +40,7 @@ function RunHere({ onOpen }: { onOpen(): void }) {
           e.preventDefault()
           onOpen()
         }}
-        // Code's own way in: the Nasiko UI Design System's link.
-        className={cn(NDS_LINK, 'font-medium pointer-coarse:inline-flex pointer-coarse:min-h-11')}
+        className="rounded-sm font-medium text-primary-text underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background pointer-coarse:inline-flex pointer-coarse:min-h-11"
       >
         {copy.runOnOpenRuntime}
       </Link>

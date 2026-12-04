@@ -2,7 +2,8 @@
  * A coding session as its chat and Code show it (oss/docs/HARNESS_SESSIONS.md §2, §4), pure: the sandbox's state for the
  * header's chip, Code's list and rail and the sleeping line, and the repository as a link.
  */
-import type { NdsChipVariant } from '@nasiko/ui/nasiko/chip'
+import type { VariantProps } from 'class-variance-authority'
+import type { badgeVariants } from '@nasiko/ui/primitives/badge'
 import { copy } from '../copy'
 import { isLivePhase, type LiveTurn } from '../turnMachine'
 import { RUNTIME_STATES, type RuntimeState } from './types'
@@ -13,15 +14,17 @@ export type { RuntimeState }
 export const sessionStateLabel = (state: RuntimeState) => copy.sessionState[state]
 
 /**
- * Each state's chip (the design system's `NdsChip`, in the chat header and Code's list): running is the one that works,
- * starting is on its way, going to sleep is a warning that it is stopping, sleeping is quiet. Each says so in words
- * too, never by colour alone.
+ * Each state's `Badge` variant (the chat header and Code's list): running is the one that works, starting is on its way,
+ * going to sleep is a warning that it is stopping, sleeping is quiet. Each says so in words too, never by colour alone.
  */
-export const SESSION_STATE_CHIP: Record<RuntimeState, NdsChipVariant> = {
-  starting: 'information',
+export const SESSION_STATE_BADGE: Record<
+  RuntimeState,
+  NonNullable<VariantProps<typeof badgeVariants>['variant']>
+> = {
+  starting: 'info',
   running: 'success',
   stopping: 'warning',
-  parked: 'neutral',
+  parked: 'muted',
 }
 
 const isRuntimeState = (s: string | null | undefined): s is RuntimeState =>

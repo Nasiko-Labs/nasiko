@@ -10,8 +10,6 @@
  */
 import { useId } from 'react'
 import { AnnounceContext } from '@nasiko/ui/composites/announce'
-import { NdsChoice, NdsChoiceGroup } from '@nasiko/ui/nasiko/choice'
-import { NdsCaption } from '@nasiko/ui/nasiko/typography'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
 import { announce } from '@nasiko/features/chat/announce'
@@ -21,13 +19,12 @@ import { MODE_COPY } from '@nasiko/features/session-modes/copy'
 import { SESSION_MODES, type SessionMode } from '@nasiko/features/session-modes/types'
 import { copy } from '../copy'
 import { ownHarnessAgent } from '../logic'
+import { Choice, ChoiceGroup, GROUP_LABEL as LABEL } from './Choice'
 
 /** What a session that never picked runs in (sessions/modes.rs `DEFAULT_MODE`). */
 const DEFAULT_MODE: SessionMode = 'ask'
 /** Above what a new agent allows (sessions/modes.rs `DEFAULT_PICK_CEILING`, Auto-edit): never offered before one exists. */
 const HELD_BACK: SessionMode = 'auto'
-
-const LABEL = 'font-nds-body text-nds-body-secondary font-bold text-nds-primary'
 
 export function ModePick({
   harnessId,
@@ -50,18 +47,14 @@ export function ModePick({
   const sessions = useCodingSessions()
   const agentId = ownHarnessAgent(harnessId, directory.data, codingSessionRows(sessions.data))
   const problemLine = problem ? (
-    <p
-      id={`${id}-problem`}
-      className="font-nds-body text-nds-body-tertiary text-nds-error"
-      data-testid="mode-problem"
-    >
+    <p id={`${id}-problem`} className="text-xs text-destructive" data-testid="mode-problem">
       {problem}
     </p>
   ) : null
 
   if (agentId)
     return (
-      <div className="flex flex-col gap-3" data-testid="launcher-mode">
+      <div className="flex flex-col gap-2" data-testid="launcher-mode">
         <span className={LABEL}>{copy.start.mode}</span>
         {/* The picker confirms a pick through the page's one live region, as it does in Chat. */}
         <AnnounceContext.Provider value={announce}>
@@ -74,10 +67,10 @@ export function ModePick({
   // The directory may still name an agent: wait for it rather than offer a choice that then changes.
   if (directory.isPending)
     return (
-      <div className="flex flex-col gap-3" aria-busy>
+      <div className="flex flex-col gap-2" aria-busy>
         <span className={LABEL}>{copy.start.mode}</span>
         <span className="sr-only">{copy.start.modesLoading}</span>
-        <Skeleton className="h-9 w-72 max-w-full rounded-nds-8 motion-reduce:animate-none" />
+        <Skeleton className="h-8 w-72 max-w-full rounded-md motion-reduce:animate-none" />
       </div>
     )
 
@@ -88,11 +81,11 @@ export function ModePick({
     .filter(Boolean)
     .join(' ')
   return (
-    <div className="flex flex-col gap-3" data-testid="launcher-mode">
+    <div className="flex flex-col gap-2" data-testid="launcher-mode">
       <span id={`${id}-label`} className={LABEL}>
         {copy.start.mode}
       </span>
-      <NdsChoiceGroup
+      <ChoiceGroup
         aria-labelledby={`${id}-label`}
         aria-describedby={described}
         value={shown}
@@ -101,22 +94,19 @@ export function ModePick({
         disabled={disabled}
       >
         {SESSION_MODES.map((mode) => (
-          <NdsChoice
-            key={mode}
-            value={mode}
-            disabled={mode === HELD_BACK}
-            className="pointer-coarse:min-h-11"
-          >
+          <Choice key={mode} value={mode} disabled={mode === HELD_BACK}>
             {MODE_COPY[mode].name}
-          </NdsChoice>
+          </Choice>
         ))}
-      </NdsChoiceGroup>
+      </ChoiceGroup>
       <div className="flex flex-col gap-1">
         {problemLine}
-        <p id={`${id}-summary`} className="font-nds-body text-nds-body-tertiary text-nds-secondary">
+        <p id={`${id}-summary`} className="text-xs text-muted-foreground">
           {MODE_COPY[shown].summary}
         </p>
-        <NdsCaption id={`${id}-hint`}>{copy.start.modeHint}</NdsCaption>
+        <p id={`${id}-hint`} className="text-xs text-muted-foreground">
+          {copy.start.modeHint}
+        </p>
       </div>
     </div>
   )

@@ -3,17 +3,16 @@
  * message, Start session. Starting is Chat's one flow (`chat/coding/start.ts`: open the session, then send the message
  * into it as a coding turn, never a second session for one try); once it has started, the page moves to the session's
  * workspace. The harness picked is the URL's (`?harness=`) and remembered per viewer; the message is kept as a draft
- * (`CODE_DRAFT_KEY`) until it is sent; a mode is sent only once picked (`ModePick`). Drawn with the Nasiko UI Design
- * System (`@nasiko/ui/nasiko`).
+ * (`CODE_DRAFT_KEY`) until it is sent; a mode is sent only once picked (`ModePick`).
  */
 import { useNavigate, useRouter } from '@tanstack/react-router'
 import { CodeXml, RotateCw } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { NdsButton } from '@nasiko/ui/nasiko/button'
-import { NdsCard } from '@nasiko/ui/nasiko/card'
-import { NdsChoice, NdsChoiceGroup } from '@nasiko/ui/nasiko/choice'
-import { NdsInput, NdsTextarea } from '@nasiko/ui/nasiko/field'
+import { Button } from '@nasiko/ui/primitives/button'
+import { Card } from '@nasiko/ui/primitives/card'
+import { Input } from '@nasiko/ui/primitives/input'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
+import { Textarea } from '@nasiko/ui/primitives/textarea'
 import { announce } from '@nasiko/features/chat/announce'
 import type { Harness } from '@nasiko/features/chat/coding/api'
 import {
@@ -26,12 +25,9 @@ import { copy } from '../copy'
 import { pickHarness } from '../logic'
 import { readRememberedHarness, rememberHarness } from '../remember'
 import type { CodeSearch } from '../search'
+import { Choice, ChoiceGroup, GROUP_LABEL } from './Choice'
+import { FormField } from './FormField'
 import { ModePick } from './ModePick'
-
-/** A group's visible name, as a field's label reads (the design system's: Inter 16 bold). */
-const GROUP_LABEL = 'font-nds-body text-nds-body-secondary font-bold text-nds-primary'
-/** A line of the launcher's own: Inter 12 (the design system's help and error size). */
-const LINE = 'font-nds-body text-nds-body-tertiary'
 
 /** Failures that can't pass as things are: Start holds, and says why. */
 const holds = (f: OpenSessionFailure | null) =>
@@ -169,59 +165,57 @@ export function Launcher({
       <div className="flex flex-wrap gap-2" aria-busy>
         <span className="sr-only">{copy.start.harnessesLoading}</span>
         {[0, 1, 2].map((i) => (
-          <Skeleton key={i} className="h-9 w-28 rounded-nds-8 motion-reduce:animate-none" />
+          <Skeleton key={i} className="h-8 w-28 rounded-md motion-reduce:animate-none" />
         ))}
       </div>
     )
   else if (harnesses.isError && !catalog.length)
     choice = (
-      <p className={`${LINE} flex flex-wrap items-center gap-2 text-nds-error`}>
+      <p className="flex flex-wrap items-center gap-2 text-sm text-destructive">
         {copy.start.harnessesFailed}
-        <NdsButton
+        <Button
           size="sm"
-          variant="tertiary"
+          variant="outline"
           className="pointer-coarse:min-h-11"
           onClick={harnesses.refetch}
         >
           <RotateCw aria-hidden /> {copy.retry}
-        </NdsButton>
+        </Button>
       </p>
     )
   else if (!catalog.length)
     choice = (
-      <div className="flex flex-col gap-1 font-nds-body" data-testid="sessions-unavailable">
-        <p className="text-nds-body-secondary font-bold text-nds-primary">
-          {copy.start.unavailable}
-        </p>
-        <p className="text-nds-body-secondary text-nds-secondary">{copy.start.unavailableHint}</p>
+      <div className="flex flex-col gap-1 text-sm" data-testid="sessions-unavailable">
+        <p className="font-medium">{copy.start.unavailable}</p>
+        <p className="text-muted-foreground">{copy.start.unavailableHint}</p>
       </div>
     )
   else
     choice = (
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-2">
         <span id={`${id}-harness`} className={GROUP_LABEL}>
           {copy.start.harness}
         </span>
-        <NdsChoiceGroup
+        <ChoiceGroup
           aria-labelledby={`${id}-harness`}
           value={harness?.id ?? ''}
           onValueChange={(v) => pick(String(v))}
           disabled={starting}
         >
           {catalog.map((h) => (
-            <NdsChoice key={h.id} value={h.id} className="pointer-coarse:min-h-11">
-              <CodeXml aria-hidden />
+            <Choice key={h.id} value={h.id}>
+              <CodeXml aria-hidden className="text-muted-foreground" />
               {h.name}
-            </NdsChoice>
+            </Choice>
           ))}
-        </NdsChoiceGroup>
+        </ChoiceGroup>
       </div>
     )
 
   return (
-    <NdsCard
+    <Card
       render={<section aria-label={copy.start.region} data-tour="code-launcher" />}
-      className="gap-5 p-4 sm:p-5"
+      className="gap-5 p-4"
     >
       {choice}
       {harness ? (
@@ -245,23 +239,16 @@ export function Launcher({
             disabled={starting}
             problem={modeProblem}
           />
-          <NdsInput
+          <FormField
             id={`${id}-repo`}
-            ref={repoInput}
             label={
               <>
                 {copy.start.repo}{' '}
-                <span className="font-normal text-nds-secondary">{copy.start.optional}</span>
+                <span className="font-normal text-muted-foreground">{copy.start.optional}</span>
               </>
             }
-            type="url"
-            inputMode="url"
-            autoComplete="off"
-            spellCheck={false}
-            value={repo}
-            placeholder={copy.start.repoPlaceholder}
-            disabled={starting}
             help={copy.start.repoHint}
+            errorTestId="repo-problem"
             error={
               repoProblem ? (
                 <>
@@ -269,84 +256,105 @@ export function Launcher({
                   {repoCheck?.fix ? (
                     <>
                       {' '}
-                      <NdsButton
+                      <Button
                         type="button"
                         variant="link"
-                        className="h-auto p-0 align-baseline text-nds-body-tertiary break-all whitespace-normal pointer-coarse:min-h-11"
+                        className="h-auto p-0 align-baseline text-xs break-all whitespace-normal pointer-coarse:min-h-11"
                         onClick={() => {
                           setRepo(repoCheck.fix ?? '')
                           repoInput.current?.focus()
                         }}
                       >
                         {repoCheck.fixLabel}
-                      </NdsButton>
+                      </Button>
                     </>
                   ) : null}
                 </>
               ) : null
             }
-            errorProps={{ 'data-testid': 'repo-problem' }}
-            controlClassName="font-nds-mono pointer-coarse:min-h-11"
-            onChange={(e) => {
-              setRepo(e.target.value)
-              if (failure?.field === 'repo') setFailure(null)
-            }}
-          />
-          <NdsTextarea
+          >
+            {(aria) => (
+              <Input
+                id={`${id}-repo`}
+                ref={repoInput}
+                {...aria}
+                type="url"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                value={repo}
+                placeholder={copy.start.repoPlaceholder}
+                disabled={starting}
+                className="font-mono pointer-coarse:min-h-11"
+                onChange={(e) => {
+                  setRepo(e.target.value)
+                  if (failure?.field === 'repo') setFailure(null)
+                }}
+              />
+            )}
+          </FormField>
+          <FormField
             id={`${id}-message`}
-            ref={messageInput}
             label={copy.start.message}
             required
-            rows={3}
-            value={message}
-            placeholder={copy.start.messagePlaceholder(name)}
-            disabled={starting}
             error={messageProblem}
-            errorProps={{ 'data-testid': 'message-problem' }}
-            controlClassName="resize-y"
-            onChange={(e) => {
-              setMessage(e.target.value)
-              if (messageProblem) setMessageProblem(null)
-            }}
-            onKeyDown={(e) => {
-              // ⌘/Ctrl+Enter starts the session; Enter alone is a new line.
-              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-                e.preventDefault()
-                void submit()
-              }
-            }}
-          />
-          <div className="flex flex-wrap items-center justify-end gap-4">
+            errorTestId="message-problem"
+          >
+            {(aria) => (
+              <Textarea
+                id={`${id}-message`}
+                ref={messageInput}
+                {...aria}
+                rows={3}
+                value={message}
+                placeholder={copy.start.messagePlaceholder(name)}
+                disabled={starting}
+                className="min-h-24 resize-y"
+                onChange={(e) => {
+                  setMessage(e.target.value)
+                  if (messageProblem) setMessageProblem(null)
+                }}
+                onKeyDown={(e) => {
+                  // ⌘/Ctrl+Enter starts the session; Enter alone is a new line.
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    void submit()
+                  }
+                }}
+              />
+            )}
+          </FormField>
+          <div className="flex flex-wrap items-center justify-end gap-3">
             {formFailure ? (
               <p
-                className={`${LINE} mr-auto flex flex-wrap items-center gap-2 text-nds-error`}
+                className="mr-auto flex flex-wrap items-center gap-2 text-sm text-destructive"
                 data-testid="open-session-error"
               >
                 <span>{formFailure.text}</span>
                 {formFailure.retryable ? (
-                  <NdsButton
+                  <Button
                     type="button"
                     size="sm"
-                    variant="tertiary"
+                    variant="outline"
                     className="pointer-coarse:min-h-11"
                     onClick={() => void submit()}
                   >
                     <RotateCw aria-hidden /> {copy.retry}
-                  </NdsButton>
+                  </Button>
                 ) : null}
               </p>
             ) : null}
-            <NdsButton
+            <Button
               type="submit"
               // Focusable while it holds, so a press can say why (aria-disabled, never disabled).
               aria-disabled={starting || holds(failure) ? true : undefined}
-              className="pointer-coarse:min-h-11"
+              className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50 pointer-coarse:min-h-11"
             >
               {starting ? copy.start.starting(name) : copy.start.submit}
-            </NdsButton>
+            </Button>
           </div>
         </form>
       ) : null}
-    </NdsCard>
+    </Card>
   )
 }

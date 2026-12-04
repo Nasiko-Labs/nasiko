@@ -3,35 +3,38 @@
  * runs), Rename and Delete, the owner's own (both lists hold only theirs). The calls and their outcomes are Chat's
  * (`chat/coding/actions.ts`, as the workspace header uses them; Rename is the chat's own, a session's title being its
  * chat's). What an action came to is said through the page's one live region (`announce()`); a refusal also shows on
- * the row (`onNote`), or in the dialog it came from. The menu and the dialogs are the Nasiko UI Design System's
- * (`NdsMenu`, `NdsDialog`, `NdsAlertDialog`).
+ * the row (`onNote`), or in the dialog it came from.
  */
 import { useNavigate } from '@tanstack/react-router'
 import { Loader2, MoreHorizontal } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { ApiError } from '@nasiko/data-access/client'
 import { cn } from '@nasiko/ui/lib/utils'
-import { NdsButton } from '@nasiko/ui/nasiko/button'
 import {
-  NdsAlertDialog,
-  NdsAlertDialogCancel,
-  NdsAlertDialogContent,
-  NdsAlertDialogDescription,
-  NdsAlertDialogTitle,
-  NdsDialog,
-  NdsDialogContent,
-  NdsDialogFooter,
-  NdsDialogHeader,
-  NdsDialogTitle,
-} from '@nasiko/ui/nasiko/dialog'
-import { NdsInput } from '@nasiko/ui/nasiko/field'
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@nasiko/ui/primitives/alert-dialog'
+import { Button } from '@nasiko/ui/primitives/button'
 import {
-  NdsMenu,
-  NdsMenuContent,
-  NdsMenuItem,
-  NdsMenuSeparator,
-  NdsMenuTrigger,
-} from '@nasiko/ui/nasiko/menu'
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@nasiko/ui/primitives/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@nasiko/ui/primitives/dropdown-menu'
+import { Input } from '@nasiko/ui/primitives/input'
 import { announce } from '@nasiko/features/chat/announce'
 import { useRenameChat } from '@nasiko/features/chat/api'
 import type { CodingSession } from '@nasiko/features/chat/coding/api'
@@ -43,6 +46,7 @@ import {
 import { ModalAnnouncer } from '@nasiko/features/chat/components/StatusAnnouncer'
 import { copy } from '../copy'
 import { storedState } from '../logic'
+import { FormField } from './FormField'
 import type { CodeSessionSearch } from '../search'
 
 /** The chat header's cap on a title (the server caps nothing). */
@@ -98,12 +102,12 @@ export function SessionActions({
   const deleting = del.pendingId === id
   return (
     <>
-      <NdsMenu>
-        <NdsMenuTrigger
+      <DropdownMenu>
+        <DropdownMenuTrigger
           render={
-            <NdsButton
+            <Button
               size="icon-sm"
-              variant="tertiary"
+              variant="ghost"
               aria-label={copy.actions.menu(title)}
               className={cn('shrink-0 pointer-coarse:size-11', className)}
               data-testid="session-actions"
@@ -111,24 +115,24 @@ export function SessionActions({
           }
         >
           <MoreHorizontal aria-hidden />
-        </NdsMenuTrigger>
-        <NdsMenuContent align="end" className="w-48">
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-48">
           {/* Only a running sandbox has anything to put to sleep (HARNESS_SESSIONS.md §4). */}
           {storedState(session) === 'running' ? (
-            <NdsMenuItem
+            <DropdownMenuItem
               className="pointer-coarse:min-h-11"
               disabled={suspend.pendingId === id}
               onClick={() => void onSuspend()}
             >
               {sessionActionWords.suspend}
-            </NdsMenuItem>
+            </DropdownMenuItem>
           ) : null}
-          <NdsMenuItem className="pointer-coarse:min-h-11" onClick={() => setDialog('rename')}>
+          <DropdownMenuItem className="pointer-coarse:min-h-11" onClick={() => setDialog('rename')}>
             {copy.actions.rename}
-          </NdsMenuItem>
-          <NdsMenuSeparator />
-          <NdsMenuItem
-            destructive
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem
+            variant="destructive"
             className="pointer-coarse:min-h-11"
             onClick={() => {
               setDeleteRefusal(null)
@@ -136,29 +140,29 @@ export function SessionActions({
             }}
           >
             {copy.actions.delete}
-          </NdsMenuItem>
-        </NdsMenuContent>
-      </NdsMenu>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
       {dialog === 'rename' ? (
         <RenameDialog sessionId={id} title={title} onClose={() => setDialog(null)} />
       ) : null}
-      <NdsAlertDialog
+      <AlertDialog
         open={dialog === 'delete'}
         onOpenChange={(o) => !o && !deleting && setDialog(null)}
       >
-        <NdsAlertDialogContent>
-          <NdsDialogHeader>
-            <NdsAlertDialogTitle>{sessionActionWords.deleteTitle}</NdsAlertDialogTitle>
-            <NdsAlertDialogDescription data-testid="delete-session-body">
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{sessionActionWords.deleteTitle}</AlertDialogTitle>
+            <AlertDialogDescription data-testid="delete-session-body">
               {deleteRefusal ?? sessionActionWords.deleteBody}
-            </NdsAlertDialogDescription>
-          </NdsDialogHeader>
-          <NdsDialogFooter>
-            <NdsAlertDialogCancel disabled={deleting} className="pointer-coarse:min-h-11">
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting} className="pointer-coarse:min-h-11">
               {copy.actions.cancel}
-            </NdsAlertDialogCancel>
+            </AlertDialogCancel>
             {/* A plain button: the dialog stays open until the call answers, with the reason if it is refused. */}
-            <NdsButton
+            <Button
               variant="destructive"
               disabled={deleting}
               className="pointer-coarse:min-h-11"
@@ -172,11 +176,11 @@ export function SessionActions({
               ) : (
                 copy.actions.delete
               )}
-            </NdsButton>
-          </NdsDialogFooter>
+            </Button>
+          </AlertDialogFooter>
           <ModalAnnouncer />
-        </NdsAlertDialogContent>
-      </NdsAlertDialog>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   )
 }
@@ -216,44 +220,43 @@ function RenameDialog({
     onClose()
   }
   return (
-    <NdsDialog open onOpenChange={(o) => !o && !rename.isPending && onClose()}>
-      <NdsDialogContent>
+    <Dialog open onOpenChange={(o) => !o && !rename.isPending && onClose()}>
+      <DialogContent>
         <form noValidate onSubmit={(e) => void submit(e)} className="flex flex-col gap-4">
-          <NdsDialogHeader>
-            <NdsDialogTitle>{copy.actions.renameTitle}</NdsDialogTitle>
-          </NdsDialogHeader>
-          <NdsInput
-            id="rename-session-title"
-            label={copy.actions.titleLabel}
-            value={value}
-            maxLength={TITLE_MAX}
-            error={error}
-            onChange={(e) => {
-              setValue(e.target.value)
-              setError(null)
-            }}
-          />
-          <NdsDialogFooter>
-            <NdsButton
+          <DialogHeader>
+            <DialogTitle>{copy.actions.renameTitle}</DialogTitle>
+          </DialogHeader>
+          <FormField id="rename-session-title" label={copy.actions.titleLabel} error={error}>
+            {(aria) => (
+              <Input
+                id="rename-session-title"
+                {...aria}
+                value={value}
+                maxLength={TITLE_MAX}
+                onChange={(e) => {
+                  setValue(e.target.value)
+                  setError(null)
+                }}
+              />
+            )}
+          </FormField>
+          <DialogFooter>
+            <Button
               type="button"
-              variant="tertiary"
+              variant="outline"
               disabled={rename.isPending}
               onClick={onClose}
               className="pointer-coarse:min-h-11"
             >
               {copy.actions.cancel}
-            </NdsButton>
-            <NdsButton
-              type="submit"
-              disabled={rename.isPending}
-              className="pointer-coarse:min-h-11"
-            >
+            </Button>
+            <Button type="submit" disabled={rename.isPending} className="pointer-coarse:min-h-11">
               {rename.isPending ? copy.actions.saving : copy.actions.save}
-            </NdsButton>
-          </NdsDialogFooter>
+            </Button>
+          </DialogFooter>
         </form>
         <ModalAnnouncer />
-      </NdsDialogContent>
-    </NdsDialog>
+      </DialogContent>
+    </Dialog>
   )
 }
