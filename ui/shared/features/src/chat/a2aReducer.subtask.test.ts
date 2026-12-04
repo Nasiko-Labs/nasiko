@@ -9,11 +9,11 @@ const statusFrame = (data: Json): Json => ({
   result: { kind: 'status-update', status: { state: 'working', message: { parts: [{ data }] } } },
 })
 
-const call = statusFrame({ type: 'tool_call', tool: 'delegate_parallel', id: 'p1', turn: 1 })
+const call = statusFrame({ type: 'tool_call', tool: 'run_dynamic_workflow', id: 'p1', turn: 1 })
 const result = (over: Json = {}) =>
   statusFrame({
     type: 'tool_result',
-    tool: 'delegate_parallel',
+    tool: 'run_dynamic_workflow',
     id: 'p1',
     turn: 1,
     success: true,

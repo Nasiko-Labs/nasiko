@@ -1,5 +1,5 @@
 /**
- * The parallel tasks a `delegate_parallel` call started, one lane each, under its tool row.
+ * The parallel tasks a `run_dynamic_workflow` call started, one lane each, under its tool row.
  * Regions differ by background only (no borders); a failed lane says so in its status word.
  */
 import { Link } from '@tanstack/react-router'
@@ -43,13 +43,15 @@ export function ParallelGroup({ tasks, executionId }: { tasks: SubTask[]; execut
                 {t.agent || `#${t.stepIndex}`}
               </span>
               <span className="text-muted-foreground">{copy.subTaskStatus[t.status]}</span>
-              {t.durationMs !== undefined ? (
+              {/* started/working frames carry zero totals: time and tokens show once the lane ends. */}
+              {ICON[t.status] !== 'running' && t.durationMs ? (
                 <span className="text-muted-foreground tabular-nums">
                   {fmtLatency(t.durationMs)}
                 </span>
               ) : null}
               {/* The step's agent-call tokens are often unreported (0/0): show only real counts. */}
-              {(t.inputTokens ?? 0) > 0 || (t.outputTokens ?? 0) > 0 ? (
+              {ICON[t.status] !== 'running' &&
+              ((t.inputTokens ?? 0) > 0 || (t.outputTokens ?? 0) > 0) ? (
                 <span className="text-muted-foreground tabular-nums">
                   {copy.subTaskTokens(t.inputTokens ?? 0, t.outputTokens ?? 0)}
                 </span>

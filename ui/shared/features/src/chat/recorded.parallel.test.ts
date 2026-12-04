@@ -11,7 +11,7 @@ describe('savedParallelSteps', () => {
     })
     expect(steps).toHaveLength(1)
     expect(steps[0]).toMatchObject({
-      name: 'delegate_parallel',
+      name: 'run_dynamic_workflow',
       executionId: 'e1',
       status: 'error',
     })

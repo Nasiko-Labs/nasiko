@@ -30,8 +30,8 @@ const topLevelSteps = (steps: readonly Step[]): Step[] =>
 /** Distinct agents in first-call order (E-A4: a selector, never stored state). */
 const distinctNames = (names: readonly string[]): string[] => [...new Set(names)]
 
-/** A `delegate_parallel` row stands for the agents it ran, not for itself. */
-export const DELEGATE_PARALLEL = 'delegate_parallel'
+/** A `run_dynamic_workflow` row stands for the agents it ran, not for itself. */
+export const DELEGATE_PARALLEL = 'run_dynamic_workflow'
 
 export const agentsAsked = (state: Pick<TurnState, 'steps'>): string[] =>
   distinctNames(

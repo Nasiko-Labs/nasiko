@@ -161,7 +161,7 @@ export function subTasksOf(raw: unknown, fallbackExec?: string): SubTask[] | und
 }
 
 /**
- * A routed reply's saved `delegate_parallel` lanes (`metadata.sub_tasks`, written by the server), one
+ * A routed reply's saved `run_dynamic_workflow` lanes (`metadata.sub_tasks`, written by the server), one
  * step per execution so `ParallelGroup` draws the same cards a live turn showed. Empty → [].
  */
 export function savedParallelSteps(metadata: unknown): Step[] {
@@ -180,7 +180,7 @@ export function savedParallelSteps(metadata: unknown): Step[] {
     steps.push({
       key: `saved-parallel-${exec || steps.length}`,
       kind: 'tool',
-      name: 'delegate_parallel',
+      name: 'run_dynamic_workflow',
       status: failed ? 'error' : 'ok',
       association: 'exact',
       sections: [],

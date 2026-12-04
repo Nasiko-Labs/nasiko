@@ -1,4 +1,4 @@
-//! Chat-path `delegate_parallel`: a fake planner LLM calls the tool with three independent tasks;
+//! Chat-path `run_dynamic_workflow`: a fake planner LLM calls the tool with three independent tasks;
 //! the three stub agents run concurrently, an ephemeral `maf_executions` row records the run, and
 //! the planner gets the delegation's output back.
 //!
@@ -107,7 +107,7 @@ async fn fake_llm() -> String {
                 ]});
                 json!({ "role": "assistant", "content": null, "tool_calls": [{
                     "id": "call_1", "type": "function",
-                    "function": { "name": "delegate_parallel", "arguments": args.to_string() }
+                    "function": { "name": "run_dynamic_workflow", "arguments": args.to_string() }
                 }]})
             };
             return Json(json!({

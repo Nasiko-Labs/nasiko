@@ -1,4 +1,4 @@
-//! `delegate_parallel` on the chat path: an extra tool for the ReAct planner that fans a set of
+//! `run_dynamic_workflow` on the chat path: an extra tool for the ReAct planner that fans a set of
 //! agent tasks out through the MAF DAG driver (`nasiko_orchestrator::maf::delegate`), server-side.
 //!
 //! Default on unless `NASIKO_ROUTER_DELEGATE_PARALLEL` is falsy, and offered only when a turn has at
@@ -22,7 +22,7 @@ use crate::state::AppState;
 /// Env switch for the tool (default on).
 pub const ENV_FLAG: &str = "NASIKO_ROUTER_DELEGATE_PARALLEL";
 
-/// Whether `delegate_parallel` is offered on a turn with `candidate_count` agents.
+/// Whether `run_dynamic_workflow` is offered on a turn with `candidate_count` agents.
 pub fn offered(flag: Option<&str>, candidate_count: usize) -> bool {
     let off = matches!(
         flag.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -102,7 +102,7 @@ pub enum DelegateProgress {
 pub type ProgressTx = tokio::sync::mpsc::UnboundedSender<DelegateProgress>;
 
 /// The `parent_id` of a `sub_task` part. The react-agent `ToolDyn::call` gets no tool call id, so
-/// the parent is named by tool name + the turn of its `tool_call` part: `delegate_parallel:<turn>`.
+/// the parent is named by tool name + the turn of its `tool_call` part: `run_dynamic_workflow:<turn>`.
 pub fn parent_id(turn: usize) -> String {
     format!("{}:{turn}", delegate::TOOL_NAME)
 }
@@ -220,7 +220,7 @@ impl ToolDyn for DelegateParallelTool {
             let _abort = abort;
             match handle.await {
                 Ok(text) => Ok(text),
-                Err(e) => Ok(format!("delegate_parallel failed: {e}")),
+                Err(e) => Ok(format!("run_dynamic_workflow failed: {e}")),
             }
         })
     }
@@ -236,7 +236,7 @@ async fn run_one(
 ) -> String {
     let raw: serde_json::Value = match serde_json::from_str(args) {
         Ok(v) => v,
-        Err(e) => return format!("invalid delegate_parallel args: {e}"),
+        Err(e) => return format!("invalid run_dynamic_workflow args: {e}"),
     };
     let tasks = match delegate::parse_args(&raw) {
         Ok(t) => t,
@@ -246,7 +246,7 @@ async fn run_one(
     // Validated before a row exists, so a bad call leaves nothing behind.
     let def = match delegate::to_workflow(&tasks, &agents, max) {
         Ok((def, _)) => def,
-        Err(e) => return format!("delegate_parallel rejected: {e}"),
+        Err(e) => return format!("run_dynamic_workflow rejected: {e}"),
     };
     let maf_json = serde_json::to_string(&def).unwrap_or_default();
     let execution_id: Uuid = match sqlx::query_scalar(
@@ -259,7 +259,7 @@ async fn run_one(
     .await
     {
         Ok(id) => id,
-        Err(e) => return format!("delegate_parallel failed to start: {e}"),
+        Err(e) => return format!("run_dynamic_workflow failed to start: {e}"),
     };
     let llm = if deps.user_key {
         deps.llm.clone()
@@ -332,12 +332,12 @@ impl Drop for RunGuard {
             return;
         }
         let reason = if std::thread::panicking() {
-            "delegate_parallel run panicked"
+            "run_dynamic_workflow run panicked"
         } else {
-            "delegate_parallel run aborted"
+            "run_dynamic_workflow run aborted"
         };
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(execution_id = %self.execution_id, reason, "delegate_parallel: no runtime to record failure");
+            tracing::warn!(execution_id = %self.execution_id, reason, "run_dynamic_workflow: no runtime to record failure");
             return;
         };
         let db = self.db.clone();
@@ -359,7 +359,7 @@ async fn mark_abandoned(db: PgPool, execution_id: Uuid, reason: &'static str) {
     .execute(&db)
     .await;
     if let Err(e) = written {
-        tracing::warn!(%execution_id, error = %e, "delegate_parallel: abandoned run not recorded");
+        tracing::warn!(%execution_id, error = %e, "run_dynamic_workflow: abandoned run not recorded");
     }
 }
 
@@ -383,7 +383,7 @@ async fn finish(db: &PgPool, execution_id: Uuid, outcome: Result<StepOutcome, Ru
             .execute(db)
             .await;
             if let Err(e) = written {
-                tracing::warn!(%execution_id, error = %e, "delegate_parallel: result not recorded");
+                tracing::warn!(%execution_id, error = %e, "run_dynamic_workflow: result not recorded");
             }
             result.output
         }
@@ -395,7 +395,7 @@ async fn finish(db: &PgPool, execution_id: Uuid, outcome: Result<StepOutcome, Ru
                 .execute(db)
                 .await;
             format!(
-                "delegate_parallel paused: task {} needs human input before it can continue ({}). \
+                "run_dynamic_workflow paused: task {} needs human input before it can continue ({}). \
                  Tell the user what is needed: {}",
                 paused.step_index, paused.kind, paused.question
             )
@@ -412,7 +412,7 @@ async fn finish(db: &PgPool, execution_id: Uuid, outcome: Result<StepOutcome, Ru
             .bind(execution_id)
             .execute(db)
             .await;
-            format!("delegate_parallel failed: {e}")
+            format!("run_dynamic_workflow failed: {e}")
         }
     }
 }
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(
             v,
             serde_json::json!({
-                "type": "sub_task", "parent_id": "delegate_parallel:3", "turn": 3,
+                "type": "sub_task", "parent_id": "run_dynamic_workflow:3", "turn": 3,
                 "execution_id": id.to_string(), "step_index": 1, "agent": "weather",
                 "status": "success", "duration_ms": 120, "input_tokens": 10, "output_tokens": 5,
             })
@@ -442,7 +442,7 @@ mod tests {
         let s = sub_task_part(0, id, &started(2, "a"));
         assert_eq!(s["status"], "started");
         assert!(s["duration_ms"].is_null());
-        assert_eq!(parent_id(0), "delegate_parallel:0");
+        assert_eq!(parent_id(0), "run_dynamic_workflow:0");
         let f = sub_task_part(
             0,
             id,

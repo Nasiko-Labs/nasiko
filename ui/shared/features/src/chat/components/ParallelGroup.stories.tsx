@@ -1,4 +1,4 @@
-// The parallel tasks under a delegate_parallel tool row: running, done, and one failed.
+// The parallel tasks under a run_dynamic_workflow tool row: running, done, and one failed.
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import { expect } from 'storybook/test'
 import type { SubTask } from '../a2aReducer'

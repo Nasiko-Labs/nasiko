@@ -108,7 +108,7 @@ fn tokens_per_tool_call(completion_tokens: Option<u64>, num_tool_calls: usize) -
 /// and only the *decision* has to stay identical between them.
 fn policy_refusal(config: &OrchestratorConfig, tc: &ToolCall) -> Option<String> {
     // Only A2A agent tools carry the `confidence` argument the policy scores;
-    // local extra tools (control-plane `cp_*`, `delegate_parallel`) are not
+    // local extra tools (control-plane `cp_*`, `run_dynamic_workflow`) are not
     // delegation decisions and must not be rejected for lacking it.
     if !is_agent_tool(&tc.function.name) {
         return None;
@@ -150,8 +150,8 @@ mod agent_tool_gate_tests {
             "meeting-notes"
         );
         assert_eq!(
-            super::display_name("delegate_parallel"),
-            "delegate_parallel"
+            super::display_name("run_dynamic_workflow"),
+            "run_dynamic_workflow"
         );
         assert_eq!(super::display_name("cp_deploy_agent"), "cp_deploy_agent");
     }
@@ -160,7 +160,7 @@ mod agent_tool_gate_tests {
     fn only_call_agent_tools_are_gated() {
         assert!(is_agent_tool("call_agent_weave"));
         assert!(!is_agent_tool("cp_deploy_agent"));
-        assert!(!is_agent_tool("delegate_parallel"));
+        assert!(!is_agent_tool("run_dynamic_workflow"));
         assert!(!is_agent_tool("read_file"));
     }
 }
@@ -275,7 +275,7 @@ fn retry_limit_reason() -> String {
 /// Checked first: a call the loop has given up on spends nothing, flow budget
 /// included.
 /// Event/UI name for a tool call: `call_agent_x_y` → `x-y` (agent display form); any other
-/// tool (`cp_*`, `delegate_parallel`) keeps its exact name so servers can match on it.
+/// tool (`cp_*`, `run_dynamic_workflow`) keeps its exact name so servers can match on it.
 /// Event/UI name for one call: like [`display_name`], but the `cp_call_tool` meta tool shows the
 /// tool it runs (`arguments.name`, e.g. `cp_deploy_agent`) so rows name the real action.
 pub(crate) fn call_display_name(name: &str, args: &serde_json::Value) -> String {

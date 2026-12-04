@@ -327,7 +327,7 @@ impl From<&UsageSource<'_>> for OwnedSource {
 }
 
 /// True when every step in `maf_def` opts into direct execution (`ext.direct == true`),
-/// as produced by `delegate_parallel`. Direct mode skips MAF's own planner, prompt-rewriter,
+/// as produced by `run_dynamic_workflow`. Direct mode skips MAF's own planner, prompt-rewriter,
 /// extractor, and synthesizer LLM calls because the calling orchestrator already wrote each
 /// step's prompt and will synthesize the final answer itself.
 fn is_direct_run(maf_def: &MafDefinition) -> bool {
@@ -618,7 +618,7 @@ async fn run_maf_inner(
     // Generates prompt templates (with <placeholders>), to_extract goals, and
     // the output_generation guideline from the task descriptions.
     // Planning happens on every execution (Python MAF parity), except in direct
-    // mode (`delegate_parallel`) where the orchestrator already wrote exact prompts.
+    // mode (`run_dynamic_workflow`) where the orchestrator already wrote exact prompts.
     let ((step_plans, output_generation), plan_usage) = if direct {
         let plans = maf_def
             .steps

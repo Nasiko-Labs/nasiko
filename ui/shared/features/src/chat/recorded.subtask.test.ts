@@ -9,7 +9,7 @@ describe('recorded sub_tasks', () => {
         tool_calls: [
           {
             id: 'p1',
-            name: 'delegate_parallel',
+            name: 'run_dynamic_workflow',
             status: 'succeeded',
             execution_id: 'exec-1',
             sub_tasks: [

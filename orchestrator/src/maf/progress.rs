@@ -1,5 +1,5 @@
 //! Live per-step progress of a MAF run, for callers that watch a run as it happens (the chat
-//! router's `delegate_parallel` tool). Optional: queued runs pass no sink.
+//! router's `run_dynamic_workflow` tool). Optional: queued runs pass no sink.
 
 use serde::Serialize;
 

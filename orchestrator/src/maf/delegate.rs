@@ -1,4 +1,4 @@
-//! `delegate_parallel`: the router's fan-out tool.
+//! `run_dynamic_workflow`: the router's fan-out tool.
 //!
 //! The router never calls agents itself. Its tool arguments
 //! (`[{agent, task, depends_on?}]`) are turned by [`to_workflow`] — pure, no IO — into an
@@ -12,7 +12,7 @@ use super::runner::{MafExecutor, MafRunContext};
 use super::types::{MafDefinition, MafStep, RunError, StepOutcome};
 
 /// Tool name exposed to the router LLM.
-pub const TOOL_NAME: &str = "delegate_parallel";
+pub const TOOL_NAME: &str = "run_dynamic_workflow";
 
 /// One entry of the tool's argument list.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub enum DelegateError {
 impl std::fmt::Display for DelegateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Empty => write!(f, "delegate_parallel needs at least one task"),
+            Self::Empty => write!(f, "run_dynamic_workflow needs at least one task"),
             Self::TooMany { count, max } => {
                 write!(f, "{count} tasks exceed the fan-out limit of {max}")
             }
@@ -69,7 +69,8 @@ impl std::error::Error for DelegateError {}
 /// Parses the raw tool-call JSON (`{"tasks": [...]}` or a bare array).
 pub fn parse_args(raw: &serde_json::Value) -> Result<Vec<DelegateTask>, String> {
     let list = raw.get("tasks").unwrap_or(raw);
-    serde_json::from_value(list.clone()).map_err(|e| format!("invalid delegate_parallel args: {e}"))
+    serde_json::from_value(list.clone())
+        .map_err(|e| format!("invalid run_dynamic_workflow args: {e}"))
 }
 
 /// JSON schema for the tool's parameters (OpenAI function-calling shape).
@@ -171,7 +172,7 @@ pub fn to_workflow(
         .collect();
     Ok((
         MafDefinition {
-            description: Some("Router delegation (delegate_parallel)".into()),
+            description: Some("Router delegation (run_dynamic_workflow)".into()),
             steps,
             output_generation: None,
         },

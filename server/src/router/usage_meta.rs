@@ -302,7 +302,7 @@ pub async fn insert_turn_error(db: &PgPool, session_id: &str, message: &str, tra
     }
 }
 
-/// The routed reply row's `metadata`: the refusal tag and the saved `delegate_parallel` lanes,
+/// The routed reply row's `metadata`: the refusal tag and the saved `run_dynamic_workflow` lanes,
 /// or `None` when it has neither.
 pub fn reply_metadata(is_refusal: bool, lanes: &[serde_json::Value]) -> Option<serde_json::Value> {
     let mut m = serde_json::Map::new();
