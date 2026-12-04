@@ -395,10 +395,11 @@ async fn server_top_match(
 }
 
 /// A server builds its tool index with its state, before the composition root installs the
-/// fallback, so that index holds every row at the provider's full width. Installing the fallback
-/// through `AppState::install_embedding_fallback` must rebuild it into the fallback's space;
-/// installing into the slot alone leaves it as it was, and every query, now at the smaller width,
-/// scores 0 against every tool.
+/// fallback, so that index holds every row at the provider's full width, and a tool whose vector
+/// the provider couldn't make at startup has none. Installing the fallback through
+/// `AppState::install_embedding_fallback` rebuilds the index into the fallback's space, lifting
+/// that tool's vector: something only a rebuild can do (converting the index in memory, the
+/// search's safety net, has no vector to convert for it).
 #[tokio::test]
 async fn installing_the_fallback_rebuilds_the_index_the_server_built_before_it() {
     // A model no provider serves: every provider call fails without leaving the machine, so each
@@ -431,6 +432,9 @@ async fn installing_the_fallback_rebuilds_the_index_the_server_built_before_it()
         .execute(&state.db)
         .await
         .expect("seed tool");
+        if *word == "books" {
+            continue; // no vector yet: the provider was down when it was added
+        }
         let bytes: Vec<u8> = provider_vector(i)
             .iter()
             .flat_map(|f| f.to_le_bytes())
@@ -470,14 +474,17 @@ async fn installing_the_fallback_rebuilds_the_index_the_server_built_before_it()
         )
     };
 
-    state.embedding_fallback.install(fallback());
-    let (_, score) = server_top_match(state, connector_id, "anything on rain?").await;
-    assert_eq!(
-        score, 0.0,
-        "without a rebuild, a smaller query scores 0 against the full-width index"
-    );
-
     state.install_embedding_fallback(fallback()).await;
+    let lifted = state
+        .llm_backend
+        .stored_identities(&state.config.embedding_model)[1]
+        .clone();
+    let stored_as: String =
+        sqlx::query_scalar("SELECT model FROM mcp_tool_embeddings WHERE tool_name = 'books_tool'")
+            .fetch_one(&state.db)
+            .await
+            .expect("the rebuild stored the missing tool's vector");
+    assert_eq!(stored_as, lifted, "lifted, since the provider is down");
     for (word, synonym) in TOPICS {
         let (tool, score) =
             server_top_match(state, connector_id, &format!("anything on {synonym}?")).await;
@@ -595,6 +602,61 @@ async fn a_rebuild_shrinks_only_the_tools_whose_stored_vector_changed() {
             .top_tool(&index, &format!("anything on {synonym}?"))
             .await;
         assert_eq!(found, format!("{word}_tool"));
+    }
+    world.cleanup().await;
+}
+
+/// The fallback for `identity`'s tiny assets, with the aligned local model.
+fn fallback_for(identity: &str) -> EmbeddingFallback {
+    EmbeddingFallback::new(
+        assets_for(identity),
+        Arc::new(AlignedLocalModel {
+            assets: assets_for(identity),
+            identity: identity.to_owned(),
+        }),
+        &EmbeddingFallbackConfig {
+            enabled: true,
+            provider_timeout: Duration::from_secs(5),
+            breaker_open: Duration::ZERO,
+        },
+    )
+}
+
+/// The rebuild after the fallback is installed can't read the database: the index, built before
+/// the fallback at the provider's full width, is converted from memory into the space questions
+/// are in, so every query still finds its tool instead of scoring 0 against all of them.
+#[tokio::test]
+async fn a_rebuild_that_cannot_read_the_database_converts_the_index_in_memory() {
+    let world = World::new(OPENAI).await;
+    let slot = Arc::new(EmbeddingFallbackSlot::default());
+    let backend: SharedLlmBackend = Arc::new(FallbackBackend::new(
+        Arc::clone(&world.provider) as SharedLlmBackend,
+        Arc::clone(&slot),
+    ));
+    let redis =
+        nasiko_redis::SharedRedis::new(redis::Client::open("redis://127.0.0.1:1").expect("url"));
+    let index = SemanticSearchIndex::new(redis, backend, MODEL.into());
+    index
+        .rebuild(&world.db)
+        .await
+        .expect("the build before any fallback");
+
+    slot.install(fallback_for(OPENAI));
+    // Nothing listens on port 1: every read fails at once.
+    let unreachable = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_lazy("postgres://nasiko:nasiko@127.0.0.1:1/none")
+        .expect("lazy pool");
+    assert!(index.rebuild(&unreachable).await.is_err());
+
+    for down in [true, false] {
+        world.set_down(down);
+        for (word, synonym) in TOPICS {
+            let found = world
+                .top_tool(&index, &format!("anything on {synonym}?"))
+                .await;
+            assert_eq!(found, format!("{word}_tool"), "provider down: {down}");
+        }
     }
     world.cleanup().await;
 }

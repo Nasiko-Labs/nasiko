@@ -427,6 +427,24 @@ struct VectorOrigin {
 
 type ToolKey = (Uuid, String);
 
+/// Everything a rebuild reads from the database: the tools, and each stored vector with the
+/// identity it was stored under.
+struct StoredCatalog {
+    tools: Vec<ToolEntry>,
+    models: HashMap<ToolKey, String>,
+    embeddings: HashMap<ToolKey, Vec<f32>>,
+}
+
+impl StoredCatalog {
+    async fn load(db: &PgPool) -> Result<Self> {
+        Ok(Self {
+            tools: load_all_tools(db).await?,
+            models: load_embedding_models(db).await?,
+            embeddings: load_embeddings(db).await?,
+        })
+    }
+}
+
 /// An index vector, keyed by its tool, with the stored row it was made from.
 type IndexVectors = HashMap<ToolKey, (VectorOrigin, Vec<f32>)>;
 
@@ -517,6 +535,71 @@ impl SemanticSearchIndex {
         }
     }
 
+    /// Whether the index is in the space questions are embedded in, converting it from memory
+    /// first when it isn't. `false` when there is nothing to search by meaning afterwards, or while
+    /// a rebuild or another conversion holds the index: the caller uses keyword search meanwhile.
+    async fn index_in_question_space(&self) -> bool {
+        let space = self.client.backend.search_identity(&self.client.model);
+        if self.inner.read().unwrap().space == space {
+            return true;
+        }
+        let Ok(_serialized) = self.rebuild_lock.try_lock() else {
+            return false;
+        };
+        let index_space = self.inner.read().unwrap().space.clone();
+        if index_space != space {
+            let converted = self.convert_in_memory(&space).await;
+            tracing::warn!(
+                index = %index_space, questions = %space, converted,
+                "tool search index was in another space than questions; converted it in memory"
+            );
+        }
+        has_semantic_vectors(&self.inner.read().unwrap().embeddings)
+    }
+
+    /// Brings the index's vectors into `space` from memory, with no database. A vector that is
+    /// still its stored vector (built in the space it was stored in) is turned into `space`; any
+    /// other is left out of meaning search (keyword search still finds its tool) rather than
+    /// guessed at. Returns how many were converted. The caller holds the rebuild lock.
+    async fn convert_in_memory(&self, space: &str) -> usize {
+        let rows: Vec<(ToolKey, String, Vec<f32>)> = {
+            let inner = self.inner.read().unwrap();
+            if inner.space == space {
+                return 0;
+            }
+            inner
+                .tools
+                .iter()
+                .zip(&inner.embeddings)
+                .zip(&inner.origins)
+                .filter_map(|((tool, vector), origin)| {
+                    let origin = origin
+                        .as_ref()
+                        .filter(|origin| origin.identity == inner.space)?;
+                    let key = (tool.connector_id, tool.tool_name.clone());
+                    Some((key, origin.identity.clone(), vector.clone()))
+                })
+                .collect()
+        };
+        let mut converted = index_vectors(&self.client.backend, space, &HashMap::new(), rows).await;
+        let count = converted.len();
+        let mut inner = self.inner.write().unwrap();
+        let (embeddings, origins): (Vec<Vec<f32>>, Vec<Option<VectorOrigin>>) = inner
+            .tools
+            .iter()
+            .map(
+                |tool| match converted.remove(&(tool.connector_id, tool.tool_name.clone())) {
+                    Some((origin, vector)) => (vector, Some(origin)),
+                    None => (Vec::new(), None),
+                },
+            )
+            .unzip();
+        inner.embeddings = embeddings;
+        inner.origins = origins;
+        inner.space = space.to_owned();
+        count
+    }
+
     /// The current index's vectors that were shrunk from stored rows, by tool, if they're in
     /// `space`: a rebuild reuses each while its stored row is unchanged. Vectors used as stored
     /// aren't kept, since the stored row is at hand anyway.
@@ -595,6 +678,12 @@ impl ToolSearchIndex for SemanticSearchIndex {
                 .search_tools(query, accessible_connector_ids, access, limit)
                 .await;
         }
+        if !self.index_in_question_space().await {
+            return self
+                .bm25
+                .search_tools(query, accessible_connector_ids, access, limit)
+                .await;
+        }
         let query_emb = match self.embed_query(query).await {
             Ok(emb) => emb,
             Err(e) => {
@@ -653,13 +742,32 @@ impl ToolSearchIndex for SemanticSearchIndex {
         // one that read the table before another's write could finish last and
         // install the older tool set, dropping the newer connector's tools.
         let _serialized = self.rebuild_lock.lock().await;
-        let tools = load_all_tools(db).await?;
-        self.bm25.index(tools.clone());
         // Stored rows record the identity they were stored under; one that's no longer current
         // (a provider switch) re-embeds. A vector made while the provider was down stays current.
         let backend = &self.client.backend;
         let identities: Vec<String> = backend.stored_identities(&self.client.model);
         let space = backend.search_identity(&self.client.model);
+        let StoredCatalog {
+            tools,
+            models: existing_model,
+            embeddings: stored_embeddings,
+        } = match StoredCatalog::load(db).await {
+            Ok(stored) => stored,
+            Err(e) => {
+                // Without the database the index can still be brought into the space questions
+                // are in, from the stored vectors it holds: a failed rebuild must not leave it in
+                // another one, where every query scores 0 against every tool.
+                let converted = self.convert_in_memory(&space).await;
+                if converted > 0 {
+                    tracing::warn!(
+                        converted, %space,
+                        "tool search index: the database couldn't be read; converted the index in memory"
+                    );
+                }
+                return Err(e);
+            }
+        };
+        self.bm25.index(tools.clone());
         if tools.is_empty() {
             let mut inner = self.inner.write().unwrap();
             inner.tools = Vec::new();
@@ -673,9 +781,8 @@ impl ToolSearchIndex for SemanticSearchIndex {
 
         // Load existing embeddings from DB, keeping only current ones, as index vectors, so a
         // failed re-embed never ranks new-model queries against old-model vectors.
-        let existing_model: HashMap<ToolKey, String> = load_embedding_models(db).await?;
         let stored_rows: Vec<(ToolKey, String, Vec<f32>)> =
-            reusable_vectors(load_embeddings(db).await?, &existing_model, &identities)
+            reusable_vectors(stored_embeddings, &existing_model, &identities)
                 .into_iter()
                 .filter_map(|(key, stored)| {
                     let identity = existing_model.get(&key)?.clone();
@@ -1394,5 +1501,162 @@ mod tests {
         let bytes = f32_vec_to_bytes(&original);
         let recovered = bytes_to_f32_vec(&bytes);
         assert_eq!(original, recovered);
+    }
+
+    /// Stored vectors of 4 numbers stored as `p/m`; questions of 2 numbers in `small`. Counts the
+    /// stored vectors it turns into index vectors.
+    struct TwoSpaceBackend {
+        shrinks: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl nasiko_orchestrator::llm_backend::LlmBackend for TwoSpaceBackend {
+        async fn chat(
+            &self,
+            _call: &LlmCallContext,
+            _body: serde_json::Value,
+        ) -> std::result::Result<serde_json::Value, nasiko_orchestrator::llm_backend::LlmError>
+        {
+            Err(nasiko_orchestrator::llm_backend::LlmError::failed(
+                None, "unused",
+            ))
+        }
+        async fn embed(
+            &self,
+            _call: &LlmCallContext,
+            _model: &str,
+            texts: &[String],
+        ) -> std::result::Result<Vec<Vec<f32>>, String> {
+            Ok(texts.iter().map(|_| vec![1.0, 2.0]).collect())
+        }
+        fn embedding_identity(&self, _model: &str) -> String {
+            "p/m".into()
+        }
+        fn search_identity(&self, _model: &str) -> String {
+            "small".into()
+        }
+        fn to_search_space(&self, identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
+            if identity == "small" {
+                return Some(stored);
+            }
+            self.shrinks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(stored[..2].to_vec())
+        }
+        fn provider(&self) -> String {
+            "test".into()
+        }
+    }
+
+    /// An index left in `p/m` with its stored vectors, as a server builds it before any fallback:
+    /// `alpha` holds its stored vector; `beta` a vector it doesn't recognise as stored.
+    fn index_left_in_the_stored_space() -> (SemanticSearchIndex, std::sync::Arc<TwoSpaceBackend>) {
+        let backend = std::sync::Arc::new(TwoSpaceBackend {
+            shrinks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let index = SemanticSearchIndex::new(
+            nasiko_redis::SharedRedis::new(redis::Client::open("redis://127.0.0.1:1").unwrap()),
+            std::sync::Arc::clone(&backend) as SharedLlmBackend,
+            "m".into(),
+        );
+        let tools = vec![
+            tool("slack", "alpha_tool", "alpha things"),
+            tool("slack", "beta_tool", "beta things"),
+        ];
+        index.bm25.index(tools.clone());
+        let alpha = vec![1.0, 2.0, 3.0, 4.0];
+        {
+            let mut inner = index.inner.write().unwrap();
+            inner.origins = vec![
+                Some(VectorOrigin {
+                    identity: "p/m".into(),
+                    stored_hash: hash_values(&alpha),
+                }),
+                Some(VectorOrigin {
+                    identity: "p/m+lift".into(),
+                    stored_hash: 0,
+                }),
+            ];
+            inner.embeddings = vec![alpha, vec![9.0, 9.0]];
+            inner.tools = tools;
+            inner.space = "p/m".into();
+        }
+        (index, backend)
+    }
+
+    #[tokio::test]
+    async fn the_index_is_converted_from_memory_and_only_stored_vectors_are_used() {
+        let (index, backend) = index_left_in_the_stored_space();
+        let converted = index.convert_in_memory("small").await;
+        assert_eq!(converted, 1);
+        let inner = index.inner.read().unwrap();
+        assert_eq!(inner.space, "small");
+        assert_eq!(inner.embeddings[0], vec![1.0, 2.0], "alpha, shrunk");
+        assert!(
+            inner.embeddings[1].is_empty(),
+            "beta, left to keyword search"
+        );
+        assert_eq!(backend.shrinks.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_search_that_finds_the_index_in_another_space_converts_it_once() {
+        let (index, backend) = index_left_in_the_stored_space();
+        let perms = permissive_perms();
+        for _ in 0..2 {
+            let found = index
+                .search_tools(
+                    "anything",
+                    &all_connector_ids(),
+                    &EffectiveAccess::unrestricted(&perms),
+                    1,
+                )
+                .await;
+            assert_eq!(found[0].tool_name, "alpha_tool");
+            assert!(found[0].score > 0.99, "a real score, not 0");
+        }
+        assert_eq!(
+            backend.shrinks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "converted once"
+        );
+        assert_eq!(index.inner.read().unwrap().space, "small");
+    }
+
+    #[tokio::test]
+    async fn a_search_while_the_index_is_held_uses_keywords() {
+        let (index, backend) = index_left_in_the_stored_space();
+        let perms = permissive_perms();
+        let _held = index.rebuild_lock.lock().await;
+        let found = index
+            .search_tools(
+                "beta",
+                &all_connector_ids(),
+                &EffectiveAccess::unrestricted(&perms),
+                1,
+            )
+            .await;
+        assert_eq!(found[0].tool_name, "beta_tool", "found by its words");
+        assert_eq!(backend.shrinks.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            index.inner.read().unwrap().space,
+            "p/m",
+            "left for the holder"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_that_cannot_read_the_database_converts_the_index_in_memory() {
+        let (index, _) = index_left_in_the_stored_space();
+        // Nothing listens on port 1: every read fails at once.
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        assert!(index.rebuild(&unreachable).await.is_err());
+        let inner = index.inner.read().unwrap();
+        assert_eq!(inner.space, "small", "converted before any search");
+        assert_eq!(inner.embeddings[0], vec![1.0, 2.0]);
+        assert_eq!(inner.tools.len(), 2, "the tools it held are kept");
     }
 }
