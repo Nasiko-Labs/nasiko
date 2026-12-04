@@ -28,7 +28,8 @@
 //!   caller gets the error, as without the fallback, and no breaker opens, so one bad request
 //!   can't move everyone else's calls to the local model.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -44,6 +45,10 @@ use nasiko_orchestrator::llm_backend::{
 /// 10 s + 25.6 s = 35.6 s before the provider counts as down.
 pub const STORAGE_TIME_PER_TEXT: Duration = Duration::from_millis(100);
 
+/// Most users' keys whose breakers are kept between requests. When the map is full, keys whose
+/// breakers are idle make room first; past that, a key gets breakers for its request only.
+const MAX_KEY_BREAKERS: usize = 10_000;
+
 /// One breaker per call kind, so a failure of one kind never moves the other to the local model.
 struct Breakers {
     search: Breaker,
@@ -57,6 +62,12 @@ impl Breakers {
             storage: Breaker::new(open_for),
         }
     }
+
+    /// Both would try the provider: closed, or past their window. Idle breakers act exactly as
+    /// new ones, so dropping them loses nothing.
+    fn idle(&self) -> bool {
+        self.search.should_try_provider() && self.storage.should_try_provider()
+    }
 }
 
 /// The verified assets, the local model, and when to use it.
@@ -64,9 +75,13 @@ pub struct EmbeddingFallback {
     assets: EmbeddingAssets,
     local_model: Arc<dyn LocalModel>,
     /// The platform provider's breakers. A backend wrapped through
-    /// [`LlmBackend::wrap_embeddings`] (a user's own key) has its own, so one failing key never
-    /// sends everyone else's calls to the local model.
+    /// [`LlmBackend::wrap_embeddings`] (a user's own key) has its own, kept in `key_breakers`, so
+    /// one failing key never sends everyone else's calls to the local model.
     breakers: Breakers,
+    /// Each user key's breakers, by [`LlmBackend::credential_fingerprint`], kept between requests:
+    /// a key that failed stays on the local model for its window, however many requests follow.
+    key_breakers: Mutex<HashMap<u64, Arc<Breakers>>>,
+    max_key_breakers: usize,
     breaker_open: Duration,
     provider_timeout: Duration,
 }
@@ -106,6 +121,8 @@ impl EmbeddingFallback {
             assets,
             local_model,
             breakers: Breakers::new(breaker_open),
+            key_breakers: Mutex::new(HashMap::new()),
+            max_key_breakers: MAX_KEY_BREAKERS,
             breaker_open,
             provider_timeout,
         }
@@ -113,6 +130,35 @@ impl EmbeddingFallback {
 
     fn space(&self, identity: &str) -> Option<&ProviderSpace> {
         self.assets.space_storing(identity)
+    }
+
+    /// The breakers of the key with this fingerprint, kept between requests; new ones, for this
+    /// request only, without a fingerprint or when every kept key is still in a window.
+    fn breakers_for_key(&self, fingerprint: Option<u64>) -> Arc<Breakers> {
+        let fresh = || Arc::new(Breakers::new(self.breaker_open));
+        let Some(fingerprint) = fingerprint else {
+            return fresh();
+        };
+        let mut kept = self
+            .key_breakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(breakers) = kept.get(&fingerprint) {
+            return Arc::clone(breakers);
+        }
+        if kept.len() >= self.max_key_breakers {
+            kept.retain(|_, breakers| !breakers.idle());
+            if kept.len() >= self.max_key_breakers {
+                return fresh();
+            }
+        }
+        Arc::clone(kept.entry(fingerprint).or_insert_with(fresh))
+    }
+
+    #[cfg(test)]
+    fn with_max_key_breakers(mut self, max: usize) -> Self {
+        self.max_key_breakers = max;
+        self
     }
 
     /// How long storing `texts` items may take before the provider counts as down.
@@ -195,9 +241,9 @@ impl EmbeddingFallbackSlot {
 pub struct FallbackBackend {
     inner: SharedLlmBackend,
     slot: Arc<EmbeddingFallbackSlot>,
-    /// Set for a backend wrapped through [`LlmBackend::wrap_embeddings`]: its own breakers, so its
+    /// Set for a backend wrapped through [`LlmBackend::wrap_embeddings`]: its key's breakers, so its
     /// failures don't open the platform's. `None` uses the installed fallback's.
-    own_breakers: Option<Breakers>,
+    own_breakers: Option<Arc<Breakers>>,
 }
 
 impl FallbackBackend {
@@ -210,7 +256,7 @@ impl FallbackBackend {
     }
 
     fn breakers<'a>(&'a self, fallback: &'a EmbeddingFallback) -> &'a Breakers {
-        self.own_breakers.as_ref().unwrap_or(&fallback.breakers)
+        self.own_breakers.as_deref().unwrap_or(&fallback.breakers)
     }
 
     /// The installed fallback, if its assets cover `model`'s provider: the fallback and that
@@ -423,17 +469,22 @@ impl LlmBackend for FallbackBackend {
         }
     }
 
-    /// `other` behind the same installed fallback, with breakers of its own: a user's key that
-    /// fails opens only its own windows.
+    /// `other` behind the same installed fallback, with its key's breakers: a user's key that
+    /// fails opens only its own windows, and they hold across the requests that wrap it anew.
     fn wrap_embeddings(&self, other: SharedLlmBackend) -> SharedLlmBackend {
+        let own_breakers = self
+            .slot
+            .current()
+            .map(|fallback| fallback.breakers_for_key(other.credential_fingerprint()));
         Arc::new(FallbackBackend {
             inner: other,
             slot: Arc::clone(&self.slot),
-            own_breakers: self
-                .slot
-                .current()
-                .map(|fallback| Breakers::new(fallback.breaker_open)),
+            own_breakers,
         })
+    }
+
+    fn credential_fingerprint(&self) -> Option<u64> {
+        self.inner.credential_fingerprint()
     }
 
     fn to_search_space(&self, identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
@@ -477,17 +528,29 @@ mod tests {
         delay: Mutex<Duration>,
         /// Answer every call with this HTTP status, sorted as a real backend sorts it.
         status: Mutex<Option<u16>>,
+        /// The fingerprint of the key it stands for, as a user's key backend reports it.
+        fingerprint: Option<u64>,
         calls: AtomicUsize,
     }
 
     impl FakeProvider {
         fn new(identity: &str) -> Arc<Self> {
+            Self::build(identity, None)
+        }
+
+        /// A new instance for a user's key, as each request creates one.
+        fn for_key(fingerprint: u64) -> Arc<Self> {
+            Self::build(TINY_SOURCE_IDENTITY, Some(fingerprint))
+        }
+
+        fn build(identity: &str, fingerprint: Option<u64>) -> Arc<Self> {
             Arc::new(Self {
                 identity: identity.to_owned(),
                 failing: AtomicBool::new(false),
                 hanging: AtomicBool::new(false),
                 delay: Mutex::new(Duration::ZERO),
                 status: Mutex::new(None),
+                fingerprint,
                 calls: AtomicUsize::new(0),
             })
         }
@@ -567,6 +630,10 @@ mod tests {
             self.identity.clone()
         }
 
+        fn credential_fingerprint(&self) -> Option<u64> {
+            self.fingerprint
+        }
+
         fn provider(&self) -> String {
             "fake".into()
         }
@@ -621,6 +688,29 @@ mod tests {
                 breaker_open,
             ));
         }
+        let backend = FallbackBackend::new(Arc::clone(&provider) as SharedLlmBackend, slot);
+        Setup {
+            provider,
+            local,
+            backend,
+        }
+    }
+
+    /// The fallback installed with the production timings, keeping at most `max_keys` users'
+    /// keys' breakers.
+    fn setup_with_key_cap(max_keys: usize) -> Setup {
+        let provider = FakeProvider::new(TINY_SOURCE_IDENTITY);
+        let local = Arc::new(FakeLocalModel::default());
+        let slot = Arc::new(EmbeddingFallbackSlot::default());
+        slot.install(
+            EmbeddingFallback::with_timings(
+                tiny_assets(),
+                Arc::clone(&local) as Arc<dyn LocalModel>,
+                PROVIDER_TIMEOUT,
+                BREAKER_OPEN,
+            )
+            .with_max_key_breakers(max_keys),
+        );
         let backend = FallbackBackend::new(Arc::clone(&provider) as SharedLlmBackend, slot);
         Setup {
             provider,
@@ -1092,5 +1182,145 @@ mod tests {
                 "{status}: the storage breaker stayed closed"
             );
         }
+    }
+
+    /// A user's key backend for `fingerprint`, answering with `status` (`None`: healthy), wrapped
+    /// as each request wraps a new one.
+    fn users_key(
+        s: &Setup,
+        fingerprint: u64,
+        status: Option<u16>,
+    ) -> (Arc<FakeProvider>, SharedLlmBackend) {
+        let key = FakeProvider::for_key(fingerprint);
+        key.answer_with_status(status);
+        let wrapped = s
+            .backend
+            .wrap_embeddings(Arc::clone(&key) as SharedLlmBackend);
+        (key, wrapped)
+    }
+
+    async fn search_with(backend: &SharedLlmBackend) -> SearchEmbeddings {
+        backend
+            .embed_for_search(&call(), "m", &texts(), EmbedRole::Query)
+            .await
+            .unwrap()
+    }
+
+    fn kept_keys(s: &Setup) -> usize {
+        s.backend
+            .slot
+            .current()
+            .unwrap()
+            .key_breakers
+            .lock()
+            .unwrap()
+            .len()
+    }
+
+    #[tokio::test]
+    async fn a_users_key_keeps_its_breakers_between_requests() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        let (logs, _guard) = Logs::capture();
+        let (first_key, first_request) = users_key(&s, 7, Some(401));
+        assert!(search_with(&first_request).await.local);
+        assert_eq!(first_key.calls(), 1);
+
+        let (second_key, second_request) = users_key(&s, 7, None);
+        assert!(
+            search_with(&second_request).await.local,
+            "the next request is still in the key's window"
+        );
+        assert_eq!(
+            second_key.calls(),
+            0,
+            "the next request didn't ask the provider"
+        );
+        assert_eq!(
+            logs.lines("ERROR").len(),
+            1,
+            "one error for the window, not one per request"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_users_key_and_the_platform_keep_their_own_breakers() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        let (_, failing) = users_key(&s, 7, Some(503));
+        assert!(search_with(&failing).await.local);
+
+        let (other_key, other) = users_key(&s, 8, None);
+        assert!(
+            !search_with(&other).await.local,
+            "another key's breakers are closed"
+        );
+        assert_eq!(other_key.calls(), 1);
+        assert!(
+            !search(&s).await.local,
+            "the platform's breakers are closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backend_without_a_fingerprint_gets_breakers_for_its_request_only() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        let failing = FakeProvider::new(TINY_SOURCE_IDENTITY);
+        failing.answer_with_status(Some(503));
+        let wrapped = s
+            .backend
+            .wrap_embeddings(Arc::clone(&failing) as SharedLlmBackend);
+        assert!(search_with(&wrapped).await.local);
+
+        let healthy = FakeProvider::new(TINY_SOURCE_IDENTITY);
+        let wrapped = s
+            .backend
+            .wrap_embeddings(Arc::clone(&healthy) as SharedLlmBackend);
+        assert!(!search_with(&wrapped).await.local);
+        assert_eq!(healthy.calls(), 1);
+        assert_eq!(kept_keys(&s), 0);
+    }
+
+    #[tokio::test]
+    async fn when_the_map_is_full_idle_keys_make_room_and_open_ones_stay() {
+        let s = setup_with_key_cap(2);
+        let (_, failing) = users_key(&s, 1, Some(503));
+        assert!(search_with(&failing).await.local, "key 1's breakers open");
+        let (_, healthy) = users_key(&s, 2, None);
+        assert!(!search_with(&healthy).await.local, "key 2's stay idle");
+        assert_eq!(kept_keys(&s), 2);
+
+        let (_, third) = users_key(&s, 3, Some(503));
+        assert!(search_with(&third).await.local, "key 3's breakers open");
+        assert_eq!(kept_keys(&s), 2);
+        let (key_three, third_again) = users_key(&s, 3, None);
+        assert!(
+            search_with(&third_again).await.local,
+            "idle key 2 made room, so key 3's open breakers were kept"
+        );
+        assert_eq!(key_three.calls(), 0);
+
+        let (key_one, again) = users_key(&s, 1, None);
+        assert!(
+            search_with(&again).await.local,
+            "key 1's open breakers were kept"
+        );
+        assert_eq!(key_one.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn when_every_kept_key_is_open_a_new_key_gets_breakers_for_its_request_only() {
+        let s = setup_with_key_cap(1);
+        let (_, failing) = users_key(&s, 1, Some(503));
+        assert!(search_with(&failing).await.local);
+
+        let (_, second) = users_key(&s, 2, Some(503));
+        assert!(search_with(&second).await.local);
+        assert_eq!(kept_keys(&s), 1, "the map stays at its limit");
+
+        let (key_two, again) = users_key(&s, 2, None);
+        assert!(
+            !search_with(&again).await.local,
+            "key 2's breakers lived for its request only"
+        );
+        assert_eq!(key_two.calls(), 1);
     }
 }

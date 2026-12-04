@@ -264,6 +264,14 @@ pub trait LlmBackend: Send + Sync {
         other
     }
 
+    /// A fingerprint of the credential this backend embeds with (never the credential itself),
+    /// the same for every instance that uses it, so an embedding fallback that wraps a new
+    /// instance per request can keep one set of breakers per credential. Default: none, so each
+    /// wrapper gets breakers of its own.
+    fn credential_fingerprint(&self) -> Option<u64> {
+        None
+    }
+
     /// Speech to text. `mime_type` is the upload content type (e.g. `audio/webm`).
     /// The default rejects, so backends without audio support need no change.
     async fn transcribe(

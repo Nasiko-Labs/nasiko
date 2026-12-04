@@ -4,6 +4,8 @@
 //! those calls through the same trait lets the platform backend wrap them in its embedding
 //! fallback ([`LlmBackend::wrap_embeddings`]), so they follow the same rules as platform calls.
 
+use std::hash::{Hash, Hasher};
+
 use async_trait::async_trait;
 use reqwest::Client;
 
@@ -76,6 +78,18 @@ impl LlmBackend for DirectOpenAiBackend {
         !self.api_key.is_empty()
     }
 
+    /// The key and endpoint hashed with std's fixed-key hasher: stable within the process, kept
+    /// only in memory, never logged.
+    fn credential_fingerprint(&self) -> Option<u64> {
+        if self.api_key.is_empty() {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.base_url.hash(&mut hasher);
+        self.api_key.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
     fn provider(&self) -> String {
         "openai".into()
     }
@@ -95,5 +109,30 @@ mod tests {
         assert!(backend.can_embed("text-embedding-3-small"));
         let keyless = DirectOpenAiBackend::new(Client::new(), String::new(), String::new());
         assert!(!keyless.can_embed("text-embedding-3-small"));
+    }
+
+    #[test]
+    fn the_same_key_and_endpoint_give_the_same_fingerprint() {
+        let backend =
+            |key: &str, url: &str| DirectOpenAiBackend::new(Client::new(), key.into(), url.into());
+        let fingerprint = backend("sk-a", "https://api.openai.com").credential_fingerprint();
+        assert!(fingerprint.is_some());
+        assert_eq!(
+            backend("sk-a", "https://api.openai.com").credential_fingerprint(),
+            fingerprint,
+            "a new instance per request keeps the fingerprint"
+        );
+        assert_ne!(
+            backend("sk-b", "https://api.openai.com").credential_fingerprint(),
+            fingerprint
+        );
+        assert_ne!(
+            backend("sk-a", "https://example.com").credential_fingerprint(),
+            fingerprint
+        );
+        assert_eq!(
+            backend("", "https://api.openai.com").credential_fingerprint(),
+            None
+        );
     }
 }
