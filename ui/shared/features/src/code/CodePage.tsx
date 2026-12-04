@@ -6,7 +6,7 @@
  */
 import { useQuery } from '@tanstack/react-query'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
-import { PageHeader } from '@nasiko/ui/composites/page-header'
+import { CodeXml } from 'lucide-react'
 import { meQuery } from '@nasiko/data-access/auth'
 import { useHarnesses } from '@nasiko/features/chat/coding/api'
 import { StatusAnnouncer } from '@nasiko/features/chat/components/StatusAnnouncer'
@@ -28,8 +28,13 @@ export function CodePage({ search }: { search: CodeSearch }) {
     )
   if (!me.data) return <PageLoader label={copy.loading} />
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-4">
-      <PageHeader title={copy.title} description={copy.subline} />
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 py-8 md:py-12">
+      {/* As New chat's hero: what this page is for, then the query box. */}
+      <header className="flex flex-col items-center gap-2 text-center">
+        <CodeXml aria-hidden className="size-8 text-primary-text" />
+        <h1 className="text-2xl font-semibold">{copy.heading}</h1>
+        <p className="max-w-prose text-sm text-muted-foreground">{copy.subline}</p>
+      </header>
       <Launcher
         // Per person: a sign-in as someone else starts from their own draft and harness.
         key={me.data.sub}

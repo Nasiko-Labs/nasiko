@@ -25,7 +25,7 @@ export const copy = {
     lab: 'Lab',
     home: 'Home',
     chat: 'Chat',
-    code: 'Code',
+    code: 'Coding sessions',
     agents: 'Agents',
     router: 'LLM router',
     mcp: 'MCP servers',

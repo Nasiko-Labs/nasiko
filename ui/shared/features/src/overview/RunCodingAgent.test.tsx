@@ -30,7 +30,10 @@ it('offers each harness, opening Code on it', async () => {
     ['Codex', '/code?harness=codex'],
     ['OpenCode', '/code?harness=opencode'],
   ])
-  expect(within(c).getByRole('link', { name: /^Code\s*$/ })).toHaveAttribute('href', '/code')
+  expect(within(c).getByRole('link', { name: /^Coding sessions\s*$/ })).toHaveAttribute(
+    'href',
+    '/code',
+  )
   // No sessions yet: no count line.
   await new Promise((r) => setTimeout(r, 50))
   expect(within(c).queryByTestId('coding-session-counts')).toBeNull()

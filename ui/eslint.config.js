@@ -60,6 +60,8 @@ const PUBLIC = {
     'coding/actions',
     // Code's rail draws its rows as Chat's rail does.
     'components/turnStyles',
+    // Code's launcher is Chat's query box.
+    'components/Composer',
   ],
   // Code: the shell's `_app` layout runs its nav rule; Home's card, Coding harnesses' button and the starting guide's
   // link show only while it does (`useCodeHarnesses`).
@@ -224,7 +226,15 @@ const PUBLIC = {
   workflows: ['api'],
   // The chat's composer mounts the session-mode picker for a conversation with a harness agent.
   // Code's launcher offers the four modes by the picker's own names before a first session has an agent to ask.
-  'session-modes': ['SessionModePicker', 'NewSessionModePicker', 'copy', 'types'],
+  // Code's launcher offers the modes before a first session, when there is no agent to ask (`ModeSelector`, `logic`).
+  'session-modes': [
+    'SessionModePicker',
+    'NewSessionModePicker',
+    'ModeSelector',
+    'logic',
+    'copy',
+    'types',
+  ],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */

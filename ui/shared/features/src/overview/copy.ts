@@ -249,7 +249,7 @@ export const copy = {
   /** "Run a coding agent" (`components/RunCodingAgent.tsx`): a way into Code, shown while it lists a harness. */
   code: {
     title: 'Run a coding agent',
-    link: 'Code',
+    link: 'Coding sessions',
     line: 'A harness works on your repository in a sandbox of its own, with your models and tools.',
     /** One button per harness, named for it ("Codex"). */
     harnesses: 'Harnesses',

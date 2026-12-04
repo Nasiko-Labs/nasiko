@@ -1,18 +1,27 @@
 /**
- * Code's launcher (`/code`): pick a harness and, optionally, the session's mode and a repository, write the first
- * message, Start session. Starting is Chat's one flow (`chat/coding/start.ts`: open the session, then send the message
- * into it as a coding turn, never a second session for one try); once it has started, the page moves to the session's
- * workspace. The harness picked is the URL's (`?harness=`) and remembered per viewer; the message is kept as a draft
- * (`CODE_DRAFT_KEY`) until it is sent; a mode is sent only once picked (`ModePick`).
+ * Code's launcher (`/code`): Chat's query box (`Composer`), where the person describes the task, with three chips under
+ * it: the coding agent (a harness: Claude Code, Codex, OpenCode), the session's mode (`ModePick`) and, optionally, the
+ * repository to work on. Send starts the session. Starting is Chat's one flow (`chat/coding/start.ts`: open the
+ * session, then send the message into it as a coding turn, never a second session for one try); once it has started,
+ * the page moves to the session's workspace. The harness picked is the URL's (`?harness=`) and remembered per viewer;
+ * the message is kept as a draft (`CODE_DRAFT_KEY`) until it is sent; a mode is sent only once picked.
  */
 import { useNavigate, useRouter } from '@tanstack/react-router'
-import { CodeXml, RotateCw } from 'lucide-react'
+import { ChevronDown, CodeXml, FolderGit2, RotateCw } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
-import { Card } from '@nasiko/ui/primitives/card'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from '@nasiko/ui/primitives/dropdown-menu'
 import { Input } from '@nasiko/ui/primitives/input'
+import { Popover, PopoverContent, PopoverTrigger } from '@nasiko/ui/primitives/popover'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
-import { Textarea } from '@nasiko/ui/primitives/textarea'
 import { announce } from '@nasiko/features/chat/announce'
 import type { Harness } from '@nasiko/features/chat/coding/api'
 import {
@@ -20,18 +29,28 @@ import {
   useStartCodingSession,
   type OpenSessionFailure,
 } from '@nasiko/features/chat/coding/start'
+import {
+  Composer,
+  type ComposerHandle,
+  type ComposerMode,
+} from '@nasiko/features/chat/components/Composer'
 import { CODE_DRAFT_KEY, readDraft, writeDraft } from '@nasiko/features/chat/drafts'
 import { copy } from '../copy'
-import { pickHarness } from '../logic'
+import { pickHarness, shortRepo } from '../logic'
 import { readRememberedHarness, rememberHarness } from '../remember'
 import type { CodeSearch } from '../search'
-import { Choice, ChoiceGroup, GROUP_LABEL } from './Choice'
 import { FormField } from './FormField'
 import { ModePick } from './ModePick'
 
-/** Failures that can't pass as things are: Start holds, and says why. */
+/** Failures that can't pass as things are: Send holds, and says why. */
 const holds = (f: OpenSessionFailure | null) =>
   !!f && (f.key === 'sessionsDisabled' || f.key === 'notReady' || f.key === 'unknownHarness')
+
+/** A chip in the query box, as Chat's target and mode chips are. */
+const CHIP =
+  'h-8 max-w-full min-w-0 gap-1.5 rounded-full px-2.5 font-normal pointer-coarse:min-h-11'
+
+const noop = () => {}
 
 export function Launcher({
   userId,
@@ -56,6 +75,7 @@ export function Launcher({
     writeDraft(userId, CODE_DRAFT_KEY, v)
   }
   const [repo, setRepo] = useState('')
+  const [repoOpen, setRepoOpen] = useState(false)
   // The check's verdict shows once a start was tried, then follows each edit.
   const [repoChecked, setRepoChecked] = useState(false)
   // The last open's refusal, for the harness it was about: picking another forgets it.
@@ -70,8 +90,7 @@ export function Launcher({
   const [modePick, setModePick] = useState<{ harnessId: string; mode: string } | null>(null)
   const mode = modePick && modePick.harnessId === harness?.id ? modePick.mode : null
   const { start, starting } = useStartCodingSession(userId)
-  const repoInput = useRef<HTMLInputElement>(null)
-  const messageInput = useRef<HTMLTextAreaElement>(null)
+  const composer = useRef<ComposerHandle>(null)
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
@@ -98,12 +117,7 @@ export function Launcher({
       return
     }
     const text = message.trim()
-    if (!text) {
-      setMessageProblem(copy.start.needMessage)
-      announce(copy.start.needMessage)
-      messageInput.current?.focus()
-      return
-    }
+    if (!text) return
     setFailure(null)
     setMessageProblem(null)
     // The URL this start came from: only move to the session if the person is still here.
@@ -123,18 +137,18 @@ export function Launcher({
       case 'tooLong':
         setMessageProblem(outcome.text)
         announce(outcome.text)
-        messageInput.current?.focus()
+        composer.current?.focus()
         return
       case 'repo':
         setRepoChecked(true)
-        repoInput.current?.focus()
+        setRepoOpen(true)
         return
       case 'failed':
         // A 401 takes the app's sign-in path.
         if (outcome.failure.status === 401) return
         setFailure(outcome.failure)
         announce(outcome.failure.text)
-        if (outcome.failure.field === 'repo') repoInput.current?.focus()
+        if (outcome.failure.field === 'repo') setRepoOpen(true)
         return
       case 'started': {
         rememberHarness(userId, harness.id)
@@ -159,18 +173,15 @@ export function Launcher({
   const formFailure = failure && failure.field === null ? failure : null
   const name = harness?.name ?? ''
 
-  let choice: ReactNode
   if (harnesses.isPending)
-    choice = (
-      <div className="flex flex-wrap gap-2" aria-busy>
+    return (
+      <div aria-busy data-tour="code-launcher">
         <span className="sr-only">{copy.start.harnessesLoading}</span>
-        {[0, 1, 2].map((i) => (
-          <Skeleton key={i} className="h-8 w-28 rounded-md motion-reduce:animate-none" />
-        ))}
+        <Skeleton className="h-24 rounded-xl motion-reduce:animate-none" />
       </div>
     )
-  else if (harnesses.isError && !catalog.length)
-    choice = (
+  if (harnesses.isError && !catalog.length)
+    return (
       <p className="flex flex-wrap items-center gap-2 text-sm text-destructive">
         {copy.start.harnessesFailed}
         <Button
@@ -183,178 +194,280 @@ export function Launcher({
         </Button>
       </p>
     )
-  else if (!catalog.length)
-    choice = (
-      <div className="flex flex-col gap-1 text-sm" data-testid="sessions-unavailable">
+  if (!harness)
+    return (
+      <div
+        className="flex flex-col gap-1 rounded-xl border border-dashed p-4 text-center text-sm"
+        data-testid="sessions-unavailable"
+      >
         <p className="font-medium">{copy.start.unavailable}</p>
         <p className="text-muted-foreground">{copy.start.unavailableHint}</p>
       </div>
     )
-  else
-    choice = (
-      <div className="flex flex-col gap-2">
-        <span id={`${id}-harness`} className={GROUP_LABEL}>
-          {copy.start.harness}
-        </span>
-        <ChoiceGroup
-          aria-labelledby={`${id}-harness`}
-          value={harness?.id ?? ''}
-          onValueChange={(v) => pick(String(v))}
-          disabled={starting}
-        >
-          {catalog.map((h) => (
-            <Choice key={h.id} value={h.id}>
-              <CodeXml aria-hidden className="text-muted-foreground" />
-              {h.name}
-            </Choice>
-          ))}
-        </ChoiceGroup>
-      </div>
-    )
+
+  const composerMode: ComposerMode = starting
+    ? { kind: 'locked', reason: copy.start.starting(name) }
+    : holds(failure)
+      ? { kind: 'locked', reason: failure?.text, blocked: () => announce(failure?.text ?? '') }
+      : { kind: 'ready' }
+
+  const problems: { key: string; testId: string; body: ReactNode }[] = []
+  if (messageProblem)
+    problems.push({ key: 'message', testId: 'message-problem', body: messageProblem })
+  if (modeProblem) problems.push({ key: 'mode', testId: 'mode-problem', body: modeProblem })
+  if (repoProblem)
+    problems.push({
+      key: 'repo',
+      testId: 'repo-problem',
+      body: (
+        <>
+          {repoProblem}
+          {repoCheck?.fix ? (
+            <>
+              {' '}
+              <Button
+                type="button"
+                variant="link"
+                className="h-auto p-0 align-baseline text-xs break-all whitespace-normal pointer-coarse:min-h-11"
+                onClick={() => {
+                  setRepo(repoCheck.fix ?? '')
+                  setRepoOpen(true)
+                }}
+              >
+                {repoCheck.fixLabel}
+              </Button>
+            </>
+          ) : null}
+        </>
+      ),
+    })
 
   return (
-    <Card
-      render={<section aria-label={copy.start.region} data-tour="code-launcher" />}
-      className="gap-5 p-4"
+    <section
+      aria-label={copy.start.region}
+      data-tour="code-launcher"
+      className="flex flex-col gap-1.5"
     >
-      {choice}
-      {harness ? (
+      <Composer
+        ref={composer}
+        inline
+        label={copy.start.message(name)}
+        placeholder={copy.start.messagePlaceholder(name)}
+        value={message}
+        onChange={(v) => {
+          setMessage(v)
+          if (messageProblem) setMessageProblem(null)
+        }}
+        onSend={() => void submit()}
+        onStop={noop}
+        onGoToRequest={noop}
+        onNewChat={noop}
+        mode={composerMode}
+        targetSlot={
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 md:shrink-0">
+            <HarnessChip catalog={catalog} current={harness} disabled={starting} onPick={pick} />
+            <ModePick
+              harnessId={harness.id}
+              picked={mode}
+              onPick={(m) => {
+                setModePick({ harnessId: harness.id, mode: m })
+                if (failure?.field === 'mode') setFailure(null)
+              }}
+            />
+            <RepoChip
+              id={`${id}-repo`}
+              value={repo}
+              open={repoOpen}
+              onOpenChange={setRepoOpen}
+              invalid={!!repoProblem}
+              describedBy={repoProblem ? `${id}-problem-repo` : undefined}
+              disabled={starting}
+              onChange={(v) => {
+                setRepo(v)
+                if (failure?.field === 'repo') setFailure(null)
+              }}
+            />
+          </div>
+        }
+      />
+      {problems.map((p) => (
+        <p
+          key={p.key}
+          id={`${id}-problem-${p.key}`}
+          className="px-1 text-xs text-destructive"
+          data-testid={p.testId}
+        >
+          {p.body}
+        </p>
+      ))}
+      {formFailure ? (
+        <p
+          className="flex flex-wrap items-center gap-2 px-1 text-xs text-destructive"
+          data-testid="open-session-error"
+        >
+          <span>{formFailure.text}</span>
+          {formFailure.retryable ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              className="pointer-coarse:min-h-11"
+              onClick={() => void submit()}
+            >
+              <RotateCw aria-hidden /> {copy.retry}
+            </Button>
+          ) : null}
+        </p>
+      ) : null}
+    </section>
+  )
+}
+
+/** The coding agent chip: the catalog's harnesses as radio rows, as Chat's target chip lists agents. */
+function HarnessChip({
+  catalog,
+  current,
+  disabled,
+  onPick,
+}: {
+  catalog: readonly Harness[]
+  current: Harness
+  disabled: boolean
+  onPick(id: string): void
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={disabled}
+            aria-label={copy.start.harnessChip(current.name)}
+            data-testid="harness-chip"
+            className={CHIP}
+          />
+        }
+      >
+        <CodeXml aria-hidden className="size-3.5 shrink-0 text-primary-text" />
+        <span className="truncate">{current.name}</span>
+        <ChevronDown aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-56">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>{copy.start.harness}</DropdownMenuLabel>
+          <DropdownMenuRadioGroup value={current.id}>
+            {catalog.map((h) => (
+              <DropdownMenuRadioItem
+                key={h.id}
+                value={h.id}
+                closeOnClick
+                onClick={() => onPick(h.id)}
+                className="pointer-coarse:min-h-11"
+              >
+                {h.name}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+/** The repository chip: "Add a repository", or the repository's `org/repo`; its popover holds the field. */
+function RepoChip({
+  id,
+  value,
+  open,
+  onOpenChange,
+  invalid,
+  describedBy,
+  disabled,
+  onChange,
+}: {
+  id: string
+  value: string
+  open: boolean
+  onOpenChange(open: boolean): void
+  invalid: boolean
+  /** The problem line under the query box, when there is one. */
+  describedBy?: string
+  disabled: boolean
+  onChange(v: string): void
+}) {
+  const label = value.trim() ? (shortRepo(value.trim()) ?? value.trim()) : null
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger
+        render={
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={disabled}
+            aria-label={label ? copy.start.repoChip(label) : copy.start.repoAdd}
+            data-testid="repo-chip"
+            className={`${CHIP} ${invalid ? 'border-destructive' : ''}`}
+          />
+        }
+      >
+        <FolderGit2 aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className={label ? 'truncate font-mono text-xs' : 'truncate'}>
+          {label ?? copy.start.repoAdd}
+        </span>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-96 max-w-[calc(100vw-2rem)]">
         <form
-          className="flex flex-col gap-5"
           // The repository is checked as the server checks it (`repoWords`), never by the browser's own URL rule, which
           // would refuse `git@host:org/repo` without offering its ssh form.
           noValidate
+          className="flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault()
-            void submit()
+            // The popover is portalled, but React still bubbles its submit to the query box's form, which would start
+            // the session.
+            e.stopPropagation()
+            onOpenChange(false)
           }}
         >
-          <ModePick
-            harnessId={harness.id}
-            picked={mode}
-            onPick={(m) => {
-              setModePick({ harnessId: harness.id, mode: m })
-              if (failure?.field === 'mode') setFailure(null)
-            }}
-            disabled={starting}
-            problem={modeProblem}
-          />
-          <FormField
-            id={`${id}-repo`}
-            label={
-              <>
-                {copy.start.repo}{' '}
-                <span className="font-normal text-muted-foreground">{copy.start.optional}</span>
-              </>
-            }
-            help={copy.start.repoHint}
-            errorTestId="repo-problem"
-            error={
-              repoProblem ? (
-                <>
-                  {repoProblem}
-                  {repoCheck?.fix ? (
-                    <>
-                      {' '}
-                      <Button
-                        type="button"
-                        variant="link"
-                        className="h-auto p-0 align-baseline text-xs break-all whitespace-normal pointer-coarse:min-h-11"
-                        onClick={() => {
-                          setRepo(repoCheck.fix ?? '')
-                          repoInput.current?.focus()
-                        }}
-                      >
-                        {repoCheck.fixLabel}
-                      </Button>
-                    </>
-                  ) : null}
-                </>
-              ) : null
-            }
-          >
+          <FormField id={id} label={copy.start.repoLabel} help={copy.start.repoHint}>
             {(aria) => (
               <Input
-                id={`${id}-repo`}
-                ref={repoInput}
+                id={id}
                 {...aria}
+                aria-invalid={invalid || undefined}
+                aria-describedby={[describedBy, aria['aria-describedby']].filter(Boolean).join(' ')}
                 type="url"
                 inputMode="url"
                 autoComplete="off"
                 spellCheck={false}
-                value={repo}
+                value={value}
                 placeholder={copy.start.repoPlaceholder}
-                disabled={starting}
                 className="font-mono pointer-coarse:min-h-11"
-                onChange={(e) => {
-                  setRepo(e.target.value)
-                  if (failure?.field === 'repo') setFailure(null)
-                }}
+                onChange={(e) => onChange(e.target.value)}
               />
             )}
           </FormField>
-          <FormField
-            id={`${id}-message`}
-            label={copy.start.message}
-            required
-            error={messageProblem}
-            errorTestId="message-problem"
-          >
-            {(aria) => (
-              <Textarea
-                id={`${id}-message`}
-                ref={messageInput}
-                {...aria}
-                rows={3}
-                value={message}
-                placeholder={copy.start.messagePlaceholder(name)}
-                disabled={starting}
-                className="min-h-24 resize-y"
-                onChange={(e) => {
-                  setMessage(e.target.value)
-                  if (messageProblem) setMessageProblem(null)
-                }}
-                onKeyDown={(e) => {
-                  // ⌘/Ctrl+Enter starts the session; Enter alone is a new line.
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    void submit()
-                  }
-                }}
-              />
-            )}
-          </FormField>
-          <div className="flex flex-wrap items-center justify-end gap-3">
-            {formFailure ? (
-              <p
-                className="mr-auto flex flex-wrap items-center gap-2 text-sm text-destructive"
-                data-testid="open-session-error"
+          <div className="flex justify-end gap-2">
+            {value ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="pointer-coarse:min-h-11"
+                onClick={() => onChange('')}
               >
-                <span>{formFailure.text}</span>
-                {formFailure.retryable ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="pointer-coarse:min-h-11"
-                    onClick={() => void submit()}
-                  >
-                    <RotateCw aria-hidden /> {copy.retry}
-                  </Button>
-                ) : null}
-              </p>
+                {copy.start.repoClear}
+              </Button>
             ) : null}
-            <Button
-              type="submit"
-              // Focusable while it holds, so a press can say why (aria-disabled, never disabled).
-              aria-disabled={starting || holds(failure) ? true : undefined}
-              className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50 pointer-coarse:min-h-11"
-            >
-              {starting ? copy.start.starting(name) : copy.start.submit}
+            <Button type="submit" size="sm" className="pointer-coarse:min-h-11">
+              {copy.start.repoDone}
             </Button>
           </div>
         </form>
-      ) : null}
-    </Card>
+      </PopoverContent>
+    </Popover>
   )
 }

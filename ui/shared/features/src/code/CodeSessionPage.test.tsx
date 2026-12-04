@@ -52,7 +52,10 @@ it('shows the rail and the conversation, under "Code › <title>"', async () => 
   expect(open).toHaveTextContent(chatCopy.sessionState.parked)
   expect(rows.find((r) => r !== open)).toHaveAttribute('href', `/code/${other}`)
   const crumbs = screen.getByRole('navigation', { name: 'Breadcrumb' })
-  expect(within(crumbs).getByRole('link', { name: 'Code' })).toHaveAttribute('href', '/code')
+  expect(within(crumbs).getByRole('link', { name: 'Coding sessions' })).toHaveAttribute(
+    'href',
+    '/code',
+  )
   expect(crumbs).toHaveTextContent(SEEDED_CODING_TURN.user)
   expect(within(crumbs).queryByRole('link', { name: chatCopy.chatsNav })).toBeNull()
   // The conversation is Chat's: a coding session's composer, its state and repository in the header.

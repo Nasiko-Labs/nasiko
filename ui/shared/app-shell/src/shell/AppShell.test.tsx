@@ -66,7 +66,7 @@ describe('sidebar items', () => {
     renderApp('/tokenops')
     await screen.findByRole('navigation', { name: 'Main' })
     // Code waits for the harness catalog (features/code/nav.ts), which the mocks list.
-    await within(nav()).findByRole('link', { name: 'Code' })
+    await within(nav()).findByRole('link', { name: 'Coding sessions' })
     // Every other core item is static: the one probe-gated item (Budgets) is Enterprise only, so the EE suite covers it.
     // jsdom is 1024 px wide: no cookie means the first-visit rail (design review 9A).
     expect(sidebarState()).toBe('collapsed')
@@ -87,7 +87,7 @@ describe('sidebar items', () => {
   ])('marks %s as %s with aria-current', async (url, label) => {
     renderApp(url)
     await waitFor(() => expect(navLink(label)).toHaveAttribute('aria-current', 'page'))
-    await within(nav()).findByRole('link', { name: 'Code' })
+    await within(nav()).findByRole('link', { name: 'Coding sessions' })
     // Exactly one current item on the whole page: the Nasiko link to Chat never competes (§3 rule 4).
     // (Pages may mark their own tabs; only the sidebar is checked.)
     expect(

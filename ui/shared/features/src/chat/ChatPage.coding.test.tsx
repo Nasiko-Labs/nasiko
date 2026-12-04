@@ -82,8 +82,8 @@ describe('the Coding group', () => {
     await userEvent.click(await screen.findByRole('option', { name: /^Codex/ }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/code'))
     expect(router.state.location.search).toMatchObject({ harness: 'codex' })
-    expect(await screen.findByRole('radio', { name: 'Codex' })).toBeChecked()
-    expect(await screen.findByRole('textbox', { name: 'First message' })).toHaveValue(
+    expect(await screen.findByRole('button', { name: 'Coding agent: Codex' })).toBeInTheDocument()
+    expect(await screen.findByRole('textbox', { name: /^Task for / })).toHaveValue(
       'fix the date bug',
     )
     expect(readDraft(ADMIN_ID, CODE_DRAFT_KEY)).toBe('fix the date bug')
@@ -99,7 +99,7 @@ describe('the Coding group', () => {
     await userEvent.click(within(panel).getByRole('button', { name: /^Claude Code/ }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/code'))
     expect(router.state.location.search).toMatchObject({ harness: 'claude-code' })
-    expect(await screen.findByRole('textbox', { name: 'First message' })).toHaveValue(
+    expect(await screen.findByRole('textbox', { name: /^Task for / })).toHaveValue(
       'an earlier thought',
     )
   })
@@ -110,7 +110,9 @@ describe('/chat?harness=', () => {
     const { router } = renderApp('/chat?harness=claude-code')
     await waitFor(() => expect(router.state.location.pathname).toBe('/code'))
     expect(router.state.location.search).toMatchObject({ harness: 'claude-code' })
-    expect(await screen.findByRole('radio', { name: 'Claude Code' })).toBeChecked()
+    expect(
+      await screen.findByRole('button', { name: 'Coding agent: Claude Code' }),
+    ).toBeInTheDocument()
   })
 
   it('?agent= still decides first', async () => {

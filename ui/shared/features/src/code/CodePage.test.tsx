@@ -1,13 +1,15 @@
 /**
- * `/code`: the sidebar's Code item (hidden while the catalog lists no harness), the launcher (the harness, `?harness=`
- * and the remembered pick, the optional repository and its checks, the first message, Start session: open the session,
- * then send into it as a coding turn, and land in its workspace; each refusal of the open) and "Your sessions".
+ * `/code`: the sidebar's Code item (hidden while the catalog lists no harness), the launcher (Chat's query box: the
+ * coding agent chip, `?harness=` and the remembered pick, the mode chip, the optional repository chip and its checks,
+ * the task, Send: open the session, then send into it as a coding turn, and land in its workspace; each refusal of the
+ * open) and "Your sessions".
  */
 import { cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it } from 'vitest'
-import { copy as chatCopy, errorCopy } from '@nasiko/features/chat/copy'
+import { copy as chatCopy } from '@nasiko/features/chat/copy'
+import { copy as modeCopy } from '@nasiko/features/session-modes/copy'
 import { CODE_DRAFT_KEY, clearDrafts, readDraft, writeDraft } from '@nasiko/features/chat/drafts'
 import { clearChatRegistry } from '@nasiko/features/chat/registry'
 import { tuning } from '@nasiko/features/chat/tuning'
@@ -40,9 +42,44 @@ const sessionsOff = () =>
   configureMocks({ seed, now, loggedIn: true, chatVariants: ['coding-off'] })
 
 const nav = () => screen.findByRole('navigation', { name: 'Main' })
-const message = () => screen.getByRole('textbox', { name: copy.start.message })
-const repoField = () => screen.getByRole('textbox', { name: /^Repository/ })
-const startButton = () => screen.getByRole('button', { name: /^(Start session|Starting )/ })
+/** The query box (its name says the picked coding agent: "Task for Codex"). */
+const message = () => screen.getByRole('textbox', { name: /^Task for / })
+const findMessage = () => screen.findByRole('textbox', { name: /^Task for / })
+const startButton = () => screen.getByRole('button', { name: chatCopy.send })
+const harnessChip = (name: string) =>
+  screen.findByRole('button', { name: copy.start.harnessChip(name) })
+const modeChip = (name: string) =>
+  screen.findByRole('button', { name: modeCopy.triggerLabel(name) })
+
+/** The repository field, in the repository chip's popover (opened first unless it already is). */
+async function repoField() {
+  const open = screen.queryByRole('textbox', { name: copy.start.repoLabel })
+  if (open) return open
+  await userEvent.click(await screen.findByTestId('repo-chip'))
+  return screen.findByRole('textbox', { name: copy.start.repoLabel })
+}
+
+/** Set the repository and close its popover (Done). */
+async function setRepo(value: string, paste = false) {
+  const field = await repoField()
+  if (paste) {
+    await userEvent.click(field)
+    await userEvent.paste(value)
+  } else await userEvent.type(field, value)
+  await userEvent.click(screen.getByRole('button', { name: copy.start.repoDone }))
+}
+
+/** Pick a coding agent from the chip's menu. */
+async function pickHarness(from: string, to: string) {
+  await userEvent.click(await harnessChip(from))
+  await userEvent.click(await screen.findByRole('menuitemradio', { name: to }))
+}
+
+/** Pick a mode from the mode chip's menu. */
+async function pickMode(from: string, mode: string) {
+  await userEvent.click(await modeChip(from))
+  await userEvent.click(await screen.findByTestId(`mode-row-${mode}`))
+}
 
 /** Answer `POST /api/sessions` once with this refusal; the mock answers any later one. */
 const refuseOpen = (status: number, body: Record<string, unknown>) =>
@@ -50,7 +87,7 @@ const refuseOpen = (status: number, body: Record<string, unknown>) =>
 
 /** Write the first message for the picked harness and start the session. */
 async function start(text: string) {
-  await userEvent.type(await screen.findByRole('textbox', { name: copy.start.message }), text)
+  await userEvent.type(await findMessage(), text)
   await userEvent.click(startButton())
 }
 
@@ -61,12 +98,12 @@ describe('the sidebar', () => {
   it('shows Code right under Chat once the catalog lists a harness', async () => {
     renderApp('/agents')
     const main = await nav()
-    const code = await within(main).findByRole('link', { name: 'Code' })
+    const code = await within(main).findByRole('link', { name: 'Coding sessions' })
     expect(code).toHaveAttribute('href', '/code')
     const links = within(main)
       .getAllByRole('link')
       .map((l) => l.textContent)
-    expect(links.indexOf('Code')).toBe(links.indexOf('Chat') + 1)
+    expect(links.indexOf('Coding sessions')).toBe(links.indexOf('Chat') + 1)
   })
 
   it('hides it while coding sessions are off (`?mock=coding-off`)', async () => {
@@ -78,7 +115,7 @@ describe('the sidebar', () => {
     await waitFor(() => expect(rec.urls.some((u) => u.pathname === '/api/harnesses')).toBe(true))
     // Proves an absence (no late item once the empty catalog lands).
     await new Promise((r) => setTimeout(r, 50))
-    expect(within(main).queryByRole('link', { name: 'Code' })).toBeNull()
+    expect(within(main).queryByRole('link', { name: 'Coding sessions' })).toBeNull()
     rec.stop()
   })
 
@@ -87,7 +124,7 @@ describe('the sidebar', () => {
     renderApp(`/code/${SEEDED_CODING_SESSION}`)
     const main = await nav()
     await waitFor(() =>
-      expect(within(main).getByRole('link', { name: 'Code' })).toHaveAttribute(
+      expect(within(main).getByRole('link', { name: 'Coding sessions' })).toHaveAttribute(
         'aria-current',
         'page',
       ),
@@ -96,57 +133,48 @@ describe('the sidebar', () => {
 })
 
 describe('the launcher', () => {
-  it('offers every harness, the first picked, and asks what it should do', async () => {
+  it('offers every coding agent, the first picked, and asks for the task', async () => {
     renderApp('/code')
-    expect(await screen.findByRole('heading', { level: 1, name: copy.title })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { level: 1, name: copy.heading })).toBeInTheDocument()
     expect(screen.getByText(copy.subline)).toBeInTheDocument()
-    const group = await screen.findByRole('radiogroup', { name: copy.start.harness })
-    expect(
-      within(group)
-        .getAllByRole('radio')
-        .map((r) => r.closest('label')?.textContent),
-    ).toEqual(['Claude Code', 'Codex', 'OpenCode'])
-    expect(within(group).getByRole('radio', { name: 'Claude Code' })).toBeChecked()
+    await userEvent.click(await harnessChip('Claude Code'))
+    const rows = await screen.findAllByRole('menuitemradio')
+    expect(rows.map((r) => r.textContent)).toEqual(['Claude Code', 'Codex', 'OpenCode'])
+    expect(screen.getByRole('menuitemradio', { name: 'Claude Code' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
+    await userEvent.keyboard('{Escape}')
     expect(message()).toHaveAttribute('placeholder', copy.start.messagePlaceholder('Claude Code'))
-    expect(repoField()).toHaveAccessibleDescription(copy.start.repoHint)
+    expect(await repoField()).toHaveAccessibleDescription(copy.start.repoHint)
   })
 
   it('?harness=claude-code picks it; a pick is the URL’s and is remembered', async () => {
     const { router } = renderApp('/code?harness=opencode')
-    expect(await screen.findByRole('radio', { name: 'OpenCode' })).toBeChecked()
-    await userEvent.click(screen.getByRole('radio', { name: 'Codex' }))
+    await pickHarness('OpenCode', 'Codex')
     await waitFor(() => expect(router.state.location.search).toMatchObject({ harness: 'codex' }))
-    expect(screen.getByRole('radio', { name: 'Codex' })).toBeChecked()
+    expect(await harnessChip('Codex')).toBeInTheDocument()
     expect(message()).toHaveAttribute('placeholder', copy.start.messagePlaceholder('Codex'))
     expect(readRememberedHarness(ADMIN_ID)).toBe('codex')
   })
 
   it('a remembered harness is picked on the next visit; an unlisted ?harness= is ignored', async () => {
     renderApp('/code?harness=claude-code')
-    expect(await screen.findByRole('radio', { name: 'Claude Code' })).toBeChecked()
-    await userEvent.click(screen.getByRole('radio', { name: 'OpenCode' }))
+    await pickHarness('Claude Code', 'OpenCode')
     await waitFor(() => expect(readRememberedHarness(ADMIN_ID)).toBe('opencode'))
     cleanup()
     renderApp('/code?harness=cursor')
-    expect(await screen.findByRole('radio', { name: 'OpenCode' })).toBeChecked()
+    expect(await harnessChip('OpenCode')).toBeInTheDocument()
   })
 
-  it('keyboard: arrows move the pick, as a radio group does', async () => {
-    renderApp('/code?harness=claude-code')
-    const claude = await screen.findByRole('radio', { name: 'Claude Code' })
-    claude.focus()
-    await userEvent.keyboard('{ArrowRight}')
-    await waitFor(() => expect(screen.getByRole('radio', { name: 'Codex' })).toBeChecked())
-  })
-
-  it('says sessions aren’t available while the catalog is empty, with no form', async () => {
+  it('says sessions aren’t available while the catalog is empty, with no query box', async () => {
     sessionsOff()
     renderApp('/code')
     expect(await screen.findByTestId('sessions-unavailable')).toHaveTextContent(
       copy.start.unavailable,
     )
-    expect(screen.queryByRole('radiogroup')).toBeNull()
-    expect(screen.queryByRole('button', { name: copy.start.submit })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: /^Task for / })).toBeNull()
+    expect(screen.queryByTestId('harness-chip')).toBeNull()
   })
 
   it('a stored draft survives a cold load', async () => {
@@ -155,13 +183,11 @@ describe('the launcher', () => {
     await waitFor(() => expect(message()).toHaveValue('half a thought'))
   })
 
-  it('wants a first message before it opens anything', async () => {
+  it('Send waits for a task: nothing opens on an empty box', async () => {
     const rec = recordRequestBodies()
     renderApp('/code?harness=codex')
-    await screen.findByRole('radio', { name: 'Codex' })
-    await userEvent.click(startButton())
-    expect(await screen.findByTestId('message-problem')).toHaveTextContent(copy.start.needMessage)
-    expect(message()).toHaveFocus()
+    await findMessage()
+    expect(startButton()).toBeDisabled()
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/)).toEqual([])
     rec.stop()
@@ -204,7 +230,7 @@ describe('Start session', () => {
     rec.stop()
   })
 
-  it('a double press opens one session; the button says the session is starting meanwhile', async () => {
+  it('a double press opens one session; the box says the session is starting meanwhile', async () => {
     let release!: () => void
     const gate = new Promise<void>((r) => {
       release = r
@@ -217,11 +243,11 @@ describe('Start session', () => {
     )
     const rec = recordRequestBodies()
     renderApp('/code?harness=codex')
-    await userEvent.type(await screen.findByRole('textbox', { name: copy.start.message }), 'hello')
+    await userEvent.type(await findMessage(), 'hello')
     await userEvent.click(startButton())
     await userEvent.click(startButton())
-    await waitFor(() => expect(startButton()).toHaveTextContent(copy.start.starting('Codex')))
-    expect(startButton()).toHaveAttribute('aria-disabled', 'true')
+    expect(await screen.findByText(copy.start.starting('Codex'))).toBeInTheDocument()
+    expect(startButton()).toBeDisabled()
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/)).toHaveLength(1)
     release()
@@ -235,10 +261,10 @@ describe('Start session', () => {
     try {
       const rec = recordRequestBodies()
       renderApp('/code?harness=codex')
-      await start('a message longer than ten')
-      expect(await screen.findByTestId('message-problem')).toHaveTextContent(
-        errorCopy.tooLong.problem,
-      )
+      await userEvent.type(await findMessage(), 'a message longer than ten')
+      // Chat's query box holds it: Send stays off and the box says why.
+      expect(await screen.findByText(chatCopy.tooLongInline)).toBeInTheDocument()
+      expect(startButton()).toBeDisabled()
       expect(message()).toHaveValue('a message longer than ten')
       await rec.flush()
       expect(posts(rec, /^\/api\/sessions$/)).toEqual([])
@@ -309,13 +335,15 @@ describe('the repository', () => {
   it('is optional, checked before opening, and a scp-like URL gets its ssh form in one click', async () => {
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
-    await userEvent.type(await screen.findByRole('textbox', { name: copy.start.message }), 'look')
-    await userEvent.type(repoField(), 'git@github.com:org/repo.git')
+    await userEvent.type(await findMessage(), 'look')
+    await setRepo('git@github.com:org/repo.git')
     await userEvent.click(startButton())
     const problem = await screen.findByTestId('repo-problem')
     expect(problem).toHaveTextContent(chatCopy.repo.scpLike)
-    expect(repoField()).toHaveAttribute('aria-invalid', 'true')
-    expect(repoField()).toHaveFocus()
+    // The popover opens again on the field, marked invalid and described by the problem.
+    const field = await screen.findByRole('textbox', { name: copy.start.repoLabel })
+    expect(field).toHaveAttribute('aria-invalid', 'true')
+    expect(field).toHaveAccessibleDescription(expect.stringContaining(chatCopy.repo.scpLike))
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/)).toEqual([])
     await userEvent.click(
@@ -323,8 +351,10 @@ describe('the repository', () => {
         name: chatCopy.repo.useFix('ssh://git@github.com/org/repo.git'),
       }),
     )
-    expect(repoField()).toHaveValue('ssh://git@github.com/org/repo.git')
+    expect(await repoField()).toHaveValue('ssh://git@github.com/org/repo.git')
     expect(screen.queryByTestId('repo-problem')).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: copy.start.repoDone }))
+    expect(screen.getByTestId('repo-chip')).toHaveAccessibleName(copy.start.repoChip('org/repo'))
     await userEvent.click(startButton())
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     await rec.flush()
@@ -340,22 +370,18 @@ describe('the repository', () => {
     [`https://github.com/${'a'.repeat(2048)}`, chatCopy.repo.tooLong],
   ])('%s is refused in the browser', async (value, words) => {
     renderApp('/code?harness=codex')
-    await userEvent.type(await screen.findByRole('textbox', { name: copy.start.message }), 'hi')
+    await userEvent.type(await findMessage(), 'hi')
     // Pasted: typing 2,000 characters one by one is slow.
-    await userEvent.click(repoField())
-    await userEvent.paste(value)
+    await setRepo(value, true)
     await userEvent.click(startButton())
     expect(await screen.findByTestId('repo-problem')).toHaveTextContent(words)
     expect(codingSessionsMockState().sessions).toEqual([])
   })
 
-  it("the server's refusal shows under the field, and the message stays", async () => {
+  it("the server's refusal shows under the box, and the message stays", async () => {
     renderApp('/code?harness=codex')
-    await userEvent.type(
-      await screen.findByRole('textbox', { name: copy.start.message }),
-      'clone it',
-    )
-    await userEvent.type(repoField(), 'https://example.com/org/repo.git')
+    await userEvent.type(await findMessage(), 'clone it')
+    await setRepo('https://example.com/org/repo.git')
     await userEvent.click(startButton())
     expect(await screen.findByTestId('repo-problem')).toHaveTextContent(
       'repo host is not in the allowed list',
@@ -363,7 +389,7 @@ describe('the repository', () => {
     expect(screen.queryByTestId('open-session-error')).toBeNull()
     expect(message()).toHaveValue('clone it')
     // An edit clears it.
-    await userEvent.type(repoField(), 'x')
+    await userEvent.type(await repoField(), 'x')
     expect(screen.queryByTestId('repo-problem')).toBeNull()
   })
 })
@@ -393,7 +419,7 @@ describe('a refused open', () => {
     )
   })
 
-  it('sessions not set up (503): the words, and Start holds', async () => {
+  it('sessions not set up (503): the words, and Send holds', async () => {
     refuseOpen(503, { error: 'not set up', code: 'harness_not_ready' })
     const rec = recordRequestBodies()
     renderApp('/code?harness=codex')
@@ -433,19 +459,22 @@ describe('the mode', () => {
   it('before a first session offers the modes, Ask by default, Auto held back, and sends one only once picked', async () => {
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
-    const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
-    expect(
-      within(group)
-        .getAllByRole('radio')
-        .map((r) => r.closest('label')?.textContent),
-    ).toEqual(['Plan', 'Ask', 'Auto-edit', 'Auto'])
-    expect(within(group).getByRole('radio', { name: 'Ask' })).toBeChecked()
-    // The server refuses Auto on a first session every time (no cap set yet), so it isn't offered; the hint says why.
-    expect(within(group).getByRole('radio', { name: 'Auto' })).toBeDisabled()
-    expect(group).toHaveAccessibleDescription(expect.stringContaining(copy.start.modeHint))
+    await userEvent.click(await modeChip('Ask (default)'))
+    expect((await screen.findAllByRole('menuitemradio')).map((r) => r.dataset.testid)).toEqual([
+      'mode-row-plan',
+      'mode-row-ask',
+      'mode-row-auto_edit',
+      'mode-row-auto',
+    ])
+    expect(screen.getByTestId('mode-row-ask')).toHaveAttribute('aria-checked', 'true')
+    // The server refuses Auto on a first session every time (no cap set yet), so it isn't offered, and says why.
+    const auto = screen.getByTestId('mode-row-auto')
+    expect(auto).toHaveAttribute('aria-disabled', 'true')
+    expect(auto).toHaveTextContent(modeCopy.unavailable('above_ceiling'))
     // Never asked of an agent that doesn't exist yet.
     expect(rec.requests.some((r) => r.url.pathname.startsWith('/api/harness-agents/'))).toBe(false)
-    await userEvent.click(within(group).getByRole('radio', { name: 'Plan' }))
+    await userEvent.click(screen.getByTestId('mode-row-plan'))
+    expect(await modeChip('Plan')).toBeInTheDocument()
     await start('Plan the date helper’s time zone tests')
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     await rec.flush()
@@ -456,7 +485,7 @@ describe('the mode', () => {
     rec.stop()
   })
 
-  it('a mode the server refuses is shown under the pick; another pick opens the session', async () => {
+  it('a mode the server refuses is shown under the box; another pick opens the session', async () => {
     // An agent whose settings allow less than a new one's (refused as the server words it).
     let refused = false
     server.use(
@@ -472,19 +501,15 @@ describe('the mode', () => {
     )
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
-    const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
-    await userEvent.click(within(group).getByRole('radio', { name: 'Auto-edit' }))
+    await pickMode('Ask (default)', 'auto_edit')
     await start('Fix everything')
     expect(await screen.findByTestId('mode-problem')).toHaveTextContent(
       chatCopy.openSession.modeAboveCeiling,
     )
-    expect(group).toHaveAccessibleDescription(
-      new RegExp(`^${chatCopy.openSession.modeAboveCeiling}`),
-    )
     expect(screen.queryByTestId('open-session-error')).toBeNull()
     expect(codingSessionsMockState().sessions).toEqual([])
     expect(message()).toHaveValue('Fix everything')
-    await userEvent.click(within(group).getByRole('radio', { name: 'Ask' }))
+    await pickMode('Auto-edit', 'ask')
     expect(screen.queryByTestId('mode-problem')).toBeNull()
     await userEvent.click(startButton())
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
@@ -503,18 +528,19 @@ describe('the mode', () => {
     const [seeded] = codingSessionsMockState().sessions
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
-    const trigger = await screen.findByRole('button', { name: 'Session mode: Ask (default)' })
-    expect(screen.queryByRole('radiogroup', { name: copy.start.mode })).toBeNull()
-    await userEvent.click(trigger)
-    await userEvent.click(await screen.findByTestId('mode-row-plan'))
-    expect(await screen.findByRole('button', { name: 'Session mode: Plan' })).toBeInTheDocument()
+    await waitFor(() =>
+      expect(
+        rec.requests.some(
+          (r) => r.url.pathname === `/api/harness-agents/${seeded!.agent_id}/modes`,
+        ),
+      ).toBe(true),
+    )
+    await pickMode('Ask (default)', 'plan')
+    expect(await modeChip('Plan')).toBeInTheDocument()
     await start('Plan it first')
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     expect(router.state.location.pathname).not.toBe(`/code/${SEEDED_CODING_SESSION}`)
     await rec.flush()
-    expect(
-      rec.requests.some((r) => r.url.pathname === `/api/harness-agents/${seeded!.agent_id}/modes`),
-    ).toBe(true)
     expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
       { harness: 'codex', mode: 'plan' },
     ])
@@ -524,16 +550,9 @@ describe('the mode', () => {
   it('another harness forgets the pick', async () => {
     const rec = recordRequestBodies()
     renderApp('/code?harness=codex')
-    const group = await screen.findByRole('radiogroup', { name: copy.start.mode })
-    await userEvent.click(within(group).getByRole('radio', { name: 'Plan' }))
-    await userEvent.click(screen.getByRole('radio', { name: 'OpenCode' }))
-    await waitFor(() =>
-      expect(
-        within(screen.getByRole('radiogroup', { name: copy.start.mode })).getByRole('radio', {
-          name: 'Ask',
-        }),
-      ).toBeChecked(),
-    )
+    await pickMode('Ask (default)', 'plan')
+    await pickHarness('Codex', 'OpenCode')
+    expect(await modeChip('Ask (default)')).toBeInTheDocument()
     await start('hello')
     await waitFor(() => expect(codingSessionsMockState().sessions).toHaveLength(1))
     await rec.flush()
