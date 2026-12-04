@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use reqwest::Client;
 
-use crate::llm_backend::{LlmBackend, LlmCallContext, LlmError};
+use crate::llm_backend::{EmbedFailure, LlmBackend, LlmCallContext, LlmError};
 
 /// The OpenAI embeddings API with a user's key. Embeddings only: the router serves chat.
 pub struct DirectOpenAiBackend {
@@ -41,13 +41,29 @@ impl LlmBackend for DirectOpenAiBackend {
 
     async fn embed(
         &self,
-        _call: &LlmCallContext,
+        call: &LlmCallContext,
         model: &str,
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, String> {
-        crate::vector_store::embed_texts(&self.client, &self.api_key, &self.base_url, model, texts)
+        self.embed_sorted(call, model, texts)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|failure| failure.message)
+    }
+
+    async fn embed_sorted(
+        &self,
+        _call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+        crate::vector_store::embed_texts_sorted(
+            &self.client,
+            &self.api_key,
+            &self.base_url,
+            model,
+            texts,
+        )
+        .await
     }
 
     /// `openai/<model>`, the identity the router gives the same OpenAI model, so the two paths'

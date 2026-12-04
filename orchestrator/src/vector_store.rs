@@ -7,7 +7,9 @@ use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::error::RouterError;
-use crate::llm_backend::{EmbedRole, LlmCallContext, SearchEmbeddings, SharedLlmBackend};
+use crate::llm_backend::{
+    EmbedFailure, EmbedFailureKind, EmbedRole, LlmCallContext, SearchEmbeddings, SharedLlmBackend,
+};
 use crate::types::AgentCard;
 
 /// In-process router route for embeddings: backend plus who the call is billed to.
@@ -714,6 +716,20 @@ pub(crate) async fn embed_texts(
     model: &str,
     texts: &[String],
 ) -> Result<Vec<Vec<f32>>, RouterError> {
+    embed_texts_sorted(client, api_key, base_url, model, texts)
+        .await
+        .map_err(|failure| RouterError::Embedding(failure.message))
+}
+
+/// [`embed_texts`], with a failure sorted by what it means: OpenAI's own status when it answered,
+/// else an outage.
+pub(crate) async fn embed_texts_sorted(
+    client: &Client,
+    api_key: &str,
+    base_url: &str,
+    model: &str,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, EmbedFailure> {
     let url = format!(
         "{}/v1/embeddings",
         nasiko_config::openai_base_url_without_v1(base_url)
@@ -727,23 +743,24 @@ pub(crate) async fn embed_texts(
         }))
         .send()
         .await
-        .map_err(|e| RouterError::Embedding(format!("OpenAI embeddings request failed: {e}")))?;
+        .map_err(|e| EmbedFailure::unsorted(format!("OpenAI embeddings request failed: {e}")))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(RouterError::Embedding(format!(
-            "OpenAI embeddings returned {status}: {body}"
-        )));
+        return Err(EmbedFailure::new(
+            EmbedFailureKind::from_status(status.as_u16()),
+            format!("OpenAI embeddings returned {status}: {body}"),
+        ));
     }
 
     let parsed: OpenAiEmbeddingResponse = resp
         .json()
         .await
-        .map_err(|e| RouterError::Embedding(format!("failed to parse embedding response: {e}")))?;
+        .map_err(|e| EmbedFailure::unsorted(format!("failed to parse embedding response: {e}")))?;
 
     if parsed.data.len() != texts.len() {
-        return Err(RouterError::Embedding(format!(
+        return Err(EmbedFailure::unsorted(format!(
             "expected {} embeddings, got {}",
             texts.len(),
             parsed.data.len()

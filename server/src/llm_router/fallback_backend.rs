@@ -16,6 +16,17 @@
 //! to store) go straight to the local model for the breaker's window; each kind has its own
 //! breaker, so a slow storage batch never moves questions to the local model. With nothing
 //! installed, or for a provider the assets don't cover, every call passes through unchanged.
+//!
+//! What a failure means decides what happens next ([`EmbedFailureKind`]):
+//!
+//! - the provider is down (a timeout, a failed connection, 408, 409, 429 or a 5xx): the rules
+//!   above, logged as a warning;
+//! - our setup is wrong (401, 402, 403 or 404: a bad key, no access, an unknown model): the same
+//!   rules, so search and storage keep working, but logged as an error, since it won't pass until
+//!   someone fixes the key or the model;
+//! - the provider refused this request (any other 4xx, such as an input that's too long): the
+//!   caller gets the error, as without the fallback, and no breaker opens, so one bad request
+//!   can't move everyone else's calls to the local model.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -24,7 +35,8 @@ use async_trait::async_trait;
 use nasiko_config::EmbeddingFallbackConfig;
 use nasiko_embedder::{Breaker, EmbedRole, EmbeddingAssets, LocalModel, ProviderSpace};
 use nasiko_orchestrator::llm_backend::{
-    LlmBackend, LlmCallContext, LlmError, SearchEmbeddings, SharedLlmBackend, StoredEmbeddings,
+    EmbedFailure, EmbedFailureKind, LlmBackend, LlmCallContext, LlmError, SearchEmbeddings,
+    SharedLlmBackend, StoredEmbeddings,
 };
 
 /// Extra time a storage call gets for each text, on top of the provider timeout. A healthy
@@ -62,8 +74,10 @@ pub struct EmbeddingFallback {
 /// What came of asking the provider.
 enum ProviderAnswer {
     Vectors(Vec<Vec<f32>>),
-    /// It failed or timed out just now.
-    Failed(String),
+    /// It's down, or our setup is wrong: it failed or timed out just now.
+    Failed(EmbedFailure),
+    /// It refused this request: the caller gets the error.
+    Refused(String),
     /// It failed recently, so it wasn't asked.
     Skipped,
 }
@@ -120,18 +134,26 @@ impl EmbeddingFallback {
         if !breaker.should_try_provider() {
             return ProviderAnswer::Skipped;
         }
-        match tokio::time::timeout(timeout, provider.embed(call, model, texts)).await {
+        match tokio::time::timeout(timeout, provider.embed_sorted(call, model, texts)).await {
             Ok(Ok(vectors)) => {
                 breaker.record_success();
                 ProviderAnswer::Vectors(vectors)
             }
-            Ok(Err(error)) => {
+            // It answered, so it's up: the request was at fault, not the provider.
+            Ok(Err(failure)) if failure.kind == EmbedFailureKind::Request => {
+                breaker.record_success();
+                ProviderAnswer::Refused(failure.message)
+            }
+            Ok(Err(failure)) => {
                 breaker.record_failure();
-                ProviderAnswer::Failed(error)
+                ProviderAnswer::Failed(failure)
             }
             Err(_) => {
                 breaker.record_failure();
-                ProviderAnswer::Failed(format!("no answer within {} s", timeout.as_secs_f32()))
+                ProviderAnswer::Failed(EmbedFailure::new(
+                    EmbedFailureKind::Outage,
+                    format!("no answer within {} s", timeout.as_secs_f32()),
+                ))
             }
         }
     }
@@ -199,6 +221,39 @@ impl FallbackBackend {
         fallback.space(&identity)?;
         Some((fallback, identity))
     }
+
+    /// Logs a provider failure that moved `calls` (questions, or items to store) to the local
+    /// model. The breaker then skips the provider for the rest of its window, so this logs at most
+    /// once per window and call kind. Our setup being wrong won't pass on its own, so it's an
+    /// error, naming whose key failed.
+    fn log_failure(
+        &self,
+        identity: &str,
+        call: &LlmCallContext,
+        calls: &'static str,
+        failure: &EmbedFailure,
+    ) {
+        let users_key = self.own_breakers.is_some();
+        let key = if users_key { "user" } else { "platform" };
+        let user_id = users_key.then_some(call.user_id);
+        let reason = nasiko_utils::redact::redact_text(&failure.message);
+        match failure.kind {
+            EmbedFailureKind::Setup => tracing::error!(
+                %identity, key, ?user_id, calls, %reason,
+                "embedding provider rejected the key, its access or the model; using the local model until it's fixed"
+            ),
+            EmbedFailureKind::Outage | EmbedFailureKind::Request => tracing::warn!(
+                %identity, key, ?user_id, calls, %reason,
+                "embedding provider unavailable; using the local model"
+            ),
+        }
+    }
+
+    /// Logs a request the provider refused, which the caller gets as an error.
+    fn log_refusal(&self, identity: &str, calls: &'static str, message: &str) {
+        let reason = nasiko_utils::redact::redact_text(message);
+        tracing::warn!(%identity, calls, %reason, "embedding provider refused the request");
+    }
 }
 
 /// Applies a space operation to every vector; the first one of the wrong width fails them all.
@@ -229,6 +284,15 @@ impl LlmBackend for FallbackBackend {
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, String> {
         self.inner.embed(call, model, texts).await
+    }
+
+    async fn embed_sorted(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+        self.inner.embed_sorted(call, model, texts).await
     }
 
     fn embedding_identity(&self, model: &str) -> String {
@@ -267,9 +331,13 @@ impl LlmBackend for FallbackBackend {
                 vectors: each(vectors, |v| space.shrink(v))?,
                 local: false,
             }),
+            ProviderAnswer::Refused(message) => {
+                self.log_refusal(&identity, "search", &message);
+                Err(message)
+            }
             answer => {
-                if let ProviderAnswer::Failed(reason) = &answer {
-                    tracing::warn!(%identity, %reason, "embedding provider unavailable; searching with the local model");
+                if let ProviderAnswer::Failed(failure) = &answer {
+                    self.log_failure(&identity, call, "search", failure);
                 }
                 let vectors = fallback.local_vectors(texts, role).await?;
                 Ok(SearchEmbeddings {
@@ -304,9 +372,13 @@ impl LlmBackend for FallbackBackend {
             .await
         {
             ProviderAnswer::Vectors(vectors) => Ok(StoredEmbeddings { vectors, identity }),
+            ProviderAnswer::Refused(message) => {
+                self.log_refusal(&identity, "storage", &message);
+                Err(message)
+            }
             answer => {
-                if let ProviderAnswer::Failed(reason) = &answer {
-                    tracing::warn!(%identity, %reason, "embedding provider unavailable; storing local vectors lifted to its width");
+                if let ProviderAnswer::Failed(failure) = &answer {
+                    self.log_failure(&identity, call, "storage", failure);
                 }
                 let vectors = fallback.local_vectors(texts, EmbedRole::Item).await?;
                 Ok(StoredEmbeddings {
@@ -403,6 +475,8 @@ mod tests {
         failing: AtomicBool,
         hanging: AtomicBool,
         delay: Mutex<Duration>,
+        /// Answer every call with this HTTP status, sorted as a real backend sorts it.
+        status: Mutex<Option<u16>>,
         calls: AtomicUsize,
     }
 
@@ -413,8 +487,13 @@ mod tests {
                 failing: AtomicBool::new(false),
                 hanging: AtomicBool::new(false),
                 delay: Mutex::new(Duration::ZERO),
+                status: Mutex::new(None),
                 calls: AtomicUsize::new(0),
             })
+        }
+
+        fn answer_with_status(&self, status: Option<u16>) {
+            *self.status.lock().unwrap() = status;
         }
 
         fn answer_after(&self, delay: Duration) {
@@ -460,6 +539,28 @@ mod tests {
                 return Err("provider is down".into());
             }
             Ok((0..texts.len()).map(stored_vector).collect())
+        }
+
+        async fn embed_sorted(
+            &self,
+            call: &LlmCallContext,
+            model: &str,
+            texts: &[String],
+        ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+            let status = *self.status.lock().unwrap();
+            match status {
+                Some(status) => {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Err(EmbedFailure::new(
+                        EmbedFailureKind::from_status(status),
+                        format!("provider returned {status}: refused, api_key=sk-test-secret"),
+                    ))
+                }
+                None => self
+                    .embed(call, model, texts)
+                    .await
+                    .map_err(EmbedFailure::unsorted),
+            }
         }
 
         fn embedding_identity(&self, _model: &str) -> String {
@@ -859,5 +960,137 @@ mod tests {
         assert_eq!(store(&s, &texts()).await.identity, TINY_SOURCE_IDENTITY);
         assert_eq!(s.provider.calls(), 4, "the storage breaker closed");
         assert!(!search(&s).await.local, "the search breaker is unchanged");
+    }
+
+    /// Log lines written on this thread while the guard lives.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+        type Writer = Logs;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl Logs {
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logs = Self::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish();
+            (logs, tracing::subscriber::set_default(subscriber))
+        }
+
+        fn lines(&self, level: &str) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|line| line.contains(level))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_access_or_model_falls_back_lifts_and_logs_an_error_once() {
+        for status in [401, 403, 404] {
+            let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+            let (logs, _guard) = Logs::capture();
+            s.provider.answer_with_status(Some(status));
+
+            assert!(search(&s).await.local, "{status}: search falls back");
+            assert_eq!(
+                store(&s, &texts()).await.identity,
+                lifted_identity(),
+                "{status}: storage lifts and saves"
+            );
+            assert_eq!(s.provider.calls(), 2, "{status}: one call per kind");
+            assert!(search(&s).await.local);
+            assert_eq!(store(&s, &texts()).await.identity, lifted_identity());
+            assert_eq!(
+                s.provider.calls(),
+                2,
+                "{status}: both breakers are open for the window"
+            );
+
+            let errors = logs.lines("ERROR");
+            assert_eq!(errors.len(), 2, "{status}: one error per kind: {errors:?}");
+            assert!(errors.iter().all(|line| line.contains(&status.to_string())
+                && line.contains("key=\"platform\"")
+                && !line.contains("sk-test-secret")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_users_rejected_key_is_named_in_the_error() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        let users_key = FakeProvider::new(TINY_SOURCE_IDENTITY);
+        users_key.answer_with_status(Some(401));
+        let wrapped = s
+            .backend
+            .wrap_embeddings(Arc::clone(&users_key) as SharedLlmBackend);
+        let (logs, _guard) = Logs::capture();
+        let found = wrapped
+            .embed_for_search(&call(), "m", &texts(), EmbedRole::Query)
+            .await
+            .unwrap();
+        assert!(found.local);
+        let errors = logs.lines("ERROR");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("key=\"user\"") && errors[0].contains("user_id=Some"));
+    }
+
+    #[tokio::test]
+    async fn an_outage_falls_back_with_a_warning_not_an_error() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        let (logs, _guard) = Logs::capture();
+        s.provider.answer_with_status(Some(503));
+        assert!(search(&s).await.local);
+        assert_eq!(store(&s, &texts()).await.identity, lifted_identity());
+        assert_eq!(logs.lines("WARN").len(), 2);
+        assert!(logs.lines("ERROR").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_returned_and_opens_no_breaker() {
+        for status in [400, 413, 422] {
+            let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+            s.provider.answer_with_status(Some(status));
+            let searched = s
+                .backend
+                .embed_for_search(&call(), "m", &texts(), EmbedRole::Query)
+                .await;
+            assert!(
+                searched.is_err_and(|e| e.contains(&status.to_string())),
+                "{status}: the caller gets the error"
+            );
+            let stored = s.backend.embed_for_storage(&call(), "m", &texts()).await;
+            assert!(stored.is_err(), "{status}: nothing is lifted or saved");
+            assert!(s.local.roles.lock().unwrap().is_empty(), "{status}");
+
+            s.provider.answer_with_status(None);
+            assert!(
+                !search(&s).await.local,
+                "{status}: the search breaker stayed closed"
+            );
+            assert_eq!(
+                store(&s, &texts()).await.identity,
+                TINY_SOURCE_IDENTITY,
+                "{status}: the storage breaker stayed closed"
+            );
+        }
     }
 }
