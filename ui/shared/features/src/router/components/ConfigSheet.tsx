@@ -7,7 +7,7 @@
  *                                                                          └ error: field or footer message
  */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { ArrowDown, ArrowUp, Building2, KeyRound, Plug, Plus, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, X } from 'lucide-react'
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { Controller, useForm, useWatch, type Control, type UseFormRegister } from 'react-hook-form'
@@ -47,7 +47,6 @@ import { useReturnFocus } from '../focus'
 import { useSaveConfig, useSecrets, type SaveConfig } from '../api'
 import { copy } from '../copy'
 import { keySaveFailed, routerError, type ErrorView } from '../errors'
-import { providerName } from '../format'
 import { fieldErrors } from '../form'
 import {
   affects,
@@ -65,11 +64,10 @@ import {
 } from '../routing'
 import type { CreateConfigBody, LlmConfig, ProviderCatalog, UpdateConfigBody } from '../types'
 import { LeaveGuard } from '@nasiko/app-core/leave-guard'
-import { LinkButton, ProviderGlyph, Warn } from './bits'
+import { LinkButton, Warn } from './bits'
 
 export type EditorMode =
-  /** `preset` starts the new config on a provider and model (Models' "Use in a config", a just-added provider). */
-  | { kind: 'create'; preset?: { provider: string; model: string } }
+  | { kind: 'create' }
   | { kind: 'edit'; config: LlmConfig }
   | { kind: 'duplicate'; source: LlmConfig; without?: ClearableField; name: string }
 
@@ -125,13 +123,12 @@ function seed(
   const src = mode.kind === 'edit' ? mode.config : mode.kind === 'duplicate' ? mode.source : null
   const drop = mode.kind === 'duplicate' ? mode.without : undefined
   const v = (f: ClearableField) => (drop === f ? null : (src?.[f] ?? null))
-  const preset = mode.kind === 'create' ? mode.preset : undefined
-  const provider = src?.provider ?? preset?.provider ?? providers[0] ?? 'openai'
+  const provider = src?.provider ?? providers[0] ?? 'openai'
   const secret = v('api_key_secret_name') as string | null
   return {
     name: mode.kind === 'duplicate' ? mode.name : (src?.name ?? ''),
     provider,
-    model: (v('model') as string | null) ?? preset?.model ?? '',
+    model: (v('model') as string | null) ?? '',
     tiers: TIER_FIELDS.map((f) => (v(f) as string | null) ?? '') as [string, string, string],
     keyMode: secret ? 'saved' : mode.kind === 'create' && !secretNames.length ? 'add' : 'platform',
     savedKey: secret ?? '',
@@ -157,8 +154,6 @@ interface EditorProps {
     refetch: () => unknown
   }
   customLabels: string[]
-  /** Added providers' names by label, for one that has no models listed yet (the catalog names the rest). */
-  customNames?: ReadonlyMap<string, string>
   reads: readonly RowRead[]
   onDuplicate: (source: LlmConfig, without?: ClearableField) => void
   onSetDefault: (c: LlmConfig) => void
@@ -224,7 +219,6 @@ function EditorForm({
   configs,
   catalog,
   customLabels,
-  customNames,
   reads,
   onDuplicate,
   onSetDefault,
@@ -422,39 +416,6 @@ function EditorForm({
   )
   const offCatalog = (m: string) =>
     !!m && !!catalog.data && isRoutable(form.provider, customLabels) && !idx.has(form.provider, m)
-  /** What to say under a model field: off the catalog, or no tools. */
-  const modelWarn = (m: string) => {
-    const group = catalog.data?.find((g) => g.provider === form.provider)
-    const text = offCatalog(m)
-      ? copy.notInCatalog
-      : group?.models.find((e) => e.model === m)?.supports_tools === false
-        ? copy.noToolsWarn
-        : null
-    return text ? <Warn>{text}</Warn> : null
-  }
-  /** A listed model's price and whether it can call tools, so the choice is made knowing both. */
-  const modelFacts = (m: string) => {
-    const e = catalog.data
-      ?.find((g) => g.provider === form.provider)
-      ?.models.find((x) => x.model === m)
-    if (!e) return null
-    const usd = (v: number | null | undefined) => (v == null ? '—' : `$${v.toFixed(2)}`)
-    const facts = [
-      e.pricing_available
-        ? copy.modelPrice(usd(e.input_price_per_1m), usd(e.output_price_per_1m))
-        : copy.modelsNoPrice,
-      e.supports_tools ? copy.modelCanUseTools : null,
-    ].filter(Boolean)
-    return <p className="text-xs text-muted-foreground">{facts.join(' · ')}</p>
-  }
-  /** A provider as people write it: "OpenAI" for a built-in one, the name it was given for an added one. */
-  const nameOf = (p: string) =>
-    providerName(
-      p,
-      customNames?.get(p) ?? catalog.data?.find((g) => g.provider === p)?.display_name,
-    )
-  // A custom provider's "platform" key is the one saved with the provider, not the workspace's.
-  const providerKey = customLabels.includes(form.provider) ? nameOf(form.provider) : undefined
 
   return (
     <>
@@ -468,7 +429,7 @@ function EditorForm({
         noValidate
       >
         <LeaveGuard when={isDirty && !submitting} />
-        <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4">
           {changedElsewhere ? (
             <p className="flex items-center gap-2 rounded-md border border-warning/50 bg-warning/5 p-2 text-sm">
               {copy.changedElsewhere}
@@ -503,28 +464,19 @@ function EditorForm({
             <Select
               value={form.provider}
               onValueChange={(p) => {
-                if (form.keyMode === 'add' && form.newKeyName === defaultSecretName(form.provider))
+                // In every key mode: a default name left behind would replace another provider's key.
+                if (form.newKeyName === defaultSecretName(form.provider))
                   setKeyName(defaultSecretName(p))
                 setValue('provider', p, { shouldDirty: true })
               }}
             >
               <SelectTrigger id={`${ids}-provider`} className="w-full">
-                <SelectValue>
-                  {(p: string) => (
-                    <span className="flex items-center gap-2">
-                      <ProviderGlyph provider={p} />
-                      {nameOf(p)}
-                    </span>
-                  )}
-                </SelectValue>
+                <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {providerOptions.map((p) => (
                   <SelectItem key={p} value={p}>
-                    <span className="flex items-center gap-2">
-                      <ProviderGlyph provider={p} />
-                      {nameOf(p)}
-                    </span>
+                    {p}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -532,11 +484,7 @@ function EditorForm({
             {!isRoutable(form.provider, customLabels) ? <Warn>{copy.providerGone}</Warn> : null}
             {fieldError('provider')}
           </FormField>
-          <FormField
-            id={`${ids}-model`}
-            label={copy.fieldModel}
-            hint={form.tiers.some(Boolean) ? copy.modelHintTiers : undefined}
-          >
+          <FormField id={`${ids}-model`} label={copy.fieldModel} hint={copy.modelHint}>
             <Controller
               control={control}
               name="model"
@@ -553,8 +501,7 @@ function EditorForm({
                 />
               )}
             />
-            {modelFacts(form.model)}
-            {modelWarn(form.model)}
+            {offCatalog(form.model) ? <Warn>{copy.notInCatalog}</Warn> : null}
             {blockedNote('model')}
             {fieldError('model')}
           </FormField>
@@ -567,7 +514,6 @@ function EditorForm({
             setKeyName={setKeyName}
             secretNames={secretNames}
             secretsFailed={secrets.isError}
-            providerKey={providerKey}
             ids={ids}
             replacing={replacing || ackReplace}
             secretErr={errs.secret ?? null}
@@ -585,18 +531,6 @@ function EditorForm({
             catalogLoaded={!!catalog.data}
             ids={ids}
           />
-
-          {mode.kind === 'create' ? (
-            <div className="space-y-1">
-              <CheckField
-                control={control}
-                name="useAsDefault"
-                id={`${ids}-default`}
-                label={copy.useAsDefault}
-              />
-              <p className="pl-6 text-xs text-muted-foreground">{copy.useAsDefaultHint}</p>
-            </div>
-          ) : null}
 
           <Disclosure
             id={`${ids}-advanced`}
@@ -625,7 +559,7 @@ function EditorForm({
                       />
                     )}
                   />
-                  {modelWarn(form.tiers[i])}
+                  {offCatalog(form.tiers[i]) ? <Warn>{copy.notInCatalog}</Warn> : null}
                   {blockedNote(TIER_FIELDS[i])}
                 </FormField>
               ))}
@@ -684,11 +618,19 @@ function EditorForm({
               </FormField>
             ) : null}
           </Disclosure>
+
+          {mode.kind === 'create' ? (
+            <CheckField
+              control={control}
+              name="useAsDefault"
+              id={`${ids}-default`}
+              label={copy.useAsDefault}
+            />
+          ) : null}
         </div>
         <SheetFooter className="sticky bottom-0 border-t border-border bg-background">
           <p className="text-xs text-muted-foreground">
-            {mode.kind === 'create' && count.n === 0 ? null : `${copy.affects(countText(count))} `}
-            {copy.timing}
+            {copy.affects(countText(count))} {copy.timing}
           </p>
           {error && !error.field ? (
             <p role="alert" className="text-sm text-destructive">
@@ -789,15 +731,12 @@ function KeyField({
   setKeyName,
   secretNames,
   secretsFailed,
-  providerKey,
   ids,
   replacing,
   secretErr,
   onAddOpen,
   onRetrySecrets,
 }: {
-  /** The custom provider's name when the config is on one: its saved key stands where the platform key would. */
-  providerKey: string | undefined
   form: Form
   control: Control<Form>
   register: UseFormRegister<Form>
@@ -828,55 +767,32 @@ function KeyField({
               field.onChange(k)
               if (k === 'add') onAddOpen()
             }}
-            className="grid gap-2 text-sm sm:grid-cols-3"
+            className="flex flex-wrap gap-3 text-sm"
           >
-            {(['platform', 'saved', 'add'] as const).map((k) => (
+            {(['saved', 'add', 'platform'] as const).map((k) => (
               <div
                 key={k}
                 className={cn(
-                  'rounded-lg border border-border px-3 py-2.5',
-                  field.value === k && 'border-primary ring-1 ring-primary',
+                  'flex items-center gap-1.5',
                   k === 'saved' && noSaved && 'opacity-60',
                 )}
               >
-                <div className="flex items-center gap-2">
-                  <RadioGroupItem
-                    id={`${ids}-key-${k}`}
-                    value={k}
-                    disabled={k === 'saved' && noSaved}
-                    aria-describedby={`${ids}-key-${k}-d`}
-                  />
-                  <Label htmlFor={`${ids}-key-${k}`} className="min-w-0 flex-1">
-                    {k === 'saved'
-                      ? copy.keyUseSaved
-                      : k === 'add'
-                        ? copy.keyAdd
-                        : providerKey
-                          ? copy.keyProvider(providerKey)
-                          : copy.keyPlatform}
-                  </Label>
-                  <KeyIcon
-                    icon={
-                      k === 'saved' ? KeyRound : k === 'add' ? Plus : providerKey ? Plug : Building2
-                    }
-                  />
-                </div>
-                <p id={`${ids}-key-${k}-d`} className="mt-1 text-xs text-muted-foreground">
-                  {k === 'saved'
-                    ? noSaved && !secretsFailed
-                      ? copy.noSavedKeys
-                      : copy.keySavedDesc
-                    : k === 'add'
-                      ? copy.keyAddDesc
-                      : providerKey
-                        ? copy.keyProviderDesc
-                        : copy.keyPlatformDesc}
-                </p>
+                <RadioGroupItem
+                  id={`${ids}-key-${k}`}
+                  value={k}
+                  disabled={k === 'saved' && noSaved}
+                />
+                <Label htmlFor={`${ids}-key-${k}`} className="font-normal">
+                  {k === 'saved' ? copy.keyUseSaved : k === 'add' ? copy.keyAdd : copy.keyPlatform}
+                </Label>
               </div>
             ))}
           </RadioGroup>
         )}
       />
+      {noSaved && !secretsFailed ? (
+        <p className="text-xs text-muted-foreground">{copy.noSavedKeys}</p>
+      ) : null}
       {secretsFailed ? (
         <p className="flex flex-wrap items-center gap-2 text-xs text-warning">
           {copy.secretsFailed}
@@ -925,7 +841,7 @@ function KeyField({
         <Warn>{copy.missingKey(form.savedKey)}</Warn>
       ) : null}
       {form.keyMode === 'add' ? (
-        <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3">
+        <div className="space-y-2">
           <Field className="gap-0.5">
             <FieldLabel htmlFor={`${ids}-sname`} className="font-normal">
               {copy.secretName}
@@ -952,25 +868,20 @@ function KeyField({
               {...register('newKeyValue')}
               spellCheck={false}
             />
-            {secretErr && (form.newKeyValue || form.newKeyName) ? (
-              <p className="text-xs text-destructive">{secretErr}</p>
-            ) : null}
           </Field>
-          <div className="space-y-1 text-xs">
+          <div className="space-y-1 rounded-md border border-border bg-muted/50 p-2 text-xs">
             {replacing ? (
               <Warn className="text-xs">{copy.keyReplaces(form.newKeyName)}</Warn>
             ) : null}
             <p className="text-muted-foreground">{copy.keyContainers}</p>
           </div>
+          {secretErr && (form.newKeyValue || form.newKeyName) ? (
+            <p className="text-xs text-destructive">{secretErr}</p>
+          ) : null}
         </div>
       ) : null}
     </FieldSet>
   )
-}
-
-/** The mark at the right of a "Who pays?" choice's name. */
-function KeyIcon({ icon: Icon }: { icon: typeof Plus }) {
-  return <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
 }
 
 function Fallbacks({
@@ -1020,7 +931,6 @@ function Fallbacks({
       <FieldLegend variant="label" className="mb-0">
         {copy.fallbacksSection}
       </FieldLegend>
-      <p className="text-xs text-muted-foreground">{copy.fallbacksHint}</p>
       {fallbacks.length ? (
         <ol className="space-y-1">
           {fallbacks.map((f, i) => {
@@ -1103,7 +1013,7 @@ function Fallbacks({
           disabled={!draft.trim() || fallbacks.includes(draft.trim())}
           onClick={addDraft}
         >
-          <Plus aria-hidden /> {copy.addFallback}
+          {copy.addFallback}
         </Button>
       </div>
     </FieldSet>
