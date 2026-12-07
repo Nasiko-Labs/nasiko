@@ -6,7 +6,6 @@
 #![recursion_limit = "256"]
 
 pub mod acl;
-pub mod activity;
 pub mod admin;
 pub mod admission;
 pub mod agent_client;
@@ -20,7 +19,6 @@ pub mod agents;
 pub mod assessment;
 pub mod auth;
 pub mod build;
-pub mod builtin_mcp;
 pub mod capabilities;
 pub mod catalog;
 pub mod chat;
@@ -35,7 +33,6 @@ pub mod coding_agent_turn_summary_backfill;
 mod coding_agent_usage;
 pub mod composio_settings;
 pub mod context_selection;
-pub mod cp_mcp;
 pub mod current_time;
 pub mod dashboard_limit;
 pub mod embedding_change;
@@ -80,7 +77,6 @@ pub mod shutdown;
 /// The SPA serving shared by every binary that embeds a UI bundle.
 pub use nasiko_spa as spa;
 pub mod account_notices;
-pub mod push;
 pub mod spend_gate;
 pub mod state;
 pub mod telemetry;
@@ -88,7 +84,6 @@ pub mod titling;
 pub mod transcribe;
 pub mod usage;
 pub mod users;
-pub mod workflow_call_gate;
 
 use axum::handler::Handler;
 use axum::http::{HeaderValue, Method};
@@ -231,13 +226,6 @@ where
     F: Handler<T, ()> + Clone + Send + 'static,
     T: 'static,
 {
-    // Push to paired phones: a no-op unless the edition wired a sender that can reach them.
-    crate::push::spawn(
-        state.db.clone(),
-        state.push_sender.clone(),
-        state.config.push_content,
-    );
-
     // Spawn the MAF worker. It needs an OpenAI key for prompt generation, extraction and final
     // output synthesis: the one the execution's owner saved from the UI, else the server's
     // `OPENAI_API_KEY`. With neither, a step that
@@ -258,9 +246,9 @@ where
             signals: state.signals.clone(),
             // Platform-key calls go through the in-process router, so any configured
             // provider (OpenAI, Vertex, Anthropic, ...) serves them and the router alone
-            // writes their usage. Each asks the workflow call gate first.
-            backend: Some(crate::workflow_call_gate::GatedLlmBackend::wrap(
-                std::sync::Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
+            // writes their usage.
+            backend: Some(std::sync::Arc::new(
+                crate::llm_router::platform_backend::RouterBackend::new(
                     nasiko_llm_router::platform::PlatformLlm::new(
                         nasiko_llm_router::LlmRouterCtx {
                             ledger: state.usage_tracker.ledger(),
@@ -268,8 +256,7 @@ where
                             ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
                         },
                     ),
-                )),
-                state.workflow_call_gate.clone(),
+                ),
             )),
             concurrency: state.config.maf_worker_concurrency,
             heartbeat: std::time::Duration::from_secs(state.config.maf_heartbeat_secs),
@@ -329,13 +316,13 @@ where
                 auth::rbac::require_deployer,
             ));
 
-    // Operator maintenance (tiering trigger): workspace admins only.
+    // Operator maintenance (tiering trigger): admin only.
     let admin_routes =
         Router::new()
             .nest("/admin", admin::admin_router())
             .layer(middleware::from_fn_with_state(
                 state.clone(),
-                auth::rbac::require_workspace_admin,
+                auth::rbac::require_admin,
             ));
 
     // Pool/scaling: read-only stub in OSS (EE's real scaling lives at
@@ -385,7 +372,6 @@ where
     let degradable_routes = Router::new()
         .nest("/containers", admin::degradable_router())
         .nest("/agents", agents::degradable_router())
-        .nest("/xray", agents::xray::api_router())
         .merge(build::degradable_router());
 
     // Fixed-window limiters — see rate_limit.rs for why this app has none of
@@ -456,7 +442,6 @@ where
         .merge(onboarding::router())
         .merge(assessment::router(assessment_limiter))
         .merge(overview::router(state.clone()))
-        .merge(activity::router())
         .merge(coding_agent_onboarding::router())
         .merge(sessions::router())
         .merge(coding_agent_telemetry::router(state.clone()))
@@ -464,8 +449,8 @@ where
         .merge(maf::router(maf_run_limiter, maf_read_limiter))
         .merge(secrets::router())
         .merge(llm_configs::router())
-        .merge(settings::router(&state))
-        .merge(llm_router::model_registry::router(&state))
+        .merge(settings::router())
+        .merge(llm_router::model_registry::router())
         .merge(llm_router::providers::router())
         .merge(llm_router::custom_providers::router())
         .merge(capabilities::router())
@@ -482,7 +467,6 @@ where
         .merge(auth::login::protected_router(change_password_limiter))
         .merge(transcribe::router())
         .merge(mcp::router())
-        .merge(cp_mcp::router())
         .merge(mcp_upload_routes)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -606,7 +590,6 @@ where
         turn_recorder: std::sync::Arc::new(chat::discovered_turns::DiscoveredAgentSessions::new(
             state.db.clone(),
         )),
-        content_guardrail: state.content_guardrail.clone(),
         ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
             .with_config_cache(state.llm_config_cache.clone())
             .with_attachment_store(state.attachment_store.clone())
@@ -746,7 +729,7 @@ where
                     .and_then(telemetry::remote_context_from_traceparent)
                 {
                     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-                    let _ = span.set_parent(cx);
+                    span.set_parent(cx);
                 }
                 span
             },
@@ -940,36 +923,6 @@ async fn ready(
     }
 }
 
-/// `GET /api/me`: the caller's claims plus their workspace `role`, with `is_superuser` read
-/// from the database so a demotion shows at once. A failed lookup answers the claims alone.
-#[derive(Serialize)]
-struct MeResponse {
-    #[serde(flatten)]
-    claims: Claims,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    role: Option<String>,
-}
-
-async fn me(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    mut claims: Claims,
-) -> Json<MeResponse> {
-    let mut role = None;
-    if let Ok(user_id) = claims.user_uuid() {
-        let row: Result<Option<(String, bool)>, _> = sqlx::query_as(
-            "SELECT role::text, is_superuser FROM users WHERE id = $1 AND deleted_at IS NULL",
-        )
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await;
-        match row {
-            Ok(Some((r, is_superuser))) => {
-                role = Some(r);
-                claims.is_superuser = is_superuser;
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!(%e, "me: role lookup failed"),
-        }
-    }
-    Json(MeResponse { claims, role })
+async fn me(claims: Claims) -> Json<Claims> {
+    Json(claims)
 }

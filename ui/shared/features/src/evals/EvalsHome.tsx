@@ -5,6 +5,7 @@
  */
 import { Link } from '@tanstack/react-router'
 import { FlaskConical, Plus, Settings2 } from 'lucide-react'
+import { useState } from 'react'
 import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { EmptyState } from '@nasiko/ui/composites/state-card'
@@ -17,16 +18,9 @@ import { copy } from './copy'
 import { EvalCard } from './EvalCard'
 import { minutes, shortDate, usdWhole } from './logic'
 import { Chip, EvalsError, Page } from './parts'
-import type { EvalsHomeSearch } from './search'
 import type { EvalSummary, EvalsContext, Schedule, TeamEval } from './types'
 
-/** The page's URL state (`search.ts`), handed down to All evals. */
-type SearchProps = {
-  search: EvalsHomeSearch
-  setSearch: (patch: Partial<EvalsHomeSearch>) => void
-}
-
-export function EvalsHome(url: SearchProps) {
+export function EvalsHome() {
   const ctx = useEvalsContext()
   const list = useEvalList()
   if (ctx.isPending || list.isPending)
@@ -47,10 +41,10 @@ export function EvalsHome(url: SearchProps) {
         />
       </Page>
     )
-  return <Home ctx={ctx.data} evals={list.data} url={url} />
+  return <Home ctx={ctx.data} evals={list.data} />
 }
 
-function Home({ ctx, evals, url }: { ctx: EvalsContext; evals: EvalSummary[]; url: SearchProps }) {
+function Home({ ctx, evals }: { ctx: EvalsContext; evals: EvalSummary[] }) {
   const role = ctx.role
   // The team's evals count too: an admin with none of their own but the team's below sees no empty state.
   const team = useTeamEvals(!!ctx.can_view_team)
@@ -108,7 +102,7 @@ function Home({ ctx, evals, url }: { ctx: EvalsContext; evals: EvalSummary[]; ur
       ) : null}
 
       {done.length ? (
-        <AllEvals evals={done} ctx={ctx} {...url} />
+        <AllEvals evals={done} ctx={ctx} />
       ) : !building.length && !team.data?.length ? (
         <EmptyState
           icon={FlaskConical}
@@ -239,28 +233,16 @@ function BuildingCard({ ev }: { ev: EvalSummary }) {
 
 const ALL = '*'
 
-function AllEvals({
-  evals,
-  ctx,
-  search,
-  setSearch,
-}: { evals: EvalSummary[]; ctx: EvalsContext } & SearchProps) {
+function AllEvals({ evals, ctx }: { evals: EvalSummary[]; ctx: EvalsContext }) {
+  const [sort, setSort] = useState<'new' | 'old'>('new')
+  const [repo, setRepo] = useState(ALL)
+  const [model, setModel] = useState(ALL)
+  const [team, setTeam] = useState(ALL)
   const repos = [...new Set(evals.map((e) => e.repo))]
   const models = [
     ...new Set(evals.flatMap((e) => e.models.filter((m) => !m.baseline).map((m) => m.name))),
   ]
   const teams = [...new Set(evals.map((e) => e.team).filter((t): t is string => !!t))]
-  // From the URL; a value none of these evals has (a stale link) shows all rather than an empty list.
-  const sort = search.sort ?? 'new'
-  const pick = (v: string | undefined, known: string[]) => (v && known.includes(v) ? v : ALL)
-  const repo = pick(search.repo, repos)
-  const model = pick(search.model, models)
-  const team = ctx.role === 'admin' ? pick(search.team, teams) : ALL
-  const param = (v: string) => (v === ALL ? undefined : v)
-  const setSort = (v: 'new' | 'old') => setSearch({ sort: v === 'new' ? undefined : v })
-  const setRepo = (v: string) => setSearch({ repo: param(v) })
-  const setModel = (v: string) => setSearch({ model: param(v) })
-  const setTeam = (v: string) => setSearch({ team: param(v) })
   const shown = evals
     .filter(
       (e) =>

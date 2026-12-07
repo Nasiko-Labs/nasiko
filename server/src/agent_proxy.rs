@@ -10,9 +10,7 @@ use nasiko_flow::{FlowContext, TRACEPARENT_HEADER};
 use nasiko_orchestrator::{ContextTiers, context_selection};
 use uuid::Uuid;
 
-use crate::agent_resolver::{
-    Caller, ResolvedTarget, ensure_routable, load_agent, resolve_through_restart,
-};
+use crate::agent_resolver::{Caller, ResolvedTarget, ensure_routable, load_agent, resolve_loaded};
 use crate::agent_wake::AgentWake;
 use crate::auth::Claims;
 use crate::sessions::admission::refuse_turn;
@@ -129,7 +127,7 @@ pub async fn agent_proxy(
         .and_then(crate::telemetry::remote_context_from_traceparent)
     {
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        let _ = proxy_span.set_parent(cx);
+        proxy_span.set_parent(cx);
     }
     let flow_ctx = crate::telemetry::flow_context_from_span(&proxy_span)
         .or_else(|| {
@@ -271,7 +269,7 @@ pub async fn agent_proxy(
         let caller = Caller {
             flow_id: Some(flow_ctx.flow_id.clone()),
         };
-        let resolved = match resolve_through_restart(&state, &agent, &caller).await {
+        let resolved = match resolve_loaded(&state, &agent, &caller).await {
             Ok(resolved) => resolved,
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "agent proxy: target resolution failed");

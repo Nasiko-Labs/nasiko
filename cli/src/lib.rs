@@ -8,7 +8,6 @@ pub mod skill;
 pub mod tool_calls;
 pub mod util;
 pub mod version_prompt;
-pub mod xray_doctor;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -51,17 +50,12 @@ pub enum AgentDevCommands {
         #[arg(long, default_value = "8000")]
         port: u16,
     },
-    /// Check an agent folder with Agent X-ray, the same rules the server runs
-    #[command(
-        after_help = "Prints the report the server would show, and fails when the agent cannot run on Nasiko. Never changes a file: `nasiko upload` offers Doctor's fixes."
-    )]
+    /// Validate agent directory structure
+    #[command(after_help = "Checks: AgentCard.json, Dockerfile, src/")]
     Validate {
         /// Agent directory
         #[arg(default_value = ".")]
         directory: String,
-        /// The port the agent will be deployed on
-        #[arg(long, default_value = "8000")]
-        port: u16,
     },
     /// Generate or update AgentCard.json
     #[command(after_help = "Writes: AgentCard.json")]
@@ -144,10 +138,6 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
-        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
-        /// terminal, and without this flag, X-ray only reports them and no file changes
-        #[arg(long)]
-        fix: bool,
         /// Show what would be deployed (version, image, env keys) without building, pushing,
         /// or deploying anything
         #[arg(long)]
@@ -230,10 +220,6 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
-        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
-        /// terminal, and without this flag, X-ray only reports them and no file changes
-        #[arg(long)]
-        fix: bool,
     },
     /// Deploy an agent from an OCI/artifact-registry reference
     ///
@@ -1337,22 +1323,6 @@ pub enum EvalLocalCommands {
         #[arg(long)]
         redo: bool,
     },
-    /// Turn a repo's commits that change code with its tests into candidate tasks, with no
-    /// sessions: each commit's message is the request
-    HarvestCommits {
-        /// The repository (any folder inside it)
-        #[arg(long, default_value = ".")]
-        repo: std::path::PathBuf,
-        /// Only commits made on or after this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<chrono::NaiveDate>,
-        /// Look at no more than this many commits, newest first
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Look again at commits an earlier harvest already looked at
-        #[arg(long)]
-        redo: bool,
-    },
     /// Build and test settings per repository
     Spec {
         #[command(subcommand)]
@@ -1452,21 +1422,8 @@ pub enum RegistrySubCommands {
     Connect { url: String },
     /// Disconnect from the artifact registry
     Disconnect,
-    /// Show connected registry, and who you're signed in as
+    /// Show connected registry
     Status,
-    /// Sign in to the connected registry with a publishing token
-    ///
-    /// Mint a token in the registry's web UI, then paste it when prompted. With
-    /// a token, search and list see your private artifacts too.
-    Login {
-        /// Read the token from stdin instead of prompting (for CI)
-        #[arg(long)]
-        token_stdin: bool,
-    },
-    /// Forget the stored registry token on this machine
-    Logout,
-    /// Show which registry account the CLI is acting as
-    Whoami,
     /// Semantically discover artifacts by natural-language query
     #[command(alias = "discover")]
     Search {
@@ -1521,9 +1478,7 @@ pub fn dispatch_agent_dev(cmd: AgentDevCommands) -> Result<()> {
             },
         ),
         AgentDevCommands::Run { path, port } => commands::dev::run(&path, port),
-        AgentDevCommands::Validate { directory, port } => {
-            commands::validate::validate(&directory, port)
-        }
+        AgentDevCommands::Validate { directory } => commands::validate::validate(&directory),
         AgentDevCommands::Card { description, dir } => {
             commands::card::card(&dir, description.as_deref())
         }
@@ -1559,7 +1514,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl: _,
             no_hitl,
-            fix,
             dry_run,
         } => commands::deploy::deploy_with_version_flags(
             &image,
@@ -1576,7 +1530,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             // HITL is on by default for coding agents; --no-hitl opts out.
             coding_agent && !no_hitl,
-            fix,
             dry_run,
         ),
         AgentOpsCommands::Push {
@@ -1610,7 +1563,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl,
             no_hitl,
-            fix,
         } => commands::upload::upload(
             &source,
             name.as_deref(),
@@ -1631,7 +1583,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             } else {
                 None
             },
-            fix,
         ),
         AgentOpsCommands::Import { reference } => commands::import::from_registry(&reference),
         AgentOpsCommands::Ps { json, watch } => commands::agents::ps(json, watch),
@@ -1724,17 +1675,12 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             // so a lone positional is unconditionally the message — even a
             // single word like "hello" — otherwise it fell through to the
             // dispatch below as a target and silently discarded `--agent`.
-            let (url, mut message) = match (url, message) {
+            let (url, message) = match (url, message) {
                 (Some(u), None) if agent.is_some() || u.contains(char::is_whitespace) => {
                     (None, Some(u))
                 }
                 other => other,
             };
-            // `nasiko chat hello`: one word, nothing else. It is tried as a target first (an agent
-            // name is one word too); if no agent has that name it was a message, so it goes to the
-            // orchestrator instead of failing. Not with the TUI, which takes no message.
-            let lone_word =
-                url.is_some() && message.is_none() && agent.is_none() && !tui && resume.is_none();
             // Prefer `--agent`, else the positional target (URL or agent
             // name/id) if one was given — both round-trip through
             // `resolve_chat_target`/`resolve_agent_id` below, so reusing
@@ -1742,33 +1688,24 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             // ("nasiko chat <label> --session-id ...") land back on the same
             // agent instead of falling through to the orchestrator's
             // `(None, None)` branch (see below) with no target at all.
-            let mut target_label = agent
+            let target_label = agent
                 .as_deref()
                 .or(url.as_deref())
                 .unwrap_or("")
                 .to_string();
-            let orchestrator = || -> Result<(String, Option<String>)> {
-                let base = config::active_url()?;
-                Ok((
-                    format!("{}/api/orchestrator/a2a", base.trim_end_matches('/')),
-                    None,
-                ))
-            };
             // Resolve to (endpoint, workload_kind). `resolve_chat_target_with_kind`
             // accepts a full URL, an agent UUID/name, or "orchestrator"; the kind
             // is `None` for a URL / the orchestrator (neither is one catalog agent).
             let (resolved, kind) = match (url, agent) {
-                (Some(u), _) => match commands::agents::resolve_chat_target_with_kind(&u) {
-                    Err(e) if lone_word && e.is::<commands::agents::AgentNotFound>() => {
-                        eprintln!("No agent named '{u}': sent to the orchestrator as a message.");
-                        message = Some(u);
-                        target_label.clear();
-                        orchestrator()?
-                    }
-                    resolved => resolved?,
-                },
+                (Some(u), _) => commands::agents::resolve_chat_target_with_kind(&u)?,
                 (None, Some(a)) => commands::agents::resolve_chat_target_with_kind(&a)?,
-                (None, None) => orchestrator()?,
+                (None, None) => {
+                    let base = config::active_url()?;
+                    (
+                        format!("{}/api/orchestrator/a2a", base.trim_end_matches('/')),
+                        None,
+                    )
+                }
             };
             // `--coding-agent` guardrail: assert the resolved target really is an
             // ACP coding agent, so a wrong name/id fails loudly instead of silently
@@ -2196,23 +2133,6 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
                 eval::Redo::Skip
             },
         }),
-        EvalLocalCommands::HarvestCommits {
-            repo,
-            since,
-            limit,
-            redo,
-        } => eval::harvest_commits(&eval::CommitHarvestArgs {
-            repo,
-            since: since
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|t| t.and_utc()),
-            limit,
-            redo: if redo {
-                eval::Redo::All
-            } else {
-                eval::Redo::Skip
-            },
-        }),
         EvalLocalCommands::Tasks { status, json } => eval::tasks(status, json),
         EvalLocalCommands::Spec {
             command: EvalSpecCommands::Detect { repo },
@@ -2259,9 +2179,6 @@ pub fn dispatch_registry(cmd: RegistrySubCommands) -> Result<()> {
         RegistrySubCommands::Connect { url } => commands::registry::connect(&url),
         RegistrySubCommands::Disconnect => commands::registry::disconnect(),
         RegistrySubCommands::Status => commands::registry::status(),
-        RegistrySubCommands::Login { token_stdin } => commands::registry::login(token_stdin),
-        RegistrySubCommands::Logout => commands::registry::logout(),
-        RegistrySubCommands::Whoami => commands::registry::whoami(),
         RegistrySubCommands::Search {
             query,
             artifact_type,

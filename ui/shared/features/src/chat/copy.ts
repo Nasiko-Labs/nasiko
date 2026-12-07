@@ -599,8 +599,9 @@ export const copy = {
   turnReattached: (agent: string) =>
     `${agent} was already working on this. Its output shows from here, and its full reply when it finishes.`,
   sessionsAllBusy,
-  phaseStillWorking:
-    'Still working. You can leave this page; the reply keeps coming while this tab is open.',
+  phaseStillWorking: 'Still working',
+  phaseStillWorkingDetail:
+    'You can leave this page; the reply keeps coming while this tab is open.',
   elapsed: (s: number) => `${s}s`,
   notSent: 'Not sent',
   tryAgain: 'Try again',

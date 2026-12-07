@@ -292,7 +292,6 @@ mod tests {
             headers: HashMap::new(),
             transport: "streamable_http".into(),
             trusted: false,
-            private_network: false,
             system: false,
             tool_names: vec![],
             instructions: None,
@@ -331,7 +330,6 @@ mod tests {
             redis,
             http_client: reqwest::Client::new(),
             guarded_http_client: reqwest::Client::new(),
-            egress: Default::default(),
             config: McpConfig {
                 composio_api_key: None,
                 composio_base_url: "http://localhost".to_string(),
