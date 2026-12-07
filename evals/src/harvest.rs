@@ -16,10 +16,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::diff::{self, DiffError, FileDiff, SplitPatch, TestPathRules};
-use crate::instance::{self, NasikoExtras, OriginalRun, TaskInstance, TaskStatus, TestSource};
+use crate::diff::{self, DiffError, FileDiff, SplitPatch};
+use crate::instance::{
+    self, NasikoExtras, OriginalRun, SessionSource, TaskInstance, TaskStatus, TestSource,
+};
 use crate::link::{self, CommitFacts, LinkDecision, LinkScore};
-use crate::session::SessionRecord;
+use crate::session::{SessionRecord, TaskSource, UserMessage};
+use crate::spec::Language;
 use crate::{patch, rust_tests};
 
 /// What happened to one session.
@@ -34,6 +37,15 @@ pub enum Outcome {
     Unreadable,
     /// The linked commits change no test, so nothing could prove the task was done.
     NoTests,
+    /// The linked commits change only tests (and maybe docs): there is no fix for a model to
+    /// make, and no test can go from failing to passing.
+    NoFix,
+    /// A binary file the task needs changes, but the diff does not carry its bytes
+    /// (`Binary files … differ`), so the fix or its hidden tests could not be rebuilt.
+    BinaryWithoutContent,
+    /// A commit harvested on its own that cannot be a task: a merge, a root commit, or one
+    /// changing no file or more than [`link::MAX_FILES`].
+    NotEligible,
 }
 
 impl Outcome {
@@ -46,6 +58,9 @@ impl Outcome {
             Outcome::Ambiguous => "ambiguous",
             Outcome::Unreadable => "unreadable",
             Outcome::NoTests => "no_tests",
+            Outcome::NoFix => "no_fix",
+            Outcome::BinaryWithoutContent => "binary_without_content",
+            Outcome::NotEligible => "not_eligible",
         }
     }
 }
@@ -181,22 +196,82 @@ fn one_task(
     })
 }
 
-/// The linked commits' full diff (`first.parent..last`), split into fix and test files.
-pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
-    Ok(diff::split_tests(
-        diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
-    ))
+/// The linked commits' full diff (`first.parent..last`), split into fix and test files by the
+/// repository's language. A non-code fix file whose bytes the diff lacks (a doc image) is
+/// dropped: no test reads it, and its bytes-less diff could not be applied.
+pub fn split(full_diff: &str, language: Language) -> Result<SplitPatch, DiffError> {
+    let mut split = diff::split_tests(diff::parse_unified(full_diff)?, &language.test_path_rules());
+    split
+        .gold
+        .retain(|f| !(f.lacks_content() && is_non_code(f.path())));
+    Ok(split)
 }
 
-/// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
-pub fn inline_test_paths(split: &SplitPatch) -> Vec<String> {
+/// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs; none for a
+/// language without inline test modules.
+pub fn inline_test_paths(split: &SplitPatch, language: Language) -> Vec<String> {
+    if language != Language::Rust {
+        return Vec::new();
+    }
     split
         .gold
         .iter()
         .filter(|f| f.path().ends_with(".rs") && f.new_path.is_some())
         .map(|f| f.path().to_string())
         .collect()
+}
+
+/// Whether a split commit can be a task, or the reason it cannot: every file must be
+/// rebuildable from the diff, it must change a real test ([`Language::has_tests`]), and it must
+/// change code: a commit of tests (and docs) alone leaves the model nothing to fix.
+pub fn check(split: &SplitPatch, language: Language) -> Result<(), Outcome> {
+    if split
+        .gold
+        .iter()
+        .chain(&split.test)
+        .any(FileDiff::lacks_content)
+    {
+        return Err(Outcome::BinaryWithoutContent);
+    }
+    if !language.has_tests(split) {
+        return Err(Outcome::NoTests);
+    }
+    if !split.gold.iter().any(|f| !is_non_code(f.path())) {
+        return Err(Outcome::NoFix);
+    }
+    Ok(())
+}
+
+/// Folders of documentation and release notes (towncrier's news fragments among them).
+const DOC_DIRS: [&str; 5] = ["docs", "doc", "changelog.d", "newsfragments", ".github"];
+/// Extensions of prose files.
+const DOC_EXTENSIONS: [&str; 3] = ["md", "rst", "adoc"];
+/// File names (without extension, any case) of a project's prose files.
+const DOC_NAMES: [&str; 9] = [
+    "README",
+    "CHANGELOG",
+    "CHANGES",
+    "HISTORY",
+    "NEWS",
+    "AUTHORS",
+    "CONTRIBUTORS",
+    "LICENSE",
+    "COPYING",
+];
+
+/// A change no test can depend on: documentation, release notes, licences, CI settings.
+fn is_non_code(path: &str) -> bool {
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let in_doc_dir = folders.split('/').any(|f| DOC_DIRS.contains(&f));
+    let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+    let prose_extension = DOC_EXTENSIONS
+        .iter()
+        .any(|e| extension.eq_ignore_ascii_case(e));
+    // `NEWS`, `CHANGES.txt`, `README.md`: but `news.py` is code.
+    let text_file = extension.is_empty() || extension.eq_ignore_ascii_case("txt");
+    let prose_name =
+        (text_file || prose_extension) && DOC_NAMES.iter().any(|n| stem.eq_ignore_ascii_case(n));
+    in_doc_dir || prose_extension || prose_name
 }
 
 /// One file at the base commit (`None` = the fix creates it) and at the gold commit.
@@ -361,6 +436,70 @@ pub fn draft_task(repo_full_name: &str, linked: &Linked, split: SplitPatch) -> T
     }
 }
 
+/// A task from one commit with no coding session behind it: its message, trailers dropped, is
+/// the request, which the rewriter (P1) turns into an issue as it does a session's. The task is
+/// marked [`SessionSource::GitHistory`] and has no original run, so a report compares models
+/// with each other rather than with an original session. The commit must have passed
+/// [`check`] already.
+pub fn draft_commit_task(
+    repo_full_name: &str,
+    commit: &CommitFacts,
+    message: &str,
+    split: SplitPatch,
+) -> (TaskInstance, TaskSource) {
+    let session = commit_as_session(commit, message);
+    let linked = Linked {
+        decision: LinkDecision::Single {
+            link: LinkScore {
+                sha: commit.sha.clone(),
+                total: 1.0,
+                file_overlap: 1.0,
+                line_overlap: 1.0,
+                has_ai_trailer: false,
+                same_branch: true,
+            },
+        },
+        candidates: Vec::new(),
+        commits: vec![commit.clone()],
+        slice: session.clone(),
+        link_score: 1.0,
+        one_of_several: true,
+    };
+    let source = TaskSource::new(&session, &session, &[commit]);
+    (draft_task(repo_full_name, &linked, split), source)
+}
+
+/// A commit seen as a session of one typed message (its message), no edits and no usage.
+fn commit_as_session(commit: &CommitFacts, message: &str) -> SessionRecord {
+    SessionRecord {
+        session_id: commit.sha.clone(),
+        source: SessionSource::GitHistory,
+        cwd: String::new(),
+        git_branch: None,
+        git_branches: Vec::new(),
+        started_at: commit.committed_at,
+        ended_at: commit.committed_at,
+        user_messages: vec![UserMessage {
+            at: commit.committed_at,
+            text: without_trailers(message, &commit.trailers),
+        }],
+        edits: Vec::new(),
+        usage: Vec::new(),
+    }
+}
+
+/// A commit message without its trailer block: the last paragraph, when it is not the only one
+/// and all its lines are trailers (`Signed-off-by: …`). Only there can git trailers sit, so a
+/// subject shaped like one (`fileutils: keep …`) is kept.
+fn without_trailers(message: &str, trailers: &[String]) -> String {
+    let message = message.trim();
+    let is_trailer = |line: &str| trailers.iter().any(|t| t.trim() == line.trim());
+    match message.rsplit_once("\n\n") {
+        Some((body, last)) if last.lines().all(is_trailer) => body.trim().to_string(),
+        _ => message.to_string(),
+    }
+}
+
 /// Rust files of a model's patch that [`graded_files`] needs the base text of.
 pub fn graded_paths(files: &[FileDiff]) -> Vec<String> {
     files
@@ -501,7 +640,7 @@ mod tests {
             Some("pub fn b() -> u8 { 1 }\n"),
             "pub fn b() -> u8 { 2 }\n",
         );
-        let task = draft_task("o/r", linked, split(&diff).expect("splits"));
+        let task = draft_task("o/r", linked, split(&diff, Language::Rust).expect("splits"));
         assert_eq!(task.instance_id, "r__abcdef12");
         assert_eq!(task.base_commit, "base");
         assert_eq!(task.problem_statement, "make b return 2");
@@ -572,8 +711,15 @@ mod tests {
     fn inline_tests_move_to_the_test_patch() {
         let base = "pub fn b() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {}\n}\n";
         let gold = "pub fn b() -> u8 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {}\n\n    #[test]\n    fn new() { assert_eq!(super::b(), 2) }\n}\n";
-        let mut parts = split(&patch::diff_texts("src/lib.rs", Some(base), gold)).expect("splits");
-        assert_eq!(inline_test_paths(&parts), vec!["src/lib.rs"]);
+        let mut parts = split(
+            &patch::diff_texts("src/lib.rs", Some(base), gold),
+            Language::Rust,
+        )
+        .expect("splits");
+        assert_eq!(
+            inline_test_paths(&parts, Language::Rust),
+            vec!["src/lib.rs"]
+        );
         let versions = BTreeMap::from([(
             "src/lib.rs".to_string(),
             FileVersions {
@@ -593,7 +739,7 @@ mod tests {
     #[test]
     fn a_commit_changing_only_test_helpers_or_no_tests_has_none() {
         let only = |path: &str, old: &str, new: &str| {
-            split(&patch::diff_texts(path, Some(old), new)).expect("splits")
+            split(&patch::diff_texts(path, Some(old), new), Language::Rust).expect("splits")
         };
         assert!(!has_tests(&only("justfile", "run:\n", "run: build\n")));
         assert!(!has_tests(&only(
@@ -636,5 +782,285 @@ mod tests {
         let files = diff::parse_unified(&patch::diff_texts("src/lib.rs", Some(base), &tests_only))
             .expect("parses");
         assert!(graded_files(files, &texts).expect("grades").is_empty());
+    }
+
+    /// One commit's diff from `(path, old, new)` triples (`old` = `None` for a new file).
+    fn commit_diff(files: &[(&str, Option<&str>, &str)]) -> String {
+        files
+            .iter()
+            .map(|(path, old, new)| patch::diff_texts(path, *old, new))
+            .collect()
+    }
+
+    fn python(files: &[(&str, Option<&str>, &str)]) -> SplitPatch {
+        split(&commit_diff(files), Language::Python).expect("splits")
+    }
+
+    fn paths(files: &[FileDiff]) -> Vec<&str> {
+        files.iter().map(FileDiff::path).collect()
+    }
+
+    #[test]
+    fn a_mixed_python_commit_splits_into_fix_and_hidden_tests() {
+        let parts = python(&[
+            (
+                "src/pkg/core.py",
+                Some("def f():\n    return 1\n"),
+                "def f():\n    return 2\n",
+            ),
+            (
+                "tests/test_core.py",
+                Some("import pkg\n"),
+                "import pkg\n\ndef test_f():\n    assert pkg.f() == 2\n",
+            ),
+            ("tests/data/case.json", None, "{\"want\": 2}\n"),
+            ("tests/conftest.py", Some("\n"), "import pytest\n"),
+            (
+                "CHANGELOG.md",
+                Some("# Changes\n"),
+                "# Changes\n\n- f returns 2\n",
+            ),
+        ]);
+        assert_eq!(paths(&parts.gold), ["src/pkg/core.py", "CHANGELOG.md"]);
+        assert_eq!(
+            paths(&parts.test),
+            [
+                "tests/test_core.py",
+                "tests/data/case.json",
+                "tests/conftest.py"
+            ]
+        );
+        assert!(parts.mixed.is_empty());
+        assert_eq!(check(&parts, Language::Python), Ok(()));
+    }
+
+    #[test]
+    fn a_commit_without_test_changes_is_no_tests() {
+        let code_only = python(&[("src/pkg/core.py", Some("a = 1\n"), "a = 2\n")]);
+        assert_eq!(check(&code_only, Language::Python), Err(Outcome::NoTests));
+        for helper in [
+            "tests/conftest.py",
+            "tests/data/case.json",
+            "tests/helpers.py",
+        ] {
+            let parts = python(&[
+                ("src/pkg/core.py", Some("a = 1\n"), "a = 2\n"),
+                (helper, Some("x\n"), "y\n"),
+            ]);
+            assert_eq!(
+                check(&parts, Language::Python),
+                Err(Outcome::NoTests),
+                "{helper} alone proves nothing"
+            );
+        }
+        let deleted_test = format!(
+            "{}diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n",
+            commit_diff(&[("src/pkg/core.py", Some("a = 1\n"), "a = 2\n")])
+        );
+        let parts = split(&deleted_test, Language::Python).expect("splits");
+        assert_eq!(
+            check(&parts, Language::Python),
+            Err(Outcome::NoTests),
+            "a deleted test cannot fail before the fix"
+        );
+    }
+
+    #[test]
+    fn a_commit_with_only_tests_or_tests_and_docs_has_nothing_to_fix() {
+        let test = (
+            "tests/test_core.py",
+            Some("\n"),
+            "def test_f():\n    assert True\n",
+        );
+        assert_eq!(
+            check(&python(&[test]), Language::Python),
+            Err(Outcome::NoFix)
+        );
+        let with_docs = python(&[
+            test,
+            ("README.md", Some("a\n"), "b\n"),
+            ("CHANGELOG.rst", Some("a\n"), "b\n"),
+            ("docs/conf.py", Some("a = 1\n"), "a = 2\n"),
+            ("changelog.d/123.bugfix", None, "Fixed f.\n"),
+            ("LICENSE", Some("a\n"), "b\n"),
+        ]);
+        assert_eq!(check(&with_docs, Language::Python), Err(Outcome::NoFix));
+        assert_eq!(Outcome::NoFix.label(), "no_fix");
+    }
+
+    #[test]
+    fn a_rust_commit_with_only_tests_has_nothing_to_fix_either() {
+        let parts = split(
+            &commit_diff(&[("tests/it.rs", Some("\n"), "#[test]\nfn t() {}\n")]),
+            Language::Rust,
+        )
+        .expect("splits");
+        assert_eq!(check(&parts, Language::Rust), Err(Outcome::NoFix));
+    }
+
+    #[test]
+    fn binary_files_are_kept_when_their_bytes_travel_and_refused_when_not() {
+        let code = commit_diff(&[
+            ("src/pkg/core.py", Some("a = 1\n"), "a = 2\n"),
+            (
+                "tests/test_core.py",
+                Some("\n"),
+                "def test_a():\n    assert True\n",
+            ),
+        ]);
+        let with_bytes = format!(
+            "{code}diff --git a/tests/data/img.png b/tests/data/img.png\nnew file mode 100644\nindex 0000000..2222222\nGIT binary patch\nliteral 3\nKcmZ?wWMTjS00aO4\n\nliteral 0\nHcmV?d00001\n\n"
+        );
+        let parts = split(&with_bytes, Language::Python).expect("splits");
+        assert!(paths(&parts.test).contains(&"tests/data/img.png"));
+        assert_eq!(check(&parts, Language::Python), Ok(()));
+
+        let no_bytes = |path: &str| {
+            format!(
+                "{code}diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\nBinary files a/{path} and b/{path} differ\n"
+            )
+        };
+        let hidden = split(&no_bytes("tests/data/img.png"), Language::Python).expect("splits");
+        assert_eq!(
+            check(&hidden, Language::Python),
+            Err(Outcome::BinaryWithoutContent),
+            "a hidden test file that cannot be rebuilt would fail every attempt"
+        );
+        let code_bin = split(&no_bytes("src/pkg/model.bin"), Language::Python).expect("splits");
+        assert_eq!(
+            check(&code_bin, Language::Python),
+            Err(Outcome::BinaryWithoutContent)
+        );
+        let doc_image = split(&no_bytes("docs/logo.png"), Language::Python).expect("splits");
+        assert!(
+            !paths(&doc_image.gold).contains(&"docs/logo.png"),
+            "a doc image the tests never read is dropped, not fatal"
+        );
+        assert_eq!(check(&doc_image, Language::Python), Ok(()));
+    }
+
+    #[test]
+    fn docs_and_release_notes_are_not_code_but_similarly_named_modules_are() {
+        for prose in [
+            "README.md",
+            "docs/conf.py",
+            "CHANGES.txt",
+            "NEWS",
+            "changelog.d/1.feature",
+            ".github/workflows/ci.yml",
+            "LICENSE",
+        ] {
+            assert!(is_non_code(prose), "{prose}");
+        }
+        for code in [
+            "src/pkg/news.py",
+            "src/license.rs",
+            "requirements.txt",
+            "setup.py",
+        ] {
+            assert!(!is_non_code(code), "{code}");
+        }
+    }
+
+    fn fix_commit(sha: &str) -> CommitFacts {
+        CommitFacts {
+            sha: sha.into(),
+            parent: "base0000".into(),
+            committed_at: at("2026-01-02T03:04:05Z"),
+            subject: "Fix parsing of empty tables".into(),
+            files: vec!["src/pkg/core.py".into(), "tests/test_core.py".into()],
+            added_lines: vec![],
+            trailers: vec!["Signed-off-by: A Dev <a@example.com>".into()],
+            branches: vec![],
+            is_merge: false,
+        }
+    }
+
+    const FIX_MESSAGE: &str = "Fix parsing of empty tables\n\nAn empty table raised KeyError.\n\nSigned-off-by: A Dev <a@example.com>\n";
+
+    fn fix_and_test() -> SplitPatch {
+        python(&[
+            ("src/pkg/core.py", Some("a = 1\n"), "a = 2\n"),
+            (
+                "tests/test_core.py",
+                Some("\n"),
+                "def test_a():\n    assert True\n",
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_commit_alone_becomes_a_task_whose_request_is_its_message() {
+        let commit = fix_commit("c0ffee1234567890");
+        let (task, source) = draft_commit_task("o/tomlkit", &commit, FIX_MESSAGE, fix_and_test());
+        assert_eq!(
+            task.problem_statement,
+            "Fix parsing of empty tables\n\nAn empty table raised KeyError.",
+            "the trailer is not part of the request"
+        );
+        assert_eq!(task.base_commit, "base0000");
+        assert_eq!(task.x_nasiko.gold_commit, "c0ffee1234567890");
+        assert_eq!(task.x_nasiko.source, SessionSource::GitHistory);
+        assert_eq!(
+            task.x_nasiko.orig.usage,
+            TokenUsage::default(),
+            "no original run"
+        );
+        assert!(task.x_nasiko.orig.model.is_empty());
+        assert!(
+            task.instance_id.starts_with("tomlkit__"),
+            "{}",
+            task.instance_id
+        );
+        assert!(task.test_patch.contains("tests/test_core.py"));
+        assert!(
+            !task.patch.contains("tests/"),
+            "hidden tests stay out of the fix"
+        );
+        assert_eq!(source.source, SessionSource::GitHistory);
+        assert_eq!(source.task_messages.len(), 1);
+        assert!(source.usage_by_model.is_empty());
+        assert_eq!(source.commit_subjects, ["Fix parsing of empty tables"]);
+    }
+
+    /// Real boltons subjects look like trailers (`fileutils: keep …`); only the message's last
+    /// paragraph can hold trailers, so the request must keep them.
+    #[test]
+    fn a_subject_shaped_like_a_trailer_stays_in_the_request() {
+        let mut commit = fix_commit("c0ffee1234567890");
+        commit.trailers = vec![
+            "fileutils: keep the requested number of rotate_file generations (#483)".into(),
+            "Co-authored-by: B <b@example.com>".into(),
+        ];
+        let message = "fileutils: keep the requested number of rotate_file generations (#483)\n\nCo-authored-by: B <b@example.com>\n";
+        let (task, source) = draft_commit_task("o/boltons", &commit, message, fix_and_test());
+        assert_eq!(
+            task.problem_statement,
+            "fileutils: keep the requested number of rotate_file generations (#483)"
+        );
+        assert_eq!(source.task_messages[0].text, task.problem_statement);
+        let subject_only = "fileutils: keep it (#1)\n";
+        let (task, _) = draft_commit_task("o/boltons", &commit, subject_only, fix_and_test());
+        assert_eq!(task.problem_statement, "fileutils: keep it (#1)");
+    }
+
+    #[test]
+    fn every_commit_gets_its_own_task_id() {
+        let id = |sha: &str| {
+            draft_commit_task("o/tomlkit", &fix_commit(sha), FIX_MESSAGE, fix_and_test())
+                .0
+                .instance_id
+        };
+        assert_ne!(id("aaaaaaaa11111111"), id("bbbbbbbb22222222"));
+        assert_eq!(
+            serde_json::to_value(SessionSource::GitHistory).expect("serialises"),
+            "git-history"
+        );
+    }
+
+    #[test]
+    fn python_has_no_inline_tests_to_move() {
+        let parts = python(&[("src/pkg/core.py", Some("a = 1\n"), "a = 2\n")]);
+        assert!(inline_test_paths(&parts, Language::Python).is_empty());
     }
 }

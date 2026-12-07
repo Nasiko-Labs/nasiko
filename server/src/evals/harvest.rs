@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use nasiko_evals::harvest::{self, FileVersions, Linked, Outcome};
+use nasiko_evals::lang::{self, RepoFiles};
 use nasiko_evals::link;
+use nasiko_evals::spec::Language;
 use nasiko_evals::{TaskSource, TaskStatus};
 use serde_json::json;
 
@@ -141,9 +143,13 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
+    let spec = store::spec(db, user, &forge.repo).await?;
+    // Without a spec the task is rejected below as unsupported; split it as before meanwhile.
+    let language = spec.as_ref().map_or(Language::Rust, |s| s.language);
+    let mut split =
+        harvest::split(&forge.diff(&base, &gold).await?, language).context("unreadable diff")?;
     let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
+    for path in harvest::inline_test_paths(&split, language) {
         versions.insert(
             path.clone(),
             FileVersions {
@@ -153,8 +159,8 @@ async fn draft_and_insert(
         );
     }
     harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
-    if !harvest::has_tests(&split) {
-        return Err(skipped(Outcome::NoTests.label()));
+    if let Err(outcome) = harvest::check(&split, language) {
+        return Err(skipped(outcome.label()));
     }
     let mut task = harvest::draft_task(&forge.repo, linked, split);
     if task.patch.len() + task.test_patch.len() > MAX_PATCH_BYTES {
@@ -162,11 +168,11 @@ async fn draft_and_insert(
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
-    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+        task.x_nasiko.reject_reason = Some(
+            "unsupported: only Cargo (Rust) and Python repositories can be built so far".into(),
+        );
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"
@@ -220,15 +226,16 @@ async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Resul
         return Ok(());
     }
     let head = forge.default_branch.as_str();
-    let root = forge.root_files(head).await?;
-    let mut toolchain = None;
-    for name in ["rust-toolchain.toml", "rust-toolchain"] {
-        if root.iter().any(|f| f == name) {
-            toolchain = forge.file_at(head, name).await?;
-            break;
+    let mut files = RepoFiles {
+        paths: forge.root_files(head).await?,
+        ..RepoFiles::default()
+    };
+    for path in lang::files_to_read(&files.paths) {
+        if let Some(text) = forge.file_at(head, &path).await? {
+            files.texts.insert(path, text);
         }
     }
-    if let Some(spec) = nasiko_evals::spec::propose(&forge.repo, &root, toolchain.as_deref()) {
+    if let Some(spec) = lang::detect(&forge.repo, &files) {
         store::save_spec(&state.db, user, &forge.repo, &spec).await?;
     }
     Ok(())

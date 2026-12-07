@@ -34,6 +34,13 @@ const NODE_IMAGE: &str = "node:22-bookworm-slim";
 const CARGO_LEAN_ENV: &str = "ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
                               CARGO_PROFILE_TEST_DEBUG=0\n";
 
+/// Python without bytecode files (they would show up in the model's diff) and with a fixed hash
+/// seed, so a test that depends on set or dict order does not change between gate runs by
+/// chance. The project and its test dependencies are installed by the spec's `setup` while the
+/// image is built, with network; the gate and grading containers have none.
+const PYTHON_ENV: &str = "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 \
+                          PIP_DISABLE_PIP_VERSION_CHECK=1\n";
+
 /// Compile jobs for the warm build: it runs on a shared image builder with little memory, where
 /// a large workspace at full parallelism runs out of it. Test runs keep their own CPUs.
 const WARM_BUILD_JOBS: u32 = 2;
@@ -41,7 +48,10 @@ const WARM_BUILD_JOBS: u32 = 2;
 pub fn env_dockerfile(spec: &EnvSpec) -> String {
     let mut packages = vec!["git", "ca-certificates", "curl", "ripgrep"];
     packages.extend(spec.system_packages.iter().map(String::as_str));
-    let cargo = if is_cargo(spec) { CARGO_LEAN_ENV } else { "" };
+    let cargo = match spec.language {
+        spec::Language::Rust => CARGO_LEAN_ENV,
+        spec::Language::Python => PYTHON_ENV,
+    };
     format!(
         "FROM {toolchain}\n\
          RUN apt-get update \\\n    && apt-get install -y --no-install-recommends {packages} \\\n    && rm -rf /var/lib/apt/lists/*\n\
@@ -81,23 +91,22 @@ pub fn task_dockerfile(
     // a test the task adds is a target the scope names, which the old code alone does not have.
     // The tests are taken out again, so the image is the base commit; what they built stays in
     // `target/`, which git ignores. A failure here is fine (the gate will report it), it only
-    // means the cache is colder.
-    let jobs = if is_cargo(spec) {
-        format!("CARGO_BUILD_JOBS={WARM_BUILD_JOBS} ")
-    } else {
-        String::new()
-    };
-    let _ = writeln!(
-        df,
-        "# The task's tests: {}\n\
-         COPY test.patch /tmp/test.patch\n\
-         RUN applied=; git apply --whitespace=nowarn /tmp/test.patch && applied=1; \\\n    \
-         {jobs}{} || true; \\\n    \
-         if [ -n \"$applied\" ]; then git apply -R --whitespace=nowarn /tmp/test.patch || exit 1; fi; \\\n    \
-         rm /tmp/test.patch",
-        short_hash(test_patch),
-        spec::with_scope(&spec.build_cmd, scope)
-    );
+    // means the cache is colder. Only Cargo has a build worth warming. Python's would only
+    // collect the task's tests, and its scope names the hidden test files, which must not end up
+    // in the recipe of the image the agent runs in.
+    if is_cargo(spec) {
+        let _ = writeln!(
+            df,
+            "# The task's tests: {}\n\
+             COPY test.patch /tmp/test.patch\n\
+             RUN applied=; git apply --whitespace=nowarn /tmp/test.patch && applied=1; \\\n    \
+             CARGO_BUILD_JOBS={WARM_BUILD_JOBS} {} || true; \\\n    \
+             if [ -n \"$applied\" ]; then git apply -R --whitespace=nowarn /tmp/test.patch || exit 1; fi; \\\n    \
+             rm /tmp/test.patch",
+            short_hash(test_patch),
+            spec::with_scope(&spec.build_cmd, scope)
+        );
+    }
     // No `CARGO_NET_OFFLINE` here: the containers that use this image already have no network,
     // and changing that variable after the warm build makes build scripts that watch it (such as
     // `ort-sys`, which downloads ONNX Runtime) run again offline and fail to link.
@@ -192,6 +201,39 @@ mod tests {
         assert!(df.contains("CARGO_BUILD_JOBS=2 cargo test -p nasiko-compress --no-run || true"));
         // Changing it after the warm build would re-run build scripts that watch it, offline.
         assert!(!df.contains("CARGO_NET_OFFLINE"));
+    }
+
+    #[test]
+    fn python_images_start_from_the_projects_python_and_install_at_build_time() {
+        let files = crate::lang::RepoFiles {
+            paths: vec!["pyproject.toml".into()],
+            texts: [(
+                "pyproject.toml".into(),
+                "[project]\nname = \"p\"\nrequires-python = \">=3.8,<3.11\"\n".into(),
+            )]
+            .into(),
+        };
+        let spec = crate::lang::detect("o/p", &files).expect("python");
+        let env = env_dockerfile(&spec);
+        assert!(env.starts_with("FROM python:3.10-trixie\n"), "{env}");
+        assert!(env.contains("PYTHONDONTWRITEBYTECODE=1"));
+        assert!(env.contains("PYTHONHASHSEED=0"));
+        assert!(!env.contains("CARGO"));
+        let task = task_dockerfile(
+            "env:1",
+            &spec,
+            &["tests/test_a.py".into()],
+            "diff --git a/t b/t\n",
+        );
+        assert!(task.contains("RUN uv pip install --system -e \".\""));
+        assert!(
+            !task.contains("pytest -rA"),
+            "tests run in the gate, not the build"
+        );
+        assert!(
+            !task.contains("test.patch") && !task.contains("tests/test_a.py"),
+            "the hidden tests stay out of the image the agent runs in"
+        );
     }
 
     #[test]

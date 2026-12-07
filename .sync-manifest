@@ -571,6 +571,9 @@ evals/src/grade.rs
 evals/src/harvest.rs
 evals/src/images.rs
 evals/src/instance.rs
+evals/src/lang/mod.rs
+evals/src/lang/python.rs
+evals/src/lang/rust.rs
 evals/src/layout.rs
 evals/src/lib.rs
 evals/src/link.rs
@@ -587,6 +590,11 @@ evals/src/session/mod.rs
 evals/src/spec.rs
 evals/src/testlog.rs
 evals/src/work_type.rs
+evals/testdata/pytest/README.md
+evals/testdata/pytest/run1.junit.xml
+evals/testdata/pytest/run1.rA.txt
+evals/testdata/pytest/run2.junit.xml
+evals/testdata/pytest/run2.rA.txt
 event-store/Cargo.toml
 event-store/examples/lake.rs
 event-store/examples/m7_bench.rs
