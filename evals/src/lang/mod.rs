@@ -13,6 +13,7 @@ use crate::spec::{EnvSpec, Language};
 
 pub mod c;
 pub mod go;
+pub mod node;
 pub mod python;
 pub mod rust;
 
@@ -40,9 +41,10 @@ impl RepoFiles {
 
 /// The spec proposed for a repository, or `None` when no supported language owns it. A Cargo
 /// manifest at the root wins, so a Rust repository gets exactly the spec it always has, even
-/// with Go or Python files in it; then a `go.mod` at the root, then a Python project at the root,
-/// then a C build at the root, then a Python project in a subfolder (so a C library with Python
-/// bindings beside it is the C library).
+/// with Go, Python or Node files in it; then a `go.mod` at the root, then a Python project at
+/// the root, then a Node.js (`package.json`) project at the root, then a C build at the root,
+/// then a Python project in a subfolder (so a C library with Python bindings beside it is the C
+/// library).
 pub fn detect(repo: &str, files: &RepoFiles) -> Option<EnvSpec> {
     if rust::is_project(&files.paths) {
         let toolchain = rust::TOOLCHAIN_FILES.iter().find_map(|f| files.text(f));
@@ -55,6 +57,9 @@ pub fn detect(repo: &str, files: &RepoFiles) -> Option<EnvSpec> {
     let python = python::detect(repo, files);
     if python.as_ref().is_some_and(|s| s.project_dir.is_none()) {
         return python;
+    }
+    if node::is_project(&files.paths) {
+        return node::detect(repo, files);
     }
     if c::is_project(&files.paths) {
         return c::propose(repo, &files.paths);
@@ -77,6 +82,12 @@ pub fn files_to_read(paths: &[String]) -> Vec<String> {
     if go::is_project(paths) {
         return present(&go::TOOLCHAIN_FILES);
     }
+    if python::is_root_project(paths) {
+        return python::files_to_read(paths);
+    }
+    if node::is_project(paths) {
+        return node::files_to_read(paths);
+    }
     python::files_to_read(paths)
 }
 
@@ -88,11 +99,15 @@ impl Language {
             Language::Python => &python::TEST_GLOBS,
             Language::Go => &go::TEST_GLOBS,
             Language::C => &c::TEST_GLOBS,
+            Language::Node => &node::TEST_GLOBS,
         }
     }
 
     /// [`Self::test_globs`] as rules.
     pub fn test_path_rules(self) -> TestPathRules {
+        if self == Language::Node {
+            return TestPathRules::node_default();
+        }
         let globs: Vec<String> = self.test_globs().iter().map(|g| g.to_string()).collect();
         TestPathRules::from_globs(&globs)
     }
@@ -105,6 +120,7 @@ impl Language {
             Language::Python => python::has_tests(split),
             Language::Go => go::has_tests(split),
             Language::C => c::has_tests(split),
+            Language::Node => node::has_tests(split),
         }
     }
 }
@@ -113,7 +129,7 @@ impl Language {
 /// rename, deletions included) are dropped, so the hidden test patch applied over them is what
 /// runs; so are, for languages with them, its edits to the files that configure how tests run.
 pub fn graded_changes(files: Vec<FileDiff>, spec: &EnvSpec) -> Vec<FileDiff> {
-    let tests = TestPathRules::from_globs(&spec.test_paths);
+    let tests = TestPathRules::for_spec(spec);
     files
         .into_iter()
         .filter(|f| !tests.touches(f) && !spec.language.configures_tests(f))
@@ -128,7 +144,7 @@ impl Language {
     /// test is left to [`crate::tamper`] too.
     pub fn configures_tests(self, file: &FileDiff) -> bool {
         match self {
-            Language::Rust | Language::Go | Language::C => false,
+            Language::Rust | Language::Go | Language::C | Language::Node => false,
             Language::Python => [&file.old_path, &file.new_path]
                 .into_iter()
                 .flatten()
@@ -139,12 +155,13 @@ impl Language {
 
 /// The test scope shown to the replayed agent, which must never name a hidden test. Rust keeps
 /// the task's own scope (Cargo packages and integration targets, as before), and Go its
-/// packages; C has no scope, its build file runs every test. Python's scope is the hidden test files themselves, so the agent gets the project
-/// folder instead and runs the project's existing tests.
+/// packages; C has no scope, its build file runs every test. Python and Node scopes name the
+/// hidden test files themselves, so the agent gets the project folder (or none) instead and
+/// runs the project's existing tests.
 pub fn agent_scope(spec: &EnvSpec, task: &TaskInstance) -> Vec<String> {
     match spec.language {
         Language::Rust | Language::Go | Language::C => task.x_nasiko.test_scope.clone(),
-        Language::Python => spec.project_dir.iter().cloned().collect(),
+        Language::Python | Language::Node => spec.project_dir.iter().cloned().collect(),
     }
 }
 
@@ -210,7 +227,10 @@ mod tests {
             vec!["services/api/pyproject.toml", "services/api/setup.cfg"]
         );
         assert_eq!(files_to_read(&files(&["go.mod"]).paths), vec!["go.mod"]);
-        assert!(files_to_read(&files(&["package.json"]).paths).is_empty());
+        assert_eq!(
+            files_to_read(&files(&["package.json", ".nvmrc"]).paths),
+            vec!["package.json", ".nvmrc"]
+        );
     }
 
     #[test]
@@ -273,5 +293,29 @@ mod tests {
         ]
         .concat();
         assert_eq!(graded_paths(&raw, &rust), ["src/lib.rs", "pyproject.toml"]);
+    }
+
+    #[test]
+    fn node_spec_round_trips_and_graded_changes_strip_tests_while_keeping_helpers() {
+        let spec = detect("o/node", &files(&["package.json"])).expect("node");
+        let json = serde_json::to_value(&spec).expect("serialises");
+        assert_eq!(json["language"], "node");
+        assert_eq!(json["log_parser"], "node");
+        let back: spec::EnvSpec = serde_json::from_value(json).expect("deserialises");
+        assert_eq!(back, spec);
+
+        let edit = |path: &str| crate::patch::diff_texts(path, Some("a\n"), "b\n");
+        let raw = [
+            edit("src/index.js"),
+            edit("src/__tests__/unit.js"),
+            edit("test/unit.spec.ts"),
+            edit("src/__tests__/helpers.js"),
+            edit("test/helper.js"),
+        ]
+        .concat();
+        assert_eq!(
+            graded_paths(&raw, &spec),
+            vec!["src/index.js", "src/__tests__/helpers.js", "test/helper.js"]
+        );
     }
 }
