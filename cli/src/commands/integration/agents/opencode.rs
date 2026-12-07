@@ -382,6 +382,29 @@ fn normalize_messages(mut values: Vec<Value>) -> Result<Vec<Message>> {
                     parts,
                 });
             }
+            // A finished or failed compaction carries the summary call's usage. It has no
+            // reply text, so it bills the turn it compacted without answering it.
+            "compaction" if value.get("tokens").is_some() => messages.push(Message {
+                info: MessageInfo {
+                    id,
+                    role: "assistant".into(),
+                    parent_id: parent_id.clone(),
+                    provider_id: value
+                        .pointer("/model/providerID")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    model_id: value
+                        .pointer("/model/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    finish: None,
+                    summary: Some(Value::Bool(true)),
+                    error: value.get("error").cloned(),
+                    time: serde_json::from_value(value["time"].clone()).unwrap_or_default(),
+                    tokens: serde_json::from_value(value["tokens"].clone()).unwrap_or_default(),
+                },
+                parts: Vec::new(),
+            }),
             _ => {}
         }
     }
@@ -397,11 +420,11 @@ fn turns_from_messages(messages: &[Message]) -> Vec<Turn> {
             "user" => {
                 let prompt = text_parts(&message.parts, true);
                 if prompt.is_empty() {
-                    if message
-                        .parts
-                        .iter()
-                        .any(|part| part.kind == "text" && part.synthetic)
-                        && let Some(owner) = turns.len().checked_sub(1)
+                    // A synthetic "Continue" or a compaction request carries on the turn
+                    // before it, so the calls it parents are billed there.
+                    if message.parts.iter().any(|part| {
+                        (part.kind == "text" && part.synthetic) || part.kind == "compaction"
+                    }) && let Some(owner) = turns.len().checked_sub(1)
                     {
                         owners.insert(info.id.clone(), owner);
                     }
@@ -419,13 +442,13 @@ fn turns_from_messages(messages: &[Message]) -> Vec<Turn> {
                     tool_calls: Vec::new(),
                 });
             }
-            "assistant"
-                if !info
+            "assistant" => {
+                // A compaction summary is a billed call, but its text is not the reply.
+                let summary = info
                     .summary
                     .as_ref()
                     .and_then(|value| value.as_bool())
-                    .unwrap_or(false) =>
-            {
+                    .unwrap_or(false);
                 let Some(owner) = info
                     .parent_id
                     .as_ref()
@@ -458,7 +481,8 @@ fn turns_from_messages(messages: &[Message]) -> Vec<Turn> {
                         .enumerate()
                         .filter_map(|(index, part)| part.tool_call(info, index)),
                 );
-                if info.error.is_none() && info.finish.as_deref() != Some("tool-calls") {
+                if !summary && info.error.is_none() && info.finish.as_deref() != Some("tool-calls")
+                {
                     let response = text_parts(&message.parts, false);
                     if !response.is_empty() {
                         turn.response = Some(response);
@@ -587,6 +611,42 @@ mod tests {
         assert_eq!(snapshot.turns[0].calls.len(), 2);
         assert_eq!(snapshot.turns[0].calls[1].output_tokens, 6);
         assert_eq!(snapshot.turns[0].response.as_deref(), Some("Finished"));
+    }
+
+    #[test]
+    fn compaction_call_is_billed_to_the_turn_it_compacted() {
+        // OpenCode V1 compaction: a user message holding only a `compaction` part, the
+        // summary call (`summary: true`) as its child, then a synthetic "Continue".
+        let payload = r#"{"session_id":"s","messages":[
+          {"info":{"id":"u1","role":"user","time":{"created":1000}},"parts":[{"type":"text","text":"Task"}]},
+          {"info":{"id":"a1","role":"assistant","parentID":"u1","finish":"tool-calls","time":{"created":1100,"completed":1200},"tokens":{"input":10,"output":1}},"parts":[]},
+          {"info":{"id":"uc","role":"user","time":{"created":1300}},"parts":[{"type":"compaction","auto":true}]},
+          {"info":{"id":"as","role":"assistant","parentID":"uc","summary":true,"mode":"compaction","finish":"stop","time":{"created":1400,"completed":1500},"tokens":{"input":900,"output":80,"cache":{"read":5,"write":0}}},"parts":[{"type":"text","text":"Summary of the work so far"}]},
+          {"info":{"id":"u2","role":"user","time":{"created":1600}},"parts":[{"type":"text","text":"Continue","synthetic":true}]},
+          {"info":{"id":"a2","role":"assistant","parentID":"u2","finish":"stop","time":{"created":1700,"completed":1800},"tokens":{"input":20,"output":2}},"parts":[{"type":"text","text":"Done"}]}
+        ]}"#;
+        let snapshot = snapshot(payload).unwrap();
+        assert_eq!(snapshot.turns.len(), 1);
+        let turn = &snapshot.turns[0];
+        assert_eq!(turn.calls.len(), 3);
+        assert_eq!(turn.calls[1].input_tokens, 900);
+        assert_eq!(turn.calls[1].output_tokens, 80);
+        assert_eq!(turn.response.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn v2_compaction_call_is_billed_to_the_turn_it_compacted() {
+        let payload = r#"{"session_id":"s","messages":[
+          {"id":"msg_u","type":"user","text":"Task","time":{"created":1000}},
+          {"id":"msg_c","type":"compaction","status":"completed","reason":"auto","summary":"Summary of the work so far","model":{"providerID":"openai","id":"gpt-5"},"time":{"created":1200},"cost":0.01,"tokens":{"input":900,"output":80,"reasoning":0,"cache":{"read":5,"write":0}}},
+          {"id":"msg_a","type":"assistant","time":{"created":1300,"completed":1400},"model":{"providerID":"openai","id":"gpt-5"},"finish":"stop","tokens":{"input":20,"output":2},"content":[{"type":"text","text":"Done"}]}
+        ]}"#;
+        let snapshot = snapshot(payload).unwrap();
+        let turn = &snapshot.turns[0];
+        assert_eq!(turn.calls.len(), 2);
+        assert_eq!(turn.calls[0].input_tokens, 900);
+        assert_eq!(turn.calls[0].model, "gpt-5");
+        assert_eq!(turn.response.as_deref(), Some("Done"));
     }
 
     #[test]
