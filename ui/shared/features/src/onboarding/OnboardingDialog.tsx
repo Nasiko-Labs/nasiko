@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { agentKeys } from '@nasiko/features/agents/api'
+import { useCodeHarnesses } from '@nasiko/features/code/nav'
 import { DotBackground } from '@nasiko/ui/composites/dot-background'
 import { GlowingEffect } from '@nasiko/ui/composites/glowing-effect'
 import { NasikoMark } from '@nasiko/ui/composites/NasikoMark'
@@ -56,6 +57,8 @@ export function OnboardingDialog({
   onClose: () => void
 }) {
   const navigate = useNavigate()
+  // While Code lists a harness, the last step leads with running one in Nasiko, and its step list line says so.
+  const runsCode = !!useCodeHarnesses()
   const qc = useQueryClient()
   // Every way out refreshes the agent lists: an import the guide started registers its agent in seconds but finishes
   // in minutes, so without this the homepage still reads an empty fleet and offers to deploy a first agent, and an
@@ -161,7 +164,7 @@ export function OnboardingDialog({
                   <span className="min-w-0">
                     <span className="block text-sm font-medium">{copy.steps[id].title}</span>
                     <span className="block text-xs font-normal text-muted-foreground">
-                      {copy.steps[id].sub}
+                      {id === 'harness' && runsCode ? copy.harness.run.stepSub : copy.steps[id].sub}
                     </span>
                   </span>
                 </Button>
@@ -218,7 +221,12 @@ export function OnboardingDialog({
                 <ModelStep connected={model} onConnected={setModel} />
               </div>
             ) : null}
-            {step === 'harness' ? <HarnessStep onOpen={(to) => leave({ to })} /> : null}
+            {step === 'harness' ? (
+              <HarnessStep
+                onOpen={(to) => leave({ to })}
+                onStart={(harness) => leave({ to: '/code', search: { harness } as never })}
+              />
+            ) : null}
           </div>
 
           <div className="flex items-center gap-2 border-t px-6 py-3">

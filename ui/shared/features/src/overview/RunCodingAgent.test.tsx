@@ -3,6 +3,8 @@
  * harness), how the caller's sessions stand, and nothing at all while the catalog lists none (`?mock=coding-off`).
  */
 import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { http, HttpResponse } from 'msw'
 import { afterEach, expect, it } from 'vitest'
 import { codingSessionsMockState, SEEDED_CODING_SESSION } from '@nasiko/mocks/codingSessions'
 import { configureMocks } from '@nasiko/mocks/handlers'
@@ -68,6 +70,55 @@ it('is absent while coding sessions are off', async () => {
   await new Promise((r) => setTimeout(r, 50))
   expect(screen.queryByTestId('home-run-coding-agent')).toBeNull()
   rec.stop()
+})
+
+it('shows on the first-run Home too, under "Works before your first agent": a session needs no agent', async () => {
+  server.use(http.get('*/api/agents', () => HttpResponse.json([])))
+  renderApp('/')
+  const cells = await screen.findByTestId('overview-actions', {}, { timeout: 8000 })
+  const c = await card()
+  // After the cells, as part of what works before the first agent.
+  expect(cells.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+})
+
+it('is absent from the first-run Home while coding sessions are off', async () => {
+  configureMocks({ seed, now, loggedIn: true, chatVariants: ['coding-off'] })
+  server.use(http.get('*/api/agents', () => HttpResponse.json([])))
+  const rec = recordRequests()
+  renderApp('/')
+  await screen.findByTestId('overview-actions', {}, { timeout: 8000 })
+  await waitFor(() => expect(rec.urls.some((u) => u.pathname === '/api/harnesses')).toBe(true))
+  await new Promise((r) => setTimeout(r, 50))
+  expect(screen.queryByTestId('home-run-coding-agent')).toBeNull()
+  rec.stop()
+})
+
+/** Turns "Did you know?" with Next until a tip linking to `/code` shows, or every tip has. */
+async function findCodingTip(tip: HTMLElement) {
+  const shown = () => tip.querySelector('[aria-hidden="false"]')
+  for (let i = 0; i < copy.tips.items.length; i++) {
+    if (shown()?.querySelector('a[href="/code"]')) return shown()
+    await userEvent.click(within(tip).getByRole('button', { name: copy.tips.next }))
+  }
+  return null
+}
+
+it('says in "Did you know?" what a coding session is, while they can run', async () => {
+  window.history.replaceState(null, '', '/?mock=no-activity')
+  configureMocks({ seed, now, loggedIn: true, variant: 'no-spend' })
+  renderApp('/')
+  const tip = await screen.findByTestId('overview-tip', {}, { timeout: 8000 })
+  await card()
+  const coding = await findCodingTip(tip)
+  expect(coding).toHaveTextContent(copy.tips.items.find((t) => t.to === '/code')!.text)
+})
+
+it('leaves the coding tip out while coding sessions are off', async () => {
+  window.history.replaceState(null, '', '/?mock=no-activity')
+  configureMocks({ seed, now, loggedIn: true, variant: 'no-spend', chatVariants: ['coding-off'] })
+  renderApp('/')
+  const tip = await screen.findByTestId('overview-tip', {}, { timeout: 8000 })
+  expect(tip.querySelector('a[href="/code"]')).toBeNull()
 })
 
 it('says one of each in the singular', () => {

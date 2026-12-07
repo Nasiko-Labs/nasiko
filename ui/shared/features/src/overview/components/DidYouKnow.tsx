@@ -12,6 +12,7 @@ import { Link } from '@tanstack/react-router'
 import {
   ArrowRight,
   ChevronRight,
+  CodeXml,
   Gauge,
   Lightbulb,
   ListTree,
@@ -26,14 +27,16 @@ import { useReducedMotion } from 'motion/react'
 import { useEffect, useState } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
+import { useCodeHarnesses } from '@nasiko/features/code/nav'
 import { copy } from '../copy'
 import { DAY, TIP_ROTATE_MS } from '../tuning'
 import { TOUCH } from './Card'
 
-const tips = copy.tips.items
+const ALL_TIPS = copy.tips.items
 /** Each tip's feature, drawn as the nav draws it. */
-const ICON: Record<(typeof tips)[number]['to'], LucideIcon> = {
+const ICON: Record<(typeof ALL_TIPS)[number]['to'], LucideIcon> = {
   '/chat': RouteIcon,
+  '/code': CodeXml,
   '/workflows': Workflow,
   '/sessions': ListTree,
   '/flows': Network,
@@ -43,13 +46,17 @@ const ICON: Record<(typeof tips)[number]['to'], LucideIcon> = {
 }
 
 export function DidYouKnow({ now, className }: { now: number; className?: string }) {
-  // A different first tip each day, the same one all day.
-  const [index, setIndex] = useState(() => Math.floor(now / DAY) % tips.length)
+  // Coding sessions' tip only while they can run (as the sidebar's item and Home's card).
+  const code = !!useCodeHarnesses()
+  const tips = code ? ALL_TIPS : ALL_TIPS.filter((t) => t.to !== '/code')
+  // A different first tip each day, the same one all day. Read modulo the list: it grows when the catalog arrives.
+  const [turn, setTurn] = useState(() => Math.floor(now / DAY))
+  const index = turn % tips.length
   const [paused, setPaused] = useState(false)
   const reduced = useReducedMotion()
   useEffect(() => {
     if (paused || reduced) return
-    const t = setInterval(() => setIndex((i) => (i + 1) % tips.length), TIP_ROTATE_MS)
+    const t = setInterval(() => setTurn((i) => i + 1), TIP_ROTATE_MS)
     return () => clearInterval(t)
   }, [paused, reduced])
   return (
@@ -90,7 +97,7 @@ export function DidYouKnow({ now, className }: { now: number; className?: string
             size="icon-sm"
             className={TOUCH}
             aria-label={copy.tips.next}
-            onClick={() => setIndex((i) => (i + 1) % tips.length)}
+            onClick={() => setTurn((i) => i + 1)}
           >
             <ChevronRight aria-hidden />
           </Button>

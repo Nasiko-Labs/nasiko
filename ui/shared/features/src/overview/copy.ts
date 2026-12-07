@@ -200,6 +200,11 @@ export const copy = {
         to: '/chat',
       },
       {
+        text: 'A coding session runs a coding agent in a sandbox of its own: describe a task, paste a repository link, and it works on your code.',
+        link: 'Start a coding session',
+        to: '/code',
+      },
+      {
         text: 'Workflows chain agents into one repeatable run, and pause for your approval when a step needs it.',
         link: 'Open Workflows',
         to: '/workflows',

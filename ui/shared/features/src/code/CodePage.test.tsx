@@ -128,10 +128,8 @@ describe('the launcher', () => {
     )
     await userEvent.keyboard('{Escape}')
     expect(message()).toHaveAttribute('placeholder', copy.start.messagePlaceholder('Claude Code'))
-    // Files can't reach a coding agent yet: the paperclip says so instead of taking them.
-    expect(screen.getByTestId('attach-unavailable')).toHaveAccessibleName(
-      `${chatCopy.attach}: ${copy.start.attachUnavailable}`,
-    )
+    // A coding turn is text only (the ACP prompt carries one text block): no paperclip at all.
+    expect(screen.queryByRole('button', { name: new RegExp(chatCopy.attach) })).toBeNull()
     // No sessions yet: nothing but the launcher.
     expect(screen.queryByRole('heading', { name: copy.list.title })).toBeNull()
   })

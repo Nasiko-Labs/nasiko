@@ -38,7 +38,15 @@ function as(variant: MockVariant | null = null) {
   configureMocks({ seed, now, loggedIn: true, harnessSeed, persona: 'admin', variant })
 }
 afterEach(() =>
-  configureMocks({ seed, now, loggedIn: true, harnessSeed, persona: null, variant: null }),
+  configureMocks({
+    seed,
+    now,
+    loggedIn: true,
+    harnessSeed,
+    persona: null,
+    variant: null,
+    chatVariants: [],
+  }),
 )
 
 const card = () => screen.findByTestId('agents-onboarding')
@@ -135,12 +143,39 @@ describe('Token optimization for your coding agents', () => {
 })
 
 describe('browser: the command, no consent', () => {
-  it("a viewer with no harnesses gets the setup guide's install and connect steps, and nothing asks", async () => {
+  it('a viewer with no harnesses is offered a coding session in Nasiko first, the commands folded under it', async () => {
     as('agents-none')
     renderApp('/harnesses')
     const c = await card()
     expect(
-      within(c).getByRole('heading', { name: 'Bring in your coding harnesses' }),
+      await within(c).findByRole('heading', { name: 'Run coding agents in Nasiko' }),
+    ).toBeInTheDocument()
+    // This page reports local harnesses only: it says where these sessions are.
+    expect(c).toHaveTextContent('Sessions you start here are listed under Coding sessions.')
+    expect(
+      within(c)
+        .getAllByTestId('run-in-nasiko')
+        .map((l) => l.getAttribute('href')),
+    ).toEqual(['/code?harness=claude-code', '/code?harness=codex', '/code?harness=opencode'])
+    expect(within(c).queryByText(/^nasiko connect /)).toBeNull()
+    await userEvent.click(within(c).getByRole('button', { name: /Prefer your own machine/ }))
+    expect(within(c).getByText(/^nasiko connect /)).toBeInTheDocument()
+  })
+
+  it("while coding sessions are off, a viewer with no harnesses gets the setup guide's install and connect steps, and nothing asks", async () => {
+    configureMocks({
+      seed,
+      now,
+      loggedIn: true,
+      harnessSeed,
+      persona: 'admin',
+      variant: 'agents-none',
+      chatVariants: ['coding-off'],
+    })
+    renderApp('/harnesses')
+    const c = await card()
+    expect(
+      await within(c).findByRole('heading', { name: 'Bring in your coding harnesses' }),
     ).toBeInTheDocument()
     expect(
       within(c).getByText('curl -fsSL https://registry.nasiko.com/r/nasiko/install | bash'),

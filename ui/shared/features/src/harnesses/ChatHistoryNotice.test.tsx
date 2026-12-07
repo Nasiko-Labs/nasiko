@@ -3,6 +3,7 @@
  * steps: from the server's own policy (`GET /api/me/coding-agents/privacy`), never a guess.
  */
 import { screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it } from 'vitest'
 import { codingAgentsMockState, configureMocks, type MockVariant } from '@nasiko/mocks/handlers'
 import { generateHarnessSeed } from '@nasiko/mocks/seed-harness'
@@ -22,13 +23,18 @@ afterEach(() =>
 )
 
 const card = () => screen.findByTestId('agents-onboarding')
+/** While coding sessions run (the mocks' default) the commands and the notice are folded: open them. */
+async function openLocal(c: HTMLElement) {
+  await userEvent.click(within(c).getByRole('button', { name: /Prefer your own machine/ }))
+  return c
+}
 
 describe('What connecting a coding agent sends', () => {
   it('on a hosted server: only usage is synced, never chat history', async () => {
     as('agents-none')
     codingAgentsMockState().chatHistory = false
     renderApp('/harnesses')
-    const notice = await within(await card()).findByTestId('chat-history-notice')
+    const notice = await within(await openLocal(await card())).findByTestId('chat-history-notice')
     expect(notice).toHaveTextContent(copy.chatHistory.hostedTitle)
     expect(notice).toHaveTextContent('never their chat history')
     expect(notice).not.toHaveTextContent(copy.chatHistory.localTitle)
@@ -37,7 +43,7 @@ describe('What connecting a coding agent sends', () => {
   it('on a Nasiko on this computer: chat history can sync, and the CLI asks first', async () => {
     as('agents-none')
     renderApp('/harnesses')
-    const notice = await within(await card()).findByTestId('chat-history-notice')
+    const notice = await within(await openLocal(await card())).findByTestId('chat-history-notice')
     expect(notice).toHaveTextContent(copy.chatHistory.localTitle)
     expect(notice).toHaveTextContent('asks whether to sync')
   })

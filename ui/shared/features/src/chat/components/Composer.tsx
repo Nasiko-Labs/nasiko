@@ -72,7 +72,6 @@ export function Composer({
   inline = false,
   targetSlot,
   attachments,
-  attachUnavailable,
   textareaClassName,
   value,
   onChange,
@@ -96,11 +95,6 @@ export function Composer({
   targetSlot?: ReactNode
   /** Attachments; omitted where they don't apply, and the paperclip isn't shown (§7.7). */
   attachments?: ComposerAttachments
-  /**
-   * Where files can't be sent at all (a coding session's turn is text only): the paperclip stays, held, and its name and
-   * tooltip say why. Ignored when `attachments` is given.
-   */
-  attachUnavailable?: string
   /** The box's own size (Code's launcher is taller). */
   textareaClassName?: string
   value: string
@@ -320,20 +314,6 @@ export function Composer({
                   <Paperclip aria-hidden />
                 </Button>
               </>
-            ) : attachUnavailable ? (
-              <Button
-                type="button"
-                size="icon-sm"
-                variant="ghost"
-                // Focusable, so its reason can be read: held, never disabled.
-                aria-disabled
-                aria-label={`${copy.attach}: ${attachUnavailable}`}
-                title={attachUnavailable}
-                className="shrink-0 cursor-not-allowed opacity-50 pointer-coarse:size-11"
-                data-testid="attach-unavailable"
-              >
-                <Paperclip aria-hidden />
-              </Button>
             ) : null}
             {targetSlot}
             <span

@@ -188,9 +188,30 @@ export const copy = {
     // `nasiko connect` signs in and asks about the coding agents itself (user request 2026-11-15): no sign-in step.
     after:
       'Connecting signs you in, then asks which coding agents to connect; one connected to another server is offered to move here. Your next session in any of them shows up in Coding harnesses, next to your agents.',
-    /** Into Code, while it lists a harness: a coding agent run here, in a sandbox of its own. */
-    runHere: 'Or let Open Runtime run one for you, in a sandbox of its own.',
-    runOnOpenRuntime: 'Run one on Open Runtime',
+    /**
+     * While Code lists a harness (user 2026-12-07): running one in Nasiko leads, since it needs nothing installed and no
+     * trip between the CLI and this app; reporting local sessions folds under it (HarnessSetup.tsx).
+     */
+    run: {
+      title: 'Run coding agents in Nasiko',
+      intro:
+        'A coding agent works on your task in a sandbox of its own. Nothing to install: describe the task in the browser and watch it work.',
+      repo: 'To work on your own code, paste its repository link in the task.',
+      /** On Coding harnesses: this page reports local harnesses only, so say where these sessions are. */
+      where: 'Sessions you start here are listed under Coding sessions.',
+      /** Under each harness's name: its launcher. */
+      start: 'Start a session',
+      /** The guide's step list, under "Coding harnesses". */
+      stepSub: 'Run one here, or bring your own',
+    },
+    local: {
+      title: 'Prefer your own machine? Report your local sessions',
+      line: 'Install the CLI and connect it: Claude Code, Codex and Cursor sessions on your laptop show up in Coding harnesses.',
+      /** On Coding harnesses itself. */
+      lineHere:
+        'Install the CLI and connect it: Claude Code, Codex and Cursor sessions on your laptop show up on this page.',
+    },
+    startCodingSession: 'Start a coding session',
     // Ways on from the guide's end (user request 2026-11-05): more than the harnesses.
     next: 'Or jump straight in',
     choices: {

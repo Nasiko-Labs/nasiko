@@ -20,8 +20,6 @@ export const copy = {
       'An administrator needs to switch them on. Your past sessions are still listed below.',
     /** The repository a pasted link names (`repoInTask`), shown as a chip in the box: "Repository: acme/web". */
     repoFound: 'Repository:',
-    /** The paperclip, held: a coding session's turn is text only (the ACP prompt carries one text block). */
-    attachUnavailable: "Coding sessions can't take files yet",
     /** The query box's accessible name and placeholder. */
     message: (harness: string) => `Task for ${harness}`,
     messagePlaceholder: (harness: string) => `What should ${harness} do?`,

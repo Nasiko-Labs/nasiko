@@ -203,6 +203,8 @@ export function SetUpNow({ harnesses, days }: { harnesses: HarnessSummary; days:
       </h2>
       {/* Hairlines are the 1 px gap over the border colour: they follow the columns at every width. */}
       <Card className="grid gap-px overflow-hidden bg-border p-0 @[560px]/overview:grid-cols-2 @[1100px]/overview:grid-cols-4">
+        {/* The model key first: the setup guide's first step, and what agents need to call a model (user 2026-12-07). */}
+        <ModelCell />
         <Cell
           Icon={RouteIcon}
           link={
@@ -213,7 +215,6 @@ export function SetUpNow({ harnesses, days }: { harnesses: HarnessSummary; days:
         >
           <Status tone={null}>{copy.setUpNow.orchestrator}</Status>
         </Cell>
-        <ModelCell />
         <ToolsCell />
         <HarnessCell data={harnesses} days={days} />
       </Card>

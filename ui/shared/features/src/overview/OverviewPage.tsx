@@ -517,13 +517,21 @@ function Overview({
           <RevealItem>
             <FirstRunHero />
           </RevealItem>
-          {FirstRunStrip ? (
-            <RevealItem>
-              <FirstRunStrip />
-            </RevealItem>
-          ) : null}
           <RevealItem className="mt-3">
             <SetUpNow harnesses={harnesses} days={days} />
+          </RevealItem>
+          {/* Two more things that work before the first agent, side by side under its cells (user 2026-12-07): a coding
+              session first, then the spending limit. Either takes the whole row when the other steps out (OSS has no
+              budgets; coding sessions may be off). */}
+          <RevealItem className="flex flex-col gap-3 @[1100px]/overview:flex-row">
+            <div className="grid min-w-0 flex-1 empty:hidden">
+              <RunCodingAgent />
+            </div>
+            {FirstRunStrip ? (
+              <div className="grid min-w-0 flex-1 empty:hidden">
+                <FirstRunStrip />
+              </div>
+            ) : null}
           </RevealItem>
           <RevealItem className="mt-5">
             <FirstRunPreview />

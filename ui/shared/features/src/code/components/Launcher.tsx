@@ -265,7 +265,6 @@ export function Launcher({
         placeholder={copy.start.messagePlaceholder(name)}
         value={message}
         textareaClassName="min-h-20 max-h-72"
-        attachUnavailable={copy.start.attachUnavailable}
         onChange={(v) => {
           setMessage(v)
           if (messageProblem) setMessageProblem(null)

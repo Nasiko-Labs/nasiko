@@ -139,22 +139,26 @@ function StatusLine({ notice }: { notice: Notice | null }) {
 
 /**
  * Into Code (`/code`), where a harness runs in a sandbox of its own on this server; only while Code lists a harness
- * (`code/nav.ts`), as its sidebar item.
+ * (`code/nav.ts`), as its sidebar item. Named for what it does, as Code's own heading is ("Start a coding session").
  */
-function RunOnOpenRuntime() {
+function StartCodingSession() {
   if (!useCodeHarnesses()) return null
   return (
     <Link
       to="/code"
-      {...asButton({ variant: 'outline', size: 'sm', className: 'pointer-coarse:min-h-11' })}
+      // The page's main action while Code runs (user 2026-12-07): no install, no trip to the CLI.
+      {...asButton({ size: 'sm', className: 'pointer-coarse:min-h-11' })}
     >
       <CodeXml aria-hidden />
-      {copy.runOnOpenRuntime}
+      {copy.startCodingSession}
     </Link>
   )
 }
 
-/** Title, breadcrumb, window, Compare, the preview badge, Run one on Open Runtime, at most one status line, and the refresh alert. */
+/**
+ * Title, breadcrumb, window, Compare, Start a coding session (last, on the right), at most one status line, and the
+ * refresh alert. The mock's preview badge and persona switcher sit on a line under it.
+ */
 export function HarnessHeader({
   search,
   setSearch,
@@ -213,16 +217,22 @@ export function HarnessHeader({
             >
               Compare
             </Toggle>
-            {preview ? (
-              <Badge variant="outline" className="border-warning/50 text-warning">
-                {copy.previewBadge}
-              </Badge>
-            ) : null}
-            <RunOnOpenRuntime />
-            {extra}
+            <StartCodingSession />
           </>
         }
       />
+      {/* Mock-only controls on a line of their own, so the header keeps production's layout: the actions beside the
+          title, not wrapped under it (user 2026-12-07). */}
+      {preview || extra ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {preview ? (
+            <Badge variant="outline" className="border-warning/50 text-warning">
+              {copy.previewBadge}
+            </Badge>
+          ) : null}
+          {extra}
+        </div>
+      ) : null}
       <StatusLine notice={notice} />
       {refreshFailed ? (
         <Alert variant="destructive">

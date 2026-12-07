@@ -374,7 +374,7 @@ describe('first run (design 7A)', () => {
     await user.click(button)
     // A finished user with configs and agents reopens at the last step, Coding harnesses.
     expect(
-      await screen.findByRole('dialog', { name: 'Bring in your coding harnesses' }),
+      await screen.findByRole('dialog', { name: 'Run coding agents in Nasiko' }),
     ).toBeInTheDocument()
   })
 

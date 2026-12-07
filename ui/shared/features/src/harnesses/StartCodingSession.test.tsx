@@ -1,5 +1,5 @@
 /**
- * Coding harnesses' header button into Code ("Run one on Open Runtime"), shown only while Code lists a harness.
+ * Coding harnesses' header button into Code ("Start a coding session"), shown only while Code lists a harness.
  */
 import { screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it } from 'vitest'
@@ -15,7 +15,7 @@ afterEach(() => server.events.removeAllListeners())
 it('links to Code from the header', async () => {
   renderApp('/harnesses')
   expect(
-    await screen.findByRole('link', { name: copy.runOnOpenRuntime }, { timeout: 8000 }),
+    await screen.findByRole('link', { name: copy.startCodingSession }, { timeout: 8000 }),
   ).toHaveAttribute('href', '/code')
 })
 
@@ -26,6 +26,6 @@ it('is absent while coding sessions are off', async () => {
   await screen.findByRole('heading', { level: 1, name: copy.title })
   await waitFor(() => expect(rec.urls.some((u) => u.pathname === '/api/harnesses')).toBe(true))
   await new Promise((r) => setTimeout(r, 50))
-  expect(screen.queryByRole('link', { name: copy.runOnOpenRuntime })).toBeNull()
+  expect(screen.queryByRole('link', { name: copy.startCodingSession })).toBeNull()
   rec.stop()
 })

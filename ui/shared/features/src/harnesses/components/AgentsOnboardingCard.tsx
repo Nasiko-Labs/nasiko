@@ -10,7 +10,14 @@ import { useAnnounce } from '@nasiko/ui/composites/announce'
 import { CopyButton } from '@nasiko/ui/composites/copy-button'
 import { Button } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
-import { HarnessSetupHeading, HarnessSetupSteps } from '@nasiko/features/onboarding/HarnessSetup'
+import { useCodeHarnesses } from '@nasiko/features/code/nav'
+import {
+  HarnessSetupHeading,
+  HarnessSetupSteps,
+  LocalSetup,
+  RunInNasiko,
+  RunInNasikoHeading,
+} from '@nasiko/features/onboarding/HarnessSetup'
 import { copy as pageCopy } from '../copy'
 import type { AgentsOnboarding, CardView, DesktopControl } from '../onboarding'
 import { rejectedTurns, shownPhase, type SyncRun } from '../runs'
@@ -42,8 +49,27 @@ export function AgentsOnboardingCard({ onboarding }: { onboarding: AgentsOnboard
 function CardBody({ view, onboarding }: { view: CardView; onboarding: AgentsOnboarding }) {
   const { desktop, retry, mode, waiting } = onboarding
   const busy = !!desktop?.busy
+  const harnesses = useCodeHarnesses()
   switch (view.kind) {
     case 'command':
+      // While Code lists a harness, running one in Nasiko leads and the commands fold under it (user 2026-12-07), as
+      // in the setup guide's last step. Its sessions are Code's, not this page's: the card says where they are.
+      if (harnesses)
+        return (
+          <>
+            {/* As the mockup (user 2026-12-07): what it is on the left, a button per harness on the right, and the
+                local route as the card's foot, edge to edge. */}
+            <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
+              <div className="min-w-0 flex-[1_1_26rem]">
+                <RunInNasikoHeading id="agents-onboarding-title" />
+              </div>
+              <RunInNasiko harnesses={harnesses} layout="row" />
+            </div>
+            <LocalSetup variant="band" className="-mx-5 -mb-5 md:-mx-6 md:-mb-6">
+              <ChatHistoryNotice />
+            </LocalSetup>
+          </>
+        )
       return (
         <>
           <HarnessSetupHeading id="agents-onboarding-title" />

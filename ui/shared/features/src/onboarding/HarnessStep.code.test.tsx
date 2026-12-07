@@ -1,14 +1,15 @@
 /**
- * The starting guide's Coding harnesses step links into Code ("Run one on Open Runtime"), leaving the guide as its
- * other ways out do; with no harness listed (`?mock=coding-off`) there is no link.
+ * The starting guide's Coding harnesses step. While coding sessions can run, it leads with running one in Nasiko (a
+ * tile per harness into Code's launcher, leaving the guide as its other ways out do) and folds the CLI commands under
+ * "Prefer your own machine?"; with no harness listed (`?mock=coding-off`) it is the CLI commands alone.
  */
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent, { type UserEvent } from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { configureMocks } from '@nasiko/mocks/handlers'
 import { setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { renderApp } from '@nasiko/testing/renderApp'
-import { recordRequests, server } from '@nasiko/testing/setup'
+import { server } from '@nasiko/testing/setup'
 import { clearSeededDeploys } from './api'
 import { copy } from './copy'
 
@@ -38,35 +39,55 @@ async function advance(user: UserEvent, name: RegExp = /continue/i) {
   await user.click(button)
 }
 
-/** Through the guide to its Coding harnesses step. */
-async function harnessStep(user: UserEvent) {
+/** Through the guide to its Coding harnesses step, whose heading is `title`. */
+async function harnessStep(user: UserEvent, title: string) {
   await screen.findByRole('dialog', { name: /welcome to nasiko/i })
   await advance(user, /get started/i)
   await screen.findByRole('heading', { name: '2. Your model key' })
   await advance(user)
-  await screen.findByRole('heading', { name: copy.harness.title })
+  await screen.findByRole('heading', { name: title }, { timeout: 8000 })
 }
 
-it('links to Code, closing the guide', async () => {
+const commands = () => screen.queryAllByText(/^(curl|nasiko) /)
+
+it('leads with running a coding agent in Nasiko, the CLI commands folded under it', async () => {
+  firstTime()
+  const user = userEvent.setup()
+  renderApp('/')
+  await harnessStep(user, copy.harness.run.title)
+  const tiles = screen.getAllByTestId('run-in-nasiko')
+  expect(tiles.map((t) => t.getAttribute('href'))).toEqual([
+    '/code?harness=claude-code',
+    '/code?harness=codex',
+    '/code?harness=opencode',
+  ])
+  expect(tiles[0]).toHaveTextContent(`Claude Code${copy.harness.run.start}`)
+  expect(screen.getByText(copy.harness.run.stepSub)).toBeInTheDocument()
+  // Folded until asked for.
+  expect(commands()).toEqual([])
+  await user.click(screen.getByRole('button', { name: /Prefer your own machine/ }))
+  expect(commands()).toHaveLength(2)
+})
+
+it('opens Code on the harness picked, closing the guide', async () => {
   firstTime()
   const user = userEvent.setup()
   const { router } = renderApp('/')
-  await harnessStep(user)
-  const link = await screen.findByRole('link', { name: copy.harness.runOnOpenRuntime })
-  expect(link).toHaveAttribute('href', '/code')
-  await user.click(link)
+  await harnessStep(user, copy.harness.run.title)
+  const list = screen.getByRole('list', { name: copy.harness.run.title })
+  await user.click(within(list).getByRole('link', { name: /Codex/ }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/code'))
+  expect(router.state.location.search).toMatchObject({ harness: 'codex' })
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 })
 
-it('has no link while coding sessions are off', async () => {
+it('is the CLI commands alone while coding sessions are off', async () => {
   firstTime('off')
-  const rec = recordRequests()
   const user = userEvent.setup()
   renderApp('/')
-  await harnessStep(user)
-  await waitFor(() => expect(rec.urls.some((u) => u.pathname === '/api/harnesses')).toBe(true))
-  await new Promise((r) => setTimeout(r, 50))
-  expect(screen.queryByRole('link', { name: copy.harness.runOnOpenRuntime })).toBeNull()
-  rec.stop()
+  await harnessStep(user, copy.harness.title)
+  expect(commands()).toHaveLength(2)
+  expect(screen.queryByTestId('run-in-nasiko')).toBeNull()
+  expect(screen.queryByTestId('local-setup')).toBeNull()
+  expect(screen.getByText(copy.steps.harness.sub)).toBeInTheDocument()
 })

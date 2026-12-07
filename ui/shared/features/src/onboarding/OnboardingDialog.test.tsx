@@ -198,7 +198,9 @@ describe('first-run guide', () => {
     await screen.findByRole('heading', { name: '2. Your model key' })
     // The seed user's model config counts as their key, so Continue comes on once it loads.
     await advance(user)
-    await screen.findByRole('heading', { name: 'Bring in your coding harnesses' })
+    // Coding sessions run here (the mocks' default): running one leads, the local commands are folded under it.
+    await screen.findByRole('heading', { name: 'Run coding agents in Nasiko' })
+    await user.click(screen.getByRole('button', { name: /Prefer your own machine/ }))
     // Install, then connect, which signs in itself; nothing else.
     const commands = screen.getAllByText(/^(curl|nasiko) /).map((c) => c.textContent)
     expect(commands).toEqual([
@@ -301,7 +303,7 @@ describe('first-run guide', () => {
     expect(within(given).queryByRole('button')).toBeNull()
     // Continue only moves on.
     await continueAs(user, 'Continue')
-    await screen.findByRole('heading', { name: 'Bring in your coding harnesses' })
+    await screen.findByRole('heading', { name: 'Run coding agents in Nasiko' })
     await rec.flush()
     expect(rec.requests.filter((r) => r.url.pathname === '/api/import/registry')).toEqual([])
   })
@@ -342,7 +344,7 @@ describe('first-run guide', () => {
     expect(within(rows).getByText(/^Deploying · \d+ s · usually 1–5 min$/)).toBeInTheDocument()
     // The next step keeps it in view, beside Back and Finish.
     await continueAs(user, 'Continue')
-    await screen.findByRole('heading', { name: 'Bring in your coding harnesses' })
+    await screen.findByRole('heading', { name: 'Run coding agents in Nasiko' })
     expect(await screen.findByText('Deploying 1 agent…')).toBeInTheDocument()
     answer()
     expect(await screen.findByText('1 agent running')).toBeInTheDocument()
