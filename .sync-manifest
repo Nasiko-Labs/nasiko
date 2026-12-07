@@ -571,6 +571,7 @@ evals/src/grade.rs
 evals/src/harvest.rs
 evals/src/images.rs
 evals/src/instance.rs
+evals/src/lang/go.rs
 evals/src/lang/mod.rs
 evals/src/lang/python.rs
 evals/src/lang/rust.rs
@@ -588,6 +589,7 @@ evals/src/session/claude_code.rs
 evals/src/session/coding_events.rs
 evals/src/session/mod.rs
 evals/src/spec.rs
+evals/src/tamper.rs
 evals/src/testlog.rs
 evals/src/work_type.rs
 evals/testdata/pytest/README.md
