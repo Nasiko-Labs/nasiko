@@ -45,7 +45,7 @@ import type {
   SavingsBasis,
   SavingsData,
 } from '@nasiko/features/tokenops/types'
-import { resolveWindow, type ResolvedWindow } from '@nasiko/features/tokenops/window'
+import { floorToMinute, resolveWindow, type ResolvedWindow } from '@nasiko/features/tokenops/window'
 import { ApiError, apiData, apiFetch, withQuery } from '@nasiko/data-access/client'
 import { isPreview } from '@nasiko/app-core/env'
 import { markersFor, type MarkerSet } from './events'
@@ -350,10 +350,13 @@ export function useHubSessions(
  * Flows started by this agent: the Flows page's list read back to the window start, filtered by `root_agent_id` (a
  * flow's steps carry no agent id, FL-9, so "flows that call this agent" needs FL-12).
  */
-export function useHubFlows(id: string, win: Win) {
+export function useHubFlows(id: string, win: Win, now: Date) {
   const list = useFlowsList({ sinceMs: win.start.getTime() })
   const rows = list.data?.rows ?? []
-  const end = win.end.getTime()
+  // A window that ends now has no upper bound: its end is floored to the minute, and a flow started since belongs in
+  // it (NAS-1976). Only a window that ended before this minute (custom, last month) stops at its end.
+  const end =
+    win.end.getTime() < floorToMinute(now).getTime() ? win.end.getTime() : Number.POSITIVE_INFINITY
   return {
     ...list,
     // The list reads back from the newest flow: a past window drops flows created after its end (review: Codex).

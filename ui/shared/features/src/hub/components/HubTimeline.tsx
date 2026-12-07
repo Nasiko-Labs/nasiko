@@ -133,7 +133,7 @@ function Timeline({
   // Needs you is always the last 7 days: its own clock, moved only on return, never by the timeline's window.
   const needsNow = useFrozenNow(tick)
   const needs = useHubNeeds(agent, me, gate.state.kind, needsNow)
-  const flows = useHubFlows(agent.id, win)
+  const flows = useHubFlows(agent.id, win, now)
   // PR1b: a harness owner's own recorded sessions, each opening its ledger.
   const harnessChats = useHarnessChats(agent.id, agent.isHarness && mine)
   const ok = gate.state.kind === 'ok'

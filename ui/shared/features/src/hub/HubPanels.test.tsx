@@ -5,9 +5,9 @@
  */
 import { cleanup, screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { configureMocks } from '@nasiko/mocks/handlers'
-import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
+import { FIXED, now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { agentNamed } from '@nasiko/testing/agents'
 import { renderApp } from '@nasiko/testing/renderApp'
 import { recordRequests, server } from '@nasiko/testing/setup'
@@ -177,6 +177,29 @@ describe('Recent runs', () => {
     renderApp(url())
     const p = await panel(copy.runs.flows)
     expect(await within(p).findByText(copy.runs.flowsNone)).toBeInTheDocument()
+  })
+})
+
+// NAS-1976: the window's end is floored to the minute; a flow started since must still be listed on an open window.
+describe('flows started this minute', () => {
+  it('are listed on an open window', async () => {
+    vi.setSystemTime(FIXED.getTime() + 30_000)
+    onTestFinished(() => {
+      vi.setSystemTime(FIXED)
+    })
+    const flow = {
+      flow_id: 'f-this-minute',
+      root_agent_id: agent.id,
+      root_agent_name: agent.name,
+      title: 'Started this minute',
+      status: 'running',
+      created_at: new Date(FIXED.getTime() + 10_000).toISOString(),
+      completed_at: null,
+    }
+    server.use(http.get('/api/flows', () => HttpResponse.json({ data: [flow], total: 1 })))
+    renderApp(url('?preset=7d'))
+    const p = await panel(copy.runs.flows)
+    expect(await within(p).findByRole('link', { name: flow.title })).toBeInTheDocument()
   })
 })
 
