@@ -327,6 +327,13 @@ its stored image.
 In the web UI a parked agent's page says what parked means and offers Start and Stop beside Try it,
 and the agent's Settings tab has an Always on switch: on sets the policy to `resident`, off to
 `auto`. Where every idle agent is parked whatever its policy, the switch is shown off and disabled.
+The agent detail's `resident_available` says which: it is asked per agent owner, so an edition that
+keeps some owners' agents awake can offer them the switch where others do not get it.
+
+A start, restart or wake that the runtime declines for a reason the user can act on (a plan limit,
+for example) answers `503` with code `agent_start_declined` and the runtime's message, and no
+`Retry-After`; any other failure to start answers `503 agent_unavailable` with `Retry-After` (a
+wake) or `500` (a start or restart).
 
 `nasiko ps` reads the agent list, so a parked agent appears in it with state `parked`; only
 `GET /api/containers` lists workloads.
