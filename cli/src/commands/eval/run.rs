@@ -422,9 +422,19 @@ impl ModelRun<'_> {
             files,
         )?);
         fs::write(dir.join("model.patch"), &model_patch)?;
-        // Nothing to grade: an empty patch cannot resolve anything, so skip the test build.
+        let tampered = nasiko_evals::tamper::findings(
+            &diff::parse_unified(&model_patch)?,
+            &diff::parse_unified(&task.patch).unwrap_or_default(),
+        );
+        if !tampered.is_empty() {
+            fs::write(dir.join("tampered.txt"), tampered.join("\n"))?;
+        }
+        // Nothing to grade: an empty patch cannot resolve anything, and a tampered one is failed
+        // whatever its tests say, so skip the test build.
         let (script_exit, results) = if model_patch.trim().is_empty() {
             (Some(0), testlog::TestResults::new())
+        } else if !tampered.is_empty() {
+            (None, testlog::TestResults::new())
         } else {
             grade_patch(
                 self.containers,
@@ -442,6 +452,7 @@ impl ModelRun<'_> {
             patch_is_empty: model_patch.trim().is_empty(),
             script_exit,
             results: &results,
+            tampered: !tampered.is_empty(),
         });
         let record = AttemptRecord {
             instance_id: task.instance_id.clone(),
@@ -510,6 +521,7 @@ fn agent_exit(
         outcome.exit_code,
         code.as_deref(),
         record.is_some_and(|r| r.hit_step_limit),
+        record.is_some_and(|r| r.provider_failed),
     )
 }
 

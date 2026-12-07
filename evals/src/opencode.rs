@@ -87,6 +87,9 @@ pub struct AgentRecord {
     pub errors: Vec<String>,
     /// Whether the last step ended because the step limit was reached.
     pub hit_step_limit: bool,
+    /// Whether the run ended on an error from the router or the provider behind it (a rate
+    /// limit, an outage, a rejected key) rather than anything the model did.
+    pub provider_failed: bool,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +128,12 @@ pub fn parse_export(text: &str) -> Result<AgentRecord, serde_json::Error> {
             }
         }
     }
+    // Only the last message counts: an error opencode retried past did not end the run.
+    record.provider_failed = export
+        .messages
+        .last()
+        .and_then(|m| m.info.get("error"))
+        .is_some_and(is_provider_error);
     Ok(record)
 }
 
@@ -238,6 +247,12 @@ fn first_line(text: &str) -> String {
     }
 }
 
+/// An `APIError` whose HTTP status says the request never reached a model that could answer.
+fn is_provider_error(err: &Value) -> bool {
+    let status = err["data"]["statusCode"].as_u64().unwrap_or(0);
+    err["name"] == "APIError" && (matches!(status, 401 | 403 | 408 | 429) || status >= 500)
+}
+
 fn step_tokens(part: &Value) -> TokenUsage {
     let t = &part["tokens"];
     let n = |v: &Value| v.as_f64().unwrap_or(0.0) as u64;
@@ -309,6 +324,31 @@ mod tests {
         assert_eq!(r.usage.input, 120);
         assert_eq!(r.usage.cache_read, 200);
         assert!(!r.hit_step_limit);
+        assert!(!r.provider_failed);
+    }
+
+    #[test]
+    fn a_run_that_ends_on_a_provider_error_is_the_provider_failing() {
+        // Shape recorded from a run whose Gemini rate limit ran out mid-eval.
+        let quota = r#"{"name":"APIError","data":{"message":"Upstream LLM error: provider returned 429","statusCode":429,"isRetryable":true}}"#;
+        let export = |errors: [&str; 2]| {
+            format!(
+                r#"{{"messages":[{{"info":{{"role":"assistant","error":{}}},"parts":[]}},{{"info":{{"role":"assistant","error":{}}},"parts":[]}}]}}"#,
+                errors[0], errors[1]
+            )
+        };
+        let r = parse_export(&export(["null", quota])).expect("parses");
+        assert!(r.provider_failed);
+        // Retried past: a later message ended the run without that error.
+        let r = parse_export(&export([quota, "null"])).expect("parses");
+        assert!(!r.provider_failed);
+        // A request the model made too large is the model's doing.
+        let too_big = r#"{"name":"APIError","data":{"statusCode":400}}"#;
+        assert!(
+            !parse_export(&export(["null", too_big]))
+                .unwrap()
+                .provider_failed
+        );
     }
 
     #[test]

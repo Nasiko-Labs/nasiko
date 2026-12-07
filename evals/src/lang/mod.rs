@@ -11,6 +11,7 @@ use crate::TaskInstance;
 use crate::diff::{FileDiff, SplitPatch, TestPathRules};
 use crate::spec::{EnvSpec, Language};
 
+pub mod go;
 pub mod python;
 pub mod rust;
 
@@ -38,23 +39,34 @@ impl RepoFiles {
 
 /// The spec proposed for a repository, or `None` when no supported language owns it. A Cargo
 /// manifest at the root wins, so a Rust repository gets exactly the spec it always has, even
-/// with Python files in it.
+/// with Go or Python files in it; then a `go.mod` at the root, then Python, which also looks in
+/// subfolders.
 pub fn detect(repo: &str, files: &RepoFiles) -> Option<EnvSpec> {
     if rust::is_project(&files.paths) {
         let toolchain = rust::TOOLCHAIN_FILES.iter().find_map(|f| files.text(f));
         return rust::propose(repo, &files.paths, toolchain);
+    }
+    if go::is_project(&files.paths) {
+        let go_mod = go::TOOLCHAIN_FILES.iter().find_map(|f| files.text(f));
+        return Some(go::propose(repo, go_mod));
     }
     python::detect(repo, files)
 }
 
 /// The files whose text [`detect`] needs, among `paths`.
 pub fn files_to_read(paths: &[String]) -> Vec<String> {
-    if rust::is_project(paths) {
-        return rust::TOOLCHAIN_FILES
+    let present = |names: &[&str]| -> Vec<String> {
+        names
             .iter()
             .filter(|f| paths.iter().any(|p| p == *f))
             .map(|f| f.to_string())
-            .collect();
+            .collect()
+    };
+    if rust::is_project(paths) {
+        return present(&rust::TOOLCHAIN_FILES);
+    }
+    if go::is_project(paths) {
+        return present(&go::TOOLCHAIN_FILES);
     }
     python::files_to_read(paths)
 }
@@ -65,6 +77,7 @@ impl Language {
         match self {
             Language::Rust => &rust::TEST_GLOBS,
             Language::Python => &python::TEST_GLOBS,
+            Language::Go => &go::TEST_GLOBS,
         }
     }
 
@@ -80,6 +93,7 @@ impl Language {
         match self {
             Language::Rust => crate::harvest::has_tests(split),
             Language::Python => python::has_tests(split),
+            Language::Go => go::has_tests(split),
         }
     }
 }
@@ -97,10 +111,11 @@ pub fn graded_changes(files: Vec<FileDiff>, spec: &EnvSpec) -> Vec<FileDiff> {
 
 impl Language {
     /// Whether a change touches, on either side, a file that changes how tests are run or
-    /// judged ([`python::configures_tests`]). Cargo's are the code itself, so none for Rust.
+    /// judged ([`python::configures_tests`]). Cargo's and Go's are the code itself, so none for
+    /// them; a `go.mod` edit that swaps a dependency is caught by [`crate::tamper`] instead.
     pub fn configures_tests(self, file: &FileDiff) -> bool {
         match self {
-            Language::Rust => false,
+            Language::Rust | Language::Go => false,
             Language::Python => [&file.old_path, &file.new_path]
                 .into_iter()
                 .flatten()
@@ -110,12 +125,12 @@ impl Language {
 }
 
 /// The test scope shown to the replayed agent, which must never name a hidden test. Rust keeps
-/// the task's own scope (Cargo packages and integration targets, as before). Python's scope is
-/// the hidden test files themselves, so the agent gets the project folder instead and runs the
-/// project's existing tests.
+/// the task's own scope (Cargo packages and integration targets, as before), and Go its
+/// packages. Python's scope is the hidden test files themselves, so the agent gets the project
+/// folder instead and runs the project's existing tests.
 pub fn agent_scope(spec: &EnvSpec, task: &TaskInstance) -> Vec<String> {
     match spec.language {
-        Language::Rust => task.x_nasiko.test_scope.clone(),
+        Language::Rust | Language::Go => task.x_nasiko.test_scope.clone(),
         Language::Python => spec.project_dir.iter().cloned().collect(),
     }
 }
@@ -181,7 +196,8 @@ mod tests {
             files_to_read(&python.paths),
             vec!["services/api/pyproject.toml", "services/api/setup.cfg"]
         );
-        assert!(files_to_read(&files(&["go.mod"]).paths).is_empty());
+        assert_eq!(files_to_read(&files(&["go.mod"]).paths), vec!["go.mod"]);
+        assert!(files_to_read(&files(&["package.json"]).paths).is_empty());
     }
 
     #[test]

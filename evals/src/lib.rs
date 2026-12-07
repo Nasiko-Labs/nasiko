@@ -25,6 +25,7 @@ pub mod rust_tests;
 pub mod screen;
 pub mod session;
 pub mod spec;
+pub mod tamper;
 pub mod testlog;
 pub mod work_type;
 

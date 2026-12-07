@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::lang::python;
+use nasiko_evals::lang::{go, python};
 use nasiko_evals::spec::{
     self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec, Language,
 };
@@ -131,8 +131,10 @@ async fn test_scope(
     spec: &EnvSpec,
     task: &TaskInstance,
 ) -> Result<Option<Vec<String>>> {
-    if spec.language == Language::Python {
-        return Ok(python::test_scope(&task.test_patch)?);
+    match spec.language {
+        Language::Python => return Ok(python::test_scope(&task.test_patch)?),
+        Language::Go => return Ok(go::test_scope(&task.patch, &task.test_patch)?),
+        Language::Rust => {}
     }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
@@ -159,6 +161,7 @@ fn no_scope_reason(language: Language) -> &'static str {
             "build: no Cargo package owns the task's files, so it has no tests to run"
         }
         Language::Python => "build: the task's tests change no test module, so it has none to run",
+        Language::Go => "build: no Go package owns the task's files, so it has no tests to run",
     }
 }
 
