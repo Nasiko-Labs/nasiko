@@ -63,6 +63,9 @@ pub enum LlmError {
     Status { code: u16, detail: Option<String> },
     /// A transport failure, or a reply that could not be used.
     Other(String),
+    /// The platform refused the call before making it (a limit of the run owner's); the
+    /// reason, worded for them. The run is not retried: the same call would be refused again.
+    Refused(String),
 }
 
 /// What a run says when no OpenAI key exists for it: the same words the planner uses.
@@ -70,8 +73,9 @@ pub const NO_OPENAI_KEY_MESSAGE: &str =
     "No OpenAI API key: add one in the setup guide or Settings → Secrets";
 
 impl LlmError {
-    /// True when the provider refused the call for a reason the user or an admin must fix
-    /// (a missing or refused key, or an error status), rather than a malformed reply.
+    /// True when the call was refused for a reason the user or an admin must fix (a missing or
+    /// refused key, an error status, or a limit the platform holds the run owner to), rather
+    /// than a malformed reply.
     pub fn is_provider_refusal(&self) -> bool {
         !matches!(self, LlmError::Other(_))
     }
@@ -98,7 +102,7 @@ impl std::fmt::Display for LlmError {
                 detail: Some(detail),
             } => write!(f, "OpenAI returned HTTP {code}: {detail}"),
             LlmError::Status { code, detail: None } => write!(f, "OpenAI returned HTTP {code}."),
-            LlmError::Other(message) => f.write_str(message),
+            LlmError::Other(message) | LlmError::Refused(message) => f.write_str(message),
         }
     }
 }
@@ -114,7 +118,18 @@ impl From<LlmError> for String {
 
 impl From<LlmError> for super::types::RunError {
     fn from(error: LlmError) -> Self {
-        Self::Failed(error.to_string())
+        error.run_error(error.to_string())
+    }
+}
+
+impl LlmError {
+    /// The run's error for this failure, reading `message`: one the platform refused ends the
+    /// run, anything else may be retried.
+    pub fn run_error(&self, message: String) -> super::types::RunError {
+        match self {
+            LlmError::Refused(_) => super::types::RunError::Refused(message),
+            _ => super::types::RunError::Failed(message),
+        }
     }
 }
 
@@ -402,10 +417,13 @@ impl LlmClient {
                 body.as_object_mut().unwrap().remove("model");
             }
             let started = std::time::Instant::now();
-            let value: serde_json::Value = backend
-                .chat(&call, body)
-                .await
-                .map_err(|e| LlmError::Other(e.to_string()))?;
+            let value: serde_json::Value = backend.chat(&call, body).await.map_err(|e| {
+                if e.refused {
+                    LlmError::Refused(e.message)
+                } else {
+                    LlmError::Other(e.message)
+                }
+            })?;
             let parsed: CompletionResponse = serde_json::from_value(value)
                 .map_err(|e| LlmError::Other(format!("LLM response parse error: {e}")))?;
             return self
@@ -564,6 +582,74 @@ mod tests {
             down.to_string(),
             "OpenAI returned HTTP 502. Try again shortly."
         );
+    }
+
+    /// Answers every chat call the way `refused` says: the platform's refusal, or a transport
+    /// failure.
+    struct FailingBackend {
+        refused: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm_backend::LlmBackend for FailingBackend {
+        async fn chat(
+            &self,
+            _call: &crate::llm_backend::LlmCallContext,
+            _body: serde_json::Value,
+        ) -> Result<serde_json::Value, crate::llm_backend::LlmError> {
+            Err(if self.refused {
+                crate::llm_backend::LlmError::refused("no more calls today")
+            } else {
+                crate::llm_backend::LlmError::failed(None, "connection reset")
+            })
+        }
+
+        async fn embed(
+            &self,
+            _call: &crate::llm_backend::LlmCallContext,
+            _model: &str,
+            _texts: &[String],
+        ) -> Result<Vec<Vec<f32>>, String> {
+            Ok(Vec::new())
+        }
+
+        fn provider(&self) -> String {
+            "failing".into()
+        }
+    }
+
+    async fn routed_failure(refused: bool) -> LlmError {
+        let client = LlmClient::new(reqwest::Client::new(), String::new(), None, String::new())
+            .with_backend(std::sync::Arc::new(FailingBackend { refused }));
+        client
+            .chat_json_schema(
+                vec![ChatMessage::user("hi")],
+                "answer",
+                serde_json::json!({"type": "object"}),
+            )
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_call_the_platform_refused_ends_the_run_with_its_reason_and_is_not_retried() {
+        let refused = routed_failure(true).await;
+        assert_eq!(refused, LlmError::Refused("no more calls today".into()));
+        assert_eq!(refused.to_string(), "no more calls today");
+        assert!(refused.is_provider_refusal());
+        let run_error = super::super::types::RunError::from(refused);
+        assert_eq!(
+            run_error,
+            super::super::types::RunError::Refused("no more calls today".into())
+        );
+        assert!(!run_error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn any_other_routed_failure_is_still_retried() {
+        let failed = routed_failure(false).await;
+        assert_eq!(failed, LlmError::Other("connection reset".into()));
+        assert!(super::super::types::RunError::from(failed).is_retryable());
     }
 
     #[test]

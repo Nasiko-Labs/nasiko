@@ -7,7 +7,13 @@
 //! [`crate::state::AppState`] at its composition root, before the app is built (the worker takes
 //! it then).
 //!
-//! A call on a user's own key never reaches a backend, so it is never asked about.
+//! A call on a user's own key never reaches a backend, so it is never asked about. A model call a
+//! distribution makes on the platform's key some other way (not through one of these backends) is
+//! not asked either: that distribution asks the gate itself.
+//!
+//! A refused call fails as [`LlmError::refused`]: a run ends at that step without being retried
+//! (`RunError::Refused`), and drafting answers `403` with code `workflow_call_refused`. Either way
+//! the gate's reason is what the user reads.
 
 use std::sync::Arc;
 
@@ -16,7 +22,8 @@ use nasiko_orchestrator::llm_backend::{LlmBackend, LlmCallContext, LlmError, Sha
 
 #[async_trait]
 pub trait WorkflowCallGate: Send + Sync {
-    /// `Some(reason)` refuses the call: the step fails with `reason`, shown as it is. `call` says
+    /// `Some(reason)` refuses the call: the run ends at that step, not retried, its error naming
+    /// the step and `reason`; drafting answers `403` with `reason` as its message. `call` says
     /// whose run it is (`user_id`), which part of the workflow makes it (`component`: `maf`,
     /// `maf:step<i>`, `maf_planner`) and, for a run, its execution (`session_id`).
     async fn refuse(&self, call: &LlmCallContext) -> Option<String>;
@@ -33,14 +40,17 @@ impl WorkflowCallGate for NoWorkflowCallGate {
 }
 
 /// A backend whose chat calls ask `gate` first; everything else goes straight to `inner`.
-pub struct GatedLlmBackend {
+pub(crate) struct GatedLlmBackend {
     inner: SharedLlmBackend,
     gate: Arc<dyn WorkflowCallGate>,
 }
 
 impl GatedLlmBackend {
     /// `inner`, asking `gate` before each chat call.
-    pub fn wrap(inner: SharedLlmBackend, gate: Arc<dyn WorkflowCallGate>) -> SharedLlmBackend {
+    pub(crate) fn wrap(
+        inner: SharedLlmBackend,
+        gate: Arc<dyn WorkflowCallGate>,
+    ) -> SharedLlmBackend {
         Arc::new(Self { inner, gate })
     }
 }
@@ -53,11 +63,8 @@ impl LlmBackend for GatedLlmBackend {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, LlmError> {
         if let Some(reason) = self.gate.refuse(call).await {
-            // Not the provider's answer, so no provider status: nothing retries it.
-            return Err(LlmError {
-                status: None,
-                message: reason,
-            });
+            // Not the provider's answer: marked refused, so the run is not retried.
+            return Err(LlmError::refused(reason));
         }
         self.inner.chat(call, body).await
     }
@@ -155,8 +162,7 @@ mod tests {
             .chat(&call(), serde_json::json!({}))
             .await
             .unwrap_err();
-        assert_eq!(error.message, "no more calls today");
-        assert_eq!(error.status, None);
+        assert_eq!(error, LlmError::refused("no more calls today"));
         assert_eq!(inner.chats.load(Ordering::SeqCst), 0);
     }
 

@@ -36,10 +36,7 @@ pub(crate) fn llm_error(e: GatewayError) -> LlmError {
         GatewayError::Provider { status, .. } => Some(status.as_u16()),
         _ => None,
     };
-    LlmError {
-        status,
-        message: e.to_string(),
-    }
+    LlmError::failed(status, e.to_string())
 }
 
 /// Vectors from an OpenAI-shaped embeddings response, in input order.
@@ -68,10 +65,9 @@ impl LlmBackend for RouterBackend {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, LlmError> {
         let inbound = inbound_for(InboundFormat::OpenAi);
-        let req: ChatRequest = inbound.parse_chat(body).map_err(|e| LlmError {
-            status: Some(400),
-            message: e.to_string(),
-        })?;
+        let req: ChatRequest = inbound
+            .parse_chat(body)
+            .map_err(|e| LlmError::failed(Some(400), e.to_string()))?;
         let resp = self
             .llm
             .chat(&platform_call(call), req)

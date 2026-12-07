@@ -854,9 +854,10 @@ pub(crate) struct AgentDetailResponse {
     /// `auto_edit` or `auto`); `null` is no cap.
     #[serde(rename = "max_session_mode")]
     max_session_mode: Option<String>,
-    /// Whether this server keeps a `resident` agent always on. `false` where every framework
-    /// agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
-    /// so the UI shows the choice unavailable instead of offering one that has no effect.
+    /// Whether this agent's owner may choose `resident` and have it kept always on
+    /// (`AgentScaling::offers_resident_to`). `false` where their framework agents are parked when
+    /// idle whatever they chose, so the UI shows the choice unavailable instead of offering one
+    /// that has no effect.
     #[serde(rename = "resident_available")]
     resident_available: bool,
     /// What runs the agent: `agent`, `mcp_connector`, `acp_coding_agent` or `harness` (a user's own

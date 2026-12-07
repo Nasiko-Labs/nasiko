@@ -112,6 +112,31 @@ pub struct LlmCallContext {
 pub struct LlmError {
     pub status: Option<u16>,
     pub message: String,
+    /// The platform refused the call before any provider saw it (a limit of the caller's), and
+    /// `message` says why in words meant for them. Not worth retrying: the same call is refused
+    /// again.
+    pub refused: bool,
+}
+
+impl LlmError {
+    /// A failure of the call itself: the provider's answer (`status`) or a transport or
+    /// config failure (`None`).
+    pub fn failed(status: Option<u16>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            refused: false,
+        }
+    }
+
+    /// A call the platform refused before making it, for `reason`.
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: reason.into(),
+            refused: true,
+        }
+    }
 }
 
 impl std::fmt::Display for LlmError {

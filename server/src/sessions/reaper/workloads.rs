@@ -6,7 +6,9 @@
 //! the next call wakes it (`agent_wake::parked::ParkedAgentWake`). An edition that does not honour
 //! the owner's `resident` choice (`AgentScaling::honours_resident_policy`) has every framework
 //! agent parked this way, except a superuser's `resident` ones: the platform's own, which every
-//! user shares (`agent_scaling::parking_policy_in_force`). `AGENT_PARK_IDLE_SECS=0` turns the pass off (`Config::parks_agents`);
+//! user shares (`agent_scaling::parking_policy_in_force`). An edition may also keep some agents
+//! awake that the policy would park (`AgentScaling::kept_awake_sql`): this pass leaves them running,
+//! though they still deploy as parkable. `AGENT_PARK_IDLE_SECS=0` turns the pass off (`Config::parks_agents`);
 //! agents already parked still wake on their next call. Idle means all of:
 //!
 //! - nothing has happened to it for `AGENT_PARK_IDLE_SECS`: no request (`last_request_at`) and no
@@ -344,7 +346,8 @@ impl PolicyFilter {
             }
         };
         match self.kept_awake {
-            Some(kept_awake) => format!("{rule} AND NOT {kept_awake}"),
+            // Bracketed, so an edition's `a OR b` cannot turn into `NOT a OR b`.
+            Some(kept_awake) => format!("{rule} AND NOT ({kept_awake})"),
             None => rule,
         }
     }
@@ -352,9 +355,10 @@ impl PolicyFilter {
 
 /// The running, parkable framework agents with a workload image whose last request and last row
 /// change are both older than `idle_after`, the longest idle first. With [`PolicyRule::AutoOnly`]
-/// it is spelled exactly as `idx_agents_parkable_idle` (OSS migration 0096), which serves both the
-/// filter and the order; [`PolicyRule::AllButSuperusersResident`] reads the running agents
-/// through `idx_agents_status`.
+/// it is spelled as `idx_agents_parkable_idle` (OSS migration 0096), which serves both the filter
+/// and the order (a kept-awake condition, when the edition has one, is checked on the rows that
+/// index returns); [`PolicyRule::AllButSuperusersResident`] reads the running agents through
+/// `idx_agents_status`.
 async fn idle_candidates(
     db: &PgPool,
     idle_after: Duration,
@@ -494,12 +498,22 @@ mod tests {
         assert_eq!(
             filter(PolicyRule::AllButSuperusersResident, Some(kept_awake)).condition(),
             format!(
-                "AND (parking_policy = 'auto' OR NOT {OWNER_IS_SUPERUSER_SQL}) AND NOT {kept_awake}"
+                "AND (parking_policy = 'auto' OR NOT {OWNER_IS_SUPERUSER_SQL}) AND NOT ({kept_awake})"
             )
         );
         assert_eq!(
             filter(PolicyRule::AutoOnly, Some(kept_awake)).condition(),
-            format!("AND parking_policy = 'auto' AND NOT {kept_awake}")
+            format!("AND parking_policy = 'auto' AND NOT ({kept_awake})")
+        );
+    }
+
+    #[test]
+    fn a_kept_awake_condition_with_an_or_is_negated_as_a_whole() {
+        let kept_awake = "agents.parking_policy = 'resident' OR agents.owner_id IS NULL";
+        assert_eq!(
+            filter(PolicyRule::AutoOnly, Some(kept_awake)).condition(),
+            "AND parking_policy = 'auto' \
+             AND NOT (agents.parking_policy = 'resident' OR agents.owner_id IS NULL)"
         );
     }
 

@@ -114,7 +114,7 @@ pub struct ExecutionResult {
 
 /// Why a MAF run ended without a result. The worker decides whether to run it again from the
 /// variant: a run that failed for some other reason is retried up to its attempt limit, a run
-/// whose agent timed out is not.
+/// whose agent timed out or whose model call the platform refused is not.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RunError {
     /// A step's agent did not answer within the agent-call budget (`AGENT_CALL_TIMEOUT_SECS`).
@@ -122,6 +122,11 @@ pub enum RunError {
     /// steps before it, whose agents may already have acted.
     #[error("{0}")]
     TimedOut(String),
+    /// The platform refused one of the run's model calls before making it (a limit of the run
+    /// owner's, `WorkflowCallGate` in the server). Not retried: the same call would be refused
+    /// again.
+    #[error("{0}")]
+    Refused(String),
     /// Any other failure.
     #[error("{0}")]
     Failed(String),

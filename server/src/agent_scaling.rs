@@ -189,10 +189,11 @@ pub trait AgentScaling: Send + Sync {
     }
 
     /// SQL true for an `agents` row (the table spelled `agents`) the idle reaper leaves running
-    /// although [`Self::honours_resident_policy`] would have it parked; the reaper parks only rows
-    /// where it is false. `None` here: the policy alone decides. Only the reaper reads it, so an
-    /// agent kept awake this way still deploys, scales and counts as parkable everywhere else, and
-    /// runs one replica.
+    /// although [`Self::honours_resident_policy`] would have it parked. The reaper negates it as a
+    /// whole (`AND NOT (...)`) and parks only rows where it is false, so a NULL keeps the agent
+    /// running. `None` here: the policy alone decides. Only the reaper reads it, so an agent kept
+    /// awake this way still deploys, scales and counts as parkable everywhere else (its parking
+    /// eligibility included), and runs one replica.
     fn kept_awake_sql(&self) -> Option<&'static str> {
         None
     }
