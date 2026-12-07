@@ -97,9 +97,20 @@ export function Launcher({
     }
   }, [])
 
+  // The box takes focus when the page opens and after each harness or mode pick, so the person can type straight away.
+  // A frame later: a closing menu hands focus back to its chip first.
+  const refocus = () => requestAnimationFrame(() => composer.current?.focus())
+  const ready = !!harness
+  useEffect(() => {
+    if (!ready) return
+    const frame = requestAnimationFrame(() => composer.current?.focus())
+    return () => cancelAnimationFrame(frame)
+  }, [ready])
+
   const pick = (harnessId: string) => {
     rememberHarness(userId, harnessId)
     setRemembered(harnessId)
+    refocus()
     void navigate({
       to: '/code',
       search: (s) => ({ ...s, harness: harnessId }),
@@ -274,6 +285,7 @@ export function Launcher({
               onPick={(m) => {
                 setModePick({ harnessId: harness.id, mode: m })
                 if (failure?.field === 'mode') setFailure(null)
+                refocus()
               }}
             />
             {repo ? <RepoFound repo={repo} invalid={!!repoProblem} /> : null}

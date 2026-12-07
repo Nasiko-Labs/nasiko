@@ -72,7 +72,9 @@ export function Transcript({
         id="chat-transcript"
         onScroll={onScroll}
         tabIndex={-1}
-        className="h-full overflow-y-auto outline-none"
+        // `relative`: an absolutely placed descendant (an `sr-only` label) takes its place inside the scroller, so it
+        // scrolls and clips with the thread instead of stretching the page and adding a second scrollbar.
+        className="relative h-full overflow-y-auto outline-none"
         data-testid="transcript"
       >
         <div className={cn(CHAT_COLUMN, 'space-y-6 py-6')}>

@@ -7,7 +7,7 @@
  * and so does one waiting for an answer, because its approval card carries the same details. Everything
  * shown has been masked and cut by the server.
  */
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import {
   ChevronDown,
   Circle,
@@ -29,8 +29,6 @@ import { keyed } from '../keyed'
 import { McpFacts } from './CodingAction'
 import { RiskBanner } from './RiskBanner'
 import { ToolArgs } from './ToolArgs'
-
-const SETTLED = new Set(['completed', 'failed', 'rejected', 'expired', 'canceled'])
 
 type Variant = 'success' | 'warning' | 'info' | 'muted' | 'destructive'
 const STATUS_VARIANT: Record<string, Variant> = {
@@ -82,16 +80,14 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 
 function ToolCallRow({ tool }: { tool: CodingTool }) {
   const status = tool.status
-  // Where it starts, read once: the row's status moves on as the call runs, and an uncontrolled Collapsible's
-  // `defaultOpen` must not change after it mounts (Base UI warns).
-  const [startsOpen] = useState(() => status !== 'awaiting_approval' && !SETTLED.has(status ?? ''))
   const title = tool.title ?? tool.name ?? copy.coding.unnamedTool
   const path = (tool.history ?? []).map((s) => word(copy.coding.status, s))
   const locations = keyed(tool.locations ?? [], 'l')
   const decision = tool.authorization
   return (
+    // Every call starts closed (user, 2026-12-07): the title, kind and status say what it did; the details are a click
+    // away. A call waiting for an answer shows them on its approval card.
     <Collapsible
-      defaultOpen={startsOpen}
       className="rounded-md border bg-muted/20 text-sm"
       data-testid="tool-call"
       data-status={status}

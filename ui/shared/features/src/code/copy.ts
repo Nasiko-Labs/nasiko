@@ -4,7 +4,7 @@ export const copy = {
   /** The launcher's heading and what a session is, for someone who has never run one. */
   heading: 'Start a coding session',
   subline:
-    'Describe a task and a coding agent works on it in a private sandbox: it reads and edits files and runs commands. Paste a repository link in the task to work on your own code. Files are kept between sessions.',
+    'A coding agent works on your task in its own sandbox. Paste a repository link to work on your code.',
   loading: 'Loading coding sessions',
   /** The launcher (`components/Launcher.tsx`): Chat's query box, with the agent, mode and repository as chips. */
   start: {
@@ -24,8 +24,7 @@ export const copy = {
     attachUnavailable: "Coding sessions can't take files yet",
     /** The query box's accessible name and placeholder. */
     message: (harness: string) => `Task for ${harness}`,
-    messagePlaceholder: (harness: string) =>
-      `Describe the task for ${harness}. To work on your code, paste its repository link, e.g. “Add tests for the date helper in https://github.com/acme/web”`,
+    messagePlaceholder: (harness: string) => `What should ${harness} do?`,
     /** The session's mode (`components/ModePick.tsx`). */
     mode: 'Mode',
     modesLoading: 'Loading modes',

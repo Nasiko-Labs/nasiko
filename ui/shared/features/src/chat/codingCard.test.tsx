@@ -5,7 +5,7 @@
  */
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   argsViewSchema,
   mcpInfoSchema,
@@ -366,6 +366,8 @@ describe('every tool call, whether or not anyone was asked', () => {
     },
     ...over,
   })
+  /** Every call starts closed: open the one row to read its details. */
+  const openRow = () => userEvent.click(within(screen.getByTestId('tool-call')).getByRole('button'))
 
   it('names the call, its kind, where it stands and how risky it is', () => {
     render(<ToolCallList tools={[full()]} />)
@@ -376,8 +378,9 @@ describe('every tool call, whether or not anyone was asked', () => {
     expect(within(row).getAllByText('High risk').length).toBeGreaterThan(0)
   })
 
-  it('shows the statuses it has been through, the files it touches and what it will do', () => {
+  it('shows the statuses it has been through, the files it touches and what it will do', async () => {
     render(<ToolCallList tools={[full()]} />)
+    await openRow()
     expect(
       screen.getByText('Pending → Awaiting approval → Approved → In progress'),
     ).toBeInTheDocument()
@@ -386,8 +389,9 @@ describe('every tool call, whether or not anyone was asked', () => {
     expect(screen.getByText('in /workspace/app')).toBeInTheDocument()
   })
 
-  it('shows why it is risky, the MCP tool it goes to, and who decided it could run', () => {
+  it('shows why it is risky, the MCP tool it goes to, and who decided it could run', async () => {
     render(<ToolCallList tools={[full()]} />)
+    await openRow()
     expect(screen.getByText('It deletes recursively.')).toBeInTheDocument()
     expect(screen.getByText('from Mail · send_email')).toBeInTheDocument()
     expect(screen.getByText('Can destroy data')).toBeInTheDocument()
@@ -398,7 +402,7 @@ describe('every tool call, whether or not anyone was asked', () => {
     )
   })
 
-  it('says when Nasiko could not have stopped a call, and when it was denied', () => {
+  it('says when Nasiko could not have stopped a call, and when it was denied', async () => {
     render(
       <ToolCallList
         tools={[
@@ -413,6 +417,7 @@ describe('every tool call, whether or not anyone was asked', () => {
         ]}
       />,
     )
+    await openRow()
     expect(screen.getByTestId('tool-decision')).toHaveTextContent(
       "Denied in plan mode by the mode gate. Nasiko can't enforce this: the agent runs it itself.",
     )
@@ -458,7 +463,7 @@ describe('every tool call, whether or not anyone was asked', () => {
     expect(screen.queryByTestId('tool-decision')).not.toBeInTheDocument()
   })
 
-  it('opens a call that is still going and closes a settled one, and either can be toggled', async () => {
+  it('starts every call closed, going or settled, and either can be toggled', async () => {
     render(
       <ToolCallList
         tools={[
@@ -469,28 +474,12 @@ describe('every tool call, whether or not anyone was asked', () => {
     )
     const [live, done] = screen.getAllByTestId('tool-call')
     const open = (row: HTMLElement) => within(row).getByRole('button').getAttribute('aria-expanded')
-    expect(open(live)).toBe('true')
+    expect(open(live)).toBe('false')
     expect(open(done)).toBe('false')
     await userEvent.click(within(done).getByRole('button'))
     expect(open(done)).toBe('true')
     await userEvent.click(within(live).getByRole('button'))
-    expect(open(live)).toBe('false')
-  })
-
-  it('keeps where a call started as it settles, without the uncontrolled-Collapsible warning', () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    try {
-      const { rerender } = render(<ToolCallList tools={[full({ status: 'in_progress' })]} />)
-      rerender(<ToolCallList tools={[full({ status: 'completed', history: ['completed'] })]} />)
-      // Still open, as it started: the user, not the stream, closes it.
-      expect(within(screen.getByTestId('tool-call')).getByRole('button')).toHaveAttribute(
-        'aria-expanded',
-        'true',
-      )
-      expect(error.mock.calls.flat().join(' ')).not.toMatch(/changing the default open state/)
-    } finally {
-      error.mockRestore()
-    }
+    expect(open(live)).toBe('true')
   })
 
   it('starts a call that waits for an answer closed, because its approval card shows the same details', () => {
