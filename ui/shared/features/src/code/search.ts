@@ -13,8 +13,12 @@ export const codeSearchSchema = z.object({
 })
 export type CodeSearch = z.infer<typeof codeSearchSchema>
 
-/** A session's workspace (`/code/$sessionId`): the dev aids only. */
+/**
+ * A session's workspace (`/code/$sessionId`): the dev aids, and `rail` (`/code`'s View all), which opens the sessions
+ * rail where it is a sheet (phones), so the list View all promised is on screen.
+ */
 export const codeSessionSearchSchema = z.object({
+  rail: opt(z.literal(true)),
   mock: opt(z.string().check(z.maxLength(200))),
   debug: opt(z.literal('turn')),
 })

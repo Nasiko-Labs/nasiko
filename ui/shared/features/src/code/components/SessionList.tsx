@@ -1,14 +1,15 @@
 /**
  * "Your sessions" on `/code`: the caller's coding sessions (`GET /api/sessions`, newest activity first), each with its
  * title (the way into its workspace), harness, repository as `org/repo`, state, last activity and its ⋯ menu (Suspend
- * while it runs, Rename, Delete: `SessionActions`), then Load more. Read again on window focus and after every turn
+ * while it runs, Rename, Delete: `SessionActions`). Only the latest `LATEST` show, the launcher being the page's job; with
+ * more, View all opens the newest session, whose rail lists every one (with its own Load more). Read again on window focus and after every turn
  * (`invalidateChat`). Titles are the owner's text, shown as text. Rows sit in one card, split by hairlines.
  */
 import { Link } from '@tanstack/react-router'
 import { RotateCw } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { Badge } from '@nasiko/ui/primitives/badge'
-import { Button } from '@nasiko/ui/primitives/button'
+import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
 import { StateCard } from '@nasiko/ui/composites/state-card'
 import { useFrozenNow } from '@nasiko/app-core/useReturnTick'
@@ -25,6 +26,9 @@ import { harnessLabel, lastActivity, runningCount, shortRepo, storedState } from
 import type { CodeSessionSearch } from '../search'
 import { SessionActions } from './SessionActions'
 
+/** Rows shown until View all (user, 2026-12-07). */
+const LATEST = 5
+
 export function SessionList({
   catalog,
   carry,
@@ -37,6 +41,8 @@ export function SessionList({
   const rows = codingSessionRows(list.data)
   const now = useFrozenNow(list.dataUpdatedAt).getTime()
   const more = !!list.hasNextPage
+  const newest = rows[0]
+  const hidden = rows.length > LATEST || more
   // A deleted row takes its menu with it: focus lands on the list's heading.
   const heading = useRef<HTMLHeadingElement>(null)
   // Nothing until there is a session to show: the launcher above is the whole page for a first visit.
@@ -53,9 +59,25 @@ export function SessionList({
           {copy.list.title}
         </h2>
         {rows.length ? (
-          <span className="text-xs text-muted-foreground tabular-nums" data-testid="session-count">
+          <span
+            className="ml-auto text-xs text-muted-foreground tabular-nums"
+            data-testid="session-count"
+          >
             {copy.list.count(rows.length, more, runningCount(rows))}
           </span>
+        ) : null}
+        {hidden && newest ? (
+          <Link
+            to="/code/$sessionId"
+            params={{ sessionId: newest.session_id }}
+            search={{ ...carry, rail: true }}
+            {...asButton({
+              variant: 'link',
+              className: 'h-auto p-0 text-xs pointer-coarse:min-h-11',
+            })}
+          >
+            {copy.list.viewAll}
+          </Link>
         ) : null}
       </div>
       {list.isError && !rows.length ? (
@@ -75,7 +97,7 @@ export function SessionList({
         />
       ) : (
         <Card render={<ul />} className="gap-0 divide-y overflow-hidden py-0">
-          {rows.map((s) => (
+          {rows.slice(0, LATEST).map((s) => (
             <SessionRow
               key={s.session_id}
               session={s}
@@ -93,17 +115,6 @@ export function SessionList({
           ))}
         </Card>
       )}
-      {more ? (
-        <Button
-          size="sm"
-          variant="outline"
-          className="self-center pointer-coarse:min-h-11"
-          disabled={list.isFetchingNextPage}
-          onClick={() => void list.fetchNextPage()}
-        >
-          {list.isFetchingNextPage ? copy.list.loadingMore : copy.list.loadMore}
-        </Button>
-      ) : null}
       {list.isError && rows.length ? (
         <p className="text-xs text-destructive">
           {copy.list.failed}{' '}

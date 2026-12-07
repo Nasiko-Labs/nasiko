@@ -39,6 +39,8 @@ export const copy = {
     count: (n: number, more: boolean, running: number) =>
       `${n}${more ? '+' : ''} ${n === 1 && !more ? 'session' : 'sessions'}${running ? ` · ${running} running` : ''}`,
     failed: "Couldn't load your sessions.",
+    /** Past the latest five: opens the newest session, its rail listing every one. */
+    viewAll: 'View all',
     loadMore: 'Load more',
     loadingMore: 'Loading…',
     loading: 'Loading your sessions',

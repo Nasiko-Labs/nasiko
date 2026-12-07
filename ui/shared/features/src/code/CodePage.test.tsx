@@ -604,7 +604,50 @@ describe('your sessions', () => {
     rec.stop()
   })
 
-  it('loads more while the server has more', async () => {
+  it('shows the latest five, and View all opens the newest session with its list', async () => {
+    const row = (n: number) => ({
+      session_id: `5eed0022-0000-4000-8000-00000000020${n}`,
+      harness: 'codex',
+      agent_id: 'a',
+      runtime_state: 'parked',
+      sandbox_ref: null,
+      last_turn_at: null,
+      suspended_at: null,
+      workspace_repo: null,
+      desired_mode: null,
+      running_turn_id: null,
+      title: `Session ${n}`,
+    })
+    server.use(
+      http.get('/api/sessions', () =>
+        HttpResponse.json({
+          data: [1, 2, 3, 4, 5, 6, 7].map(row),
+          has_more: false,
+          next_cursor: null,
+          prev_cursor: null,
+        }),
+      ),
+    )
+    renderApp('/code')
+    expect(await screen.findByRole('link', { name: 'Session 5' })).toBeInTheDocument()
+    expect(screen.getAllByTestId('code-session')).toHaveLength(5)
+    expect(screen.queryByRole('link', { name: 'Session 6' })).toBeNull()
+    expect(screen.getByTestId('session-count')).toHaveTextContent('7 sessions')
+    // View all opens the newest session, whose rail lists every one (and opens where it is a sheet).
+    const all = screen.getByRole('link', { name: copy.list.viewAll })
+    const href = new URL(all.getAttribute('href') ?? '', 'http://x')
+    expect(href.pathname).toBe('/code/5eed0022-0000-4000-8000-000000000201')
+    expect(href.searchParams.get('rail')).toBe('true')
+  })
+
+  it('offers no View all for five or fewer', async () => {
+    configureMocks({ chatVariants: ['coding-session'] })
+    renderApp('/code')
+    await screen.findAllByTestId('code-session')
+    expect(screen.queryByRole('link', { name: copy.list.viewAll })).toBeNull()
+  })
+
+  it('offers View all, not Load more, while the server has more', async () => {
     const page = (n: number, more: boolean) => ({
       data: [
         {
@@ -625,21 +668,13 @@ describe('your sessions', () => {
       next_cursor: more ? 'next' : null,
       prev_cursor: null,
     })
-    server.use(
-      http.get('/api/sessions', ({ request }) =>
-        HttpResponse.json(
-          new URL(request.url).searchParams.get('cursor') === 'next'
-            ? page(2, false)
-            : page(1, true),
-        ),
-      ),
-    )
+    server.use(http.get('/api/sessions', () => HttpResponse.json(page(1, true))))
     renderApp('/code')
     expect(await screen.findByRole('link', { name: 'Session 1' })).toBeInTheDocument()
     expect(screen.getByTestId('session-count')).toHaveTextContent('1+ sessions')
     expect(screen.getByText(copy.list.noRepo)).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: copy.list.loadMore }))
-    expect(await screen.findByRole('link', { name: 'Session 2' })).toBeInTheDocument()
+    // The rest are the rail's to load: here, View all leads there.
     expect(screen.queryByRole('button', { name: copy.list.loadMore })).toBeNull()
+    expect(screen.getByRole('link', { name: copy.list.viewAll })).toBeInTheDocument()
   })
 })

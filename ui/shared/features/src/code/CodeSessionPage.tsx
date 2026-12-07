@@ -71,7 +71,9 @@ function Workspace({
   const inSidebar = use(SidebarPanelContext).target !== null
   const { isMobile, setOpenMobile } = useSidebar()
   const wide = useMediaQuery('(min-width: 1024px)')
-  const [railOpen, setRailOpen] = useState(false)
+  // `/code`'s View all lands here to show the whole list: where the rail is a sheet, it starts open.
+  // ponytail: `rail` stays in the URL, so a reload on a phone opens the sheet again.
+  const [railOpen, setRailOpen] = useState(!!search.rail)
   const newSessionRef = useRef<HTMLAnchorElement>(null)
   const carry = { mock: search.mock, debug: search.debug }
   const harnesses = useHarnesses()
