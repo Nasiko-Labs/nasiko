@@ -677,11 +677,12 @@ async fn start(
     }
 }
 
-/// The answer to a start or restart the runtime could not bring up. One it declined (a reason the
-/// user can act on, such as a plan limit) answers as a refused wake does, `503
+/// The answer to a start, restart or scale up the runtime could not bring up. One it declined (a
+/// reason the user can act on, such as a plan limit) answers as a refused wake does, `503
 /// agent_start_declined` with the runtime's message, so a client handles one shape; any other
-/// failure is logged and answers a bare 500.
-fn bring_up_failed(
+/// failure is logged and answers a bare 500. Every route that brings an agent's workload up
+/// answers through it (`agents::deployments::restart_deployment` too).
+pub(crate) fn bring_up_failed(
     error: &nasiko_runtime::RuntimeError,
     name: &str,
     what: &str,
@@ -1103,10 +1104,7 @@ async fn scale(
             record_lifecycle_status(&state, &name, status).await;
             StatusCode::OK.into_response()
         }
-        Err(e) => {
-            tracing::error!(%e, %name, "scale: runtime error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        }
+        Err(e) => bring_up_failed(&e, &name, "scale: runtime error"),
     }
 }
 
