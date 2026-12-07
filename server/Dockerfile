@@ -37,7 +37,9 @@ RUN pnpm install --offline --frozen-lockfile
 RUN node scripts/app.ts build oss
 
 # ── Stage 2: build ──────────────────────────────────────────────────────────
-FROM rust:latest AS builder
+# Rust 1.x on Debian trixie, the release the runtime stage runs on: `rust:latest` follows Docker's newest
+# Debian, and a builder ahead of the runtime links against a glibc the runtime doesn't have.
+FROM rust:1-trixie AS builder
 
 # `lance` (event-store/) compiles protobufs at build time and needs `protoc`,
 # plus the well-known types it imports (google/protobuf/empty.proto), which
