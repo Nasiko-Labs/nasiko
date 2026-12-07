@@ -19,7 +19,7 @@ own machine, for repositories that are not on GitHub (see the end of this page).
 | Step | What happens |
 |---|---|
 | Sessions | Your Claude Code sessions, synced with chat history (`nasiko integration sync`). Each carries where it ran: its folder, branch and repository (read from local git when syncing; only the host and `owner/name` leave your machine). |
-| Eval | You pick sessions and the server builds an eval from them: its tasks, then its runs. For each session, the server lists the commits made during it (and up to two hours after) on every branch it worked on and the default branch, through your connected GitHub account, and links the session to the commit (or unbroken run of commits) that is its work. A long session whose matching commits are not one short run gives one task per commit, each from the request that led to it. The commit is split into the fix (gold patch) and its tests (test patch), Rust inline `#[cfg(test)]` modules included. A commit that changes no test, or only shared test helpers (`tests/common/mod.rs`), gives no task (`no_tests`): nothing could show the work was done. |
+| Eval | You pick sessions and the server builds an eval from them: its tasks, then its runs. For each session, the server lists the commits made during it (and up to two hours after) on every branch it worked on and the default branch, through your connected GitHub account, and links the session to the commit (or unbroken run of commits) that is its work. A long session whose matching commits are not one short run gives one task per commit, each from the request that led to it. The commit is split into the fix (gold patch) and its tests (test patch), Rust inline `#[cfg(test)]` modules included. A commit that changes no test, or only shared test helpers (`tests/common/mod.rs`), gives no task (`no_tests`): nothing could show the work was done. One that changes only tests (or tests and docs) gives none either (`no_fix`): there is nothing to fix. Nor does one whose diff names a binary file without its bytes (`binary_without_content`), since that file could not be rebuilt. |
 | Rewrite (P1) | A model rewrites the session's request as an issue. |
 | Build and gate | The server builds an image per task (the repository at the commit before the fix, as a fresh one-commit repository, with opencode at the OpenCode harness image's version) and runs the tests several times: old code, old code + new tests, fix + new tests. This fills `FAIL_TO_PASS` and `PASS_TO_PASS` and drops flaky tests. When the task's tests are integration tests (`tests/<name>.rs`), only those test targets are built and run, whatever packages the fix changes (a shared helper such as `tests/common/mod.rs` widens nothing); otherwise the packages the task changes are; a task no Cargo package owns is rejected rather than built as the whole workspace. |
 | Screen (P3) | Reviewer models judge each task the way SWE-bench Verified did: is the request clear, would the tests accept any correct fix, how long would it take. A task is kept only if every score is 0 or 1 and nothing is flagged; a task no reviewer could judge waits for a person (`nasiko eval review`). A person's verdict overrides the models', so a task the reviewers rejected after the gate kept it can still be approved. |
@@ -44,7 +44,31 @@ heartbeat, and a job whose server stopped is taken over.
   with a price in the router's price book: a model the router cannot price stops at the
   preflight rather than producing a guessed cost. The attempt runs on the config's own model,
   pinned, so neither tier routing nor a fallback stands in for it.
-* Only Claude Code sessions and Cargo (Rust) repositories, so far.
+* Only Claude Code sessions, and Cargo (Rust) or Python (pytest) repositories, so far.
+
+### Python repositories
+
+A repository with no root `Cargo.toml` and a `pyproject.toml`, `setup.py`, `setup.cfg`,
+`requirements*.txt`, `tox.ini` or `pytest.ini` is a Python one. The project may also sit in a
+subfolder (a monorepo). Its spec, which you can edit like a Rust one, is proposed this way:
+
+* **Image:** `python:<version>-trixie`, the version taken from `.python-version`, else the
+  newest supported one `requires-python` allows (3.12 first). The project is installed while the
+  image is built, with network: `uv pip install --system -e ".[test]"` (the first of the `test`,
+  `tests`, `testing` and `dev` extras it declares), its requirement files and `tox.ini` deps,
+  then `pytest` and `pytest-timeout`. The gate, the agent's tests and the grader need no network.
+* **Tests:** the test modules the task's hidden tests add or change, run with
+  `pytest -rA --junitxml=… -o junit_family=xunit1` with random order and reruns switched off and
+  a per-test timeout. Results are read from the JUnit report (the `-rA` summary if there is
+  none), by pytest node id: `tests/test_a.py::TestX::test_y[param]`.
+* **How outcomes count:** passed, xfail and non-strict xpass count as passed (pytest's own run
+  stays green); failed and setup/teardown errors as failed; skipped as neither, so a skipped test
+  (one that needs the network, say) is in neither list. A test module that fails to import
+  counts as failed for its tests: new tests that cannot import the old code are exactly the ones
+  that fail before the fix.
+* **Test files:** `test_*.py`, `*_test.py`, `conftest.py` and everything under `tests/` or
+  `test/`, fixtures and data included. A model's edits to them, and to `pytest.ini`, `tox.ini`,
+  `setup.cfg`, `pyproject.toml`, `sitecustomize.py` or `.pth` files, are not graded.
 
 ### A local model served by llama-server
 
@@ -129,8 +153,8 @@ to be emailed when tasks are ready (`email_me`) is stored; this server sends no 
   the attempt the router files the calls under and the LLM config they run on, so the agent
   cannot tag its calls as another attempt or pick another model.
 * **Grading and gate containers**: the same task image with no network: apply the model's patch
-  (test files and its edits to inline Rust tests removed), apply the hidden test patch, build and
-  run the tests.
+  (test files, its edits to inline Rust tests and, for Python, to test configuration removed),
+  apply the hidden test patch over it, build and run the tests.
 * Every container runs with all Linux capabilities dropped, `no-new-privileges`, CPU, memory,
   process and disk limits and a wall-clock limit (45 minutes per attempt). When an attempt is
   stopped for a limit, its changes are saved first and graded.
@@ -151,12 +175,29 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
 `report`, `costs`, `export`, `clean`. Its model calls still go through the router, as your
 `eval` identity, one model at a time.
 
+### Tasks from commit history: `harvest-commits`
+
+`nasiko eval local harvest-commits --repo <path> [--since YYYY-MM-DD] [--limit N]` builds tasks
+from a repository's commit history alone, with no coding sessions, so any public repository can
+become a dataset. Every commit that changes code together with a test module becomes a
+candidate task; the rest are counted with their reason (`no_tests`, `no_fix`,
+`binary_without_content`, `not_eligible` for merges, root commits and commits of more than 40
+files). Rerunning skips commits already looked at.
+
+Be clear about what these tasks are: **the request is the commit's message, not a person's
+prompt**, rewritten into an issue by the rewriter, and a commit whose message only names the
+change (no problem stated) is rejected there. There is no original session, so there is no
+original cost and no "saving vs original": models are compared with each other (`control`).
+Tasks are marked `source: "git-history"`.
+
 ## Limits and known gaps
 
-* Claude Code sessions and Cargo repositories only.
+* Claude Code sessions, and Cargo or Python (pytest) repositories only.
 * A session is usable only if it was synced with chat history, and after its repository was
   recorded (re-sync older sessions to backfill it).
-* Tests run per affected Cargo package; integration tests that need a database or network fail
-  in the sandbox and drop out of the lists.
+* Tests run per affected Cargo package, or per changed Python test module; tests that need a
+  database or network fail in the sandbox and drop out of the lists.
+* A Python fix that adds or changes dependencies cannot pass the gate: the image is installed at
+  the commit before the fix, and the gate has no network.
 * Few sessions end in a single clean commit, so a meaningful score needs many sessions.
 * Attempt tags live with the router's hot usage rows (90 days).

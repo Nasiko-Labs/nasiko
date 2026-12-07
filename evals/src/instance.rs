@@ -113,6 +113,9 @@ pub enum TestSource {
 pub enum SessionSource {
     ClaudeCode,
     Codex,
+    /// No coding session: the task comes from a commit and its message alone
+    /// (`harvest::draft_commit_task`), so there is no original run to compare with.
+    GitHistory,
 }
 
 /// Number of session-id characters used in an instance id.

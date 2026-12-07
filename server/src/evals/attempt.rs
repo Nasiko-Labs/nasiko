@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use nasiko_evals::grade::{self, FailureClass, Grade, GradeInput, Resolution};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::report::{self, AttemptRecord};
-use nasiko_evals::{PriceQuality, RouterUsage, TestPathRules, TokenUsage, agent, diff, harvest};
+use nasiko_evals::{PriceQuality, RouterUsage, TokenUsage, agent, diff, harvest, lang};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner, BatchStop};
 use serde_json::json;
 use uuid::Uuid;
@@ -241,8 +241,9 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     store::finish_attempt(&state.db, attempt.id, &record, &model_patch, &artifacts).await
 }
 
-/// The model's raw diff as graded: test files dropped, and its edits to inline Rust test
-/// modules undone (`nasiko_evals::harvest::graded_files`).
+/// The model's raw diff as graded: its edits to test files and to test configuration dropped
+/// (`nasiko_evals::lang::graded_changes`), and its edits to inline Rust test modules undone
+/// (`nasiko_evals::harvest::graded_files`). The grader applies the hidden tests over it.
 async fn graded_patch(
     state: &AppState,
     user_id: Uuid,
@@ -250,9 +251,9 @@ async fn graded_patch(
     spec: &nasiko_evals::spec::EnvSpec,
     raw: &str,
 ) -> Result<String> {
-    let files = diff::without_tests(
+    let files = lang::graded_changes(
         diff::parse_unified(raw).context("the agent's diff is unreadable")?,
-        &TestPathRules::from_globs(&spec.test_paths),
+        spec,
     );
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {

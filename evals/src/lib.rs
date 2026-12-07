@@ -13,6 +13,7 @@ pub mod grade;
 pub mod harvest;
 pub mod images;
 pub mod instance;
+pub mod lang;
 pub mod layout;
 pub mod link;
 pub mod opencode;

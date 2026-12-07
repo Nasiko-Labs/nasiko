@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
+use nasiko_evals::lang::{self, RepoFiles, python};
 use nasiko_evals::spec::{
-    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec,
+    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec, Language,
 };
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
@@ -20,16 +21,26 @@ use super::store::Store;
 /// `nasiko eval spec detect`: proposes and saves the build/test spec of a repo.
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
-    let slug = repo.slug();
-    let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
-        .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
-    let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+    let mut spec = detect_spec(&repo)?
+        .context("only Cargo (Rust) and Python repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
-    store.save_spec(&slug, &spec)?;
+    store.save_spec(&repo.slug(), &spec)?;
     Ok(spec)
+}
+
+/// The spec proposed for the repository at `HEAD` ([`lang::detect`]), from every tracked path
+/// (so a Python project in a subfolder is found) and the few files detection reads.
+pub(super) fn detect_spec(repo: &Repo) -> Result<Option<EnvSpec>> {
+    let mut files = RepoFiles {
+        paths: repo.tracked_files("HEAD")?,
+        ..RepoFiles::default()
+    };
+    for path in lang::files_to_read(&files.paths) {
+        if let Some(text) = repo.file_at("HEAD", &path)? {
+            files.texts.insert(path, text);
+        }
+    }
+    Ok(lang::detect(&repo.full_name(), &files))
 }
 
 /// Inputs of `nasiko eval build`.
@@ -118,7 +129,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, &spec, task)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -168,9 +179,14 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
+/// The task's test scope: for Python, the test modules its hidden tests add or change
+/// ([`python::test_scope`]); for Rust, the Cargo packages owning the files the fix and its tests
+/// change ([`spec::task_test_scope`]).
+fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
+    if spec.language == Language::Python {
+        return python::test_scope(&task.test_patch)?
+            .context("the task's tests change no test module, so it has none to run");
+    }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {

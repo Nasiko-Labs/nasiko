@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::testlog::LogParserKind;
+use crate::testlog::{LogParserKind, PYTEST_JUNIT_PATH, PYTEST_REPORT_BEGIN, PYTEST_REPORT_END};
 
 /// Build and test settings for one repository.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,55 +35,28 @@ pub struct EnvSpec {
     /// Where the repository is checked out on this machine (images are built from it).
     #[serde(default)]
     pub local_path: Option<String>,
+    /// The folder holding the project, from the repo root, when it is not the root (a Python
+    /// package inside a monorepo). Absent for Rust, so saved Rust specs read and write as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
 }
 
+/// The ecosystem a repository is built and tested with. What differs per language lives in
+/// [`crate::lang`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Python,
 }
 
-/// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
-/// native libraries that crates download at build time (ONNX Runtime via `ort-sys`, for one)
-/// need glibc 2.38+ and GCC 14's C++ runtime.
-pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
+pub use crate::lang::rust::{DEFAULT_RUST_IMAGE, rust_channel};
 
-/// Proposes a spec from the files at the repo root; `toolchain` is the content of
-/// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
+/// Proposes a Rust spec from the files at the repo root; `toolchain` is the content of
+/// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for repos that are not Cargo
+/// ones. [`crate::lang::detect`] also recognises Python.
 pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
-    if !root_files.iter().any(|f| f == "Cargo.toml") {
-        return None;
-    }
-    let image = toolchain
-        .and_then(rust_channel)
-        .map(|v| format!("rust:{v}-trixie"))
-        .unwrap_or_else(|| DEFAULT_RUST_IMAGE.to_string());
-    Some(EnvSpec {
-        repo: repo.to_string(),
-        language: Language::Rust,
-        toolchain_image: image,
-        // `libprotobuf-dev` ships protobuf's well-known types (`google/protobuf/*.proto`), which
-        // build scripts compiling `.proto` files import (`lance-encoding`, for one).
-        system_packages: vec![
-            "pkg-config".into(),
-            "libssl-dev".into(),
-            "protobuf-compiler".into(),
-            "libprotobuf-dev".into(),
-        ],
-        setup: vec!["cargo fetch".into()],
-        build_cmd: "cargo test {scope} --no-run".into(),
-        test_cmd: "cargo test {scope} --no-fail-fast".into(),
-        test_paths: vec![
-            "**/tests/**".into(),
-            "**/*_test.rs".into(),
-            "**/*_tests.rs".into(),
-            "**/tests.rs".into(),
-        ],
-        log_parser: LogParserKind::Cargo,
-        timeout_secs: 1800,
-        memory_mib: DEFAULT_MEMORY_MIB,
-        local_path: None,
-    })
+    crate::lang::rust::propose(repo, root_files, toolchain)
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -91,25 +64,6 @@ pub const DEFAULT_MEMORY_MIB: u32 = 6144;
 
 fn default_memory_mib() -> u32 {
     DEFAULT_MEMORY_MIB
-}
-
-/// The pinned version from `rust-toolchain(.toml)`: `channel = "1.92"` or a bare `1.92.0`.
-/// Named channels (`stable`, `nightly-…`) give `None`.
-pub fn rust_channel(text: &str) -> Option<String> {
-    let value = text
-        .lines()
-        .map(str::trim)
-        .find_map(|l| {
-            l.strip_prefix("channel")
-                .map(|r| r.trim_start_matches([' ', '=']))
-        })
-        .unwrap_or_else(|| text.trim())
-        .trim_matches(['"', '\'', ' ']);
-    value
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
-        .then(|| value.to_string())
 }
 
 /// Fills `{scope}` in a command.
@@ -229,10 +183,11 @@ pub const EXIT_BUILD: i32 = 12;
 pub const EXIT_NO_TESTS: i32 = 13;
 
 /// The grading script run in a fresh container. It applies `/eval/model.patch` (when present),
-/// then `/eval/test.patch`, compiles, and runs the tests. SWE-bench keeps the same script per
-/// row as `eval_script`. The tests write to one stream: cargo names each test binary on stderr
-/// and the tests report on stdout, and the log reader names a result after the binary last
-/// named, which two streams merged out of order get wrong.
+/// then `/eval/test.patch` over it, so the hidden tests are the ones that run whatever the model
+/// did, compiles, and runs the tests. SWE-bench keeps the same script per row as `eval_script`.
+/// The tests write to one stream: cargo names each test binary on stderr and the tests report
+/// on stdout, and the log reader names a result after the binary last named, which two streams
+/// merged out of order get wrong.
 pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
     format!(
         "#!/bin/bash\nset -uo pipefail\ncd /testbed\n\
@@ -242,10 +197,23 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
          if [ \"${{PIPESTATUS[0]}}\" -ne 0 ]; then\n  \
          grep -q 'no test target named' /tmp/build.log && exit {EXIT_NO_TESTS}\n  \
          exit {EXIT_BUILD}\nfi\n\
-         {test} 2>&1\n",
+         {test} 2>&1\n{report}",
         build = with_scope(&spec.build_cmd, scope),
         test = with_scope(&spec.test_cmd, scope),
+        report = report_dump(spec.log_parser),
     )
+}
+
+/// After a pytest run, its JUnit report printed between markers (see `testlog`), keeping
+/// pytest's exit code. Nothing for Cargo, whose output is the report.
+fn report_dump(parser: LogParserKind) -> String {
+    match parser {
+        LogParserKind::Cargo => String::new(),
+        LogParserKind::Pytest => format!(
+            "status=$?\necho '{PYTEST_REPORT_BEGIN}'\ncat {PYTEST_JUNIT_PATH} 2>/dev/null\n\
+             echo\necho '{PYTEST_REPORT_END}'\nexit $status\n"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -415,5 +383,24 @@ mod tests {
         )));
         assert!(script.contains(&format!("exit {EXIT_BUILD}")));
         assert_eq!(cargo_scope(&[]), vec!["--workspace"]);
+        assert!(
+            !script.contains(PYTEST_REPORT_BEGIN),
+            "Rust's script is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_pytest_script_prints_its_junit_report_and_keeps_the_test_exit_code() {
+        let files = crate::lang::RepoFiles {
+            paths: vec!["pyproject.toml".into()],
+            texts: [("pyproject.toml".into(), "[project]\nname = \"p\"\n".into())].into(),
+        };
+        let spec = crate::lang::detect("o/p", &files).expect("python");
+        let script = eval_script(&spec, &["tests/test_a.py".into()]);
+        let test = script.find("python -m pytest -rA").expect("tests");
+        let report = script.find(PYTEST_REPORT_BEGIN).expect("prints the report");
+        assert!(test < report);
+        assert!(script.contains(&format!("cat {PYTEST_JUNIT_PATH}")));
+        assert!(script.trim_end().ends_with("exit $status"), "{script}");
     }
 }
