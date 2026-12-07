@@ -1,12 +1,16 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
-import { afterEach, describe, expect, it, onTestFinished } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { copy } from '@nasiko/features/observability/copy'
-import { TEMPO_MAX_SEARCH_MS, TEMPO_SAFETY_MS } from '@nasiko/features/observability/tuning'
+import {
+  TEMPO_MAX_SEARCH_MS,
+  TEMPO_SAFETY_MS,
+  WINDOW_FREEZE_MS,
+} from '@nasiko/features/observability/tuning'
 import { configureMocks } from '@nasiko/mocks/handlers'
 import { observabilityData, sessionList } from '@nasiko/mocks/observability'
-import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
+import { FIXED, now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { renderApp } from '@nasiko/testing/renderApp'
 import { REPLAY_HOLD } from './live'
 import { recordRequests, server } from '@nasiko/testing/setup'
@@ -144,6 +148,21 @@ describe('Sessions: a window that ended in the past', () => {
       expect(screen.queryByRole('button', { name: copy.pauseLive })).toBeNull()
     },
   )
+})
+
+// NAS-1829: the window's end is floored to the minute; compared with the exact clock, every open window
+// read as ended unless the page opened at :00 seconds, so Live turned itself off.
+describe('Sessions: an open window off the whole minute', () => {
+  it('keeps Live on', async () => {
+    // Past the freeze, so this test gets its own "now" rather than one an earlier test froze.
+    vi.setSystemTime(FIXED.getTime() + WINDOW_FREEZE_MS + 30_000)
+    onTestFinished(() => {
+      vi.setSystemTime(FIXED)
+    })
+    renderApp('/sessions?preset=7d')
+    expect(await screen.findByRole('button', { name: copy.pauseLive })).toBeInTheDocument()
+    expect(screen.queryByText(copy.pastWindow)).toBeNull()
+  })
 })
 
 describe('Sessions: states', () => {
