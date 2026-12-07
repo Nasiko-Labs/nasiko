@@ -306,7 +306,8 @@ mod tests {
             lang_of(&["pyproject.toml", "Makefile"]),
             Some(Language::Python)
         );
-        assert_eq!(lang_of(&["package.json", "Makefile"]), None);
+        assert_eq!(lang_of(&["package.json", "Makefile"]), Some(Language::Node));
+        assert_eq!(lang_of(&["pom.xml", "Makefile"]), None);
         // A C project with Python bindings in a subfolder is the C project.
         assert_eq!(
             lang_of(&["CMakeLists.txt", "bindings/python/pyproject.toml"]),

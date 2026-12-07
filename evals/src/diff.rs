@@ -154,6 +154,7 @@ pub fn join(files: &[FileDiff]) -> String {
 #[derive(Debug, Clone)]
 pub struct TestPathRules {
     patterns: Vec<Regex>,
+    node_rules: bool,
 }
 
 impl TestPathRules {
@@ -161,7 +162,10 @@ impl TestPathRules {
     /// one path part.
     pub fn from_globs(globs: &[String]) -> Self {
         let patterns = globs.iter().map(|g| glob_to_regex(g)).collect();
-        Self { patterns }
+        Self {
+            patterns,
+            node_rules: false,
+        }
     }
 
     /// Default test-path rules for a Rust workspace.
@@ -169,7 +173,38 @@ impl TestPathRules {
         crate::spec::Language::Rust.test_path_rules()
     }
 
+    /// Default test-path rules for a Node.js (JS/TS) repository.
+    pub fn node_default() -> Self {
+        let globs: Vec<String> = crate::lang::node::TEST_GLOBS
+            .iter()
+            .map(|g| (*g).to_string())
+            .collect();
+        let mut rules = Self::from_globs(&globs);
+        rules.node_rules = true;
+        rules
+    }
+
+    /// Test-path rules for `spec`. Uses [`Self::node_default`] for unmodified default Node specs
+    /// so `__tests__/` test files and helper/fixture exclusions match harvest, while preserving
+    /// custom `test_paths` overrides for all languages.
+    pub fn for_spec(spec: &crate::spec::EnvSpec) -> Self {
+        if spec.language == crate::spec::Language::Node
+            && spec.test_paths.len() == crate::lang::node::TEST_GLOBS.len()
+            && spec
+                .test_paths
+                .iter()
+                .zip(crate::lang::node::TEST_GLOBS)
+                .all(|(a, b)| a == b)
+        {
+            return Self::node_default();
+        }
+        Self::from_globs(&spec.test_paths)
+    }
+
     pub fn is_test(&self, path: &str) -> bool {
+        if self.node_rules {
+            return crate::lang::node::is_test_path(path);
+        }
         self.patterns.iter().any(|p| p.is_match(path))
     }
 
