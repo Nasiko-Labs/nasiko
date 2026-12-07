@@ -131,14 +131,10 @@ fn err_json_with_code(status: StatusCode, message: &str, code: &str) -> axum::re
 }
 
 /// The planner's failure as a response: a missing or refused key is the provider's refusal
-/// (`502`, code `llm_key_rejected`, naming whose key), a call the workflow call gate refused is
-/// `403` with code `workflow_call_refused` and the gate's reason as it is, anything else is a plan
-/// the model could not produce (`422`).
+/// (`502`, code `llm_key_rejected`, naming whose key), anything else is a plan the model could
+/// not produce (`422`).
 fn planning_failed(error: &LlmError) -> axum::response::Response {
     match error {
-        LlmError::Refused(reason) => {
-            err_json_with_code(StatusCode::FORBIDDEN, reason, "workflow_call_refused")
-        }
         LlmError::KeyRejected(_) | LlmError::NoKey => err_json_with_code(
             StatusCode::BAD_GATEWAY,
             &format!("AI drafting failed: {error}"),
@@ -256,6 +252,11 @@ struct ExecWithWorkflowRow {
     workflow_name: Option<String>,
     /// "active" | "deleted", or None if the workflow row itself is gone.
     workflow_status: Option<String>,
+    /// "dynamic" for an orchestrator `run_dynamic_workflow` run (no `mafs` row, definition
+    /// inline in `maf_json`), else "workflow".
+    kind: String,
+    /// Inline definition, selected only for dynamic runs (titles their steps).
+    dynamic_maf_json: Option<String>,
 }
 
 // ─── Response types ────────────────────────────────────────────────────────
@@ -439,6 +440,26 @@ struct ExecWithWorkflowResponse {
     created_at: DateTime<Utc>,
     workflow_name: Option<String>,
     workflow_status: Option<String>,
+    kind: String,
+    /// `step_id` -> task, from the inline definition of a dynamic run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_labels: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// `step_id` -> `task_description` from an inline MAF definition.
+fn step_labels_of(maf_json: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let def: serde_json::Value = serde_json::from_str(maf_json).ok()?;
+    let labels: serde_json::Map<_, _> = def
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .filter_map(|s| {
+            let id = s.get("step_id")?.as_str()?;
+            let task = s.get("task_description")?.as_str()?;
+            Some((id.to_string(), serde_json::Value::String(task.to_string())))
+        })
+        .collect();
+    (!labels.is_empty()).then_some(labels)
 }
 
 fn exec_with_workflow_row_to_response(row: ExecWithWorkflowRow) -> ExecWithWorkflowResponse {
@@ -464,6 +485,8 @@ fn exec_with_workflow_row_to_response(row: ExecWithWorkflowRow) -> ExecWithWorkf
         created_at: row.created_at,
         workflow_name: row.workflow_name,
         workflow_status: row.workflow_status,
+        kind: row.kind,
+        step_labels: row.dynamic_maf_json.as_deref().and_then(step_labels_of),
     }
 }
 
@@ -1779,6 +1802,23 @@ async fn delete_maf(
         Some(u) => u,
         None => return unauthorized(),
     };
+    match delete_workflow(&state, &claims, user_id, id).await {
+        Ok(()) => ok_json(StatusCode::OK, serde_json::Value::Null, "Workflow deleted successfully"),
+        Err((status, message)) => err_json(status, &message),
+    }
+}
+
+/// The whole of `DELETE /maf/workflow/{id}`: ownership (or superuser) check and
+/// soft delete (`status = 'deleted'`). Shared with the `cp_delete_workflow` tool.
+pub(crate) async fn delete_workflow(
+    state: &AppState,
+    claims: &Claims,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<(), (StatusCode, String)> {
+    let forbidden = |m: &str| Err((StatusCode::FORBIDDEN, m.to_string()));
+    let not_found = |_: &str| Err((StatusCode::NOT_FOUND, "workflow not found".to_string()));
+    let internal_err = |e: sqlx::Error| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
 
     // Ownership check before soft-delete — superuser may delete any workflow (same
     // owner-or-superuser convention as agent management elsewhere).
@@ -1801,10 +1841,8 @@ async fn delete_maf(
     .await
     {
         // 204 No Content can't legally carry a body, so a successful delete
-        // now returns 200 with the same envelope as every other response.
-        Ok(r) if r.rows_affected() > 0 => {
-            ok_json(StatusCode::OK, serde_json::Value::Null, "Workflow deleted successfully")
-        }
+        // returns 200 with the same envelope as every other response.
+        Ok(r) if r.rows_affected() > 0 => Ok(()),
         Ok(_) => not_found("workflow"),
         Err(e) => internal_err(e),
     }
@@ -1854,13 +1892,31 @@ async fn run_workflow(
         }
     };
 
+    match start_run(&state, &claims, user_id, id, content.as_deref()).await {
+        Ok(data) => ok_json(StatusCode::ACCEPTED, data, "Execution started successfully"),
+        Err((status, message)) => err_json(status, &message),
+    }
+}
+
+/// The whole of `POST /maf/workflow/{id}/run` after request parsing: access and
+/// per-step agent ACL, policy check, execution row with its `maf_json` snapshot,
+/// and the Redis enqueue. Shared with the control-plane MCP `cp_run_workflow`
+/// tool so both start runs identically. Errors carry the HTTP status to return.
+pub(crate) async fn start_run(
+    state: &AppState,
+    claims: &Claims,
+    user_id: Uuid,
+    id: Uuid,
+    content: Option<&str>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let internal = |e: &dyn std::fmt::Display| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     // A public workflow runs as the caller: the execution row below is theirs,
     // and the agent check below asks about their access, not the owner's.
     let maf = match fetch_maf(&state.db, id, user_id).await {
         Ok(Some(r)) if can_use(&r, user_id) => r,
-        Ok(Some(_)) => return forbidden("not owned by caller"),
-        Ok(None) => return not_found("workflow"),
-        Err(e) => return internal_err(e),
+        Ok(Some(_)) => return Err((StatusCode::FORBIDDEN, "not owned by caller".into())),
+        Ok(None) => return Err((StatusCode::NOT_FOUND, "workflow not found".into())),
+        Err(e) => return Err(internal(&e)),
     };
 
     // Re-check agent access at run time, not just at create/update time.
@@ -1886,11 +1942,13 @@ async fn run_workflow(
             // been decomposed yet — so the message names what turns one into a
             // workflow with steps.
             if def.steps.is_empty() {
-                return bad_request(
+                return Err((
+                    StatusCode::BAD_REQUEST,
                     "this workflow has no steps to run — send its instruction to \
                      POST /api/maf/workflow/from-instruction, which decomposes it \
-                     and assigns an agent to each step",
-                );
+                     and assigns an agent to each step"
+                        .into(),
+                ));
             }
 
             let mut checked: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
@@ -1898,10 +1956,13 @@ async fn run_workflow(
                 if !checked.insert(step.agent_id) {
                     continue;
                 }
-                if !crate::acl::can_access_agent(&state, &claims, step.agent_id).await {
-                    return forbidden(&format!(
-                        "step {}: agent '{}' is no longer accessible to you",
-                        step.step_index, step.agent_name
+                if !crate::acl::can_access_agent(state, claims, step.agent_id).await {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "step {}: agent '{}' is no longer accessible to you",
+                            step.step_index, step.agent_name
+                        ),
                     ));
                 }
             }
@@ -1910,14 +1971,19 @@ async fn run_workflow(
         // A workflow row whose JSON no longer parses can't be run at all, and
         // failing closed here is what keeps the ACL check from being
         // bypassable by storing malformed JSON.
-        Err(e) => return bad_request(&format!("workflow definition is invalid: {e}")),
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("workflow definition is invalid: {e}"),
+            ));
+        }
     };
     if let Err(refused) = state
         .maf_policy
-        .check_run(&state.db, user_id, &def, content.as_deref())
+        .check_run(&state.db, user_id, &def, content)
         .await
     {
-        return policy_refused(&refused);
+        return Err(refused.status_and_message());
     }
     // No key check here: many runs never call the model (a step prompt without placeholders, no
     // final-output instruction), so they must run without one. A run that does need the model
@@ -1945,13 +2011,13 @@ async fn run_workflow(
     .await
     {
         Ok(row) => row,
-        Err(e) => return internal_err(e),
+        Err(e) => return Err(internal(&e)),
     };
 
     // Enqueue to Redis stream
     let mut redis_conn = match state.redis.connection().await {
         Ok(c) => c,
-        Err(e) => return internal_err(format!("redis connection failed: {e}")),
+        Err(e) => return Err(internal(&format!("redis connection failed: {e}"))),
     };
 
     let mut xadd = redis::cmd("XADD");
@@ -1966,7 +2032,7 @@ async fn run_workflow(
     // Omit the field entirely when there's no run-time content, rather than
     // writing an empty string — keeps worker.rs's parse_job()/Job.content
     // distinguishing "no content given" from "content given but empty".
-    if let Some(content) = &content {
+    if let Some(content) = content {
         xadd.arg("content").arg(content);
     }
     let enqueue: redis::RedisResult<String> = xadd.query_async(&mut redis_conn).await;
@@ -1977,7 +2043,7 @@ async fn run_workflow(
             .bind(exec_id)
             .execute(&state.db)
             .await;
-        return internal_err(format!("failed to enqueue job: {e}"));
+        return Err(internal(&format!("failed to enqueue job: {e}")));
     }
 
     // Fresh count including the execution just created, so the caller can
@@ -1991,15 +2057,11 @@ async fn run_workflow(
     .await
     .unwrap_or(0);
 
-    ok_json(
-        StatusCode::ACCEPTED,
-        serde_json::json!({
-            "execution_id": exec_id,
-            "execution_number": exec_number,
-            "execution_count": execution_count,
-        }),
-        "Execution started successfully",
-    )
+    Ok(serde_json::json!({
+        "execution_id": exec_id,
+        "execution_number": exec_number,
+        "execution_count": execution_count,
+    }))
 }
 
 // ─── 7. GET /maf/workflow/result/{exec_id} ────────────────────────────────
@@ -2120,7 +2182,10 @@ async fn list_all_executions(
         r#"SELECT e.id, e.execution_number, e.maf_id, e.user_id, e.status, e.attempt_count,
                   e.max_attempts, e.tokens_used, e.started_at, e.completed_at, e.duration_ms,
                   e.output, e.step_results::text AS step_results, e.error, e.created_at,
-                  m.name AS workflow_name, m.status AS workflow_status
+                  m.name AS workflow_name, m.status AS workflow_status,
+                  CASE WHEN e.maf_id IS NULL AND e.maf_json IS NOT NULL
+                       THEN 'dynamic' ELSE 'workflow' END AS kind,
+                  CASE WHEN e.maf_id IS NULL THEN e.maf_json::text END AS dynamic_maf_json
            FROM maf_executions e
            LEFT JOIN mafs m ON m.id = e.maf_id
            WHERE e.user_id = $1
@@ -2262,29 +2327,39 @@ async fn stop_execution(
     let Some(user_id) = parse_user_id(&claims) else {
         return unauthorized();
     };
-    let report =
-        match stop::stop_in_db(&state.db, user_id, stop::StopScope::Executions(&[id])).await {
-            Ok(report) => report,
-            Err(e) => return internal_err(e),
-        };
-    notify_workers(&state, &report).await;
-
-    if let Some((_, previous_status)) = report.stopped.into_iter().next() {
-        return ok_json(
+    match stop_one_execution(&state, user_id, id).await {
+        Ok(previous_status) => ok_json(
             StatusCode::OK,
             StoppedExecution {
                 id,
                 previous_status,
             },
             "Execution stopped",
-        );
+        ),
+        Err((status, message)) => err_json(status, &message),
+    }
+}
+
+/// The whole of `POST /maf/execution/{id}/stop`: `stop_in_db` plus worker
+/// notification. Returns the status the run had. Shared with `cp_stop_execution`.
+pub(crate) async fn stop_one_execution(
+    state: &AppState,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<String, (StatusCode, String)> {
+    let report = stop::stop_in_db(&state.db, user_id, stop::StopScope::Executions(&[id]))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    notify_workers(state, &report).await;
+    if let Some((_, previous_status)) = report.stopped.into_iter().next() {
+        return Ok(previous_status);
     }
     match report.already_finished.first() {
-        Some((_, status)) => err_json(
+        Some((_, status)) => Err((
             StatusCode::CONFLICT,
-            &format!("execution already finished: {status}"),
-        ),
-        None => not_found("execution"),
+            format!("execution already finished: {status}"),
+        )),
+        None => Err((StatusCode::NOT_FOUND, "execution not found".into())),
     }
 }
 
@@ -2675,10 +2750,7 @@ async fn generate_maf(
             state.config.openai_base_url.clone(),
             crate::state::explicit_openai_model(&state.config.openai_model).unwrap_or_default(),
         )
-        .with_backend(crate::workflow_call_gate::GatedLlmBackend::wrap(
-            std::sync::Arc::clone(&state.llm_backend),
-            state.workflow_call_gate.clone(),
-        ))
+        .with_backend(std::sync::Arc::clone(&state.llm_backend))
         .with_call(nasiko_orchestrator::llm_backend::LlmCallContext {
             user_id,
             component: nasiko_orchestrator::llm_backend::PlatformComponent::MafPlanner.to_string(),
@@ -2884,15 +2956,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_planner_call_the_gate_refused_is_a_403_with_its_reason_as_it_is() {
-        let response = planning_failed(&LlmError::Refused("no more calls today".into()));
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body = body_json(response).await;
-        assert_eq!(body["code"], "workflow_call_refused");
-        assert_eq!(body["message"], "no more calls today");
-    }
-
-    #[tokio::test]
     async fn any_other_planning_failure_stays_a_422_without_a_code() {
         let response = planning_failed(&LlmError::Other("planner returned zero steps".into()));
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -2938,6 +3001,8 @@ mod tests {
             created_at: Utc::now(),
             workflow_name: None,
             workflow_status: None,
+            kind: "workflow".to_string(),
+            step_labels: None,
         }
     }
 

@@ -154,6 +154,19 @@ impl ContextManager {
         });
     }
 
+    /// The IP-3 compressed form of one tool result, as `push_tool_result` would store it.
+    /// Not tallied: the caller also pushes the batch, which records the saving once.
+    pub fn compress_tool_result(&self, tool_names: &[&str], content: &str) -> String {
+        if tool_names
+            .iter()
+            .any(|name| self.config.uncompressed_tools.contains(*name))
+        {
+            content.to_string()
+        } else {
+            nasiko_compress::compress(content, &self.config.compress).into_text()
+        }
+    }
+
     /// A batch containing any tool in `uncompressed_tools` is stored verbatim.
     pub fn push_tool_result(&mut self, tool_names: &[&str], content: &str) {
         let opted_out = tool_names

@@ -269,20 +269,6 @@ pub async fn create_connector(db: &PgPool, c: &NewConnector) -> Result<McpConnec
     Ok(row)
 }
 
-/// Whether the connector is shared with everyone (an admin's public grant).
-pub async fn is_public_connector(db: &PgPool, id: Uuid) -> Result<bool> {
-    let public = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS(
-               SELECT 1 FROM mcp_connector_grants
-               WHERE connector_id = $1 AND grant_type = 'public' AND grantee_id = '*'
-           )"#,
-    )
-    .bind(id)
-    .fetch_one(db)
-    .await?;
-    Ok(public)
-}
-
 pub async fn get_connector_by_id(db: &PgPool, id: Uuid) -> Result<Option<McpConnector>> {
     let row = sqlx::query_as::<_, McpConnector>("SELECT * FROM mcp_connectors WHERE id = $1")
         .bind(id)
@@ -489,6 +475,27 @@ pub async fn list_auto_enabled_system_connector_ids(
     .fetch_all(db)
     .await?;
     Ok(ids)
+}
+
+/// True when `user_id` owns `agent_id` or holds a direct `user` grant on it.
+/// Public-only access does not count: such agents need approval to read the
+/// user's workspace (see `protocol::workspace_read_needs_approval`).
+pub async fn agent_owned_or_granted(db: &PgPool, agent_id: Uuid, user_id: Uuid) -> Result<bool> {
+    let ok = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM agents a
+             WHERE a.id = $1 AND a.deleted_at IS NULL
+               AND (a.owner_id = $2
+                    OR EXISTS (SELECT 1 FROM agent_grants g
+                               WHERE g.agent_id = a.id
+                                 AND g.grant_type = 'user'
+                                 AND g.grantee_id = $2::text)))"#,
+    )
+    .bind(agent_id)
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
+    Ok(ok)
 }
 
 pub async fn list_coding_agent_owner_toolkit_ids(db: &PgPool, agent_id: Uuid) -> Result<Vec<Uuid>> {

@@ -83,7 +83,12 @@ pub fn tool_schema() -> serde_json::Value {
                             depends_on lists positions of tasks whose results are needed first.",
             "parameters": {
                 "type": "object",
-                "properties": {"tasks": {"type": "array", "items": {
+                "properties": {
+                  // Scored by the delegation policy (confidence bar) like `call_agent_*`;
+                  // without it every call is refused.
+                  "confidence": {"type": "integer", "minimum": 0, "maximum": 100,
+                      "description": "How confident (0-100) you are that this workflow is the right way to answer."},
+                  "tasks": {"type": "array", "items": {
                     "type": "object",
                     "properties": {
                         "agent": {"type": "string"},
@@ -92,7 +97,7 @@ pub fn tool_schema() -> serde_json::Value {
                     },
                     "required": ["agent", "task"]
                 }}},
-                "required": ["tasks"]
+                "required": ["confidence", "tasks"]
             }
         }
     })

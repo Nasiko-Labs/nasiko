@@ -68,27 +68,130 @@ fn classify_tool_result(result: &Result<String, ToolSetError>) -> ToolOutcome {
 /// End one agent call's in-flight handle (see `CallGuard::before_call`) once `toolset.call()`
 /// has returned. A pause is the agent answering with a question, so only an ordinary error
 /// counts as a failed call. The handle is dropped here, which is what ends the call's span.
-fn finish_agent_call(
-    handle: Option<Box<dyn AgentCallHandle>>,
-    result: &Result<String, ToolSetError>,
-) {
-    let Some(mut handle) = handle else {
-        return;
-    };
+/// Returns the agents the guard admitted, so the caller can balance them with `after_call`.
+fn finish_agent_call(call: GuardedCall, result: &Result<String, ToolSetError>) -> Vec<String> {
     let paused = matches!(
         classify_tool_result(result),
         ToolOutcome::AwaitingHuman { .. }
     );
-    handle.set_succeeded(result.is_ok() || paused);
+    let failed_workflow = result
+        .as_ref()
+        .is_ok_and(|out| call.primary.is_none() && workflow_failed(DYNAMIC_WORKFLOW_TOOL, out));
+    for mut handle in call.handles {
+        handle.set_succeeded((result.is_ok() && !failed_workflow) || paused);
+    }
+    call.agents
+}
+
+/// The built-in fan-out tool (`nasiko_orchestrator::maf::delegate::TOOL_NAME`). It runs agent
+/// calls, so it goes through the same policy, flow-guard and retry gates as `call_agent_*`.
+const DYNAMIC_WORKFLOW_TOOL: &str = "run_dynamic_workflow";
+
+/// Agent names of a `run_dynamic_workflow` call's tasks (`{"tasks": [...]}` or a bare array).
+fn workflow_task_agents(args: &serde_json::Value) -> Vec<String> {
+    args.get("tasks")
+        .unwrap_or(args)
+        .as_array()
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|t| t.get("agent").and_then(|a| a.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `run_dynamic_workflow` reports its failures as `Ok` text (so the planner can read them);
+/// these prefixes mark such a result as a failed call.
+fn workflow_failed(tool_name: &str, output: &str) -> bool {
+    tool_name == DYNAMIC_WORKFLOW_TOOL
+        && [
+            "run_dynamic_workflow failed",
+            "run_dynamic_workflow rejected",
+            "invalid run_dynamic_workflow args",
+        ]
+        .iter()
+        .any(|p| output.starts_with(p))
+}
+
+/// Does this tool make agent calls (and so face policy, flow budget and retry limits)?
+fn is_delegating_tool(name: &str) -> bool {
+    is_agent_tool(name) || name == DYNAMIC_WORKFLOW_TOOL
+}
+
+/// The flow-guard admission of one tool call: one handle per admitted agent call.
+#[derive(Default)]
+struct GuardedCall {
+    handles: Vec<Box<dyn AgentCallHandle>>,
+    agents: Vec<String>,
+    /// Index of the handle that routes the call (`call_agent_*` only); a workflow's
+    /// per-task handles only count budget.
+    primary: Option<usize>,
+}
+
+impl GuardedCall {
+    fn primary(&self) -> Option<&dyn AgentCallHandle> {
+        self.primary
+            .and_then(|i| self.handles.get(i))
+            .map(|h| h.as_ref())
+    }
+}
+
+/// Admits one tool call against the flow guard: the agent of a `call_agent_*` call, every task
+/// of a `run_dynamic_workflow` call (N tasks = N toward fan-out), nothing for other local tools.
+/// On a rejection, the calls already admitted are released again.
+async fn acquire_guard(
+    guard: Option<&dyn CallGuard>,
+    tc: &ToolCall,
+    agent_display: &str,
+) -> Result<GuardedCall, String> {
+    let name = tc.function.name.as_str();
+    let mut call = GuardedCall::default();
+    let Some(g) = guard else {
+        return Ok(call);
+    };
+    let targets = if is_agent_tool(name) {
+        call.primary = Some(0);
+        vec![agent_display.to_string()]
+    } else if name == DYNAMIC_WORKFLOW_TOOL {
+        workflow_task_agents(&tc.function.arguments)
+    } else {
+        Vec::new()
+    };
+    for agent in targets {
+        match g.before_call(&agent).await {
+            Ok(handle) => {
+                call.handles.push(handle);
+                call.agents.push(agent);
+            }
+            Err(reason) => {
+                release_guard(Some(g), &call.agents, 0).await;
+                return Err(reason);
+            }
+        }
+    }
+    Ok(call)
+}
+
+/// Balances `acquire_guard`'s `before_call`s, splitting the completion's tokens across them.
+async fn release_guard(guard: Option<&dyn CallGuard>, agents: &[String], tokens: u64) {
+    let Some(g) = guard else {
+        return;
+    };
+    let each = tokens / agents.len().max(1) as u64;
+    for agent in agents {
+        g.after_call(agent, each).await;
+    }
 }
 
 /// What the policy + call-guard gate decided for one tool call.
 enum CallAdmission {
     /// Already reported on `tx` and pushed onto `results_for_context`; skip the call.
     Blocked,
-    /// Cleared every gate. Carries the guard's in-flight handle (`None` without a guard),
+    /// Cleared every gate. Carries the guard's in-flight handles (none without a guard),
     /// held across the call and passed to `finish_agent_call` once it returns.
-    Admitted(Option<Box<dyn AgentCallHandle>>),
+    Admitted(GuardedCall),
 }
 
 /// Attribute one completion's total token cost evenly across the tool calls
@@ -110,7 +213,7 @@ fn policy_refusal(config: &OrchestratorConfig, tc: &ToolCall) -> Option<String> 
     // Only A2A agent tools carry the `confidence` argument the policy scores;
     // local extra tools (control-plane `cp_*`, `run_dynamic_workflow`) are not
     // delegation decisions and must not be rejected for lacking it.
-    if !is_agent_tool(&tc.function.name) {
+    if !is_delegating_tool(&tc.function.name) {
         return None;
     }
     config
@@ -253,7 +356,7 @@ const MAX_AGENT_FAILURES: usize = 2;
 /// (`write_file`, `bash`, ...) failing on bad arguments is a fixable model error, and
 /// blocking it strands the run (e.g. no way left to create files or run tests).
 fn record_failure(failures: &mut HashMap<String, usize>, tool_name: &str) {
-    if is_agent_tool(tool_name) {
+    if is_delegating_tool(tool_name) {
         *failures.entry(tool_name.to_string()).or_default() += 1;
     }
 }
@@ -363,11 +466,8 @@ async fn admit_call(
     }
 
     // Local tools are not agent calls: they must not use fan-out/depth budget.
-    let Some(g) = guard.filter(|_| is_agent_tool(name)) else {
-        return CallAdmission::Admitted(None);
-    };
-    match g.before_call(agent_display).await {
-        Ok(handle) => CallAdmission::Admitted(Some(handle)),
+    match acquire_guard(guard, tc, agent_display).await {
+        Ok(call) => CallAdmission::Admitted(call),
         Err(reason) => {
             let _ = tx
                 .send(OrchestratorEvent::PolicyRejected {
@@ -523,7 +623,13 @@ pub enum ApiKeySource {
 }
 
 /// Splits native history into the request's prompt (last message) and prior chat history.
-fn native_request_messages(history: &[Message]) -> (Message, Vec<Message>) {
+/// A non-empty `reminder` (the policy's per-turn restatement) becomes the prompt itself, after
+/// the whole history, so it is the last text the model reads without growing the history.
+fn native_request_messages(history: &[Message], reminder: &str) -> (Message, Vec<Message>) {
+    let reminder = reminder.trim();
+    if !reminder.is_empty() {
+        return (Message::user(reminder), history.to_vec());
+    }
     let (last, prior) = history
         .split_last()
         .expect("native history starts with the user query");
@@ -927,10 +1033,9 @@ impl Orchestrator {
                     }
 
                     // Enforce call guard
-                    let mut call_handle = None;
-                    if let Some(g) = self.guard.as_ref().filter(|_| is_agent_tool(name)) {
-                        match g.before_call(&agent_display).await {
-                            Ok(handle) => call_handle = Some(handle),
+                    let call_handle =
+                        match acquire_guard(self.guard.as_deref(), tc, &agent_display).await {
+                            Ok(call) => call,
                             Err(reason) => {
                                 tracing::warn!(tool = %name, %reason, "call guard blocked");
                                 trace.tool_calls.push(ToolCallTrace {
@@ -941,12 +1046,11 @@ impl Orchestrator {
                                 results_for_context.push(format!("[{}] Blocked: {}", name, reason));
                                 continue;
                             }
-                        }
-                    }
+                        };
 
                     tracing::info!(turn = turn_idx + 1, tool = %name, "executing tool");
 
-                    let target = call_handle.as_ref().and_then(|h| h.target());
+                    let target = call_handle.primary().and_then(|h| h.target());
                     let result = traced_tool_call(
                         name,
                         &tc.id,
@@ -954,7 +1058,7 @@ impl Orchestrator {
                         with_call_target(target, toolset.call(name, args_str)),
                     )
                     .await;
-                    finish_agent_call(call_handle, &result);
+                    let guarded_agents = finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to trace or reason over — stop the whole run
                     // immediately, before it's recorded as just another failed/successful call.
@@ -964,8 +1068,8 @@ impl Orchestrator {
                         pause,
                     } = classify_tool_result(&result)
                     {
-                        if let Some(g) = &self.guard {
-                            g.after_call(&agent_display, tokens_per_call).await;
+                        if let Some(g) = self.guard.as_deref() {
+                            release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                         }
                         // Preserve any earlier calls in this same batch that already completed
                         // before this one paused — without this, they're silently discarded here,
@@ -1003,19 +1107,22 @@ impl Orchestrator {
 
                     match result {
                         Ok(output) => {
-                            if let Some(g) = &self.guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                            if let Some(g) = self.guard.as_deref() {
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             results_for_context.push(format!("[{}] Result: {}", name, output));
                             delegated = true;
+                            if workflow_failed(name, &output) {
+                                record_failure(&mut failures, name);
+                            }
                         }
                         Err(e) => {
                             // Balance the before_call() depth increment even on
                             // failure — otherwise a failed tool call permanently
                             // leaks flow-depth and later legitimate calls in the
                             // same flow get falsely rejected with MaxDepthExceeded.
-                            if let Some(g) = &self.guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                            if let Some(g) = self.guard.as_deref() {
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             tracing::warn!(tool = %name, error = %e, "tool failed");
                             record_failure(&mut failures, name);
@@ -1310,7 +1417,7 @@ async fn run_stream_inner(
 
         if use_non_streaming {
             let mut req = (if config.native_history {
-                let (prompt, prior) = native_request_messages(&history);
+                let (prompt, prior) = native_request_messages(&history, policy_reminder);
                 model.completion_request(prompt).messages(prior)
             } else {
                 model.completion_request(Message::user(&user_prompt))
@@ -1466,7 +1573,7 @@ async fn run_stream_inner(
                         .await;
 
                     let started = std::time::Instant::now();
-                    let target = call_handle.as_ref().and_then(|h| h.target());
+                    let target = call_handle.primary().and_then(|h| h.target());
                     let result = traced_tool_call(
                         name,
                         &tc.id,
@@ -1475,7 +1582,7 @@ async fn run_stream_inner(
                     )
                     .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
-                    finish_agent_call(call_handle, &result);
+                    let guarded_agents = finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to relay as ToolResult or reason over — stop
                     // this run immediately, before the LLM ever sees it as a completed call.
@@ -1487,7 +1594,7 @@ async fn run_stream_inner(
                     // sending it again here would deliver it twice to a2a_dispatch.rs.
                     if let ToolOutcome::AwaitingHuman { .. } = classify_tool_result(&result) {
                         if let Some(g) = guard {
-                            g.after_call(&agent_display, tokens_per_call).await;
+                            release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                         }
                         // Preserve any earlier calls in this same batch that already completed
                         // before this one paused — without this, they're silently discarded here,
@@ -1512,7 +1619,7 @@ async fn run_stream_inner(
                     match &result {
                         Ok(output) => {
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
@@ -1525,6 +1632,9 @@ async fn run_stream_inner(
                                 .await;
                             results_for_context.push(format!("[{}] Result: {}", name, output));
                             delegated = true;
+                            if workflow_failed(name, output) {
+                                record_failure(&mut failures, name);
+                            }
                         }
                         Err(e) => {
                             // Balance the before_call() depth increment even on
@@ -1532,7 +1642,7 @@ async fn run_stream_inner(
                             // leaks flow-depth and later legitimate calls in the
                             // same flow get falsely rejected with MaxDepthExceeded.
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let err_str = e.to_string();
                             record_failure(&mut failures, name);
@@ -1555,7 +1665,11 @@ async fn run_stream_inner(
                     history.extend(native_turn_messages(
                         &text_parts.join(""),
                         &tool_calls,
-                        &results_for_context,
+                        &results_for_context
+                            .iter()
+                            .zip(&tool_calls)
+                            .map(|(r, tc)| context.compress_tool_result(&[tc.function.name.as_str()], r))
+                            .collect::<Vec<_>>(),
                     ));
                 }
                 context.push_tool_result(
@@ -1587,7 +1701,7 @@ async fn run_stream_inner(
         } else {
             // Streaming path (turn 0 or when we want real-time output)
             let mut req = (if config.native_history {
-                let (prompt, prior) = native_request_messages(&history);
+                let (prompt, prior) = native_request_messages(&history, policy_reminder);
                 model.completion_request(prompt).messages(prior)
             } else {
                 model.completion_request(Message::user(&user_prompt))
@@ -1741,7 +1855,7 @@ async fn run_stream_inner(
                         .await;
 
                     let started = std::time::Instant::now();
-                    let target = call_handle.as_ref().and_then(|h| h.target());
+                    let target = call_handle.primary().and_then(|h| h.target());
                     let result = traced_tool_call(
                         name,
                         &tc.id,
@@ -1750,7 +1864,7 @@ async fn run_stream_inner(
                     )
                     .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
-                    finish_agent_call(call_handle, &result);
+                    let guarded_agents = finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to relay as ToolResult or reason over — stop
                     // this run immediately, before the LLM ever sees it as a completed call.
@@ -1762,7 +1876,7 @@ async fn run_stream_inner(
                     // sending it again here would deliver it twice to a2a_dispatch.rs.
                     if let ToolOutcome::AwaitingHuman { .. } = classify_tool_result(&result) {
                         if let Some(g) = guard {
-                            g.after_call(&agent_display, tokens_per_call).await;
+                            release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                         }
                         // Preserve any earlier calls in this same batch that already completed
                         // before this one paused — without this, they're silently discarded here,
@@ -1787,7 +1901,7 @@ async fn run_stream_inner(
                     match &result {
                         Ok(output) => {
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
@@ -1800,6 +1914,9 @@ async fn run_stream_inner(
                                 .await;
                             results_for_context.push(format!("[{}] Result: {}", name, output));
                             delegated = true;
+                            if workflow_failed(name, output) {
+                                record_failure(&mut failures, name);
+                            }
                         }
                         Err(e) => {
                             // Balance the before_call() depth increment even on
@@ -1807,7 +1924,7 @@ async fn run_stream_inner(
                             // leaks flow-depth and later legitimate calls in the
                             // same flow get falsely rejected with MaxDepthExceeded.
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let err_str = e.to_string();
                             record_failure(&mut failures, name);
@@ -1830,7 +1947,11 @@ async fn run_stream_inner(
                     history.extend(native_turn_messages(
                         &text_parts.join(""),
                         &tool_calls,
-                        &results_for_context,
+                        &results_for_context
+                            .iter()
+                            .zip(&tool_calls)
+                            .map(|(r, tc)| context.compress_tool_result(&[tc.function.name.as_str()], r))
+                            .collect::<Vec<_>>(),
                     ));
                 }
                 context.push_tool_result(
@@ -2250,7 +2371,14 @@ mod awaiting_human_tests {
 
     fn finished_with(result: Result<String, ToolSetError>) -> (Option<bool>, bool) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new((None, false)));
-        finish_agent_call(Some(Box::new(RecordingHandle(seen.clone()))), &result);
+        finish_agent_call(
+            GuardedCall {
+                handles: vec![Box::new(RecordingHandle(seen.clone()))],
+                agents: vec!["a".into()],
+                primary: Some(0),
+            },
+            &result,
+        );
         *seen.lock().unwrap()
     }
 
@@ -2750,5 +2878,109 @@ mod extra_tools_tests {
             rx.recv().await,
             Some(OrchestratorEvent::Error { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod dynamic_workflow_gate_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct NoopHandle;
+    impl AgentCallHandle for NoopHandle {
+        fn set_succeeded(&mut self, _: bool) {}
+    }
+
+    /// Admits up to `max` calls, recording each admitted and released agent.
+    struct FanOut {
+        max: usize,
+        admitted: Mutex<Vec<String>>,
+        released: Mutex<Vec<String>>,
+    }
+
+    impl CallGuard for FanOut {
+        fn before_call(&self, target: &str) -> crate::guard::BeforeCallFuture<'_> {
+            let mut a = self.admitted.lock().unwrap();
+            let r: Result<Box<dyn AgentCallHandle>, String> = if a.len() >= self.max {
+                Err("fan-out exceeded".into())
+            } else {
+                a.push(target.to_string());
+                Ok(Box::new(NoopHandle))
+            };
+            Box::pin(async move { r })
+        }
+        fn after_call(
+            &self,
+            target: &str,
+            _: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            self.released.lock().unwrap().push(target.to_string());
+            Box::pin(async {})
+        }
+    }
+
+    fn fan_out(max: usize) -> FanOut {
+        FanOut {
+            max,
+            admitted: Mutex::default(),
+            released: Mutex::default(),
+        }
+    }
+
+    fn workflow_call(n: usize) -> ToolCall {
+        let tasks: Vec<_> = (0..n)
+            .map(|i| serde_json::json!({"agent": format!("a{i}"), "task": "t"}))
+            .collect();
+        let mut tc: ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "c1",
+            "function": {"name": DYNAMIC_WORKFLOW_TOOL, "arguments": {}}
+        }))
+        .unwrap();
+        tc.function.arguments = serde_json::json!({ "tasks": tasks });
+        tc
+    }
+
+    #[tokio::test]
+    async fn each_workflow_task_counts_toward_fan_out() {
+        let g = fan_out(3);
+        let call = acquire_guard(Some(&g), &workflow_call(3), DYNAMIC_WORKFLOW_TOOL)
+            .await
+            .unwrap();
+        assert_eq!(call.agents, vec!["a0", "a1", "a2"]);
+        assert!(call.primary().is_none());
+
+        let g = fan_out(2);
+        assert!(
+            acquire_guard(Some(&g), &workflow_call(3), DYNAMIC_WORKFLOW_TOOL)
+                .await
+                .is_err()
+        );
+        // The two admitted before the rejection are released again.
+        assert_eq!(*g.released.lock().unwrap(), vec!["a0", "a1"]);
+    }
+
+    #[test]
+    fn workflow_failures_count_toward_the_retry_limit() {
+        assert!(is_delegating_tool(DYNAMIC_WORKFLOW_TOOL));
+        assert!(workflow_failed(
+            DYNAMIC_WORKFLOW_TOOL,
+            "run_dynamic_workflow rejected: x"
+        ));
+        assert!(!workflow_failed(DYNAMIC_WORKFLOW_TOOL, "all good"));
+        let mut failures = HashMap::new();
+        record_failure(&mut failures, DYNAMIC_WORKFLOW_TOOL);
+        record_failure(&mut failures, DYNAMIC_WORKFLOW_TOOL);
+        assert!(gave_up_on(&failures, DYNAMIC_WORKFLOW_TOOL));
+    }
+
+    #[test]
+    fn native_history_ends_with_the_policy_reminder() {
+        let history = vec![Message::user("q")];
+        let (prompt, prior) = native_request_messages(&history, "\n\nRULES: cite agents");
+        assert_eq!(prompt, Message::user("RULES: cite agents"));
+        assert_eq!(prior, history);
+        let (prompt, prior) = native_request_messages(&history, "");
+        assert_eq!(prompt, Message::user("q"));
+        assert!(prior.is_empty());
     }
 }

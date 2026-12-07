@@ -71,9 +71,9 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "workflow_id": { "type": "string", "description": "Workflow UUID" },
-                    "prompt": { "type": "string", "description": "Input prompt for the workflow" }
+                    "prompt": { "type": "string", "description": "Optional run-time input for this run (spliced into step 0)" }
                 },
-                "required": ["workflow_id", "prompt"]
+                "required": ["workflow_id"]
             }
         }),
         json!({
@@ -222,18 +222,6 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "cp_respond_hitl",
-            "description": "Submit a response to a pending HITL request.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "request_id": { "type": "string", "description": "HITL request UUID" },
-                    "response": { "type": "string", "description": "User's response or decision" }
-                },
-                "required": ["request_id", "response"]
-            }
-        }),
-        json!({
             "name": "cp_list_secrets",
             "description": "List secret names stored for the authenticated user (values are never returned).",
             "inputSchema": {
@@ -315,7 +303,7 @@ pub async fn call_tool(
         "cp_get_agent" => get_agent(state, claims, args).await,
         "cp_list_workflows" => list_workflows(state, user_id, args).await,
         "cp_create_workflow" => create_workflow(state, user_id, args).await,
-        "cp_run_workflow" => run_workflow(state, user_id, args).await,
+        "cp_run_workflow" => run_workflow(state, claims, user_id, args).await,
         "cp_get_execution" => get_execution(state, user_id, args).await,
         "cp_list_traces" => list_traces(state, user_id, args).await,
         "cp_search_catalog" => search_catalog(state, user_id, claims.is_superuser, args).await,
@@ -325,11 +313,10 @@ pub async fn call_tool(
         "cp_delete_agent" => delete_agent(state, claims, args).await,
         "cp_agent_logs" => agent_logs(state, claims, args).await,
         "cp_update_workflow" => update_workflow(state, user_id, args).await,
-        "cp_delete_workflow" => delete_workflow(state, user_id, args).await,
+        "cp_delete_workflow" => delete_workflow(state, claims, user_id, args).await,
         "cp_list_executions" => list_executions(state, user_id, args).await,
         "cp_stop_execution" => stop_execution(state, user_id, args).await,
         "cp_list_hitl_requests" => list_hitl_requests(state, user_id, args).await,
-        "cp_respond_hitl" => respond_hitl(state, user_id, args).await,
         "cp_list_secrets" => list_secrets(state, user_id).await,
         "cp_delete_secret" => delete_secret(state, user_id, args).await,
         "cp_list_llm_configs" => list_llm_configs(state, user_id, args).await,
@@ -629,47 +616,27 @@ async fn create_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result
     }))
 }
 
-async fn run_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
-    let wf_str = args
-        .get("workflow_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing workflow_id".to_string())?;
-    let workflow_id = Uuid::parse_str(wf_str).map_err(|e| format!("invalid workflow_id: {e}"))?;
+/// Same path as `POST /api/maf/workflow/{id}/run` (`crate::maf::start_run`):
+/// per-step agent ACL, policy check, `maf_json` snapshot and Redis enqueue.
+async fn run_workflow(
+    state: &AppState,
+    claims: &Claims,
+    user_id: Uuid,
+    args: Value,
+) -> Result<Value, String> {
+    let workflow_id = parse_uuid_arg(&args, "workflow_id")?;
     let prompt = args
         .get("prompt")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing prompt".to_string())?;
-
-    let exists: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM mafs WHERE id = $1 AND user_id = $2")
-            .bind(workflow_id)
-            .bind(user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| format!("db error: {e}"))?;
-
-    if exists.is_none() {
-        return Err("workflow not found".to_string());
+        .filter(|s| !s.is_empty());
+    let mut out = crate::maf::start_run(state, claims, user_id, workflow_id, prompt)
+        .await
+        .map_err(|(_, msg)| msg)?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("workflow_id".into(), json!(workflow_id));
+        obj.insert("status".into(), json!("pending"));
     }
-
-    let execution_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO maf_executions (id, maf_id, user_id, status, input_prompt) \
-         VALUES ($1, $2, $3, 'pending', $4)",
-    )
-    .bind(execution_id)
-    .bind(workflow_id)
-    .bind(user_id)
-    .bind(prompt)
-    .execute(&state.db)
-    .await
-    .map_err(|e| format!("db error: {e}"))?;
-
-    Ok(json!({
-        "execution_id": execution_id,
-        "workflow_id": workflow_id,
-        "status": "pending",
-    }))
+    Ok(out)
 }
 
 /// Owner-only, superusers included: mirrors the HTTP execution endpoint
@@ -895,28 +862,23 @@ async fn scale_agent(
     Ok(json!({ "agent_id": agent_id, "status": new_status }))
 }
 
+/// Same path as `DELETE /api/agents/{id}` (`catalog::routes::delete_agent`):
+/// harness-agent rules, status `stopped`, token revocation, container teardown.
 async fn delete_agent(state: &AppState, claims: &Claims, args: Value) -> Result<Value, String> {
+    use crate::catalog::routes::DeleteAgentOutcome;
     let agent_id = parse_uuid_arg(&args, "agent_id")?;
+    require_lifecycle(state, claims, agent_id).await?;
     let user_id = claims.user_uuid().map_err(|(_, m)| m.to_string())?;
-    let res = if claims.is_superuser {
-        sqlx::query("UPDATE agents SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL")
-            .bind(agent_id)
-            .execute(&state.db)
-            .await
-    } else {
-        sqlx::query("UPDATE agents SET deleted_at = now() WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL")
-            .bind(agent_id)
-            .bind(user_id)
-            .execute(&state.db)
-            .await
+    match crate::catalog::routes::delete_agent(state, user_id, claims.is_superuser, agent_id).await
+    {
+        DeleteAgentOutcome::Deleted(_) => Ok(json!({ "agent_id": agent_id, "deleted": true })),
+        DeleteAgentOutcome::Forbidden => Err("forbidden: not allowed to delete this agent".into()),
+        DeleteAgentOutcome::NotFound => Err("agent not found".into()),
+        DeleteAgentOutcome::Busy => {
+            Err("a turn is running in one of this agent's sessions; stop it first".into())
+        }
+        DeleteAgentOutcome::Error(e) => Err(format!("delete failed: {e}")),
     }
-    .map_err(|e| format!("db error: {e}"))?;
-    if res.rows_affected() == 0 {
-        return Err("agent not found or not owned by user".to_string());
-    }
-    let cid = nasiko_runtime::ContainerId::from_uuid(agent_id);
-    let _ = state.runtime.destroy(&cid).await;
-    Ok(json!({ "agent_id": agent_id, "deleted": true }))
 }
 
 async fn agent_logs(state: &AppState, claims: &Claims, args: Value) -> Result<Value, String> {
@@ -987,17 +949,17 @@ async fn update_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result
     Ok(json!({ "workflow_id": workflow_id, "name": name, "updated": true }))
 }
 
-async fn delete_workflow(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
+async fn delete_workflow(
+    state: &AppState,
+    claims: &Claims,
+    user_id: Uuid,
+    args: Value,
+) -> Result<Value, String> {
     let workflow_id = parse_uuid_arg(&args, "workflow_id")?;
-    let res = sqlx::query("DELETE FROM mafs WHERE id = $1 AND user_id = $2")
-        .bind(workflow_id)
-        .bind(user_id)
-        .execute(&state.db)
+    // Same soft delete as `DELETE /api/maf/workflow/{id}`.
+    crate::maf::delete_workflow(state, claims, user_id, workflow_id)
         .await
-        .map_err(|e| format!("db error: {e}"))?;
-    if res.rows_affected() == 0 {
-        return Err("workflow not found".to_string());
-    }
+        .map_err(|(_, msg)| msg)?;
     Ok(json!({ "workflow_id": workflow_id, "deleted": true }))
 }
 
@@ -1014,7 +976,8 @@ async fn list_executions(state: &AppState, user_id: Uuid, args: Value) -> Result
         .transpose()
         .map_err(|e| format!("invalid workflow_id: {e}"))?;
 
-    type ExecSummaryRow = (Uuid, Uuid, String, Option<i64>, Option<f64>);
+    // `maf_id` is NULL for dynamic (unsaved) runs.
+    type ExecSummaryRow = (Uuid, Option<Uuid>, String, Option<i64>, Option<f64>);
     let rows: Vec<ExecSummaryRow> = match wf_filter {
         Some(wf_id) => {
             sqlx::query_as(
@@ -1057,19 +1020,15 @@ async fn list_executions(state: &AppState, user_id: Uuid, args: Value) -> Result
 
 async fn stop_execution(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
     let execution_id = parse_uuid_arg(&args, "execution_id")?;
-    let res = sqlx::query(
-        "UPDATE maf_executions SET status = 'stopped', updated_at = now() \
-         WHERE id = $1 AND user_id = $2 AND status IN ('pending', 'running', 'paused')",
-    )
-    .bind(execution_id)
-    .bind(user_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| format!("db error: {e}"))?;
-    if res.rows_affected() == 0 {
-        return Err("execution not found or already finished".to_string());
-    }
-    Ok(json!({ "execution_id": execution_id, "status": "stopped" }))
+    // Same path as `POST /api/maf/execution/{id}/stop`.
+    let previous_status = crate::maf::stop_one_execution(state, user_id, execution_id)
+        .await
+        .map_err(|(_, msg)| msg)?;
+    Ok(json!({
+        "execution_id": execution_id,
+        "status": "stopped",
+        "previous_status": previous_status,
+    }))
 }
 
 async fn list_hitl_requests(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
@@ -1078,9 +1037,9 @@ async fn list_hitl_requests(state: &AppState, user_id: Uuid, args: Value) -> Res
         .and_then(|v| v.as_i64())
         .unwrap_or(20)
         .clamp(1, 100);
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, Value)> = sqlx::query_as(
         "SELECT id, status, question FROM hitl_requests \
-         WHERE user_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT $2",
+         WHERE owner_user_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT $2",
     )
     .bind(user_id)
     .bind(limit)
@@ -1092,28 +1051,6 @@ async fn list_hitl_requests(state: &AppState, user_id: Uuid, args: Value) -> Res
         .map(|(id, status, question)| json!({ "request_id": id, "status": status, "question": question }))
         .collect();
     Ok(json!({ "requests": requests }))
-}
-
-async fn respond_hitl(state: &AppState, user_id: Uuid, args: Value) -> Result<Value, String> {
-    let request_id = parse_uuid_arg(&args, "request_id")?;
-    let response = args
-        .get("response")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing response".to_string())?;
-    let res = sqlx::query(
-        "UPDATE hitl_requests SET status = 'answered', response = $3, updated_at = now() \
-         WHERE id = $1 AND user_id = $2 AND status = 'pending'",
-    )
-    .bind(request_id)
-    .bind(user_id)
-    .bind(response)
-    .execute(&state.db)
-    .await
-    .map_err(|e| format!("db error: {e}"))?;
-    if res.rows_affected() == 0 {
-        return Err("HITL request not found or already answered".to_string());
-    }
-    Ok(json!({ "request_id": request_id, "status": "answered" }))
 }
 
 async fn list_secrets(state: &AppState, user_id: Uuid) -> Result<Value, String> {
@@ -1153,9 +1090,9 @@ async fn list_llm_configs(state: &AppState, user_id: Uuid, args: Value) -> Resul
         .and_then(|v| v.as_i64())
         .unwrap_or(50)
         .clamp(1, 100);
-    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, name, provider, model FROM llm_configs \
-         WHERE user_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT $2",
+         WHERE created_by = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT $2",
     )
     .bind(user_id)
     .bind(limit)

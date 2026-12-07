@@ -1,10 +1,10 @@
 //! Live per-step progress of a MAF run, for callers that watch a run as it happens (the chat
 //! router's `run_dynamic_workflow` tool). Optional: queued runs pass no sink.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Where a step is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     Started,
@@ -28,7 +28,7 @@ impl StepStatus {
 }
 
 /// One step starting or ending.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepEvent {
     pub step_index: usize,
     pub agent: String,
@@ -41,7 +41,7 @@ pub struct StepEvent {
     pub output_tokens: i64,
     pub tokens_used: i64,
     /// On a `Working` event: the tool the step's agent called.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
 }
 

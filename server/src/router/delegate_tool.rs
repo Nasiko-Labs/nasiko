@@ -1,18 +1,19 @@
 //! `run_dynamic_workflow` on the chat path: an extra tool for the ReAct planner that fans a set of
-//! agent tasks out through the MAF DAG driver (`nasiko_orchestrator::maf::delegate`), server-side.
+//! agent tasks out as one MAF DAG run.
 //!
 //! Default on unless `NASIKO_ROUTER_DELEGATE_PARALLEL` is falsy, and offered only when a turn has at
-//! least two candidate agents. Each call is recorded as an ephemeral `maf_executions` row (no
-//! `maf_id`): step progress and token usage land there exactly as for a queued MAF run, and its
-//! LLM calls are billed under that execution id.
+//! least two candidate agents. Each call is queued on the MAF stream like any other workflow run
+//! (an ephemeral `maf_executions` row, no `maf_id`), so the MAF worker owns it: stop, HITL pause and
+//! resume, retries and restarts behave exactly as for a saved workflow.
+//!
+//! The chat turn watches the run without touching the DB: the worker publishes step events on the
+//! execution's Redis lane channel (`nasiko_orchestrator::maf::lanes`) and a final `Done`, after
+//! which the row is read once for the outcome.
 
-use std::sync::Arc;
-
+use futures::StreamExt;
 use nasiko_orchestrator::maf::delegate::{self, DelegateAgent};
-use nasiko_orchestrator::maf::llm::LlmClient;
+use nasiko_orchestrator::maf::lanes::{self, LaneMessage};
 use nasiko_orchestrator::maf::progress::StepEvent;
-use nasiko_orchestrator::maf::types::{RunError, StepOutcome};
-use nasiko_orchestrator::maf::{MafExecutor, MafRunContext};
 use nasiko_react_agent::{ToolDefinition, ToolDyn, ToolError};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -21,6 +22,9 @@ use crate::state::AppState;
 
 /// Env switch for the tool (default on).
 pub const ENV_FLAG: &str = "NASIKO_ROUTER_DELEGATE_PARALLEL";
+
+/// How long a chat turn waits on a run before handing it off to the Runs page.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Whether `run_dynamic_workflow` is offered on a turn with `candidate_count` agents.
 pub fn offered(flag: Option<&str>, candidate_count: usize) -> bool {
@@ -35,54 +39,17 @@ pub fn offered(flag: Option<&str>, candidate_count: usize) -> bool {
 #[derive(Clone)]
 pub struct DelegateDeps {
     pub db: PgPool,
-    pub client: reqwest::Client,
-    pub meter: Arc<dyn nasiko_types::agent_call::AgentCallMeter>,
-    pub targets: Arc<dyn nasiko_orchestrator::AgentTargetResolver>,
-    pub outbound: Arc<dyn nasiko_orchestrator::outbound::OutboundPrefix>,
-    pub clock: nasiko_types::agent_clock::AgentClock,
-    pub flow_guard: Arc<nasiko_flow::FlowGuard>,
-    pub executor: Arc<dyn MafExecutor>,
-    /// MAF's LLM. Platform-key calls are re-scoped to each execution in [`run_one`].
-    pub llm: LlmClient,
-    /// Whether `llm` spends a saved user key (then it is not re-scoped to the router).
-    pub user_key: bool,
+    pub redis: nasiko_redis::SharedRedis,
+    /// Fan-out cap for the run's DAG.
+    pub max_fan_out: usize,
 }
 
 impl DelegateDeps {
-    /// The same seams the MAF worker is wired with (`lib.rs`), for `user_id`'s turn.
-    pub async fn from_state(state: &AppState, user_id: Uuid) -> Self {
-        let saved = nasiko_orchestrator::user_key::saved_openai_key(&state.db, user_id).await;
-        let user_key = saved.is_some();
-        let llm = match saved {
-            Some(k) => LlmClient::new(
-                state.http_client.clone(),
-                k,
-                state.config.openai_base_url.clone(),
-                state.config.openai_model.clone(),
-            ),
-            None => LlmClient::new(
-                state.http_client.clone(),
-                String::new(),
-                state.config.openai_base_url.clone(),
-                crate::state::explicit_openai_model(&state.config.openai_model).unwrap_or_default(),
-            )
-            .with_backend(Arc::clone(&state.llm_backend)),
-        };
+    pub async fn from_state(state: &AppState, _user_id: Uuid) -> Self {
         Self {
             db: state.db.clone(),
-            client: state.agent_client.clone(),
-            meter: state.genai_metrics.agent_call_meter(),
-            targets: Arc::new(crate::agent_resolver::ServerTargetResolver::new(
-                state.clone(),
-            )),
-            outbound: Arc::new(crate::prompt_context::PromptContextOutbound::new(
-                state.prompt_context.clone(),
-            )),
-            clock: state.agent_clock(),
-            flow_guard: Arc::new(state.flow_guard.clone()),
-            executor: state.maf_executor.clone(),
-            llm,
-            user_key,
+            redis: state.redis.clone(),
+            max_fan_out: state.flow_guard.config().max_fan_out as usize,
         }
     }
 }
@@ -207,17 +174,15 @@ impl ToolDyn for DelegateParallelTool {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + Sync + '_>,
     > {
-        // Own task: the run's future is not `Sync`, the join handle is.
+        // Own task: the watch future is not `Sync`, the join handle is. Dropping it only stops
+        // watching; the run itself belongs to the MAF worker.
         let deps = self.deps.clone();
         let agents = self.agents.clone();
         let user_id = self.user_id;
         let progress = self.progress.clone();
         let handle =
             tokio::spawn(async move { run_one(deps, agents, user_id, &args, progress).await });
-        // Dropping the caller's future (client gone, turn cancelled) aborts the run.
-        let abort = AbortOnDrop(handle.abort_handle());
         Box::pin(async move {
-            let _abort = abort;
             match handle.await {
                 Ok(text) => Ok(text),
                 Err(e) => Ok(format!("run_dynamic_workflow failed: {e}")),
@@ -226,7 +191,8 @@ impl ToolDyn for DelegateParallelTool {
     }
 }
 
-/// Validates, records and runs one delegation; every failure becomes text for the planner.
+/// Validates and queues one delegation, then watches its lanes; every failure becomes text for
+/// the planner.
 async fn run_one(
     deps: DelegateDeps,
     agents: Vec<DelegateAgent>,
@@ -242,16 +208,16 @@ async fn run_one(
         Ok(t) => t,
         Err(e) => return e,
     };
-    let max = deps.flow_guard.config().max_fan_out as usize;
     // Validated before a row exists, so a bad call leaves nothing behind.
-    let def = match delegate::to_workflow(&tasks, &agents, max) {
+    let def = match delegate::to_workflow(&tasks, &agents, deps.max_fan_out) {
         Ok((def, _)) => def,
         Err(e) => return format!("run_dynamic_workflow rejected: {e}"),
     };
     let maf_json = serde_json::to_string(&def).unwrap_or_default();
+    // One attempt: a retry would re-call every agent of a chat-planned fan-out.
     let execution_id: Uuid = match sqlx::query_scalar(
-        "INSERT INTO maf_executions (maf_id, user_id, status, attempt_count, max_attempts, started_at, maf_json) \
-         VALUES (NULL, $1, 'running', 1, 1, now(), $2::jsonb) RETURNING id",
+        "INSERT INTO maf_executions (maf_id, user_id, status, max_attempts, maf_json) \
+         VALUES (NULL, $1, 'pending', 1, $2::jsonb) RETURNING id",
     )
     .bind(user_id)
     .bind(&maf_json)
@@ -261,165 +227,152 @@ async fn run_one(
         Ok(id) => id,
         Err(e) => return format!("run_dynamic_workflow failed to start: {e}"),
     };
-    let llm = if deps.user_key {
-        deps.llm.clone()
-    } else {
-        deps.llm
-            .with_call(nasiko_orchestrator::llm_backend::LlmCallContext {
-                user_id,
-                component: "maf".into(),
-                session_id: Some(execution_id.to_string()),
-            })
-    };
-    // Step events are re-tagged with the execution id on their own task, ending with the run.
-    let step_tx = progress.map(|out| {
-        let _ = out.send(DelegateProgress::Started { execution_id });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StepEvent>();
-        tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                let _ = out.send(DelegateProgress::Step {
-                    execution_id,
-                    event,
-                });
-            }
-        });
-        tx
-    });
-    let ctx = MafRunContext {
-        client: &deps.client,
-        agent_calls: &deps.meter,
-        targets: deps.targets.as_ref(),
-        outbound: deps.outbound.as_ref(),
-        clock: deps.clock,
-        db: &deps.db,
-        flow_guard: &deps.flow_guard,
-        llm: &llm,
-        execution_id,
-        user_id,
-        progress: step_tx.as_ref(),
-    };
-    let mut guard = RunGuard {
-        db: deps.db.clone(),
-        execution_id,
-        done: false,
-    };
-    let outcome =
-        delegate::run_delegation(deps.executor.as_ref(), &ctx, &tasks, &agents, None).await;
-    let text = finish(&deps.db, execution_id, outcome).await;
-    guard.done = true;
-    text
-}
 
-/// Aborts the spawned run when the caller's future is dropped.
-struct AbortOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Marks a still-`running` execution `failed` (with spend) if the run panics or is aborted.
-struct RunGuard {
-    db: PgPool,
-    execution_id: Uuid,
-    done: bool,
-}
-
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        let reason = if std::thread::panicking() {
-            "run_dynamic_workflow run panicked"
-        } else {
-            "run_dynamic_workflow run aborted"
-        };
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(execution_id = %self.execution_id, reason, "run_dynamic_workflow: no runtime to record failure");
-            return;
-        };
-        let db = self.db.clone();
-        let execution_id = self.execution_id;
-        rt.spawn(mark_abandoned(db, execution_id, reason));
-    }
-}
-
-async fn mark_abandoned(db: PgPool, execution_id: Uuid, reason: &'static str) {
-    let spend = nasiko_orchestrator::maf::executor::platform_spend(&db, execution_id).await;
-    let written = sqlx::query(
-        "UPDATE maf_executions SET status = 'failed', error = $1, tokens_used = $2, \
-         cost_usd = $3, completed_at = now() WHERE id = $4 AND status = 'running'",
-    )
-    .bind(reason)
-    .bind(spend.total_tokens)
-    .bind(spend.total_cost_usd)
-    .bind(execution_id)
-    .execute(&db)
-    .await;
-    if let Err(e) = written {
-        tracing::warn!(%execution_id, error = %e, "run_dynamic_workflow: abandoned run not recorded");
-    }
-}
-
-/// Records the outcome on the execution row (as the MAF worker does) and words it for the planner.
-async fn finish(db: &PgPool, execution_id: Uuid, outcome: Result<StepOutcome, RunError>) -> String {
-    match outcome {
-        Ok(StepOutcome::Completed(result)) => {
-            let steps = serde_json::to_string(&result.step_results).unwrap_or_default();
-            let written = sqlx::query(
-                r#"UPDATE maf_executions
-                   SET status = 'success', output = $1, step_results = $2::jsonb,
-                       tokens_used = $3, cost_usd = $4, completed_at = now(),
-                       duration_ms = EXTRACT(EPOCH FROM (now() - started_at))::BIGINT * 1000
-                   WHERE id = $5"#,
-            )
-            .bind(&result.output)
-            .bind(&steps)
-            .bind(result.tokens_used)
-            .bind(result.cost_usd)
-            .bind(execution_id)
-            .execute(db)
-            .await;
-            if let Err(e) = written {
-                tracing::warn!(%execution_id, error = %e, "run_dynamic_workflow: result not recorded");
-            }
-            result.output
-        }
-        Ok(StepOutcome::AwaitingHuman(paused)) => {
-            // Step progress was persisted by the executor; only the status flips here.
-            let _ = sqlx::query("UPDATE maf_executions SET status = $1 WHERE id = $2")
-                .bind(nasiko_types::maf::AWAITING_HUMAN)
-                .bind(execution_id)
-                .execute(db)
-                .await;
-            format!(
-                "run_dynamic_workflow paused: task {} needs human input before it can continue ({}). \
-                 Tell the user what is needed: {}",
-                paused.step_index, paused.kind, paused.question
-            )
-        }
+    // Subscribed before the job is queued, so no lane message can be missed.
+    let pubsub = match subscribe(&deps.redis, execution_id).await {
+        Ok(p) => p,
         Err(e) => {
-            let spend = nasiko_orchestrator::maf::executor::platform_spend(db, execution_id).await;
-            let _ = sqlx::query(
-                "UPDATE maf_executions SET status = 'failed', error = $1, tokens_used = $2, \
-                 cost_usd = $3, completed_at = now() WHERE id = $4",
-            )
-            .bind(e.to_string())
-            .bind(spend.total_tokens)
-            .bind(spend.total_cost_usd)
-            .bind(execution_id)
-            .execute(db)
-            .await;
-            format!("run_dynamic_workflow failed: {e}")
+            discard(&deps.db, execution_id).await;
+            return format!("run_dynamic_workflow failed to start: {e}");
         }
+    };
+    if let Err(e) = enqueue(&deps.redis, execution_id, &maf_json, user_id).await {
+        discard(&deps.db, execution_id).await;
+        return format!("run_dynamic_workflow failed to start: {e}");
+    }
+    if let Some(out) = &progress {
+        let _ = out.send(DelegateProgress::Started { execution_id });
+    }
+
+    let mut messages = pubsub.into_on_message();
+    let deadline = tokio::time::sleep(WAIT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            msg = messages.next() => {
+                let Some(msg) = msg else {
+                    // Redis dropped the subscription: the row still has the truth.
+                    return outcome(&deps.db, execution_id).await.unwrap_or_else(|| running(execution_id));
+                };
+                let Ok(payload) = msg.get_payload::<String>() else { continue };
+                match LaneMessage::decode(&payload) {
+                    Some(LaneMessage::Step { event }) => {
+                        if let Some(out) = &progress {
+                            let _ = out.send(DelegateProgress::Step { execution_id, event });
+                        }
+                    }
+                    // `None` from `outcome` = a worker takeover; keep watching for the new owner.
+                    Some(LaneMessage::Done) => {
+                        if let Some(text) = outcome(&deps.db, execution_id).await {
+                            return text;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            () = &mut deadline => return running(execution_id),
+        }
+    }
+}
+
+async fn subscribe(
+    redis: &nasiko_redis::SharedRedis,
+    execution_id: Uuid,
+) -> redis::RedisResult<redis::aio::PubSub> {
+    let mut pubsub = redis.client().get_async_pubsub().await?;
+    pubsub.subscribe(lanes::channel(execution_id)).await?;
+    Ok(pubsub)
+}
+
+async fn enqueue(
+    redis: &nasiko_redis::SharedRedis,
+    execution_id: Uuid,
+    maf_json: &str,
+    user_id: Uuid,
+) -> Result<(), String> {
+    let mut conn = redis
+        .connection()
+        .await
+        .map_err(|e| format!("redis connection failed: {e}"))?;
+    let queued: redis::RedisResult<String> = redis::cmd("XADD")
+        .arg(nasiko_orchestrator::maf::STREAM_KEY)
+        .arg("*")
+        .arg("execution_id")
+        .arg(execution_id.to_string())
+        .arg("maf_json")
+        .arg(maf_json)
+        .arg("user_id")
+        .arg(user_id.to_string())
+        .arg(lanes::JOB_FIELD)
+        .arg("1")
+        .query_async(&mut conn)
+        .await;
+    queued.map(|_| ()).map_err(|e| format!("failed to enqueue job: {e}"))
+}
+
+/// Removes a row whose job never got queued.
+async fn discard(db: &PgPool, execution_id: Uuid) {
+    let _ = sqlx::query("DELETE FROM maf_executions WHERE id = $1")
+        .bind(execution_id)
+        .execute(db)
+        .await;
+}
+
+fn running(execution_id: Uuid) -> String {
+    format!(
+        "run_dynamic_workflow is still running as execution {execution_id}; its result will be on the Runs page."
+    )
+}
+
+/// Statuses a user stop leaves on the row.
+const STOPPED_STATUSES: [&str; 2] = [nasiko_types::maf::STOPPED, "canceled"];
+
+fn is_stopped(status: &str) -> bool {
+    STOPPED_STATUSES.contains(&status)
+}
+
+/// The run's outcome worded for the planner, from its row; `None` while it is still in flight.
+async fn outcome(db: &PgPool, execution_id: Uuid) -> Option<String> {
+    let row: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT status, output, error FROM maf_executions WHERE id = $1")
+            .bind(execution_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let Some((status, output, error)) = row else {
+        return Some(format!("run_dynamic_workflow: execution {execution_id} is gone."));
+    };
+    word(&status, output, error, execution_id)
+}
+
+/// Pure wording of a row's state, unit-tested.
+fn word(
+    status: &str,
+    output: Option<String>,
+    error: Option<String>,
+    execution_id: Uuid,
+) -> Option<String> {
+    match status {
+        "success" => Some(output.unwrap_or_default()),
+        "failed" => Some(format!(
+            "run_dynamic_workflow failed: {}",
+            error.unwrap_or_else(|| "unknown error".into())
+        )),
+        s if s == nasiko_types::maf::AWAITING_HUMAN => Some(format!(
+            "run_dynamic_workflow paused: a step is waiting for the user's approval or answer \
+             (execution {execution_id}). It resumes once they respond; the result will be on the Runs page."
+        )),
+        s if is_stopped(s) => {
+            Some("run_dynamic_workflow stopped by the user before it finished.".to_string())
+        }
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{offered, parent_id, sub_task_part};
+    use super::{offered, parent_id, sub_task_part, word};
     use nasiko_orchestrator::maf::progress::{StepStatus, finished, started};
     use uuid::Uuid;
 
@@ -449,6 +402,25 @@ mod tests {
             &finished(0, "a", StepStatus::AwaitingHuman, 1, 0, 0, 0),
         );
         assert_eq!(f["status"], "awaiting_human");
+    }
+
+    #[test]
+    fn stop_statuses_are_sticky() {
+        assert!(super::is_stopped("stopped"));
+        assert!(super::is_stopped("canceled"));
+        assert!(!super::is_stopped("running"));
+        assert!(!super::is_stopped("success"));
+    }
+
+    #[test]
+    fn row_states_are_worded() {
+        let id = Uuid::nil();
+        assert_eq!(word("success", Some("ok".into()), None, id).as_deref(), Some("ok"));
+        assert!(word("failed", None, Some("boom".into()), id).unwrap().contains("boom"));
+        assert!(word("awaiting_human", None, None, id).unwrap().contains("paused"));
+        assert!(word("stopped", None, None, id).unwrap().contains("stopped"));
+        assert_eq!(word("running", None, None, id), None);
+        assert_eq!(word("pending", None, None, id), None);
     }
 
     #[test]
