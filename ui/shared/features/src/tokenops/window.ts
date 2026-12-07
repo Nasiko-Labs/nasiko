@@ -40,7 +40,7 @@ const DAY = 24 * HOUR
 export const DAY_MS = DAY
 const RANGE_HOURS = { '24h': 24, '7d': 168, '30d': 720 } as const
 
-function floorToMinute(d: Date): Date {
+export function floorToMinute(d: Date): Date {
   return new Date(Math.floor(d.getTime() / MINUTE) * MINUTE)
 }
 

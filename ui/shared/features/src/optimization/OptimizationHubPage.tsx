@@ -91,7 +91,7 @@ export function OptimizationHubPage() {
   const superuser = me.data?.is_superuser === true
   const directory = useAgentsDirectory(ready)
   const trend = useSavingsTrend(win, ready)
-  const history = useSettingsHistory(win, ready && trend.data?.kind === 'ready')
+  const history = useSettingsHistory(win, now, ready && trend.data?.kind === 'ready')
   const state = leadState({
     result: trend.data,
     failed: trend.isError,

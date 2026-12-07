@@ -281,6 +281,20 @@ describe('/optimization lead', () => {
     ).toBeInTheDocument()
   })
 
+  // NAS-1975: a custom range that ends today is open; only one that ended earlier bounds the history read.
+  it.each([
+    ['ends today: no end, so a change saved later still shows', '2026-03-20', false],
+    ['ended earlier: keeps its end', '2026-03-10', true],
+  ])('settings history, custom range %s', async (_, to, bounded) => {
+    const rec = recordRequests()
+    renderApp(`/optimization?preset=custom&from=2026-03-01&to=${to}`)
+    await waitFor(() => {
+      const u = rec.urls.find((x) => x.pathname === '/api/me/settings-history')
+      expect(u?.searchParams.has('end_time')).toBe(bounded)
+    }, T)
+    rec.stop()
+  })
+
   it('24h: every hourly bucket has its own label, so no two bars share a band (review: Codex)', async () => {
     renderApp('/optimization?preset=24h')
     await userEvent.click(await screen.findByRole('button', { name: copy.lead.chart.table }, T))

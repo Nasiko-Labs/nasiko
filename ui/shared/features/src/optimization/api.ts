@@ -4,7 +4,7 @@
  * (`['agents', 'owned', owner]`), so the agent switch's invalidation reaches it.
  */
 import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { ResolvedWindow } from '@nasiko/features/tokenops/window'
+import { floorToMinute, type ResolvedWindow } from '@nasiko/features/tokenops/window'
 import { apiData, apiFetch, ApiError, withQuery, type Checked } from '@nasiko/data-access/client'
 import { errorCode, isEndpointAbsent, isUnauthorized } from '@nasiko/data-access/detect'
 import type { PreferenceEdit, SaveOutcome } from './logic'
@@ -255,12 +255,14 @@ export function useTopRequests(
  * the route, or a failed read, just shows none: `retry: false`, nothing on the page waits for it.
  */
 export function useSettingsHistory(
-  win: Pick<ResolvedWindow, 'key' | 'start' | 'end' | 'preset'>,
+  win: Pick<ResolvedWindow, 'key' | 'start' | 'end'>,
+  now: Date,
   enabled: boolean,
 ) {
   // A window that ends at now sends no end: its end is frozen, and a change saved after it froze must still show (review:
-  // red team). A past window (last month, custom) keeps its end, so a later change never shows under it (adversarial).
-  const past = win.preset === 'custom' || win.preset === 'last-month'
+  // red team). A past window (last month, a custom range that ended before today) keeps its end, so a later change never
+  // shows under it (adversarial). The end is floored to the minute, so it is compared with the floored now (NAS-1975).
+  const past = win.end.getTime() < floorToMinute(now).getTime()
   const path = withQuery(HISTORY_PATH, {
     start_time: win.start.toISOString(),
     end_time: past ? win.end.toISOString() : undefined,
