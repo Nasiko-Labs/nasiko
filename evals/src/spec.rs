@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::testlog::{LogParserKind, PYTEST_JUNIT_PATH, PYTEST_REPORT_BEGIN, PYTEST_REPORT_END};
+use crate::testlog::{
+    C_TEST_EXIT_MARKER, LogParserKind, PYTEST_JUNIT_PATH, PYTEST_REPORT_BEGIN, PYTEST_REPORT_END,
+};
 
 /// Build and test settings for one repository.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +51,7 @@ pub enum Language {
     Rust,
     Python,
     Go,
+    C,
 }
 
 pub use crate::lang::rust::{DEFAULT_RUST_IMAGE, rust_channel};
@@ -206,7 +209,8 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
 }
 
 /// After a pytest run, its JUnit report printed between markers (see `testlog`), keeping
-/// pytest's exit code. Nothing for Cargo or `go test -json`, whose output is the report.
+/// pytest's exit code. After a C run, the tests' exit code, for a suite that prints no result
+/// per test. Nothing for Cargo or `go test -json`, whose output is the report.
 fn report_dump(parser: LogParserKind) -> String {
     match parser {
         LogParserKind::Cargo | LogParserKind::GoTest => String::new(),
@@ -214,6 +218,9 @@ fn report_dump(parser: LogParserKind) -> String {
             "status=$?\necho '{PYTEST_REPORT_BEGIN}'\ncat {PYTEST_JUNIT_PATH} 2>/dev/null\n\
              echo\necho '{PYTEST_REPORT_END}'\nexit $status\n"
         ),
+        LogParserKind::C => {
+            format!("status=$?\necho \"{C_TEST_EXIT_MARKER}$status\"\nexit $status\n")
+        }
     }
 }
 

@@ -56,6 +56,7 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
         spec::Language::Rust => CARGO_LEAN_ENV,
         spec::Language::Python => PYTHON_ENV,
         spec::Language::Go => GO_LOCAL_TOOLCHAIN_ENV,
+        spec::Language::C => "",
     };
     format!(
         "FROM {toolchain}\n\
@@ -96,12 +97,13 @@ pub fn task_dockerfile(
     // a test the task adds is a target the scope names, which the old code alone does not have.
     // The tests are taken out again, so the image is the base commit; what they built stays in
     // `target/`, which git ignores. A failure here is fine (the gate will report it), it only
-    // means the cache is colder. Cargo and Go have a build worth warming (Go's packages, in its
-    // build cache). Python's would only collect the task's tests, and its scope names the hidden
-    // test files, which must not end up in the recipe of the image the agent runs in.
+    // means the cache is colder. Cargo, Go and C have a build worth warming (Go's packages, in
+    // its build cache; C's objects, in its build folder). Python's would only collect the task's
+    // tests, and its scope names the hidden test files, which must not end up in the recipe of
+    // the image the agent runs in.
     let jobs = match spec.language {
         spec::Language::Rust => Some(format!("CARGO_BUILD_JOBS={WARM_BUILD_JOBS} ")),
-        spec::Language::Go => Some(String::new()),
+        spec::Language::Go | spec::Language::C => Some(String::new()),
         spec::Language::Python => None,
     };
     if let Some(jobs) = jobs {
@@ -274,6 +276,21 @@ mod tests {
         assert!(df.contains("    go test -count=1 -run '^$' ./cache || true;"));
         assert!(!df.contains("CARGO_BUILD_JOBS"));
         assert!(!env_dockerfile(&rust_spec()).contains("GOTOOLCHAIN"));
+    }
+
+    #[test]
+    fn c_images_install_the_build_tools_and_warm_the_build() {
+        let c = crate::lang::c::propose("o/c", &["CMakeLists.txt".into()]).expect("c");
+        let env = env_dockerfile(&c);
+        assert!(env.starts_with(&format!("FROM {}\n", crate::lang::c::DEFAULT_C_IMAGE)));
+        assert!(env.contains("build-essential pkg-config cmake ninja-build"));
+        assert!(!env.contains("CARGO_"));
+        let df = task_dockerfile("env:c", &c, &[], "");
+        assert!(df.contains("RUN cmake -B build -DCMAKE_BUILD_TYPE=Debug || true\n"));
+        assert!(df.contains(
+            "    cmake -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j2 || true;"
+        ));
+        assert!(!df.contains("CARGO_BUILD_JOBS"));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::TaskInstance;
 use crate::diff::{FileDiff, SplitPatch, TestPathRules};
 use crate::spec::{EnvSpec, Language};
 
+pub mod c;
 pub mod go;
 pub mod python;
 pub mod rust;
@@ -39,8 +40,9 @@ impl RepoFiles {
 
 /// The spec proposed for a repository, or `None` when no supported language owns it. A Cargo
 /// manifest at the root wins, so a Rust repository gets exactly the spec it always has, even
-/// with Go or Python files in it; then a `go.mod` at the root, then Python, which also looks in
-/// subfolders.
+/// with Go or Python files in it; then a `go.mod` at the root, then a Python project at the root,
+/// then a C build at the root, then a Python project in a subfolder (so a C library with Python
+/// bindings beside it is the C library).
 pub fn detect(repo: &str, files: &RepoFiles) -> Option<EnvSpec> {
     if rust::is_project(&files.paths) {
         let toolchain = rust::TOOLCHAIN_FILES.iter().find_map(|f| files.text(f));
@@ -50,7 +52,14 @@ pub fn detect(repo: &str, files: &RepoFiles) -> Option<EnvSpec> {
         let go_mod = go::TOOLCHAIN_FILES.iter().find_map(|f| files.text(f));
         return Some(go::propose(repo, go_mod));
     }
-    python::detect(repo, files)
+    let python = python::detect(repo, files);
+    if python.as_ref().is_some_and(|s| s.project_dir.is_none()) {
+        return python;
+    }
+    if c::is_project(&files.paths) {
+        return c::propose(repo, &files.paths);
+    }
+    python
 }
 
 /// The files whose text [`detect`] needs, among `paths`.
@@ -78,6 +87,7 @@ impl Language {
             Language::Rust => &rust::TEST_GLOBS,
             Language::Python => &python::TEST_GLOBS,
             Language::Go => &go::TEST_GLOBS,
+            Language::C => &c::TEST_GLOBS,
         }
     }
 
@@ -94,6 +104,7 @@ impl Language {
             Language::Rust => crate::harvest::has_tests(split),
             Language::Python => python::has_tests(split),
             Language::Go => go::has_tests(split),
+            Language::C => c::has_tests(split),
         }
     }
 }
@@ -112,10 +123,12 @@ pub fn graded_changes(files: Vec<FileDiff>, spec: &EnvSpec) -> Vec<FileDiff> {
 impl Language {
     /// Whether a change touches, on either side, a file that changes how tests are run or
     /// judged ([`python::configures_tests`]). Cargo's and Go's are the code itself, so none for
-    /// them; a `go.mod` edit that swaps a dependency is caught by [`crate::tamper`] instead.
+    /// them; a `go.mod` edit that swaps a dependency is caught by [`crate::tamper`] instead. A C
+    /// fix often has to edit its build file (to add a source), so a build-file edit that adds a
+    /// test is left to [`crate::tamper`] too.
     pub fn configures_tests(self, file: &FileDiff) -> bool {
         match self {
-            Language::Rust | Language::Go => false,
+            Language::Rust | Language::Go | Language::C => false,
             Language::Python => [&file.old_path, &file.new_path]
                 .into_iter()
                 .flatten()
@@ -126,11 +139,11 @@ impl Language {
 
 /// The test scope shown to the replayed agent, which must never name a hidden test. Rust keeps
 /// the task's own scope (Cargo packages and integration targets, as before), and Go its
-/// packages. Python's scope is the hidden test files themselves, so the agent gets the project
+/// packages; C has no scope, its build file runs every test. Python's scope is the hidden test files themselves, so the agent gets the project
 /// folder instead and runs the project's existing tests.
 pub fn agent_scope(spec: &EnvSpec, task: &TaskInstance) -> Vec<String> {
     match spec.language {
-        Language::Rust | Language::Go => task.x_nasiko.test_scope.clone(),
+        Language::Rust | Language::Go | Language::C => task.x_nasiko.test_scope.clone(),
         Language::Python => spec.project_dir.iter().cloned().collect(),
     }
 }

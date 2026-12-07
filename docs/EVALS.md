@@ -44,7 +44,8 @@ heartbeat, and a job whose server stopped is taken over.
   with a price in the router's price book: a model the router cannot price stops at the
   preflight rather than producing a guessed cost. The attempt runs on the config's own model,
   pinned, so neither tier routing nor a fallback stands in for it.
-* Only Claude Code sessions, and Cargo (Rust), Go module or Python (pytest) repositories, so far.
+* Only Claude Code sessions, and Cargo (Rust), Go module, Python (pytest) or C repositories, so
+  far.
 
 ### Python repositories
 
@@ -86,6 +87,30 @@ files in it:
 * **Tests**: `go test -count=1 -run '^$' <scope>` compiles them, `go test -json -count=1 <scope>`
   runs them; each result is `<import path>::<Test/subtest>`. SWE-bench has no `go test -json`
   parser, so tasks name `nasiko_parse_log_gotest_json` as their `log_parser`.
+
+### C repositories
+
+A repository with a C build at its root (and no Cargo, Go or root Python project, and no other
+ecosystem's manifest such as `package.json`) gets a C spec, even with Python bindings in a
+subfolder:
+
+* **Image**: `debian:trixie` with `build-essential` and `pkg-config`, plus the build system's
+  own tools.
+* **Build and tests**, by the first build system found at the root: CMake
+  (`cmake --build build`, then `ctest`), Meson (`meson compile`, then `meson test`), Autotools
+  (`./configure`, `autoreconf` first when only `configure.ac` is there, then `make check`), a
+  `Makefile` (`make`, then `make test`, `make check` or `make tests`). With none of them, `.c`
+  files at the root are built directly: every source is compiled, and each test source is linked
+  with the objects that define no `main` into a program of its own, one test per program.
+* **Test files**: `test/` and `tests/` folders, and `test_*.c`, `tests_*.c`, `*_test.c`,
+  `*_tests.c`, `test.c`, `tests.c`. A commit counts only if it adds or changes a `.c` test source
+  (headers and helpers such as `tests/common/helpers.c` do not).
+* **Scope**: none; the build file runs every test.
+* **Results**: per-test lines from CTest, Meson, Automake, Unity, CMocka, Criterion, Check and
+  TAP. A suite that prints none is one test, `test_suite`, passed when the tests exit 0. Tasks
+  name `nasiko_parse_log_c` as their `log_parser`.
+* **Tamper check**: a model patch that prints one of those verdict lines, or adds or re-points a
+  test in a build file the reference fix does not touch, fails.
 
 ### A local model served by llama-server
 
@@ -209,7 +234,9 @@ Tasks are marked `source: "git-history"`.
 
 ## Limits and known gaps
 
-* Claude Code sessions, and Cargo, Go module or Python (pytest) repositories only.
+* Claude Code sessions, and Cargo, Go module, Python (pytest) or C repositories only.
+* C: one build at the repository root; the whole suite runs for every task, and C++ projects
+  built with CMake or a Makefile are treated as C.
 * Go: one module, its `go.mod` at the repository root; nested modules (a `go.work` workspace,
   or a second `go.mod` below the root) are not scoped yet. Tests needing cgo libraries beyond
   the `golang` image's fail and drop out of the lists.

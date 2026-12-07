@@ -171,7 +171,7 @@ async fn draft_and_insert(
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason = Some(
-            "unsupported: only Cargo (Rust), Go module and Python repositories can be built so far"
+            "unsupported: only Cargo (Rust), Go module, Python and C repositories can be built so far"
                 .into(),
         );
         "done"

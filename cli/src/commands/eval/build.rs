@@ -22,7 +22,7 @@ use super::store::Store;
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let mut spec = detect_spec(&repo)?
-        .context("only Cargo (Rust), Go module and Python repositories are supported so far")?;
+        .context("only Cargo (Rust), Go module, Python and C repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&repo.slug(), &spec)?;
     Ok(spec)
@@ -181,9 +181,10 @@ fn build_task(
 
 /// The task's test scope: for Python, the test modules its hidden tests add or change
 /// ([`python::test_scope`]); for Rust, the Cargo packages owning the files the fix and its tests
-/// change ([`spec::task_test_scope`]).
+/// change ([`spec::task_test_scope`]); for C, none, as its build file runs every test.
 fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
     match spec.language {
+        Language::C => return Ok(Vec::new()),
         Language::Python => {
             return python::test_scope(&task.test_patch)?
                 .context("the task's tests change no test module, so it has none to run");
@@ -413,6 +414,44 @@ mod tests {
             jobs.iter()
                 .all(|j| j.network == Network::None && j.limits.disk_mib == 2048)
         );
+    }
+
+    #[test]
+    fn gate_reads_c_tasks_by_their_ctest_results() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(EvalLayout::new(dir.path()));
+        let fake = FakeContainers::default();
+        let marker = nasiko_evals::testlog::C_TEST_EXIT_MARKER;
+        let add = "1/2 Test #1: test_add .........................   Passed    0.01 sec\n";
+        let sub = "2/2 Test #2: test_sub .........................   Passed    0.01 sec\n";
+        *fake.outcomes.lock().expect("lock") = vec![
+            outcome(0, &format!("{add}{marker}0\n")),
+            outcome(EXIT_BUILD, "error: implicit declaration of function 'sub'"),
+            outcome(0, &format!("{add}{sub}{marker}0\n")),
+        ];
+        let spec = nasiko_evals::lang::c::propose("o/c", &["CMakeLists.txt".into()]).expect("c");
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.eval_script = spec::eval_script(&spec, &[]);
+        task.log_parser = spec.log_parser.swebench_name().to_string();
+        let ctx = GateCtx {
+            store: &store,
+            containers: &fake,
+            task: &task,
+            spec: &spec,
+            limits: test_limits(&spec, 2048),
+        };
+        let run = |s, n| ctx.run(s, n).expect("runs");
+        let runs = GateRuns {
+            pristine: run(Setup::Pristine, 1),
+            before: vec![run(Setup::Before, 1)],
+            after: vec![run(Setup::After, 1)],
+        };
+        let GateVerdict::Reproducible(lists) = gate::judge(&runs) else {
+            panic!("reproducible");
+        };
+        assert_eq!(lists.fail_to_pass, vec!["test_sub"]);
+        assert_eq!(lists.pass_to_pass, vec!["test_add"]);
     }
 
     #[test]
