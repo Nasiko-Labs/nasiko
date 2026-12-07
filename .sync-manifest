@@ -571,6 +571,7 @@ evals/src/grade.rs
 evals/src/harvest.rs
 evals/src/images.rs
 evals/src/instance.rs
+evals/src/lang/c.rs
 evals/src/lang/go.rs
 evals/src/lang/mod.rs
 evals/src/lang/python.rs
