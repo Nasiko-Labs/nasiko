@@ -210,10 +210,10 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
 
 /// After a pytest run, its JUnit report printed between markers (see `testlog`), keeping
 /// pytest's exit code. After a C run, the tests' exit code, for a suite that prints no result
-/// per test. Nothing for Cargo or `go test -json`, whose output is the report.
+/// Nothing for Cargo, `go test -json` or Node TAP, whose output is the report.
 fn report_dump(parser: LogParserKind) -> String {
     match parser {
-        LogParserKind::Cargo | LogParserKind::GoTest => String::new(),
+        LogParserKind::Cargo | LogParserKind::GoTest | LogParserKind::Node => String::new(),
         LogParserKind::Pytest => format!(
             "status=$?\necho '{PYTEST_REPORT_BEGIN}'\ncat {PYTEST_JUNIT_PATH} 2>/dev/null\n\
              echo\necho '{PYTEST_REPORT_END}'\nexit $status\n"
