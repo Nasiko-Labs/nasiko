@@ -97,6 +97,10 @@ pub struct CreateSession {
     /// When omitted the server generates one. If a session with this ID
     /// already exists and belongs to the caller, it is returned as-is.
     pub session_id: Option<String>,
+    /// The session mode a new chat with the caller's own harness agent starts in (`plan`, `ask`,
+    /// `auto_edit`, `auto`), held to the agent's cap like `PUT /api/sessions/{id}/mode`. Only for
+    /// a harness agent; ignored when the session already exists.
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

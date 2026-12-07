@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::agent_lifecycle::SwappableAgentDeletionHook;
 use crate::state::AppState;
+use nasiko_types::signal::{Signal, SignalEntity, SignalSink};
 
 const MAX_ATTEMPTS: i32 = 3;
 /// How often a running job refreshes its `picked_at`, the lease that says some replica is still
@@ -58,7 +59,12 @@ pub struct BuildJob {
 /// Stops claiming once the server drains (`state.shutdown`); jobs already running keep their
 /// leases until the process exits, and are recovered by another replica after that.
 pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
-    recover_stuck_jobs(&state.db, &state.agent_deletion_hook).await;
+    recover_stuck_jobs(
+        &state.db,
+        state.signals.as_ref(),
+        &state.agent_deletion_hook,
+    )
+    .await;
 
     // First tick fires after the interval, not immediately — startup already ran recovery.
     let recovery_start = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -101,7 +107,14 @@ pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
 
             // Inline attempt cap: fail immediately if this claim pushed attempt over the limit.
             if old_attempt >= MAX_ATTEMPTS {
-                mark_job(&state.db, job_id, "failed", Some("max attempts exceeded")).await;
+                fail_job(
+                    &state.db,
+                    state.signals.as_ref(),
+                    job_id,
+                    JobTarget::of(&job),
+                    "max attempts exceeded",
+                )
+                .await;
                 // Must also terminalize the agent/connector here, not just the job row:
                 // once this row is 'failed' it falls outside recover_stuck_jobs's
                 // exhausted-job query (which only re-scans rows still 'in_progress'), so
@@ -119,6 +132,8 @@ pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
             let state_clone = state.clone();
             let db = state.db.clone();
             let deletion_hook = state.agent_deletion_hook.clone();
+            let signals = state.signals.clone();
+            let target = JobTarget::of(&job);
             tasks.spawn(async move {
                 // Nested spawn keeps the panic-isolation contract: job_id and
                 // old_attempt stay in scope here, so a panicking build resets
@@ -135,7 +150,7 @@ pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
                     Ok(()) => {}
                     Err(ref e) if e.is_panic() => {
                         tracing::error!(job_id = %job_id, "build worker: job panicked — resetting immediately");
-                        reset_panicked_job(&db, job_id, old_attempt, &deletion_hook).await;
+                        reset_panicked_job(&db, signals.as_ref(), job_id, target, old_attempt, &deletion_hook).await;
                     }
                     // Only reachable if the inner task is aborted, which nothing
                     // does — dropping its handle detaches rather than cancels.
@@ -162,7 +177,7 @@ pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
             }
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             _ = recovery_tick.tick() => {
-                recover_stuck_jobs(&state.db, &state.agent_deletion_hook).await;
+                recover_stuck_jobs(&state.db, state.signals.as_ref(), &state.agent_deletion_hook).await;
                 // Fall through to the drain loop: recovered jobs are now pending.
             }
         }
@@ -206,8 +221,12 @@ async fn heartbeat_lease(db: &PgPool, job_id: Uuid, attempt: i32) -> std::conver
 /// than embedding it as a string literal in two separate SQL statements.
 ///
 /// A job running on any replica, this one included, is refreshing its lease and so is never
-/// swept, however long the build takes.
-async fn recover_stuck_jobs(db: &PgPool, deletion_hook: &Arc<SwappableAgentDeletionHook>) {
+/// swept, however long the build takes. A job failed here for good counts as a build failure.
+async fn recover_stuck_jobs(
+    db: &PgPool,
+    signals: &dyn SignalSink,
+    deletion_hook: &Arc<SwappableAgentDeletionHook>,
+) {
     // Permanently fail exhausted jobs (>= MAX_ATTEMPTS attempts already made).
     // RETURNING agent_id, connector_id so we can also drive the target to a
     // terminal state (RUN-4, extended to MCP connectors) — otherwise its
@@ -224,6 +243,13 @@ async fn recover_stuck_jobs(db: &PgPool, deletion_hook: &Arc<SwappableAgentDelet
     {
         Ok(rows) => {
             for (agent_id, connector_id) in rows {
+                record_build_failure(
+                    signals,
+                    JobTarget {
+                        agent_id,
+                        connector_id,
+                    },
+                );
                 if let Some(agent_id) = agent_id {
                     fail_agent_terminal(db, agent_id, deletion_hook).await;
                 } else if let Some(connector_id) = connector_id {
@@ -358,11 +384,19 @@ pub async fn claim_next_job(db: &PgPool) -> anyhow::Result<Option<BuildJob>> {
 /// Marks the job done or failed in the DB before returning — the caller does not
 /// need to do any DB cleanup on `Ok(())`.
 async fn execute_claimed_job(state: AppState, job: BuildJob) {
+    let target = JobTarget::of(&job);
     let payload: BuildJobPayload = match serde_json::from_value(job.payload) {
         Ok(p) => p,
         Err(e) => {
             tracing::error!(job_id = %job.id, %e, "build worker: invalid payload, marking failed");
-            mark_job(&state.db, job.id, "failed", Some("invalid job payload")).await;
+            fail_job(
+                &state.db,
+                state.signals.as_ref(),
+                job.id,
+                target,
+                "invalid job payload",
+            )
+            .await;
             return;
         }
     };
@@ -402,11 +436,12 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                 Ok(env) => env,
                 Err(e) => {
                     tracing::error!(job_id = %job.id, %agent_id, %e, "build worker: job env does not decrypt, failing");
-                    mark_job(
+                    fail_job(
                         &state.db,
+                        state.signals.as_ref(),
                         job.id,
-                        "failed",
-                        Some("job env could not be decrypted"),
+                        target,
+                        "job env could not be decrypted",
                     )
                     .await;
                     fail_agent_terminal(&state.db, agent_id, &state.agent_deletion_hook).await;
@@ -459,11 +494,12 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                     Ok(data) => Some(data),
                     Err(e) => {
                         tracing::error!(job_id = %job.id, %path, %e, "build worker: cannot read update zip");
-                        mark_job(
+                        fail_job(
                             &state.db,
+                            state.signals.as_ref(),
                             job.id,
-                            "failed",
-                            Some("failed to read update source"),
+                            target,
+                            "failed to read update source",
                         )
                         .await;
                         return;
@@ -689,7 +725,18 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
         }
     };
 
-    mark_job(&state.db, job.id, status, err.as_deref()).await;
+    if status == "failed" {
+        fail_job(
+            &state.db,
+            state.signals.as_ref(),
+            job.id,
+            target,
+            err.as_deref().unwrap_or_default(),
+        )
+        .await;
+    } else {
+        mark_job(&state.db, job.id, status, err.as_deref()).await;
+    }
     if let (Some(agent_id), "done") = (job.agent_id, status) {
         super::sandbox_smoke::smoke_after_build(&state, agent_id, build_id).await;
     }
@@ -704,27 +751,20 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
 /// otherwise it is reset to `pending` for immediate retry.
 async fn reset_panicked_job(
     db: &PgPool,
+    signals: &dyn SignalSink,
     job_id: Uuid,
+    target: JobTarget,
     old_attempt: i32,
     deletion_hook: &Arc<SwappableAgentDeletionHook>,
 ) {
     if old_attempt >= MAX_ATTEMPTS {
-        mark_job(db, job_id, "failed", Some("job panicked during execution")).await;
+        fail_job(db, signals, job_id, target, "job panicked during execution").await;
         // Also terminalize the agent/connector so any waiting SSE/poll stops (RUN-4,
         // extended to MCP connectors).
-        if let Ok(Some((agent_id, connector_id))) =
-            sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
-                "SELECT agent_id, connector_id FROM build_jobs WHERE id = $1",
-            )
-            .bind(job_id)
-            .fetch_optional(db)
-            .await
-        {
-            if let Some(agent_id) = agent_id {
-                fail_agent_terminal(db, agent_id, deletion_hook).await;
-            } else if let Some(connector_id) = connector_id {
-                crate::mcp::build::fail_mcp_connector_terminal(db, connector_id).await;
-            }
+        if let Some(agent_id) = target.agent_id {
+            fail_agent_terminal(db, agent_id, deletion_hook).await;
+        } else if let Some(connector_id) = target.connector_id {
+            crate::mcp::build::fail_mcp_connector_terminal(db, connector_id).await;
         }
     } else if let Err(e) =
         sqlx::query("UPDATE build_jobs SET status = 'pending', picked_at = NULL WHERE id = $1")
@@ -800,6 +840,40 @@ async fn mark_job(db: &PgPool, id: Uuid, status: &str, error: Option<&str>) {
     }
 }
 
+/// What a build job builds: an agent or an MCP connector, never both.
+#[derive(Debug, Clone, Copy)]
+struct JobTarget {
+    agent_id: Option<Uuid>,
+    connector_id: Option<Uuid>,
+}
+
+impl JobTarget {
+    fn of(job: &BuildJob) -> Self {
+        Self {
+            agent_id: job.agent_id,
+            connector_id: job.connector_id,
+        }
+    }
+}
+
+/// Marks a job `failed` and counts the failure against what it built. Counted from the job the
+/// worker holds, not from the row: a failed first deploy deletes its agent, and the cascade
+/// takes the job row with it before this runs.
+async fn fail_job(db: &PgPool, signals: &dyn SignalSink, id: Uuid, target: JobTarget, error: &str) {
+    mark_job(db, id, "failed", Some(error)).await;
+    record_build_failure(signals, target);
+}
+
+/// Counts one failed build job against what it built.
+fn record_build_failure(signals: &dyn SignalSink, target: JobTarget) {
+    let entity = match (target.agent_id, target.connector_id) {
+        (Some(agent_id), _) => SignalEntity::Agent(agent_id),
+        (None, Some(connector_id)) => SignalEntity::Connector(connector_id),
+        (None, None) => return,
+    };
+    signals.record(entity, Signal::BuildFailure, 1);
+}
+
 /// Decrypts a `BuildJobPayload::McpServerUpload` job's `env` map — encrypted
 /// with the owner's per-user key before being persisted in `build_jobs.payload`
 /// JSONB, never plaintext at rest. Mirrors the "inject secrets at execution,
@@ -819,6 +893,44 @@ mod tests {
     use super::super::upload::McpBuildSourcePayload;
     use super::*;
     use serial_test::serial;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordedSignals(Mutex<Vec<(SignalEntity, Signal, u64)>>);
+
+    impl SignalSink for RecordedSignals {
+        fn record(&self, entity: SignalEntity, signal: Signal, value: u64) {
+            self.0
+                .lock()
+                .expect("recorded signals poisoned")
+                .push((entity, signal, value));
+        }
+    }
+
+    #[test]
+    fn a_failed_build_counts_once_against_what_it_built() {
+        let (agent, connector) = (Uuid::new_v4(), Uuid::new_v4());
+        let signals = RecordedSignals::default();
+
+        for (agent_id, connector_id) in [(Some(agent), None), (None, Some(connector)), (None, None)]
+        {
+            record_build_failure(
+                &signals,
+                JobTarget {
+                    agent_id,
+                    connector_id,
+                },
+            );
+        }
+
+        assert_eq!(
+            *signals.0.lock().expect("recorded signals poisoned"),
+            vec![
+                (SignalEntity::Agent(agent), Signal::BuildFailure, 1),
+                (SignalEntity::Connector(connector), Signal::BuildFailure, 1),
+            ]
+        );
+    }
 
     #[test]
     fn mcp_server_upload_payload_round_trips_through_json() {

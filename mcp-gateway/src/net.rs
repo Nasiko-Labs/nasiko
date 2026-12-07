@@ -358,7 +358,10 @@ pub async fn check_public_url(raw: &str) -> std::result::Result<(), String> {
 
 /// True if `ip` is loopback / private / link-local / unspecified / otherwise
 /// non-public (including the IPv4-mapped forms of those).
-fn is_blocked_ip(ip: IpAddr) -> bool {
+///
+/// Public so the server's agent client (`nasiko_server::agent_client`) refuses
+/// the same addresses at connect time that [`check_public_url`] refuses at save.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let o = v.octets();

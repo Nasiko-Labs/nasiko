@@ -12,11 +12,15 @@
 pub mod admission;
 pub mod catalog;
 pub mod delete;
+mod files;
 pub(crate) mod handshake;
 pub mod identity;
 pub mod keys;
 pub mod live;
+pub mod mcp_catalog;
+mod mcp_tools;
 pub mod model;
+pub mod modes;
 pub mod own_agent;
 pub mod pending;
 pub mod profile;

@@ -14,7 +14,8 @@
  * in Workspace, after those sections, and shows the group to a member too. This is the sidebar's Organization → Settings.
  * With `account`, the same layout holds the account's own settings (the account menu's Settings): Appearance
  * (`/account/appearance`; the lab's, this browser's mode and theme) and Password (`/account/password`; Change
- * password). Optimization moved to /optimization (plans/feat-optimization-page.md P2).
+ * password), then a layer's `personalSettingsLinks` rows with `group: 'account'` (EE: Devices). Optimization moved to
+ * /optimization (plans/feat-optimization-page.md P2).
  */
 import { skipToken, useQueries, useQuery, type UseQueryOptions } from '@tanstack/react-query'
 import { Link, useRouterState } from '@tanstack/react-router'
@@ -87,7 +88,7 @@ export function SettingsLayout({
   const links = personalSettingsLinks.filter((l, i) => !l.available || linkChecks[i]?.data === true)
   // Every user's own, like Secrets — never gated by `admin` (personalSettingsLinks is a plain nav link to the layer's
   // own route, not a `/settings?section=` page).
-  const linkRows = (g: 'workspace' | 'security') =>
+  const linkRows = (g: 'workspace' | 'security' | 'account') =>
     links
       .filter((l) => (l.group ?? 'security') === g)
       .map((l): Row => ({ key: l.key, label: l.label, to: l.to, reloadDocument: l.reloadDocument }))
@@ -139,6 +140,8 @@ export function SettingsLayout({
           rows: [
             { key: 'appearance', label: copy.appearance.label, to: '/account/appearance' },
             { key: 'password', label: copy.password.label, to: '/account/password' },
+            // A layer's own account pages (EE: Devices), before the read-only shortcuts list.
+            ...linkRows('account'),
             { key: 'shortcuts', label: copy.shortcuts.label, to: '/account/shortcuts' },
           ],
         },

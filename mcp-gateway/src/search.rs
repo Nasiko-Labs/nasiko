@@ -1114,10 +1114,10 @@ mod tests {
             _body: serde_json::Value,
         ) -> std::result::Result<serde_json::Value, nasiko_orchestrator::llm_backend::LlmError>
         {
-            Err(nasiko_orchestrator::llm_backend::LlmError::failed(
-                None,
-                "unavailable",
-            ))
+            Err(nasiko_orchestrator::llm_backend::LlmError {
+                status: None,
+                message: "unavailable".into(),
+            })
         }
         async fn embed(
             &self,
@@ -1143,9 +1143,10 @@ mod tests {
                 _body: serde_json::Value,
             ) -> std::result::Result<serde_json::Value, nasiko_orchestrator::llm_backend::LlmError>
             {
-                Err(nasiko_orchestrator::llm_backend::LlmError::failed(
-                    None, "unused",
-                ))
+                Err(nasiko_orchestrator::llm_backend::LlmError {
+                    status: None,
+                    message: "unused".into(),
+                })
             }
             async fn embed(
                 &self,

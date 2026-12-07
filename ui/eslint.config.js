@@ -5,6 +5,9 @@ import jsxA11y from 'eslint-plugin-jsx-a11y'
 import reactHooks from 'eslint-plugin-react-hooks'
 import reactRefresh from 'eslint-plugin-react-refresh'
 import globals from 'globals'
+import { existsSync, readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import tseslint from 'typescript-eslint'
 
 /**
@@ -68,6 +71,8 @@ const PUBLIC = {
     // The agent hub's deploy markers (plans/feat-agent-centric.md eng): the agent's builds read and its record type.
     'api',
     'types',
+    // An external agent's page offers Sync, its credential and its connection settings as the Deploy tab does.
+    'components/ExternalConnection',
     // Evals reads sessions' repositories through GitHub, and connects it the way the GitHub tab does.
     'github',
   ],
@@ -182,6 +187,8 @@ const PUBLIC = {
   ],
   // The hairline rows every Settings page is built from (EE uses them too).
   settings: ['components/SettingRow', 'components/Chosen', 'components/tileStyles'],
+  // Evals' entry points: Observe › Sessions picks sessions to test, Monitor shows the Claude Code spend card.
+  evals: ['EntryPoints', 'picker'],
   sessions: ['api', 'search', 'LogDrawer'],
   tokenops: [
     'api',
@@ -195,11 +202,15 @@ const PUBLIC = {
     'series',
     // The budget burn's Table view shares the chart panels' table shell (plans/feat-budget-burn.md F1).
     'components/ChartTable',
+    // Evals' sort and filter switches (docs/superpowers/specs/2026-11-27-evals-redesign.md).
+    'components/Segmented',
   ],
   // The session ledger (PR1b) shares the session pages' breadcrumb.
   trace: ['api', 'Waterfall', 'Crumbs'],
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
+  // The chat's composer mounts the session-mode picker for a conversation with a harness agent.
+  'session-modes': ['SessionModePicker', 'NewSessionModePicker'],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */
@@ -306,6 +317,27 @@ const featureRule = (name) => {
   }
 }
 
+const ROOT = dirname(fileURLToPath(import.meta.url))
+/**
+ * A layer's own lint rules: `<layer>/eslint.layer.js`, whose default export takes this file's helpers and returns
+ * config objects. Found by folder, so this file names no layer and a checkout without one loads nothing.
+ */
+async function layerRules(helpers) {
+  const rules = []
+  const folders = readdirSync(ROOT, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() && entry.name !== 'node_modules' && !entry.name.startsWith('.'),
+    )
+    .map((entry) => entry.name)
+    .sort()
+  for (const folder of folders) {
+    const file = join(ROOT, folder, 'eslint.layer.js')
+    if (existsSync(file)) rules.push(...(await import(pathToFileURL(file).href)).default(helpers))
+  }
+  return rules
+}
+
 export default tseslint.config(
   {
     ignores: [
@@ -400,6 +432,7 @@ export default tseslint.config(
       }),
     },
   },
+  ...(await layerRules({ restrictedImports, banned })),
   // shadcn primitives: the raw elements live here, and upstream owns their compiler-rule findings.
   {
     files: ['shared/ui/src/primitives/**'],

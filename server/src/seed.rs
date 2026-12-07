@@ -420,6 +420,9 @@ pub struct InternalAgentSeed {
     /// redeploy (restart, reconcile) gives the container the same environment.
     pub env: HashMap<String, String>,
     pub public: bool,
+    /// Shown in the agent lists and open to direct chat for whoever may access it, while staying out of routing
+    /// and discovery (`agents.listed`, migration 0131). For a platform agent people work with by name.
+    pub listed: bool,
     /// Where the agent's persistent writable volume is mounted — the internal
     /// agent's `--writable-path`. `None` deploys without one, which leaves no
     /// writable path at all where the runtime makes the root filesystem
@@ -447,6 +450,7 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
         force_pull,
         env: extra_env,
         public,
+        listed,
         writable_path,
     } = seed;
     if let Some(path) = writable_path.as_deref()
@@ -494,10 +498,12 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
                     || stored_writable(&state.db, agent.id).await.ok()
                         != Some((writable_path.is_some(), writable_path.clone()));
             let _ = sqlx::query(
-                "UPDATE agents SET is_public = $2 WHERE id = $1 AND is_public IS DISTINCT FROM $2",
+                "UPDATE agents SET is_public = $2, listed = $3 WHERE id = $1 \
+                 AND (is_public IS DISTINCT FROM $2 OR listed IS DISTINCT FROM $3)",
             )
             .bind(agent.id)
             .bind(public)
+            .bind(listed)
             .execute(&state.db)
             .await;
             if image_changed || settings_changed || force_pull {
@@ -538,8 +544,8 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
         }
         None => {
             let inserted = sqlx::query_as::<_, Agent>(
-                r#"INSERT INTO agents (name, owner_id, image, status, is_public, is_internal, writable, writable_path, parking_policy, metadata)
-                   VALUES ($1, $2, $3, 'deploying', $4, true, $5, $6, $7, '{"seed": true}')
+                r#"INSERT INTO agents (name, owner_id, image, status, is_public, is_internal, listed, writable, writable_path, parking_policy, metadata)
+                   VALUES ($1, $2, $3, 'deploying', $4, true, $8, $5, $6, $7, '{"seed": true}')
                    RETURNING *"#,
             )
             .bind(&agent_name)
@@ -549,6 +555,7 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
             .bind(writable_path.is_some())
             .bind(&writable_path)
             .bind(ParkingPolicy::Resident.as_str())
+            .bind(listed)
             .fetch_one(&state.db)
             .await;
             match inserted {

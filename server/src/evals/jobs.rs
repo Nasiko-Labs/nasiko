@@ -79,6 +79,8 @@ pub struct NewJob {
     pub run_id: Option<Uuid>,
     pub attempt_id: Option<Uuid>,
     pub model_id: Option<Uuid>,
+    /// A harvest of this one session only (a retry), instead of the dataset's every session.
+    pub session_id: Option<String>,
 }
 
 impl NewJob {
@@ -91,6 +93,7 @@ impl NewJob {
             run_id: None,
             attempt_id: None,
             model_id: None,
+            session_id: None,
         }
     }
 }
@@ -107,6 +110,7 @@ pub struct Job {
     pub run_id: Option<Uuid>,
     pub attempt_id: Option<Uuid>,
     pub model_id: Option<Uuid>,
+    pub session_id: Option<String>,
     pub tries: i32,
     pub max_tries: i32,
 }
@@ -121,8 +125,9 @@ impl Job {
 pub async fn enqueue(db: impl PgExecutor<'_>, job: &NewJob) -> sqlx::Result<()> {
     sqlx::query(
         r#"INSERT INTO eval_jobs
-               (kind, user_id, dataset_id, task_id, run_id, attempt_id, model_id, max_tries)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               (kind, user_id, dataset_id, task_id, run_id, attempt_id, model_id, session_id,
+                max_tries)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            ON CONFLICT DO NOTHING"#,
     )
     .bind(job.kind.as_str())
@@ -132,6 +137,7 @@ pub async fn enqueue(db: impl PgExecutor<'_>, job: &NewJob) -> sqlx::Result<()> 
     .bind(job.run_id)
     .bind(job.attempt_id)
     .bind(job.model_id)
+    .bind(&job.session_id)
     .bind(MAX_TRIES)
     .execute(db)
     .await?;
@@ -153,11 +159,11 @@ async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
                LIMIT 1
            )
            UPDATE eval_jobs j
-              SET status = 'running', tries = j.tries + 1, heartbeat_at = now()
+              SET status = 'running', tries = j.tries + 1, heartbeat_at = now(), started_at = now()
              FROM next
             WHERE j.id = next.id
         RETURNING j.id, j.kind, j.user_id, j.dataset_id, j.task_id, j.run_id, j.attempt_id,
-                  j.model_id, j.tries, j.max_tries"#,
+                  j.model_id, j.session_id, j.tries, j.max_tries"#,
     )
     .fetch_optional(db)
     .await

@@ -298,6 +298,54 @@ impl AuthService for AuthServiceImpl {
         Ok(d)
     }
 
+    async fn issue_device_token(
+        &self,
+        identity: &Identity,
+        device_id: &str,
+        ttl_secs: u64,
+    ) -> Result<String, AuthError> {
+        let token = crate::jwt::encode_device_jwt(&self.jwt_secret, ttl_secs, identity, device_id)?;
+        let user_id = identity
+            .user_id
+            .parse::<uuid::Uuid>()
+            .map_err(|_| AuthError::InvalidToken("device tokens need a user uuid".into()))?;
+        // Not best-effort: a device token that is not on record cannot be
+        // revoked by jti, and the refresh path depends on that.
+        let hash = crate::jwt::hash_jti(&crate::jwt::extract_jti(&token).unwrap_or_default());
+        let expires = Utc::now() + chrono::Duration::seconds(ttl_secs as i64);
+        sqlx::query(
+            "INSERT INTO auth_tokens (user_id, token_hash, expires_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (token_hash) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(hash)
+        .bind(expires)
+        .execute(&self.db)
+        .await
+        .map_err(|e| AuthError::Internal(e.to_string()))?;
+        Ok(token)
+    }
+
+    async fn issue_token_signed_in_at(
+        &self,
+        identity: &Identity,
+        signed_in_at: u64,
+    ) -> Result<String, AuthError> {
+        let token = crate::jwt::encode_jwt_signed_in_at(
+            &self.jwt_secret,
+            TOKEN_EXPIRY_SECS,
+            identity,
+            signed_in_at,
+        )?;
+        let uid = identity
+            .user_id
+            .parse::<uuid::Uuid>()
+            .map_err(|_| AuthError::NotFound)?;
+        self.record_token(&token, uid).await?;
+        Ok(token)
+    }
+
     async fn issue_token(&self, identity: &Identity) -> Result<String, AuthError> {
         let token = crate::jwt::encode_jwt(&self.jwt_secret, TOKEN_EXPIRY_SECS, identity)?;
         // Record every issued token in auth_tokens so it is revocable (matches the

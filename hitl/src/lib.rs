@@ -9,7 +9,6 @@ pub mod repo;
 pub mod rules;
 pub mod store;
 pub mod target;
-pub mod task_recovery;
 pub mod types;
 
 // This crate's two independently-built HITL implementations (merged from separate PRs) used to

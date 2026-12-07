@@ -1431,6 +1431,82 @@ async fn a_turn_closes_only_its_own_unanswered_questions_and_only_once() {
     server.cleanup().await;
 }
 
+/// An MCP tool approval the turn handed the gateway and the gateway never used is retired when
+/// the turn ends: it was one call's approval in that turn, and a later turn must ask again.
+#[tokio::test]
+#[serial]
+async fn a_turn_retires_the_mcp_approvals_it_handed_the_gateway_and_left_unused() {
+    let server = reaper_server().await;
+    let admin = init_admin(&server).await;
+    let (sid, _) = idle_running_session(&server, &admin).await;
+    let (agent_id, user_id): (Uuid, Uuid) =
+        sqlx::query_as("SELECT agent_id, user_id FROM chat_sessions WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    let connector_id = Uuid::new_v4();
+    let arguments_hash = nasiko_hitl::canonical::arguments_hash(&serde_json::json!({ "id": 7 }));
+    let grant = |tool: &'static str| {
+        let db = server.db.clone();
+        let arguments_hash = arguments_hash.clone();
+        let sid = sid.clone();
+        async move {
+            nasiko_hitl::repo::grant_tool_approval_once(
+                &db,
+                nasiko_hitl::NewToolApproval {
+                    agent_id,
+                    owner_user_id: user_id,
+                    connector_id,
+                    tool_name: tool.to_owned(),
+                    context_id: sid,
+                    question: serde_json::json!({}),
+                },
+                user_id,
+                &arguments_hash,
+                7,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let turn = TurnQuestions::default();
+    turn.record(grant("delete_row").await);
+    turn.record(grant("drop_table").await);
+    // The gateway used one of them.
+    nasiko_hitl::repo::claim_resolved_tool_approval(
+        &server.db,
+        user_id,
+        agent_id,
+        connector_id,
+        "delete_row",
+        &sid,
+        Some(&arguments_hash),
+    )
+    .await
+    .unwrap()
+    .expect("claimed");
+
+    turn.close_open(&server.db).await.unwrap();
+
+    let unused = nasiko_hitl::repo::claim_resolved_tool_approval(
+        &server.db,
+        user_id,
+        agent_id,
+        connector_id,
+        "drop_table",
+        &sid,
+        Some(&arguments_hash),
+    )
+    .await
+    .unwrap();
+    assert!(
+        unused.is_none(),
+        "the unused approval no longer lets a later call through"
+    );
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn a_failed_suspend_restores_a_starting_session_to_starting() {
@@ -2071,5 +2147,34 @@ async fn with_sessions_switched_off_the_harnesses_are_hidden_and_sessions_refuse
         "harness_sessions_disabled"
     );
     assert_nothing_written(&server).await;
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn the_changes_diff_is_owner_only_and_needs_a_running_sandbox() {
+    let server = sessions_server().await;
+    let admin = init_admin(&server).await;
+    let bob = create_member(&server, &admin).await;
+    // Made without the open's start, so it stays parked.
+    let sid = &parked_session(&server, &admin, "opencode").await;
+    let url = server.url(&format!("/api/sessions/{sid}/tools/t1/diff?path=a.rs"));
+
+    let other = common::as_member(server.client.get(&url), &bob, "bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 404);
+
+    // A parked session has no running sandbox: its files are not read, and it is not woken.
+    let own = common::as_superuser(server.client.get(&url), &admin, "admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own.status(), 409);
+    assert_eq!(
+        own.json::<Value>().await.unwrap()["code"],
+        "sandbox_not_running"
+    );
     server.cleanup().await;
 }

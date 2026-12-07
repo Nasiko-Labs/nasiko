@@ -24,7 +24,8 @@ impl SwappableBatchRunner {
         *self.0.write().expect("batch runner lock poisoned") = runner;
     }
 
-    fn current(&self) -> Arc<dyn BatchRunner> {
+    /// The runner installed now, for an edition that wraps it instead of replacing it.
+    pub fn current(&self) -> Arc<dyn BatchRunner> {
         self.0.read().expect("batch runner lock poisoned").clone()
     }
 }

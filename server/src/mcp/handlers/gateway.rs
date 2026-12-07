@@ -237,6 +237,9 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
     // into the identity header it forwards to system backends, specifically so
     // a caller can't launder an unverified trace id into a header a backend is
     // told to trust unconditionally.
+    // A harness session's calls are held to the session's mode (TECH-2026-019 §6). Only a session
+    // token names the session, so only its calls carry one.
+    let mut session_mode = None;
     let (agent_id, user_id, verified_flow_id, synthesized_tp): (
         Uuid,
         Uuid,
@@ -247,7 +250,21 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
             agent_id,
             user_id,
             flow_id,
+            session_id,
         } => {
+            session_mode = match crate::sessions::routes::enforced_mode(
+                state,
+                &session_id,
+                agent_id,
+            )
+            .await
+            {
+                Ok(mode) => mode,
+                Err(e) => {
+                    tracing::error!(error = %e, "mcp gateway: session mode unreadable — failing closed");
+                    return (StatusCode::FORBIDDEN, "session mode unavailable").into_response();
+                }
+            };
             let synthesized = synth_traceparent(&flow_id);
             (agent_id, user_id, Some(flow_id), Some(synthesized))
         }
@@ -422,6 +439,7 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
         &body,
         traceparent,
         verified_flow_id.as_deref(),
+        session_mode,
     );
     let result = match &tool_span {
         Some(span) => {

@@ -246,6 +246,19 @@ pub trait ContainerRuntime: Send + Sync {
         self.endpoint(container_id).await.map(Into::into)
     }
 
+    /// [`forwarding_endpoint`](ContainerRuntime::forwarding_endpoint) for an agent with no
+    /// workload here, reached at an address stored for it (`stored`: that address and the headers
+    /// it is called with, such as an external agent's credential). Defaults to `stored` itself;
+    /// a decorator that routes every forward through a hop of its own overrides both methods, and
+    /// that hop then reaches the agent at its stored address. Decorators must forward it.
+    async fn forwarding_endpoint_for_stored(
+        &self,
+        _container_id: &ContainerId,
+        stored: ForwardTarget,
+    ) -> ForwardTarget {
+        stored
+    }
+
     /// Return the last `tail` lines of stdout+stderr from the agent's container(s).
     ///
     /// `tail` is clamped to 10 000 to prevent OOM. For Kubernetes backends with

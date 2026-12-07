@@ -74,6 +74,9 @@ pub struct AppState {
     /// `NoSpendGate`, which never refuses; the EE composition root replaces it
     /// with its budget check.
     pub spend_gate: Arc<dyn crate::spend_gate::SpendGate>,
+    /// Where a security-relevant change to a person's account is recorded for them to be told
+    /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
+    pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
@@ -118,6 +121,9 @@ pub struct AppState {
     /// cell (`SwappableAgentDeletionHook::install`, not a plain reassignment) for the same reason
     /// `prompt_context` does — see that field's doc comment and `agent_lifecycle` module docs.
     pub agent_deletion_hook: Arc<SwappableAgentDeletionHook>,
+    /// Where platform signals (a failed build, say) are recorded. Keeps nothing until a
+    /// distribution installs a sink in the cell.
+    pub signals: Arc<nasiko_types::signal::SwappableSignalSink>,
     /// Decides the replica bounds of every agent deploy and whether an autoscaler owns the
     /// count. A constructor argument (`from_config_with_scaling`), not a swappable cell: the
     /// build worker and HITL dispatcher copy `AppState` while it is built. OSS wires
@@ -410,9 +416,10 @@ impl AppState {
             .expect("failed to build http client");
         // Agent calls set their own per-request timeout where they need one other
         // than the agent-call budget.
-        let agent_client = crate::agent_client::build(std::time::Duration::from_secs(
-            config.agent_call_timeout_secs,
-        ));
+        let agent_client = crate::agent_client::build(
+            std::time::Duration::from_secs(config.agent_call_timeout_secs),
+            config.agent_allow_private_urls,
+        );
 
         // Platform-key embeddings and agent selection go through the in-process LLM router,
         // so any configured provider (OpenAI, Vertex, ...) serves them and the router alone
@@ -570,6 +577,9 @@ impl AppState {
         // From here on, a rebuild on this replica also has every other replica rebuild.
         let invalidations = crate::invalidation::Invalidations::start(redis.clone());
         crate::mcp::search_sync::install(&mut mcp, db.clone(), &invalidations);
+        // And a connector whose server says its tools changed is re-synced, which rebuilds the
+        // index just wrapped above.
+        crate::mcp::list_changed::install(&mcp, config.mcp_list_changed_max_streams);
 
         let coding_agent_ingest = crate::coding_agent_ingest_guard::IngestGuard::new(
             &config.coding_agent_ingest,
@@ -602,6 +612,7 @@ impl AppState {
             llm_backend: routing_backend,
             orchestrator_policy,
             spend_gate,
+            account_notices: Arc::new(crate::account_notices::NoAccountNotices),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),
@@ -611,6 +622,7 @@ impl AppState {
             maf_policy,
             prompt_context,
             agent_deletion_hook,
+            signals: Arc::default(),
             agent_scaling,
             turn_artifacts,
             attachment_store,

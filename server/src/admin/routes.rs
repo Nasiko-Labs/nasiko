@@ -526,21 +526,66 @@ async fn lock_for_lifecycle(
     agent_id: Uuid,
     name: &str,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, axum::response::Response> {
-    let budget = std::time::Duration::from_secs(state.config.agent_wake_budget_secs());
-    let locked = async {
-        let mut tx = state.db.begin().await?;
-        crate::agent_wake::lock_agent(&mut tx, agent_id, std::time::Instant::now() + budget)
-            .await?;
-        Ok::<_, sqlx::Error>(tx)
-    };
-    locked.await.map_err(|e| {
+    take_lifecycle_lock(state, agent_id).await.map_err(|e| {
         tracing::warn!(%e, %name, "lifecycle: could not take the agent's lock");
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the agent is being started or parked, try again shortly",
-        )
-            .into_response()
+        busy_response()
     })
+}
+
+async fn take_lifecycle_lock(
+    state: &AppState,
+    agent_id: Uuid,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let budget = std::time::Duration::from_secs(state.config.agent_wake_budget_secs());
+    let mut tx = state.db.begin().await?;
+    crate::agent_wake::lock_agent(&mut tx, agent_id, std::time::Instant::now() + budget).await?;
+    Ok(tx)
+}
+
+fn busy_response() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the agent is being started or parked, try again shortly",
+    )
+        .into_response()
+}
+
+/// Why [`stop_agent`] did not stop an agent.
+#[derive(Debug)]
+pub enum StopError {
+    /// A wake or a park holds the agent's lifecycle lock; try again shortly.
+    Busy,
+    Runtime(nasiko_runtime::RuntimeError),
+}
+
+impl std::fmt::Display for StopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("the agent is being started or parked, try again shortly"),
+            Self::Runtime(e) => write!(f, "runtime error: {e}"),
+        }
+    }
+}
+
+/// Stops an agent: its workload scaled to zero under its lifecycle lock, and its row recorded
+/// `stopped`, which no call wakes (a parked agent wakes on its next call). The stop route and a
+/// distribution's own callers share it. `name` is the agent's catalog name.
+pub async fn stop_agent(state: &AppState, agent_id: Uuid, name: &str) -> Result<(), StopError> {
+    let _lock = take_lifecycle_lock(state, agent_id).await.map_err(|e| {
+        tracing::warn!(%e, %name, "lifecycle: could not take the agent's lock");
+        StopError::Busy
+    })?;
+    let id = ContainerId::from_uuid(agent_id);
+    match state.runtime.scale(&id, 0).await {
+        Ok(()) => {}
+        // An agent parked before parking scaled workloads to zero has none to stop.
+        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_))
+            if is_parked(state, agent_id).await => {}
+        Err(e) => return Err(StopError::Runtime(e)),
+    }
+    // By id: names are unique per owner only, so a name could record another user's agent.
+    record_status_of(state, agent_id, name, "stopped").await;
+    Ok(())
 }
 
 async fn stop(
@@ -552,26 +597,10 @@ async fn stop(
         Ok(agent_id) => agent_id,
         Err(resp) => return resp,
     };
-    let _lock = match lock_for_lifecycle(&state, agent_id, &name).await {
-        Ok(lock) => lock,
-        Err(resp) => return resp,
-    };
-    let id = ContainerId::from_uuid(agent_id);
-    let stopped = match state.runtime.scale(&id, 0).await {
-        // An agent parked before parking scaled workloads to zero has none to stop.
-        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_))
-            if is_parked(&state, agent_id).await =>
-        {
-            Ok(())
-        }
-        outcome => outcome,
-    };
-    match stopped {
-        Ok(()) => {
-            record_lifecycle_status(&state, &name, "stopped").await;
-            StatusCode::OK.into_response()
-        }
-        Err(e) => {
+    match stop_agent(&state, agent_id, &name).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(StopError::Busy) => busy_response(),
+        Err(StopError::Runtime(e)) => {
             tracing::error!(%e, %name, "stop: runtime error");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
@@ -1129,6 +1158,11 @@ async fn record_lifecycle_status(state: &AppState, name: &str, status: &str) {
     let Some(agent_id) = resolve_agent_id_by_name(state, name).await else {
         return;
     };
+    record_status_of(state, agent_id, name, status).await;
+}
+
+/// Records `status` on the agent `agent_id` and its deployment rows; `name` is for the logs.
+async fn record_status_of(state: &AppState, agent_id: Uuid, name: &str, status: &str) {
     if let Err(e) = sqlx::query("UPDATE agents SET status = $2, updated_at = now() WHERE id = $1")
         .bind(agent_id)
         .bind(status)

@@ -2,6 +2,7 @@
 name = "nasiko-evals"
 edition.workspace = true
 version.workspace = true
+publish = false
 
 [dependencies]
 chrono = { workspace = true }

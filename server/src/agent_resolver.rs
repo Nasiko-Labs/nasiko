@@ -1,10 +1,12 @@
 //! One place that turns an agent id into somewhere to send a request, by the agent's kind.
 //!
 //! Every inbound A2A call used to resolve its own endpoint and each assumed a live container.
-//! Now an agent is one of two things, and the answer differs for each:
+//! Now an agent is one of three things, and the answer differs for each:
 //!
 //! - a **harness** agent has no endpoint: its turns run in a per-session sandbox
 //!   (`sessions/turn.rs`), so the caller branches to that path;
+//! - an **external** agent runs somewhere else (registered by URL, `catalog/external.rs`): its
+//!   stored URL, with no runtime lookup;
 //! - any other agent has a workload of its own: the live runtime address, else the stored URL.
 //!
 //! Every forward asks the wake seam (`agent_wake`) before resolving, so an agent parked by scaling
@@ -64,6 +66,9 @@ pub struct Caller {
     /// The flow the request belongs to, so a wake can be announced on its event stream.
     pub flow_id: Option<String>,
 }
+
+/// `agents.workload_kind` of an agent registered by URL and run somewhere else.
+pub const EXTERNAL_KIND: &str = "external";
 
 /// The `Retry-After` a request that met a park mid-way is told to wait.
 const PARKED_MID_REQUEST_RETRY_AFTER_SECS: u64 = 2;
@@ -225,7 +230,9 @@ async fn resolve(
     if let Some(early) = route_without_endpoint(row)? {
         return Ok(early);
     }
-    let endpoint = if row.status == "parked" {
+    let endpoint = if row.workload_kind == EXTERNAL_KIND {
+        external_target(state, row).await?
+    } else if row.status == "parked" {
         // The wake this request asked for first did not leave the agent running.
         resolve_after_park(state, row, caller).await?
     } else {
@@ -313,24 +320,100 @@ async fn workload_endpoint(state: &AppState, row: &AgentRow) -> Result<Endpoint,
         }
     }
 
-    // Fall back to the stored URL (e.g. external agents, K8s with stable DNS). Bypasses whatever
-    // `forwarding_endpoint()` would otherwise route through (the injection proxy, when memory is
-    // enabled), so this forward gets no L1A — worth a line in the logs, since a silent skip here
-    // looks identical to "L1A had nothing to say."
-    match row.url.as_deref().filter(|url| !url.is_empty()) {
-        Some(url) => {
-            tracing::warn!(
-                agent_id = %row.id, name = %row.name,
-                "agent resolver: live runtime lookup failed, falling back to stored agents.url \
-                 (bypasses the injection proxy — this forward gets no L1A)"
-            );
-            Ok(Endpoint {
-                base: ForwardTarget::from(url.trim_end_matches('/').to_owned()),
-                mount,
-            })
-        }
-        None => Err(ResolveError::NoEndpoint(row.name.clone())),
+    // Fall back to the stored URL (K8s with stable DNS, or an agent registered by URL before the
+    // `external` kind existed). Bypasses whatever `forwarding_endpoint()` would otherwise route
+    // through (the injection proxy, when memory is enabled), so this forward gets no L1A — worth a
+    // line in the logs, since a silent skip here looks identical to "L1A had nothing to say."
+    let endpoint = stored_endpoint(row)?;
+    tracing::warn!(
+        agent_id = %row.id, name = %row.name,
+        "agent resolver: live runtime lookup failed, falling back to stored agents.url \
+         (bypasses the injection proxy — this forward gets no L1A)"
+    );
+    Ok(endpoint)
+}
+
+/// The agent's stored `url` with its card's mount path: where an agent with no workload of
+/// its own is reached.
+fn stored_endpoint(row: &AgentRow) -> Result<Endpoint, ResolveError> {
+    let url = row
+        .url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| ResolveError::NoEndpoint(row.name.clone()))?;
+    Ok(Endpoint {
+        base: ForwardTarget::from(url.trim_end_matches('/').to_owned()),
+        mount: mount_path(row.transport_path.as_deref()).to_owned(),
+    })
+}
+
+/// An external agent runs somewhere else (`catalog/external.rs`): it has no workload to look up,
+/// wake or park, so it is always reached at its stored URL. Its idle clock is still stamped, so
+/// `last_request_at` reads the same for every agent.
+/// An external agent's address, through whatever the runtime routes forwards through
+/// ([`ContainerRuntime::forwarding_endpoint_for_stored`]; the EE injection proxy, when memory is
+/// enabled, which reaches the agent through [`external_base`]).
+///
+/// [`ContainerRuntime::forwarding_endpoint_for_stored`]: nasiko_runtime::ContainerRuntime::forwarding_endpoint_for_stored
+async fn external_target(state: &AppState, row: &AgentRow) -> Result<Endpoint, ResolveError> {
+    let mut endpoint = stored_endpoint(row)?;
+    if let Some(header) = external_credential_header(state, row.id).await? {
+        endpoint.base.headers.push(header);
     }
+    endpoint.base = state
+        .runtime
+        .forwarding_endpoint_for_stored(&ContainerId::from_uuid(row.id), endpoint.base)
+        .await;
+    stamp_last_request(state, row.id).await;
+    Ok(endpoint)
+}
+
+/// Where an external agent really is: its stored address (without the mount path) and the
+/// credential header its card asks for. `None` when `agent_id` is not a live external agent. For a
+/// hop that `forwarding_endpoint_for_stored` sent a forward to, to relay it on.
+pub async fn external_base(
+    state: &AppState,
+    agent_id: Uuid,
+) -> Result<Option<ForwardTarget>, ResolveError> {
+    let url: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT url FROM agents \
+         WHERE id = $1 AND workload_kind = $2 AND deleted_at IS NULL",
+    )
+    .bind(agent_id)
+    .bind(EXTERNAL_KIND)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let url = url
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| ResolveError::NoEndpoint(agent_id.to_string()))?;
+    let mut base = ForwardTarget::from(url.trim_end_matches('/').to_owned());
+    base.headers
+        .extend(external_credential_header(state, agent_id).await?);
+    Ok(Some(base))
+}
+
+/// The credential an external agent's card asks callers for, as the header to send
+/// (`catalog/external_auth.rs`). Every forward path sends `ForwardTarget::headers`.
+async fn external_credential_header(
+    state: &AppState,
+    agent_id: Uuid,
+) -> Result<Option<(String, String)>, ResolveError> {
+    let stored: Option<(Option<serde_json::Value>, Option<String>)> =
+        sqlx::query_as("SELECT metadata->'auth', external_credential FROM agents WHERE id = $1")
+            .bind(agent_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((auth, credential)) = stored else {
+        return Ok(None);
+    };
+    Ok(crate::catalog::external_auth::outbound_header(
+        agent_id,
+        auth.as_ref(),
+        credential.as_deref(),
+    ))
 }
 
 /// How often at most a served request writes `last_request_at`; the reaper's park window allows
