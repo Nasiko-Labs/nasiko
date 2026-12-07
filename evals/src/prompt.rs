@@ -357,6 +357,33 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_never_sees_hidden_node_tests_or_their_paths() {
+        let mut task = task_with_hidden_tests();
+        let hidden_node_path = "test/secret_feature.test.js";
+        let hidden_node_test = "secret_node_marker_9a2c";
+        task.test_patch = patch::diff_texts(
+            hidden_node_path,
+            None,
+            &format!("test('{hidden_node_test}', () => {{}});\n"),
+        );
+        task.x_nasiko.test_scope = vec![hidden_node_path.into()];
+        let node = crate::lang::detect(
+            "o/node",
+            &RepoFiles {
+                paths: vec!["package.json".into()],
+                ..Default::default()
+            },
+        )
+        .expect("node");
+        for text in what_the_agent_sees(&task, &node) {
+            for secret in [hidden_node_path, hidden_node_test, "secret_feature"] {
+                assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
+            }
+        }
+        assert!(agent_task_prompt(&task, &node).contains("node --test --test-reporter=tap\n"));
+    }
+
+    #[test]
     fn distill_prompt_drops_workflow_instructions() {
         // A rewrite that kept "commit your change" made agents commit and hand in nothing.
         assert!(P1_USER.contains("committing, pushing"));
