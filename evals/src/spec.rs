@@ -52,6 +52,7 @@ pub enum Language {
     Python,
     Go,
     C,
+    Node,
 }
 
 pub use crate::lang::rust::{DEFAULT_RUST_IMAGE, rust_channel};
@@ -70,8 +71,11 @@ fn default_memory_mib() -> u32 {
     DEFAULT_MEMORY_MIB
 }
 
-/// Fills `{scope}` in a command.
+/// Fills `{scope}` in a command. Collapses ` {scope}` cleanly when `scope` is empty.
 pub fn with_scope(cmd: &str, scope: &[String]) -> String {
+    if scope.is_empty() {
+        return cmd.replace(" {scope}", "").replace("{scope}", "");
+    }
     cmd.replace("{scope}", &scope.join(" "))
 }
 
