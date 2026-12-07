@@ -188,6 +188,23 @@ pub trait AgentScaling: Send + Sync {
         true
     }
 
+    /// SQL true for an `agents` row (the table spelled `agents`) the idle reaper leaves running
+    /// although [`Self::honours_resident_policy`] would have it parked; the reaper parks only rows
+    /// where it is false. `None` here: the policy alone decides. Only the reaper reads it, so an
+    /// agent kept awake this way still deploys, scales and counts as parkable everywhere else, and
+    /// runs one replica.
+    fn kept_awake_sql(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether `owner_id` may choose `resident` for their agents and have it kept: what an agent's
+    /// detail tells the UI (`resident_available`), so it offers the switch. Here, wherever the
+    /// policy is honoured; an edition that keeps some owners' agents awake
+    /// ([`Self::kept_awake_sql`]) offers it to them too.
+    async fn offers_resident_to(&self, _owner_id: Uuid) -> bool {
+        self.honours_resident_policy()
+    }
+
     /// The platform declares that the agent keeps no task state in memory and may run between
     /// `bounds.min` and `bounds.max` replicas, `bounds.target` requests at a time each
     /// (`SEED_AGENT_SETTINGS`). Saved only when it differs from what is stored; `true` when it

@@ -252,11 +252,6 @@ struct ExecWithWorkflowRow {
     workflow_name: Option<String>,
     /// "active" | "deleted", or None if the workflow row itself is gone.
     workflow_status: Option<String>,
-    /// "dynamic" for an orchestrator `run_dynamic_workflow` run (no `mafs` row, definition
-    /// inline in `maf_json`), else "workflow".
-    kind: String,
-    /// Inline definition, selected only for dynamic runs (titles their steps).
-    dynamic_maf_json: Option<String>,
 }
 
 // ─── Response types ────────────────────────────────────────────────────────
@@ -440,26 +435,6 @@ struct ExecWithWorkflowResponse {
     created_at: DateTime<Utc>,
     workflow_name: Option<String>,
     workflow_status: Option<String>,
-    kind: String,
-    /// `step_id` -> task, from the inline definition of a dynamic run.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    step_labels: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-/// `step_id` -> `task_description` from an inline MAF definition.
-fn step_labels_of(maf_json: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let def: serde_json::Value = serde_json::from_str(maf_json).ok()?;
-    let labels: serde_json::Map<_, _> = def
-        .get("steps")?
-        .as_array()?
-        .iter()
-        .filter_map(|s| {
-            let id = s.get("step_id")?.as_str()?;
-            let task = s.get("task_description")?.as_str()?;
-            Some((id.to_string(), serde_json::Value::String(task.to_string())))
-        })
-        .collect();
-    (!labels.is_empty()).then_some(labels)
 }
 
 fn exec_with_workflow_row_to_response(row: ExecWithWorkflowRow) -> ExecWithWorkflowResponse {
@@ -485,8 +460,6 @@ fn exec_with_workflow_row_to_response(row: ExecWithWorkflowRow) -> ExecWithWorkf
         created_at: row.created_at,
         workflow_name: row.workflow_name,
         workflow_status: row.workflow_status,
-        kind: row.kind,
-        step_labels: row.dynamic_maf_json.as_deref().and_then(step_labels_of),
     }
 }
 
@@ -2143,10 +2116,7 @@ async fn list_all_executions(
         r#"SELECT e.id, e.execution_number, e.maf_id, e.user_id, e.status, e.attempt_count,
                   e.max_attempts, e.tokens_used, e.started_at, e.completed_at, e.duration_ms,
                   e.output, e.step_results::text AS step_results, e.error, e.created_at,
-                  m.name AS workflow_name, m.status AS workflow_status,
-                  CASE WHEN e.maf_id IS NULL AND e.maf_json IS NOT NULL
-                       THEN 'dynamic' ELSE 'workflow' END AS kind,
-                  CASE WHEN e.maf_id IS NULL THEN e.maf_json::text END AS dynamic_maf_json
+                  m.name AS workflow_name, m.status AS workflow_status
            FROM maf_executions e
            LEFT JOIN mafs m ON m.id = e.maf_id
            WHERE e.user_id = $1
@@ -2701,7 +2671,10 @@ async fn generate_maf(
             state.config.openai_base_url.clone(),
             crate::state::explicit_openai_model(&state.config.openai_model).unwrap_or_default(),
         )
-        .with_backend(std::sync::Arc::clone(&state.llm_backend))
+        .with_backend(crate::workflow_call_gate::GatedLlmBackend::wrap(
+            std::sync::Arc::clone(&state.llm_backend),
+            state.workflow_call_gate.clone(),
+        ))
         .with_call(nasiko_orchestrator::llm_backend::LlmCallContext {
             user_id,
             component: nasiko_orchestrator::llm_backend::PlatformComponent::MafPlanner.to_string(),
@@ -2952,7 +2925,6 @@ mod tests {
             created_at: Utc::now(),
             workflow_name: None,
             workflow_status: None,
-            kind: "workflow".to_string(),
         }
     }
 

@@ -1013,7 +1013,7 @@ pub(crate) async fn get_one(
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
         max_session_mode,
-        resident_available: state.agent_scaling.honours_resident_policy(),
+        resident_available: state.agent_scaling.offers_resident_to(agent.owner_id).await,
         workload_kind: agent.workload_kind.clone(),
         harness_id: agent.harness_id.clone(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),

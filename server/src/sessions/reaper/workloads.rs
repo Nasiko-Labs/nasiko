@@ -305,39 +305,55 @@ fn inflight_now(state: &AppState, agent_id: Uuid) -> u64 {
         .agent_inflight_now(&agent_id.to_string())
 }
 
-/// Which framework agents the pass may park: those whose owner left the policy at `auto`, or,
-/// where the edition does not honour `resident`, all of them but a superuser's `resident` ones
-/// (`agent_scaling::parking_policy_in_force`).
+/// Which framework agents the pass may park: the ones its [`PolicyRule`] allows, less any the
+/// edition keeps awake (`AgentScaling::kept_awake_sql`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PolicyFilter {
+struct PolicyFilter {
+    rule: PolicyRule,
+    kept_awake: Option<&'static str>,
+}
+
+/// Those whose owner left the policy at `auto`, or, where the edition does not honour `resident`,
+/// all of them but a superuser's `resident` ones (`agent_scaling::parking_policy_in_force`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyRule {
     AutoOnly,
     AllButSuperusersResident,
 }
 
 impl PolicyFilter {
     fn of(state: &AppState) -> Self {
-        if state.agent_scaling.honours_resident_policy() {
-            Self::AutoOnly
+        let scaling = &state.agent_scaling;
+        let rule = if scaling.honours_resident_policy() {
+            PolicyRule::AutoOnly
         } else {
-            Self::AllButSuperusersResident
+            PolicyRule::AllButSuperusersResident
+        };
+        Self {
+            rule,
+            kept_awake: scaling.kept_awake_sql(),
         }
     }
 
-    /// The SQL condition on `agents.parking_policy`, `AND`-ed onto a query's `WHERE`.
+    /// The SQL condition on the `agents` row, `AND`-ed onto a query's `WHERE`.
     fn condition(self) -> String {
-        match self {
-            Self::AutoOnly => "AND parking_policy = 'auto'".to_owned(),
-            Self::AllButSuperusersResident => {
+        let rule = match self.rule {
+            PolicyRule::AutoOnly => "AND parking_policy = 'auto'".to_owned(),
+            PolicyRule::AllButSuperusersResident => {
                 format!("AND (parking_policy = 'auto' OR NOT {OWNER_IS_SUPERUSER_SQL})")
             }
+        };
+        match self.kept_awake {
+            Some(kept_awake) => format!("{rule} AND NOT {kept_awake}"),
+            None => rule,
         }
     }
 }
 
 /// The running, parkable framework agents with a workload image whose last request and last row
-/// change are both older than `idle_after`, the longest idle first. With [`PolicyFilter::AutoOnly`]
+/// change are both older than `idle_after`, the longest idle first. With [`PolicyRule::AutoOnly`]
 /// it is spelled exactly as `idx_agents_parkable_idle` (OSS migration 0096), which serves both the
-/// filter and the order; [`PolicyFilter::AllButSuperusersResident`] reads the running agents
+/// filter and the order; [`PolicyRule::AllButSuperusersResident`] reads the running agents
 /// through `idx_agents_status`.
 async fn idle_candidates(
     db: &PgPool,
@@ -456,15 +472,34 @@ mod tests {
         }
     }
 
+    fn filter(rule: PolicyRule, kept_awake: Option<&'static str>) -> PolicyFilter {
+        PolicyFilter { rule, kept_awake }
+    }
+
     #[test]
     fn an_edition_that_does_not_honour_resident_still_keeps_a_superusers_resident_agents() {
         assert_eq!(
-            PolicyFilter::AutoOnly.condition(),
+            filter(PolicyRule::AutoOnly, None).condition(),
             "AND parking_policy = 'auto'"
         );
         assert_eq!(
-            PolicyFilter::AllButSuperusersResident.condition(),
+            filter(PolicyRule::AllButSuperusersResident, None).condition(),
             format!("AND (parking_policy = 'auto' OR NOT {OWNER_IS_SUPERUSER_SQL})")
+        );
+    }
+
+    #[test]
+    fn an_agent_the_edition_keeps_awake_is_never_parked_whatever_its_policy() {
+        let kept_awake = "agents.owner_id IS NOT NULL";
+        assert_eq!(
+            filter(PolicyRule::AllButSuperusersResident, Some(kept_awake)).condition(),
+            format!(
+                "AND (parking_policy = 'auto' OR NOT {OWNER_IS_SUPERUSER_SQL}) AND NOT {kept_awake}"
+            )
+        );
+        assert_eq!(
+            filter(PolicyRule::AutoOnly, Some(kept_awake)).condition(),
+            format!("AND parking_policy = 'auto' AND NOT {kept_awake}")
         );
     }
 
