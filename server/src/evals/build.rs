@@ -125,13 +125,15 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
 
 /// The task's test scope: for Python, the test modules its hidden tests add or change
 /// ([`python::test_scope`]); for Rust, the Cargo packages owning the files the fix and its tests
-/// change ([`spec::task_test_scope`]). `None` when there is none.
+/// change ([`spec::task_test_scope`]); for C, none, as its build file runs every test. `None`
+/// when there is none.
 async fn test_scope(
     forge: &Forge,
     spec: &EnvSpec,
     task: &TaskInstance,
 ) -> Result<Option<Vec<String>>> {
     match spec.language {
+        Language::C => return Ok(Some(Vec::new())),
         Language::Python => return Ok(python::test_scope(&task.test_patch)?),
         Language::Go => return Ok(go::test_scope(&task.patch, &task.test_patch)?),
         Language::Rust => {}
@@ -162,6 +164,7 @@ fn no_scope_reason(language: Language) -> &'static str {
         }
         Language::Python => "build: the task's tests change no test module, so it has none to run",
         Language::Go => "build: no Go package owns the task's files, so it has no tests to run",
+        Language::C => "build: the task has no tests to run",
     }
 }
 
