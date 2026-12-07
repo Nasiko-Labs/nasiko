@@ -9,6 +9,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use nasiko_types::maf::STOPPED;
+use nasiko_types::signal::{Signal, SignalEntity, SignalSink};
 
 use super::{
     executor,
@@ -148,6 +149,7 @@ pub(super) struct JobDeps {
     pub(super) llm: LlmClient,
     pub(super) hitl_store: Arc<dyn HitlStore>,
     pub(super) maf_executor: Arc<dyn MafExecutor>,
+    pub(super) signals: Arc<dyn SignalSink>,
 }
 
 /// Main MAF worker loop. Spawned once at server startup.
@@ -530,6 +532,7 @@ async fn process_job(
         llm,
         hitl_store,
         maf_executor,
+        signals,
     } = deps;
     let execution_id = job.execution_id;
     let user_id = job.user_id;
@@ -561,7 +564,7 @@ async fn process_job(
         let stops = job.deliveries - 1;
         let reason =
             format!("the worker running it stopped {stops} times while running it; not retrying");
-        mark_failed(db, execution_id, &reason).await;
+        mark_failed(db, signals.as_ref(), execution_id, &reason).await;
         ack(conn, msg_id).await;
         warn!("MAF execution {execution_id}: {reason}");
         return;
@@ -571,7 +574,7 @@ async fn process_job(
         Ok(d) => d,
         Err(e) => {
             let err = format!("invalid maf_json: {e}");
-            mark_failed(db, execution_id, &err).await;
+            mark_failed(db, signals.as_ref(), execution_id, &err).await;
             ack(conn, msg_id).await;
             return;
         }
@@ -607,7 +610,6 @@ async fn process_job(
         llm: &owner_llm,
         execution_id,
         user_id,
-        progress: None,
     };
     let run = std::panic::AssertUnwindSafe(async {
         match job.resume {
@@ -670,6 +672,7 @@ async fn process_job(
         msg_id,
         conn,
         db,
+        signals.as_ref(),
         hitl_store,
         user_id,
         &maf_json_str,
@@ -788,6 +791,7 @@ async fn finish_job(
     msg_id: &str,
     conn: &mut redis::aio::MultiplexedConnection,
     db: &PgPool,
+    signals: &dyn SignalSink,
     hitl_store: &Arc<dyn HitlStore>,
     user_id: Uuid,
     maf_json_str: &str,
@@ -871,6 +875,7 @@ async fn finish_job(
                     // and re-runnable, unlike a silent, permanently unresolvable pause.
                     mark_failed(
                         db,
+                        signals,
                         execution_id,
                         &format!(
                             "paused at step {step_index} but failed to record the HITL request: {e}"
@@ -893,7 +898,7 @@ async fn finish_job(
             // for this phase). Nor is a timed-out run: another attempt calls the agent that just
             // hung, so it would most likely wait out the whole agent-call budget again.
             if is_resume || !run_error.is_retryable() || new_attempt >= max_attempts {
-                mark_failed(db, execution_id, &e).await;
+                mark_failed(db, signals, execution_id, &e).await;
                 ack(conn, msg_id).await;
                 warn!(
                     "MAF execution {execution_id} terminal failure after {new_attempt} attempt(s): {e}"
@@ -967,7 +972,9 @@ async fn create_hitl_request(
     })
 }
 
-async fn mark_failed(db: &PgPool, execution_id: Uuid, error: &str) {
+/// Fails a run and counts the failure against its workflow. A run its owner stopped meanwhile
+/// keeps its stop and is not counted.
+async fn mark_failed(db: &PgPool, signals: &dyn SignalSink, execution_id: Uuid, error: &str) {
     // A failed run still spent real money — planning and any completed steps
     // all made billed LLM calls before the failure. Recording 0 here would
     // under-report spend on exactly the runs that are most likely to be
@@ -975,7 +982,8 @@ async fn mark_failed(db: &PgPool, execution_id: Uuid, error: &str) {
     // the priced rows; read them back the same way a successful run does.
     let spend = executor::platform_spend(db, execution_id).await;
 
-    let written = sqlx::query(
+    // `maf_id` is NULL once its workflow is deleted (`ON DELETE SET NULL`).
+    let failed = sqlx::query_scalar::<_, Option<Uuid>>(
         r#"UPDATE maf_executions
            SET status = 'failed',
                error = $1,
@@ -983,17 +991,25 @@ async fn mark_failed(db: &PgPool, execution_id: Uuid, error: &str) {
                cost_usd = $3,
                completed_at = now(),
                duration_ms = EXTRACT(EPOCH FROM (now() - COALESCE(started_at, now())))::BIGINT * 1000
-           WHERE id = $4 AND status <> $5"#,
+           WHERE id = $4 AND status <> $5
+           RETURNING maf_id"#,
     )
     .bind(error)
     .bind(spend.total_tokens)
     .bind(spend.total_cost_usd)
     .bind(execution_id)
     .bind(STOPPED)
-    .execute(db)
+    .fetch_optional(db)
     .await;
-    if skipped_as_stopped(&written) {
-        write_spend_of_stopped(db, execution_id, &spend).await;
+    match failed {
+        Ok(Some(Some(maf_id))) => {
+            signals.record(SignalEntity::Workflow(maf_id), Signal::WorkflowFailure, 1);
+        }
+        // Failed, but its workflow is gone: nothing to count it against.
+        Ok(Some(None)) => {}
+        // Stopped meanwhile (or the row is gone): the stop stands and keeps its spend.
+        Ok(None) => write_spend_of_stopped(db, execution_id, &spend).await,
+        Err(e) => error!("MAF execution {execution_id}: failed to mark failed: {e}"),
     }
 }
 

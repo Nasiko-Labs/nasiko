@@ -21,6 +21,7 @@ use nasiko_orchestrator::maf::{
     AgentCalls, LlmConfig, MafExecutor, MafResume, MafRunContext, STREAM_KEY, WorkerConfig,
     start_worker,
 };
+use nasiko_types::signal::{Signal, SignalEntity, SignalSink};
 use serial_test::serial;
 use uuid::Uuid;
 
@@ -239,6 +240,22 @@ fn start_with<E: MafExecutor + 'static>(
     concurrency: usize,
     executor: E,
 ) -> Arc<E> {
+    start_with_signals(
+        db,
+        redis,
+        concurrency,
+        executor,
+        Arc::new(nasiko_types::signal::SwappableSignalSink::default()),
+    )
+}
+
+fn start_with_signals<E: MafExecutor + 'static>(
+    db: &sqlx::PgPool,
+    redis: redis::Client,
+    concurrency: usize,
+    executor: E,
+    signals: Arc<dyn SignalSink>,
+) -> Arc<E> {
     let executor = Arc::new(executor);
     let flow_guard = Arc::new(nasiko_flow::FlowGuard::new(
         nasiko_redis::SharedRedis::new(redis.clone()),
@@ -257,6 +274,7 @@ fn start_with<E: MafExecutor + 'static>(
                 model: "unused".into(),
             },
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
+            signals,
             backend: None,
             concurrency,
             heartbeat: HEARTBEAT,
@@ -1302,4 +1320,239 @@ async fn any_other_failure_is_still_retried_up_to_its_attempt_limit() {
     assert_eq!(runs, 3, "the default MAF_MAX_ATTEMPTS");
     assert_eq!(attempts, 3);
     assert_eq!(status, "failed");
+}
+
+// ─── Failure signals ───────────────────────────────────────────────────────
+
+/// The signals the worker recorded.
+#[derive(Default)]
+struct RecordedSignals(std::sync::Mutex<Vec<(SignalEntity, Signal, u64)>>);
+
+impl SignalSink for RecordedSignals {
+    fn record(&self, entity: SignalEntity, signal: Signal, value: u64) {
+        self.0
+            .lock()
+            .expect("recorded signals poisoned")
+            .push((entity, signal, value));
+    }
+}
+
+impl RecordedSignals {
+    fn taken(&self) -> Vec<(SignalEntity, Signal, u64)> {
+        self.0.lock().expect("recorded signals poisoned").clone()
+    }
+}
+
+fn start_recording<E: MafExecutor + 'static>(
+    db: &sqlx::PgPool,
+    redis: redis::Client,
+    executor: E,
+) -> (Arc<E>, Arc<RecordedSignals>) {
+    let signals = Arc::new(RecordedSignals::default());
+    let executor = start_with_signals(db, redis, 1, executor, signals.clone());
+    (executor, signals)
+}
+
+/// Ends its run with `error` after `delay`: long enough for its owner to stop it first.
+struct DelayedFailure {
+    error: nasiko_orchestrator::maf::types::RunError,
+    delay: Duration,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl MafExecutor for DelayedFailure {
+    async fn run(
+        &self,
+        _ctx: &MafRunContext<'_>,
+        _maf_def: &MafDefinition,
+        _content: Option<&str>,
+    ) -> Result<StepOutcome, nasiko_orchestrator::maf::types::RunError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Err(self.error.clone())
+    }
+
+    async fn resume(
+        &self,
+        _ctx: &MafRunContext<'_>,
+        _maf_def: &MafDefinition,
+        _resume: MafResume,
+    ) -> Result<StepOutcome, nasiko_orchestrator::maf::types::RunError> {
+        Err(self.error.clone())
+    }
+}
+
+fn failing_with(error: nasiko_orchestrator::maf::types::RunError) -> FailingExecutor {
+    FailingExecutor {
+        error,
+        runs: AtomicUsize::new(0),
+    }
+}
+
+async fn workflow_of(db: &sqlx::PgPool, run: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT maf_id FROM maf_executions WHERE id = $1")
+        .bind(run)
+        .fetch_one(db)
+        .await
+        .expect("read workflow")
+}
+
+async fn wait_for_status(db: &sqlx::PgPool, run: Uuid, status: &str) -> bool {
+    wait_until(Duration::from_secs(10), async || {
+        status_of(db, run).await == status
+    })
+    .await
+}
+
+fn one_failure_of(workflow: Uuid) -> Vec<(SignalEntity, Signal, u64)> {
+    vec![(SignalEntity::Workflow(workflow), Signal::WorkflowFailure, 1)]
+}
+
+#[tokio::test]
+#[serial]
+async fn a_failed_run_counts_one_failure_against_its_workflow() {
+    let server = common::TestServer::start().await;
+    let redis = redis::Client::open(test_redis_url()).expect("redis url");
+    let mut conn = fresh_stream(&redis).await;
+    let (_, run) = queue_owned_run(&server.db, &mut conn).await;
+    let (_, signals) = start_recording(
+        &server.db,
+        redis,
+        failing_with(nasiko_orchestrator::maf::types::RunError::TimedOut(
+            "agent did not answer".into(),
+        )),
+    );
+
+    assert!(
+        wait_for_status(&server.db, run, "failed").await,
+        "the run failed"
+    );
+    assert_eq!(
+        signals.taken(),
+        one_failure_of(workflow_of(&server.db, run).await)
+    );
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_retried_run_counts_one_failure_once_its_attempts_run_out() {
+    let server = common::TestServer::start().await;
+    let redis = redis::Client::open(test_redis_url()).expect("redis url");
+    let mut conn = fresh_stream(&redis).await;
+    let (_, run) = queue_owned_run(&server.db, &mut conn).await;
+    let (executor, signals) =
+        start_recording(&server.db, redis, failing_with("step failed".into()));
+
+    assert!(
+        wait_for_status(&server.db, run, "failed").await,
+        "the run failed"
+    );
+    assert_eq!(
+        executor.runs.load(Ordering::SeqCst),
+        3,
+        "it ran every attempt"
+    );
+    assert_eq!(
+        signals.taken(),
+        one_failure_of(workflow_of(&server.db, run).await)
+    );
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_run_whose_definition_does_not_parse_counts_one_failure() {
+    let server = common::TestServer::start().await;
+    let redis = redis::Client::open(test_redis_url()).expect("redis url");
+    let mut conn = fresh_stream(&redis).await;
+    let user_id = insert_user(&server.db).await;
+    let maf_id = insert_workflow(&server.db, user_id).await;
+    let run = insert_run(&server.db, user_id, maf_id, "pending").await;
+    let _: String = redis::cmd("XADD")
+        .arg(STREAM_KEY)
+        .arg("*")
+        .arg("execution_id")
+        .arg(run.to_string())
+        .arg("maf_json")
+        .arg("not a workflow")
+        .arg("user_id")
+        .arg(user_id.to_string())
+        .query_async(&mut conn)
+        .await
+        .expect("queue message");
+    let (executor, signals) =
+        start_recording(&server.db, redis, CountingExecutor::taking(RUN_TIME));
+
+    assert!(
+        wait_for_status(&server.db, run, "failed").await,
+        "the run failed"
+    );
+    assert_eq!(executor.runs.load(Ordering::SeqCst), 0, "it never ran");
+    assert_eq!(signals.taken(), one_failure_of(maf_id));
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_run_whose_worker_kept_stopping_counts_one_failure() {
+    let server = common::TestServer::start().await;
+    let redis = redis::Client::open(test_redis_url()).expect("redis url");
+    let mut conn = fresh_stream(&redis).await;
+    let (_, run) = queue_owned_run(&server.db, &mut conn).await;
+    leave_pending_to(&mut conn, "maf-worker-stopped", 60_000, 3).await;
+    let (_, signals) = start_recording(&server.db, redis, CountingExecutor::taking(RUN_TIME));
+
+    assert!(
+        wait_for_status(&server.db, run, "failed").await,
+        "the run failed"
+    );
+    assert_eq!(
+        signals.taken(),
+        one_failure_of(workflow_of(&server.db, run).await)
+    );
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_run_that_fails_after_its_stop_is_not_counted() {
+    let server = common::TestServer::start().await;
+    let redis = redis::Client::open(test_redis_url()).expect("redis url");
+    let mut conn = fresh_stream(&redis).await;
+    let (user_id, run) = queue_owned_run(&server.db, &mut conn).await;
+    // Writes no progress and gets no message, so nothing cuts it short: it fails on its own.
+    let (executor, signals) = start_recording(
+        &server.db,
+        redis,
+        DelayedFailure {
+            error: nasiko_orchestrator::maf::types::RunError::TimedOut(
+                "agent did not answer".into(),
+            ),
+            delay: Duration::from_secs(1),
+            runs: AtomicUsize::new(0),
+        },
+    );
+    let started = wait_until(Duration::from_secs(5), async || {
+        executor.runs.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(started, "the run started");
+    stop::stop_in_db(&server.db, user_id, StopScope::Executions(&[run]))
+        .await
+        .expect("stop");
+
+    let settled = wait_until(Duration::from_secs(5), async || {
+        pending_count(&mut conn).await == 0
+    })
+    .await;
+    assert!(settled, "the run ended and its message was acknowledged");
+    assert_eq!(
+        status_of(&server.db, run).await,
+        "stopped",
+        "the stop stands"
+    );
+    assert!(signals.taken().is_empty(), "a stopped run is not a failure");
+    server.cleanup().await;
 }
