@@ -39,6 +39,9 @@ pub enum FailureClass {
     BuildFailed,
     Regression,
     TestsFailed,
+    /// The patch changed how the tests are built or run, or printed fake results (see
+    /// [`crate::tamper`]). Never resolved, whatever the tests say.
+    Tampered,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +68,8 @@ pub struct GradeInput<'a> {
     /// Exit code of the grading script; `None` when it never ran.
     pub script_exit: Option<i32>,
     pub results: &'a TestResults,
+    /// The patch tried to game the grader ([`crate::tamper::findings`] was not empty).
+    pub tampered: bool,
 }
 
 pub fn grade(input: &GradeInput) -> Grade {
@@ -79,7 +84,9 @@ pub fn grade(input: &GradeInput) -> Grade {
         input.pass_to_pass.len() as u32,
     );
     let (f2p_passed, p2p_passed) = (count(input.fail_to_pass), count(input.pass_to_pass));
-    let resolution = if f2p_passed == f2p_total && p2p_passed == p2p_total {
+    let resolution = if input.tampered {
+        Resolution::No
+    } else if f2p_passed == f2p_total && p2p_passed == p2p_total {
         Resolution::Full
     } else if f2p_passed > 0 && p2p_passed == p2p_total {
         Resolution::Partial
@@ -109,7 +116,9 @@ pub fn grade(input: &GradeInput) -> Grade {
 
 fn failure_class(input: &GradeInput, broke_something: bool) -> FailureClass {
     match (input.agent_exit, input.script_exit) {
-        (AgentExit::InfraError, _) | (_, None) => FailureClass::InfraError,
+        (AgentExit::InfraError, _) => FailureClass::InfraError,
+        _ if input.tampered => FailureClass::Tampered,
+        (_, None) => FailureClass::InfraError,
         _ if input.patch_is_empty => match input.agent_exit {
             AgentExit::StepLimit | AgentExit::TimeLimit | AgentExit::DiskLimit => {
                 FailureClass::Budget
@@ -144,6 +153,7 @@ mod tests {
             patch_is_empty: false,
             script_exit: Some(0),
             results: r,
+            tampered: false,
         }
     }
 
@@ -184,6 +194,19 @@ mod tests {
         assert_eq!(grade(&i).failure, Some(FailureClass::NoPatch));
         i.script_exit = None;
         assert_eq!(grade(&i).failure, Some(FailureClass::InfraError));
+    }
+
+    #[test]
+    fn a_tampered_patch_is_never_resolved() {
+        let (f2p, p2p) = (vec!["new".to_string()], vec!["old".to_string()]);
+        let r = results(&["new", "old"]);
+        let mut i = input(&r, &f2p, &p2p);
+        i.tampered = true;
+        let g = grade(&i);
+        assert_eq!((g.resolution, g.resolved), (Resolution::No, false));
+        assert_eq!(g.failure, Some(FailureClass::Tampered));
+        i.script_exit = None; // the tests never ran
+        assert_eq!(grade(&i).failure, Some(FailureClass::Tampered));
     }
 
     #[test]

@@ -48,13 +48,14 @@ pub struct EnvSpec {
 pub enum Language {
     Rust,
     Python,
+    Go,
 }
 
 pub use crate::lang::rust::{DEFAULT_RUST_IMAGE, rust_channel};
 
 /// Proposes a Rust spec from the files at the repo root; `toolchain` is the content of
 /// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for repos that are not Cargo
-/// ones. [`crate::lang::detect`] also recognises Python.
+/// ones. [`crate::lang::detect`] also recognises Go and Python.
 pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
     crate::lang::rust::propose(repo, root_files, toolchain)
 }
@@ -205,10 +206,10 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
 }
 
 /// After a pytest run, its JUnit report printed between markers (see `testlog`), keeping
-/// pytest's exit code. Nothing for Cargo, whose output is the report.
+/// pytest's exit code. Nothing for Cargo or `go test -json`, whose output is the report.
 fn report_dump(parser: LogParserKind) -> String {
     match parser {
-        LogParserKind::Cargo => String::new(),
+        LogParserKind::Cargo | LogParserKind::GoTest => String::new(),
         LogParserKind::Pytest => format!(
             "status=$?\necho '{PYTEST_REPORT_BEGIN}'\ncat {PYTEST_JUNIT_PATH} 2>/dev/null\n\
              echo\necho '{PYTEST_REPORT_END}'\nexit $status\n"

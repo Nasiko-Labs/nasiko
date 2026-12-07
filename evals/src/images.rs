@@ -41,6 +41,10 @@ const CARGO_LEAN_ENV: &str = "ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 
 const PYTHON_ENV: &str = "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 \
                           PIP_DISABLE_PIP_VERSION_CHECK=1\n";
 
+/// Go pinned to the image's own toolchain: grading has no network, so a `toolchain` line newer
+/// than the image must fail loudly, not hang on a download.
+const GO_LOCAL_TOOLCHAIN_ENV: &str = "ENV GOTOOLCHAIN=local\n";
+
 /// Compile jobs for the warm build: it runs on a shared image builder with little memory, where
 /// a large workspace at full parallelism runs out of it. Test runs keep their own CPUs.
 const WARM_BUILD_JOBS: u32 = 2;
@@ -51,6 +55,7 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
     let cargo = match spec.language {
         spec::Language::Rust => CARGO_LEAN_ENV,
         spec::Language::Python => PYTHON_ENV,
+        spec::Language::Go => GO_LOCAL_TOOLCHAIN_ENV,
     };
     format!(
         "FROM {toolchain}\n\
@@ -91,16 +96,21 @@ pub fn task_dockerfile(
     // a test the task adds is a target the scope names, which the old code alone does not have.
     // The tests are taken out again, so the image is the base commit; what they built stays in
     // `target/`, which git ignores. A failure here is fine (the gate will report it), it only
-    // means the cache is colder. Only Cargo has a build worth warming. Python's would only
-    // collect the task's tests, and its scope names the hidden test files, which must not end up
-    // in the recipe of the image the agent runs in.
-    if is_cargo(spec) {
+    // means the cache is colder. Cargo and Go have a build worth warming (Go's packages, in its
+    // build cache). Python's would only collect the task's tests, and its scope names the hidden
+    // test files, which must not end up in the recipe of the image the agent runs in.
+    let jobs = match spec.language {
+        spec::Language::Rust => Some(format!("CARGO_BUILD_JOBS={WARM_BUILD_JOBS} ")),
+        spec::Language::Go => Some(String::new()),
+        spec::Language::Python => None,
+    };
+    if let Some(jobs) = jobs {
         let _ = writeln!(
             df,
             "# The task's tests: {}\n\
              COPY test.patch /tmp/test.patch\n\
              RUN applied=; git apply --whitespace=nowarn /tmp/test.patch && applied=1; \\\n    \
-             CARGO_BUILD_JOBS={WARM_BUILD_JOBS} {} || true; \\\n    \
+             {jobs}{} || true; \\\n    \
              if [ -n \"$applied\" ]; then git apply -R --whitespace=nowarn /tmp/test.patch || exit 1; fi; \\\n    \
              rm /tmp/test.patch",
             short_hash(test_patch),
@@ -150,10 +160,6 @@ pub fn task_image_tag(
             test_patch
         ))
     )
-}
-
-fn is_cargo(spec: &EnvSpec) -> bool {
-    matches!(spec.language, spec::Language::Rust)
 }
 
 fn slug(repo: &str) -> String {
@@ -254,6 +260,20 @@ mod tests {
         let env = env_dockerfile(&rust_spec());
         assert!(env.contains("CARGO_INCREMENTAL=0"));
         assert!(env.contains("CARGO_PROFILE_TEST_DEBUG=0"));
+    }
+
+    #[test]
+    fn go_images_pin_the_local_toolchain_and_warm_the_package_build() {
+        let go = crate::lang::go::propose("o/svc", Some("go 1.23\n"));
+        let env = env_dockerfile(&go);
+        assert!(env.starts_with("FROM golang:1.23\n"));
+        assert!(env.ends_with("ENV GOTOOLCHAIN=local\n"));
+        assert!(!env.contains("CARGO_"));
+        let df = task_dockerfile("env:1", &go, &["./cache".into()], "diff --git a/t b/t\n");
+        assert!(df.contains("RUN go mod download\n"));
+        assert!(df.contains("    go test -count=1 -run '^$' ./cache || true;"));
+        assert!(!df.contains("CARGO_BUILD_JOBS"));
+        assert!(!env_dockerfile(&rust_spec()).contains("GOTOOLCHAIN"));
     }
 
     #[test]

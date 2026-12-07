@@ -708,6 +708,44 @@ mod tests {
     }
 
     #[test]
+    fn go_tests_and_golden_files_go_to_the_test_patch() {
+        let mut diff = patch::diff_texts(
+            "cache/lru.go",
+            Some("package cache\n"),
+            "package cache\n\nvar N = 2\n",
+        );
+        diff.push_str(&patch::diff_texts(
+            "cache/lru_test.go",
+            None,
+            "package cache\n",
+        ));
+        diff.push_str(&patch::diff_texts(
+            "cache/testdata/want.json",
+            Some("1\n"),
+            "2\n",
+        ));
+        let parts = split(&diff, Language::Go).expect("splits");
+        let paths = |fs: &[FileDiff]| fs.iter().map(|f| f.path().to_string()).collect::<Vec<_>>();
+        assert_eq!(paths(&parts.gold), ["cache/lru.go"]);
+        assert_eq!(
+            paths(&parts.test),
+            ["cache/lru_test.go", "cache/testdata/want.json"]
+        );
+        assert!(inline_test_paths(&parts, Language::Go).is_empty());
+        assert!(Language::Go.has_tests(&parts));
+        // Rust's rules would have left the Go tests in the fix for the model to write.
+        let as_rust = split(&diff, Language::Rust).expect("splits");
+        assert!(!Language::Rust.has_tests(&as_rust));
+        // A Go test file in a `tests/` folder is a test on its own.
+        let in_tests =
+            patch::diff_texts("tests/api_test.go", None, "func TestA(t *testing.T) {}\n");
+        assert!(Language::Go.has_tests(&split(&in_tests, Language::Go).expect("splits")));
+        // Only deleting a test leaves nothing that could fail before the fix.
+        let deleted = "diff --git a/a_test.go b/a_test.go\ndeleted file mode 100644\n--- a/a_test.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-package a\n";
+        assert!(!Language::Go.has_tests(&split(deleted, Language::Go).expect("splits")));
+    }
+
+    #[test]
     fn inline_tests_move_to_the_test_patch() {
         let base = "pub fn b() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {}\n}\n";
         let gold = "pub fn b() -> u8 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {}\n\n    #[test]\n    fn new() { assert_eq!(super::b(), 2) }\n}\n";

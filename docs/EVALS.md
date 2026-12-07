@@ -21,7 +21,7 @@ own machine, for repositories that are not on GitHub (see the end of this page).
 | Sessions | Your Claude Code sessions, synced with chat history (`nasiko integration sync`). Each carries where it ran: its folder, branch and repository (read from local git when syncing; only the host and `owner/name` leave your machine). |
 | Eval | You pick sessions and the server builds an eval from them: its tasks, then its runs. For each session, the server lists the commits made during it (and up to two hours after) on every branch it worked on and the default branch, through your connected GitHub account, and links the session to the commit (or unbroken run of commits) that is its work. A long session whose matching commits are not one short run gives one task per commit, each from the request that led to it. The commit is split into the fix (gold patch) and its tests (test patch), Rust inline `#[cfg(test)]` modules included. A commit that changes no test, or only shared test helpers (`tests/common/mod.rs`), gives no task (`no_tests`): nothing could show the work was done. One that changes only tests (or tests and docs) gives none either (`no_fix`): there is nothing to fix. Nor does one whose diff names a binary file without its bytes (`binary_without_content`), since that file could not be rebuilt. |
 | Rewrite (P1) | A model rewrites the session's request as an issue. |
-| Build and gate | The server builds an image per task (the repository at the commit before the fix, as a fresh one-commit repository, with opencode at the OpenCode harness image's version) and runs the tests several times: old code, old code + new tests, fix + new tests. This fills `FAIL_TO_PASS` and `PASS_TO_PASS` and drops flaky tests. When the task's tests are integration tests (`tests/<name>.rs`), only those test targets are built and run, whatever packages the fix changes (a shared helper such as `tests/common/mod.rs` widens nothing); otherwise the packages the task changes are; a task no Cargo package owns is rejected rather than built as the whole workspace. |
+| Build and gate | The server builds an image per task (the repository at the commit before the fix, as a fresh one-commit repository, with opencode at the OpenCode harness image's version) and runs the tests several times: old code, old code + new tests, fix + new tests. This fills `FAIL_TO_PASS` and `PASS_TO_PASS` and drops flaky tests. When the task's tests are integration tests (`tests/<name>.rs`), only those test targets are built and run, whatever packages the fix changes (a shared helper such as `tests/common/mod.rs` widens nothing); otherwise the packages the task changes are; a task no Cargo package (or, for Go, no Go package) owns is rejected rather than built as the whole workspace. |
 | Screen (P3) | Reviewer models judge each task the way SWE-bench Verified did: is the request clear, would the tests accept any correct fix, how long would it take. A task is kept only if every score is 0 or 1 and nothing is flagged; a task no reviewer could judge waits for a person (`nasiko eval review`). A person's verdict overrides the models', so a task the reviewers rejected after the gate kept it can still be approved. |
 | Run | You pick verified tasks and models. Each model is one of your LLM configs. A preflight call per model must come back priced. Then opencode replays every task per model in the task image, and each attempt is graded in a fresh container with no network: resolved only if every `FAIL_TO_PASS` and `PASS_TO_PASS` test passes (SWE-bench's rule). |
 | Report | Resolved rate, match rate, cost, saving against the original sessions (and against the original model re-run, when you picked it), results by difficulty, and why attempts failed, each rate with a 95% range. Saved with the run. |
@@ -44,7 +44,7 @@ heartbeat, and a job whose server stopped is taken over.
   with a price in the router's price book: a model the router cannot price stops at the
   preflight rather than producing a guessed cost. The attempt runs on the config's own model,
   pinned, so neither tier routing nor a fallback stands in for it.
-* Only Claude Code sessions, and Cargo (Rust) or Python (pytest) repositories, so far.
+* Only Claude Code sessions, and Cargo (Rust), Go module or Python (pytest) repositories, so far.
 
 ### Python repositories
 
@@ -69,6 +69,23 @@ subfolder (a monorepo). Its spec, which you can edit like a Rust one, is propose
 * **Test files:** `test_*.py`, `*_test.py`, `conftest.py` and everything under `tests/` or
   `test/`, fixtures and data included. A model's edits to them, and to `pytest.ini`, `tox.ini`,
   `setup.cfg`, `pyproject.toml`, `sitecustomize.py` or `.pth` files, are not graded.
+
+### Go repositories
+
+A repository with `go.mod` at its root (and no `Cargo.toml`) gets a Go spec, even with Python
+files in it:
+
+* **Image**: `golang:<v>`, `<v>` from go.mod's `toolchain goX.Y.Z` line, else its `go X.Y` line,
+  else `golang:1`. `GOTOOLCHAIN=local` is set in the image, so a grader with no network never
+  tries to download another toolchain.
+* **Test files**: `**/*_test.go` and `**/testdata/**`. The same globs split the commit at harvest
+  and drop the model's edits at grading, so golden files under `testdata/` are part of the hidden
+  tests: a model cannot pass by rewriting the expected output.
+* **Scope**: the packages (`./dir`, `.` for the root) of the `.go` files the fix and its tests
+  change; a `testdata/` file counts for the package above it, `vendor/` for none.
+* **Tests**: `go test -count=1 -run '^$' <scope>` compiles them, `go test -json -count=1 <scope>`
+  runs them; each result is `<import path>::<Test/subtest>`. SWE-bench has no `go test -json`
+  parser, so tasks name `nasiko_parse_log_gotest_json` as their `log_parser`.
 
 ### A local model served by llama-server
 
@@ -192,10 +209,13 @@ Tasks are marked `source: "git-history"`.
 
 ## Limits and known gaps
 
-* Claude Code sessions, and Cargo or Python (pytest) repositories only.
+* Claude Code sessions, and Cargo, Go module or Python (pytest) repositories only.
+* Go: one module, its `go.mod` at the repository root; nested modules (a `go.work` workspace,
+  or a second `go.mod` below the root) are not scoped yet. Tests needing cgo libraries beyond
+  the `golang` image's fail and drop out of the lists.
 * A session is usable only if it was synced with chat history, and after its repository was
   recorded (re-sync older sessions to backfill it).
-* Tests run per affected Cargo package, or per changed Python test module; tests that need a
+* Tests run per affected Cargo or Go package, or per changed Python test module; tests that need a
   database or network fail in the sandbox and drop out of the lists.
 * A Python fix that adds or changes dependencies cannot pass the gate: the image is installed at
   the commit before the fix, and the gate has no network.

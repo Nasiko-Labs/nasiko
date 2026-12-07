@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::lang::{self, RepoFiles, python};
+use nasiko_evals::lang::{self, RepoFiles, go, python};
 use nasiko_evals::spec::{
     self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec, Language,
 };
@@ -22,7 +22,7 @@ use super::store::Store;
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let mut spec = detect_spec(&repo)?
-        .context("only Cargo (Rust) and Python repositories are supported so far")?;
+        .context("only Cargo (Rust), Go module and Python repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&repo.slug(), &spec)?;
     Ok(spec)
@@ -183,9 +183,16 @@ fn build_task(
 /// ([`python::test_scope`]); for Rust, the Cargo packages owning the files the fix and its tests
 /// change ([`spec::task_test_scope`]).
 fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
-    if spec.language == Language::Python {
-        return python::test_scope(&task.test_patch)?
-            .context("the task's tests change no test module, so it has none to run");
+    match spec.language {
+        Language::Python => {
+            return python::test_scope(&task.test_patch)?
+                .context("the task's tests change no test module, so it has none to run");
+        }
+        Language::Go => {
+            return go::test_scope(&task.patch, &task.test_patch)?
+                .context("no Go package owns the task's files, so it has no tests to run");
+        }
+        Language::Rust => {}
     }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
@@ -370,10 +377,14 @@ mod tests {
         let store = Store::new(EvalLayout::new(dir.path()));
         let fake = FakeContainers::default();
         let running = "     Running unittests src/lib.rs (target/debug/deps/c-0a1b)\n";
+        let done = "test result: ok.\n";
         *fake.outcomes.lock().expect("lock") = vec![
-            outcome(0, &format!("{running}test old ... ok\n")),
+            outcome(0, &format!("{running}test old ... ok\n{done}")),
             outcome(EXIT_BUILD, "error: could not compile"),
-            outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
+            outcome(
+                0,
+                &format!("{running}test old ... ok\ntest new ... ok\n{done}"),
+            ),
         ];
         let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
         let task: TaskInstance =
