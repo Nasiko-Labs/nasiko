@@ -139,10 +139,6 @@ pub struct AppState {
     /// `chat::turn_artifacts` module docs.
     pub turn_artifacts: Arc<SwappableTurnArtifactSource>,
     pub attachment_store: Arc<SwappableAttachmentStore>,
-    /// Edition-installed control-plane tools (EE: user workspace). OSS: none.
-    pub cp_extra_tools: Arc<crate::cp_mcp::extra::SwappableCpExtraTools>,
-    /// Edition feature admission for the workflow-writing cp tools (EE: plan locks).
-    pub cp_tool_admission: Arc<crate::cp_mcp::extra::SwappableCpToolAdmission>,
     pub marker_signer: Option<Arc<nasiko_llm_router::attachments::MarkerSigner>>,
     pub llm_config_cache: Arc<nasiko_llm_router::ConfigCache>,
     /// PACMS candidate/query embedding cache for the history enrichment done
@@ -630,12 +626,6 @@ impl AppState {
             agent_scaling,
             turn_artifacts,
             attachment_store,
-            cp_extra_tools: Arc::new(crate::cp_mcp::extra::SwappableCpExtraTools::new(Arc::new(
-                crate::cp_mcp::extra::NoExtraCpTools,
-            ))),
-            cp_tool_admission: Arc::new(crate::cp_mcp::extra::SwappableCpToolAdmission::new(
-                Arc::new(crate::cp_mcp::extra::AdmitAllCpTools),
-            )),
             marker_signer,
             llm_config_cache: Arc::new(nasiko_llm_router::ConfigCache::new(
                 std::time::Duration::from_secs(
