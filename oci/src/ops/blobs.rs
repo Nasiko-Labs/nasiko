@@ -91,7 +91,7 @@ async fn lock_blob_digest_shared(tx: &mut sqlx::PgConnection, digest: &str) -> R
 }
 
 /// Claim `digest` for `repository`: cancel any queued reclaim, confirm the bytes
-/// are really there, then record the reference.
+/// are really there, then record the reference and what it costs.
 ///
 /// All three steps happen under the digest lock (shared: claims run side by side,
 /// a reclaim waits for them all), and the order matters. A sweep in flight holds
@@ -104,13 +104,22 @@ async fn lock_blob_digest_shared(tx: &mut sqlx::PgConnection, digest: &str) -> R
 /// A digest some repository already references needs no storage round trip:
 /// bytes are only removed under the exclusive lock once nothing references them,
 /// so while this holds the shared lock a reference proves the bytes are there.
+/// Its size comes from that reference too.
+///
+/// Otherwise presence is established by asking for the size rather than by a
+/// bare existence probe, so one round trip answers both questions. `size_bytes`
+/// is the only record of what a blob costs: the manifest's own `size` fields
+/// describe a push, not what the registry still stores, so per-repository
+/// storage accounting has nothing else to count.
+///
+/// Returns the blob's stored size, so a manifest can be checked against it.
 pub(crate) async fn claim_blob(
     tx: &mut sqlx::PgConnection,
     storage: &dyn BlobStore,
     repository: &str,
     digest: &str,
     absent_code: OciCode,
-) -> Result<()> {
+) -> Result<i64> {
     // Staged upload chunks share the store's key space but are not blobs.
     if digest.starts_with(UPLOAD_PART_PREFIX) {
         return Err(OciError::Oci(
@@ -126,28 +135,74 @@ pub(crate) async fn claim_blob(
         .execute(&mut *tx)
         .await?;
 
-    let referenced: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oci_blob_refs WHERE digest = $1)")
-            .bind(digest)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !referenced && !storage.blob_exists(digest).await {
-        return Err(OciError::Oci(
-            absent_code,
-            format!("blob {digest} is not present in the registry"),
-        ));
-    }
+    // A row recorded before sizes were (`size_bytes = 0`) proves presence but
+    // not size, so it is skipped here and the storage answers instead.
+    let known_size: Option<i64> = sqlx::query_scalar(
+        "SELECT size_bytes FROM oci_blob_refs WHERE digest = $1 AND size_bytes > 0 LIMIT 1",
+    )
+    .bind(digest)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let size_bytes = match known_size {
+        Some(size) => size,
+        None => storage.blob_size(digest).await.map_err(|_| {
+            OciError::Oci(
+                absent_code,
+                format!("blob {digest} is not present in the registry"),
+            )
+        })?,
+    };
 
+    // `DO UPDATE` rather than `DO NOTHING`: a digest names one fixed sequence of
+    // bytes, so re-recording its size is always correct rather than merely
+    // harmless — and it is what heals rows predating this column. The migration
+    // can default them to 0 but cannot discover a size only the storage backend
+    // holds, so each one corrects itself the next time its digest is claimed.
+    //
+    // `created_at` moves too, so it reads as "last claimed": the sweep of
+    // blobs no manifest names measures its grace period from it, and a blob
+    // re-uploaded for a push in progress must get the full period again.
     sqlx::query(
-        "INSERT INTO oci_blob_refs (digest, repository) VALUES ($1, $2)
-         ON CONFLICT (digest, repository) DO NOTHING",
+        "INSERT INTO oci_blob_refs (digest, repository, size_bytes) VALUES ($1, $2, $3)
+         ON CONFLICT (digest, repository) DO UPDATE
+             SET size_bytes = EXCLUDED.size_bytes, created_at = NOW()",
     )
     .bind(digest)
     .bind(repository)
+    .bind(size_bytes)
     .execute(tx)
     .await?;
 
-    Ok(())
+    Ok(size_bytes)
+}
+
+/// Refuse a manifest reference to a digest this repository never claimed.
+///
+/// A manifest may only name blobs already in its own repository — uploaded or
+/// mounted there. Presence somewhere in storage is not enough: blobs are shared
+/// by digest, so accepting any stored digest would let a push claim another
+/// repository's private layer and then read it here, which is the route the read
+/// and mount gates exist to close. A registry client never hits this: it HEADs
+/// each blob in the target repository and uploads or mounts what is missing.
+pub(crate) async fn require_linked(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+    digest: &str,
+) -> Result<()> {
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM oci_blob_refs WHERE digest = $1 AND repository = $2)",
+    )
+    .bind(digest)
+    .bind(repository)
+    .fetch_one(tx)
+    .await?;
+    if linked {
+        return Ok(());
+    }
+    Err(OciError::Oci(
+        OciCode::ManifestBlobUnknown,
+        format!("blob {digest} is not in {repository}; upload or mount it first"),
+    ))
 }
 
 /// Reclaim one queued blob. Re-checks the reference count under the digest lock
@@ -228,9 +283,28 @@ pub async fn sweep_pending_blob_gc(state: &OciState) {
 /// as a best effort; if it fails the digest stays queued, because a Postgres
 /// transaction cannot roll back a storage delete and deleting inline could commit
 /// a reference back into place over bytes that were already gone.
+///
+/// Refused while a manifest in this repository still names the blob. A
+/// reference is per repository, not per manifest, so dropping it here would
+/// leave that manifest pullable with a layer that 404s — and, were it the last
+/// reference, delete bytes a published version still needs. Delete the
+/// versions instead; that releases what they alone used.
 pub async fn delete_blob(state: &OciState, repository: &str, digest: &str) -> Result<()> {
     let mut tx = state.pool.begin().await?;
     lock_blob_digest(&mut tx, digest).await?;
+
+    if crate::ops::manifests::blobs_in_use(&mut tx, repository)
+        .await?
+        .contains(digest)
+    {
+        return Err(OciError::Oci(
+            OciCode::Denied,
+            format!(
+                "blob {digest} is still used by a manifest in {repository}; delete the \
+                 versions that use it, which releases it"
+            ),
+        ));
+    }
 
     // This repo must have an actual recorded claim — fail closed rather than let
     // a repo affect a digest it never referenced.
@@ -246,25 +320,201 @@ pub async fn delete_blob(state: &OciState, repository: &str, digest: &str) -> Re
         )));
     }
 
+    let queued = queue_if_unclaimed(&mut tx, digest).await?;
+    tx.commit().await?;
+
+    if queued {
+        sweep_queued(state, &[digest.to_owned()]).await;
+    }
+    Ok(())
+}
+
+/// Queue `digest` for reclaim when no repository claims it any more. Call with
+/// the digest lock held, after dropping a reference. Says whether it queued.
+async fn queue_if_unclaimed(tx: &mut sqlx::PgConnection, digest: &str) -> Result<bool> {
     let still_referenced: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oci_blob_refs WHERE digest = $1)")
             .bind(digest)
             .fetch_one(&mut *tx)
             .await?;
+    if still_referenced {
+        return Ok(false);
+    }
+    sqlx::query("INSERT INTO oci_blob_gc (digest) VALUES ($1) ON CONFLICT (digest) DO NOTHING")
+        .bind(digest)
+        .execute(&mut *tx)
+        .await?;
+    Ok(true)
+}
 
-    if !still_referenced {
-        sqlx::query("INSERT INTO oci_blob_gc (digest) VALUES ($1) ON CONFLICT (digest) DO NOTHING")
+/// Drop `repository`'s claim on each of `candidates` that no manifest left in
+/// it still names, inside the caller's transaction. Returns how many claims it
+/// dropped, and the digests no repository claims any more — queued for
+/// reclaim, to hand to [`sweep_queued`] once the transaction commits.
+///
+/// The digest locks are taken, in sorted order, *before* the remaining
+/// manifests are read. A push claims each of its blobs under the same lock and
+/// holds it until it commits, so a manifest pushed concurrently is either
+/// visible to that read or claims its blobs again after this commits — never
+/// left naming a blob whose reference was dropped underneath it.
+pub(crate) async fn release_unused(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+    mut candidates: Vec<String>,
+) -> Result<(usize, Vec<String>)> {
+    candidates.sort();
+    candidates.dedup();
+    for digest in &candidates {
+        lock_blob_digest(tx, digest).await?;
+    }
+    let in_use = crate::ops::manifests::blobs_in_use(tx, repository).await?;
+
+    let mut dropped = 0;
+    let mut queued = Vec::new();
+    for digest in candidates.iter().filter(|d| !in_use.contains(*d)) {
+        dropped += sqlx::query("DELETE FROM oci_blob_refs WHERE digest = $1 AND repository = $2")
             .bind(digest)
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() as usize;
+        if queue_if_unclaimed(tx, digest).await? {
+            queued.push(digest.clone());
+        }
+    }
+    Ok((dropped, queued))
+}
+
+/// Drop every claim `repository` holds, inside the caller's transaction — for
+/// deleting the repository itself, once its manifests are gone. Returns the
+/// digests queued for reclaim, as [`release_unused`] does.
+pub(crate) async fn release_all(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+) -> Result<Vec<String>> {
+    let claimed: Vec<String> = sqlx::query_scalar(
+        "SELECT digest FROM oci_blob_refs WHERE repository = $1 ORDER BY digest",
+    )
+    .bind(repository)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut queued = Vec::new();
+    for digest in &claimed {
+        lock_blob_digest(tx, digest).await?;
+        sqlx::query("DELETE FROM oci_blob_refs WHERE digest = $1 AND repository = $2")
+            .bind(digest)
+            .bind(repository)
             .execute(&mut *tx)
             .await?;
+        if queue_if_unclaimed(tx, digest).await? {
+            queued.push(digest.clone());
+        }
     }
+    Ok(queued)
+}
+
+/// Drop `repository`'s claim on each of `digests` that no manifest in it names,
+/// and reclaim the bytes nothing claims any more — for a host discarding what
+/// a refused push left behind.
+pub async fn release_unreferenced(
+    state: &OciState,
+    repository: &str,
+    digests: Vec<String>,
+) -> Result<()> {
+    let mut tx = state.pool.begin().await?;
+    let (_, queued) = release_unused(&mut tx, repository, digests).await?;
     tx.commit().await?;
+    sweep_queued(state, &queued).await;
+    Ok(())
+}
 
-    if !still_referenced && let Err(e) = sweep_blob(state, digest).await {
-        tracing::warn!("blob {digest} queued for reclaim but not yet removed: {e}");
+/// What one pass of [`sweep_unreferenced`] removed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Claims dropped: a blob no manifest in its repository named.
+    pub released: usize,
+    /// Blobs no repository claimed afterwards, whose bytes were reclaimed.
+    pub reclaimed: usize,
+    /// Upload sessions started longer ago than the grace period.
+    pub expired_uploads: usize,
+}
+
+/// Most claims one pass of [`sweep_unreferenced`] considers, so a backlog is
+/// worked through over several passes rather than in one long run.
+pub const SWEEP_BATCH: i64 = 10_000;
+
+/// Release what no push finished: blob claims that no manifest in their
+/// repository has named for `grace`, and upload sessions started longer ago.
+///
+/// A push uploads its blobs first and its manifest last, so between the two —
+/// and for good, when the push is interrupted or its manifest refused — a
+/// claimed blob has no manifest. Nothing can find it (no tag, no catalog
+/// entry), yet it counts against the namespace and stays readable to anyone
+/// who knows its digest, including the next holder of a reused name. The
+/// grace period is what keeps a push in progress safe; a claim's timestamp
+/// moves on every claim, so a blob re-uploaded for a new push starts it again.
+///
+/// The candidates are found with a text match on the remaining manifests,
+/// which can only over-match — a digest it wrongly thinks is named is kept.
+/// [`release_unused`] then decides exactly, under the digest locks.
+pub async fn sweep_unreferenced(
+    state: &OciState,
+    grace: std::time::Duration,
+) -> Result<SweepReport> {
+    let grace_secs = grace.as_secs_f64();
+    let candidates: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.repository, r.digest FROM oci_blob_refs r
+          WHERE r.created_at < NOW() - make_interval(secs => $1)
+            AND NOT EXISTS (
+                SELECT 1 FROM oci_manifests m
+                 WHERE m.repository = r.repository AND strpos(m.content, r.digest) > 0)
+          ORDER BY r.repository, r.digest
+          LIMIT $2",
+    )
+    .bind(grace_secs)
+    .bind(SWEEP_BATCH)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut report = SweepReport::default();
+    let mut by_repository: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (repository, digest) in candidates {
+        by_repository.entry(repository).or_default().push(digest);
+    }
+    for (repository, digests) in by_repository {
+        let mut tx = state.pool.begin().await?;
+        let (dropped, queued) = release_unused(&mut tx, &repository, digests).await?;
+        tx.commit().await?;
+        report.released += dropped;
+        report.reclaimed += queued.len();
+        sweep_queued(state, &queued).await;
     }
 
-    Ok(())
+    let expired: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(
+        "DELETE FROM oci_uploads WHERE created_at < NOW() - make_interval(secs => $1)
+         RETURNING uuid, part_ids || staged_part_ids",
+    )
+    .bind(grace_secs)
+    .fetch_all(&state.pool)
+    .await?;
+    // The rows are gone first, so a chunk a racing PATCH commits is refused by
+    // its own conditional update (which removes it) rather than stranded.
+    for (upload_id, part_ids) in &expired {
+        delete_upload_parts(state, *upload_id, part_ids).await;
+    }
+    report.expired_uploads = expired.len();
+    Ok(report)
+}
+
+/// Remove the bytes of digests a committed transaction queued for reclaim.
+/// Best effort: one that fails stays queued for the startup sweep.
+pub async fn sweep_queued(state: &OciState, digests: &[String]) {
+    for digest in digests {
+        if let Err(e) = sweep_blob(state, digest).await {
+            tracing::warn!("blob {digest} queued for reclaim but not yet removed: {e}");
+        }
+    }
 }
 
 /// Cross-repository mount: record `repository`'s claim on bytes the registry
@@ -367,7 +617,7 @@ pub async fn upload_offset(state: &OciState, repository: &str, upload_id: Uuid) 
 
 /// Remove staged chunks. Best effort: a chunk that cannot be removed is stray
 /// storage, never part of a blob, so the failure is logged rather than returned.
-async fn delete_upload_parts(state: &OciState, upload_id: Uuid, part_ids: &[Uuid]) {
+pub(crate) async fn delete_upload_parts(state: &OciState, upload_id: Uuid, part_ids: &[Uuid]) {
     for part_id in part_ids {
         let key = upload_part_key(upload_id, *part_id);
         if let Err(e) = state.storage.delete_blob(&key).await {

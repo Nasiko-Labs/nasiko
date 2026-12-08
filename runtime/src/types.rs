@@ -814,6 +814,30 @@ pub struct InstanceInfo {
     pub ready: bool,
 }
 
+/// A registry login one build needs to pull its base images, handed to
+/// [`ContainerRuntime::build_with_pull_auth`].
+///
+/// Used for that build and dropped: no backend stores it. `Debug` is written
+/// by hand so the password can never reach a log line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegistryAuth {
+    /// Registry host as it appears in image references, port included
+    /// (`registry.example.com`, `localhost:3000`).
+    pub host: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for RegistryAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryAuth")
+            .field("host", &self.host)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Validate inputs to [`ContainerRuntime::build`] before any backend call.
 ///
 /// Called at the top of every backend's `build()` implementation, matching

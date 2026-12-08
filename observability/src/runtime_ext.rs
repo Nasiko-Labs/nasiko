@@ -11,9 +11,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nasiko_runtime::{
     BuildReport, ContainerId, ContainerRuntime, DeploymentSpec, DeploymentStatus, InstanceInfo,
-    Result, SandboxHandle, SandboxInfo, SandboxKey, SandboxProvider, SandboxProviderKind,
-    SandboxSpec, SandboxState, SandboxStats, SandboxTransport, SessionAttach, StdioHandle,
-    WorkspaceEntry, WorkspaceFile, WorkspaceRef,
+    RegistryAuth, Result, SandboxHandle, SandboxInfo, SandboxKey, SandboxProvider,
+    SandboxProviderKind, SandboxSpec, SandboxState, SandboxStats, SandboxTransport, SessionAttach,
+    StdioHandle, WorkspaceEntry, WorkspaceFile, WorkspaceRef,
 };
 
 use crate::injector::{AgentContext, InstrumentationInjector, OtelInjector};
@@ -127,6 +127,20 @@ impl<R: ContainerRuntime, I: InstrumentationInjector> ContainerRuntime
 
     async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport> {
         self.inner.build(tar_context, image_tag).await
+    }
+
+    /// Forward builds that carry pull logins. MUST be overridden here — the
+    /// trait's default refuses any login, so without this every private image
+    /// import would fail against a backend that supports them (RUN-1).
+    async fn build_with_pull_auth(
+        &self,
+        tar_context: &[u8],
+        image_tag: &str,
+        pull_auth: &[RegistryAuth],
+    ) -> Result<BuildReport> {
+        self.inner
+            .build_with_pull_auth(tar_context, image_tag, pull_auth)
+            .await
     }
 
     /// Forward to the inner runtime. MUST be overridden here - the trait's default
@@ -471,6 +485,17 @@ mod tests {
         }
         async fn build(&self, _c: &[u8], t: &str) -> Result<BuildReport> {
             Ok(BuildReport::image_only(t))
+        }
+        async fn build_with_pull_auth(
+            &self,
+            _c: &[u8],
+            _t: &str,
+            pull_auth: &[RegistryAuth],
+        ) -> Result<BuildReport> {
+            Ok(BuildReport::image_only(format!(
+                "marker-build-{}",
+                pull_auth.len()
+            )))
         }
         async fn refresh_secrets(
             &self,
@@ -853,6 +878,23 @@ mod tests {
             }],
             "InstrumentedRuntime must forward list_instances to the inner runtime (RUN-1)"
         );
+    }
+
+    /// RUN-1 regression guard: the decorator must forward `build_with_pull_auth`.
+    /// The trait's default refuses a login, so the marker proves the call — and
+    /// the login with it — reached the inner runtime.
+    #[tokio::test]
+    async fn build_with_pull_auth_forwards_to_inner() {
+        let auth = RegistryAuth {
+            host: "registry.example.com".to_string(),
+            username: "maya".to_string(),
+            password: "token".to_string(),
+        };
+        let built = instrumented()
+            .build_with_pull_auth(b"ctx", "r/a:1", &[auth])
+            .await
+            .expect("InstrumentedRuntime must forward build_with_pull_auth (RUN-1)");
+        assert_eq!(built.image_tag, "marker-build-1");
     }
 
     mod sandbox {

@@ -77,6 +77,26 @@ fn qualify(reference: &str) -> Result<String> {
     Ok(format!("{host}/{reference}"))
 }
 
+/// The request body, carrying a registry credential when this reference lives
+/// on the registry the stored login was issued by.
+///
+/// The control plane does the pull, so it needs the credential to reach a
+/// private artifact. It gets it for this one request and does not store it.
+/// And only for the matching host: a reference to any other registry must not
+/// carry this machine's token there — which is also why the host is compared
+/// exactly rather than trusting the reference.
+fn import_body(reference: &str) -> serde_json::Value {
+    let (repo, _) = split_tag(reference);
+    let host = repo.split('/').next().unwrap_or("");
+    match crate::config::registry_credentials_for_host(host) {
+        Some((username, token)) => serde_json::json!({
+            "reference": reference,
+            "credential": { "username": username, "token": token },
+        }),
+        None => serde_json::json!({ "reference": reference }),
+    }
+}
+
 /// Deploy an agent to the active cluster straight from an OCI/artifact-registry
 /// reference — the registry counterpart of `push` (local image) and `upload`
 /// (local source).
@@ -92,10 +112,7 @@ pub fn from_registry(reference: &str) -> Result<()> {
 
     let client = Client::from_active_cluster()?;
     let result: ImportResult = client
-        .post_json(
-            "/import/registry",
-            &serde_json::json!({ "reference": reference }),
-        )
+        .post_json("/import/registry", &import_body(&reference))
         .map_err(|e| {
             // The server's own 403/422 text names the allowlist, so surface it
             // verbatim and only add the fix when it's the disabled case.
@@ -117,11 +134,12 @@ pub fn from_registry(reference: &str) -> Result<()> {
         println!("  container: {name}");
     }
     if let Some(build) = &result.build_id {
-        // A build id means the layer was source, not a runnable image, so the
-        // server queued a build instead of deploying directly.
+        // Both kinds build on the control plane before it answers: a source
+        // artifact from its Dockerfile, an image by copying it, pinned to its
+        // digest, into the control plane's own registry.
         println!("  build_id:  {build}");
         println!(
-            "\nBuild queued — follow it with `nasiko logs {}`.",
+            "\nBuilt and deployed — follow the agent with `nasiko logs {}`.",
             result.agent_id
         );
     }

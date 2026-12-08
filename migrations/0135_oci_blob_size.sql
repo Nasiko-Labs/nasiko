@@ -1,0 +1,11 @@
+-- What a claimed blob costs, so storage can be accounted for per repository.
+--
+-- The embedded registry shares `nasiko_oci` with the standalone artifact
+-- registry, and `claim_blob` now writes this column, so both databases need it
+-- or the shared INSERT fails against whichever one is missing it.
+--
+-- DEFAULT 0 is a starting value, not a claim: the size of an already-stored
+-- blob lives only in the storage backend, which SQL cannot reach. `claim_blob`
+-- upserts the real size on every claim, so an existing row corrects itself the
+-- next time its digest is pushed or mounted.
+ALTER TABLE oci_blob_refs ADD COLUMN size_bytes BIGINT NOT NULL DEFAULT 0;

@@ -10,7 +10,12 @@ path = "src/lib.rs"
 [dependencies]
 anyhow.workspace = true
 crossterm.workspace = true
+flate2.workspace = true
 semver.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zip.workspace = true

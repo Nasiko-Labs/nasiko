@@ -723,6 +723,8 @@ mod tests {
                     token: Some(format!("header.{payload}.signature")),
                 },
             )]),
+            registry_username: None,
+            registry_token: None,
             registry_url: None,
         }
     }

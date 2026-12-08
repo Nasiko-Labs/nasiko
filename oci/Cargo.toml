@@ -31,3 +31,14 @@ futures.workspace = true
 nasiko-runtime.workspace = true
 tar.workspace = true
 flate2.workspace = true
+
+# Integration tests link only against the crate and these, never the
+# dependencies above, so the ones `tests/` needs are repeated here.
+[dev-dependencies]
+tokio.workspace = true
+sqlx.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
+nasiko-runtime.workspace = true

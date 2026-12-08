@@ -1264,6 +1264,8 @@ mod tests {
                 },
             )]),
             registry_url: None,
+            registry_username: None,
+            registry_token: None,
         };
         assert!(
             credential_from_config(&binding, &cfg)
@@ -1378,6 +1380,8 @@ mod tests {
                 ),
             ]),
             registry_url: None,
+            registry_username: None,
+            registry_token: None,
         };
         let credential = credential_from_config(&binding, &cfg).unwrap();
         assert_eq!(credential.token, "routing-jwt");

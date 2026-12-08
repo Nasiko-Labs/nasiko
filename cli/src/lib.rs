@@ -1323,6 +1323,22 @@ pub enum EvalLocalCommands {
         #[arg(long)]
         redo: bool,
     },
+    /// Turn a repo's commits that change code with its tests into candidate tasks, with no
+    /// sessions: each commit's message is the request
+    HarvestCommits {
+        /// The repository (any folder inside it)
+        #[arg(long, default_value = ".")]
+        repo: std::path::PathBuf,
+        /// Only commits made on or after this date (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<chrono::NaiveDate>,
+        /// Look at no more than this many commits, newest first
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Look again at commits an earlier harvest already looked at
+        #[arg(long)]
+        redo: bool,
+    },
     /// Build and test settings per repository
     Spec {
         #[command(subcommand)]
@@ -1422,8 +1438,21 @@ pub enum RegistrySubCommands {
     Connect { url: String },
     /// Disconnect from the artifact registry
     Disconnect,
-    /// Show connected registry
+    /// Show connected registry, and who you're signed in as
     Status,
+    /// Sign in to the connected registry with a publishing token
+    ///
+    /// Mint a token in the registry's web UI, then paste it when prompted. With
+    /// a token, search and list see your private artifacts too.
+    Login {
+        /// Read the token from stdin instead of prompting (for CI)
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Forget the stored registry token on this machine
+    Logout,
+    /// Show which registry account the CLI is acting as
+    Whoami,
     /// Semantically discover artifacts by natural-language query
     #[command(alias = "discover")]
     Search {
@@ -2133,6 +2162,23 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
                 eval::Redo::Skip
             },
         }),
+        EvalLocalCommands::HarvestCommits {
+            repo,
+            since,
+            limit,
+            redo,
+        } => eval::harvest_commits(&eval::CommitHarvestArgs {
+            repo,
+            since: since
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|t| t.and_utc()),
+            limit,
+            redo: if redo {
+                eval::Redo::All
+            } else {
+                eval::Redo::Skip
+            },
+        }),
         EvalLocalCommands::Tasks { status, json } => eval::tasks(status, json),
         EvalLocalCommands::Spec {
             command: EvalSpecCommands::Detect { repo },
@@ -2179,6 +2225,9 @@ pub fn dispatch_registry(cmd: RegistrySubCommands) -> Result<()> {
         RegistrySubCommands::Connect { url } => commands::registry::connect(&url),
         RegistrySubCommands::Disconnect => commands::registry::disconnect(),
         RegistrySubCommands::Status => commands::registry::status(),
+        RegistrySubCommands::Login { token_stdin } => commands::registry::login(token_stdin),
+        RegistrySubCommands::Logout => commands::registry::logout(),
+        RegistrySubCommands::Whoami => commands::registry::whoami(),
         RegistrySubCommands::Search {
             query,
             artifact_type,

@@ -809,6 +809,98 @@ pub(crate) struct RegistryImportRequest {
     /// allowed: a built-in default, the settings-page registry URL, or
     /// `REGISTRY_IMPORT_ALLOWED_HOSTS`.
     reference: String,
+    /// A credential for the reference's registry, so a private artifact can be
+    /// pulled. Used for this request only — never stored, never logged.
+    #[serde(default)]
+    credential: Option<RegistryCredential>,
+}
+
+/// Username and token for an OCI registry, presented as HTTP Basic the way
+/// `docker login` does. Deliberately no `Debug`: this carries a secret, and a
+/// derived `Debug` is one `tracing` field away from a log line.
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct RegistryCredential {
+    username: String,
+    token: String,
+}
+
+impl RegistryCredential {
+    fn basic(&self) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", self.username, self.token))
+    }
+}
+
+/// The registry's base URL: `https`, except for a registry on this machine,
+/// which is reached over plain `http` so a local registry can be imported from
+/// during development. Only loopback names qualify — never a LAN address.
+fn registry_base_url(host: &str) -> String {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => host,
+    };
+    if matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
+        format!("http://{host}")
+    } else {
+        format!("https://{host}")
+    }
+}
+
+/// An OCI manifest's digest: the sha256 of its exact bytes.
+fn manifest_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+/// The tag the copy gets in this control plane's registry: the imported tag
+/// plus the start of the digest.
+///
+/// That registry names images `nasiko/<name>:<tag>` for every owner, so two
+/// owners importing `…/bot:latest` would otherwise overwrite each other's copy
+/// and one agent would restart into the other's image. With the digest in the
+/// tag, two imports share a tag only when they are the same image.
+fn copy_tag(tag: &str, digest: &str) -> String {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    format!("{tag}-{}", &hex[..12.min(hex.len())])
+}
+
+/// A build context whose whole Dockerfile is `FROM <pinned>`: building it
+/// pulls that exact image and tags it unchanged — entrypoint, environment and
+/// ports all come from the image itself.
+fn pinned_image_context(pinned: &str) -> Result<Vec<u8>, String> {
+    let dockerfile = format!("FROM {pinned}\n");
+    let mut header = tar::Header::new_gnu();
+    header.set_size(dockerfile.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    let mut archive = tar::Builder::new(Vec::new());
+    archive
+        .append_data(&mut header, "Dockerfile", dockerfile.as_bytes())
+        .map_err(|e| format!("tar append Dockerfile: {e}"))?;
+    archive
+        .into_inner()
+        .map_err(|e| format!("tar finalize: {e}"))
+}
+
+/// The response for a failed image copy. A pull the registry refused is the
+/// caller's to fix — a wrong reference, a missing token, an image with no
+/// build for this cluster's platform — so it says so; anything else is ours.
+fn copy_failure(e: &nasiko_runtime::RuntimeError) -> (StatusCode, &'static str) {
+    match e {
+        nasiko_runtime::RuntimeError::ImageNotFound(_) => (
+            StatusCode::BAD_GATEWAY,
+            "the image could not be pulled: check the reference, pass a token for a \
+             private image, and make sure it is built for this cluster's platform",
+        ),
+        nasiko_runtime::RuntimeError::Timeout(_) => {
+            (StatusCode::GATEWAY_TIMEOUT, "copying the image timed out")
+        }
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            "the image could not be copied into this control plane's registry",
+        ),
+    }
 }
 
 const SOURCE_MEDIA_TYPE: &str = "application/vnd.nasiko.agent.v1.tar+gzip";
@@ -903,8 +995,8 @@ fn validate_registry_host(host: &str, allowed: &[String]) -> Result<(), (StatusC
 }
 
 /// Import an agent from an OCI registry: a source-tarball layer is built and
-/// deployed like `/import/upload`; a plain container image is deployed
-/// directly, pulled by the runtime.
+/// deployed like `/import/upload`; a plain container image is copied, pinned to
+/// its digest, into this control plane's registry and deployed from there.
 #[utoipa::path(
     post,
     path = "/api/import/registry",
@@ -916,6 +1008,7 @@ fn validate_registry_host(host: &str, allowed: &[String]) -> Result<(), (StatusC
         (status = 403, description = "Registry import disabled or host not allowed"),
         (status = 422, description = "Registry host not in the allowed list"),
         (status = 502, description = "Registry unreachable or returned an error"),
+        (status = 504, description = "Copying the image timed out"),
     ),
 )]
 pub(crate) async fn import_registry(
@@ -924,21 +1017,6 @@ pub(crate) async fn import_registry(
     Json(req): Json<RegistryImportRequest>,
 ) -> Response {
     detached(registry_import(state, claims, req)).await
-}
-
-/// `/import/registry` for in-process callers (the control-plane MCP tools):
-/// same host vetting, build and deploy, run detached like the route.
-pub(crate) async fn import_registry_reference(
-    state: AppState,
-    claims: Claims,
-    reference: String,
-) -> Response {
-    detached(registry_import(
-        state,
-        claims,
-        RegistryImportRequest { reference },
-    ))
-    .await
 }
 
 async fn registry_import(state: AppState, claims: Claims, req: RegistryImportRequest) -> Response {
@@ -967,7 +1045,7 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
         return (code, msg).into_response();
     }
 
-    let registry_url = format!("https://{}", host);
+    let registry_url = registry_base_url(host);
 
     // Use a no-redirect client for registry fetches: `validate_registry_host`
     // only vets the initial host, so following a 3xx to an internal address would
@@ -985,10 +1063,20 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
         }
     };
 
+    // Every registry request carries the caller's credential when they sent
+    // one; without it only public artifacts are reachable.
+    let authorization = req
+        .credential
+        .as_ref()
+        .map(|c| format!("Basic {}", c.basic()));
+    let authorized = |builder: reqwest::RequestBuilder| match &authorization {
+        Some(value) => builder.header(reqwest::header::AUTHORIZATION, value),
+        None => builder,
+    };
+
     // Fetch manifest from artifact registry
     let manifest_url = format!("{}/v2/{}/manifests/{}", registry_url, repo, tag);
-    let manifest_res = registry_client
-        .get(&manifest_url)
+    let manifest_res = authorized(registry_client.get(&manifest_url))
         .header("Accept", MANIFEST_ACCEPT)
         .send()
         .await;
@@ -1010,7 +1098,25 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
         }
     };
 
-    let manifest: serde_json::Value = match manifest_res.json().await {
+    // The digest the registry claims, checked below against the bytes
+    // themselves: an image import deploys exactly this digest.
+    let claimed_digest = manifest_res
+        .headers()
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let manifest_bytes = match manifest_res.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(%e, %registry_url, "import_registry: manifest read failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "failed to read the registry manifest",
+            )
+                .into_response();
+        }
+    };
+    let manifest: serde_json::Value = match serde_json::from_slice(&manifest_bytes) {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(%e, %registry_url, "import_registry: invalid manifest response");
@@ -1049,7 +1155,7 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
         };
 
         let blob_url = format!("{}/v2/{}/blobs/{}", registry_url, repo, blob_digest);
-        let blob_res = match registry_client.get(&blob_url).send().await {
+        let blob_res = match authorized(registry_client.get(&blob_url)).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 return (
@@ -1123,14 +1229,63 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
             Err((code, msg)) => (code, msg).into_response(),
         }
     } else {
-        // Container image: deployed straight from the reference. The manifest
-        // fetched above proves it exists, and the runtime pulls it itself
-        // (Docker's daemon on create, Kubernetes' kubelet), so the server needs
-        // no `docker` binary of its own: a server image without one imports too.
-        let image_with_tag = format!("{host}/{repo}:{tag}");
+        // Container image: copied into this control plane's own registry by the
+        // same runtime build every source upload goes through, then deployed
+        // from there. The server runs no `docker` of its own (the EE image is
+        // FROM scratch), and a node can pull the copy with the credential the
+        // control plane already hands every agent — which it could not do for
+        // the caller's registry, whose token is never stored.
+        let digest = manifest_digest(&manifest_bytes);
+        if let Some(claimed) = &claimed_digest
+            && claimed != &digest
+        {
+            tracing::warn!(%claimed, %digest, %repo, "import_registry: manifest digest mismatch");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "registry returned a manifest that does not match its digest",
+            )
+                .into_response();
+        }
+        let pinned = format!("{host}/{repo}@{digest}");
 
         // Derive agent name from repo
         let agent_name = repo.rsplit('/').next().unwrap_or("agent").to_string();
+        let image_with_tag = crate::agents::build_image_tag(
+            &state.config.agent_image_registry,
+            owner_id,
+            &agent_name,
+            &copy_tag(&tag, &digest),
+        );
+
+        let context = match pinned_image_context(&pinned) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(%e, "import_registry: build context");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+            }
+        };
+        // The caller's token serves this one build's pull and is dropped.
+        let pull_auth: Vec<nasiko_runtime::RegistryAuth> = req
+            .credential
+            .as_ref()
+            .map(|c| nasiko_runtime::RegistryAuth {
+                host: host.to_string(),
+                username: c.username.clone(),
+                password: c.token.clone(),
+            })
+            .into_iter()
+            .collect();
+        let copied = match state
+            .runtime
+            .build_with_pull_auth(&context, &image_with_tag, &pull_auth)
+            .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                tracing::error!(%e, %pinned, %image_with_tag, "import_registry: image copy failed");
+                return copy_failure(&e).into_response();
+            }
+        };
 
         // Describe the agent from the card the publisher embedded in the
         // manifest. Without this an image import registered a bare name and
@@ -1238,6 +1393,28 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
 
+        // Recorded once the copy exists, so a failed copy leaves the agent as
+        // it was rather than pointing at an image that was never built.
+        let build_id: Option<Uuid> = match sqlx::query_scalar(
+            r#"INSERT INTO agent_builds (agent_id, version_tag, image_reference, status, triggered_by, logs)
+               VALUES ($1, $2, $3, 'success', $4, $5)
+               RETURNING id"#,
+        )
+        .bind(agent_id)
+        .bind(tag.strip_prefix('v').unwrap_or(&tag))
+        .bind(&pinned)
+        .bind(owner_id)
+        .bind(&copied.logs)
+        .fetch_one(&state.db)
+        .await
+        {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::warn!(%e, %agent_id, "import_registry: build record not written");
+                None
+            }
+        };
+
         let scaling = state.agent_scaling.begin_deploy(agent_id).await;
         let plan = match scaling.plan().await {
             Ok(plan) => plan,
@@ -1303,7 +1480,7 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
                 Some(status.container_id.to_string())
             }
             Err(e) => {
-                tracing::warn!(agent_id = %agent_id, %e, "deploy after pull failed");
+                tracing::warn!(agent_id = %agent_id, %e, "deploy after image copy failed");
                 mark_agent_failed(&state.db, agent_id).await;
                 None
             }
@@ -1313,7 +1490,7 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
             StatusCode::CREATED,
             Json(ImportResult {
                 agent_id,
-                build_id: None,
+                build_id,
                 container_name,
                 status: "success".into(),
             }),
@@ -1611,5 +1788,85 @@ mod tests {
         assert_eq!(meta.name, "infrastructure-manager");
         // The human-readable original survives for the UI.
         assert_eq!(meta.display_name.as_deref(), Some("Infrastructure Manager"));
+    }
+
+    #[test]
+    fn only_a_loopback_registry_is_reached_over_http() {
+        use super::registry_base_url;
+        assert_eq!(registry_base_url("localhost:3000"), "http://localhost:3000");
+        assert_eq!(registry_base_url("localhost"), "http://localhost");
+        assert_eq!(registry_base_url("127.0.0.1:5000"), "http://127.0.0.1:5000");
+        assert_eq!(
+            registry_base_url("registry.nasiko.dev"),
+            "https://registry.nasiko.dev"
+        );
+        // Not loopback, however it is spelled.
+        assert_eq!(
+            registry_base_url("192.168.1.5:3000"),
+            "https://192.168.1.5:3000"
+        );
+        assert_eq!(
+            registry_base_url("localhost.example.com"),
+            "https://localhost.example.com"
+        );
+    }
+
+    #[test]
+    fn a_copy_is_tagged_by_its_content() {
+        use super::copy_tag;
+        let a = "sha256:3f2a9c0d1e2b4a5c6d7e8f901234567890abcdef1234567890abcdef12345678";
+        let b = "sha256:9999990d1e2b4a5c6d7e8f901234567890abcdef1234567890abcdef12345678";
+        assert_eq!(copy_tag("latest", a), "latest-3f2a9c0d1e2b");
+        assert_eq!(copy_tag("1.2.0", a), "1.2.0-3f2a9c0d1e2b");
+        // The same tag with different content never shares a copy.
+        assert_ne!(copy_tag("latest", a), copy_tag("latest", b));
+    }
+
+    #[test]
+    fn a_manifest_digest_is_the_sha256_of_its_bytes() {
+        // sha256("") — the well-known empty digest.
+        assert_eq!(
+            super::manifest_digest(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    /// The copy is a build whose only instruction pulls the exact digest, so
+    /// nothing is added to the image and a moved tag cannot change what runs.
+    #[test]
+    fn an_image_import_builds_only_a_pinned_from() {
+        let pinned = "registry.example.com/maya/bot@sha256:abc";
+        let context = super::pinned_image_context(pinned).unwrap();
+        let mut archive = tar::Archive::new(context.as_slice());
+        let entries: Vec<(String, String)> = archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let path = e.path().unwrap().to_string_lossy().into_owned();
+                let mut body = String::new();
+                std::io::Read::read_to_string(&mut e, &mut body).unwrap();
+                (path, body)
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![("Dockerfile".to_owned(), format!("FROM {pinned}\n"))]
+        );
+    }
+
+    #[test]
+    fn a_refused_pull_is_reported_as_the_callers_to_fix() {
+        use super::copy_failure;
+        use nasiko_runtime::RuntimeError;
+        let (status, message) =
+            copy_failure(&RuntimeError::ImageNotFound("pull access denied".into()));
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+        assert!(message.contains("token"), "{message}");
+        let (status, _) = copy_failure(&RuntimeError::Timeout("image build".into()));
+        assert_eq!(status, axum::http::StatusCode::GATEWAY_TIMEOUT);
+        // The backend's own text never reaches the caller.
+        let (_, message) = copy_failure(&RuntimeError::Internal("job nasiko-build-x".into()));
+        assert!(!message.contains("nasiko-build-x"));
     }
 }

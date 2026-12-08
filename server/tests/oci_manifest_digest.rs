@@ -46,7 +46,13 @@ async fn put_manifest_by_digest_rejects_mismatched_reference() {
     insert_agent(&server.db, &agent_name, owner_id).await;
 
     let wrong_digest = format!("sha256:{}", "1".repeat(64));
-    let body = serde_json::json!({"schemaVersion": 2});
+    // An empty image index: a real manifest that references no blobs, so
+    // the only thing that can refuse it is the digest check under test.
+    let body = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [],
+    });
 
     let resp = common::as_member(
         server
@@ -55,7 +61,7 @@ async fn put_manifest_by_digest_rejects_mismatched_reference() {
         &owner_id.to_string(),
         "oci-push-digest-owner",
     )
-    .header("content-type", "application/vnd.oci.image.manifest.v1+json")
+    .header("content-type", "application/vnd.oci.image.index.v1+json")
     .json(&body)
     .send()
     .await
@@ -80,7 +86,13 @@ async fn put_manifest_by_matching_digest_succeeds() {
     let agent_name = format!("oci-push-digest-agent-ok-{}", Uuid::new_v4());
     insert_agent(&server.db, &agent_name, owner_id).await;
 
-    let body = serde_json::json!({"schemaVersion": 2});
+    // An empty image index: a real manifest that references no blobs, so
+    // the only thing that can refuse it is the digest check under test.
+    let body = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [],
+    });
     let body_bytes = serde_json::to_vec(&body).unwrap();
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     sha2::Digest::update(&mut hasher, &body_bytes);
@@ -97,7 +109,7 @@ async fn put_manifest_by_matching_digest_succeeds() {
         &owner_id.to_string(),
         "oci-push-digest-owner-ok",
     )
-    .header("content-type", "application/vnd.oci.image.manifest.v1+json")
+    .header("content-type", "application/vnd.oci.image.index.v1+json")
     .body(body_bytes)
     .send()
     .await

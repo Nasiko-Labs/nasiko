@@ -160,6 +160,17 @@ impl ContainerRuntime for SimulatedRuntime {
         validate_build_inputs(tar_context, image_tag)?;
         Ok(BuildReport::image_only(image_tag))
     }
+
+    /// Nothing is pulled, so logins have nothing to do; accepted so a private
+    /// import behaves here as it does on a real backend.
+    async fn build_with_pull_auth(
+        &self,
+        tar_context: &[u8],
+        image_tag: &str,
+        _pull_auth: &[crate::RegistryAuth],
+    ) -> Result<crate::BuildReport> {
+        self.build(tar_context, image_tag).await
+    }
 }
 
 #[cfg(test)]

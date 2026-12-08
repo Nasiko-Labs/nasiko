@@ -27,6 +27,23 @@ pub const SKIP_DIRS: &[&str] = &[
     ".nasiko",
 ];
 
+/// The implementation language of the project at `dir`, read off its
+/// dependency manifest — `None` when there is none to go by, which is better
+/// than guessing wrong. Drives skill compatibility in `nasiko new`.
+pub fn detect_language(dir: &std::path::Path) -> Option<&'static str> {
+    const MANIFESTS: &[(&str, &str)] = &[
+        ("Cargo.toml", "rust"),
+        ("go.mod", "go"),
+        ("pyproject.toml", "python"),
+        ("requirements.txt", "python"),
+        ("package.json", "javascript"),
+    ];
+    MANIFESTS
+        .iter()
+        .find(|(file, _)| dir.join(file).exists())
+        .map(|(_, language)| *language)
+}
+
 /// Whether a file (by name, e.g. `main.rs` or `Dockerfile.agent`) counts as
 /// agent source for capability generation.
 pub fn is_agent_source_file(file_name: &str) -> bool {

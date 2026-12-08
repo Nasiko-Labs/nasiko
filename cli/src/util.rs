@@ -133,6 +133,16 @@ pub fn extract_embedded_dir(dir: &Dir, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `text` cut to at most `max_bytes` (on a char boundary) with `...` appended,
+/// or unchanged when it already fits — for one-line table cells.
+pub fn truncate_with_ellipsis(text: &str, max_bytes: usize) -> String {
+    if text.len() > max_bytes {
+        format!("{}...", &text[..text.floor_char_boundary(max_bytes)])
+    } else {
+        text.to_string()
+    }
+}
+
 /// Try to read a version string from common project files.
 ///
 /// Works for both a source directory and a `.zip` file. Resolution order:

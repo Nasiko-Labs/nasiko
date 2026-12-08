@@ -18,6 +18,14 @@ use uuid::Uuid;
 
 const TEST_BUILD_PUSH_TOKEN: &str = "test-build-push-token-do-not-use-in-prod";
 
+/// The smallest document the registry accepts as a manifest: an empty image
+/// index, which references no blobs, so a test can push it without uploading
+/// any. A bare `{}` is refused as not a manifest at all, and a refusal test
+/// using one could not tell "denied" from "malformed".
+const VALID_MANIFEST: &str =
+    r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+const INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
 async fn insert_user(db: &PgPool, username: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO users (username, email, is_superuser) VALUES ($1, $2, false) RETURNING id",
@@ -78,8 +86,8 @@ async fn build_service_credential_can_push_a_manifest() {
         server
             .client
             .put(server.url(&format!("/v2/nasiko/{agent_name}/manifests/latest")))
-            .header("content-type", "application/vnd.oci.image.manifest.v1+json")
-            .body("{}"),
+            .header("content-type", INDEX_MEDIA_TYPE)
+            .body(VALID_MANIFEST),
         "build-service",
         TEST_BUILD_PUSH_TOKEN,
     )
@@ -115,8 +123,8 @@ async fn pull_credential_still_cannot_push_a_manifest_when_build_push_token_is_c
         server
             .client
             .put(server.url(&format!("/v2/nasiko/{agent_name}/manifests/latest")))
-            .header("content-type", "application/vnd.oci.image.manifest.v1+json")
-            .body("{}"),
+            .header("content-type", INDEX_MEDIA_TYPE)
+            .body(VALID_MANIFEST),
         &cred.username,
         &cred.token,
     )
@@ -147,8 +155,8 @@ async fn build_service_wrong_token_is_rejected() {
         server
             .client
             .put(server.url(&format!("/v2/nasiko/{agent_name}/manifests/latest")))
-            .header("content-type", "application/vnd.oci.image.manifest.v1+json")
-            .body("{}"),
+            .header("content-type", INDEX_MEDIA_TYPE)
+            .body(VALID_MANIFEST),
         "build-service",
         "wrong-token",
     )
@@ -176,8 +184,8 @@ async fn build_service_credential_rejected_when_token_unconfigured() {
         server
             .client
             .put(server.url(&format!("/v2/nasiko/{agent_name}/manifests/latest")))
-            .header("content-type", "application/vnd.oci.image.manifest.v1+json")
-            .body("{}"),
+            .header("content-type", INDEX_MEDIA_TYPE)
+            .body(VALID_MANIFEST),
         "build-service",
         "",
     )

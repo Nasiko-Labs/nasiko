@@ -33,8 +33,8 @@ use crate::{
     ContainerRuntime, ImageSource, SessionAttach, StdioHandle,
     error::{Result, RuntimeError},
     types::{
-        BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, RuntimeState,
-        WorkspaceEntry, WorkspaceFile, WorkspaceRef, validate_build_inputs,
+        BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, RegistryAuth,
+        RuntimeState, WorkspaceEntry, WorkspaceFile, WorkspaceRef, validate_build_inputs,
     },
 };
 
@@ -1575,6 +1575,31 @@ fn credentials_match(credential_host: Option<&str>, image: &str) -> bool {
         == image_registry_host(image)
 }
 
+/// Build logins in the shape `build_image` sends as `X-Registry-Config`: keyed
+/// by registry host, the key the daemon matches a `FROM` reference against.
+/// `None` for no logins, so a plain build sends no header at all.
+fn build_credentials(pull_auth: &[RegistryAuth]) -> Option<HashMap<String, DockerCredentials>> {
+    if pull_auth.is_empty() {
+        return None;
+    }
+    Some(
+        pull_auth
+            .iter()
+            .map(|auth| {
+                (
+                    auth.host.clone(),
+                    DockerCredentials {
+                        username: Some(auth.username.clone()),
+                        password: Some(auth.password.clone()),
+                        serveraddress: Some(auth.host.clone()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
 /// Split `repo:tag` on the tag separator; a `:` inside the last path segment
 /// only (a colon before a `/` is a registry port, not a tag).
 fn split_repo_tag(image: &str) -> (&str, &str) {
@@ -2314,6 +2339,18 @@ impl ContainerRuntime for DockerRuntime {
 
     #[instrument(skip(self, tar_context), fields(image_tag))]
     async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport> {
+        self.build_with_pull_auth(tar_context, image_tag, &[]).await
+    }
+
+    /// The logins travel in the build request itself (`X-Registry-Config`),
+    /// which the daemon uses for this build's base-image pulls only — nothing is
+    /// written to the host's Docker config.
+    async fn build_with_pull_auth(
+        &self,
+        tar_context: &[u8],
+        image_tag: &str,
+        pull_auth: &[RegistryAuth],
+    ) -> Result<BuildReport> {
         validate_build_inputs(tar_context, image_tag)?;
 
         let options = BuildImageOptions {
@@ -2324,13 +2361,14 @@ impl ContainerRuntime for DockerRuntime {
         };
 
         let body = tar_context.to_vec().into();
+        let credentials = build_credentials(pull_auth);
 
         let build_fut = async {
             // Accumulate the daemon's step output so the control plane can show the
             // user what the build did (success) or where it stopped (failure); every
             // line is still traced for operators.
             let mut logs = String::new();
-            let mut stream = self.client.build_image(options, None, Some(body));
+            let mut stream = self.client.build_image(options, credentials, Some(body));
             while let Some(msg) = stream.next().await {
                 match msg {
                     Ok(info) => {
@@ -2717,6 +2755,37 @@ mod credential_scope_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_build_sends_no_registry_logins() {
+        assert!(build_credentials(&[]).is_none());
+    }
+
+    #[test]
+    fn build_logins_are_keyed_by_the_registry_host() {
+        let auths = [RegistryAuth {
+            host: "localhost:3000".to_owned(),
+            username: "maya".to_owned(),
+            password: "token".to_owned(),
+        }];
+        let credentials = build_credentials(&auths).expect("one login");
+        let login = &credentials["localhost:3000"];
+        assert_eq!(login.username.as_deref(), Some("maya"));
+        assert_eq!(login.password.as_deref(), Some("token"));
+        assert_eq!(login.serveraddress.as_deref(), Some("localhost:3000"));
+    }
+
+    #[test]
+    fn a_registry_login_never_prints_its_password() {
+        let auth = RegistryAuth {
+            host: "registry.example.com".to_owned(),
+            username: "maya".to_owned(),
+            password: "s3cret-token".to_owned(),
+        };
+        let printed = format!("{auth:?}");
+        assert!(!printed.contains("s3cret-token"), "{printed}");
+        assert!(printed.contains("registry.example.com"));
+    }
 
     /// The qualification decision, which is the whole of what `pull_image`
     /// does before it talks to the daemon.

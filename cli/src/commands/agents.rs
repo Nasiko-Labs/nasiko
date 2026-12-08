@@ -404,6 +404,36 @@ fn registry_url() -> String {
     crate::config::artifact_registry_url().unwrap_or_else(|| PUBLIC_REGISTRY_URL.to_string())
 }
 
+/// A GET against the registry, carrying the stored credential so private
+/// artifacts are visible to their owners.
+///
+/// Only when a registry is actually connected: the fallback is the public
+/// registry, and a credential meant for the one you configured must not be
+/// sent to a default you never chose.
+fn registry_get(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    let mut request = ureq::get(url);
+    let auth =
+        crate::config::artifact_registry_url().and_then(|_| crate::config::registry_auth_header());
+    let signed_in = auth.is_some();
+    if let Some(auth) = auth {
+        request = request.header("Authorization", auth);
+    }
+    request.call().map_err(|e| match e {
+        // Anonymously, a missing artifact answers like a private one, so that
+        // private names cannot be guessed — the message must not claim which.
+        ureq::Error::StatusCode(401) if signed_in => anyhow::anyhow!(
+            "the registry refused the stored login — the token was revoked or expired, or the \
+             account's username changed since it was saved. Sign in again with \
+             `nasiko registry login`."
+        ),
+        ureq::Error::StatusCode(401) => anyhow::anyhow!(
+            "not found, or private — if you have access, sign in with `nasiko registry login`."
+        ),
+        ureq::Error::StatusCode(404) => anyhow::anyhow!("not found in the registry"),
+        other => anyhow::anyhow!("registry unreachable: {other}"),
+    })
+}
+
 fn unwrap_agents(raw: serde_json::Value) -> Result<Vec<AgentRecord>> {
     if let Some(arr) = raw.as_array() {
         Ok(serde_json::from_value(serde_json::Value::Array(
@@ -782,9 +812,7 @@ pub fn cmd_search(
         url.push_str(&format!("&owner={}", urlencode(o)));
     }
 
-    let mut resp = ureq::get(&url)
-        .call()
-        .map_err(|e| anyhow::anyhow!("registry unreachable: {}", e))?;
+    let mut resp = registry_get(&url)?;
     let raw: serde_json::Value = resp.body_mut().read_json()?;
     let items = raw
         .get("data")
@@ -874,9 +902,7 @@ pub fn cmd_info(name: &str, owner: &str, version: Option<&str>) -> Result<()> {
         None => format!("{}/v1/artifacts/{}/{}", base, owner, name),
     };
 
-    let mut resp = ureq::get(&url)
-        .call()
-        .map_err(|e| anyhow::anyhow!("registry unreachable: {}", e))?;
+    let mut resp = registry_get(&url)?;
     let raw: serde_json::Value = resp.body_mut().read_json()?;
     let a = raw.get("data").cloned().unwrap_or(raw);
 
@@ -927,9 +953,7 @@ pub fn cmd_frameworks() -> Result<()> {
     let base = registry_url();
     let url = format!("{}/v1/meta/frameworks", base);
 
-    let mut resp = ureq::get(&url)
-        .call()
-        .map_err(|e| anyhow::anyhow!("registry unreachable: {}", e))?;
+    let mut resp = registry_get(&url)?;
     let raw: serde_json::Value = resp.body_mut().read_json()?;
     let frameworks = raw
         .get("data")

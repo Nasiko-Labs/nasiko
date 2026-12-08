@@ -105,6 +105,16 @@ async fn push_blob(
     digest
 }
 
+/// The size the upload recorded for `digest` — what a manifest must declare,
+/// since a push that misstates a blob's size is refused.
+async fn blob_size(server: &common::TestServer, digest: &str) -> i64 {
+    sqlx::query_scalar("SELECT size_bytes FROM oci_blob_refs WHERE digest = $1 LIMIT 1")
+        .bind(digest)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
 /// Push a manifest referencing `layer_digest`/`config_digest` via the real
 /// PUT flow, so `put_manifest`'s blob-ref extraction actually runs.
 async fn push_manifest(
@@ -119,8 +129,16 @@ async fn push_manifest(
     let body = serde_json::json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest, "size": 2},
-        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer_digest, "size": 2}],
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": config_digest,
+            "size": blob_size(server, config_digest).await,
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": layer_digest,
+            "size": blob_size(server, layer_digest).await,
+        }],
     });
 
     common::as_member(
@@ -195,7 +213,7 @@ async fn manifest_push_records_blob_refs_for_config_and_layers() {
 
 #[tokio::test]
 #[serial]
-async fn delete_blob_shared_across_repos_preserves_other_repos_copy() {
+async fn deleting_a_version_keeps_a_layer_another_repo_shares() {
     let server = common::TestServer::start().await;
     let owner_a = insert_user(&server.db, "oci-shared-a").await;
     let owner_b = insert_user(&server.db, "oci-shared-b").await;
@@ -267,11 +285,25 @@ async fn delete_blob_shared_across_repos_preserves_other_repos_copy() {
     .await;
     assert_eq!(resp_b.status(), 201);
 
-    // Owner A deletes the shared layer from THEIR repo.
-    let del_resp = common::as_member(
+    // A's version still uses the layer, so the layer itself cannot be deleted
+    // out from under it.
+    let refused = common::as_member(
         server
             .client
             .delete(server.url(&format!("/v2/nasiko/{repo_a}/blobs/{layer_digest}"))),
+        &owner_a.to_string(),
+        "oci-shared-a",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 403);
+
+    // Owner A deletes THEIR version, which releases A's claim on the layer.
+    let del_resp = common::as_member(
+        server
+            .client
+            .delete(server.url(&format!("/v2/nasiko/{repo_a}/manifests/latest"))),
         &owner_a.to_string(),
         "oci-shared-a",
     )
@@ -319,7 +351,7 @@ async fn delete_blob_shared_across_repos_preserves_other_repos_copy() {
 
 #[tokio::test]
 #[serial]
-async fn delete_blob_removes_physical_object_once_last_reference_drops() {
+async fn deleting_the_only_version_drops_the_last_reference() {
     let server = common::TestServer::start().await;
     let owner_id = insert_user(&server.db, "oci-lastref").await;
     let repo = format!("oci-lastref-repo-{}", Uuid::new_v4());
@@ -355,10 +387,11 @@ async fn delete_blob_removes_physical_object_once_last_reference_drops() {
     .await;
     assert_eq!(resp.status(), 201);
 
+    // Deleting the only version releases the last claim on its layer.
     let del_resp = common::as_member(
         server
             .client
-            .delete(server.url(&format!("/v2/nasiko/{repo}/blobs/{layer_digest}"))),
+            .delete(server.url(&format!("/v2/nasiko/{repo}/manifests/latest"))),
         &owner_id.to_string(),
         "oci-lastref",
     )

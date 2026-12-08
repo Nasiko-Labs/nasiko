@@ -112,6 +112,74 @@ fn extract_referenced_blob_digests(content: &serde_json::Value) -> Vec<String> {
     digests
 }
 
+/// A size the manifest declares for `digest` that is not its stored size.
+///
+/// A descriptor's `size` is what a client allocates and verifies against, and
+/// what a registry can check before reading a blob — so one that lies lets a
+/// layer pass a size limit it does not meet. Every descriptor naming the
+/// digest is checked, since one manifest can name a blob twice.
+fn misdeclared_size(content: &serde_json::Value, digest: &str, stored: i64) -> Option<i64> {
+    let config = content.get("config").into_iter();
+    let layers = content
+        .get("layers")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten();
+    config
+        .chain(layers)
+        .filter(|d| d.get("digest").and_then(|v| v.as_str()) == Some(digest))
+        .filter_map(|d| d.get("size").and_then(|v| v.as_i64()))
+        .find(|declared| *declared != stored)
+}
+
+/// Is this JSON actually a manifest?
+///
+/// Parsing as JSON was the only check, so any well-formed document was stored
+/// and served back under a manifest media type — `null`, `[1,2,3]` and
+/// `{"schemaVersion": 1}` all pushed successfully. That is a conformance gap
+/// before it is anything else: a client pulling one of those gets something it
+/// cannot use, and the failure surfaces at pull time in a different process
+/// from the mistake.
+///
+/// The shape required is the one the spec defines: `schemaVersion` exactly 2,
+/// and then either an image manifest (`config` and `layers`) or an index
+/// (`manifests`). Deliberately structural and no deeper — descriptors are
+/// checked by the existing blob-reference pass, which already refuses a
+/// manifest naming a blob that was never uploaded.
+fn validate_manifest(content: &serde_json::Value) -> Result<()> {
+    let object = content
+        .as_object()
+        .ok_or_else(|| OciError::manifest_invalid("a manifest must be a JSON object".to_owned()))?;
+
+    match object
+        .get("schemaVersion")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(2) => {}
+        Some(other) => {
+            return Err(OciError::manifest_invalid(format!(
+                "unsupported schemaVersion {other}; this registry stores OCI v2 manifests"
+            )));
+        }
+        // Covers both absent and present-but-not-a-number, such as the string
+        // "2", which is a different document from the one the spec describes.
+        None => {
+            return Err(OciError::manifest_invalid(
+                "manifest has no numeric schemaVersion 2".to_owned(),
+            ));
+        }
+    }
+
+    let is_image = object.contains_key("config") && object.contains_key("layers");
+    let is_index = object.contains_key("manifests");
+    if !is_image && !is_index {
+        return Err(OciError::manifest_invalid(
+            "manifest is neither an image (config + layers) nor an index (manifests)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Verify, store and index a manifest under `repository:reference`.
 ///
 /// Content and pointers are separate: `oci_manifests` holds immutable bytes keyed
@@ -143,6 +211,7 @@ pub async fn put_manifest(
 
     let content: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| OciError::manifest_invalid(format!("invalid JSON manifest: {e}")))?;
+    validate_manifest(&content)?;
     let raw_body = String::from_utf8(body.to_vec())
         .map_err(|e| OciError::manifest_invalid(format!("manifest is not valid UTF-8: {e}")))?;
 
@@ -186,12 +255,14 @@ pub async fn put_manifest(
     // Claim every blob this manifest references, so a delete elsewhere cannot
     // reclaim bytes this repository still needs. Claims share their digest locks,
     // so pushes sharing layers run side by side; sorted and deduplicated so every
-    // pusher still takes them in one order.
+    // pusher still takes them in one order. Each must already be this
+    // repository's: re-claiming refreshes a reference, it never creates one.
     let mut blob_digests = extract_referenced_blob_digests(&content);
     blob_digests.sort();
     blob_digests.dedup();
     for blob_digest in &blob_digests {
-        crate::ops::blobs::claim_blob(
+        crate::ops::blobs::require_linked(&mut tx, repository, blob_digest).await?;
+        let stored = crate::ops::blobs::claim_blob(
             &mut tx,
             state.storage.as_ref(),
             repository,
@@ -199,6 +270,11 @@ pub async fn put_manifest(
             OciCode::ManifestBlobUnknown,
         )
         .await?;
+        if let Some(declared) = misdeclared_size(&content, blob_digest, stored) {
+            return Err(OciError::manifest_invalid(format!(
+                "blob {blob_digest} is {stored} bytes, but the manifest says {declared}"
+            )));
+        }
     }
 
     // Referrers API: a manifest declaring a `subject` is an attachment (SBOM,
@@ -236,13 +312,108 @@ pub async fn put_manifest(
     Ok(PutManifestResult { digest, subject })
 }
 
-/// Delete the manifest a reference resolves to. The foreign keys cascade every
-/// tag that pointed at it and every referrer attached to it, so no pointer
-/// outlives the content it named.
-pub async fn delete_manifest(state: &OciState, repository: &str, reference: &str) -> Result<()> {
-    let rows = sqlx::query(
+/// What a delete removed.
+#[derive(Debug, Default)]
+pub struct Deletion {
+    /// Every manifest deleted: the one asked for, then whatever only it held.
+    pub manifests: Vec<String>,
+    /// `(tag, digest)` for every tag that went with them.
+    pub tags: Vec<(String, String)>,
+    /// Blobs no repository claims any more, queued for reclaim — pass them to
+    /// [`crate::ops::blobs::sweep_queued`] once the transaction commits.
+    pub reclaimable: Vec<String>,
+    /// Upload sessions abandoned with a deleted repository; their buffers are
+    /// the caller's to drop after the commit.
+    /// Upload sessions removed with the repository, each with its chunks.
+    pub uploads: Vec<(uuid::Uuid, Vec<uuid::Uuid>)>,
+}
+
+impl Deletion {
+    /// Whether anything at all was removed.
+    pub fn is_empty(&self) -> bool {
+        self.manifests.is_empty() && self.reclaimable.is_empty() && self.uploads.is_empty()
+    }
+}
+
+/// Every blob a manifest still stored in `repository` names — the blobs a
+/// delete must leave claimed.
+pub(crate) async fn blobs_in_use(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+) -> Result<std::collections::HashSet<String>> {
+    Ok(stored_manifests(tx, repository)
+        .await?
+        .iter()
+        .flat_map(extract_referenced_blob_digests)
+        .collect())
+}
+
+/// Every manifest an index still stored in `repository` lists.
+async fn children_in_use(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+) -> Result<std::collections::HashSet<String>> {
+    Ok(stored_manifests(tx, repository)
+        .await?
+        .iter()
+        .flat_map(index_children)
+        .collect())
+}
+
+async fn stored_manifests(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let contents: Vec<String> =
+        sqlx::query_scalar("SELECT content FROM oci_manifests WHERE repository = $1")
+            .bind(repository)
+            .fetch_all(&mut *tx)
+            .await?;
+    // A stored manifest was validated as JSON on the way in; one that no
+    // longer parses names nothing this can see, and must not fail a delete.
+    Ok(contents
+        .iter()
+        .filter_map(|c| serde_json::from_str(c).ok())
+        .collect())
+}
+
+/// The manifests an index lists. Empty for an image manifest.
+fn index_children(content: &serde_json::Value) -> Vec<String> {
+    content
+        .get("manifests")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("digest").and_then(|d| d.as_str()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Delete the manifest a reference resolves to, inside the caller's
+/// transaction, and release what only it held.
+///
+/// The foreign keys cascade every tag that pointed at it and every referrer
+/// row attached to it. Beyond that:
+///
+/// * an index takes with it each platform manifest it listed that no tag and
+///   no other index still holds — a multi-platform version is one index and a
+///   manifest per platform, and deleting the index alone freed nothing;
+/// * an untagged manifest attached to it (a signature, an SBOM) goes too,
+///   since it describes content that no longer exists;
+/// * every blob those manifests named that no manifest left in the repository
+///   still names is released ([`crate::ops::blobs::release_unused`]), and its
+///   bytes are reclaimed once no repository claims it.
+///
+/// Before this, deleting a version left every one of its blobs claimed: the
+/// bytes stayed in storage and kept counting against the namespace for good.
+pub async fn delete_manifest_in(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+    reference: &str,
+) -> Result<Deletion> {
+    let target: Option<String> = sqlx::query_scalar(
         r#"
-        DELETE FROM oci_manifests
+        SELECT digest FROM oci_manifests
         WHERE repository = $1
           AND digest = COALESCE(
               (SELECT t.digest FROM oci_tags t WHERE t.repository = $1 AND t.tag = $2),
@@ -252,17 +423,137 @@ pub async fn delete_manifest(state: &OciState, repository: &str, reference: &str
     )
     .bind(repository)
     .bind(reference)
-    .execute(&state.pool)
-    .await?
-    .rows_affected();
-
-    if rows == 0 {
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(target) = target else {
         return Err(OciError::manifest_unknown(format!(
             "manifest {repository}:{reference} not found"
         )));
+    };
+
+    let mut deletion = Deletion::default();
+    let mut blobs = Vec::new();
+    let mut pending = vec![target];
+    let mut first = true;
+    while let Some(digest) = pending.pop() {
+        // Only the manifest asked for may carry a tag. A dependent one that is
+        // tagged was published in its own right, and one an index still left
+        // here lists is still part of that index.
+        if !first
+            && (is_tagged(tx, repository, &digest).await?
+                || children_in_use(tx, repository).await?.contains(&digest))
+        {
+            continue;
+        }
+        first = false;
+
+        let tags: Vec<String> = sqlx::query_scalar(
+            "SELECT tag FROM oci_tags WHERE repository = $1 AND digest = $2 ORDER BY tag",
+        )
+        .bind(repository)
+        .bind(&digest)
+        .fetch_all(&mut *tx)
+        .await?;
+        let attached: Vec<String> = sqlx::query_scalar(
+            "SELECT referrer_digest FROM oci_referrers WHERE repository = $1 AND subject_digest = $2",
+        )
+        .bind(repository)
+        .bind(&digest)
+        .fetch_all(&mut *tx)
+        .await?;
+        let content: Option<String> = sqlx::query_scalar(
+            "DELETE FROM oci_manifests WHERE repository = $1 AND digest = $2 RETURNING content",
+        )
+        .bind(repository)
+        .bind(&digest)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(content) = content else {
+            continue; // Already removed earlier in this delete.
+        };
+
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
+            blobs.extend(extract_referenced_blob_digests(&parsed));
+            pending.extend(index_children(&parsed));
+        }
+        pending.extend(attached);
+        deletion
+            .tags
+            .extend(tags.into_iter().map(|tag| (tag, digest.clone())));
+        deletion.manifests.push(digest);
     }
 
-    Ok(())
+    (_, deletion.reclaimable) = crate::ops::blobs::release_unused(tx, repository, blobs).await?;
+    Ok(deletion)
+}
+
+async fn is_tagged(tx: &mut sqlx::PgConnection, repository: &str, digest: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM oci_tags WHERE repository = $1 AND digest = $2)",
+    )
+    .bind(repository)
+    .bind(digest)
+    .fetch_one(&mut *tx)
+    .await?)
+}
+
+/// Delete the manifest a reference resolves to, release what only it held, and
+/// reclaim the bytes no repository claims any more. See [`delete_manifest_in`].
+pub async fn delete_manifest(
+    state: &OciState,
+    repository: &str,
+    reference: &str,
+) -> Result<Deletion> {
+    let mut tx = state.pool.begin().await?;
+    let deletion = delete_manifest_in(&mut tx, repository, reference).await?;
+    tx.commit().await?;
+    finish_deletion(state, &deletion).await;
+    Ok(deletion)
+}
+
+/// Delete everything stored under `repository`, inside the caller's
+/// transaction: every manifest (and with them every tag and referrer), every
+/// blob claim, and every upload session in progress.
+///
+/// Blobs another repository also claims stay, for it; the rest are queued for
+/// reclaim. A push that races this delete can still land a manifest whose
+/// blobs it dropped — delete again; it is idempotent.
+pub async fn delete_repository_in(
+    tx: &mut sqlx::PgConnection,
+    repository: &str,
+) -> Result<Deletion> {
+    let tags: Vec<(String, String)> =
+        sqlx::query_as("SELECT tag, digest FROM oci_tags WHERE repository = $1 ORDER BY tag")
+            .bind(repository)
+            .fetch_all(&mut *tx)
+            .await?;
+    let manifests: Vec<String> =
+        sqlx::query_scalar("DELETE FROM oci_manifests WHERE repository = $1 RETURNING digest")
+            .bind(repository)
+            .fetch_all(&mut *tx)
+            .await?;
+    let reclaimable = crate::ops::blobs::release_all(tx, repository).await?;
+    let uploads: Vec<(uuid::Uuid, Vec<uuid::Uuid>)> = sqlx::query_as(
+        "DELETE FROM oci_uploads WHERE repository = $1 RETURNING uuid, part_ids || staged_part_ids",
+    )
+    .bind(repository)
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok(Deletion {
+        manifests,
+        tags,
+        reclaimable,
+        uploads,
+    })
+}
+
+/// Free what a committed delete left for after the commit: the staged chunks
+/// of abandoned uploads, and the bytes queued for reclaim.
+pub async fn finish_deletion(state: &OciState, deletion: &Deletion) {
+    for (upload_id, part_ids) in &deletion.uploads {
+        crate::ops::blobs::delete_upload_parts(state, *upload_id, part_ids).await;
+    }
+    crate::ops::blobs::sweep_queued(state, &deletion.reclaimable).await;
 }
 
 pub struct ReferrerEntry {
@@ -339,7 +630,7 @@ pub async fn repository_exists(state: &OciState, repository: &str) -> Result<boo
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_referenced_blob_digests, is_digest_reference};
+    use super::{extract_referenced_blob_digests, is_digest_reference, validate_manifest};
 
     #[test]
     fn tag_references_are_not_digests() {
@@ -378,5 +669,48 @@ mod tests {
             ],
         });
         assert!(extract_referenced_blob_digests(&index).is_empty());
+    }
+
+    /// Parsing as JSON was the only check a manifest ever got, so every one of
+    /// these pushed successfully and was served back under a manifest media
+    /// type — a client pulling one gets something it cannot use, and finds out
+    /// in a different process from the one that made the mistake.
+    #[test]
+    fn only_something_shaped_like_a_manifest_is_accepted() {
+        let image = serde_json::json!({
+            "schemaVersion": 2,
+            "config": {"digest": "sha256:aa", "size": 1},
+            "layers": [{"digest": "sha256:bb", "size": 1}],
+        });
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{"digest": "sha256:cc", "size": 1}],
+        });
+        assert!(validate_manifest(&image).is_ok());
+        assert!(
+            validate_manifest(&index).is_ok(),
+            "a multi-arch push is an index"
+        );
+
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!([1, 2, 3]),
+            serde_json::json!("a manifest"),
+            serde_json::json!({}),
+            // Docker's v1 schema, which this registry does not store.
+            serde_json::json!({"schemaVersion": 1}),
+            serde_json::json!({"schemaVersion": 99}),
+            // A string 2 is a different document from the number 2.
+            serde_json::json!({"schemaVersion": "2", "config": {}, "layers": []}),
+            // Well-formed and versioned, but describes nothing.
+            serde_json::json!({"schemaVersion": 2}),
+            serde_json::json!({"schemaVersion": 2, "layers": []}),
+            serde_json::json!({"schemaVersion": 2, "config": {}}),
+        ] {
+            assert!(
+                validate_manifest(&bad).is_err(),
+                "accepted a non-manifest: {bad}"
+            );
+        }
     }
 }
