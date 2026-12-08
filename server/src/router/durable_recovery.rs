@@ -20,16 +20,31 @@ pub(crate) const RECOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// Task states in which the agent is still running, so polling continues.
 const IN_PROGRESS_STATES: [&str; 2] = ["submitted", "working"];
 
-/// Whether the agent keeps its tasks durably. Any error or a missing row counts as not durable.
-pub(crate) async fn is_durable(db: &PgPool, agent_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, Option<bool>>("SELECT state_mode = 'durable' FROM agents WHERE id = $1")
-        .bind(agent_id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
-        .flatten()
-        .unwrap_or(false)
+/// The A2A extension an agent declares on its card to say a replacement pod finishes a task
+/// interrupted by a restart when asked with `GetTask`. Recovery is opt-in: an agent that cannot
+/// resume would otherwise leave the user waiting out the whole call budget.
+pub(crate) const RESUMABLE_TASKS_EXTENSION: &str = "urn:nasiko:a2a:resumable-tasks:v1";
+
+/// Whether a cut reply from this agent is worth recovering: it keeps its tasks durably and its
+/// stored card declares [`RESUMABLE_TASKS_EXTENSION`]. Any error or a missing row counts as no.
+pub(crate) async fn can_resume(db: &PgPool, agent_id: Uuid) -> bool {
+    let declared = json!([{ "uri": RESUMABLE_TASKS_EXTENSION }]);
+    let found = sqlx::query_scalar::<_, Option<bool>>(
+        "SELECT state_mode = 'durable' \
+                AND COALESCE(capabilities->'extensions' @> $2::jsonb, false) \
+         FROM agents WHERE id = $1",
+    )
+    .bind(agent_id)
+    .bind(declared)
+    .fetch_optional(db)
+    .await;
+    match found {
+        Ok(row) => row.flatten().unwrap_or(false),
+        Err(error) => {
+            tracing::warn!(%agent_id, %error, "could not check whether the agent can resume a cut reply");
+            false
+        }
+    }
 }
 
 /// Everything the original agent request carried, owned so it can move into the relay stream.
@@ -40,8 +55,9 @@ pub(crate) struct AgentHop {
 }
 
 /// Polls `GetTask` until the task leaves `submitted`/`working`. Returns the task for any other
-/// state (terminal, `input-required`, `auth-required`), or `None` on a JSON-RPC error or at the
-/// deadline. The wait never passes `deadline`: requests and sleeps are cut off at it.
+/// state (terminal, `input-required`, `auth-required`), or `None` on a JSON-RPC error, a
+/// permanent HTTP error, or at the deadline. The wait never passes `deadline`: requests and
+/// sleeps are cut off at it.
 pub(crate) async fn await_task(
     client: &reqwest::Client,
     hop: &AgentHop,
@@ -58,29 +74,77 @@ async fn await_task_every(
     deadline: Instant,
     poll: Duration,
 ) -> Option<Value> {
+    let mut polls = 0_u32;
+    let mut last_problem = String::new();
     // Every await is bounded by `deadline`, so a hung request or a long sleep cannot overrun it.
     while Instant::now() < deadline {
-        let reply = tokio::time::timeout_at(deadline, get_task(client, hop, agent_task_id))
-            .await
-            .ok()?;
+        polls += 1;
+        let Ok(reply) =
+            tokio::time::timeout_at(deadline, get_task(client, hop, agent_task_id)).await
+        else {
+            break;
+        };
         match reply {
-            Some(Reply::Error) => return None,
-            Some(Reply::Task(task)) if !is_in_progress(&task) => return Some(task),
-            Some(Reply::Task(_)) | None => {
-                tokio::time::sleep_until(deadline.min(Instant::now() + poll)).await;
+            Reply::RpcError(code) => {
+                tracing::warn!(
+                    agent_task_id,
+                    ?code,
+                    polls,
+                    "agent refused GetTask; giving up on recovery"
+                );
+                return None;
+            }
+            Reply::GiveUp(problem) => {
+                tracing::warn!(agent_task_id, polls, %problem, "GetTask will not succeed; giving up on recovery");
+                return None;
+            }
+            Reply::Task(task) if !is_in_progress(&task) => {
+                let state = nasiko_types::a2a::task_status_of(&task).map(|(_, state)| state);
+                tracing::info!(
+                    agent_task_id,
+                    polls,
+                    ?state,
+                    "agent task settled; replaying it"
+                );
+                return Some(task);
+            }
+            Reply::Task(_) => last_problem.clear(),
+            Reply::Retry(problem) => {
+                tracing::debug!(agent_task_id, polls, %problem, "GetTask poll failed; retrying");
+                last_problem = problem;
             }
         }
+        tokio::time::sleep_until(deadline.min(Instant::now() + poll)).await;
     }
+    tracing::warn!(
+        agent_task_id,
+        polls,
+        last_problem,
+        "recovery deadline reached before the task settled"
+    );
     None
 }
 
 enum Reply {
-    Error,
+    /// The agent answered with a JSON-RPC error (its code, when it gave one).
+    RpcError(Option<i64>),
     Task(Value),
+    /// A transport failure or a status that may clear once the agent is back up.
+    Retry(String),
+    /// A status that will not change by asking again.
+    GiveUp(String),
 }
 
-/// One `GetTask` call. `None` means a transport failure or non-2xx, which the caller retries.
-async fn get_task(client: &reqwest::Client, hop: &AgentHop, agent_task_id: &str) -> Option<Reply> {
+/// Whether an HTTP error status is worth polling through: server errors, request timeouts and
+/// rate limits clear; any other 4xx does not.
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// One `GetTask` call.
+async fn get_task(client: &reqwest::Client, hop: &AgentHop, agent_task_id: &str) -> Reply {
     let body = json!({
         "jsonrpc": "2.0",
         "id": Uuid::new_v4().to_string(),
@@ -99,13 +163,30 @@ async fn get_task(client: &reqwest::Client, hop: &AgentHop, agent_task_id: &str)
     for (name, value) in &hop.headers {
         req = req.header(name, value);
     }
-    let response = req.send().await.ok()?.error_for_status().ok()?;
-    let rpc: Value = response.json().await.ok()?;
-    if rpc.get("error").is_some() {
-        return Some(Reply::Error);
+    let response = match req.send().await {
+        Ok(response) => response,
+        Err(error) => return Reply::Retry(format!("transport error: {error}")),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let problem = format!("HTTP {status}");
+        return if is_transient(status) {
+            Reply::Retry(problem)
+        } else {
+            Reply::GiveUp(problem)
+        };
     }
-    let result = rpc.get("result")?;
-    Some(Reply::Task(result.get("task").unwrap_or(result).clone()))
+    let rpc: Value = match response.json().await {
+        Ok(rpc) => rpc,
+        Err(error) => return Reply::Retry(format!("unreadable reply: {error}")),
+    };
+    if let Some(error) = rpc.get("error") {
+        return Reply::RpcError(error.get("code").and_then(Value::as_i64));
+    }
+    match rpc.get("result") {
+        Some(result) => Reply::Task(result.get("task").unwrap_or(result).clone()),
+        None => Reply::Retry("reply has neither result nor error".to_string()),
+    }
 }
 
 fn is_in_progress(task: &Value) -> bool {
@@ -140,12 +221,12 @@ fn sse_frame(result: Value) -> Bytes {
     let envelope = json!({"jsonrpc": "2.0", "id": "recovered", "result": result});
     Bytes::from(format!("data: {envelope}\n\n"))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Router, extract::State, routing::post};
     use nasiko_types::a2a::{StreamDisposition, classify_stream_disposition};
-    use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
 
     const TEST_POLL: Duration = Duration::from_millis(10);
@@ -285,6 +366,86 @@ mod tests {
 
         assert!(got.is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Answers every request with `status` and records the headers it carried.
+    async fn stub_status(status: u16) -> (AgentHop, Arc<Mutex<Vec<axum::http::HeaderMap>>>) {
+        let seen: Arc<Mutex<Vec<axum::http::HeaderMap>>> = Arc::default();
+        let app = Router::new()
+            .route(
+                "/",
+                post(
+                    move |State(seen): State<Arc<Mutex<Vec<axum::http::HeaderMap>>>>,
+                          headers: axum::http::HeaderMap| async move {
+                        seen.lock().unwrap().push(headers);
+                        axum::http::StatusCode::from_u16(status).unwrap()
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hop = AgentHop {
+            url,
+            headers: vec![("authorization".into(), "Bearer test".into())],
+            traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01".into(),
+        };
+        (hop, seen)
+    }
+
+    #[tokio::test]
+    async fn await_task_gives_up_on_a_permanent_http_error() {
+        let (hop, seen) = stub_status(404).await;
+
+        let got = await_task_every(
+            &reqwest::Client::new(),
+            &hop,
+            "agent-task-1",
+            far_deadline(),
+            TEST_POLL,
+        )
+        .await;
+
+        assert!(got.is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn await_task_keeps_polling_through_a_server_error() {
+        let (hop, seen) = stub_status(502).await;
+
+        let got = await_task_every(
+            &reqwest::Client::new(),
+            &hop,
+            "agent-task-1",
+            Instant::now() + Duration::from_millis(200),
+            TEST_POLL,
+        )
+        .await;
+
+        assert!(got.is_none());
+        assert!(seen.lock().unwrap().len() > 1);
+    }
+
+    #[tokio::test]
+    async fn the_get_task_request_carries_version_credentials_and_trace() {
+        let (hop, seen) = stub_status(404).await;
+
+        await_task_every(
+            &reqwest::Client::new(),
+            &hop,
+            "agent-task-1",
+            far_deadline(),
+            TEST_POLL,
+        )
+        .await;
+
+        let seen = seen.lock().unwrap();
+        let headers = &seen[0];
+        assert_eq!(headers["a2a-version"], "1.0");
+        assert_eq!(headers["authorization"], "Bearer test");
+        assert_eq!(headers["traceparent"], hop.traceparent.as_str());
     }
 
     fn frame_data(frame: &bytes::Bytes) -> String {

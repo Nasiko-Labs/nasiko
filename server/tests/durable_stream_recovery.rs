@@ -139,7 +139,13 @@ async fn seed_user(server: &common::TestServer, name: &str) -> String {
     .to_string()
 }
 
-async fn seed_agent(server: &common::TestServer, owner: &str, url: &str, state_mode: &str) -> Uuid {
+async fn seed_agent(
+    server: &common::TestServer,
+    owner: &str,
+    url: &str,
+    state_mode: &str,
+    capabilities: Value,
+) -> Uuid {
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO agents (name, owner_id, url, status) VALUES ($1, $2::uuid, $3, 'running') \
          RETURNING id",
@@ -150,9 +156,10 @@ async fn seed_agent(server: &common::TestServer, owner: &str, url: &str, state_m
     .fetch_one(&server.db)
     .await
     .unwrap();
-    sqlx::query("UPDATE agents SET state_mode = $2 WHERE id = $1")
+    sqlx::query("UPDATE agents SET state_mode = $2, capabilities = $3 WHERE id = $1")
         .bind(id)
         .bind(state_mode)
+        .bind(capabilities)
         .execute(&server.db)
         .await
         .unwrap();
@@ -212,17 +219,33 @@ fn last_data_frame(body: &str) -> &str {
         .unwrap_or_default()
 }
 
+/// The card capabilities of an agent that declares it can finish a task after a restart.
+fn resumable_capabilities() -> Value {
+    json!({"streaming": true, "extensions": [{
+        "uri": "urn:nasiko:a2a:resumable-tasks:v1", "required": false}]})
+}
+
 /// Seeds a user and an agent of the given mode behind a stub that answers `GetTask` as scripted.
-async fn setup(
+async fn setup_with(
     name: &str,
     state_mode: &str,
+    capabilities: Value,
     answers: Vec<Answer>,
 ) -> (common::TestServer, String, Uuid, StubAgent) {
     let server = common::TestServer::start().await;
     let user = seed_user(&server, name).await;
     let (url, stub) = start_stub_agent(answers).await;
-    let agent_id = seed_agent(&server, &user, &url, state_mode).await;
+    let agent_id = seed_agent(&server, &user, &url, state_mode, capabilities).await;
     (server, user, agent_id, stub)
+}
+
+/// [`setup_with`] for an agent that declares the resume extension.
+async fn setup(
+    name: &str,
+    state_mode: &str,
+    answers: Vec<Answer>,
+) -> (common::TestServer, String, Uuid, StubAgent) {
+    setup_with(name, state_mode, resumable_capabilities(), answers).await
 }
 
 #[tokio::test]
@@ -301,6 +324,52 @@ async fn a_memory_agent_cut_off_is_not_recovered() {
 
     assert!(body.contains(CUT_ERROR), "{body}");
     assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_durable_agent_without_the_resume_extension_is_not_recovered() {
+    let (server, user, agent_id, stub) = setup_with(
+        "recover-no-ext",
+        "durable",
+        json!({"streaming": true}),
+        vec![],
+    )
+    .await;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-no-ext",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(CUT_ERROR), "{body}");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_settled_task_with_no_readable_state_ends_with_the_cut_error() {
+    let no_state = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {"id": AGENT_TASK_ID}}});
+    let (server, user, agent_id, _stub) =
+        setup("recover-nostate", "durable", vec![Answer::Rpc(no_state)]).await;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-nostate",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(CUT_ERROR), "{body}");
+    assert_eq!(flow_status(&server, agent_id).await, "failed");
     server.cleanup().await;
 }
 
