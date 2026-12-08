@@ -14,7 +14,14 @@ import { dedupeById, hasFreshDeploying } from './api'
 import { copy, errorCopy } from './copy'
 import { firstRunCommands } from './format'
 import { grantsBodySchema, grantWrite, normalizeGrants } from './grants'
-import { isUuid, normalizeDetail, safeHttpsUrl, safeHttpUrl, withFeature } from './normalize'
+import {
+  isUuid,
+  normalizeDetail,
+  safeHttpsUrl,
+  safeHttpUrl,
+  safeImageUrl,
+  withFeature,
+} from './normalize'
 import { actionsFor, displayStatus, isHarness, STATUS } from './status'
 import { GRACE_MS, POLL_MS, WATCH_CAP_MS } from './tuning'
 import type { AgentDetailResponse } from './types'
@@ -166,6 +173,19 @@ describe('safeHttpUrl', () => {
     expect(safeHttpsUrl('http://x.dev/i.png')).toBeNull()
     expect(safeHttpsUrl('javascript:alert(1)')).toBeNull()
   })
+
+  it.each([
+    ['https://x.dev/i.png', 'https://x.dev/i.png'],
+    ['data:image/png;base64,iVBORw0KGgo=', 'data:image/png;base64,iVBORw0KGgo='],
+    ['data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='],
+    ['http://x.dev/i.png', null],
+    ['data:text/html;base64,PGgxPg==', null],
+    ['data:image/svg+xml,<svg onload=alert(1)>', null],
+    ['data:image/png;base64,**not base64**', null],
+    ['javascript:alert(1)', null],
+    ['', null],
+    [null, null],
+  ])('logos: %s → %s', (input, out) => expect(safeImageUrl(input)).toBe(out))
 })
 
 describe('truth check (restart/start)', () => {

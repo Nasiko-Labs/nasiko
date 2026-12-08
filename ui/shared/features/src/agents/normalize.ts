@@ -160,5 +160,13 @@ export function safeHttpsUrl(v: string | null | undefined): string | null {
   return u?.startsWith('https:') ? u : null
 }
 
+const IMAGE_DATA_URI = /^data:image\/(?:png|svg\+xml|webp|jpeg|gif);base64,[A-Za-z0-9+/]+=*$/
+
+/** Images (icons, logos): https, or a base64 image the server stored with the row. */
+export function safeImageUrl(v: string | null | undefined): string | null {
+  if (v && IMAGE_DATA_URI.test(v)) return v
+  return safeHttpsUrl(v)
+}
+
 export const isUuid = (v: string): boolean =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)

@@ -23,7 +23,7 @@ import { SectionNav } from '@nasiko/app-core/shell/section-nav'
 import { cn } from '@nasiko/ui/lib/utils'
 import { firstRunCommands } from '../format'
 import { copy, DOCS, errorCopy, type ErrorContext } from '../copy'
-import { safeHttpsUrl } from '../normalize'
+import { safeImageUrl } from '../normalize'
 import { STATUS, statusTooltip, type DisplayStatus } from '../status'
 
 /** Text plus colour, never a colour dot alone (plan §6.1). */
@@ -148,8 +148,8 @@ export function LearnMore({ href }: { href: keyof typeof DOCS }) {
 }
 
 /**
- * Icon (https only, no referrer: no mixed content, and a plain-http tracking host is refused)
- * with a monogram fallback when it's missing or fails.
+ * Icon (https, or a base64 image stored with the row; no referrer: no mixed content, and a
+ * plain-http tracking host is refused) with a monogram fallback when it's missing or fails.
  */
 export function AgentMark({
   name,
@@ -161,7 +161,7 @@ export function AgentMark({
   size?: number
 }) {
   const [broken, setBroken] = useState(false)
-  const src = safeHttpsUrl(iconUrl)
+  const src = safeImageUrl(iconUrl)
   const letters =
     name
       .split(/[\s_-]+/)
