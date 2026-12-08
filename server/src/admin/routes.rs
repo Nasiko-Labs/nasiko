@@ -674,11 +674,28 @@ async fn start(
             record_lifecycle_status(&state, &name, "running").await;
             StatusCode::OK.into_response()
         }
-        Err(e) => {
-            tracing::error!(%e, %name, "start: runtime error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        }
+        Err(e) => bring_up_failed(&e, &name, "start: runtime error"),
     }
+}
+
+/// The answer to a start, restart or scale up the runtime could not bring up. One it declined (a
+/// reason the user can act on, such as a plan limit) answers as a refused wake does, `503
+/// agent_start_declined` with the runtime's message, so a client handles one shape; any other
+/// failure is logged and answers a bare 500. Every route that brings an agent's workload up
+/// answers through it (`agents::deployments::restart_deployment` too).
+pub(crate) fn bring_up_failed(
+    error: &nasiko_runtime::RuntimeError,
+    name: &str,
+    what: &str,
+) -> axum::response::Response {
+    if let nasiko_runtime::RuntimeError::Declined { message, .. } = error {
+        return crate::agent_proxy::wake_refusal(&crate::agent_wake::WakeRefusal {
+            message: message.clone(),
+            declined: true,
+        });
+    }
+    tracing::error!(%error, %name, "{what}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -888,10 +905,7 @@ async fn restart(
             ));
             Json(status).into_response()
         }
-        Err(e) => {
-            tracing::error!(%e, %name, "restart: redeploy failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        }
+        Err(e) => bring_up_failed(&e, &name, "restart: redeploy failed"),
     }
 }
 
@@ -945,8 +959,7 @@ async fn restart_in_place(
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
     }
     if let Err(e) = state.runtime.restart(id).await {
-        tracing::error!(%e, %name, "restart: rolling restart failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        return bring_up_failed(&e, name, "restart: rolling restart failed");
     }
     match state.runtime.status(id).await {
         Ok(status) => Json(status).into_response(),
@@ -1092,10 +1105,7 @@ async fn scale(
             record_lifecycle_status(&state, &name, status).await;
             StatusCode::OK.into_response()
         }
-        Err(e) => {
-            tracing::error!(%e, %name, "scale: runtime error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        }
+        Err(e) => bring_up_failed(&e, &name, "scale: runtime error"),
     }
 }
 
@@ -1311,4 +1321,40 @@ async fn resolve_full_env(
     );
 
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn body_of(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_start_the_runtime_declined_answers_as_a_refused_wake_with_its_message() {
+        let declined = nasiko_runtime::RuntimeError::Declined {
+            code: "plan_agent_limit_reached".into(),
+            message: "This agent is beyond your 2 free cloud agents.".into(),
+        };
+        let response = bring_up_failed(&declined, "travel-helper", "start: runtime error");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().get("retry-after").is_none());
+        let body = body_of(response).await;
+        assert_eq!(body["code"], "agent_start_declined");
+        assert_eq!(
+            body["error"],
+            "This agent is beyond your 2 free cloud agents."
+        );
+    }
+
+    #[test]
+    fn any_other_failure_stays_a_bare_500() {
+        let failed = nasiko_runtime::RuntimeError::Internal("kube said no".into());
+        let response = bring_up_failed(&failed, "travel-helper", "start: runtime error");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }
