@@ -915,38 +915,39 @@ pub(crate) fn toolkit_description(toolkit: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn toolkit_logo_url(toolkit: &str) -> Option<&'static str> {
-    // simple-icons on jsdelivr CDN — monochrome SVGs, always available.
-    Some(match toolkit {
-        "slack" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/slack.svg",
-        "gmail" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/gmail.svg",
-        "github" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/github.svg",
-        "notion" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/notion.svg",
-        "jira" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/jira.svg",
-        "linear" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/linear.svg",
-        "asana" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/asana.svg",
-        "trello" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/trello.svg",
-        "discord" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/discord.svg",
-        "dropbox" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/dropbox.svg",
-        "salesforce" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/salesforce.svg",
-        "hubspot" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/hubspot.svg",
-        "zendesk" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/zendesk.svg",
-        "intercom" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/intercom.svg",
-        "stripe" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/stripe.svg",
-        "airtable" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/airtable.svg",
-        "clickup" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/clickup.svg",
-        "monday" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/monday.svg",
-        "gitlab" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/gitlab.svg",
-        "pagerduty" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/pagerduty.svg",
-        "sentry" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/sentry.svg",
-        "confluence" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/confluence.svg",
-        "bitbucket" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/bitbucket.svg",
-        "googlecalendar" => {
-            "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/googlecalendar.svg"
+    nasiko_mcp_gateway::logos::for_name(toolkit)
+}
+
+/// Give a Composio toolkit registered before logos were stored inline its mark: it has none, or the
+/// simple-icons link an earlier release seeded (a CDN the UI's CSP refuses), or an inline mark that has
+/// since changed. A logo an admin set to anything else stays.
+pub async fn refresh_toolkit_logos(db: &sqlx::PgPool) {
+    let (names, logos): (Vec<&str>, Vec<&str>) = KNOWN_TOOLKITS
+        .iter()
+        .filter_map(|t| toolkit_logo_url(t).map(|logo| (*t, logo)))
+        .unzip();
+    let result = sqlx::query(
+        "UPDATE mcp_connectors c SET logo_url = v.logo \
+         FROM unnest($1::text[], $2::text[]) AS v(name, logo) \
+         WHERE c.provider_type = 'composio' AND c.name = v.name AND ( \
+               c.logo_url IS NULL \
+            OR c.logo_url LIKE 'https://cdn.jsdelivr.net/npm/simple-icons@%' \
+            OR (c.logo_url LIKE 'data:image/%' AND c.logo_url <> v.logo))",
+    )
+    .bind(&names)
+    .bind(&logos)
+    .execute(db)
+    .await;
+    match result {
+        Ok(done) if done.rows_affected() > 0 => {
+            info!(
+                toolkits = done.rows_affected(),
+                "refreshed Composio toolkit logos"
+            )
         }
-        "googledrive" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/googledrive.svg",
-        "googlesheets" => "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/googlesheets.svg",
-        _ => return None,
-    })
+        Ok(_) => {}
+        Err(e) => warn!(%e, "could not refresh Composio toolkit logos"),
+    }
 }
 
 /// The Composio toolkits an admin can switch on from Settings — the ones with a
