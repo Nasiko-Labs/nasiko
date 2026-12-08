@@ -4,8 +4,10 @@ import { ApiError } from '@nasiko/data-access/client'
 import {
   attachSink,
   captureEarlyErrors,
+  reactRootErrorHandlers,
   report,
   resetForTests,
+  setDiagnoseForTests,
   stopReporting,
   type CapturedError,
 } from './queue'
@@ -23,6 +25,46 @@ import {
 } from './scrub'
 
 afterEach(() => resetForTests())
+
+describe('a chunk a boundary caught', () => {
+  const chunkError = () =>
+    new TypeError(
+      'Failed to fetch dynamically imported module: https://x/assets/OrgHarnessesPage-old.js',
+    )
+
+  async function caught(error: unknown, verdict: 'changed' | 'same' | 'unreachable' | 'offline') {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    setDiagnoseForTests(() => Promise.resolve(verdict))
+    const seen: CapturedError[] = []
+    attachSink((c) => seen.push(c))
+    reactRootErrorHandlers.onCaughtError(error, { componentStack: '\n    at Lazy' })
+    await Promise.resolve()
+    await Promise.resolve()
+    return seen
+  }
+
+  it('is not reported when the server serves a newer build (a tab older than the deploy)', async () => {
+    expect(await caught(chunkError(), 'changed')).toEqual([])
+  })
+
+  it('is not reported when the tab is offline or the server is unreachable', async () => {
+    expect(await caught(chunkError(), 'offline')).toEqual([])
+    expect(await caught(chunkError(), 'unreachable')).toEqual([])
+  })
+
+  it('is reported when the server still serves this build: the chunk is missing from what we shipped', async () => {
+    const seen = await caught(chunkError(), 'same')
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ handled: true, componentStack: '\n    at Lazy' })
+  })
+
+  it('is recognised through a wrapping error, and other caught errors are reported at once', async () => {
+    const wrapped = new Error('React ErrorBoundary', { cause: chunkError() })
+    expect(await caught(wrapped, 'changed')).toEqual([])
+    const seen = await caught(new Error('boom'), 'changed')
+    expect(seen.map((c) => (c.error as Error).message)).toEqual(['boom'])
+  })
+})
 
 describe('the early-error queue', () => {
   it('holds failures until the SDK starts, then replays them in order and reports straight through', () => {

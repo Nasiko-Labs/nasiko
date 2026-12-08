@@ -6,6 +6,7 @@
  * ready. The web has no zone: the page-wide `error` and `unhandledrejection` events are the catch-all, and React's own
  * root hooks report what an error boundary caught.
  */
+import { checkVersion, isChunkLoadError, type VersionCheck } from '@nasiko/app-core/staleBuild'
 
 export interface CapturedError {
   error: unknown
@@ -64,11 +65,31 @@ export function stopReporting() {
   pending = []
 }
 
+/** Asks the server which build it serves; replaced in tests. */
+let diagnose: () => Promise<VersionCheck> = () => checkVersion()
+
+/**
+ * A boundary caught a code chunk that would not load. After a deploy that is expected, not a bug: a tab opened before
+ * it asks for a chunk the new build no longer has, and the stale-build recovery (`@nasiko/app-core/staleBuild`) moves
+ * the tab onto the new build. Report it only when the server still serves this tab's build, because then a chunk is
+ * really missing from what we shipped. Offline and unreachable are the network, not our code.
+ */
+function reportChunkError(captured: CapturedError) {
+  void diagnose().then(
+    (verdict) => {
+      if (verdict === 'same') report(captured)
+    },
+    () => undefined,
+  )
+}
+
 /** React 19 root options: what a component threw, logged as React would and then reported. */
 export const reactRootErrorHandlers = {
   onCaughtError(error: unknown, info: { componentStack?: string }) {
     console.error(error)
-    report({ error, componentStack: info.componentStack, handled: true })
+    const captured = { error, componentStack: info.componentStack, handled: true }
+    if (isChunkLoadError(error)) reportChunkError(captured)
+    else report(captured)
   },
   onUncaughtError(error: unknown, info: { componentStack?: string }) {
     console.error(error)
@@ -76,8 +97,14 @@ export const reactRootErrorHandlers = {
   },
 }
 
+/** Tests only: answer the build check with `check` instead of asking the server. */
+export function setDiagnoseForTests(check: () => Promise<VersionCheck>) {
+  diagnose = check
+}
+
 /** Tests only: back to the state before the first script. */
 export function resetForTests() {
+  diagnose = () => checkVersion()
   removeListeners?.()
   pending = []
   sink = null
