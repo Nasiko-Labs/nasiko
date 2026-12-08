@@ -41,7 +41,7 @@ pub(crate) struct AgentHop {
 
 /// Polls `GetTask` until the task leaves `submitted`/`working`. Returns the task for any other
 /// state (terminal, `input-required`, `auth-required`), or `None` on a JSON-RPC error or at the
-/// deadline.
+/// deadline. The wait never passes `deadline`: requests and sleeps are cut off at it.
 pub(crate) async fn await_task(
     client: &reqwest::Client,
     hop: &AgentHop,
@@ -58,11 +58,17 @@ async fn await_task_every(
     deadline: Instant,
     poll: Duration,
 ) -> Option<Value> {
+    // Every await is bounded by `deadline`, so a hung request or a long sleep cannot overrun it.
     while Instant::now() < deadline {
-        match get_task(client, hop, agent_task_id).await {
+        let reply = tokio::time::timeout_at(deadline, get_task(client, hop, agent_task_id))
+            .await
+            .ok()?;
+        match reply {
             Some(Reply::Error) => return None,
             Some(Reply::Task(task)) if !is_in_progress(&task) => return Some(task),
-            Some(Reply::Task(_)) | None => tokio::time::sleep(poll).await,
+            Some(Reply::Task(_)) | None => {
+                tokio::time::sleep_until(deadline.min(Instant::now() + poll)).await;
+            }
         }
     }
     None
@@ -249,6 +255,36 @@ mod tests {
         .await;
 
         assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn await_task_returns_at_the_deadline_when_the_agent_hangs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop = AgentHop {
+            url: format!("http://{}/", listener.local_addr().unwrap()),
+            headers: vec![],
+            traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01".into(),
+        };
+        // Accepts connections and never answers.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(conn) = listener.accept().await {
+                held.push(conn);
+            }
+        });
+        let started = Instant::now();
+
+        let got = await_task_every(
+            &reqwest::Client::new(),
+            &hop,
+            "agent-task-1",
+            started + Duration::from_millis(300),
+            TEST_POLL,
+        )
+        .await;
+
+        assert!(got.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     fn frame_data(frame: &bytes::Bytes) -> String {
