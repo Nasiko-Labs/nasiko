@@ -22,7 +22,6 @@
 pub mod agent_tokens;
 pub mod aggregator;
 pub mod authorizer;
-pub mod builtin_catalog;
 pub mod cache;
 pub mod catalog;
 pub mod config;
