@@ -285,7 +285,10 @@ describe('custom providers', () => {
     const sheet = await screen.findByRole('dialog', { name: copy.cpNew })
     expect(within(sheet).queryByLabelText(copy.cpApiVersion)).toBeNull()
     // A new provider's type is its tile; the type select is only shown, locked, on an edit.
-    await userEvent.click(within(sheet).getByRole('button', { name: copy.cpKinds['azure-openai'] }))
+    await userEvent.click(within(sheet).getByRole('combobox', { name: copy.cpPresets }))
+    await userEvent.click(
+      await screen.findByRole('option', { name: new RegExp(`^${copy.cpKinds['azure-openai']}`) }),
+    )
     await userEvent.type(within(sheet).getByLabelText(copy.cpName), 'Azure prod')
     await userEvent.type(
       within(sheet).getByLabelText(copy.cpBaseUrl),

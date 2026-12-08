@@ -296,7 +296,7 @@ export const copy = {
   cpPresets: 'Provider',
   cpPresetOther: 'Other',
   cpPresetsHint:
-    'Pick one to fill in its details, or choose Other to enter your own endpoint. “Prices checked” means a model is offered once its price is confirmed.',
+    'Picking one fills in its details; Other takes your own endpoint. “Prices checked” means a model is offered once its price is confirmed.',
   cpKeyHint: 'Stored encrypted and never shown again.',
   cpDefaultModelHint: 'Optional. With one set, Test also tries a chat call on it.',
   cpTileNotes: {

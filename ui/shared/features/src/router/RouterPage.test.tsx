@@ -622,7 +622,8 @@ describe('providers', () => {
     renderApp('/providers')
     await providersReady()
     await userEvent.click(screen.getByRole('button', { name: copy.addCustom }))
-    await userEvent.click(await screen.findByRole('button', { name: 'Fireworks' }))
+    await userEvent.click(await screen.findByRole('combobox', { name: copy.cpPresets }))
+    await userEvent.click(await screen.findByRole('option', { name: /^Fireworks/ }))
     expect(screen.getByLabelText(copy.cpBaseUrl)).toHaveValue(
       'https://api.fireworks.ai/inference/v1',
     )
@@ -633,7 +634,10 @@ describe('providers', () => {
     await userEvent.click(screen.getByRole('button', { name: copy.cpChangeFilled }))
     expect(screen.getByLabelText(copy.cpName)).toBeVisible()
     // Other is the blank form: it clears what the preset filled.
-    await userEvent.click(screen.getByRole('button', { name: copy.cpPresetOther }))
+    await userEvent.click(screen.getByRole('combobox', { name: copy.cpPresets }))
+    await userEvent.click(
+      await screen.findByRole('option', { name: new RegExp(`^${copy.cpPresetOther}`) }),
+    )
     expect(screen.getByLabelText(copy.cpBaseUrl)).toHaveValue('')
     expect(screen.getByLabelText(copy.cpName)).toHaveValue('')
   })

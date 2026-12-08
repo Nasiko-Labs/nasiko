@@ -7,11 +7,10 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { meQuery } from '@nasiko/data-access/auth'
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { z } from 'zod'
 import { Button } from '@nasiko/ui/primitives/button'
-import { cn } from '@nasiko/ui/lib/utils'
 import { Checkbox } from '@nasiko/ui/primitives/checkbox'
 import { Field, FieldDescription, FieldLabel } from '@nasiko/ui/primitives/field'
 import { Input } from '@nasiko/ui/primitives/input'
@@ -283,55 +282,54 @@ function Body({
         <LeaveGuard when={isDirty && !busy} />
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-sm">
           {src ? null : (
-            <div role="group" aria-label={copy.cpPresets} className="space-y-1.5">
-              <p className="text-sm font-medium">{copy.cpPresets}</p>
-              <div className="grid grid-cols-2 gap-1.5">
-                {PRESETS.map((p) => (
-                  <Tile
-                    key={p.name}
-                    name={p.name}
-                    mark={<AgentMark name={p.name} size={28} />}
-                    note={copy.cpTileNotes.priced}
-                    on={preset === p}
-                    onClick={() => {
-                      setValue('name', p.name, { shouldDirty: true })
-                      setValue('kind', 'openai', { shouldDirty: true })
-                      setValue('baseUrl', p.url, { shouldDirty: true })
-                      setDetails(false)
-                    }}
-                  />
-                ))}
-                {(['azure-openai', 'bedrock-converse', 'openai'] as const).map((k) => (
-                  <Tile
-                    key={k}
-                    name={k === 'openai' ? copy.cpPresetOther : copy.cpKinds[k]}
-                    mark={
-                      k === 'openai' ? (
-                        <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
-                          <Plug className="size-4" aria-hidden />
-                        </span>
-                      ) : (
-                        <AgentMark name={copy.cpKinds[k]} size={28} />
-                      )
-                    }
-                    note={copy.cpTileNotes[k]}
-                    on={!preset && kind === k}
-                    onClick={() => {
-                      // Leaving a preset drops what it filled in; a typed name and address are kept.
-                      if (preset) {
-                        setValue('name', '', { shouldDirty: true })
-                        setValue('baseUrl', '', { shouldDirty: true })
-                      }
-                      setValue('kind', k, { shouldDirty: true })
-                    }}
-                  />
-                ))}
-              </div>
+            <Field className="gap-1">
+              <FieldLabel htmlFor={`${ids}-p`}>{copy.cpPresets}</FieldLabel>
+              <Select
+                value={preset ? preset.name : kind}
+                onValueChange={(v) => {
+                  const picked = PRESETS.find((x) => x.name === v)
+                  if (picked) {
+                    setValue('name', picked.name, { shouldDirty: true })
+                    setValue('kind', 'openai', { shouldDirty: true })
+                    setValue('baseUrl', picked.url, { shouldDirty: true })
+                    setDetails(false)
+                    return
+                  }
+                  // Leaving a preset drops what it filled in; a typed name and address are kept.
+                  if (preset) {
+                    setValue('name', '', { shouldDirty: true })
+                    setValue('baseUrl', '', { shouldDirty: true })
+                  }
+                  setValue('kind', v as ProviderKind, { shouldDirty: true })
+                }}
+              >
+                <SelectTrigger id={`${ids}-p`} className="h-auto w-full py-1.5">
+                  <SelectValue>
+                    {(v: string) => <ProviderChoice name={choiceName(v)} own={v === 'openai'} />}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {PRESETS.map((x) => (
+                    <SelectItem key={x.name} value={x.name}>
+                      <ProviderChoice name={x.name} note={copy.cpTileNotes.priced} />
+                    </SelectItem>
+                  ))}
+                  {(['azure-openai', 'bedrock-converse', 'openai'] as const).map((k) => (
+                    <SelectItem key={k} value={k}>
+                      <ProviderChoice
+                        name={choiceName(k)}
+                        note={copy.cpTileNotes[k]}
+                        own={k === 'openai'}
+                      />
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <p className="text-xs text-muted-foreground">
                 {copy.cpPresetsHint}
                 {shared ? null : ` ${copy.cpPrivateNeedsSuperuser}`}
               </p>
-            </div>
+            </Field>
           )}
           {folded ? (
             <div className="rounded-lg border border-border p-3">
@@ -592,38 +590,25 @@ function Ready({
   )
 }
 
-/** One choice in the add sheet's provider grid. */
-function Tile({
-  name,
-  mark,
-  note,
-  on,
-  onClick,
-}: {
-  name: string
-  /** The square at the tile's left: the provider's monogram, or an icon. */
-  mark: ReactNode
-  note: string
-  on: boolean
-  onClick: () => void
-}) {
+/** The picker's name for a choice: a preset's own, a kind's, or "Other" for any OpenAI-compatible endpoint. */
+const choiceName = (v: string) =>
+  v === 'openai' ? copy.cpPresetOther : v in copy.cpKinds ? copy.cpKinds[v as ProviderKind] : v
+
+/** One provider in the add sheet's picker: its mark and name, and in the list what choosing it means. */
+function ProviderChoice({ name, note, own }: { name: string; note?: string; own?: boolean }) {
   return (
-    <Button
-      type="button"
-      variant="outline"
-      aria-pressed={on}
-      aria-label={name}
-      onClick={onClick}
-      className={cn(
-        'h-auto justify-start gap-2.5 px-3 py-2 text-left whitespace-normal pointer-coarse:min-h-11',
-        on && 'border-primary ring-1 ring-primary',
+    <span className="flex min-w-0 items-center gap-2.5 text-left">
+      {own ? (
+        <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
+          <Plug className="size-3.5" aria-hidden />
+        </span>
+      ) : (
+        <AgentMark name={name} size={24} />
       )}
-    >
-      {mark}
       <span className="min-w-0">
-        <span className="block text-sm font-medium">{name}</span>
-        <span className="block text-xs font-normal text-muted-foreground">{note}</span>
+        <span className="block truncate text-sm">{name}</span>
+        {note ? <span className="block text-xs text-muted-foreground">{note}</span> : null}
       </span>
-    </Button>
+    </span>
   )
 }

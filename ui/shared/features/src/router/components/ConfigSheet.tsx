@@ -820,26 +820,25 @@ function KeyField({
               field.onChange(k)
               if (k === 'add') onAddOpen()
             }}
-            className="grid gap-2 text-sm"
+            className="grid gap-2 text-sm sm:grid-cols-3"
           >
             {(['platform', 'saved', 'add'] as const).map((k) => (
               <div
                 key={k}
                 className={cn(
-                  'flex items-start gap-2.5 rounded-lg border border-border px-3 py-2.5',
+                  'rounded-lg border border-border px-3 py-2.5',
                   field.value === k && 'border-primary ring-1 ring-primary',
                   k === 'saved' && noSaved && 'opacity-60',
                 )}
               >
-                <RadioGroupItem
-                  id={`${ids}-key-${k}`}
-                  value={k}
-                  disabled={k === 'saved' && noSaved}
-                  aria-describedby={`${ids}-key-${k}-d`}
-                  className="mt-0.5"
-                />
-                <div className="min-w-0 flex-1">
-                  <Label htmlFor={`${ids}-key-${k}`}>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem
+                    id={`${ids}-key-${k}`}
+                    value={k}
+                    disabled={k === 'saved' && noSaved}
+                    aria-describedby={`${ids}-key-${k}-d`}
+                  />
+                  <Label htmlFor={`${ids}-key-${k}`} className="min-w-0 flex-1">
                     {k === 'saved'
                       ? copy.keyUseSaved
                       : k === 'add'
@@ -848,23 +847,23 @@ function KeyField({
                           ? copy.keyProvider(providerKey)
                           : copy.keyPlatform}
                   </Label>
-                  <p id={`${ids}-key-${k}-d`} className="text-xs text-muted-foreground">
-                    {k === 'saved'
-                      ? noSaved && !secretsFailed
-                        ? copy.noSavedKeys
-                        : copy.keySavedDesc
-                      : k === 'add'
-                        ? copy.keyAddDesc
-                        : providerKey
-                          ? copy.keyProviderDesc
-                          : copy.keyPlatformDesc}
-                  </p>
+                  <KeyIcon
+                    icon={
+                      k === 'saved' ? KeyRound : k === 'add' ? Plus : providerKey ? Plug : Building2
+                    }
+                  />
                 </div>
-                <KeyIcon
-                  icon={
-                    k === 'saved' ? KeyRound : k === 'add' ? Plus : providerKey ? Plug : Building2
-                  }
-                />
+                <p id={`${ids}-key-${k}-d`} className="mt-1 text-xs text-muted-foreground">
+                  {k === 'saved'
+                    ? noSaved && !secretsFailed
+                      ? copy.noSavedKeys
+                      : copy.keySavedDesc
+                    : k === 'add'
+                      ? copy.keyAddDesc
+                      : providerKey
+                        ? copy.keyProviderDesc
+                        : copy.keyPlatformDesc}
+                </p>
               </div>
             ))}
           </RadioGroup>
@@ -961,9 +960,9 @@ function KeyField({
   )
 }
 
-/** The mark at the right of a "Who pays?" choice. */
+/** The mark at the right of a "Who pays?" choice's name. */
 function KeyIcon({ icon: Icon }: { icon: typeof Plus }) {
-  return <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+  return <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
 }
 
 function Fallbacks({
