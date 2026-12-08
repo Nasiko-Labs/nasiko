@@ -79,11 +79,15 @@ export const configId = (n: number) => `5eed0007-0000-4000-8000-${pad(n)}`
 const customId = (n: number) => `5eed0008-0000-4000-8000-${pad(n)}`
 
 /** The seed's routing layout. Agents are the admin's own, in list order (created_at DESC is irrelevant here). */
+/** The label of the seed's one added provider (the catalog seed's `custom` models are its). */
+export const SEED_CUSTOM_LABEL = 'custom'
+
 export function buildRouterState(
   agents: readonly MockAgent[],
   now: number,
-  /** `registrar`: the superuser who registered the seed's custom provider (the seed admin when unset). */
-  opts: { empty?: boolean; legacy?: boolean; registrar?: string } = {},
+  /** `registrar`: the superuser who registered the seed's custom provider (the seed admin when unset).
+   *  `noCustom`: nobody has added a provider, so there is none, and no config or agent on one. */
+  opts: { empty?: boolean; legacy?: boolean; registrar?: string; noCustom?: boolean } = {},
 ): RouterState {
   const iso = new Date(now - 7 * 86_400_000).toISOString()
   const mk = (
@@ -142,12 +146,16 @@ export function buildRouterState(
           pinned_model: 'gpt-4o-mini',
           max_tokens: 1024,
         }),
-        mk(4, ADMIN_ID, {
-          name: 'local-models',
-          provider: 'custom',
-          model: 'custom-local',
-          fallback_models: ['anthropic/claude-sonnet-4'],
-        }),
+        ...(opts.noCustom
+          ? []
+          : [
+              mk(4, ADMIN_ID, {
+                name: 'local-models',
+                provider: SEED_CUSTOM_LABEL,
+                model: 'custom-local',
+                fallback_models: ['anthropic/claude-sonnet-4'],
+              }),
+            ]),
       ]
   if (!opts.empty && others[0])
     configs.push(
@@ -195,7 +203,7 @@ export function buildRouterState(
     set(a2a[0], { llm_config_id: configId(2) })
     set(a2a[1], { llm_config_id: configId(2), pinned_model: 'gpt-4o' })
     set(a2a[2], { llm_config_id: configId(3) })
-    set(a2a[3], { llm_config_id: configId(4) })
+    if (!opts.noCustom) set(a2a[3], { llm_config_id: configId(4) })
     set(harness, { llm_config_id: configId(1), inbound_format: 'anthropic' })
     if (opts.legacy) set(a2a[4], { llm_config_id: configId(7) })
   }
@@ -213,28 +221,35 @@ export function buildRouterState(
       [ADMIN_ID, [secret('ANTHROPIC_API_KEY'), secret('OPENAI_API_KEY')]],
       ...others.map((o) => [o, [secret('ANTHROPIC_API_KEY')]] as [string, SecretEntry[]]),
     ]),
-    custom: [
-      {
-        id: customId(1),
-        label: 'custom',
-        display_name: 'Custom',
-        base_url: 'http://localhost:11434/v1',
-        kind: 'openai',
-        api_version: null,
-        default_model: 'custom-local',
-        catalog_sync_enabled: true,
-        api_key_set: true,
-        last_sync_at: new Date(now - 3_600_000).toISOString(),
-        last_sync_status: 'ok',
-        last_sync_error: null,
-        created_at: iso,
-        // Another superuser's (shared), so the admin sees it as a superuser and not at all as a member.
-        created_by: opts.registrar ?? ADMIN_ID,
-        shared: true,
-        deleted: false,
-        models: ['custom-local'],
-      },
-    ],
+    custom: opts.noCustom
+      ? []
+      : [
+          {
+            id: customId(1),
+            label: SEED_CUSTOM_LABEL,
+            display_name: 'Custom',
+            base_url: 'http://localhost:11434/v1',
+            kind: 'openai',
+            api_version: null,
+            default_model: 'custom-local',
+            catalog_sync_enabled: true,
+            api_key_set: true,
+            last_sync_at: new Date(now - 3_600_000).toISOString(),
+            last_sync_status: 'ok',
+            last_sync_error: null,
+            last_pricing_sync_at: new Date(now - 3_600_000).toISOString(),
+            last_pricing_sync_status: 'ok',
+            last_pricing_sync_error: null,
+            last_pricing_success_at: new Date(now - 3_600_000).toISOString(),
+            last_pricing_success_models: 1,
+            created_at: iso,
+            // Another superuser's (shared), so the admin sees it as a superuser and not at all as a member.
+            created_by: opts.registrar ?? ADMIN_ID,
+            shared: true,
+            deleted: false,
+            models: ['custom-local'],
+          },
+        ],
     registry: [
       { provider: 'anthropic', tier: 1, model: 'claude-sonnet-4' },
       { provider: 'anthropic', tier: 2, model: 'claude-sonnet-4' },
@@ -658,18 +673,46 @@ export function createCustom(
     default_model: null,
     catalog_sync_enabled: body.catalog_sync_enabled,
     api_key_set: true,
-    last_sync_at: null,
-    last_sync_status: null,
+    // Registering reads the provider's model list and prices once, as the server does.
+    last_sync_at: new Date(now).toISOString(),
+    last_sync_status: 'ok',
     last_sync_error: null,
+    last_pricing_sync_at: new Date(now).toISOString(),
+    last_pricing_sync_status: 'ok',
+    last_pricing_sync_error: null,
+    last_pricing_success_at: new Date(now).toISOString(),
+    last_pricing_success_models: FIRST_LISTING.filter((m) => m.inPerM > 0).length,
     created_at: new Date(now).toISOString(),
     created_by: user,
     shared: superuser,
     deleted: false,
-    models: [],
+    models: FIRST_LISTING.map((m) => `${candidate}-${m.suffix}`),
   }
   s.custom.push(p)
-  return { id: p.id, label: p.label, discovered_models: 0, priced_models: 0 }
+  return {
+    id: p.id,
+    label: p.label,
+    discovered_models: p.models.length,
+    priced_models: p.last_pricing_success_models,
+  }
 }
+
+/**
+ * What a provider registered in the mock lists: two chat models with a price and one without, named after its
+ * label, so a config can be made on it and the unpriced case shows.
+ */
+const FIRST_LISTING = [
+  { suffix: 'large', inPerM: 2, outPerM: 6 },
+  { suffix: 'small', inPerM: 0.2, outPerM: 0.6 },
+  { suffix: 'preview', inPerM: 0, outPerM: 0 },
+] as const
+
+/** A registered provider's models for the catalog, priced as [`FIRST_LISTING`] says (any other name has no price). */
+export const customCatalogModels = (p: { label: string; models: readonly string[] }) =>
+  p.models.map((model) => {
+    const listed = FIRST_LISTING.find((m) => model === `${p.label}-${m.suffix}`)
+    return { model, inPerM: listed?.inPerM ?? 0, outPerM: listed?.outPerM ?? 0 }
+  })
 
 export function updateCustom(s: RouterState, id: string, body: UpdateCustomProviderBody) {
   const p = s.custom.find((x) => x.id === id && !x.deleted)

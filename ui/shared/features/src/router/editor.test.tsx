@@ -223,7 +223,9 @@ describe('custom providers', () => {
     await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
     // The add ends on what the provider offers and the way to use it.
     expect(await within(sheet).findByText(copy.cpReadyTitle('Team vLLM'))).toBeInTheDocument()
-    expect(within(sheet).getByText(copy.cpReadyNone)).toBeInTheDocument()
+    // Adding reads its model list: three listed, one of them with no confirmed price.
+    expect(await within(sheet).findByText(copy.cpReadyModels(3))).toBeInTheDocument()
+    expect(within(sheet).getByText(copy.cpReadyUnpriced(1))).toBeInTheDocument()
     await userEvent.click(within(sheet).getByRole('button', { name: copy.done }))
     await waitFor(() => expect(sheet).not.toBeInTheDocument())
     expect(

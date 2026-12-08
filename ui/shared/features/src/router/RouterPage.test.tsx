@@ -16,7 +16,16 @@ import { recordRequestBodies, recordRequests, server } from '@nasiko/testing/set
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, superuser: null, routerVariants: [] }))
+afterEach(() =>
+  configureMocks({
+    seed,
+    now,
+    loggedIn: true,
+    superuser: null,
+    routerVariants: [],
+    routerFirstRun: false,
+  }),
+)
 
 const ready = async () => {
   await screen.findByRole('heading', { level: 1, name: copy.title })
@@ -711,6 +720,32 @@ describe('providers', () => {
     expect(within(providers()).queryByRole('list', { name: copy.groups.shared })).toBeNull()
     await userEvent.click(within(providers()).getByRole('button', { name: copy.noProvidersAdd }))
     expect(await screen.findByRole('dialog', { name: copy.cpNew })).toBeInTheDocument()
+  })
+
+  it('the browser’s mock starts with no added provider, and one added there is then listed', async () => {
+    configureMocks({ routerFirstRun: true })
+    renderApp('/providers')
+    await providersReady()
+    expect(await within(providers()).findByText(copy.noProvidersTitle)).toBeInTheDocument()
+    await userEvent.click(within(providers()).getByRole('button', { name: copy.noProvidersAdd }))
+    const sheet = await screen.findByRole('dialog', { name: copy.cpNew })
+    await userEvent.type(within(sheet).getByLabelText(copy.cpName), 'Team vLLM')
+    await userEvent.type(within(sheet).getByLabelText(copy.cpBaseUrl), 'https://llm.example.com/v1')
+    await userEvent.type(within(sheet).getByLabelText(copy.cpKey), 'sk-test-0123456789abcdef')
+    await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
+    await userEvent.click(await within(sheet).findByRole('button', { name: copy.done }))
+    // It is the viewer's own now, and the first-run note is gone.
+    const mine = await within(providers()).findByRole('list', { name: copy.groups.yours })
+    expect(within(mine).getByText('Team vLLM')).toBeInTheDocument()
+    expect(within(providers()).queryByText(copy.noProvidersTitle)).toBeNull()
+  })
+
+  it('from that start, a variant about the seed’s added provider brings it back', async () => {
+    configureMocks({ routerFirstRun: true, routerVariants: ['router-custom'] })
+    renderApp('/providers')
+    await providersReady()
+    expect(await within(providers()).findByText('Custom')).toBeInTheDocument()
+    expect(within(providers()).queryByText(copy.noProvidersTitle)).toBeNull()
   })
 
   it('with an added provider to show, there is no such note', async () => {

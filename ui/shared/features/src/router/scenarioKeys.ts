@@ -8,6 +8,7 @@ export const ROUTER_VARIANT_KEYS = [
   'router-409',
   'router-custom-down',
   'router-no-custom',
+  'router-custom',
   'router-catalog-fail',
   'router-price-gate',
   'router-secrets-fail',

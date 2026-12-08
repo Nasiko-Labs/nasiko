@@ -84,6 +84,9 @@ export async function startMocks(cfg: EnvConfig): Promise<void> {
         }
       },
     })
+    // Model providers starts with none added, so the page opens on its first-run state and adding one shows it
+    // (`?mock=router-custom` is the seed's added provider instead).
+    configureMocks({ routerFirstRun: true })
     // The demo starts as a first-time user (the guide opens on /); a picked persona survives a reload.
     configureMocks({
       onboarding: readMockOnboarding(),
