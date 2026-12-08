@@ -25,7 +25,9 @@ pub fn channel(execution_id: Uuid) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LaneMessage {
-    Step { event: StepEvent },
+    Step {
+        event: StepEvent,
+    },
     /// The worker recorded the run's outcome (or gave the job up): read the row.
     Done,
 }

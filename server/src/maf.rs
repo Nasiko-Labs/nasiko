@@ -1803,7 +1803,11 @@ async fn delete_maf(
         None => return unauthorized(),
     };
     match delete_workflow(&state, &claims, user_id, id).await {
-        Ok(()) => ok_json(StatusCode::OK, serde_json::Value::Null, "Workflow deleted successfully"),
+        Ok(()) => ok_json(
+            StatusCode::OK,
+            serde_json::Value::Null,
+            "Workflow deleted successfully",
+        ),
         Err((status, message)) => err_json(status, &message),
     }
 }

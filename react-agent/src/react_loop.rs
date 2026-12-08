@@ -1668,7 +1668,9 @@ async fn run_stream_inner(
                         &results_for_context
                             .iter()
                             .zip(&tool_calls)
-                            .map(|(r, tc)| context.compress_tool_result(&[tc.function.name.as_str()], r))
+                            .map(|(r, tc)| {
+                                context.compress_tool_result(&[tc.function.name.as_str()], r)
+                            })
                             .collect::<Vec<_>>(),
                     ));
                 }
@@ -1950,7 +1952,9 @@ async fn run_stream_inner(
                         &results_for_context
                             .iter()
                             .zip(&tool_calls)
-                            .map(|(r, tc)| context.compress_tool_result(&[tc.function.name.as_str()], r))
+                            .map(|(r, tc)| {
+                                context.compress_tool_result(&[tc.function.name.as_str()], r)
+                            })
                             .collect::<Vec<_>>(),
                     ));
                 }

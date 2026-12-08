@@ -251,7 +251,7 @@ async fn run_one(
         tokio::select! {
             msg = messages.next() => {
                 let Some(msg) = msg else {
-                    // Redis dropped the subscription: the row still has the truth.
+                    // Redis dropped the lane channel: the row still has the truth.
                     return outcome(&deps.db, execution_id).await.unwrap_or_else(|| running(execution_id));
                 };
                 let Ok(payload) = msg.get_payload::<String>() else { continue };
@@ -307,7 +307,9 @@ async fn enqueue(
         .arg("1")
         .query_async(&mut conn)
         .await;
-    queued.map(|_| ()).map_err(|e| format!("failed to enqueue job: {e}"))
+    queued
+        .map(|_| ())
+        .map_err(|e| format!("failed to enqueue job: {e}"))
 }
 
 /// Removes a row whose job never got queued.
@@ -341,7 +343,9 @@ async fn outcome(db: &PgPool, execution_id: Uuid) -> Option<String> {
             .ok()
             .flatten();
     let Some((status, output, error)) = row else {
-        return Some(format!("run_dynamic_workflow: execution {execution_id} is gone."));
+        return Some(format!(
+            "run_dynamic_workflow: execution {execution_id} is gone."
+        ));
     };
     word(&status, output, error, execution_id)
 }
@@ -415,9 +419,20 @@ mod tests {
     #[test]
     fn row_states_are_worded() {
         let id = Uuid::nil();
-        assert_eq!(word("success", Some("ok".into()), None, id).as_deref(), Some("ok"));
-        assert!(word("failed", None, Some("boom".into()), id).unwrap().contains("boom"));
-        assert!(word("awaiting_human", None, None, id).unwrap().contains("paused"));
+        assert_eq!(
+            word("success", Some("ok".into()), None, id).as_deref(),
+            Some("ok")
+        );
+        assert!(
+            word("failed", None, Some("boom".into()), id)
+                .unwrap()
+                .contains("boom")
+        );
+        assert!(
+            word("awaiting_human", None, None, id)
+                .unwrap()
+                .contains("paused")
+        );
         assert!(word("stopped", None, None, id).unwrap().contains("stopped"));
         assert_eq!(word("running", None, None, id), None);
         assert_eq!(word("pending", None, None, id), None);
