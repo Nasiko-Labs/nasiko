@@ -334,7 +334,13 @@ pub(super) fn failing_steps(
         let t = visible[i].trim();
         if let Some(cmd) = exit_marker(t) {
             ends.push((i, (!cmd.is_empty()).then_some(cmd)));
-        } else if let Some(first) = t.strip_prefix("The command \"") {
+        } else if let Some(first) = t.strip_prefix("The command \"").filter(|r| {
+            // A one-line marker that isn't a failure (`… exited with 0.`, `… failed.
+            // Retrying, 2 of 3.`) is not the first line of a wrapped command.
+            r.rsplit_once('"').is_none_or(|(_, after)| {
+                exit_code(after).is_none() && !after.trim_start().starts_with("failed")
+            })
+        }) {
             // A wrapped command: find where its quote closes, a few lines on.
             let close =
                 (i + 1..visible.len().min(i + 50)).find(|&j| visible[j].trim().starts_with("\" "));
@@ -467,6 +473,21 @@ mod tests {
     fn a_wrapped_travis_command_ends_where_its_quote_closes() {
         let log = "$ case \"$B\" in\nboom\nThe command \"case \"$B\" in\n  x) make;;\nesac\n\" exited with 1.\nDone. Your build exited with 1.";
         assert_eq!(steps(log, 100), vec![0..=5]);
+    }
+
+    #[test]
+    fn a_one_line_exit_marker_does_not_open_a_wrapped_command() {
+        // A passing step's exit line must not be read as a wrapped command whose quote closes
+        // at the next `" exited` line: that skips b's exit line and names the wrong command.
+        let log = "$ b\nb out\nThe command \"a\" exited with 0.\nThe command \"b\" exited with 1.\n\
+                   $ case $X in\nboom\nThe command \"case $X in\n  x) make;;\n\" exited with 1.";
+        assert_eq!(steps(log, 100), vec![0..=3, 4..=8]);
+        // Nor is a retried command's.
+        let retry = log.replace(
+            "The command \"a\" exited with 0.",
+            "The command \"a\" failed. Retrying, 2 of 3.",
+        );
+        assert_eq!(steps(&retry, 100), vec![0..=3, 4..=8]);
     }
 
     #[test]
