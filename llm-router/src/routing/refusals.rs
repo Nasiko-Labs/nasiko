@@ -44,7 +44,9 @@ impl RefusedPicks {
     }
 
     /// Remember `pick` when it is among `failed` with a status that refuses the request
-    /// itself. A 408, 429 or 5xx says nothing about the model, so it is not remembered.
+    /// itself. A 408, 429 or 5xx says nothing about the model, and neither does a request
+    /// too large for it (one long conversation must not take the model away from every
+    /// caller), so those are not remembered.
     pub fn note(&self, provider: &str, pick: Option<&str>, failed: &[FailedAttempt]) {
         let Some(pick) = pick else {
             return;
@@ -52,6 +54,7 @@ impl RefusedPicks {
         let refused = failed.iter().any(|attempt| {
             attempt.provider == provider
                 && attempt.model == pick
+                && !attempt.failure.request_too_large
                 && attempt
                     .failure
                     .http_status
@@ -106,6 +109,31 @@ mod tests {
             picks.note("together-demo", Some("qwen"), &[failed("qwen", status)]);
         }
         assert!(!picks.contains("together-demo", "qwen"));
+    }
+
+    #[test]
+    fn a_request_too_large_for_the_model_is_not_a_refusal() {
+        let picks = RefusedPicks::default();
+        for (status, message) in [
+            (400, "This model's maximum context length is 8192 tokens"),
+            (400, r#"{"error":{"code":"context_length_exceeded"}}"#),
+            (400, "prompt is too long: 210000 tokens > 200000 maximum"),
+            (413, "payload too large"),
+        ] {
+            let attempt = FailedAttempt {
+                failure: CallFailure::from_status(status, message),
+                ..failed("qwen", None)
+            };
+            picks.note("together-demo", Some("qwen"), &[attempt]);
+        }
+        assert!(!picks.contains("together-demo", "qwen"));
+
+        let unsupported = FailedAttempt {
+            failure: CallFailure::from_status(400, "tools are not supported for this model"),
+            ..failed("qwen", None)
+        };
+        picks.note("together-demo", Some("qwen"), &[unsupported]);
+        assert!(picks.contains("together-demo", "qwen"));
     }
 
     #[test]

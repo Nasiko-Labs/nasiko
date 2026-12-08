@@ -201,6 +201,7 @@ fn price_quality(source: &str) -> Result<PriceQuality> {
     Ok(match source {
         "Exact" => PriceQuality::Exact,
         "Family" => PriceQuality::Family,
+        "ModelOnly" => PriceQuality::ModelOnly,
         "Static" => PriceQuality::Static,
         "Ratio" => PriceQuality::Ratio,
         "Default" => PriceQuality::Default,
@@ -245,6 +246,10 @@ mod tests {
             (3, 7, 2)
         );
         assert_eq!(u.worst_price, PriceQuality::Exact);
+        assert_eq!(
+            price_quality("ModelOnly").expect("known"),
+            PriceQuality::ModelOnly
+        );
         assert!(price_quality("Nope").is_err());
     }
 

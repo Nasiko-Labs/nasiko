@@ -36,6 +36,8 @@ impl TokenUsage {
 pub enum PriceQuality {
     Exact,
     Family,
+    /// Matched by model name in a synced book, but not under the caller's provider.
+    ModelOnly,
     Static,
     Ratio,
     /// No rate found at all: the cost is a guess and must not be reported.
@@ -103,6 +105,7 @@ mod tests {
     fn default_price_is_rejected() {
         assert!(check_priced(&usage(PriceQuality::Default)).is_err());
         assert!(check_priced(&usage(PriceQuality::Family)).is_ok());
+        assert!(check_priced(&usage(PriceQuality::ModelOnly)).is_ok());
     }
 
     #[test]

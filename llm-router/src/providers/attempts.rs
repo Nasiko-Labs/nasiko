@@ -15,7 +15,9 @@ use crate::usage::{CallFailure, FailedAttempt};
 /// at this edge and never sent ([`ProviderError::Rejected`]).
 pub fn failure_of(error: &ProviderError) -> Option<CallFailure> {
     match error {
-        ProviderError::Status { status, .. } => Some(CallFailure::new("status", Some(*status))),
+        ProviderError::Status {
+            status, message, ..
+        } => Some(CallFailure::from_status(*status, message)),
         ProviderError::Transport(_) => Some(CallFailure::new("transport", None)),
         ProviderError::Parse(_) => Some(CallFailure::new("parse", None)),
         ProviderError::TimedOut(_) => Some(CallFailure::new("timeout", None)),
