@@ -87,7 +87,17 @@ pub fn parse_seed_connectors(raw: &str) -> Vec<SeedConnectorSpec> {
 /// Register and publicly share every connector in `SEED_CONNECTORS`.
 /// Designed to run as a background task — does not block server startup.
 pub async fn seed_connectors_if_configured(state: &AppState) {
-    let specs = parse_seed_connectors(&state.config.seed_connectors);
+    let mut specs = parse_seed_connectors(&state.config.seed_connectors);
+    if state.config.builtin_mcp_catalog {
+        specs.retain(|spec| {
+            let in_catalog = nasiko_mcp_gateway::builtin_catalog::for_url(&spec.url)
+                .is_some_and(|b| b.slug == spec.name);
+            if in_catalog {
+                info!(connector = %spec.name, "SEED_CONNECTORS entry is a built-in, the catalog seeds it");
+            }
+            !in_catalog
+        });
+    }
     if specs.is_empty() {
         info!("SEED_CONNECTORS not set, skipping connector seeding");
         return;
@@ -105,7 +115,7 @@ pub async fn seed_connectors_if_configured(state: &AppState) {
     }
 }
 
-async fn first_superuser(state: &AppState) -> Option<Uuid> {
+pub(crate) async fn first_superuser(state: &AppState) -> Option<Uuid> {
     sqlx::query_scalar(
         "SELECT id FROM users WHERE is_superuser = true AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
     )
@@ -157,7 +167,7 @@ async fn seed_one(state: &AppState, owner_id: Uuid, spec: SeedConnectorSpec) {
 /// it here — in the boot task, not a request — means it cannot be cut short
 /// by a client disconnecting. Runs every boot, so a sync that failed before
 /// is retried. An OAuth connector with no credential yet syncs nothing.
-async fn sync_tools(state: &AppState, owner_id: Uuid, connector_id: Uuid, name: &str) {
+pub(crate) async fn sync_tools(state: &AppState, owner_id: Uuid, connector_id: Uuid, name: &str) {
     match permissions::sync_connector_tools_by_id(&state.mcp, owner_id, connector_id).await {
         Ok(()) => info!(connector = %name, "seed connector tools synced"),
         Err(e) => {
