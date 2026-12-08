@@ -478,6 +478,18 @@ fn prior_messages(turns: &[PriorTurn]) -> Vec<Message> {
         .collect()
 }
 
+/// The earlier turns' length in characters, assistant turns included. When the history was folded
+/// into the request, the undelegated output cap and the input-token estimate counted it through
+/// the request's length; now each adds it explicitly, so neither shrinks on a follow-up turn.
+fn prior_chars(turns: &[PriorTurn]) -> usize {
+    turns
+        .iter()
+        .map(|turn| match turn {
+            PriorTurn::User(text) | PriorTurn::Assistant(text) => text.chars().count(),
+        })
+        .sum()
+}
+
 /// Trace of a single ReAct turn for observability.
 #[derive(Debug, Clone)]
 pub struct TurnTrace {
@@ -594,6 +606,7 @@ impl Orchestrator {
         let (toolset, tool_defs) = self.build_tools(&agents).await;
         let preamble = build_preamble(&self.config, &agents);
         let prior = prior_messages(&self.prior_turns);
+        let prior_chars = prior_chars(&self.prior_turns);
 
         let mut turns = Vec::new();
         let mut context_compacted = false;
@@ -630,14 +643,12 @@ impl Orchestrator {
 
             // Nothing the policy will accept from an undelegated turn is long,
             // and anything long is about to be discarded — so stop paying to
-            // generate it. Sized against the query, because this is also the
-            // turn that relays it into a tool call.
+            // generate it. Sized against the query and the earlier turns, because
+            // this is also the turn that relays them into a tool call.
             if !delegated
-                && let Some(cap) = self
-                    .config
-                    .policy
-                    .as_ref()
-                    .and_then(|p| p.undelegated_max_tokens(user_query.chars().count()))
+                && let Some(cap) = self.config.policy.as_ref().and_then(|p| {
+                    p.undelegated_max_tokens(user_query.chars().count() + prior_chars)
+                })
             {
                 req = req.max_tokens(cap);
             }
@@ -908,6 +919,7 @@ impl Orchestrator {
         let mut context = self.context.clone();
         let guard = self.guard.clone();
         let prior = prior_messages(&self.prior_turns);
+        let prior_chars = prior_chars(&self.prior_turns);
 
         use tracing::Instrument;
         tokio::spawn(
@@ -918,6 +930,7 @@ impl Orchestrator {
                     &agents_ctx,
                     &mut context,
                     &prior,
+                    prior_chars,
                     &query,
                     &tx,
                     guard.as_deref(),
@@ -974,6 +987,7 @@ async fn run_stream_inner(
     agents_ctx: &AgentCallContext,
     context: &mut ContextManager,
     prior: &[Message],
+    prior_chars: usize,
     user_query: &str,
     tx: &mpsc::Sender<OrchestratorEvent>,
     guard: Option<&dyn CallGuard>,
@@ -1095,13 +1109,12 @@ async fn run_stream_inner(
 
             // Nothing the policy will accept from an undelegated turn is long,
             // and anything long is about to be discarded — so stop paying to
-            // generate it. Sized against the query, because this is also the
-            // turn that relays it into a tool call.
+            // generate it. Sized against the query and the earlier turns, because
+            // this is also the turn that relays them into a tool call.
             if !delegated
-                && let Some(cap) = config
-                    .policy
-                    .as_ref()
-                    .and_then(|p| p.undelegated_max_tokens(user_query.chars().count()))
+                && let Some(cap) = config.policy.as_ref().and_then(|p| {
+                    p.undelegated_max_tokens(user_query.chars().count() + prior_chars)
+                })
             {
                 req = req.max_tokens(cap);
             }
@@ -1144,7 +1157,7 @@ async fn run_stream_inner(
                     })
                     .sum();
                 let usage = call_identity.estimated(
-                    estimate_tokens_from_chars(preamble.len() + user_prompt.len()),
+                    estimate_tokens_from_chars(preamble.len() + prior_chars + user_prompt.len()),
                     estimate_tokens_from_chars(output_chars),
                 );
                 let _ = tx.send(OrchestratorEvent::Usage { usage }).await;
@@ -1359,13 +1372,12 @@ async fn run_stream_inner(
 
             // Nothing the policy will accept from an undelegated turn is long,
             // and anything long is about to be discarded — so stop paying to
-            // generate it. Sized against the query, because this is also the
-            // turn that relays it into a tool call.
+            // generate it. Sized against the query and the earlier turns, because
+            // this is also the turn that relays them into a tool call.
             if !delegated
-                && let Some(cap) = config
-                    .policy
-                    .as_ref()
-                    .and_then(|p| p.undelegated_max_tokens(user_query.chars().count()))
+                && let Some(cap) = config.policy.as_ref().and_then(|p| {
+                    p.undelegated_max_tokens(user_query.chars().count() + prior_chars)
+                })
             {
                 req = req.max_tokens(cap);
             }
@@ -1420,7 +1432,7 @@ async fn run_stream_inner(
                         .iter()
                         .map(|tc| tc.function.arguments.to_string().len())
                         .sum::<usize>();
-                let input_chars = preamble.len() + user_prompt.len();
+                let input_chars = preamble.len() + prior_chars + user_prompt.len();
                 let _ = tx
                     .send(OrchestratorEvent::Usage {
                         usage: call_identity.estimated(

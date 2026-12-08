@@ -201,3 +201,116 @@ async fn the_step_after_an_agent_call_sends_them_too() {
     let step = assert_prior_then_current(&seen[1]);
     assert!(step.contains("Current request: And in Berlin?"), "{step}");
 }
+
+/// Caps an undelegated turn at exactly the length it is given, so the request shows what the loop
+/// passed in.
+#[derive(Debug)]
+struct Capped {
+    buffer: bool,
+}
+impl DelegationPolicy for Capped {
+    fn buffer_every_turn(&self) -> bool {
+        self.buffer
+    }
+    fn undelegated_max_tokens(&self, user_query_chars: usize) -> Option<u64> {
+        Some(user_query_chars as u64)
+    }
+}
+
+const PRIOR_CHARS: usize = 28 + 12; // "What's the weather in Paris?" + "Sunny, 20°C."
+
+fn streamed_answer() -> String {
+    format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"c","model":"model-test","choices":[{"index":0,"delta":{"content":"Cloudy."},"finish_reason":"stop"}]})
+    )
+}
+
+/// Runs one turn of "And in Berlin?" against a mock that reports no usage, and returns the request
+/// body it sent and the usage the loop reported.
+async fn one_turn(
+    mode: &str,
+    policy: Option<Arc<dyn DelegationPolicy>>,
+    history: Vec<PriorTurn>,
+) -> (Value, Vec<nasiko_react_agent::CallUsage>) {
+    let mut llm = mockito::Server::new_async().await;
+    let streaming = mode == "streamed";
+    let (seen, respond) = recording(vec![if streaming {
+        streamed_answer()
+    } else {
+        answer()
+    }]);
+    let mock = llm
+        .mock("POST", "/chat/completions")
+        .with_header(
+            "content-type",
+            if streaming {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .with_body_from_request(respond)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let mut orchestrator =
+        orchestrator(&llm.url(), "http://unused.invalid", policy).with_prior_turns(history);
+    orchestrator.init().await.unwrap();
+    let mut usages = Vec::new();
+    if mode == "run" {
+        orchestrator.run("And in Berlin?").await.unwrap();
+    } else {
+        let mut events = orchestrator.run_stream("And in Berlin?", vec![]);
+        while let Some(event) = events.recv().await {
+            match event {
+                OrchestratorEvent::Usage { usage } => usages.push(usage),
+                OrchestratorEvent::Error { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+    mock.assert_async().await;
+    let body = seen.lock().unwrap()[0].clone();
+    (body, usages)
+}
+
+/// The undelegated cap is sized against the earlier turns as well as the current request, since
+/// that turn may relay either into an agent call ("translate your answer above").
+#[tokio::test]
+async fn the_undelegated_cap_counts_the_prior_turns() {
+    for mode in ["streamed", "buffered", "run"] {
+        let policy = Arc::new(Capped {
+            buffer: mode != "streamed",
+        }) as Arc<dyn DelegationPolicy>;
+        let (body, _) = one_turn(mode, Some(policy), prior()).await;
+        let cap = body
+            .get("max_completion_tokens")
+            .or_else(|| body.get("max_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("{mode}: no cap in {body}"));
+        assert_eq!(
+            cap as usize,
+            "And in Berlin?".chars().count() + PRIOR_CHARS,
+            "{mode}"
+        );
+    }
+}
+
+/// With no usage from the provider, the input estimate includes the earlier turns.
+#[tokio::test]
+async fn the_estimated_input_counts_the_prior_turns() {
+    for mode in ["streamed", "buffered"] {
+        let policy = (mode == "buffered").then(|| Arc::new(Buffered) as Arc<dyn DelegationPolicy>);
+        let (_, with) = one_turn(mode, policy.clone(), prior()).await;
+        let (_, without) = one_turn(mode, policy, vec![]).await;
+        assert_eq!((with.len(), without.len()), (1, 1), "{mode}");
+        assert!(with[0].estimated && without[0].estimated, "{mode}");
+        assert_eq!(
+            with[0].input_tokens - without[0].input_tokens,
+            (PRIOR_CHARS / 4) as u64,
+            "{mode}"
+        );
+    }
+}
