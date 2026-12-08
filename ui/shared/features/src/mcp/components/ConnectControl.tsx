@@ -1,6 +1,6 @@
 /**
  * Connect / Disconnect for one server or toolkit (plans/feat-mcp.md §3), on catalog cards and the server page header.
- * Connected reads "Connected" and turns into "Disconnect" on hover or focus (legacy card); disconnecting confirms.
+ * Connected is a green "Connected" that turns into a red "Disconnect" on hover or focus; disconnecting confirms.
  * Connect goes by the auth flow: none at once, api_key through the key dialog, oauth through the page's popup.
  */
 import { Check, Plus, X } from 'lucide-react'
@@ -74,16 +74,19 @@ export function ConnectControl({
         <Button
           size={size}
           variant="outline"
-          className={cn('group min-w-28 pointer-coarse:min-h-11', className)}
+          className={cn(
+            'group/have min-w-28 border-success/35 bg-success/10 text-success hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive focus-visible:border-destructive/40 focus-visible:bg-destructive/10 focus-visible:text-destructive dark:border-success/35 dark:bg-success/10 dark:hover:border-destructive/40 dark:hover:bg-destructive/10 pointer-coarse:min-h-11',
+            className,
+          )}
           aria-label={copy.disconnectNamed(target.label)}
           disabled={disconnect.isPending}
           onClick={() => setConfirm(true)}
         >
-          <span className="inline-flex items-center gap-1 group-hover:hidden group-focus-visible:hidden">
-            <Check className="size-3.5 text-success" aria-hidden /> {copy.connected}
+          <span className="inline-flex items-center gap-1 group-hover/have:hidden group-focus-visible/have:hidden">
+            <Check aria-hidden /> {copy.connected}
           </span>
-          <span className="hidden items-center gap-1 text-destructive group-hover:inline-flex group-focus-visible:inline-flex">
-            <X className="size-3.5" aria-hidden /> {copy.disconnect}
+          <span className="hidden items-center gap-1 group-hover/have:inline-flex group-focus-visible/have:inline-flex">
+            <X aria-hidden /> {copy.disconnect}
           </span>
         </Button>
         <ConfirmDialog
