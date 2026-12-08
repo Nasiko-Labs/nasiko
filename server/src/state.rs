@@ -121,6 +121,9 @@ pub struct AppState {
     /// cell (`SwappableAgentDeletionHook::install`, not a plain reassignment) for the same reason
     /// `prompt_context` does — see that field's doc comment and `agent_lifecycle` module docs.
     pub agent_deletion_hook: Arc<SwappableAgentDeletionHook>,
+    /// Where platform signals (a failed build, say) are recorded. Keeps nothing until a
+    /// distribution installs a sink in the cell.
+    pub signals: Arc<nasiko_types::signal::SwappableSignalSink>,
     /// Decides the replica bounds of every agent deploy and whether an autoscaler owns the
     /// count. A constructor argument (`from_config_with_scaling`), not a swappable cell: the
     /// build worker and HITL dispatcher copy `AppState` while it is built. OSS wires
@@ -619,6 +622,7 @@ impl AppState {
             maf_policy,
             prompt_context,
             agent_deletion_hook,
+            signals: Arc::default(),
             agent_scaling,
             turn_artifacts,
             attachment_store,
@@ -879,6 +883,7 @@ impl AppState {
         // or delay, the agent and toolkit seeding above.
         let state = self.clone();
         tokio::spawn(async move {
+            crate::seed::refresh_toolkit_logos(&state.db).await;
             crate::seed_connectors::seed_connectors_if_configured(&state).await;
         });
 

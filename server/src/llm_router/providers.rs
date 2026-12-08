@@ -69,8 +69,6 @@ struct PricingRow {
     /// null for a price-only row.
     unit_price: Option<Decimal>,
     price_unit: Option<String>,
-    /// What the provider's own listing says about tool calling; `None` when it said nothing.
-    supports_tools: Option<bool>,
 }
 
 /// One model within a provider group. Field names mirror the `model_pricing` columns;
@@ -99,10 +97,6 @@ pub(crate) struct ModelEntry {
     /// What `unit_price` is per: `audio_minute` (speech-to-text) or `1m_characters`
     /// (text-to-speech).
     price_unit: Option<String>,
-    /// Whether the model can call tools, as the provider's own listing states it. Absent
-    /// when the listing says nothing (most providers), which is not a "no".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    supports_tools: Option<bool>,
 }
 
 /// A registered custom provider, as the catalog groups it.
@@ -160,7 +154,7 @@ pub(crate) async fn list_providers(
                COALESCE(pm.provider, mp.provider) AS provider,
                COALESCE(pm.model, mp.model)       AS model,
                pm.provider IS NOT NULL            AS served,
-               pm.unit_price, pm.price_unit, pm.supports_tools,
+               pm.unit_price, pm.price_unit,
                mp.input_price_per_1m, mp.output_price_per_1m,
                mp.cache_creation_price_per_1m, mp.cache_read_price_per_1m,
                mp.currency, mp.notes, mp.effective_from, mp.effective_until
@@ -343,7 +337,6 @@ fn group_by_provider(
             is_voice: is_voice_model(&row.model),
             unit_price: row.unit_price.and_then(|d| d.to_f64()),
             price_unit: row.price_unit,
-            supports_tools: row.supports_tools,
             model: row.model,
             // A price row provides both input and output; treat either present as priced.
             pricing_available: input.is_some() || output.is_some(),
@@ -400,7 +393,6 @@ mod tests {
             effective_until: None,
             unit_price: None,
             price_unit: None,
-            supports_tools: None,
         }
     }
 
@@ -680,24 +672,6 @@ mod tests {
 
     /// A speech model's per-unit price the provider's list stated reaches the catalog row, as a
     /// unit price and not a token price: the model stays "cost not tracked".
-    #[test]
-    fn a_model_carries_what_its_listing_says_about_tools() {
-        let (labels, meta) = custom(&["novita"]);
-        let rows = vec![
-            PricingRow {
-                supports_tools: Some(false),
-                ..priced("novita", "no-tools", true)
-            },
-            priced("novita", "unknown", true),
-        ];
-        let groups = group_by_provider(rows, &labels, &meta);
-        assert_eq!(
-            entry_of(&groups, "novita", "no-tools").supports_tools,
-            Some(false)
-        );
-        assert_eq!(entry_of(&groups, "novita", "unknown").supports_tools, None);
-    }
-
     #[test]
     fn a_voice_models_unit_price_is_shown_but_is_not_a_token_price() {
         let (labels, meta) = custom(&["together"]);
