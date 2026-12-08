@@ -8,7 +8,7 @@ import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
 import { configPin, isRoutable, keySource, routingSentence } from '../routing'
 import type { AgentUsage, RoutingConfig } from '../types'
-import { SentenceText } from './bits'
+import { ProviderGlyph, SentenceText } from './bits'
 
 export interface SpendState {
   byAgent: Map<string, AgentUsage>
@@ -63,7 +63,14 @@ export function ModelCell({
   pinned: string | null
 }) {
   const sentence = routingSentence(config, pinned)
-  if (sentence.kind === 'tiered') return <SentenceText sentence={sentence} />
+  const glyph = config ? <ProviderGlyph provider={config.provider} /> : null
+  if (sentence.kind === 'tiered')
+    return (
+      <span className="flex min-w-0 items-center gap-2">
+        {glyph}
+        <SentenceText sentence={sentence} />
+      </span>
+    )
   const [model, tag] =
     sentence.kind === 'override'
       ? [pinned, copy.rowOverride]
@@ -73,11 +80,14 @@ export function ModelCell({
           ? [config?.model ?? '—', null]
           : [copy.rowAsks, null]
   return (
-    <span className="flex min-w-0 items-baseline gap-2" title={sentence.full}>
-      <span className={cn('truncate', sentence.kind === 'none' && 'text-muted-foreground')}>
-        {model}
+    <span className="flex min-w-0 items-center gap-2" title={sentence.full}>
+      {glyph}
+      <span className="flex min-w-0 items-baseline gap-2">
+        <span className={cn('truncate', sentence.kind === 'none' && 'text-muted-foreground')}>
+          {model}
+        </span>
+        {tag ? <span className="shrink-0 text-xs text-muted-foreground">{tag}</span> : null}
       </span>
-      {tag ? <span className="shrink-0 text-xs text-muted-foreground">{tag}</span> : null}
     </span>
   )
 }

@@ -2,13 +2,15 @@
  * Small shared pieces of the router page: the KeySource chip, source badges, the routing sentence and the
  * page's polite announcer (plan §4.7). Labels are never colour-only.
  */
-import { AlertTriangle, Building2, KeyRound } from 'lucide-react'
+import { AlertTriangle, Building2, KeyRound, Plug } from 'lucide-react'
 import type { ComponentProps, ReactNode } from 'react'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/tooltip'
 import { cn } from '@nasiko/ui/lib/utils'
 import { Announcer as SharedAnnouncer } from '@nasiko/ui/composites/announcer'
+import { ProviderIcon } from '@nasiko/ui/composites/provider-icon'
+import { AgentMark } from '@nasiko/features/agents/components/bits'
 import { copy } from '../copy'
 import { sourceLabel } from '../format'
 import type { KeySource, Sentence } from '../routing'
@@ -117,4 +119,29 @@ export function LinkButton({ className, ...props }: ComponentProps<typeof Button
 /** Wraps the page: the shared one polite live region, with the id the router's tests read. */
 export function Announcer({ children }: { children: ReactNode }) {
   return <SharedAnnouncer testId="router-announcer">{children}</SharedAnnouncer>
+}
+
+/**
+ * A provider's mark in a 24 px tile, for a list of providers: its brand mark where there is one, else its monogram,
+ * so a provider someone added lines up with the built-in ones.
+ */
+export function ProviderMark({ provider, name }: { provider: string; name: string }) {
+  return (
+    <ProviderIcon
+      provider={provider}
+      className="size-6 shrink-0 rounded-md bg-muted p-1.5 text-foreground"
+      fallback={<AgentMark name={name} size={24} />}
+    />
+  )
+}
+
+/** A provider's mark beside a model or a sentence: small, in the text's muted ink; a plug for one with no mark. */
+export function ProviderGlyph({ provider }: { provider: string }) {
+  return (
+    <ProviderIcon
+      provider={provider}
+      className="size-3.5 shrink-0 text-muted-foreground"
+      fallback={<Plug className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />}
+    />
+  )
 }

@@ -35,7 +35,7 @@ import { useStarterPackOffered } from './api'
 import { copy } from './copy'
 import { guideProviders, providerName } from './logic'
 import { SectionHeading } from './parts'
-import { ProviderIcon } from './ProviderIcon'
+import { ProviderIcon } from '@nasiko/ui/composites/provider-icon'
 
 export function ModelStep({
   connected,

@@ -30,7 +30,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@nasiko/ui/primitives/sheet'
-import { AgentMark } from '@nasiko/features/agents/components/bits'
 import { safeHttpUrl } from '@nasiko/features/agents/normalize'
 import { CircleCheck, KeyRound, Link2, Plug, PlugZap } from 'lucide-react'
 import { useAnnounce } from '../announce'
@@ -46,7 +45,7 @@ import type {
   TestCustomProviderResult,
 } from '../types'
 import { LeaveGuard } from '@nasiko/app-core/leave-guard'
-import { LinkButton, Warn } from './bits'
+import { LinkButton, ProviderMark, Warn } from './bits'
 
 export type CustomMode = { kind: 'create' } | { kind: 'edit'; provider: CustomProvider }
 
@@ -305,18 +304,25 @@ function Body({
               >
                 <SelectTrigger id={`${ids}-p`} className="h-auto w-full py-1.5">
                   <SelectValue>
-                    {(v: string) => <ProviderChoice name={choiceName(v)} own={v === 'openai'} />}
+                    {(v: string) => (
+                      <ProviderChoice provider={v} name={choiceName(v)} own={v === 'openai'} />
+                    )}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {PRESETS.map((x) => (
                     <SelectItem key={x.name} value={x.name}>
-                      <ProviderChoice name={x.name} note={copy.cpTileNotes.priced} />
+                      <ProviderChoice
+                        provider={x.name}
+                        name={x.name}
+                        note={copy.cpTileNotes.priced}
+                      />
                     </SelectItem>
                   ))}
                   {(['azure-openai', 'bedrock-converse', 'openai'] as const).map((k) => (
                     <SelectItem key={k} value={k}>
                       <ProviderChoice
+                        provider={k}
                         name={choiceName(k)}
                         note={copy.cpTileNotes[k]}
                         own={k === 'openai'}
@@ -595,7 +601,19 @@ const choiceName = (v: string) =>
   v === 'openai' ? copy.cpPresetOther : v in copy.cpKinds ? copy.cpKinds[v as ProviderKind] : v
 
 /** One provider in the add sheet's picker: its mark and name, and in the list what choosing it means. */
-function ProviderChoice({ name, note, own }: { name: string; note?: string; own?: boolean }) {
+function ProviderChoice({
+  provider,
+  name,
+  note,
+  own,
+}: {
+  /** What picks its mark: a preset's name or a kind. */
+  provider: string
+  name: string
+  note?: string
+  /** The viewer's own endpoint: a plug, not the mark of the format it speaks. */
+  own?: boolean
+}) {
   return (
     <span className="flex min-w-0 items-center gap-2.5 text-left">
       {own ? (
@@ -603,7 +621,7 @@ function ProviderChoice({ name, note, own }: { name: string; note?: string; own?
           <Plug className="size-3.5" aria-hidden />
         </span>
       ) : (
-        <AgentMark name={name} size={24} />
+        <ProviderMark provider={provider} name={name} />
       )}
       <span className="min-w-0">
         <span className="block truncate text-sm">{name}</span>

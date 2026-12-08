@@ -65,7 +65,7 @@ import {
 } from '../routing'
 import type { CreateConfigBody, LlmConfig, ProviderCatalog, UpdateConfigBody } from '../types'
 import { LeaveGuard } from '@nasiko/app-core/leave-guard'
-import { LinkButton, Warn } from './bits'
+import { LinkButton, ProviderGlyph, Warn } from './bits'
 
 export type EditorMode =
   /** `preset` starts the new config on a provider and model (Models' "Use in a config", a just-added provider). */
@@ -511,12 +511,22 @@ function EditorForm({
               }}
             >
               <SelectTrigger id={`${ids}-provider`} className="w-full">
-                <SelectValue>{(p: string) => nameOf(p)}</SelectValue>
+                <SelectValue>
+                  {(p: string) => (
+                    <span className="flex items-center gap-2">
+                      <ProviderGlyph provider={p} />
+                      {nameOf(p)}
+                    </span>
+                  )}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {providerOptions.map((p) => (
                   <SelectItem key={p} value={p}>
-                    {nameOf(p)}
+                    <span className="flex items-center gap-2">
+                      <ProviderGlyph provider={p} />
+                      {nameOf(p)}
+                    </span>
                   </SelectItem>
                 ))}
               </SelectContent>

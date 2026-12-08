@@ -26,7 +26,7 @@ import { providerName } from '../format'
 import { isRoutable } from '../routing'
 import { MODELS_PAGE } from '../tuning'
 import type { CustomProvider, ProviderCatalog } from '../types'
-import { LinkButton } from './bits'
+import { LinkButton, ProviderGlyph } from './bits'
 import { SectionError } from './SectionError'
 
 interface Q<T> {
@@ -187,6 +187,7 @@ export function ModelsSection({
                         value={g.provider}
                         aria-controls="router-models-table"
                       >
+                        <ProviderGlyph provider={g.provider} />
                         {providerName(g.provider, g.display_name)}{' '}
                         <span className="text-xs text-muted-foreground tabular-nums">
                           {g.models.length}
@@ -243,7 +244,12 @@ export function ModelsSection({
                         <TableCell className={cn(CELL, 'font-mono text-xs break-all')}>
                           {r.model.model}
                         </TableCell>
-                        <TableCell className={CELL}>{r.providerName}</TableCell>
+                        <TableCell className={CELL}>
+                          <span className="flex items-center gap-2">
+                            <ProviderGlyph provider={r.provider} />
+                            {r.providerName}
+                          </span>
+                        </TableCell>
                         {r.model.pricing_available ? (
                           <>
                             <TableCell className={cn(CELL, 'text-right tabular-nums')}>

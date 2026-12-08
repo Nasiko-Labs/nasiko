@@ -51,6 +51,7 @@ import { providerName } from '../format'
 import { isRoutable } from '../routing'
 import { MODELS_INLINE } from '../tuning'
 import type { CustomProvider, LlmConfig, ModelMapping, ProviderCatalog } from '../types'
+import { ProviderMark } from './bits'
 import { SectionError } from './SectionError'
 
 interface Q<T> {
@@ -268,6 +269,7 @@ function ProviderItem({
             )}
             aria-hidden
           />
+          <ProviderMark provider={group.provider} name={name} />
           <span className="min-w-0">
             <span className="block truncate font-medium">{name}</span>
             <span className="block text-xs text-muted-foreground">

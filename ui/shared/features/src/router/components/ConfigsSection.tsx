@@ -18,7 +18,7 @@ import { CopyMenuItem } from '@nasiko/ui/composites/copy-button'
 import { copy } from '../copy'
 import { cliLine, countText, keySource, routingSentence, usedBy, type RowRead } from '../routing'
 import type { LlmConfig } from '../types'
-import { KeySourceChip, SentenceText } from './bits'
+import { KeySourceChip, ProviderGlyph, SentenceText } from './bits'
 import { SectionError } from './SectionError'
 
 export function ConfigsSection({
@@ -118,7 +118,12 @@ export function ConfigsSection({
                   {c.is_default ? <Badge variant="secondary">{copy.defaultBadge}</Badge> : null}
                 </div>
                 <div className="min-w-0 text-muted-foreground">
-                  <SentenceText sentence={routingSentence(c, null)} />
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ProviderGlyph provider={c.provider} />
+                    <span className="min-w-0">
+                      <SentenceText sentence={routingSentence(c, null)} />
+                    </span>
+                  </span>
                   {warnings(c).map((w) => (
                     <span key={w} className="mt-0.5 flex items-center gap-1 text-xs text-warning">
                       <AlertTriangle className="size-3.5 shrink-0" aria-hidden /> {w}
