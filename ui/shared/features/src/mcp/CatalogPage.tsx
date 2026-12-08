@@ -327,6 +327,10 @@ const ServiceCard = memo(function ServiceCard({
           {title}
           <span className="truncate font-mono text-xs text-muted-foreground">{s.name}</span>
         </div>
+        {s.status && s.status !== 'active' ? <ServerStatusBadge status={s.status} /> : null}
+        {canConnect(s) ? (
+          <ConnectControl target={s} openPopup={openPopup} className="relative z-10" />
+        ) : null}
       </div>
       {building ? (
         <div className="text-sm">
@@ -363,12 +367,6 @@ const ServiceCard = memo(function ServiceCard({
             {s.official ? copy.official : copy.community}
           </Badge>
         ) : null}
-        <div className="ml-auto flex items-center gap-1.5">
-          {s.status && s.status !== 'active' ? <ServerStatusBadge status={s.status} /> : null}
-          {canConnect(s) ? (
-            <ConnectControl target={s} openPopup={openPopup} className="relative z-10" />
-          ) : null}
-        </div>
       </div>
     </Card>
   )

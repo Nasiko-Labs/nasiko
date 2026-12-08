@@ -43,14 +43,12 @@ export const connectorDtoSchema = z.looseObject({
 export type ConnectorDto = z.infer<typeof connectorDtoSchema>
 
 /**
- * The list and detail views add `is_owner`, `version`, `tool_count`, `is_connected`, `owner_username`, `official`
- * (a superuser owns it: the platform's own; anything else is community-made) and `builtin` (the platform's copy of
- * one of its built-in vendor servers, `oss/mcp-gateway/src/builtin_catalog.rs`).
+ * The list and detail views add `is_owner`, `version`, `tool_count`, `is_connected`, `owner_username` and `official`
+ * (a superuser owns it: the platform's own; anything else is community-made).
  */
 const connectorSchema = connectorDtoSchema.extend({
   is_owner: z.boolean(),
   official: z.boolean().optional(),
-  builtin: z.boolean().optional(),
   version: nullableString,
   tool_count: z.number(),
   is_connected: z.boolean(),

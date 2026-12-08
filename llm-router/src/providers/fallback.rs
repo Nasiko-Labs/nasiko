@@ -122,16 +122,10 @@ pub async fn execute_chat_stream(
     .await
 }
 
-/// How long the backstop waits past the deadline. The last attempt's share ends exactly at the
-/// deadline, so without it the two timers fire together and either error may win; the attempt's
-/// names the model, so it should.
-const BACKSTOP_GRACE: Duration = Duration::from_millis(100);
-
 /// Bound a whole attempt chain — every fallback and parameter-fix retry — by `deadline`.
 /// Each attempt is already held to its share ([`attempt_deadline`]); this is the backstop, so a
 /// chain can never outlast the calling agent's own timeout and have the agent retry while the
-/// router still waits. It fires [`BACKSTOP_GRACE`] after the deadline, leaving the last
-/// attempt's own timeout to report a stall at the deadline.
+/// router still waits.
 async fn within_provider_deadline<T>(
     cfg: &GatewayConfig,
     deadline: Instant,
@@ -149,7 +143,7 @@ async fn within_provider_deadline<T>(
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
-    tokio::time::timeout_at(deadline + BACKSTOP_GRACE, attempts)
+    tokio::time::timeout_at(deadline, attempts)
         .await
         .unwrap_or_else(|_| Err(timed_out()))
 }

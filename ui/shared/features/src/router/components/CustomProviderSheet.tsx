@@ -553,7 +553,8 @@ function Ready({
   onUse: () => void
 }) {
   const offered = group?.models.length ?? 0
-  const hidden = group?.hidden_models ?? 0
+  // Listed with no token price: usable where the provider allows it, but its cost isn't tracked.
+  const unpriced = group?.models.filter((m) => !m.pricing_available).length ?? 0
   const stat = (n: number, label: string) => (
     <div className="min-w-0 flex-1 basis-32 rounded-lg border border-border p-3">
       <p className="text-2xl font-semibold tabular-nums">{n}</p>
@@ -570,13 +571,13 @@ function Ready({
         <SheetDescription>{copy.cpReadyNextText}</SheetDescription>
       </SheetHeader>
       <div className="flex-1 space-y-4 overflow-y-auto p-4 text-sm">
-        {offered || hidden ? (
+        {offered ? (
           <>
             <div className="flex flex-wrap gap-2">
               {stat(offered, copy.cpReadyModels(offered))}
-              {hidden ? stat(hidden, copy.cpReadyHidden(hidden)) : null}
+              {unpriced ? stat(unpriced, copy.cpReadyUnpriced(unpriced)) : null}
             </div>
-            {hidden ? <p className="text-muted-foreground">{copy.cpReadyHiddenNote}</p> : null}
+            {unpriced ? <p className="text-muted-foreground">{copy.unpricedWhy}</p> : null}
           </>
         ) : (
           <p className="text-muted-foreground">{copy.cpReadyNone}</p>

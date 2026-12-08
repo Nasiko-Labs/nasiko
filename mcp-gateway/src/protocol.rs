@@ -1326,25 +1326,7 @@ async fn call_routed_tool(
         }
         // Same decision `tools/list` filters on — a connector disabled for this
         // agent denies the call even though Layer 1 (owner/grant) still passes.
-        let mut decision = access.decide(server.connector_id, &original);
-        // Shared workspace: agents the user neither owns nor was granted (e.g.
-        // public agents) must get approval before reading the user's files.
-        if decision == ToolAccess::Allowed
-            && server.system
-            && workspace_read_needs_approval(&original)
-        {
-            match crate::repo::agent_owned_or_granted(&state.db, access.perms.agent_id, user_id)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => decision = ToolAccess::Ask,
-                Err(e) => {
-                    tracing::warn!(error = %e, "workspace owner lookup failed; asking");
-                    decision = ToolAccess::Ask;
-                }
-            }
-        }
-        match decision {
+        match access.decide(server.connector_id, &original) {
             ToolAccess::Denied => {
                 return err(
                     req_id,
@@ -2321,15 +2303,6 @@ fn hidden_check_failed(req_id: &Value, e: &McpError) -> Value {
 }
 
 /// True when a Composio toolkit maps to a connector that is disabled for the agent.
-/// Workspace tools that expose or change existing user files. `cp_ws_save`
-/// (new writes) stays allowed for every agent.
-fn workspace_read_needs_approval(tool: &str) -> bool {
-    matches!(
-        tool,
-        "cp_ws_read" | "cp_ws_list" | "cp_ws_download_url" | "cp_ws_delete"
-    )
-}
-
 fn connector_disabled(
     resolved: &ResolvedSession,
     access: &EffectiveAccess<'_>,

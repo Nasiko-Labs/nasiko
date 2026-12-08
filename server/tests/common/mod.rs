@@ -28,14 +28,7 @@ fn s3_endpoint() -> String {
 
 /// Rate limits are counted in Redis, which every test server shares, so without this a test
 /// would start on whatever budget the tests before it spent (30 logins a minute, run-wide).
-///
-/// A test that points its server at another Redis (one that is down, to test that case) is left
-/// alone: its server does not count in the shared one, and there is nothing to connect to.
-async fn clear_rate_limits(state: &AppState) {
-    if state.config.redis_url != redis_url() {
-        return;
-    }
-    let redis = &state.redis;
+async fn clear_rate_limits(redis: &nasiko_redis::SharedRedis) {
     let mut connection = redis
         .connection()
         .await
@@ -804,7 +797,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state).await;
+        clear_rate_limits(&state.redis).await;
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -908,7 +901,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state).await;
+        clear_rate_limits(&state.redis).await;
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
         }
@@ -1198,7 +1191,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
-        builtin_mcp_catalog: false,
         mcp_tool_search_mode: "".to_string(),
         mcp_tool_search_tool_limit: 0,
         app_base_url: "".to_string(),

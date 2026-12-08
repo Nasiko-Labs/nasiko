@@ -1323,22 +1323,6 @@ pub enum EvalLocalCommands {
         #[arg(long)]
         redo: bool,
     },
-    /// Turn a repo's commits that change code with its tests into candidate tasks, with no
-    /// sessions: each commit's message is the request
-    HarvestCommits {
-        /// The repository (any folder inside it)
-        #[arg(long, default_value = ".")]
-        repo: std::path::PathBuf,
-        /// Only commits made on or after this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<chrono::NaiveDate>,
-        /// Look at no more than this many commits, newest first
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Look again at commits an earlier harvest already looked at
-        #[arg(long)]
-        redo: bool,
-    },
     /// Build and test settings per repository
     Spec {
         #[command(subcommand)]
@@ -2143,23 +2127,6 @@ pub fn dispatch_eval_local(cmd: EvalLocalCommands) -> Result<()> {
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
                 .map(|t| t.and_utc()),
             log_dir,
-            redo: if redo {
-                eval::Redo::All
-            } else {
-                eval::Redo::Skip
-            },
-        }),
-        EvalLocalCommands::HarvestCommits {
-            repo,
-            since,
-            limit,
-            redo,
-        } => eval::harvest_commits(&eval::CommitHarvestArgs {
-            repo,
-            since: since
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|t| t.and_utc()),
-            limit,
             redo: if redo {
                 eval::Redo::All
             } else {

@@ -49,8 +49,6 @@ export interface Service {
   shared: boolean
   /** Owned by the platform (a superuser); a shared server that isn't is community-made and unverified. */
   official: boolean
-  /** One of the platform's built-in vendor servers: shown as External, whoever owns the row. */
-  builtin: boolean
   owner: string | null
   version: string | null
   status: ServerStatus | null
@@ -81,7 +79,6 @@ export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[])
     connected: c.is_connected,
     shared,
     official: c.official ?? false,
-    builtin: c.builtin ?? false,
     owner: c.owner_username ?? null,
     version: c.version ?? null,
     status: serverStatus(c),
@@ -100,7 +97,6 @@ export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[])
       connected: t.is_connected,
       shared: false,
       official: true,
-      builtin: false,
       owner: null,
       version: null,
       status: null,
@@ -112,9 +108,8 @@ export function toServices(list: ConnectorList | undefined, toolkits: Toolkit[])
 }
 
 export function inView(s: Service, view: View | undefined): boolean {
-  if (view === 'yours') return s.kind === 'server' && !s.shared && !s.builtin
-  if (view === 'shared') return s.kind === 'server' && s.shared && !s.builtin
-  if (view === 'external') return s.builtin
+  if (view === 'yours') return s.kind === 'server' && !s.shared
+  if (view === 'shared') return s.kind === 'server' && s.shared
   if (view === 'toolkits') return s.kind === 'toolkit'
   return true
 }

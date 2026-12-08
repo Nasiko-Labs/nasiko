@@ -533,7 +533,7 @@ describe('models', () => {
     expect(sheet).toHaveTextContent(/\$\d+\.\d\d in \/ \$\d+\.\d\d out per 1M tokens/)
   })
 
-  it('says how many models a price-gated provider hides', async () => {
+  it('lists a model with no confirmed price, and marks one that can’t use tools', async () => {
     configureMocks({
       seed,
       now,
@@ -543,8 +543,14 @@ describe('models', () => {
     })
     renderApp('/providers')
     await providersReady()
-    expect(await screen.findByText(copy.modelsMissing('Custom', 74))).toBeInTheDocument()
-    expect(screen.getAllByText(copy.modelsNoTools).length).toBeGreaterThan(0)
+    // Every model a provider serves is listed, priced or not: the custom provider's has no price.
+    const table = await screen.findByRole('table', { name: copy.modelsTitle })
+    const row = within(table).getByText('custom-local').closest('tr')!
+    expect(row).toHaveTextContent(copy.modelsNoPrice)
+    expect(within(row).getByText(copy.modelsNoTools)).toBeInTheDocument()
+    expect(
+      within(row).getByRole('button', { name: `${copy.modelsUse}: custom-local` }),
+    ).toBeEnabled()
   })
 })
 
@@ -561,7 +567,7 @@ describe('providers', () => {
     expect(within(providers).getByText(copy.registryWayOut)).toBeInTheDocument()
   })
 
-  it('explains a price-gated provider: hidden models, a failed price update, a model without tools', async () => {
+  it('explains a provider: models with no price, a speech model, a failed price update, a model without tools', async () => {
     const together = {
       id: '00000000-0000-4000-8000-0000000000aa',
       label: 'together',
@@ -585,6 +591,7 @@ describe('providers', () => {
       input_price_per_1m: 1,
       output_price_per_1m: 2,
       pricing_available: true,
+      is_voice: false,
       supports_tools,
     })
     server.use(
@@ -598,9 +605,18 @@ describe('providers', () => {
               provider: 'together',
               provider_id: together.id,
               display_name: 'Together AI',
-              price_gated: true,
-              hidden_models: 74,
-              models: [entry('with-tools', true), entry('chat-only', false)],
+              models: [
+                entry('with-tools', true),
+                entry('chat-only', false),
+                { model: 'never-priced', pricing_available: false, is_voice: false },
+                {
+                  model: 'whisper-v3',
+                  pricing_available: false,
+                  is_voice: true,
+                  unit_price: 0.0015,
+                  price_unit: 'audio_minute',
+                },
+              ],
             },
           ],
           status_code: 200,
@@ -613,7 +629,14 @@ describe('providers', () => {
     // A provider that needs the viewer starts open.
     const row = (await within(providers()).findByText('Together AI')).closest('li')!
     expect(row).toHaveTextContent(copy.needsAttention)
-    expect(row).toHaveTextContent(copy.hiddenModels(2, 74))
+    // Everything the provider serves is listed; the two with no token price are counted and explained.
+    expect(row).toHaveTextContent(copy.providerModels(4, 2))
+    expect(row).toHaveTextContent(copy.unpricedModels(2))
+    expect(row).toHaveTextContent(copy.unpricedWhy)
+    const speech = within(row).getByText('whisper-v3').closest('tr')!
+    expect(speech).toHaveTextContent(copy.voice)
+    expect(speech).toHaveTextContent(`$0.0015 / ${copy.priceUnit.audio_minute}`)
+    expect(within(row).getByText('never-priced').closest('tr')).toHaveTextContent(copy.noPrice)
     expect(row).toHaveTextContent(copy.prices.failedNone('price book unreachable'))
     expect(within(row).getAllByText(copy.noTools)).toHaveLength(1)
   })

@@ -571,16 +571,21 @@ describe('field errors', () => {
 })
 
 describe('model warnings', () => {
-  it('says when a model can’t call tools, and why a model may be missing on a price-gated provider', async () => {
+  it('says when a model can’t call tools, and when a model isn’t on the provider’s list', async () => {
     server.use(
       http.get('/api/llm-router/providers', () =>
         HttpResponse.json({
           data: [
             {
               provider: 'openai',
-              price_gated: true,
-              hidden_models: 3,
-              models: [{ model: 'chat-only', pricing_available: true, supports_tools: false }],
+              models: [
+                {
+                  model: 'chat-only',
+                  pricing_available: true,
+                  is_voice: false,
+                  supports_tools: false,
+                },
+              ],
             },
           ],
           status_code: 200,
@@ -597,6 +602,6 @@ describe('model warnings', () => {
     expect(within(sheet).getByText(copy.noToolsWarn)).toBeInTheDocument()
     await userEvent.clear(model)
     await userEvent.type(model, 'ghost{Tab}')
-    expect(within(sheet).getByText(copy.notOffered)).toBeInTheDocument()
+    expect(within(sheet).getByText(copy.notInCatalog)).toBeInTheDocument()
   })
 })

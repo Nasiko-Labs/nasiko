@@ -51,7 +51,7 @@ import { CustomRange, TimePresets } from '@nasiko/ui/composites/time-control'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { useMediaQuery } from '@nasiko/ui/lib/useMediaQuery'
 import { fmtMoney, fmtShortDay } from '@nasiko/ui/lib/format'
-import { floorToMinute, resolveWindow } from '@nasiko/features/tokenops/window'
+import { resolveWindow } from '@nasiko/features/tokenops/window'
 import { meQuery } from '@nasiko/data-access/auth'
 import { env } from '@nasiko/app-core/env'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -99,10 +99,7 @@ export function SessionsPage({
   // session/list searches Tempo from start_time to the server's now: past Tempo's limit, every
   // lookup fails. 7d is sent just inside it (tempoSafeStart); longer windows go past it.
   const fleetStart = useMemo(() => tempoSafeStart(win.start, now), [win.start, now])
-  // A window that ended before now is closed: nothing new can arrive in it. Its end is floored to the
-  // minute, so compare with the floored now; an open window keeps every row up to the real now.
-  const pastWindow = !dayMode && win.end.getTime() < floorToMinute(now).getTime()
-  const fleet = useFleetSessions(win.key, fleetStart, pastWindow ? win.end : now, !dayMode)
+  const fleet = useFleetSessions(win.key, fleetStart, win.end, !dayMode)
   // The start is what was sent (day start in day mode).
   const listStart = dayMode ? new Date(`${day}T00:00:00Z`) : fleetStart
   const longSearch = now.getTime() - listStart.getTime() >= TEMPO_MAX_SEARCH_MS
@@ -115,6 +112,8 @@ export function SessionsPage({
     [dayMode, scan.scan, fleet.rows],
   )
   const today = now.toISOString().slice(0, 10)
+  // A window that ended before now is closed: nothing new can arrive in it.
+  const pastWindow = !dayMode && win.end.getTime() < now.getTime()
   const live = useLiveFeed({
     base,
     mode: env.mode,

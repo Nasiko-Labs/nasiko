@@ -1141,6 +1141,9 @@ pub(crate) async fn resolve_routed_request_scoped(
             .refused_picks
             .contains(&resolved.provider, &decision.model);
     let mut router_pick = None;
+    // Built before the override below consumes `decision.model`, so the block records the decision
+    // as it was made rather than what survived it; a refused pick was not applied.
+    let routing_metadata = Some(decision.to_metadata(model_overridden && !refused));
     let mut sticky_conv_id = None;
     if refused {
         tracing::info!(
@@ -1169,7 +1172,7 @@ pub(crate) async fn resolve_routed_request_scoped(
                 .map(|conv| routing::sticky_key(&conv, &resolved.provider));
         }
         resolved.litellm_model = format!("{}/{}", resolved.provider, decision.model);
-        resolved.model = decision.model.clone();
+        resolved.model = decision.model;
     }
     if resolved.pinned_model.is_some() {
         // Compliance lock (Level 1): a pinned agent never re-routes. Disable fallbacks so an
@@ -1182,11 +1185,6 @@ pub(crate) async fn resolve_routed_request_scoped(
         resolved.fallback_models.clear();
     }
     apply_price_gate(ctx, &mut resolved, &mut router_pick).await?;
-    // Built after the price gate, so the block says whether the router's model was served: a
-    // refused pick, or one the gate swapped for a fallback, was not applied.
-    let routing_metadata = Some(
-        decision.to_metadata(model_overridden && !refused && resolved.model == decision.model),
-    );
     let eval_attempt = crate::eval_tag::eval_attempt(
         headers,
         resolved.coding_integration.as_deref(),

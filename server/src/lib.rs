@@ -19,7 +19,6 @@ pub mod agents;
 pub mod assessment;
 pub mod auth;
 pub mod build;
-pub mod builtin_mcp;
 pub mod capabilities;
 pub mod catalog;
 pub mod chat;
@@ -243,8 +242,6 @@ where
                     .unwrap_or_default(),
             },
             ledger: state.usage_tracker.ledger(),
-            // The shared cell, so a sink a distribution installs later is the one used.
-            signals: state.signals.clone(),
             // Platform-key calls go through the in-process router, so any configured
             // provider (OpenAI, Vertex, Anthropic, ...) serves them and the router alone
             // writes their usage.

@@ -22,7 +22,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '@nasiko/ui/primitives/tabs'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
-import { providerName } from '../format'
+import { modelPriceLabel, providerName } from '../format'
 import { isRoutable } from '../routing'
 import { MODELS_PAGE } from '../tuning'
 import type { CustomProvider, ProviderCatalog } from '../types'
@@ -121,10 +121,6 @@ export function ModelsSection({
     )
     .sort((a, b) => compare(a, b, sort))
   const page = all ? visible : visible.slice(0, MODELS_PAGE)
-  const hidden = usable.filter(
-    (g) => g.hidden_models > 0 && (provider === ALL || g.provider === provider),
-  )
-
   const head = (key: SortKey, label: string, right = false) => {
     const on = sort.key === key
     const Icon = sort.up ? ArrowUp : ArrowDown
@@ -264,7 +260,10 @@ export function ModelsSection({
                             colSpan={2}
                             className={cn(CELL, 'text-right text-muted-foreground')}
                           >
-                            {copy.modelsNoPrice}
+                            {/* A speech model's per-minute or per-character price, else that there is none. */}
+                            {r.model.unit_price != null
+                              ? modelPriceLabel({ ...r.model, is_voice: false })
+                              : copy.modelsNoPrice}
                           </TableCell>
                         )}
                         {toolsKnown ? (
@@ -311,18 +310,6 @@ export function ModelsSection({
               </div>
             ) : null}
           </div>
-          {hidden.length ? (
-            <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-muted/30 p-4 text-sm">
-              <div className="min-w-0 flex-1 basis-80 space-y-1">
-                <p className="font-medium">{copy.modelsMissingTitle}</p>
-                {hidden.map((g) => (
-                  <p key={g.provider} className="text-muted-foreground">
-                    {copy.modelsMissing(g.display_name || g.provider, g.hidden_models)}
-                  </p>
-                ))}
-              </div>
-            </div>
-          ) : null}
         </>
       )}
     </section>

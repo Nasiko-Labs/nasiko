@@ -197,8 +197,6 @@ function withLayerTabs(core: readonly string[], layer: readonly AgentTab[]): str
 function AgentDetail({ id, tab }: { id: string; tab?: string }) {
   const w = useWatch(id)
   const [offPage, setOffPage] = useState(false)
-  // A layer whose plan meters compute names a parked agent its own way (edition `useParkedWords`).
-  const parkedWords = useSlots().useParkedWords()
   // Off the owner's first list page, the detail is the only status source: poll it while watching.
   const detail = useAgentDetail(id, true, w.watching && offPage)
   const navigate = useNavigate()
@@ -316,7 +314,7 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
       {display === 'parked' ? (
         // A note, not the primitive's `alert`: it explains a state, nothing just went wrong.
         <Alert role="note">
-          <AlertTitle>{parkedWords?.label ?? copy.parkedTitle}</AlertTitle>
+          <AlertTitle>{copy.parkedTitle}</AlertTitle>
           <AlertDescription>
             <p>
               {copy.parkedBody}{' '}

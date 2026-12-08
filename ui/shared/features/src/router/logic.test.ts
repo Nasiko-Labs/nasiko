@@ -21,7 +21,6 @@ import {
   defaultSecretName,
   duplicateName,
   fallbackInCatalog,
-  groupAgentRows,
   isRoutable,
   keepOverrideCheck,
   keySource,
@@ -85,7 +84,9 @@ const idx = catalogIndex(catalog)
 
 describe('routingSentence (plan §4.7)', () => {
   it('reads each case', () => {
-    expect(routingSentence(null, null).full).toBe('No config: the request’s model, platform key')
+    expect(routingSentence(null, null).full).toBe(
+      'Not set up: the model the agent asks for, platform key',
+    )
     expect(routingSentence(cfg(), null).full).toBe('anthropic · claude-sonnet-4 · no fallbacks')
     expect(routingSentence(cfg({ fallback_models: ['a', 'b'] }), null).full).toBe(
       'anthropic · claude-sonnet-4 · falls back to 2 models',
@@ -111,8 +112,8 @@ describe('routingSentence (plan §4.7)', () => {
       null,
     )
     expect(s.kind).toBe('tiered')
-    expect(s.full).toBe('Tiered: a / b / c · falls back to 1 model')
-    expect(s.short).toBe('Tiered · 3 models')
+    expect(s.full).toBe('Picked by difficulty: a / b / c · falls back to 1 model')
+    expect(s.short).toBe('Picked by difficulty · 3 models')
     expect(s.tiers).toEqual(['a', 'b', 'c'])
   })
 
@@ -526,50 +527,7 @@ describe('copy and mock keys', () => {
   })
 })
 
-describe('groupAgentRows (Your agents folding)', () => {
-  const row = (id: string, routing: Partial<AgentRouting> | 'error' | 'pending') => ({
-    agent: { id },
-    read:
-      routing === 'error'
-        ? { state: 'error' as const }
-        : routing === 'pending'
-          ? { state: 'pending' as const }
-          : {
-              state: 'ok' as const,
-              routing: {
-                agent_id: id,
-                llm_config_id: null,
-                llm_config: null,
-                source: 'owner-default',
-                inbound_format: 'openai',
-                pinned_model: null,
-                ...routing,
-              } as AgentRouting,
-            },
-  })
-  const rows = [
-    row('a', {}),
-    row('b', {}),
-    row('c', {}),
-    row('d', { source: 'attached' }),
-    row('e', { pinned_model: 'gpt-4o' }),
-    row('f', 'error'),
-    row('g', 'pending'),
-  ]
-  const opts = { narrowed: false, recent: new Set<string>(), min: 3 }
-
-  it('folds plain default rows; keeps attached, overridden, failed and pending ones visible', () => {
-    const g = groupAgentRows(rows, opts)
-    expect(g.folded.map((r) => r.agent.id)).toEqual(['a', 'b', 'c'])
-    expect(g.shown.map((r) => r.agent.id)).toEqual(['d', 'e', 'f', 'g'])
-  })
-  it('doesn’t fold fewer than min, a narrowed list, or a row just changed', () => {
-    expect(groupAgentRows(rows, { ...opts, min: 4 }).folded).toEqual([])
-    expect(groupAgentRows(rows, { ...opts, narrowed: true }).folded).toEqual([])
-    const g = groupAgentRows(rows, { ...opts, recent: new Set(['a']), min: 2 })
-    expect(g.folded.map((r) => r.agent.id)).toEqual(['b', 'c'])
-    expect(g.shown.map((r) => r.agent.id)).toContain('a')
-  })
+describe('agents search', () => {
   it('matches agents by display or raw name, case-insensitively', () => {
     expect(matchesAgent({ name: 'seed-doc-writer', display_name: 'Doc Writer' }, 'doc')).toBe(true)
     expect(matchesAgent({ name: 'seed-doc-writer', display_name: 'Doc Writer' }, 'SEED-DOC')).toBe(

@@ -45,11 +45,9 @@ const row = (id: string, llm_config: RoutingConfig | null, pinned_model: string 
 const catalog = [
   {
     provider: 'together',
-    price_gated: true,
-    hidden_models: 0,
     models: [
-      { model: 'guard', pricing_available: true, supports_tools: false },
-      { model: 'llama', pricing_available: true, supports_tools: true },
+      { model: 'guard', pricing_available: true, is_voice: false, supports_tools: false },
+      { model: 'llama', pricing_available: true, is_voice: false, supports_tools: true },
     ],
   },
 ] as ProviderCatalog[]
