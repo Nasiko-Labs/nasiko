@@ -1,155 +1,201 @@
 /**
- * Shared with you: the agents the viewer can use but does not own (the route answers 400 for an owner), each with a
- * select of the viewer's own configs. Hidden while there is none. Only the first SHARED_VISIBLE rows exist, hence are
- * read, until Show all.
+ * The agents table's row for an agent the viewer can use but does not own (the route answers 400 for an owner). It
+ * reads like an owned one: the config its calls use for the viewer (their choice for it, else their default), that
+ * config's model and key, the viewer's spend on it, and Change, which picks the config from a menu. A row is a read
+ * of its own, so the table mounts only its current page's.
  */
 import { useQuery } from '@tanstack/react-query'
-import { useMemo, useState } from 'react'
-import { fmtInt } from '@nasiko/ui/lib/format'
+import { useState } from 'react'
+import { cn } from '@nasiko/ui/lib/utils'
 import { Button } from '@nasiko/ui/primitives/button'
+import { Checkbox } from '@nasiko/ui/primitives/checkbox'
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@nasiko/ui/primitives/select'
-import { directoryQuery } from '@nasiko/features/agents/api'
-import { AgentLinkTo } from '@nasiko/features/agents/components/bits'
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from '@nasiko/ui/primitives/dropdown-menu'
+import { TableCell, TableRow } from '@nasiko/ui/primitives/table'
+import { AgentLinkTo, AgentMark } from '@nasiko/features/agents/components/bits'
 import type { Agent } from '@nasiko/features/agents/types'
 import { mineQuery, useSetMyConfig } from '../api'
 import { copy } from '../copy'
+import { rowClick } from '../focus'
 import { routerError } from '../errors'
-import { SHARED_VISIBLE } from '../tuning'
 import type { LlmConfig } from '../types'
-import { SectionError } from './SectionError'
+import {
+  CELL,
+  CHANGE_BUTTON,
+  ModelCell,
+  PaidCell,
+  ROW,
+  ROW_OPENS,
+  ROW_STILL,
+  SpendCell,
+  type SpendState,
+} from './agentCells'
+import { LinkButton } from './bits'
 
-/** The select's value for "no choice"; a config id is a UUID, so it cannot collide. */
+/** The menu's value for "no choice"; a config id is a UUID, so it cannot collide. */
 const DEFAULT = 'default'
 
 // Not in copy.ts: that module is in an app's shell chunk, whose size budget has no room left.
 const text = {
-  title: 'Shared with you',
-  help: 'Pick one of your models for an agent someone shared with you. Calls then use your key. Left on Default, calls use your default model, unless the agent’s owner covers them.',
-  default: 'Default',
-  pick: (name: string) => `Your model for ${name}`,
-  listFailed: 'Couldn’t list the agents shared with you',
-  showAll: (n: string) => `Show all ${n}`,
+  help: 'Someone shared this agent with you. Your calls to it use the config you pick here, else your default config, unless the agent’s owner covers them.',
+  followDefault: 'Follow my default',
+  nothing: 'Nothing set',
 }
 
-export function SharedSection({
-  viewer,
+export interface SharedAgents {
+  /** The shared agents under the table's current filter. */
+  agents: readonly Agent[]
+  /** How many are shared with the viewer in all, whatever the filter. */
+  count: number
+  /** The directory read failed: the table says so, with a way to read it again. */
+  failed: boolean
+  onRetry: () => void
+}
+
+export function SharedRow({
+  agent,
   configs,
+  spend,
+  onShowConfig,
+  ticked,
+  onTick,
 }: {
-  viewer: string
-  /** The viewer's own configs; undefined while they could not be read. */
-  configs: LlmConfig[] | undefined
+  ticked: boolean
+  onTick: (on: boolean) => void
+  agent: Agent
+  configs: readonly LlmConfig[]
+  spend: SpendState
+  onShowConfig: (configId: string) => void
 }) {
-  const directory = useQuery(directoryQuery)
-  const agents = useMemo(
-    () =>
-      (directory.data ?? [])
-        .filter((a) => a.owner_id !== viewer)
-        .sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name)),
-    [directory.data, viewer],
-  )
-  const [all, setAll] = useState(false)
-  const failed = directory.isError && !directory.data
-  if (!failed && !agents.length) return null
-  const capped = !all && agents.length > SHARED_VISIBLE
-  return (
-    <section aria-labelledby="router-shared-h" className="mt-6 space-y-2">
-      <div>
-        <h2 id="router-shared-h" className="text-sm font-medium">
-          {text.title}
-        </h2>
-        <p className="text-xs text-muted-foreground">{text.help}</p>
-      </div>
-      {failed ? (
-        <SectionError
-          title={text.listFailed}
-          error={directory.error}
-          onRetry={() => void directory.refetch()}
-        />
-      ) : (
-        <ul
-          aria-label={text.title}
-          className="divide-y divide-border rounded-lg border border-border bg-card"
-        >
-          {(capped ? agents.slice(0, SHARED_VISIBLE) : agents).map((a) => (
-            <SharedRow key={a.id} agent={a} configs={configs ?? []} />
-          ))}
-        </ul>
-      )}
-      {capped ? (
-        <Button
-          size="sm"
-          variant="outline"
-          className="pointer-coarse:min-h-11"
-          onClick={() => setAll(true)}
-        >
-          {text.showAll(fmtInt(agents.length))}
-        </Button>
-      ) : null}
-    </section>
-  )
-}
-
-function SharedRow({ agent, configs }: { agent: Agent; configs: LlmConfig[] }) {
   const name = agent.display_name || agent.name
   const read = useQuery(mineQuery(agent.id))
   const write = useSetMyConfig(agent.id)
-  const chosen = read.data?.llm_config_id
-  // A choice of a config deleted since this row was read is no choice, as the server reads it.
-  const stored = chosen && configs.some((c) => c.id === chosen) ? chosen : DEFAULT
+  const [menu, setMenu] = useState(false)
+  const canChange = read.isSuccess && !write.isPending
   // While a write runs the pick stays shown; a failed write leaves the stored value showing.
-  const value = write.isPending ? (write.variables ?? DEFAULT) : stored
+  const picked = write.isPending ? write.variables : read.data?.llm_config_id
+  // A choice of a config deleted since this row was read is no choice, as the server reads it.
+  const chosen = picked ? configs.find((c) => c.id === picked) : undefined
+  /** What the viewer's calls to this agent use: their choice for it, else their default config. */
+  const config = chosen ?? configs.find((c) => c.is_default) ?? null
+  const none = (
+    <span className="text-muted-foreground">
+      <span aria-hidden>—</span>
+      <span className="sr-only">{text.nothing}</span>
+    </span>
+  )
   return (
-    <li
+    <TableRow
       data-agent={agent.id}
-      className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-sm"
+      data-shared
+      data-state={ticked ? 'selected' : undefined}
+      className={cn(ROW, canChange ? ROW_OPENS : ROW_STILL)}
+      onClick={canChange ? rowClick(() => setMenu(true)) : undefined}
     >
-      <AgentLinkTo id={agent.id} className="min-w-0 flex-1 truncate font-medium">
-        {name}
-      </AgentLinkTo>
+      <TableCell data-row-own-click className={CELL}>
+        <Checkbox aria-label={copy.selectAgent(name)} checked={ticked} onCheckedChange={onTick} />
+      </TableCell>
+      <TableCell className={CELL}>
+        <div className="flex min-w-0 items-center gap-2" title={name}>
+          <AgentMark name={name} size={28} />
+          <AgentLinkTo id={agent.id} className="block min-w-0 truncate font-medium">
+            {name}
+          </AgentLinkTo>
+        </div>
+      </TableCell>
+      <TableCell className={cn(CELL, 'text-muted-foreground')} title={text.help}>
+        {copy.filterNames.shared}
+      </TableCell>
       {read.isError ? (
-        <>
-          <span className="text-destructive">{copy.couldntRead}</span>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 pointer-coarse:min-h-11"
-            onClick={() => void read.refetch()}
-          >
-            {copy.retry}
-          </Button>
-        </>
+        <TableCell colSpan={3} className={CELL}>
+          <div className="flex items-center gap-2">
+            <span className="text-destructive">{copy.couldntRead}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 pointer-coarse:min-h-11"
+              onClick={() => void read.refetch()}
+            >
+              {copy.retry}
+            </Button>
+          </div>
+        </TableCell>
       ) : read.isPending ? (
-        <span className="text-muted-foreground">{copy.readingRouting}</span>
+        <TableCell colSpan={3} className={cn(CELL, 'text-muted-foreground')}>
+          {copy.readingRouting}
+        </TableCell>
       ) : (
-        <Select
-          value={value}
-          disabled={write.isPending}
-          onValueChange={(v) => write.mutate(v === DEFAULT ? null : v)}
-        >
-          <SelectTrigger size="sm" aria-label={text.pick(name)} className="pointer-coarse:min-h-11">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={DEFAULT}>{text.default}</SelectItem>
-            {configs.map((c) => (
-              <SelectItem key={c.id} value={c.id}>
-                {c.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <>
+          <TableCell className={cn(CELL, 'min-w-0')}>
+            {config ? (
+              <span className="flex min-w-0 items-baseline gap-2">
+                <LinkButton
+                  className="block min-w-0 truncate text-sm font-normal text-foreground"
+                  onClick={() => onShowConfig(config.id)}
+                >
+                  {config.name}
+                </LinkButton>
+                {chosen ? null : (
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {copy.source.default}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">{copy.source.none}</span>
+            )}
+            {write.isError ? (
+              <p role="alert" className="mt-1 text-xs text-destructive">
+                {routerError(write.error).problem}
+              </p>
+            ) : null}
+          </TableCell>
+          <TableCell className={cn(CELL, 'min-w-0')}>
+            {config ? <ModelCell config={config} pinned={null} /> : none}
+          </TableCell>
+          <TableCell className={cn(CELL, 'min-w-0')}>
+            {config ? <PaidCell config={config} /> : none}
+          </TableCell>
+        </>
       )}
-      {write.isError ? (
-        <p role="alert" className="basis-full text-xs text-destructive">
-          {routerError(write.error).problem}
-        </p>
-      ) : null}
-    </li>
+      <TableCell className={cn(CELL, 'text-muted-foreground md:text-right')}>
+        <SpendCell agentId={agent.id} spend={spend} />
+      </TableCell>
+      <TableCell className={cn(CELL, 'md:text-right')}>
+        <DropdownMenu open={menu} onOpenChange={setMenu}>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                size="sm"
+                variant="ghost"
+                className={CHANGE_BUTTON}
+                disabled={!canChange}
+                aria-label={`${copy.changeRouting}: ${name}`}
+              />
+            }
+          >
+            {copy.changeShort}
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-64">
+            <DropdownMenuRadioGroup
+              value={chosen?.id ?? DEFAULT}
+              onValueChange={(v: string) => write.mutate(v === DEFAULT ? null : v)}
+            >
+              <DropdownMenuRadioItem value={DEFAULT}>{text.followDefault}</DropdownMenuRadioItem>
+              {configs.map((c) => (
+                <DropdownMenuRadioItem key={c.id} value={c.id}>
+                  {c.name}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </TableCell>
+    </TableRow>
   )
 }

@@ -13,6 +13,7 @@ import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { renderApp } from '@nasiko/testing/renderApp'
 import { server } from '@nasiko/testing/setup'
 import { copy } from './copy'
+import { AGENTS_PAGE } from './tuning'
 
 setupPinnedSeed()
 afterEach(() => configureMocks({ seed, now, loggedIn: true, routerVariants: [] }))
@@ -22,42 +23,83 @@ const ready = async () => {
   await waitFor(() => expect(screen.queryAllByText(copy.readingRouting)).toHaveLength(0))
 }
 const agentsTable = () => screen.getByRole('table', { name: copy.agentsTitle })
-const folded = () => document.querySelector('[data-folded]') as HTMLElement | null
-const toggle = () => within(folded()!).getByRole('button')
+/** The table's agent rows on the page shown, in order. */
+const dataRows = () => [...agentsTable().querySelectorAll<HTMLElement>('tr[data-agent]')]
+const rowOf = (name: string) =>
+  within(agentsTable()).getByRole('link', { name }).closest('tr') as HTMLElement
 
-describe('Your agents folding', () => {
-  it('folds the 14 agents on your default into one row with their config, key and spend', async () => {
+describe('Agents table: pages, sorting and rows', () => {
+  it('shows every agent a page at a time: yours first, none folded away, then the ones shared with you', async () => {
     renderApp('/router')
     await ready()
-    expect(folded()).toHaveTextContent(copy.foldedTitle('14'))
-    expect(folded()).toHaveTextContent(
-      copy.foldedDetail('anthropic-default', copy.yourKey('ANTHROPIC_API_KEY')),
+    // The viewer's 19 come first, each on its own row whatever its routing: ten here, nine on the next page.
+    expect(dataRows()).toHaveLength(AGENTS_PAGE)
+    expect(dataRows().some((r) => r.hasAttribute('data-shared'))).toBe(false)
+    expect(rowOf('Doc Writer')).toHaveTextContent(copy.source.default)
+    expect(screen.getByText(copy.pageRange('1', '10', '138'))).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('link', { name: 'Go to next page' }))
+    await waitFor(() =>
+      expect(screen.getByText(copy.pageRange('11', '20', '138'))).toBeInTheDocument(),
     )
-    await waitFor(() => expect(folded()).toHaveTextContent(/\$[\d.,]+ · [\d,]+ calls in 30 days/))
-    expect(toggle()).toHaveAttribute('aria-expanded', 'false')
-    expect(within(agentsTable()).queryByRole('link', { name: 'Doc Writer' })).toBeNull()
-    // The ones worth a look stay: attached and overridden agents.
-    expect(within(agentsTable()).getByRole('link', { name: 'Research Agent' })).toBeInTheDocument()
+    // Then the ones shared with them: the page's last row is the first.
+    expect(dataRows().map((r) => r.hasAttribute('data-shared'))).toEqual([
+      ...Array<boolean>(9).fill(false),
+      true,
+    ])
+    await userEvent.click(screen.getByRole('link', { name: 'Go to next page' }))
+    await waitFor(() => expect(dataRows().every((r) => r.hasAttribute('data-shared'))).toBe(true))
   })
 
-  it('Show all opens the group and the choice is remembered', async () => {
-    renderApp('/router')
-    await ready()
-    await userEvent.click(toggle())
-    expect(toggle()).toHaveAttribute('aria-expanded', 'true')
-    expect(toggle()).toHaveTextContent(copy.foldedHide)
-    expect(within(agentsTable()).getByRole('link', { name: 'Doc Writer' })).toBeInTheDocument()
-    expect(localStorage.getItem('openruntime.router.defaultsOpen')).toBe('open')
-  })
-
-  it('the "on your default" filter lists those agents unfolded', async () => {
+  it('the "on your default" filter lists those agents, and pages them too', async () => {
     renderApp('/router?source=default')
     await ready()
-    expect(folded()).toBeNull()
-    expect(within(agentsTable()).getAllByRole('row')).toHaveLength(1 + 14)
+    expect(dataRows()).toHaveLength(AGENTS_PAGE)
+    expect(screen.getByText(copy.pageRange('1', '10', '14'))).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('link', { name: 'Go to next page' }))
+    await waitFor(() => expect(dataRows()).toHaveLength(4))
   })
 
-  it('an agent moved onto the default on this page stays visible after the save', async () => {
+  it('Spend sorts the largest first, then the smallest, and Agent sorts by name', async () => {
+    renderApp('/router')
+    await ready()
+    const head = (name: RegExp) => screen.getByRole('columnheader', { name })
+    const spendOf = (r: HTMLElement) => Number(/\$([\d.,]+)/.exec(r.textContent)?.[1] ?? NaN)
+    await waitFor(() => expect(rowOf('Code Reviewer')).toHaveTextContent(/\$[\d.,]+/))
+    await userEvent.click(within(head(/^Spend/)).getByRole('button'))
+    expect(head(/^Spend/)).toHaveAttribute('aria-sort', 'descending')
+    const down = dataRows()
+      .map(spendOf)
+      .filter((n) => !Number.isNaN(n))
+    expect(down.length).toBeGreaterThan(2)
+    expect(down).toEqual([...down].sort((a, b) => b - a))
+    await userEvent.click(within(head(/^Spend/)).getByRole('button'))
+    expect(head(/^Spend/)).toHaveAttribute('aria-sort', 'ascending')
+    const up = dataRows()
+      .map(spendOf)
+      .filter((n) => !Number.isNaN(n))
+    expect(up).toEqual([...up].sort((a, b) => a - b))
+    // By name, the viewer's agents and the shared ones mix.
+    await userEvent.click(within(head(/^Agent/)).getByRole('button'))
+    expect(head(/^Agent/)).toHaveAttribute('aria-sort', 'ascending')
+    expect(head(/^Spend/)).not.toHaveAttribute('aria-sort')
+    const names = dataRows().map((r) => within(r).getAllByRole('link')[0]!.textContent)
+    expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b)))
+    expect(dataRows().some((r) => r.hasAttribute('data-shared'))).toBe(true)
+  })
+
+  it('a click on a row opens its Change; a click on its tick box or its name does not', async () => {
+    renderApp('/router?source=attached')
+    await ready()
+    const row = rowOf('Research Agent')
+    await userEvent.click(within(row).getByRole('checkbox'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await userEvent.click(within(row).getAllByRole('cell')[4]!)
+    expect(
+      await screen.findByRole('dialog', { name: copy.routingTitle('Research Agent') }),
+    ).toBeInTheDocument()
+  })
+
+  it('an agent moved onto the default on this page stays in its place, and the tab counts it', async () => {
     renderApp('/router')
     await ready()
     await userEvent.click(
@@ -68,10 +110,7 @@ describe('Your agents folding', () => {
     await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
     await within(sheet).findByText(copy.savedPlan('Code Reviewer'))
     await userEvent.click(within(sheet).getByRole('button', { name: copy.done }))
-    const reviewer = await within(agentsTable()).findByRole('link', { name: 'Code Reviewer' })
-    await waitFor(() => expect(reviewer.closest('tr')).toHaveTextContent(copy.source.default))
-    // It shows above the group, so the group says "more" and agrees with the strip's 15.
-    expect(folded()).toHaveTextContent(copy.foldedTitleMore('14'))
+    await waitFor(() => expect(rowOf('Code Reviewer')).toHaveTextContent(copy.source.default))
     expect(
       within(screen.getByRole('tablist', { name: copy.summaryLabel })).getByRole('tab', {
         name: /^15 on your default/,
@@ -79,7 +118,7 @@ describe('Your agents folding', () => {
     ).toBeInTheDocument()
   })
 
-  it('a search appears from 20 agents, matches names, and unfolds while it narrows', async () => {
+  it('a search appears from 20 agents and matches names across pages', async () => {
     const base = seed.agents.find((a) => !a.deleted)!
     const many = Array.from({ length: 22 }, (_, i) => ({
       ...base,
@@ -115,20 +154,19 @@ describe('Your agents folding', () => {
     renderApp('/router')
     const search = await screen.findByRole('searchbox', { name: copy.searchAgents })
     await ready()
-    expect(folded()).toHaveTextContent(copy.foldedTitle('22'))
+    expect(dataRows()).toHaveLength(AGENTS_PAGE)
+    expect(screen.getByText(copy.pageRange('1', '10', '22'))).toBeInTheDocument()
     await userEvent.type(search, 'needle')
-    expect(folded()).toBeNull()
-    expect(within(agentsTable()).getAllByRole('row')).toHaveLength(2)
+    expect(dataRows()).toHaveLength(1)
     expect(within(agentsTable()).getByRole('link', { name: 'Needle Agent' })).toBeInTheDocument()
     await userEvent.clear(search)
     await userEvent.type(search, 'zzz')
     expect(screen.getByText(copy.searchNone('zzz'))).toBeInTheDocument()
   })
 
-  it('a routing change from inside the open group returns focus to that agent’s button in its new place', async () => {
+  it('a routing change returns focus to that agent’s button', async () => {
     renderApp('/router')
     await ready()
-    await userEvent.click(toggle())
     const name = `${copy.changeRouting}: Doc Writer`
     await userEvent.click(within(agentsTable()).getByRole('button', { name }))
     const sheet = await screen.findByRole('dialog', { name: copy.routingTitle('Doc Writer') })
@@ -141,20 +179,13 @@ describe('Your agents folding', () => {
     )
   })
 
-  it('filtering with the group open never shows an agent twice', async () => {
-    renderApp('/router')
-    await ready()
-    await userEvent.click(toggle())
-    await userEvent.click(
-      within(screen.getByRole('tablist', { name: copy.summaryLabel })).getByRole('tab', {
-        name: /on your default/,
-      }),
-    )
-    await waitFor(() => expect(folded()).toBeNull())
-    expect(within(agentsTable()).getAllByRole('link', { name: 'Doc Writer' })).toHaveLength(1)
-  })
-
   it('under 20 agents there is no search', async () => {
+    // The viewer's 19 and none shared with them (the directory lists nothing of anyone else's).
+    server.use(
+      http.get('/api/agents', ({ request }) =>
+        new URL(request.url).searchParams.has('owner') ? undefined : HttpResponse.json([]),
+      ),
+    )
     renderApp('/router')
     await ready()
     expect(screen.queryByRole('searchbox', { name: copy.searchAgents })).toBeNull()
@@ -191,10 +222,12 @@ describe('How routing works', () => {
     await userEvent.click(screen.getByRole('button', { name: copy.howItWorks }))
     await userEvent.click(await screen.findByRole('button', { name: copy.howShowDefaults }))
     await waitFor(() => expect(router.state.location.search).toEqual({ source: 'default' }))
-    expect(folded()).toBeNull()
+    await waitFor(() =>
+      expect(screen.getByText(copy.pageRange('1', '10', '14'))).toBeInTheDocument(),
+    )
   })
 
-  it('axe: the explainer open and the folded agents', async () => {
+  it('axe: the explainer open over the paged table', async () => {
     renderApp('/router')
     await ready()
     await userEvent.click(screen.getByRole('button', { name: copy.howItWorks }))

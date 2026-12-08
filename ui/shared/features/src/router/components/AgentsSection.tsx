@@ -1,16 +1,25 @@
 /**
- * Your agents (plan §4.2): one row per owned agent with its configured routing, key, 30-day router spend and
- * "Change routing". Each row's routing arrives separately (fan-out), so a pending or failed row never blocks
- * the others. Agents that just follow your default fold into one summary row (the rest are the ones worth a look);
- * a name search appears from AGENT_SEARCH_MIN agents.
+ * Agents (plan §4.2): one row per agent the viewer owns, then per agent shared with them, a page at a time. An owned
+ * row has its configured routing, key, 30-day router spend and Change (the routing sheet); a shared one is SharedRow.
+ * Each row's routing arrives separately (fan-out), so a pending or failed row never blocks the others. Agent and
+ * Spend sort; a name search appears from AGENT_SEARCH_MIN agents. The viewer's own rows can be ticked to give several
+ * agents one config in a single write (the bar above the table).
  */
 import { Link } from '@tanstack/react-router'
-import { m } from 'motion/react'
-import { Bot, ChevronRight, RotateCw, SearchX } from 'lucide-react'
-import { useId, useState, type ReactNode } from 'react'
+import { ArrowDown, ArrowUp, Bot, RotateCw, SearchX } from 'lucide-react'
+import { useState, type ReactNode } from 'react'
+import { Pager } from '@nasiko/ui/composites/pager'
 import { SearchInput } from '@nasiko/ui/composites/search-input'
 import { EmptyState } from '@nasiko/ui/composites/state-card'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
+import { Checkbox } from '@nasiko/ui/primitives/checkbox'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@nasiko/ui/primitives/select'
 import {
   Table,
   TableBody,
@@ -23,42 +32,68 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/t
 import { AgentLinkTo, AgentMark } from '@nasiko/features/agents/components/bits'
 import { harnessIntegration, isHarness } from '@nasiko/features/agents/status'
 import type { Agent } from '@nasiko/features/agents/types'
-import { fmtInt, fmtLocalTime, fmtMoney } from '@nasiko/ui/lib/format'
-import { transitions } from '@nasiko/ui/lib/motion'
+import { fmtInt, fmtLocalTime } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
+import { useAnnounce } from '../announce'
+import { useBatchAttach } from '../api'
 import { copy } from '../copy'
-import { PREF_DEFAULTS, readOpen, writeOpen } from '../prefs'
+import { rowClick } from '../focus'
+import { routerError } from '../errors'
+import { sourceLabel } from '../format'
+import { matchesAgent, routingUnsupported, type RowRead } from '../routing'
+import { AGENT_SEARCH_MIN, AGENTS_PAGE, CONFIG_CACHE_SECONDS } from '../tuning'
+import type { LlmConfig } from '../types'
 import {
-  groupAgentRows,
-  keySource,
-  matchesAgent,
-  routingSentence,
-  routingUnsupported,
-  type RowRead,
-} from '../routing'
-import { AGENT_SEARCH_MIN, CONFIG_CACHE_SECONDS, DEFAULT_GROUP_MIN } from '../tuning'
-import type { AgentUsage } from '../types'
-import { KeySourceChip, LinkButton, SentenceText, SourceBadge } from './bits'
+  CELL,
+  CHANGE_BUTTON,
+  ModelCell,
+  PaidCell,
+  ROW,
+  ROW_OPENS,
+  ROW_STILL,
+  SpendCell,
+  type SpendState,
+} from './agentCells'
+import { LinkButton } from './bits'
+import { SharedRow, type SharedAgents } from './SharedRows'
 
 export interface AgentRow {
   agent: Agent
   read: RowRead
 }
 
-export interface SpendState {
-  byAgent: Map<string, AgentUsage>
-  failed: boolean
-  pending: boolean
-  /** Calls from rows the page dropped (deleted agents, other owners). */
-  dropped: number
-  partial: boolean
-  anyUnpriced: boolean
-}
-
-// A table from md (plan §4.2). Below 768 px each row stacks, and the header stays for screen readers only.
-const ROW = 'text-sm hover:bg-transparent max-md:grid max-md:gap-1.5 max-md:px-4 max-md:py-2.5'
-const CELL = 'p-0 whitespace-normal max-md:block md:px-1.5 md:py-2.5 md:first:pl-4 md:last:pr-4'
 const HEAD = 'h-auto px-1.5 py-2 text-xs text-muted-foreground first:pl-4 last:pr-4'
+/** The bulk bar's choice for "detach": a config id is a UUID, so it cannot collide. */
+const FOLLOW_DEFAULT = 'default'
+
+/** An agent whose routing this page can change: it read, and the router can route it. */
+const changeable = (r: AgentRow) =>
+  r.read.state === 'ok' && !routingUnsupported(harnessIntegration(r.agent))
+
+/** A row of the table: an agent of the viewer's own (with its routing read), or one shared with them. */
+interface Item {
+  agent: Agent
+  row?: AgentRow
+}
+type SortKey = 'agent' | 'spend'
+interface Sort {
+  key: SortKey
+  up: boolean
+}
+const nameOf = (a: Agent) => a.display_name || a.name
+// Not in copy.ts: that module is in an app's shell chunk, whose size budget has no room left.
+const SHARED_LIST_FAILED = 'Couldn’t list the agents shared with you'
+
+/** By name, or by 30-day spend with agents that have none last whichever way it runs; ties by name. */
+const compare = (sort: Sort, spend: SpendState) => (a: Item, b: Item) => {
+  const dir = sort.up ? 1 : -1
+  const byName = nameOf(a.agent).localeCompare(nameOf(b.agent))
+  if (sort.key === 'agent') return dir * byName
+  const cost = (i: Item) => spend.byAgent.get(i.agent.id)?.total_cost_usd
+  const [x, y] = [cost(a), cost(b)]
+  if (x === undefined || y === undefined) return x === y ? byName : x === undefined ? 1 : -1
+  return dir * (x - y) || byName
+}
 
 export function AgentsSection({
   rows,
@@ -70,7 +105,19 @@ export function AgentsSection({
   onShowConfig,
   filterLabel,
   filters,
+  configs,
+  onBulkSaved,
+  shared,
+  sharedOnly,
 }: {
+  /** The Shared with you tab: no agents of the viewer's own, so an empty table says nothing is shared. */
+  sharedOnly: boolean
+  /** The agents others shared with the viewer: rows of the same table, after their own. */
+  shared: SharedAgents
+  /** The viewer's configs, for the bar that sets one on every ticked agent. */
+  configs: readonly LlmConfig[] | undefined
+  /** After a bulk save: the agents changed and when, for each row's "Updated" marker. */
+  onBulkSaved: (ids: readonly string[], at: number) => void
   rows: readonly AgentRow[]
   /** All owned agents, before a filter: decides whether the search shows (so a filter never hides a typed query). */
   total: number
@@ -85,26 +132,53 @@ export function AgentsSection({
   /** The routing summary's filter tabs: the left of the table's toolbar. */
   filters: ReactNode
 }) {
-  const ids = useId()
   const [query, setQuery] = useState('')
-  const [open, setOpen] = useState(() => readOpen(PREF_DEFAULTS) ?? false)
-  const searchable = total >= AGENT_SEARCH_MIN
-  const visible = searchable ? rows.filter((r) => matchesAgent(r.agent, query)) : rows
-  const { shown, folded } = groupAgentRows(visible, {
-    narrowed: !!filterLabel || !!query.trim(),
-    recent: new Set(updated.keys()),
-    min: DEFAULT_GROUP_MIN,
-  })
-  const toggle = () => {
-    setOpen(!open)
-    writeOpen(PREF_DEFAULTS, !open)
+  const [sort, setSort] = useState<Sort | null>(null)
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set())
+  const [paging, setPaging] = useState({ view: '', page: 0 })
+  const searchable = total + shared.count >= AGENT_SEARCH_MIN
+  const q = searchable ? query : ''
+  // The viewer's own agents, then the ones shared with them, each by name; a sort mixes the two.
+  const items = [
+    ...rows.map((row): Item => ({ agent: row.agent, row })),
+    ...shared.agents.map((agent): Item => ({ agent })),
+  ].filter((i) => matchesAgent(i.agent, q))
+  if (sort) items.sort(compare(sort, spend))
+  // A page at a time, on every tab: a shared row is a read of its own, so only the page's are made. Another filter,
+  // search or sort is another list, which starts on its first page.
+  const view = `${filterLabel}|${q.trim()}|${sort?.key}|${sort?.up}`
+  const pages = Math.max(1, Math.ceil(items.length / AGENTS_PAGE))
+  const page = paging.view === view ? Math.min(paging.page, pages - 1) : 0
+  const shown = items.slice(page * AGENTS_PAGE, (page + 1) * AGENTS_PAGE)
+  const mine = (list: readonly Item[]) =>
+    list.flatMap((i) => (i.row && changeable(i.row) ? [i.agent.id] : []))
+  // The sheet steps through the viewer's own agents on the page, as shown; rows whose routing didn't read can't be
+  // changed, so they're skipped, and so are harnesses the LLM router can't route (Cursor).
+  const order = mine(shown)
+  // A tick only counts while its row is in view, so a page, filter or search never leaves hidden agents in a bulk
+  // change. A shared agent can be ticked with the viewer's own: one write sets both.
+  const tickable = shown.flatMap((i) => (!i.row || changeable(i.row) ? [i.agent.id] : []))
+  const chosen = tickable.filter((id) => ticked.has(id))
+  const tick = (ids: readonly string[], on: boolean) =>
+    setTicked((prev) => {
+      const next = new Set(prev)
+      for (const id of ids) {
+        if (on) next.add(id)
+        else next.delete(id)
+      }
+      return next
+    })
+  const sortBy = (key: SortKey) =>
+    // Names start A to Z, spend starts with the largest.
+    setSort(sort?.key === key ? { key, up: !sort.up } : { key, up: key === 'agent' })
+  const ariaSort = (key: SortKey) =>
+    sort?.key === key ? (sort.up ? 'ascending' : 'descending') : undefined
+  const arrow = (key: SortKey) => {
+    if (sort?.key !== key) return null
+    const Icon = sort.up ? ArrowUp : ArrowDown
+    return <Icon className="size-3" aria-hidden />
   }
-  // The sheet steps through the rows as shown: the visible group, then the folded one when open; rows whose
-  // routing didn't read can't be changed, so they're skipped, and so are harnesses the LLM router can't route
-  // (Cursor): their Change routing is off, and Previous/Next mustn't reach them either.
-  const order = [...shown, ...(open ? folded : [])]
-    .filter((r) => r.read.state === 'ok' && !routingUnsupported(harnessIntegration(r.agent)))
-    .map((r) => r.agent.id)
+  const none = rows.length + shared.agents.length === 0 && !shared.failed
   const row = (r: AgentRow) => (
     <Row
       key={r.agent.id}
@@ -114,6 +188,8 @@ export function AgentsSection({
       onChange={() => onChange(r.agent, order)}
       onRetry={() => onRetry(r.agent.id)}
       onShowConfig={onShowConfig}
+      ticked={ticked.has(r.agent.id)}
+      onTick={changeable(r) ? (on) => tick([r.agent.id], on) : undefined}
     />
   )
   return (
@@ -123,10 +199,12 @@ export function AgentsSection({
       aria-labelledby="router-agents-h"
       className="scroll-mt-4"
     >
-      {/* The tab names the section; the heading stays for screen readers and as the focus target of "Show them". */}
-      <h2 id="router-agents-h" tabIndex={-1} className="sr-only">
-        {copy.agentsTitle}
-      </h2>
+      <div className="mb-2">
+        <h2 id="router-agents-h" tabIndex={-1} className="text-base font-medium outline-none">
+          {copy.agentsTitle}
+        </h2>
+        <p className="text-sm text-muted-foreground">{copy.agentsSub}</p>
+      </div>
       {/* One object: the toolbar is the table's top edge, so its filters read as the table's own. */}
       <div className="rounded-lg border border-border bg-card">
         <div
@@ -144,15 +222,19 @@ export function AgentsSection({
             />
           ) : null}
         </div>
-        {rows.length > 0 && visible.length === 0 ? (
+        {!none && items.length === 0 && q.trim() ? (
           <EmptyState icon={SearchX} title={copy.searchNone(query.trim())} className="border-0">
             {copy.searchNoneText}
           </EmptyState>
-        ) : rows.length === 0 ? (
+        ) : none ? (
           filterLabel ? (
             // The All tab above clears the filter.
-            <EmptyState icon={SearchX} title={copy.noneInFilter} className="border-0">
-              {copy.noneInFilterText}
+            <EmptyState
+              icon={SearchX}
+              title={sharedOnly ? copy.noneShared : copy.noneInFilter}
+              className="border-0"
+            >
+              {sharedOnly ? copy.noneSharedText : copy.noneInFilterText}
             </EmptyState>
           ) : (
             <EmptyState
@@ -178,59 +260,106 @@ export function AgentsSection({
           )
         ) : (
           <>
+            {chosen.length ? (
+              <BulkBar
+                ids={chosen}
+                configs={configs ?? []}
+                onClear={() => setTicked(new Set())}
+                onSaved={(at) => {
+                  onBulkSaved(chosen, at)
+                  setTicked(new Set())
+                }}
+              />
+            ) : null}
             <Table aria-label={copy.agentsTitle} className="max-md:block md:table-fixed">
               <TableHeader className="max-md:sr-only">
                 <TableRow className="hover:bg-transparent">
-                  <TableHead className={HEAD}>{copy.colAgent}</TableHead>
-                  <TableHead className={cn(HEAD, 'w-28')}>{copy.colSource}</TableHead>
-                  <TableHead className={cn(HEAD, 'w-[32%]')}>{copy.colRouting}</TableHead>
-                  <TableHead className={HEAD}>{copy.colKey}</TableHead>
-                  <TableHead className={cn(HEAD, 'w-34 text-right')}>
+                  <TableHead className={cn(HEAD, 'w-10')}>
+                    <Checkbox
+                      aria-label={copy.selectAll}
+                      disabled={!tickable.length}
+                      checked={tickable.length > 0 && chosen.length === tickable.length}
+                      indeterminate={chosen.length > 0 && chosen.length < tickable.length}
+                      onCheckedChange={(on) => tick(tickable, on)}
+                    />
+                  </TableHead>
+                  <TableHead className={HEAD} aria-sort={ariaSort('agent')}>
+                    <LinkButton
+                      className="inline-flex items-center gap-1 text-xs font-medium text-inherit hover:text-foreground hover:no-underline"
+                      onClick={() => sortBy('agent')}
+                    >
+                      {copy.colAgent}
+                      {arrow('agent')}
+                    </LinkButton>
+                  </TableHead>
+                  <TableHead className={cn(HEAD, 'w-[11%]')}>{copy.colOwner}</TableHead>
+                  <TableHead className={cn(HEAD, 'w-[17%]')}>{copy.colConfig}</TableHead>
+                  <TableHead className={cn(HEAD, 'w-[19%]')}>{copy.colModel}</TableHead>
+                  <TableHead className={cn(HEAD, 'w-[10%]')}>{copy.colPaid}</TableHead>
+                  <TableHead className={cn(HEAD, 'w-28 text-right')} aria-sort={ariaSort('spend')}>
                     <Tooltip>
                       <TooltipTrigger
                         render={
-                          <LinkButton className="font-medium text-inherit underline decoration-dotted" />
+                          <LinkButton
+                            className="inline-flex items-center gap-1 font-medium text-inherit underline decoration-dotted"
+                            onClick={() => sortBy('spend')}
+                          />
                         }
                       >
                         {copy.colSpend}
+                        {arrow('spend')}
                       </TooltipTrigger>
                       <TooltipContent className="max-w-xs">{copy.spendTip}</TooltipContent>
                     </Tooltip>
                   </TableHead>
-                  <TableHead className={cn(HEAD, 'w-32')}>
+                  <TableHead className={cn(HEAD, 'w-24')}>
                     <span className="sr-only">{copy.colActions}</span>
                   </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody className="max-md:block">
-                {shown.map(row)}
-                {folded.length ? (
-                  <FoldedRow
-                    rows={folded}
-                    spend={spend}
-                    open={open}
-                    controls={`${ids}-defaults`}
-                    onToggle={toggle}
-                    more={shown.some(
-                      (r) => r.read.state === 'ok' && r.read.routing.source === 'owner-default',
-                    )}
-                  />
-                ) : null}
+                {shown.map((i) =>
+                  i.row ? (
+                    row(i.row)
+                  ) : (
+                    <SharedRow
+                      key={i.agent.id}
+                      agent={i.agent}
+                      configs={configs ?? []}
+                      spend={spend}
+                      onShowConfig={onShowConfig}
+                      ticked={ticked.has(i.agent.id)}
+                      onTick={(on) => tick([i.agent.id], on)}
+                    />
+                  ),
+                )}
               </TableBody>
-              {/* Fades in only: an exit animation would keep the old rows on screen (and clickable) while the same agents
-                already render above when a filter, search or save unfolds the group. */}
-              {folded.length && open ? (
-                <m.tbody
-                  id={`${ids}-defaults`}
-                  className="border-t border-border max-md:block [&_tr:last-child]:border-0"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={transitions.disclosure}
-                >
-                  {folded.map(row)}
-                </m.tbody>
-              ) : null}
             </Table>
+            {shared.failed ? (
+              <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-2 text-sm">
+                <span className="text-destructive">{SHARED_LIST_FAILED}</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 pointer-coarse:min-h-11"
+                  onClick={shared.onRetry}
+                >
+                  {copy.retry}
+                </Button>
+              </div>
+            ) : null}
+            {pages > 1 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2 text-xs text-muted-foreground">
+                <span>
+                  {copy.pageRange(
+                    fmtInt(page * AGENTS_PAGE + 1),
+                    fmtInt(page * AGENTS_PAGE + shown.length),
+                    fmtInt(items.length),
+                  )}
+                </span>
+                <Pager page={page} pages={pages} onPage={(n) => setPaging({ view, page: n })} />
+              </div>
+            ) : null}
             <Footer spend={spend} />
           </>
         )}
@@ -246,6 +375,8 @@ function Row({
   onChange,
   onRetry,
   onShowConfig,
+  ticked,
+  onTick,
 }: {
   row: AgentRow
   spend: SpendState
@@ -253,46 +384,81 @@ function Row({
   onChange: () => void
   onRetry: () => void
   onShowConfig: (id: string) => void
+  ticked: boolean
+  /** Absent when this agent's routing can't be changed here: its box is off. */
+  onTick?: (on: boolean) => void
 }) {
   const { agent, read } = row
   const name = agent.display_name || agent.name
   const harness = isHarness(agent)
   const unsupported = routingUnsupported(harnessIntegration(agent))
   const config = read.state === 'ok' ? read.routing.llm_config : null
+  const canChange = read.state === 'ok' && !unsupported
   return (
-    <TableRow data-agent={agent.id} className={ROW}>
+    <TableRow
+      data-agent={agent.id}
+      data-state={ticked ? 'selected' : undefined}
+      className={cn(ROW, canChange ? ROW_OPENS : ROW_STILL)}
+      onClick={canChange ? rowClick(onChange) : undefined}
+    >
+      <TableCell data-row-own-click className={CELL}>
+        <Checkbox
+          aria-label={copy.selectAgent(name)}
+          disabled={!onTick}
+          checked={ticked}
+          onCheckedChange={(on) => onTick?.(on)}
+        />
+      </TableCell>
       <TableCell className={CELL}>
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 items-center gap-2" title={name}>
           <AgentMark name={name} size={28} />
           <div className="min-w-0">
             <AgentLinkTo id={agent.id} className="block truncate font-medium">
               {name}
             </AgentLinkTo>
-            {harness ? (
-              <span className="text-xs text-muted-foreground">{copy.codingHarness}</span>
+            {unsupported ? (
+              <span
+                id={`routing-unsupported-${agent.id}`}
+                className="block truncate text-xs text-muted-foreground"
+                title={copy.routingUnsupported}
+              >
+                {copy.routingUnsupported}
+              </span>
+            ) : harness ? (
+              <span className="sr-only">{copy.codingHarness}</span>
             ) : null}
           </div>
         </div>
       </TableCell>
+      <TableCell className={cn(CELL, 'text-muted-foreground max-md:hidden')}>
+        {copy.ownerYou}
+      </TableCell>
       {read.state === 'ok' ? (
         <>
-          <TableCell className={CELL}>
-            <SourceBadge source={read.routing.source} />
-          </TableCell>
-          <TableCell className={cn(CELL, 'min-w-0 text-muted-foreground')}>
+          <TableCell className={cn(CELL, 'min-w-0')} data-source={read.routing.source}>
             {config ? (
-              <LinkButton
-                className="block max-w-full truncate text-xs text-foreground"
-                onClick={() => onShowConfig(config.id)}
-              >
-                {config.name}
-              </LinkButton>
-            ) : null}
-            <SentenceText
-              sentence={routingSentence(read.routing.llm_config, read.routing.pinned_model)}
-            />
+              <span className="flex min-w-0 items-baseline gap-2">
+                <LinkButton
+                  className="block min-w-0 truncate text-sm font-normal text-foreground"
+                  onClick={() => onShowConfig(config.id)}
+                >
+                  {config.name}
+                </LinkButton>
+                {/* A row on the viewer's default says so beside the config's name. */}
+                {read.routing.source === 'owner-default' ? (
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {sourceLabel(read.routing.source, true)}
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">{copy.source.none}</span>
+            )}
+          </TableCell>
+          <TableCell className={cn(CELL, 'min-w-0')}>
+            <ModelCell config={config} pinned={read.routing.pinned_model} />
             {updatedAt ? (
-              <span className="block text-xs">
+              <span className="block text-xs text-muted-foreground">
                 {copy.updatedMarker(
                   fmtLocalTime(updatedAt),
                   fmtLocalTime(updatedAt + CONFIG_CACHE_SECONDS * 1000),
@@ -301,7 +467,7 @@ function Row({
             ) : null}
           </TableCell>
           <TableCell className={cn(CELL, 'min-w-0')}>
-            <KeySourceChip source={keySource(read.routing.llm_config)} />
+            <PaidCell config={config} />
           </TableCell>
         </>
       ) : read.state === 'pending' ? (
@@ -330,132 +496,100 @@ function Row({
         <Button
           size="sm"
           variant="ghost"
-          className="h-8 px-2 text-primary-text pointer-coarse:min-h-11"
+          className={CHANGE_BUTTON}
           data-agent-id={agent.id}
           onClick={onChange}
-          disabled={read.state !== 'ok' || unsupported}
+          disabled={!canChange}
           aria-label={`${copy.changeRouting}: ${name}`}
           aria-describedby={unsupported ? `routing-unsupported-${agent.id}` : undefined}
         >
-          {copy.changeRouting}
+          {copy.changeShort}
         </Button>
-        {unsupported ? (
-          <span
-            id={`routing-unsupported-${agent.id}`}
-            className="block text-xs text-muted-foreground md:ml-auto md:max-w-48"
-          >
-            {copy.routingUnsupported}
-          </span>
-        ) : null}
       </TableCell>
     </TableRow>
   )
 }
 
-function SpendCell({ agentId, spend }: { agentId: string; spend: SpendState }) {
-  if (spend.pending) return <span aria-busy="true">…</span>
-  // The reason is shown once, in the footer; each cell only marks the gap.
-  if (spend.failed)
-    return (
-      <span>
-        <span aria-hidden>—</span>
-        <span className="sr-only">{copy.spendFailed}</span>
-      </span>
-    )
-  const u = spend.byAgent.get(agentId)
-  if (!u || u.traces === 0) return <span>{copy.spendNone}</span>
-  // COALESCE(SUM(cost_usd), 0): calls with no price add $0, so $0 with calls means unpriced.
-  const unpriced = u.total_cost_usd === 0
-  return (
-    <span>
-      {copy.spendValue(
-        `${fmtMoney(u.total_cost_usd)}${unpriced ? copy.unpricedMark : ''}`,
-        fmtInt(u.traces),
-      )}
-    </span>
-  )
-}
-
-/** The agents on your default, as one row: what they share, their spend together, and Show all / Hide. */
-function FoldedRow({
-  rows,
-  spend,
-  open,
-  controls,
-  onToggle,
-  more,
+/** One config for every ticked agent, in one write (`useBatchAttach`): they all change or none does. */
+function BulkBar({
+  ids,
+  configs,
+  onClear,
+  onSaved,
 }: {
-  rows: readonly AgentRow[]
-  spend: SpendState
-  open: boolean
-  controls: string
-  onToggle: () => void
-  /** Some agents on the default already show above (overridden, or just changed): the title says "more". */
-  more: boolean
+  ids: readonly string[]
+  configs: readonly LlmConfig[]
+  onClear: () => void
+  onSaved: (at: number) => void
 }) {
-  const first = rows[0]?.read
-  const config = first?.state === 'ok' ? first.routing.llm_config : null
-  const key = keySource(config)
-  const total = rows.reduce(
-    (t, r) => {
-      const u = spend.byAgent.get(r.agent.id)
-      // $0 with calls means unpriced (COALESCE), as SpendCell marks it.
-      return u
-        ? {
-            cost: t.cost + u.total_cost_usd,
-            calls: t.calls + u.traces,
-            unpriced: t.unpriced || (u.traces > 0 && u.total_cost_usd === 0),
-          }
-        : t
-    },
-    { cost: 0, calls: 0, unpriced: false },
-  )
+  const [choice, setChoice] = useState<string | null>(null)
+  const save = useBatchAttach()
+  const announce = useAnnounce()
+  const apply = () => {
+    if (!choice) return
+    const config = configs.find((c) => c.id === choice)
+    save.mutate(
+      { agentIds: ids, configId: config ? config.id : null },
+      {
+        onSuccess: () => {
+          announce(
+            config ? copy.bulkSaved(ids.length, config.name) : copy.bulkSavedDefault(ids.length),
+          )
+          onSaved(Date.now())
+        },
+      },
+    )
+  }
   return (
-    <TableRow data-folded className="bg-muted/30 hover:bg-muted/30 max-md:block">
-      <TableCell colSpan={6} className="p-0 max-md:block">
+    <div
+      role="region"
+      aria-label={copy.bulkLabel}
+      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-accent/40 px-4 py-2 text-sm"
+    >
+      <span className="font-medium">{copy.bulkCount(ids.length)}</span>
+      <span className="text-xs text-muted-foreground">{copy.bulkNote}</span>
+      <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+        <Select value={choice} disabled={save.isPending} onValueChange={(v) => setChoice(v)}>
+          <SelectTrigger
+            size="sm"
+            aria-label={copy.bulkPick}
+            className="min-w-44 bg-card pointer-coarse:min-h-11"
+          >
+            <SelectValue placeholder={copy.bulkPlaceholder} />
+          </SelectTrigger>
+          <SelectContent>
+            {configs.map((c) => (
+              <SelectItem key={c.id} value={c.id}>
+                {c.name}
+              </SelectItem>
+            ))}
+            <SelectItem value={FOLLOW_DEFAULT}>{copy.bulkDefault}</SelectItem>
+          </SelectContent>
+        </Select>
         <Button
-          variant="ghost"
-          aria-expanded={open}
-          aria-controls={controls}
-          onClick={onToggle}
-          className="h-auto w-full flex-wrap justify-start gap-x-3 gap-y-1 rounded-none px-4 py-2.5 text-left font-normal whitespace-normal hover:bg-muted/60 has-[>svg]:px-4 pointer-coarse:min-h-11"
+          size="sm"
+          className="pointer-coarse:min-h-11"
+          disabled={!choice || save.isPending}
+          onClick={apply}
         >
-          <ChevronRight
-            className={cn(
-              'size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none',
-              open && 'rotate-90',
-            )}
-            aria-hidden
-          />
-          <span className="font-medium">
-            {more
-              ? copy.foldedTitleMore(fmtInt(rows.length))
-              : copy.foldedTitle(fmtInt(rows.length))}
-          </span>
-          {config ? (
-            <span className="text-muted-foreground">
-              {copy.foldedDetail(
-                config.name,
-                key.kind === 'user' ? copy.yourKey(key.secret) : copy.platformKey,
-              )}
-            </span>
-          ) : null}
-          <span className="ml-auto flex items-center gap-3">
-            {!spend.pending && !spend.failed && total.calls ? (
-              <span className="text-muted-foreground">
-                {copy.foldedSpend(
-                  `${fmtMoney(total.cost)}${total.unpriced ? copy.unpricedMark : ''}`,
-                  fmtInt(total.calls),
-                )}
-              </span>
-            ) : null}
-            <span className="font-medium text-primary-text">
-              {open ? copy.foldedHide : copy.foldedShow(fmtInt(rows.length))}
-            </span>
-          </span>
+          {save.isPending ? copy.saving : copy.bulkApply(ids.length)}
         </Button>
-      </TableCell>
-    </TableRow>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="pointer-coarse:min-h-11"
+          disabled={save.isPending}
+          onClick={onClear}
+        >
+          {copy.bulkClear}
+        </Button>
+      </div>
+      {save.isError ? (
+        <p role="alert" className="basis-full text-xs text-destructive">
+          {routerError(save.error).problem}
+        </p>
+      ) : null}
+    </div>
   )
 }
 

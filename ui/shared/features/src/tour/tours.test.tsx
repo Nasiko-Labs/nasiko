@@ -49,7 +49,7 @@ const PAGES: Record<string, readonly string[]> = {
   '/builds': ['builds-filters', 'builds-panel'],
   '/workflows': ['workflows-toolbar', 'workflows-list'],
   '/workflows/runs': ['runs-filters', 'runs-list'],
-  '/router': ['router-how', 'router-tabs', 'router-agent-filters', 'router-agents'],
+  '/router': ['router-how', 'router-configs', 'router-agent-filters', 'router-agents'],
   '/mcp': ['mcp-toolbar', 'mcp-grid'],
   '/sessions': ['sessions-toolbar', 'sessions-list'],
   [`/sessions/${SHOWCASE_SESSION}`]: [

@@ -1,3 +1,4 @@
+import type { MouseEvent } from 'react'
 import { useCallback, useState } from 'react'
 
 /**
@@ -37,4 +38,15 @@ export function useReturnFocus(open: boolean) {
     },
     [opener],
   )
+}
+
+/**
+ * A click on a row opens its Change, unless it landed on something with a job of its own (a link, a button, the tick
+ * box and its cell) or came from the row's menu, which React bubbles here though it is drawn elsewhere.
+ */
+export const rowClick = (open: () => void) => (e: MouseEvent<HTMLElement>) => {
+  const target = e.target as HTMLElement
+  if (!e.currentTarget.contains(target)) return
+  if (target.closest('a, button, input, [role="checkbox"], [data-row-own-click]')) return
+  open()
 }

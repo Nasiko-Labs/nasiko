@@ -27,6 +27,7 @@ export type To =
   | '/mcp'
   | '/harnesses'
   | '/router'
+  | '/providers'
   | '/tokenops'
   | '/optimization'
 export interface Action {
@@ -235,7 +236,7 @@ export function cardInsight(
         ),
         key: d.providersKey,
         panel: 'models',
-        actions: [{ label: A.providers, to: '/router' }],
+        actions: [{ label: A.providers, to: '/providers' }],
       }
     }
     case 'bill': {

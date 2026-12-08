@@ -178,7 +178,7 @@ describe('the map (the Org / Fleet Runtime / TokenOps board)', () => {
       ['workflows', step.workflows.title, '/workflows/new'],
       ['routers', step.router.title, '/router'],
       ['tools', step.mcp.title, '/mcp'],
-      ['providers', boardCopy.empty.providerKey, '/router?tab=providers'],
+      ['providers', boardCopy.empty.providerKey, '/providers'],
     ] as const)
       expect(within(card(id)).getByRole('link', { name })).toHaveAttribute('href', href)
     // The bill fills from traffic alone: what lands there, no step of its own.

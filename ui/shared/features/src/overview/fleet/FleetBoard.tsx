@@ -552,8 +552,7 @@ function Count({ shown, all }: { shown: number; all: number }) {
 /** Where an empty card's step goes: one of the canvases' setup steps, or a page of its own. */
 interface Go {
   label: string
-  to: StepTo | '/deploy' | '/optimization'
-  search?: { tab: 'providers' }
+  to: StepTo | '/deploy' | '/optimization' | '/providers'
 }
 const stepGo = (id: StepId): Go => ({ label: overviewCopy.needs.setup[id].title, to: STEP_TO[id] })
 /** The ghost rows' name widths, in percent: a short, uneven list rather than a ruler. */
@@ -593,7 +592,7 @@ function Blank({
       {go ? (
         <Link
           to={go.to}
-          search={(go.search ?? {}) as never}
+          search={{} as never}
           {...asButton({ variant: 'outline', size: 'xs', className: 'fb-bgo' })}
         >
           {go.label}
@@ -1141,7 +1140,7 @@ function Providers({
       {providers.length ? null : (
         <Blank
           text={copy.empty.providers}
-          go={{ label: copy.empty.providerKey, to: '/router', search: { tab: 'providers' } }}
+          go={{ label: copy.empty.providerKey, to: '/providers' }}
         />
       )}
       <div className="fb-prows">

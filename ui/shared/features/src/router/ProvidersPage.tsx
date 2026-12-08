@@ -1,0 +1,65 @@
+/**
+ * Model providers: where calls can go. The providers the viewer can use (their own, the ones shared with them, the
+ * built-in ones), then every model those offer in one table to compare. It is the first step of the path: connect a
+ * provider here, use one of its models in a config on the LLM router, and give that config to agents. "Use in a
+ * config" opens the router's config editor on that provider and model (`/router?provider=&model=`).
+ */
+import { useQuery } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
+import { useState } from 'react'
+import { TopBar } from '@nasiko/app-core/shell/TopBar'
+import { meQuery } from '@nasiko/data-access/auth'
+import { PageHeader } from '@nasiko/ui/composites/page-header'
+import { PageLoader } from '@nasiko/ui/composites/page-loader'
+import { useCatalog, useConfigs, useCustomProviders, useRegistry } from './api'
+import { Announcer } from './components/bits'
+import { CustomProviderSheet, type CustomMode } from './components/CustomProviderSheet'
+import { ModelsSection } from './components/ModelsSection'
+import { ProvidersSection } from './components/ProvidersSection'
+import { copy } from './copy'
+
+export function ProvidersPage() {
+  const me = useQuery(meQuery).data
+  const configs = useConfigs()
+  const catalog = useCatalog()
+  const custom = useCustomProviders()
+  const registry = useRegistry()
+  const navigate = useNavigate()
+  const [mode, setMode] = useState<CustomMode | null>(null)
+  const useInConfig = (provider: string, model: string) =>
+    void navigate({ to: '/router', search: { provider, model } })
+  return (
+    <Announcer>
+      <div className="space-y-8">
+        <div className="space-y-3">
+          <TopBar />
+          <PageHeader title={copy.providersPageTitle} description={copy.providersPageSub} />
+        </div>
+        {catalog.isPending ? (
+          <PageLoader label={copy.providersLoading} />
+        ) : (
+          <>
+            <ProvidersSection
+              catalog={catalog}
+              custom={custom}
+              registry={registry}
+              superuser={!!me?.is_superuser}
+              viewer={me?.sub}
+              configs={configs.data}
+              onUse={useInConfig}
+              onAdd={() => setMode({ kind: 'create' })}
+              onEdit={(p) => setMode({ kind: 'edit', provider: p })}
+            />
+            <ModelsSection catalog={catalog} custom={custom.data} onUse={useInConfig} />
+          </>
+        )}
+        <CustomProviderSheet
+          mode={mode}
+          onClose={() => setMode(null)}
+          catalog={catalog.data}
+          onUse={useInConfig}
+        />
+      </div>
+    </Announcer>
+  )
+}

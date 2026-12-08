@@ -452,34 +452,6 @@ export function configWarnings(c: RoutingConfig, ctx: WarnContext): string[] {
   return out
 }
 
-// ─── Your agents: which rows fold (plans/feat-llm-router.md §4.2 amendment, 2026-09-28) ─────────────────────────────
-
-export interface AgentGroups<T> {
-  /** Rows that need a look: attached, overridden, no config, failed or pending reads, and rows just changed. */
-  shown: T[]
-  /** Rows that just follow your default: folded into one summary row (empty when not folding). */
-  folded: T[]
-}
-
-/**
- * Split rows into the ones that stay visible and the ones on your default, which fold once there are `min` of them.
- * Nothing folds while a filter or a search narrows the list (the viewer asked for those rows), and a row changed on
- * this page stays visible so it doesn't vanish into the group after its save.
- */
-export function groupAgentRows<T extends { agent: { id: string }; read: RowRead }>(
-  rows: readonly T[],
-  opts: { narrowed: boolean; recent: ReadonlySet<string>; min: number },
-): AgentGroups<T> {
-  const plain = (r: T) =>
-    r.read.state === 'ok' &&
-    r.read.routing.source === 'owner-default' &&
-    !r.read.routing.pinned_model &&
-    !opts.recent.has(r.agent.id)
-  const folded = opts.narrowed ? [] : rows.filter(plain)
-  if (folded.length < opts.min) return { shown: [...rows], folded: [] }
-  return { shown: rows.filter((r) => !plain(r)), folded }
-}
-
 /** Case-insensitive name match for the agents search (display name or raw name). */
 export const matchesAgent = (a: { name: string; display_name?: string | null }, q: string) => {
   const needle = q.trim().toLowerCase()

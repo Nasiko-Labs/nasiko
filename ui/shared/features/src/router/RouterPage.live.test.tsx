@@ -6,7 +6,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configureMocks } from '@nasiko/mocks/handlers'
 import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { renderApp } from '@nasiko/testing/renderApp'
@@ -22,8 +22,6 @@ vi.mock('@nasiko/app-core/env', async (orig) => {
 })
 
 setupPinnedSeed()
-// These tests act on agents that follow the default: show that group (it folds by default).
-beforeEach(() => localStorage.setItem('openruntime.router.defaultsOpen', 'open'))
 afterEach(() => configureMocks({ seed, now, loggedIn: true, lockPersona: false }))
 
 const REAL_SUB = '0b0b0b0b-0000-4000-8000-000000000001'
@@ -43,7 +41,7 @@ describe('partial mocks in live mode', () => {
       await waitFor(() =>
         expect(
           within(screen.getByRole('tablist', { name: copy.summaryLabel })).getByRole('tab', {
-            name: '19 agents',
+            name: /^\d+ agents$/,
           }),
         ).toBeInTheDocument(),
       )

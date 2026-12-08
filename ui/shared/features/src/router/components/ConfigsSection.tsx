@@ -2,7 +2,7 @@
  * Your configs (plan §4.1): each config's routing sentence, key, "Used by N" and a row menu (Edit, default,
  * Duplicate, Delete, CLI equivalent). Configs made elsewhere show as stored, with their warnings.
  */
-import { AlertTriangle, MoreHorizontal, Waypoints } from 'lucide-react'
+import { AlertTriangle, MoreHorizontal, Pencil, Plus, Waypoints } from 'lucide-react'
 import { EmptyState } from '@nasiko/ui/composites/state-card'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
@@ -47,27 +47,40 @@ export function ConfigsSection({
   onDefault: (c: LlmConfig, on: boolean) => void
 }) {
   const list = configs.data ?? []
-  const hasDefault = list.some((c) => c.is_default)
+  /** The viewer's default config, if one is set. */
+  const fallback = list.find((c) => c.is_default)
   return (
-    <section id="router-configs" aria-labelledby="router-configs-h" className="scroll-mt-4">
-      <h2 id="router-configs-h" tabIndex={-1} className="sr-only">
-        {copy.configsTitle}
-      </h2>
-      {/* The toolbar is the list's top edge: what is here on the left, what to do with it on the right. */}
-      <div className="rounded-lg border border-border bg-card">
-        <div className="flex flex-wrap items-center gap-2 border-b border-border p-2 pl-4">
-          <span className="text-sm text-muted-foreground">
-            {configs.data ? copy.configsCount(list.length) : null}
-          </span>
-          <div className="ml-auto flex gap-2">
-            {list.length && !hasDefault ? (
-              <SetADefault configs={list} onDefault={onDefault} />
-            ) : null}
-            <Button size="sm" onClick={onNew} className="pointer-coarse:min-h-11">
-              {copy.newConfig}
-            </Button>
-          </div>
+    <section
+      data-tour="router-configs"
+      id="router-configs"
+      aria-labelledby="router-configs-h"
+      className="scroll-mt-4"
+    >
+      <div className="mb-2 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0 flex-1 basis-80">
+          <h2 id="router-configs-h" tabIndex={-1} className="text-base font-medium outline-none">
+            {copy.configsTitle}
+          </h2>
+          <p className="text-sm text-muted-foreground">{copy.configsSub}</p>
         </div>
+        <div className="flex flex-wrap gap-2">
+          {list.length && !fallback ? <SetADefault configs={list} onDefault={onDefault} /> : null}
+          {fallback ? (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onEdit(fallback)}
+              className="pointer-coarse:min-h-11"
+            >
+              <Pencil aria-hidden /> {copy.editDefault}
+            </Button>
+          ) : null}
+          <Button size="sm" onClick={onNew} className="pointer-coarse:min-h-11">
+            <Plus aria-hidden /> {copy.newConfig}
+          </Button>
+        </div>
+      </div>
+      <div className="rounded-lg border border-border bg-card">
         {configs.isPending ? (
           <div className="space-y-2 p-2" aria-busy="true">
             {[0, 1, 2].map((i) => (

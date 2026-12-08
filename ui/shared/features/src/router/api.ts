@@ -360,6 +360,41 @@ export function useRoutingPlan(agentId: string, onOutcome?: (out: PlanOutcome) =
   })
 }
 
+/**
+ * One config for several agents (`PATCH /api/agents/llm-config`): one write, so every agent changes or none does.
+ * An agent of the viewer's own gets the config attached (which removes its override, like the single-agent attach);
+ * one shared with them gets it as the viewer's own choice. `configId: null` clears both: their agent follows their
+ * default, and their choice for a shared one is dropped.
+ */
+export function useBatchAttach() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      agentIds,
+      configId,
+    }: {
+      agentIds: readonly string[]
+      configId: string | null
+    }) =>
+      apiData<{ agent_ids: string[]; shared_agent_ids: string[]; llm_config_id: string | null }>(
+        '/api/agents/llm-config',
+        {
+          method: 'PATCH',
+          headers: json,
+          body: JSON.stringify({ agent_ids: agentIds, llm_config_id: configId }),
+        },
+      ),
+    onSettled: (_data, _error, { agentIds }) => {
+      // An id is one or the other; the key that isn't its own matches no query.
+      for (const id of agentIds) {
+        void qc.invalidateQueries({ queryKey: routerKeys.agent(id) })
+        void qc.invalidateQueries({ queryKey: routerKeys.mine(id) })
+      }
+      void qc.invalidateQueries({ queryKey: routerKeys.configs })
+    },
+  })
+}
+
 // ─── custom providers (superuser) ───────────────────────────────────────────
 
 /** A custom-provider write changes both the provider list and the catalog it feeds. */

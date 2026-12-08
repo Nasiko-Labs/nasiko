@@ -164,8 +164,8 @@ describe('overview', () => {
     expect(
       within(summary).getByText(`${running.display_name} handles`, { exact: false }),
     ).toBeInTheDocument()
-    expect(await within(summary).findByText('research-tiers · Attached')).toBeInTheDocument()
-    expect(within(summary).getByText(/^Tiered: gpt-4o \/ /)).toBeInTheDocument()
+    expect(await within(summary).findByText('research-tiers · Own config')).toBeInTheDocument()
+    expect(within(summary).getByText(/^Picked by difficulty: gpt-4o \/ /)).toBeInTheDocument()
     expect(within(summary).getByText('Your key · OPENAI_API_KEY')).toBeInTheDocument()
     await userEvent.click(within(summary).getByRole('button', { name: /All details/ }))
     expect(await screen.findByRole('tab', { name: 'Details', selected: true })).toBeInTheDocument()

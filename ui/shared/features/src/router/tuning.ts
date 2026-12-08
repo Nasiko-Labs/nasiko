@@ -8,15 +8,19 @@ export const ROUTING_STALE_MS = 30_000
 export const CONFIG_CACHE_SECONDS = 30
 /** Lists (configs, secrets, catalog, custom providers, registry) count as fresh this long before a focus refetch. */
 export const LIST_STALE_MS = 10_000
-/** Agents on your default fold into one summary row once there are at least this many (fewer read fine as rows). */
-export const DEFAULT_GROUP_MIN = 3
 /** A name search appears above Your agents from this many agents. */
 export const AGENT_SEARCH_MIN = 20
-/** "Shared with you" lists this many agents until Show all: each row is a read, and a superuser sees every agent. */
-export const SHARED_VISIBLE = 20
+/** Rows on a page of the agents table: a shared agent's row is a read of its own, and a superuser sees every agent. */
+export const AGENTS_PAGE = 10
 /** Spend is a 30-day aggregate: re-read after this long, never on focus. */
 export const SPEND_STALE_MS = 5 * 60_000
 /** Router-metered spend window (E1), in days. */
 export const SPEND_DAYS = 30
 /** One by-agent request this large (the server sorts with no tie-breaker, so offset paging could repeat rows). */
 export const SPEND_LIMIT = 1000
+
+/** Models shown before "Show all": a provider's catalog can run to hundreds. */
+export const MODELS_PAGE = 50
+
+/** Models listed under a provider on Model providers before "Show all": the models table below is where they are browsed. */
+export const MODELS_INLINE = 12

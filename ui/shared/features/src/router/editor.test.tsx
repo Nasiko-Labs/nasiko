@@ -26,9 +26,9 @@ const ready = async () => {
 }
 const announcer = () => screen.getByTestId('router-announcer')
 /** The page shows one tab at a time (Agents first). */
-const showTab = async (name: string) => {
-  const tab = screen.getByRole('tab', { name })
-  if (tab.getAttribute('aria-selected') !== 'true') await userEvent.click(tab)
+const providersReady = async () => {
+  await screen.findByRole('heading', { level: 1, name: copy.providersPageTitle })
+  await screen.findByRole('region', { name: copy.providersTitle })
 }
 /** Picks an option from a shadcn Select (it opens a listbox; there is no native select to target). */
 const choose = async (combobox: HTMLElement, option: string) => {
@@ -36,14 +36,12 @@ const choose = async (combobox: HTMLElement, option: string) => {
   await userEvent.click(await screen.findByRole('option', { name: option }))
 }
 const openNew = async () => {
-  await showTab(copy.anchors.configs)
   await userEvent.click(screen.getByRole('button', { name: copy.newConfig }))
   const sheet = await screen.findByRole('dialog', { name: copy.editorNew })
   await within(sheet).findByLabelText(copy.fieldName)
   return sheet
 }
 const openEdit = async (name: string) => {
-  await showTab(copy.anchors.configs)
   await userEvent.click(screen.getByRole('button', { name: copy.configActions(name) }))
   await userEvent.click(await screen.findByRole('menuitem', { name: copy.edit }))
   const sheet = await screen.findByRole('dialog', { name: copy.editorEdit(name) })
@@ -52,7 +50,7 @@ const openEdit = async (name: string) => {
 }
 const fillNew = async (sheet: HTMLElement, name: string, secretName: string) => {
   await userEvent.type(within(sheet).getByLabelText(copy.fieldName), name)
-  await choose(within(sheet).getByLabelText(copy.fieldProvider), 'openai')
+  await choose(within(sheet).getByLabelText(copy.fieldProvider), 'OpenAI')
   await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'gpt-4o{Tab}')
   await userEvent.click(within(sheet).getByRole('radio', { name: copy.keyAdd }))
   const nameInput = within(sheet).getByLabelText(copy.secretName)
@@ -211,9 +209,8 @@ describe('custom providers', () => {
 
   it("a normal user adds one and gets its actions, and never sees another user's", async () => {
     configureMocks({ superuser: false })
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    const { router } = renderApp('/providers')
+    await providersReady()
     // The seed's provider is another superuser's: not listed for a member at all.
     expect(within(providers()).queryByText('Custom')).toBeNull()
     await userEvent.click(within(providers()).getByRole('button', { name: copy.addCustom }))
@@ -224,17 +221,28 @@ describe('custom providers', () => {
     await userEvent.type(within(sheet).getByLabelText(copy.cpBaseUrl), 'https://llm.example.com/v1')
     await userEvent.type(within(sheet).getByLabelText(copy.cpKey), KEY)
     await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
+    // The add ends on what the provider offers and the way to use it.
+    expect(await within(sheet).findByText(copy.cpReadyTitle('Team vLLM'))).toBeInTheDocument()
+    expect(within(sheet).getByText(copy.cpReadyNone)).toBeInTheDocument()
+    await userEvent.click(within(sheet).getByRole('button', { name: copy.done }))
     await waitFor(() => expect(sheet).not.toBeInTheDocument())
     expect(
       await within(providers()).findByRole('button', { name: copy.configActions('Team vLLM') }),
     ).toBeInTheDocument()
+    // Nothing uses it yet, so its row offers the next step: a config, made on the LLM router page.
+    const row = within(providers()).getByText('Team vLLM').closest('li')!
+    const toggle = row.querySelector<HTMLElement>('button[aria-expanded]')!
+    if (toggle.getAttribute('aria-expanded') !== 'true') await userEvent.click(toggle)
+    await userEvent.click(within(row).getByRole('button', { name: copy.cpReadyUse }))
+    const editor = await screen.findByRole('dialog', { name: copy.editorNew })
+    expect(router.state.location.pathname).toBe('/router')
+    expect(within(editor).getByLabelText(copy.fieldProvider)).toHaveTextContent('Team vLLM')
   })
 
   it('add rejects non-http URLs, tests with the typed key and saves', async () => {
     const rec = recordRequestBodies()
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
     await userEvent.click(within(providers()).getByRole('button', { name: copy.addCustom }))
     const sheet = await screen.findByRole('dialog', { name: copy.cpNew })
     await userEvent.type(within(sheet).getByLabelText(copy.cpName), 'Local vLLM')
@@ -248,6 +256,7 @@ describe('custom providers', () => {
     await userEvent.click(within(sheet).getByRole('button', { name: copy.cpTest }))
     expect(await within(sheet).findByText(copy.cpTestOk(2))).toBeInTheDocument()
     await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
+    await userEvent.click(await within(sheet).findByRole('button', { name: copy.done }))
     await waitFor(() => expect(sheet).not.toBeInTheDocument())
     await rec.flush()
     expect(rec.requests.find((r) => r.url.pathname === '/api/custom-providers/test')!.body).toEqual(
@@ -270,14 +279,13 @@ describe('custom providers', () => {
 
   it('an Azure endpoint needs its API version, and the type is locked on edit', async () => {
     const rec = recordRequestBodies()
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
     await userEvent.click(within(providers()).getByRole('button', { name: copy.addCustom }))
     const sheet = await screen.findByRole('dialog', { name: copy.cpNew })
     expect(within(sheet).queryByLabelText(copy.cpApiVersion)).toBeNull()
-    await userEvent.click(within(sheet).getByLabelText(copy.cpKind))
-    await userEvent.click(await screen.findByRole('option', { name: copy.cpKinds['azure-openai'] }))
+    // A new provider's type is its tile; the type select is only shown, locked, on an edit.
+    await userEvent.click(within(sheet).getByRole('button', { name: copy.cpKinds['azure-openai'] }))
     await userEvent.type(within(sheet).getByLabelText(copy.cpName), 'Azure prod')
     await userEvent.type(
       within(sheet).getByLabelText(copy.cpBaseUrl),
@@ -288,6 +296,7 @@ describe('custom providers', () => {
     expect(within(sheet).getByRole('button', { name: copy.cpTest })).toBeDisabled()
     await userEvent.type(within(sheet).getByLabelText(copy.cpApiVersion), '2024-10-21')
     await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
+    await userEvent.click(await within(sheet).findByRole('button', { name: copy.done }))
     await waitFor(() => expect(sheet).not.toBeInTheDocument())
     await rec.flush()
     expect(
@@ -307,9 +316,8 @@ describe('custom providers', () => {
 
   it('a failing test shows the provider’s error as text', async () => {
     configureMocks({ routerVariants: ['router-custom-down'] })
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
     await userEvent.click(within(providers()).getByRole('button', { name: copy.addCustom }))
     const sheet = await screen.findByRole('dialog', { name: copy.cpNew })
     await userEvent.type(within(sheet).getByLabelText(copy.cpBaseUrl), 'http://localhost:9/v1')
@@ -319,20 +327,18 @@ describe('custom providers', () => {
   })
 
   it('sync announces the model count', async () => {
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
     await userEvent.click(
       within(providers()).getByRole('button', { name: copy.configActions('Custom') }),
     )
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.syncNow }))
-    await waitFor(() => expect(announcer()).toHaveTextContent(/^Synced Custom: \d+ models\.$/))
+    await waitFor(() => expect(announcer()).toHaveTextContent(/^Refreshed Custom: \d+ models\.$/))
   })
 
   it('delete of a referenced provider lists the configs that use it', async () => {
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
     await userEvent.click(
       within(providers()).getByRole('button', { name: copy.configActions('Custom') }),
     )
@@ -415,7 +421,6 @@ describe('review fixes', () => {
     configureMocks({ routerVariants: ['router-catalog-fail'] })
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await userEvent.click(screen.getByRole('button', { name: copy.newConfig }))
     const sheet = await screen.findByRole('dialog', { name: copy.editorNew })
     await within(sheet).findByLabelText(copy.fieldName)
@@ -489,7 +494,6 @@ describe('review fixes', () => {
   it('an Edit opened from a row menu returns focus to that menu’s trigger', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     const trigger = screen.getByRole('button', { name: copy.configActions('research-tiers') })
     const sheet = await openEdit('research-tiers')
     await userEvent.click(within(sheet).getByRole('button', { name: copy.cancel }))
@@ -498,9 +502,8 @@ describe('review fixes', () => {
 
   it('a custom provider edit without a key keeps the saved one (no api_key sent)', async () => {
     const rec = recordRequestBodies()
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
     const providers = screen.getByRole('heading', { name: copy.providersTitle }).closest('section')!
     await userEvent.click(
       within(providers).getByRole('button', { name: copy.configActions('Custom') }),
@@ -523,9 +526,8 @@ describe('review fixes', () => {
 
 describe('custom provider host change (review D1)', () => {
   it('a new host needs the key again; the same host keeps the saved one', async () => {
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
     const providers = screen.getByRole('heading', { name: copy.providersTitle }).closest('section')!
     await userEvent.click(
       within(providers).getByRole('button', { name: copy.configActions('Custom') }),
@@ -554,7 +556,6 @@ describe('field errors', () => {
   it('a new config opens without error borders; leaving a required field empty marks it', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await userEvent.click(screen.getByRole('button', { name: copy.newConfig }))
     const sheet = await screen.findByRole('dialog', { name: copy.editorNew })
     const name = await within(sheet).findByLabelText(copy.fieldName)
@@ -563,5 +564,36 @@ describe('field errors', () => {
     await userEvent.click(name)
     await userEvent.tab()
     expect(name).toHaveAttribute('aria-invalid', 'true')
+  })
+})
+
+describe('model warnings', () => {
+  it('says when a model can’t call tools, and why a model may be missing on a price-gated provider', async () => {
+    server.use(
+      http.get('/api/llm-router/providers', () =>
+        HttpResponse.json({
+          data: [
+            {
+              provider: 'openai',
+              price_gated: true,
+              hidden_models: 3,
+              models: [{ model: 'chat-only', pricing_available: true, supports_tools: false }],
+            },
+          ],
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp('/router')
+    await ready()
+    const sheet = await openNew()
+    await choose(within(sheet).getByLabelText(copy.fieldProvider), 'OpenAI')
+    const model = within(sheet).getByLabelText(copy.fieldModel)
+    await userEvent.type(model, 'chat-only{Tab}')
+    expect(within(sheet).getByText(copy.noToolsWarn)).toBeInTheDocument()
+    await userEvent.clear(model)
+    await userEvent.type(model, 'ghost{Tab}')
+    expect(within(sheet).getByText(copy.notOffered)).toBeInTheDocument()
   })
 })

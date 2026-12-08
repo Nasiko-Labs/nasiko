@@ -5,7 +5,7 @@
  */
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { harnessIntegration } from '@nasiko/features/agents/status'
 import { configureMocks } from '@nasiko/mocks/handlers'
 import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
@@ -14,7 +14,6 @@ import { copy } from './copy'
 import { routingUnsupported } from './routing'
 
 setupPinnedSeed()
-beforeEach(() => localStorage.setItem('openruntime.router.defaultsOpen', 'open'))
 afterEach(() => configureMocks({ seed, now, loggedIn: true, superuser: null, routerVariants: [] }))
 
 const CLI = { source: 'nasiko-cli-integration' }
@@ -38,7 +37,10 @@ describe('routing for coding harnesses', () => {
     renderApp('/router')
     await screen.findByRole('table', { name: copy.agentsTitle })
     await waitFor(() => expect(screen.queryAllByText(copy.readingRouting)).toHaveLength(0))
-    const buttons = screen.getAllByRole('button', { name: new RegExp(`^${copy.changeRouting}: `) })
+    // The viewer's own agents: a shared agent's Change is a menu, which the sheet never steps to.
+    const buttons = screen
+      .getAllByRole('button', { name: new RegExp(`^${copy.changeRouting}: `) })
+      .filter((b) => !b.closest('[data-shared]'))
     const cursor = buttons.filter((b) => /cursor/i.test(b.getAttribute('aria-label') ?? ''))
     expect(cursor.length).toBeGreaterThan(0)
     for (const b of cursor) {

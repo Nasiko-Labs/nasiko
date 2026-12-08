@@ -6,7 +6,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http } from 'msw'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { configureMocks, routerMockState } from '@nasiko/mocks/handlers'
 import { configId } from '@nasiko/mocks/router'
 import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
@@ -15,8 +15,6 @@ import { recordRequestBodies, recordRequests, server } from '@nasiko/testing/set
 import { copy } from './copy'
 
 setupPinnedSeed()
-// These tests act on agents that follow the default: show that group (it folds by default).
-beforeEach(() => localStorage.setItem('openruntime.router.defaultsOpen', 'open'))
 afterEach(() => configureMocks({ seed, now, loggedIn: true, superuser: null, routerVariants: [] }))
 
 const agentNamed = (display: string) => seed.agents.find((a) => a.display_name === display)!
@@ -32,7 +30,14 @@ const choose = async (combobox: HTMLElement, option: string) => {
   await userEvent.click(await screen.findByRole('option', { name: option }))
 }
 const openSheet = async (name: string) => {
-  await userEvent.click(screen.getByRole('button', { name: `${copy.changeRouting}: ${name}` }))
+  const change = { name: `${copy.changeRouting}: ${name}` }
+  // The table shows a page at a time: an agent on a later page is brought up by name.
+  const search = screen.queryByRole('searchbox', { name: copy.searchAgents })
+  if (search && !screen.queryByRole('button', change)) {
+    await userEvent.clear(search)
+    await userEvent.type(search, name)
+  }
+  await userEvent.click(screen.getByRole('button', change))
   return screen.findByRole('dialog', { name: copy.routingTitle(name) })
 }
 const routingPatches = (rec: ReturnType<typeof recordRequestBodies>) =>
@@ -120,7 +125,7 @@ describe('choices', () => {
     await within(sheet).findByText(copy.savedPlan('Doc Writer'))
     await userEvent.click(within(sheet).getByRole('button', { name: copy.done }))
     await waitFor(() =>
-      expect(rowFor('Doc Writer')).toHaveTextContent(copy.overridden('claude-sonnet-4')),
+      expect(rowFor('Doc Writer')).toHaveTextContent(`claude-sonnet-4${copy.rowOverride}`),
     )
     sheet = await openSheet('Doc Writer')
     await userEvent.click(within(sheet).getByRole('button', { name: copy.removeOverride }))
@@ -220,7 +225,7 @@ describe('partial and interrupted plans', () => {
       { pinned_model: 'gpt-4o' },
     ])
     await waitFor(() =>
-      expect(rowFor('Research Agent')).toHaveTextContent(copy.overridden('gpt-4o')),
+      expect(rowFor('Research Agent')).toHaveTextContent(`gpt-4o${copy.rowOverride}`),
     )
   })
 
@@ -245,9 +250,11 @@ describe('partial and interrupted plans', () => {
     expect(final).toMatchObject({ llm_config_id: configId(2), pinned_model: 'gpt-4o' })
     await userEvent.click(within(sheet).getByRole('button', { name: copy.done }))
     await waitFor(() =>
-      expect(rowFor('Research Agent')).toHaveTextContent(copy.yourKey('OPENAI_API_KEY')),
+      expect(
+        within(rowFor('Research Agent')).getByText(copy.paidYourKey).closest('[title]'),
+      ).toHaveAttribute('title', 'OPENAI_API_KEY'),
     )
-    expect(rowFor('Research Agent')).toHaveTextContent(copy.overridden('gpt-4o'))
+    expect(rowFor('Research Agent')).toHaveTextContent(`gpt-4o${copy.rowOverride}`)
   })
 })
 
@@ -328,10 +335,7 @@ describe('radio names', () => {
   it('the config radio is named by its label only', async () => {
     renderApp('/router')
     await ready()
-    await userEvent.click(
-      screen.getByRole('button', { name: `${copy.changeRouting}: Research Agent` }),
-    )
-    const sheet = await screen.findByRole('dialog', { name: copy.routingTitle('Research Agent') })
+    const sheet = await openSheet('Research Agent')
     expect(await within(sheet).findByRole('radio', { name: copy.useAConfig })).toBeChecked()
   })
 })

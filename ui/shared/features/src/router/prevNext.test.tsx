@@ -1,14 +1,13 @@
 /** Previous/Next inside the routing sheet (docs/superpowers/plans/2026-10-06-prev-next.md). */
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { configureMocks } from '@nasiko/mocks/handlers'
 import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { renderApp } from '@nasiko/testing/renderApp'
 import { copy } from './copy'
 
 setupPinnedSeed()
-beforeEach(() => localStorage.setItem('openruntime.router.defaultsOpen', 'open'))
 afterEach(() => configureMocks({ seed, now, loggedIn: true, superuser: null, routerVariants: [] }))
 
 const ready = async () => {
@@ -18,7 +17,8 @@ const ready = async () => {
 const changeButtons = () =>
   screen
     .getAllByRole('button', { name: new RegExp(`^${copy.changeRouting}: `) })
-    .filter((b) => !b.hasAttribute('disabled'))
+    // A shared agent's Change is a menu of the viewer's configs, not the sheet, so the sheet never steps to one.
+    .filter((b) => !b.hasAttribute('disabled') && !b.closest('[data-shared]'))
 const nameOf = (b: HTMLElement) =>
   b.getAttribute('aria-label')!.slice(`${copy.changeRouting}: `.length)
 const sheet = () => screen.getByRole('dialog')

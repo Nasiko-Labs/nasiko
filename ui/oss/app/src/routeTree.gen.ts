@@ -17,6 +17,7 @@ import { Route as AppCliRouteImport } from './../../../shared/app-shell/src/rout
 import { Route as AppDeployRouteImport } from './../../../shared/app-shell/src/routes/_app/deploy'
 import { Route as AppHarnessesRouteImport } from './../../../shared/app-shell/src/routes/_app/harnesses'
 import { Route as AppOptimizationRouteImport } from './../../../shared/app-shell/src/routes/_app/optimization'
+import { Route as AppProvidersRouteImport } from './../../../shared/app-shell/src/routes/_app/providers'
 import { Route as AppRouterRouteImport } from './../../../shared/app-shell/src/routes/_app/router'
 import { Route as AppStatusRouteImport } from './../../../shared/app-shell/src/routes/_app/status'
 import { Route as AppTokenopsRouteImport } from './../../../shared/app-shell/src/routes/_app/tokenops'
@@ -31,9 +32,6 @@ import { Route as AppBuildsBuildIdRouteImport } from './../../../shared/app-shel
 import { Route as AppChatIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/chat.index'
 import { Route as AppChatSessionIdRouteImport } from './../../../shared/app-shell/src/routes/_app/chat.$sessionId'
 import { Route as AppEvalsIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/evals.index'
-import { Route as AppEvalsEvalIdRouteImport } from './../../../shared/app-shell/src/routes/_app/evals.$evalId'
-import { Route as AppEvalsNewRouteImport } from './../../../shared/app-shell/src/routes/_app/evals.new'
-import { Route as AppEvalsSettingsRouteImport } from './../../../shared/app-shell/src/routes/_app/evals.settings'
 import { Route as AppFlowsIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/flows.index'
 import { Route as AppFlowsFlowIdRouteImport } from './../../../shared/app-shell/src/routes/_app/flows.$flowId'
 import { Route as AppMcpIndexRouteImport } from './../../../shared/app-shell/src/routes/_app/mcp.index'
@@ -91,6 +89,11 @@ const AppHarnessesRoute = AppHarnessesRouteImport.update({
 const AppOptimizationRoute = AppOptimizationRouteImport.update({
   id: '/optimization',
   path: '/optimization',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppProvidersRoute = AppProvidersRouteImport.update({
+  id: '/providers',
+  path: '/providers',
   getParentRoute: () => AppRoute,
 } as any)
 const AppRouterRoute = AppRouterRouteImport.update({
@@ -161,21 +164,6 @@ const AppChatSessionIdRoute = AppChatSessionIdRouteImport.update({
 const AppEvalsIndexRoute = AppEvalsIndexRouteImport.update({
   id: '/evals/',
   path: '/evals/',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppEvalsEvalIdRoute = AppEvalsEvalIdRouteImport.update({
-  id: '/evals/$evalId',
-  path: '/evals/$evalId',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppEvalsNewRoute = AppEvalsNewRouteImport.update({
-  id: '/evals/new',
-  path: '/evals/new',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppEvalsSettingsRoute = AppEvalsSettingsRouteImport.update({
-  id: '/evals/settings',
-  path: '/evals/settings',
   getParentRoute: () => AppRoute,
 } as any)
 const AppFlowsIndexRoute = AppFlowsIndexRouteImport.update({
@@ -283,6 +271,7 @@ export interface FileRoutesByFullPath {
   '/deploy': typeof AppDeployRoute
   '/harnesses': typeof AppHarnessesRoute
   '/optimization': typeof AppOptimizationRoute
+  '/providers': typeof AppProvidersRoute
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
   '/tokenops': typeof AppTokenopsRoute
@@ -293,9 +282,6 @@ export interface FileRoutesByFullPath {
   '/agents/mine': typeof AppAgentsMineRoute
   '/builds/$buildId': typeof AppBuildsBuildIdRoute
   '/chat/$sessionId': typeof AppChatSessionIdRoute
-  '/evals/$evalId': typeof AppEvalsEvalIdRoute
-  '/evals/new': typeof AppEvalsNewRoute
-  '/evals/settings': typeof AppEvalsSettingsRoute
   '/flows/$flowId': typeof AppFlowsFlowIdRoute
   '/mcp/$connectorId': typeof AppMcpConnectorIdRoute
   '/mcp/builds': typeof AppMcpBuildsRoute
@@ -327,6 +313,7 @@ export interface FileRoutesByTo {
   '/deploy': typeof AppDeployRoute
   '/harnesses': typeof AppHarnessesRoute
   '/optimization': typeof AppOptimizationRoute
+  '/providers': typeof AppProvidersRoute
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
   '/tokenops': typeof AppTokenopsRoute
@@ -338,9 +325,6 @@ export interface FileRoutesByTo {
   '/agents/mine': typeof AppAgentsMineRoute
   '/builds/$buildId': typeof AppBuildsBuildIdRoute
   '/chat/$sessionId': typeof AppChatSessionIdRoute
-  '/evals/$evalId': typeof AppEvalsEvalIdRoute
-  '/evals/new': typeof AppEvalsNewRoute
-  '/evals/settings': typeof AppEvalsSettingsRoute
   '/flows/$flowId': typeof AppFlowsFlowIdRoute
   '/mcp/$connectorId': typeof AppMcpConnectorIdRoute
   '/mcp/builds': typeof AppMcpBuildsRoute
@@ -374,6 +358,7 @@ export interface FileRoutesById {
   '/_app/deploy': typeof AppDeployRoute
   '/_app/harnesses': typeof AppHarnessesRoute
   '/_app/optimization': typeof AppOptimizationRoute
+  '/_app/providers': typeof AppProvidersRoute
   '/_app/router': typeof AppRouterRoute
   '/_app/status': typeof AppStatusRoute
   '/_app/tokenops': typeof AppTokenopsRoute
@@ -385,9 +370,6 @@ export interface FileRoutesById {
   '/_app/agents/mine': typeof AppAgentsMineRoute
   '/_app/builds/$buildId': typeof AppBuildsBuildIdRoute
   '/_app/chat/$sessionId': typeof AppChatSessionIdRoute
-  '/_app/evals/$evalId': typeof AppEvalsEvalIdRoute
-  '/_app/evals/new': typeof AppEvalsNewRoute
-  '/_app/evals/settings': typeof AppEvalsSettingsRoute
   '/_app/flows/$flowId': typeof AppFlowsFlowIdRoute
   '/_app/mcp/$connectorId': typeof AppMcpConnectorIdRoute
   '/_app/mcp/builds': typeof AppMcpBuildsRoute
@@ -422,6 +404,7 @@ export interface FileRouteTypes {
     | '/deploy'
     | '/harnesses'
     | '/optimization'
+    | '/providers'
     | '/router'
     | '/status'
     | '/tokenops'
@@ -432,9 +415,6 @@ export interface FileRouteTypes {
     | '/agents/mine'
     | '/builds/$buildId'
     | '/chat/$sessionId'
-    | '/evals/$evalId'
-    | '/evals/new'
-    | '/evals/settings'
     | '/flows/$flowId'
     | '/mcp/$connectorId'
     | '/mcp/builds'
@@ -466,6 +446,7 @@ export interface FileRouteTypes {
     | '/deploy'
     | '/harnesses'
     | '/optimization'
+    | '/providers'
     | '/router'
     | '/status'
     | '/tokenops'
@@ -477,9 +458,6 @@ export interface FileRouteTypes {
     | '/agents/mine'
     | '/builds/$buildId'
     | '/chat/$sessionId'
-    | '/evals/$evalId'
-    | '/evals/new'
-    | '/evals/settings'
     | '/flows/$flowId'
     | '/mcp/$connectorId'
     | '/mcp/builds'
@@ -512,6 +490,7 @@ export interface FileRouteTypes {
     | '/_app/deploy'
     | '/_app/harnesses'
     | '/_app/optimization'
+    | '/_app/providers'
     | '/_app/router'
     | '/_app/status'
     | '/_app/tokenops'
@@ -523,9 +502,6 @@ export interface FileRouteTypes {
     | '/_app/agents/mine'
     | '/_app/builds/$buildId'
     | '/_app/chat/$sessionId'
-    | '/_app/evals/$evalId'
-    | '/_app/evals/new'
-    | '/_app/evals/settings'
     | '/_app/flows/$flowId'
     | '/_app/mcp/$connectorId'
     | '/_app/mcp/builds'
@@ -612,6 +588,13 @@ declare module '@tanstack/react-router' {
       path: '/optimization'
       fullPath: '/optimization'
       preLoaderRoute: typeof AppOptimizationRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/providers': {
+      id: '/_app/providers'
+      path: '/providers'
+      fullPath: '/providers'
+      preLoaderRoute: typeof AppProvidersRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/router': {
@@ -710,27 +693,6 @@ declare module '@tanstack/react-router' {
       path: '/evals'
       fullPath: '/evals/'
       preLoaderRoute: typeof AppEvalsIndexRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/evals/$evalId': {
-      id: '/_app/evals/$evalId'
-      path: '/evals/$evalId'
-      fullPath: '/evals/$evalId'
-      preLoaderRoute: typeof AppEvalsEvalIdRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/evals/new': {
-      id: '/_app/evals/new'
-      path: '/evals/new'
-      fullPath: '/evals/new'
-      preLoaderRoute: typeof AppEvalsNewRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/evals/settings': {
-      id: '/_app/evals/settings'
-      path: '/evals/settings'
-      fullPath: '/evals/settings'
-      preLoaderRoute: typeof AppEvalsSettingsRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/flows/': {
@@ -875,6 +837,7 @@ interface AppRouteChildren {
   AppDeployRoute: typeof AppDeployRoute
   AppHarnessesRoute: typeof AppHarnessesRoute
   AppOptimizationRoute: typeof AppOptimizationRoute
+  AppProvidersRoute: typeof AppProvidersRoute
   AppRouterRoute: typeof AppRouterRoute
   AppStatusRoute: typeof AppStatusRoute
   AppTokenopsRoute: typeof AppTokenopsRoute
@@ -886,9 +849,6 @@ interface AppRouteChildren {
   AppAgentsMineRoute: typeof AppAgentsMineRoute
   AppBuildsBuildIdRoute: typeof AppBuildsBuildIdRoute
   AppChatSessionIdRoute: typeof AppChatSessionIdRoute
-  AppEvalsEvalIdRoute: typeof AppEvalsEvalIdRoute
-  AppEvalsNewRoute: typeof AppEvalsNewRoute
-  AppEvalsSettingsRoute: typeof AppEvalsSettingsRoute
   AppFlowsFlowIdRoute: typeof AppFlowsFlowIdRoute
   AppMcpConnectorIdRoute: typeof AppMcpConnectorIdRoute
   AppMcpBuildsRoute: typeof AppMcpBuildsRoute
@@ -920,6 +880,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppDeployRoute: AppDeployRoute,
   AppHarnessesRoute: AppHarnessesRoute,
   AppOptimizationRoute: AppOptimizationRoute,
+  AppProvidersRoute: AppProvidersRoute,
   AppRouterRoute: AppRouterRoute,
   AppStatusRoute: AppStatusRoute,
   AppTokenopsRoute: AppTokenopsRoute,
@@ -931,9 +892,6 @@ const AppRouteChildren: AppRouteChildren = {
   AppAgentsMineRoute: AppAgentsMineRoute,
   AppBuildsBuildIdRoute: AppBuildsBuildIdRoute,
   AppChatSessionIdRoute: AppChatSessionIdRoute,
-  AppEvalsEvalIdRoute: AppEvalsEvalIdRoute,
-  AppEvalsNewRoute: AppEvalsNewRoute,
-  AppEvalsSettingsRoute: AppEvalsSettingsRoute,
   AppFlowsFlowIdRoute: AppFlowsFlowIdRoute,
   AppMcpConnectorIdRoute: AppMcpConnectorIdRoute,
   AppMcpBuildsRoute: AppMcpBuildsRoute,
