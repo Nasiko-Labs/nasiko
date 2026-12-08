@@ -9,6 +9,7 @@
  * text, like the real server.
  */
 import { http, HttpResponse, type HttpHandler } from 'msw'
+import { externalAgentHandlers, resetExternalAgents } from './externalAgents'
 import type { components } from '@nasiko/data-access/schema.gen'
 import { mockEntries as parseMockList } from '@nasiko/features/chat/search'
 import { SPEND_LIMIT } from '@nasiko/features/router/tuning'
@@ -126,6 +127,7 @@ import {
 import { composioHandlers, resetComposioMock } from './composio'
 import { buildMcpState, mcpHandlers, type McpState } from './mcp'
 import { optimizationHandlers, resetOptimizationMock } from './optimization'
+import { resetSessionModesMock, sessionModesHandlers } from './sessionModes'
 import { buildWorkflowsState, workflowHandlers, type WorkflowsState } from './workflows'
 import { buildFlowsState, flowHandlers, type FlowsState } from './flows'
 import { evalsHandlers, resetEvalsMock } from './evals'
@@ -175,7 +177,7 @@ const setLoggedIn = (value: boolean) => {
  * - `transcribe-unconfigured`: dictation's `POST /api/transcribe` answers 503, as a server without an OpenAI key does.
  */
 /** `/api/agents/<segment>` routes that aren't an agent id (`agents/mod.rs` router). */
-const AGENTS_STATIC = new Set(['uploads', 'deployments'])
+const AGENTS_STATIC = new Set(['uploads', 'deployments', 'external'])
 
 export const CHAT_PAGE_VARIANTS = [
   'no-agents',
@@ -193,12 +195,9 @@ export const CHAT_PAGE_VARIANTS = [
  * `ROUTER_VARIANT_KEYS` in src/features/router/scenarioKeys.ts mirrors this list (a test checks it).
  * - `router-empty`: no configs (every agent on no config); `router-409`: delete answers "attached to 3 agent(s)";
  * - `router-custom-down`: custom-provider test and sync fail; `router-catalog-fail`: the provider catalog 500s;
- * - `router-no-custom`: nobody has added a provider (the list is empty and the catalog has only built-in ones);
  * - `router-secrets-fail` / `router-no-secrets`: the secret list fails / is empty;
  * - `router-repin-fail`: a pin-only PATCH fails with a 500 (the second step of attach → re-pin);
  * - `router-usage-fail` / `router-usage-full`: by-agent usage fails / returns 1,000 rows;
- * - `router-price-gate`: the custom provider is price-gated (74 models hidden, its model can't call tools) and its
- *   last price update failed.
  * - `router-legacy`: configs made elsewhere (openrouter, a missing saved key, a deleted custom provider, off-catalog models).
  * - `router-budgets-empty` / `router-budgets-fail`: aliases of `budgets-empty` / `budgets-fail` (plans/feat-budget-burn.md
  *   eng D2), kept so the documented router variants still work.
@@ -207,9 +206,7 @@ export const ROUTER_PAGE_VARIANTS = [
   'router-empty',
   'router-409',
   'router-custom-down',
-  'router-no-custom',
   'router-catalog-fail',
-  'router-price-gate',
   'router-secrets-fail',
   'router-no-secrets',
   'router-repin-fail',
@@ -232,6 +229,17 @@ export const ROUTER_PAGE_VARIANTS = [
  * - `alerts-nowhere`: no channel reaches anyone — the empty state and F5's "Nowhere";
  * - `alerts-failing`: a channel at three consecutive failures, for the warning F7 puts where alerts are read.
  */
+/** Evals states (mocks/evals.ts): they combine like the chat page variants. */
+export const EVALS_PAGE_VARIANTS = [
+  'evals-absent',
+  'evals-admin',
+  'evals-lead',
+  'evals-default',
+  'evals-empty',
+  'evals-routing-connected',
+  'evals-routing-in-router',
+  'evals-no-baseline',
+] as const
 export const BUDGETS_PAGE_VARIANTS = [
   'budgets-empty',
   'budgets-fail',
@@ -245,6 +253,7 @@ export const BUDGETS_PAGE_VARIANTS = [
 /** Page variants combine (read through hasVariant) instead of taking the single degraded-state slot. */
 // The village's paid plan combines with any state (`?mock=village-unlimited,overview-quiet`).
 const PAGE_VARIANTS: readonly string[] = [
+  ...EVALS_PAGE_VARIANTS,
   ...CHAT_PAGE_VARIANTS,
   ...ROUTER_PAGE_VARIANTS,
   ...BUDGETS_PAGE_VARIANTS,
@@ -327,12 +336,17 @@ export const MOCK_VARIANTS = [
   // Flows (plans/feat-flows.md §2a): no flows yet (first run), or a server without /api/flows (bare 404).
   'flows-empty',
   'flows-absent',
-  // Evals (docs/superpowers/specs/2026-11-23-evals-design.md): a server without /api/evals (bare 404).
+  // Evals (docs/superpowers/specs/2026-11-27-evals-redesign.md): a server without /api/evals (bare 404); the role
+  // (engineer by default); no evals yet; the routing banner's states; Anthropic not connected (no baseline re-run).
+  // They combine, and stick for the tab once opened (mocks/evals.ts), so a demo can click around freely.
   'evals-absent',
-  // Evals: a viewer whose GitHub is not connected (sessions say so; building a dataset is refused).
-  'evals-github-off',
-  // Evals: a dataset built without a reviewer model, so its kept tasks wait for a person to approve them.
-  'evals-review',
+  'evals-admin',
+  'evals-lead',
+  'evals-default',
+  'evals-empty',
+  'evals-routing-connected',
+  'evals-routing-in-router',
+  'evals-no-baseline',
   // Agent hub (plans/feat-agent-centric.md DX mocks): the gate's dashboard read for one agent answers 404 "agent not
   // found" (not visible), 500, or 400 (unknown or deleted); every marker read fails; this agent has no savings row;
   // an agent with more builds in the window than the read returns; a server without the proposed event log.
@@ -717,6 +731,7 @@ export const onMockReset = (fn: () => void) => void editionResets.add(fn)
 /** Drop agent, router and chat mutations (tests call this between cases). */
 export function resetAgentsMock() {
   for (const fn of editionResets) fn()
+  resetExternalAgents()
   agentsState = null
   deployState = null
   routerState = null
@@ -724,6 +739,7 @@ export function resetAgentsMock() {
   workflowsState = null
   flowsState = null
   settingsRow = null
+  resetEvalsMock()
   resetComposioMock()
   secretValues = new Map()
   mockPassword = null
@@ -732,6 +748,7 @@ export function resetAgentsMock() {
   assessmentBookings = []
   codingAgentsState = null
   resetOptimizationMock()
+  resetSessionModesMock()
   resetEvalsMock()
   resetChatMock()
   resetOverviewMock()
@@ -765,6 +782,8 @@ export function configureMocks(
     routerVariants?: readonly (typeof ROUTER_PAGE_VARIANTS)[number][]
     /** Budget page variants that combine, e.g. `['budgets-empty']` (plans/feat-budget-burn.md). */
     budgetVariants?: readonly (typeof BUDGETS_PAGE_VARIANTS)[number][]
+    /** Evals page variants that combine, e.g. `['evals-empty', 'evals-admin']`. */
+    evalsVariants?: readonly (typeof EVALS_PAGE_VARIANTS)[number][]
     /** An edition's session (EE: the seed admin whatever the persona); null returns to the viewer. */
     session?: (() => SessionUser) | null
     /** The caller's onboarding row, e.g. `{ persona: null, completed: false }` for a first-time user. */
@@ -785,6 +804,7 @@ export function configureMocks(
     ])
   }
   if (opts.chatVariants !== undefined) setFamily(CHAT_PAGE_VARIANTS, opts.chatVariants)
+  if (opts.evalsVariants !== undefined) setFamily(EVALS_PAGE_VARIANTS, opts.evalsVariants)
   if (opts.routerVariants !== undefined) {
     setFamily(ROUTER_PAGE_VARIANTS, opts.routerVariants)
     routerState = null
@@ -1015,6 +1035,11 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       }),
     ),
   ]),
+  // A harness session's mode (oss/server/src/sessions/modes.rs; mocks/sessionModes.ts): the picker's GET and PUT.
+  'session-modes': sessionModesHandlers({
+    loggedIn: () => loggedIn,
+    unauthorized: () => unauthorized(),
+  }),
   // Coding-agent sync progress (`coding_agent_onboarding.rs`: bare JSON, plain-text errors) and the desktop app's
   // own `/__nasiko/coding-agents/*` (a 404 unless a desktop variant is on).
   'coding-agents': codingAgentsHandlers({
@@ -1589,6 +1614,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
           effective_from: priced ? new Date(nowFn() - daysAgo * 86_400_000).toISOString() : null,
           effective_until: null,
           pricing_available: priced,
+          is_voice: false,
         })
         const rows = [row(m.model, 1)]
         // The server returns two open pricing rows for some models (a boot-seed row and a named one); mirror one.
@@ -1597,26 +1623,14 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       }
       const me = providerViewer()
       const custom = new Map(listCustom(getRouter(), me).map((c) => [c.label, c]))
-      const hidden = hasVariant('router-no-custom')
-        ? new Set(getRouter().custom.map((c) => c.label))
-        : hiddenCustomLabels(getRouter(), me)
+      const hidden = hiddenCustomLabels(getRouter(), me)
       return HttpResponse.json({
         data: [...byProvider.entries()].flatMap(([provider, models]) => {
           if (hidden.has(provider)) return []
           const c = custom.get(provider)
-          const gate = { price_gated: false, hidden_models: 0 }
-          if (c && hasVariant('router-price-gate'))
-            return {
-              provider,
-              provider_id: c.id,
-              display_name: c.display_name,
-              price_gated: true,
-              hidden_models: 74,
-              models: models.map((m) => ({ ...m, supports_tools: false })),
-            }
           return c
-            ? { provider, provider_id: c.id, display_name: c.display_name, ...gate, models }
-            : { provider, ...gate, models }
+            ? { provider, provider_id: c.id, display_name: c.display_name, models }
+            : { provider, models }
         }),
         status_code: 200,
         message: 'ok',
@@ -1967,38 +1981,6 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     http.get('/api/agents/:id/llm-config', ({ params: prm }) =>
       routed(() => envelope(resolveRouting(getRouter(), routingAgent(String(prm.id))))),
     ),
-    // agents/llm_config.rs batch_update_llm_config: every check before the writes, so all change or none does. An
-    // agent of the caller's own gets the config attached; one shared with them gets it as the caller's own choice.
-    http.patch('/api/agents/llm-config', async ({ request }) => {
-      const body = (await request.json().catch(() => ({}))) as {
-        agent_ids?: string[]
-        llm_config_id?: string | null
-      }
-      return routed(() => {
-        if (!('llm_config_id' in body))
-          throw new MockHttpError(400, 'llm_config_id is required: a config id, or null to clear')
-        const ids = [...new Set(body.agent_ids ?? [])]
-        if (!ids.length || ids.length > 200)
-          throw new MockHttpError(400, 'agent_ids must name 1 to 200 agents')
-        const agents = ids.map(usableAgent)
-        const configId = body.llm_config_id ?? null
-        const s = getRouter()
-        if (
-          configId &&
-          !s.configs.some((c) => c.id === configId && c.created_by === ADMIN_ID && !c.deleted)
-        )
-          throw new MockHttpError(400, 'llm config not found')
-        const shared = agents.filter((a) => a.owner_id !== ADMIN_ID)
-        for (const a of agents)
-          if (a.owner_id === ADMIN_ID) patchRouting(s, a, { llm_config_id: configId })
-          else myChoice(s, a, ADMIN_ID, { configId })
-        return envelope({
-          agent_ids: ids,
-          shared_agent_ids: shared.map((a) => a.id),
-          llm_config_id: configId,
-        })
-      })
-    }),
     http.patch('/api/agents/:id/llm-config', async ({ params: prm, request }) => {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
       return routed(() =>
@@ -2129,20 +2111,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     // the key) holds the caller's own, and for a superuser other superusers' (`usable_by`); edit, delete and sync
     // for its creator or a superuser (`managed`: 403).
     http.get('/api/custom-providers', () =>
-      routed(() =>
-        envelope(
-          (hasVariant('router-no-custom') ? [] : listCustom(getRouter(), providerViewer())).map(
-            (c) =>
-              hasVariant('router-price-gate')
-                ? {
-                    ...c,
-                    last_pricing_sync_status: 'failed',
-                    last_pricing_sync_error: 'price book unreachable',
-                  }
-                : c,
-          ),
-        ),
-      ),
+      routed(() => envelope(listCustom(getRouter(), providerViewer()))),
     ),
     http.post('/api/custom-providers', async ({ request }) => {
       const body = (await request.json().catch(() => ({}))) as { base_url?: string }
@@ -2239,15 +2208,13 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
   // and the `?mock=budgets-*` variants keep working in both editions' harnesses.
   budgets: [],
   'budgets-fill': [],
-  // Evals (mocks/evals.ts): the viewer's harnesses and sessions from the harness seed.
+  // Evals (mocks/evals.ts): the redesigned flow on the mockups' own data.
   evals: evalsHandlers({
     loggedIn: () => loggedIn,
     unauthorized: () => unauthorized(),
-    absent: () => hasVariant('evals-absent'),
-    githubOff: () => hasVariant('evals-github-off'),
-    review: () => hasVariant('evals-review'),
-    harnessSeed: () => harnessData(),
-    viewerId: () => viewer().id,
+    hasVariant: (v) => hasVariant(v as MockVariant),
+    entries: () => mockEntries(),
+    now: () => nowFn(),
   }),
   // Set after chatCtx below, like chat: its estate reads the other groups' state.
   overview: [],
@@ -3068,6 +3035,12 @@ function deployHandlers(): HttpHandler[] {
         },
       })
       return new HttpResponse(stream, { headers: { 'Content-Type': 'text/event-stream' } })
+    }),
+    ...externalAgentHandlers({
+      getAgents,
+      ownerId: () => ADMIN_ID,
+      now: () => nowFn(),
+      loggedIn: () => loggedIn,
     }),
   ]
 }
