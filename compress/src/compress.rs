@@ -39,7 +39,10 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
     // compressed at all: with `log` masked off, the type check below would send it untouched,
     // and the ceiling has to bound what is sent for every type.
     let over_ceiling = input.len() > policy.max_input_bytes;
-    let log_exception = input.len() <= policy.max_log_bytes
+    // `over_ceiling` first: the prefix check is a detection of its own, wasted on any input
+    // the ceiling doesn't apply to.
+    let log_exception = over_ceiling
+        && input.len() <= policy.max_log_bytes
         && policy.types.contains(ContentType::Log)
         && log_prefix(input);
     if over_ceiling && !log_exception {
