@@ -9,6 +9,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::builtin_catalog::{self, BuiltinMcp};
 use crate::error::{McpError, Result};
 use crate::oauth::ClientOnboarding;
 use crate::permissions;
@@ -85,7 +86,26 @@ fn bounded_description(description: Option<String>) -> Option<String> {
     })
 }
 
+/// The built-in a server stands for: an `mcp_server` at a built-in's URL.
+fn builtin_of(c: &McpConnector) -> Option<&'static BuiltinMcp> {
+    (c.provider_type == "mcp_server")
+        .then(|| c.url.as_deref().and_then(builtin_catalog::for_url))
+        .flatten()
+}
+
+/// The platform's own copy of a built-in server: the catalog's name and URL, owned by a superuser.
+/// A hand-added server at the same URL under another name is not one.
+fn is_builtin_copy(c: &McpConnector, owned_by_superuser: bool) -> bool {
+    owned_by_superuser && builtin_of(c).is_some_and(|b| b.slug == c.name)
+}
+
 pub fn connector_dto(c: &McpConnector) -> Value {
+    // A server with no logo of its own takes the built-in's when it points at the same URL, so a
+    // hand-added Linear looks like the shipped one.
+    let logo_url = c
+        .logo_url
+        .clone()
+        .or_else(|| builtin_of(c).map(|b| b.logo.to_string()));
     json!({
         "connector_id": c.id,
         "provider_type": c.provider_type,
@@ -98,7 +118,7 @@ pub fn connector_dto(c: &McpConnector) -> Value {
         "credential_header_name": c.credential_header_name,
         "description": c.description,
         "display_name": c.display_name,
-        "logo_url": c.logo_url,
+        "logo_url": logo_url,
         "is_active": c.active(),
         "oauth_configured": c.oauth_configured(),
         "oauth_scopes": c.oauth_scopes,
@@ -727,6 +747,15 @@ pub async fn update_connector(
     Ok(updated)
 }
 
+/// The tools to show on a card: the ones a sync found, else what a built-in offered when the
+/// catalog was written, since a server that wants a sign-in has none to read until someone connects.
+fn shown_tool_count(synced: i64, c: &McpConnector) -> i64 {
+    if synced > 0 {
+        return synced;
+    }
+    builtin_of(c).map_or(0, |b| i64::from(b.tool_count))
+}
+
 /// `GET /api/mcp/connectors` — custom connectors visible to the caller,
 /// grouped into "created_by_you" and "shared_with_you" with per-card
 /// metadata (tool count, connection status, version, author).
@@ -821,10 +850,15 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
         let owner = c.owner_id.and_then(|oid| owners.get(&oid));
         let owner_username = owner.map(|(username, _)| username);
         let mut dto = connector_dto(c);
-        dto["official"] = json!(owner.is_some_and(|(_, is_superuser)| *is_superuser));
+        let official = owner.is_some_and(|(_, is_superuser)| *is_superuser);
+        dto["official"] = json!(official);
+        dto["builtin"] = json!(is_builtin_copy(c, official));
         dto["is_owner"] = json!(is_owner);
         dto["version"] = json!(version_map.get(&c.id));
-        dto["tool_count"] = json!(tool_counts.get(&c.id).copied().unwrap_or(0));
+        dto["tool_count"] = json!(shown_tool_count(
+            tool_counts.get(&c.id).copied().unwrap_or(0),
+            c
+        ));
         dto["is_connected"] = json!(connected_set.contains(&c.id));
         dto["owner_username"] = json!(owner_username);
 
@@ -879,7 +913,9 @@ pub async fn get_connector_view(
         .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
     let mut dto = connector_dto(&connector);
     dto["is_owner"] = json!(connector.owner_id == Some(user_id));
-    dto["official"] = json!(owned_by_superuser(state, connector.owner_id).await);
+    let official = owned_by_superuser(state, connector.owner_id).await;
+    dto["official"] = json!(official);
+    dto["builtin"] = json!(is_builtin_copy(&connector, official));
 
     // Tools — full list with names and UI-summarized descriptions (see
     // `permissions::summarize_description`'s doc for why this is shared).
@@ -1965,5 +2001,98 @@ mod tests {
             metadata.description_fallback().as_deref(),
             Some("Full guide.")
         );
+    }
+
+    fn server_at(url: &str, logo_url: Option<&str>) -> McpConnector {
+        McpConnector {
+            id: Uuid::new_v4(),
+            provider_type: "mcp_server".into(),
+            owner_id: None,
+            name: "linear".into(),
+            display_name: None,
+            logo_url: logo_url.map(str::to_string),
+            description: None,
+            instructions: None,
+            auth_config_id: None,
+            auth_scheme: None,
+            use_composio_managed: None,
+            url: Some(url.into()),
+            transport: Some("streamable_http".into()),
+            auth_type: Some("oauth2".into()),
+            url_param_name: None,
+            credential_header_name: None,
+            headers: None,
+            is_active: Some(true),
+            oauth_authorization_endpoint: None,
+            oauth_token_endpoint: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: None,
+            oauth_send_resource: None,
+            source_kind: crate::repo::SourceKind::ExternalUrl,
+            auto_enable: false,
+            build_status: None,
+            container_image_tag: None,
+            setup_status: None,
+            setup_error: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn linear() -> &'static BuiltinMcp {
+        builtin_catalog::for_url("https://mcp.linear.app/mcp").unwrap()
+    }
+
+    #[test]
+    fn a_built_in_with_no_synced_tools_shows_the_count_the_catalog_remembers() {
+        let at_linear = server_at("https://mcp.linear.app/mcp", None);
+        assert_eq!(
+            shown_tool_count(0, &at_linear),
+            i64::from(linear().tool_count)
+        );
+        assert_eq!(shown_tool_count(7, &at_linear), 7, "a real sync wins");
+        let elsewhere = server_at("https://example.com/mcp", None);
+        assert_eq!(shown_tool_count(0, &elsewhere), 0);
+    }
+
+    #[test]
+    fn a_server_at_a_built_in_url_without_a_logo_gets_the_built_in_logo() {
+        for url in ["https://mcp.linear.app/mcp", "https://mcp.linear.app/mcp/"] {
+            let dto = connector_dto(&server_at(url, None));
+            assert_eq!(dto["logo_url"], linear().logo);
+        }
+    }
+
+    #[test]
+    fn an_explicit_logo_wins_and_an_unknown_url_stays_without_one() {
+        let own = connector_dto(&server_at(
+            "https://mcp.linear.app/mcp",
+            Some("https://x/l.png"),
+        ));
+        assert_eq!(own["logo_url"], "https://x/l.png");
+        let other = connector_dto(&server_at("https://example.com/mcp", None));
+        assert!(other["logo_url"].is_null());
+    }
+
+    #[test]
+    fn only_the_platforms_own_copy_of_a_built_in_is_flagged() {
+        let mut copy = server_at("https://mcp.linear.app/mcp", None);
+        assert!(is_builtin_copy(&copy, true));
+        assert!(!is_builtin_copy(&copy, false), "not owned by a superuser");
+        copy.name = "my-linear".into();
+        assert!(
+            !is_builtin_copy(&copy, true),
+            "another name at the same URL"
+        );
+        let elsewhere = server_at("https://example.com/mcp", None);
+        assert!(!is_builtin_copy(&elsewhere, true));
+    }
+
+    #[test]
+    fn a_system_connector_never_takes_a_built_in_logo() {
+        let mut system = server_at("https://mcp.linear.app/mcp", None);
+        system.provider_type = "system".into();
+        assert!(connector_dto(&system)["logo_url"].is_null());
     }
 }

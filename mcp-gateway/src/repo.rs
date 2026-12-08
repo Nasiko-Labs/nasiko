@@ -397,23 +397,42 @@ pub async fn get_owned_connector_by_url(
     Ok(row)
 }
 
+/// SQL for "this row is a built-in server a superuser switched off": named for its slug, at its URL,
+/// owned by a superuser, and without the public grant. Such a row is out of reach of everyone, its
+/// owner and anyone holding another grant included. `names` and `urls` are the placeholders of the
+/// bound slug and URL lists ([`crate::builtin_catalog::slugs_and_urls`]).
+pub fn switched_off_builtin(names: &str, urls: &str) -> String {
+    format!(
+        "(c.name = ANY({names}) AND lower(rtrim(c.url, '/')) = ANY({urls}) \
+          AND EXISTS (SELECT 1 FROM users u WHERE u.id = c.owner_id AND u.is_superuser) \
+          AND NOT EXISTS (SELECT 1 FROM mcp_connector_grants off_g \
+                          WHERE off_g.connector_id = c.id AND off_g.grant_type = 'public'))"
+    )
+}
+
 /// Every connector the user can reach (Layer 1): composio ∪ owned ∪ granted.
 pub async fn list_accessible_connectors(db: &PgPool, user_id: Uuid) -> Result<Vec<McpConnector>> {
-    let rows = sqlx::query_as::<_, McpConnector>(
+    let (names, urls) = crate::builtin_catalog::slugs_and_urls();
+    let sql = format!(
         r#"SELECT * FROM mcp_connectors c
-           WHERE (c.provider_type = 'composio' AND COALESCE(c.is_active, true))
+           WHERE ( (c.provider_type = 'composio' AND COALESCE(c.is_active, true))
               OR c.owner_id = $1
               OR EXISTS (
                    SELECT 1 FROM mcp_connector_grants g
                    WHERE g.connector_id = c.id
                      AND ( (g.grant_type = 'user'   AND g.grantee_id = $1::text)
                         OR (g.grant_type = 'public' AND g.grantee_id = '*') )
-                 )
+                 ) )
+             AND NOT {off}
            ORDER BY c.provider_type, c.name"#,
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
+        off = switched_off_builtin("$2", "$3"),
+    );
+    let rows = sqlx::query_as::<_, McpConnector>(&sql)
+        .bind(user_id)
+        .bind(&names)
+        .bind(&urls)
+        .fetch_all(db)
+        .await?;
     Ok(rows)
 }
 
@@ -426,7 +445,8 @@ pub async fn list_accessible_mcp_connectors(
     db: &PgPool,
     user_id: Uuid,
 ) -> Result<Vec<McpConnector>> {
-    let rows = sqlx::query_as::<_, McpConnector>(
+    let (names, urls) = crate::builtin_catalog::slugs_and_urls();
+    let sql = format!(
         r#"SELECT * FROM mcp_connectors c
            WHERE c.provider_type IN ('mcp_server', 'system') AND c.is_active = true
              AND ( c.owner_id = $1
@@ -436,11 +456,16 @@ pub async fn list_accessible_mcp_connectors(
                        AND ( (g.grant_type = 'user'   AND g.grantee_id = $1::text)
                           OR (g.grant_type = 'public' AND g.grantee_id = '*') )
                    ) )
+             AND NOT {off}
            ORDER BY c.name"#,
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
+        off = switched_off_builtin("$2", "$3"),
+    );
+    let rows = sqlx::query_as::<_, McpConnector>(&sql)
+        .bind(user_id)
+        .bind(&names)
+        .bind(&urls)
+        .fetch_all(db)
+        .await?;
     Ok(rows)
 }
 
@@ -491,27 +516,6 @@ pub async fn list_auto_enabled_system_connector_ids(
     Ok(ids)
 }
 
-/// True when `user_id` owns `agent_id` or holds a direct `user` grant on it.
-/// Public-only access does not count: such agents need approval to read the
-/// user's workspace (see `protocol::workspace_read_needs_approval`).
-pub async fn agent_owned_or_granted(db: &PgPool, agent_id: Uuid, user_id: Uuid) -> Result<bool> {
-    let ok = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS (
-             SELECT 1 FROM agents a
-             WHERE a.id = $1 AND a.deleted_at IS NULL
-               AND (a.owner_id = $2
-                    OR EXISTS (SELECT 1 FROM agent_grants g
-                               WHERE g.agent_id = a.id
-                                 AND g.grant_type = 'user'
-                                 AND g.grantee_id = $2::text)))"#,
-    )
-    .bind(agent_id)
-    .bind(user_id)
-    .fetch_one(db)
-    .await?;
-    Ok(ok)
-}
-
 pub async fn list_coding_agent_owner_toolkit_ids(db: &PgPool, agent_id: Uuid) -> Result<Vec<Uuid>> {
     let ids = sqlx::query_scalar::<_, Uuid>(
         r#"SELECT uc.connector_id
@@ -545,7 +549,8 @@ pub async fn list_owned_connectors(db: &PgPool, owner_id: Uuid) -> Result<Vec<Mc
 
 /// Layer 1 check for a single connector.
 pub async fn can_access_connector(db: &PgPool, user_id: Uuid, connector_id: Uuid) -> Result<bool> {
-    let ok = sqlx::query_scalar::<_, bool>(
+    let (names, urls) = crate::builtin_catalog::slugs_and_urls();
+    let sql = format!(
         r#"SELECT EXISTS (
              SELECT 1 FROM mcp_connectors c
              WHERE c.id = $2 AND (
@@ -557,13 +562,17 @@ pub async fn can_access_connector(db: &PgPool, user_id: Uuid, connector_id: Uuid
                         AND ( (g.grant_type = 'user'   AND g.grantee_id = $1::text)
                            OR (g.grant_type = 'public' AND g.grantee_id = '*') )
                     )
-             )
+             ) AND NOT {off}
            )"#,
-    )
-    .bind(user_id)
-    .bind(connector_id)
-    .fetch_one(db)
-    .await?;
+        off = switched_off_builtin("$3", "$4"),
+    );
+    let ok = sqlx::query_scalar::<_, bool>(&sql)
+        .bind(user_id)
+        .bind(connector_id)
+        .bind(&names)
+        .bind(&urls)
+        .fetch_one(db)
+        .await?;
     Ok(ok)
 }
 
