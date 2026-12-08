@@ -314,3 +314,113 @@ async fn the_estimated_input_counts_the_prior_turns() {
         );
     }
 }
+
+/// A stored history whose roles don't alternate: a HITL continuation first, a question whose reply
+/// was left out, and a last question whose reply failed (NAS-1855 review, finding 1).
+fn ragged() -> Vec<PriorTurn> {
+    vec![
+        PriorTurn::Assistant("The archive agent replied: done".into()),
+        PriorTurn::User("What's the weather in Paris?".into()),
+        PriorTurn::User("And in Rome?".into()),
+        PriorTurn::Assistant("Sunny in both.".into()),
+        PriorTurn::User("And in Oslo?".into()),
+    ]
+}
+
+/// The history `ragged()` should be sent as, with a placeholder wherever a message is missing.
+/// The placeholder texts are the loop's own; these are what the replays tested.
+fn ragged_sent() -> Vec<(String, String)> {
+    let no_reply = "(No reply to this message is in the chat history. Don't act on it unless the user asks again.)";
+    [
+        ("user", "(Earlier messages in this chat are not shown.)"),
+        ("assistant", "The archive agent replied: done"),
+        ("user", "What's the weather in Paris?"),
+        ("assistant", no_reply),
+        ("user", "And in Rome?"),
+        ("assistant", "Sunny in both."),
+        ("user", "And in Oslo?"),
+        ("assistant", no_reply),
+    ]
+    .into_iter()
+    .map(|(role, text)| (role.to_string(), text.to_string()))
+    .collect()
+}
+
+/// Checks the request is `ragged_sent()` followed by the current request alone. Returns the
+/// history's length in characters.
+fn assert_alternating_history(body: &Value) -> usize {
+    let conversation = conversation(body);
+    let (history, current) = conversation.split_at(conversation.len() - 1);
+    assert_eq!(history, ragged_sent(), "{conversation:?}");
+    assert_eq!(current[0].0, "user");
+    assert!(current[0].1.contains("And in Berlin?"), "{current:?}");
+    assert!(!current[0].1.contains("Oslo"), "{current:?}");
+    history.iter().map(|(_, text)| text.chars().count()).sum()
+}
+
+/// Every path sends a history that alternates, and the output cap counts what was sent.
+#[tokio::test]
+async fn a_history_that_does_not_alternate_is_sent_alternating() {
+    for mode in ["streamed", "buffered", "run"] {
+        let policy = Arc::new(Capped {
+            buffer: mode != "streamed",
+        }) as Arc<dyn DelegationPolicy>;
+        let (body, _) = one_turn(mode, Some(policy), ragged()).await;
+        let history_chars = assert_alternating_history(&body);
+        let cap = body
+            .get("max_completion_tokens")
+            .or_else(|| body.get("max_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("{mode}: no cap in {body}"));
+        assert_eq!(
+            cap as usize,
+            "And in Berlin?".chars().count() + history_chars,
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_step_after_an_agent_call_sends_it_alternating_too() {
+    let mut llm = mockito::Server::new_async().await;
+    let tool_call = json!({
+        "id": "c", "model": "model-test",
+        "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                "name": "call_agent_helper",
+                "arguments": "{\"message\":\"What's the weather in Berlin?\"}"
+            }}]
+        }}]
+    })
+    .to_string();
+    let (seen, respond) = recording(vec![tool_call, answer()]);
+    let llm_mock = llm
+        .mock("POST", "/chat/completions")
+        .with_header("content-type", "application/json")
+        .with_body_from_request(respond)
+        .expect(2)
+        .create_async()
+        .await;
+    let mut agent = mockito::Server::new_async().await;
+    let agent_mock = agent
+        .mock("POST", "/")
+        .with_body(
+            json!({"jsonrpc": "2.0", "id": "1",
+                "result": {"kind": "message", "parts": [{"kind": "text", "text": "Cloudy."}]}})
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let mut orchestrator = orchestrator(&llm.url(), &agent.url(), None).with_prior_turns(ragged());
+    orchestrator.init().await.unwrap();
+    orchestrator.run("And in Berlin?").await.unwrap();
+    llm_mock.assert_async().await;
+    agent_mock.assert_async().await;
+
+    let seen = seen.lock().unwrap();
+    assert_alternating_history(&seen[0]);
+    assert_alternating_history(&seen[1]);
+}

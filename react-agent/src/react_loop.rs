@@ -468,6 +468,65 @@ pub enum PriorTurn {
     Assistant(String),
 }
 
+impl PriorTurn {
+    fn is_user(&self) -> bool {
+        matches!(self, PriorTurn::User(_))
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            PriorTurn::User(text) | PriorTurn::Assistant(text) => text,
+        }
+    }
+}
+
+/// Stands in for messages ahead of the first one kept, when the history starts on a reply.
+const EARLIER_MESSAGES_PLACEHOLDER: &str = "(Earlier messages in this chat are not shown.)";
+/// Stands in for a reply the history doesn't hold: it failed, was refused, or was left out.
+///
+/// It keeps the unanswered message in the history, so "try again" still has something to refer
+/// to, and asks the model to leave it alone otherwise. Without that second sentence, some models
+/// (`gpt-4.1-mini` in 16 of 20 replays) run the unanswered request again on the next turn, even
+/// when the user has moved on: NAS-1855's re-run in another form. Dropping the message instead
+/// lost "try again" in every replay, on every model tried.
+const NO_REPLY_PLACEHOLDER: &str = "(No reply to this message is in the chat history. Don't act on it unless the user asks again.)";
+/// Stands in between two replies, such as a HITL resume's continuation and the reply after it.
+const BETWEEN_REPLIES_PLACEHOLDER: &str = "(continued)";
+
+/// The history as the model gets it: blank messages left out, then a placeholder wherever a
+/// message is missing, so it starts on a user message, alternates, and ends on an assistant
+/// message.
+///
+/// Some providers (Bedrock's Converse API) refuse two messages with the same role in a row, or a
+/// conversation that starts on an assistant message. A chat's stored history can do both: a failed
+/// or refused reply is left out, a HITL resume stores a continuation and then a reply, and a
+/// windowed or budgeted history can start or stop anywhere. The history is followed by the
+/// current request, a user message, so it must also end on an assistant message. Neighbouring
+/// messages are never joined, and a trailing question is never joined to the current request: an
+/// old question sharing a message with the new one is NAS-1855 again.
+fn alternating(turns: Vec<PriorTurn>) -> Vec<PriorTurn> {
+    let mut out: Vec<PriorTurn> = Vec::with_capacity(turns.len());
+    for turn in turns.into_iter().filter(|t| !t.text().trim().is_empty()) {
+        match out.last() {
+            None if !turn.is_user() => {
+                out.push(PriorTurn::User(EARLIER_MESSAGES_PLACEHOLDER.into()));
+            }
+            Some(last) if last.is_user() && turn.is_user() => {
+                out.push(PriorTurn::Assistant(NO_REPLY_PLACEHOLDER.into()));
+            }
+            Some(last) if !last.is_user() && !turn.is_user() => {
+                out.push(PriorTurn::User(BETWEEN_REPLIES_PLACEHOLDER.into()));
+            }
+            _ => {}
+        }
+        out.push(turn);
+    }
+    if out.last().is_some_and(PriorTurn::is_user) {
+        out.push(PriorTurn::Assistant(NO_REPLY_PLACEHOLDER.into()));
+    }
+    out
+}
+
 fn prior_messages(turns: &[PriorTurn]) -> Vec<Message> {
     turns
         .iter()
@@ -482,12 +541,7 @@ fn prior_messages(turns: &[PriorTurn]) -> Vec<Message> {
 /// into the request, the undelegated output cap and the input-token estimate counted it through
 /// the request's length; now each adds it explicitly, so neither shrinks on a follow-up turn.
 fn prior_chars(turns: &[PriorTurn]) -> usize {
-    turns
-        .iter()
-        .map(|turn| match turn {
-            PriorTurn::User(text) | PriorTurn::Assistant(text) => text.chars().count(),
-        })
-        .sum()
+    turns.iter().map(|turn| turn.text().chars().count()).sum()
 }
 
 /// Trace of a single ReAct turn for observability.
@@ -544,8 +598,12 @@ impl Orchestrator {
 
     /// The chat's earlier turns, oldest first. The query passed to `run`/`run_stream` is then
     /// only the current request.
+    ///
+    /// They may come in any order of roles: they are made to alternate here (see `alternating`),
+    /// and that is what every model call sends and what the output cap and the input estimate
+    /// count.
     pub fn with_prior_turns(mut self, turns: Vec<PriorTurn>) -> Self {
-        self.prior_turns = turns;
+        self.prior_turns = alternating(turns);
         self
     }
 
@@ -2412,5 +2470,105 @@ mod policy_seam_tests {
             .check_tool_call(&serde_json::json!({"message": "hi"}))
             .expect_err("the stub rejects anything without ok=true");
         assert_eq!(err, "stub rejected this call");
+    }
+}
+
+#[cfg(test)]
+mod alternating_tests {
+    use super::*;
+
+    fn u(text: &str) -> PriorTurn {
+        PriorTurn::User(text.into())
+    }
+    fn a(text: &str) -> PriorTurn {
+        PriorTurn::Assistant(text.into())
+    }
+
+    /// What every chat API accepts ahead of a user message: starts on a user message, alternates,
+    /// ends on an assistant message.
+    fn shaped(turns: &[PriorTurn]) -> Vec<PriorTurn> {
+        let out = alternating(turns.to_vec());
+        for (i, turn) in out.iter().enumerate() {
+            assert_eq!(turn.is_user(), i % 2 == 0, "{out:?}");
+        }
+        assert!(out.len().is_multiple_of(2), "{out:?}");
+        out
+    }
+
+    #[test]
+    fn a_history_that_alternates_is_unchanged() {
+        let history = [u("q1"), a("a1"), u("q2"), a("a2")];
+        assert_eq!(shaped(&history), history);
+    }
+
+    #[test]
+    fn an_empty_history_stays_empty() {
+        assert_eq!(shaped(&[]), []);
+    }
+
+    /// A refused or failed reply is left out of the stored history.
+    #[test]
+    fn two_questions_in_a_row() {
+        assert_eq!(
+            shaped(&[u("q1"), u("q2"), a("a2")]),
+            [u("q1"), a(NO_REPLY_PLACEHOLDER), u("q2"), a("a2")]
+        );
+    }
+
+    /// A HITL resume stores its continuation, then the reply.
+    #[test]
+    fn two_replies_in_a_row() {
+        assert_eq!(
+            shaped(&[u("q1"), a("resumed"), a("a1")]),
+            [
+                u("q1"),
+                a("resumed"),
+                u(BETWEEN_REPLIES_PLACEHOLDER),
+                a("a1")
+            ]
+        );
+    }
+
+    /// A last-k window or PACMS's budget can cut off the question, so the history starts on a reply.
+    #[test]
+    fn a_history_that_starts_on_a_reply() {
+        assert_eq!(
+            shaped(&[a("a0"), a("a0b"), u("q1"), a("a1")]),
+            [
+                u(EARLIER_MESSAGES_PLACEHOLDER),
+                a("a0"),
+                u(BETWEEN_REPLIES_PLACEHOLDER),
+                a("a0b"),
+                u("q1"),
+                a("a1"),
+            ]
+        );
+    }
+
+    /// The last reply failed. The question it left is kept, as its own message, so "try again"
+    /// can refer to it; it is never joined to the current request.
+    #[test]
+    fn a_history_that_ends_on_a_question() {
+        assert_eq!(
+            shaped(&[u("q1"), a("a1"), u("q2")]),
+            [u("q1"), a("a1"), u("q2"), a(NO_REPLY_PLACEHOLDER)]
+        );
+        assert_eq!(
+            shaped(&[u("q1"), u("q2")]),
+            [
+                u("q1"),
+                a(NO_REPLY_PLACEHOLDER),
+                u("q2"),
+                a(NO_REPLY_PLACEHOLDER)
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_messages_are_left_out_before_the_roles_are_checked() {
+        assert_eq!(
+            shaped(&[u("q1"), a(" \n"), u("q2"), a("a2"), u("")]),
+            [u("q1"), a(NO_REPLY_PLACEHOLDER), u("q2"), a("a2")]
+        );
     }
 }

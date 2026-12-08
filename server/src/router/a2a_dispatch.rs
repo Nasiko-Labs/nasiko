@@ -2992,6 +2992,9 @@ fn attachment_note(
 /// Blank rows (a reply that failed before any text, say) are left out. In the one-text form they
 /// were a harmless empty line; as a message of their own, some providers reject the request over
 /// an empty text block.
+///
+/// The roles are passed on as stored, so they may not alternate. `Orchestrator::with_prior_turns`
+/// makes them alternate before any model call.
 fn prior_turns(
     messages: &[nasiko_orchestrator::session_history::LlmMessage],
 ) -> Vec<nasiko_react_agent::PriorTurn> {
@@ -4313,6 +4316,8 @@ mod prior_turns_tests {
         );
     }
 
+    /// The two questions are left in a row here: the orchestrator makes the history alternate
+    /// (`alternating` in `react_loop.rs`).
     #[test]
     fn blank_rows_are_left_out() {
         let turns = prior_turns(&[
