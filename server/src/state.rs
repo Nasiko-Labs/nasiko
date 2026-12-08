@@ -883,12 +883,7 @@ impl AppState {
         // or delay, the agent and toolkit seeding above.
         let state = self.clone();
         tokio::spawn(async move {
-            crate::seed::refresh_toolkit_logos(&state.db).await;
             crate::seed_connectors::seed_connectors_if_configured(&state).await;
-            nasiko_leader::single_flight(&state.db.clone(), BUILTIN_MCP_SEED_LOCK, || async {
-                crate::builtin_mcp::seed_builtin_connectors(&state).await;
-            })
-            .await;
         });
 
         // Covers e.g. a tenant cluster restore, which recreates the database

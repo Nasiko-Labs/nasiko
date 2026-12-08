@@ -278,20 +278,7 @@ pub(super) async fn run(
             let deps = deps.clone();
             let lease = lease.clone();
             let mut conn = jobs_conn.clone();
-            let lanes = job.lanes.then_some(job.execution_id);
-            jobs.spawn(async move {
-                process_job(job, &msg_id, &deps, &mut conn, &lease).await;
-                // Every exit path ends here: tell a watching chat turn to read the row. A takeover
-                // leaves the row `running`, and the watcher keeps waiting for the new owner.
-                if let Some(execution_id) = lanes {
-                    super::lanes::publish(
-                        &mut conn,
-                        execution_id,
-                        &super::lanes::LaneMessage::Done,
-                    )
-                    .await;
-                }
-            });
+            jobs.spawn(async move { process_job(job, &msg_id, &deps, &mut conn, &lease).await });
         }
     }
 }
@@ -407,9 +394,6 @@ struct Job {
     /// Present only on a continuation job, `oss/server/src/hitl/mod.rs::deliver_maf`'s `XADD` —
     /// a fresh run always omits these three.
     resume: Option<ResumeFields>,
-    /// Publish step events on the execution's lane channel (`super::lanes`). Set by the chat
-    /// router's `run_dynamic_workflow`; queued runs omit it.
-    lanes: bool,
     /// How many times the stream has delivered this message (see `deliveries`): 1 for a
     /// fresh read, more for one recovery took over from a stopped worker.
     deliveries: i64,
@@ -429,7 +413,6 @@ fn parse_job(fields: &[redis::Value]) -> Option<Job> {
     let mut resume_step_index = None;
     let mut resume_task_id = None;
     let mut resume_answer = None;
-    let mut lanes = false;
 
     let mut i = 0;
     while i + 1 < fields.len() {
@@ -456,7 +439,6 @@ fn parse_job(fields: &[redis::Value]) -> Option<Job> {
             "resume_step_index" => resume_step_index = val.parse().ok(),
             "resume_task_id" => resume_task_id = Some(val),
             "resume_answer" => resume_answer = Some(val),
-            super::lanes::JOB_FIELD => lanes = val == "1",
             _ => {}
         }
         i += 2;
@@ -487,7 +469,6 @@ fn parse_job(fields: &[redis::Value]) -> Option<Job> {
         user_id: user_id?,
         content,
         resume,
-        lanes,
         deliveries: 1,
     })
 }
@@ -558,7 +539,6 @@ async fn process_job(
     let content = job.content.clone();
     let maf_json_str = job.maf_json;
     let is_resume = job.resume.is_some();
-    let lanes_on = job.lanes;
 
     // Before the claim, so a stop that lands between the claim and the run starting is not
     // missed: the run then ends as soon as it starts.
@@ -619,12 +599,6 @@ async fn process_job(
             session_id: Some(execution_id.to_string()),
         }),
     };
-    // Live lanes for a watching chat turn: published over Redis, never written to the DB.
-    let lane_sink = if lanes_on {
-        Some(super::lanes::forwarder(conn.clone(), execution_id))
-    } else {
-        None
-    };
     let ctx = MafRunContext {
         client: &agent_calls.client,
         agent_calls: &agent_calls.meter,
@@ -636,7 +610,6 @@ async fn process_job(
         llm: &owner_llm,
         execution_id,
         user_id,
-        progress: lane_sink.as_ref().map(|(tx, _)| tx),
     };
     let run = std::panic::AssertUnwindSafe(async {
         match job.resume {
