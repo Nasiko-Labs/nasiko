@@ -62,6 +62,14 @@ export interface HomeOrgScope<L = unknown, M = unknown> {
 
 export const homeOrgScope = <L, M>(s: HomeOrgScope<L, M>) => s as unknown as HomeOrgScope
 
+/** A parked agent's words where a layer's plan meters compute (`useParkedWords`). */
+export interface ParkedWords {
+  /** The status badge, and the agent page's note title. */
+  label: string
+  /** The agent list's tab, which names the state alone. */
+  tab: string
+}
+
 /** Who else an agent can be shared with, besides users (EE: org units). */
 export interface GranteeKind {
   key: string
@@ -456,6 +464,11 @@ export interface Slots {
    */
   chatRefusal: ((detail: string) => ChatRefusal | null) | null
   /**
+   * What a parked agent is called, for a layer whose plan meters compute by the hour (MT: "Asleep, using no hours" on
+   * a plan sold by agent-months, PRD v9 A9). A hook, called wherever a status shows; null keeps the core's Parked.
+   */
+  useParkedWords: () => ParkedWords | null
+  /**
    * Whether the setup guide offers its Starter pack tab: a layer that knows the workspace's plan answers it (the MT
    * layer offers it on the Free plan only, so an upgraded workspace starts clean and brings its own agents). Null: the
    * tab is always offered.
@@ -541,6 +554,7 @@ export const OSS_SLOTS: Slots = {
   budgets: NO_BUDGETS,
   chatRefusal: null,
   starterPack: null,
+  useParkedWords: () => null,
 }
 
 /** A layer's own sidebar item: any path its routes serve. */
@@ -616,6 +630,7 @@ export function resolveSlots(layers: readonly EditionLayer[]): Slots {
     if (s.budgetsOrgRole !== undefined) out.budgetsOrgRole = s.budgetsOrgRole
     if (s.budgets !== undefined) out.budgets = s.budgets
     if (s.chatRefusal !== undefined) out.chatRefusal = s.chatRefusal
+    if (s.useParkedWords !== undefined) out.useParkedWords = s.useParkedWords
     if (s.starterPack !== undefined) out.starterPack = s.starterPack
   }
   return out

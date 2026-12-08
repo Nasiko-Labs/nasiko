@@ -1438,21 +1438,8 @@ pub enum RegistrySubCommands {
     Connect { url: String },
     /// Disconnect from the artifact registry
     Disconnect,
-    /// Show connected registry, and who you're signed in as
+    /// Show connected registry
     Status,
-    /// Sign in to the connected registry with a publishing token
-    ///
-    /// Mint a token in the registry's web UI, then paste it when prompted. With
-    /// a token, search and list see your private artifacts too.
-    Login {
-        /// Read the token from stdin instead of prompting (for CI)
-        #[arg(long)]
-        token_stdin: bool,
-    },
-    /// Forget the stored registry token on this machine
-    Logout,
-    /// Show which registry account the CLI is acting as
-    Whoami,
     /// Semantically discover artifacts by natural-language query
     #[command(alias = "discover")]
     Search {
@@ -2225,9 +2212,6 @@ pub fn dispatch_registry(cmd: RegistrySubCommands) -> Result<()> {
         RegistrySubCommands::Connect { url } => commands::registry::connect(&url),
         RegistrySubCommands::Disconnect => commands::registry::disconnect(),
         RegistrySubCommands::Status => commands::registry::status(),
-        RegistrySubCommands::Login { token_stdin } => commands::registry::login(token_stdin),
-        RegistrySubCommands::Logout => commands::registry::logout(),
-        RegistrySubCommands::Whoami => commands::registry::whoami(),
         RegistrySubCommands::Search {
             query,
             artifact_type,
