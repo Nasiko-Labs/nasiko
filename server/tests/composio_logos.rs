@@ -1,5 +1,5 @@
-//! The boot refresh of Composio toolkit logos: a toolkit with no logo, the old simple-icons CDN link or a
-//! stale inline mark gets the stored mark, and a logo an admin set to another link stays.
+//! The boot refresh of Composio toolkit logos: a toolkit with no logo or the old simple-icons CDN link
+//! gets the stored mark, and a logo an admin set, a link or an inline image, stays.
 //!
 //!   cargo test -p nasiko-server --test composio_logos -- --test-threads=1
 
@@ -61,8 +61,8 @@ async fn composio_toolkits_get_their_stored_mark_and_an_admins_logo_stays() {
     );
     assert_eq!(
         stored_logo(&server, notion).await.as_deref(),
-        Some(logos::NOTION),
-        "a stale inline mark"
+        Some("data:image/png;base64,AAAA"),
+        "an admin's inline image stays"
     );
     assert_eq!(
         stored_logo(&server, custom).await.as_deref(),
