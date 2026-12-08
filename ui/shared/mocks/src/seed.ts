@@ -88,7 +88,7 @@ export const SEED_MODELS: { model: string; provider: string; inPerM: number; out
   { model: 'gpt-4o', provider: 'openai', inPerM: 2.5, outPerM: 10 },
   { model: 'gpt-4o-mini', provider: 'openai', inPerM: 0.15, outPerM: 0.6 },
   { model: 'claude-sonnet-4', provider: 'anthropic', inPerM: 3, outPerM: 15 },
-  { model: 'gemini-2.0-flash', provider: 'google', inPerM: 0.1, outPerM: 0.4 },
+  { model: 'gemini-2.0-flash', provider: 'gemini', inPerM: 0.1, outPerM: 0.4 },
   { model: 'custom-local', provider: 'custom', inPerM: 0, outPerM: 0 },
 ]
 

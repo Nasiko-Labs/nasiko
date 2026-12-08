@@ -15,7 +15,9 @@ import type { AgentRouting, AttachBody, LlmConfig, ProviderCatalog, RoutingConfi
 export { sourceLabel } from './format'
 
 /** Providers the router speaks natively (llm-router resolver `is_builtin_provider`). */
-const BUILTIN_PROVIDERS = ['openai', 'anthropic', 'gemini', 'openrouter'] as const
+const BUILTIN_PROVIDERS = ['openai', 'anthropic', 'gemini', 'vertex', 'openrouter'] as const
+/** Built-ins a new config may pick: `vertex` runs on the server's own Google credentials, not a key a user saves. */
+const PICKABLE_BUILTINS = BUILTIN_PROVIDERS.filter((p) => p !== 'vertex')
 
 // ─── models, tiers and pins ─────────────────────────────────────────────────
 
@@ -138,7 +140,7 @@ export function isRoutable(provider: string, customLabels: readonly string[]): b
 /** Providers a new config may use: built-ins plus custom labels. */
 export function pickableProviders(customLabels: readonly string[]): string[] {
   return [
-    ...BUILTIN_PROVIDERS,
+    ...PICKABLE_BUILTINS,
     ...customLabels.filter((l) => !(BUILTIN_PROVIDERS as readonly string[]).includes(l)),
   ]
 }

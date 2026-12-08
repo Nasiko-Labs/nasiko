@@ -555,14 +555,27 @@ describe('models', () => {
 })
 
 describe('providers', () => {
-  it('lists the catalog, marks google as not routable and shows the registry', async () => {
+  it('lists what the platform includes, leaves out what the router can’t call, and shows the registry', async () => {
+    const model = (name: string) => ({ model: name, pricing_available: true, is_voice: false })
+    server.use(
+      http.get('/api/llm-router/providers', () =>
+        HttpResponse.json({
+          data: [
+            { provider: 'gemini', models: [model('gemini-2.0-flash')] },
+            // A price row kept for spend reports (the MAF branch classifier), not a provider a config can use.
+            { provider: 'typesafe', models: [model('jev-1.13.0')] },
+          ],
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
     renderApp('/providers')
     await providersReady()
     const providers = screen.getByRole('heading', { name: copy.providersTitle }).closest('section')!
-    // A provider the router can't call sits apart, and says why when opened.
-    const unavailable = within(providers).getByRole('list', { name: copy.groups.unavailable })
-    await userEvent.click(within(unavailable).getByRole('button', { name: /Google/ }))
-    expect(within(providers).getByText(copy.notRoutable('google'))).toBeInTheDocument()
+    const included = await within(providers).findByRole('list', { name: copy.groups.builtIn })
+    expect(within(included).getByText('Google Gemini')).toBeInTheDocument()
+    expect(within(providers).queryByText(/typesafe/i)).toBeNull()
     expect(within(providers).getByText(copy.registryTitle)).toBeInTheDocument()
     expect(within(providers).getByText(copy.registryWayOut)).toBeInTheDocument()
   })
