@@ -1,5 +1,6 @@
 pub mod a2a_dispatch;
 pub mod devices;
+mod durable_recovery;
 pub mod hitl;
 pub mod usage_meta;
 

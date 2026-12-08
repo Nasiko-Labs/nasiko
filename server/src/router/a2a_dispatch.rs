@@ -3437,7 +3437,7 @@ fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
 }
 
 /// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
-fn extract_failure_message(data: &str) -> Option<String> {
+pub(crate) fn extract_failure_message(data: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(data).ok()?;
     let status_update = parsed
         .get("statusUpdate")
