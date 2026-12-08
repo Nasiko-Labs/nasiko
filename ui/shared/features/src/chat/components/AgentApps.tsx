@@ -37,9 +37,9 @@ function useAgentApps(agentId: string, skills?: readonly Skill[]) {
 }
 
 function AppLogo({ app }: { app: AgentApp }) {
-  // Toolkit logos are black single-colour icons (simple-icons): light on a dark theme.
+  // Logos carry their own tile (a white one behind a transparent mark), so they read on either theme as they are.
   return (
-    <span className="flex shrink-0 dark:[&_img]:invert">
+    <span className="flex shrink-0">
       <AgentMark name={app.label} iconUrl={app.logoUrl} size={16} />
     </span>
   )
