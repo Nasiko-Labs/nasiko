@@ -412,12 +412,9 @@ pub(crate) async fn restart_deployment(
         // guardian may have deleted before scaling to 0 gets re-applied on the way
         // back up (RUN-8) — calling scale() directly here bypassed that recovery.
         if let Err(e) = state.runtime.restart(&k8s_id).await {
+            tracing::error!(%e, %deployment_id, k8s_name, "restart_deployment: restart failed");
             revert_starting_status(&state, deployment_id, &original_status).await;
-            return crate::admin::routes::bring_up_failed(
-                &e,
-                k8s_name,
-                "restart_deployment: restart failed",
-            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
     } else {
         // ── Docker path: destroy + recreate (UUID-keyed) ─────────────────────────────
@@ -485,12 +482,9 @@ pub(crate) async fn restart_deployment(
                 }
             }
             Err(e) => {
+                tracing::error!(%e, %deployment_id, "restart_deployment: deploy failed");
                 revert_starting_status(&state, deployment_id, &original_status).await;
-                return crate::admin::routes::bring_up_failed(
-                    &e,
-                    &info.name,
-                    "restart_deployment: deploy failed",
-                );
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
             }
         }
     }
