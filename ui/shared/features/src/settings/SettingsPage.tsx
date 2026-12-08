@@ -20,6 +20,7 @@ import { Button } from '@nasiko/ui/primitives/button'
 import { Input } from '@nasiko/ui/primitives/input'
 import { ApiError } from '@nasiko/data-access/client'
 import { useSaveSettings, useSettings } from './api'
+import { BuiltinMcpSection } from './BuiltinMcpSection'
 import { ComposioSection } from './ComposioSection'
 import { SettingRow, SettingRows } from './components/SettingRow'
 import { copy } from './copy'
@@ -89,7 +90,12 @@ export function SettingsPage({
   return (
     <div className="flex flex-col gap-6">
       {layer ? <layer.Section /> : <PageHeader title={head.label} description={head.sub} />}
-      {!layer && section === 'mcp' ? <ComposioSection /> : null}
+      {!layer && section === 'mcp' ? (
+        <>
+          <BuiltinMcpSection />
+          <ComposioSection />
+        </>
+      ) : null}
       <div hidden={!!layer || section === 'mcp'}>
         {settings.isPending ? (
           <PageLoader label={copy.loading} />

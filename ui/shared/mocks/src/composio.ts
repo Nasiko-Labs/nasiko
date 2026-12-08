@@ -1,5 +1,6 @@
 /**
- * `GET/PUT /api/settings/composio` (`oss/server/src/composio_settings.rs`): the Composio key and the toolkit picker.
+ * `GET/PUT /api/settings/composio` (`oss/server/src/composio_settings.rs`): the Composio key and the toolkit picker,
+ * and `GET /api/settings/mcp-catalog`, `PUT …/{slug}` (`oss/server/src/builtin_mcp.rs`): the built-in MCP servers.
  * The offered list is the server's `KNOWN_TOOLKITS`. Nothing is registered at first, the key is write-only (the
  * response says whether one is in effect and where it came from), and a PUT that switches toolkits on needs a key.
  */
@@ -111,6 +112,21 @@ export function composioHandlers(session: { loggedIn: () => boolean; superuser: 
       ? new HttpResponse('requires superuser', { status: 403 })
       : HttpResponse.json({ error: 'missing or invalid token' }, { status: 401 })
   return [
+    http.get('/api/settings/mcp-catalog', () =>
+      session.loggedIn() && session.superuser() ? HttpResponse.json(state.builtin) : denied(),
+    ),
+    http.put('/api/settings/mcp-catalog/:slug', async ({ params, request }) => {
+      if (!session.loggedIn() || !session.superuser()) return denied()
+      const server = state.builtin.find((s) => s.slug === params.slug)
+      if (!server)
+        return HttpResponse.json(
+          { error: 'no such built-in server', code: 'unknown_server' },
+          { status: 404 },
+        )
+      const body = (await request.json().catch(() => ({}))) as { enabled?: boolean }
+      server.enabled = body.enabled === true
+      return HttpResponse.json(server)
+    }),
     http.get('/api/settings/composio', () =>
       session.loggedIn() && session.superuser() ? HttpResponse.json(view()) : denied(),
     ),

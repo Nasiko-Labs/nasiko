@@ -10,8 +10,11 @@ import type { SecretEntry } from '@nasiko/features/router/types'
 import { apiData, apiFetch } from '@nasiko/data-access/client'
 import { settingsBody, type SettingsValues } from './logic'
 import {
+  builtinMcpListSchema,
+  builtinMcpSchema,
   composioSchema,
   settingsSchema,
+  type BuiltinMcp,
   type ComposioSettings,
   type ComposioUpdate,
   type Settings,
@@ -102,6 +105,34 @@ export function useSaveComposio() {
       }),
     onSuccess: (saved) => {
       qc.setQueryData(composioQuery.queryKey, saved)
+      // The MCP catalog lists what was just switched on or off.
+      void qc.invalidateQueries({ queryKey: ['mcp'] })
+    },
+  })
+}
+
+const builtinMcpQuery = {
+  queryKey: ['settings', 'mcp-catalog'] as const,
+  queryFn: ({ signal }: { signal: AbortSignal }) =>
+    apiFetch<BuiltinMcp[]>('/api/settings/mcp-catalog', { signal, schema: builtinMcpListSchema }),
+}
+
+export const useBuiltinMcp = () => useQuery(builtinMcpQuery)
+
+// Switching one on registers it with its vendor first, which can outlast apiFetch's 30 s deadline.
+const BUILTIN_MCP_SWITCH_TIMEOUT_MS = 90_000
+
+export function useSetBuiltinMcp() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ slug, enabled }: { slug: string; enabled: boolean }) =>
+      apiFetch<BuiltinMcp>(`/api/settings/mcp-catalog/${encodeURIComponent(slug)}`, {
+        ...json('PUT', { enabled }),
+        timeout: BUILTIN_MCP_SWITCH_TIMEOUT_MS,
+        schema: builtinMcpSchema,
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: builtinMcpQuery.queryKey })
       // The MCP catalog lists what was just switched on or off.
       void qc.invalidateQueries({ queryKey: ['mcp'] })
     },

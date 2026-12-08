@@ -52,10 +52,12 @@ export const copy = {
   sections: { label: 'MCP', builds: 'Builds' },
   searchLabel: 'Search MCP servers',
   searchPlaceholder: 'Search servers and toolkits',
-  views: { yours: 'Yours', shared: 'Shared with you', toolkits: 'Toolkits' } satisfies Record<
-    View,
-    string
-  >,
+  views: {
+    yours: 'Yours',
+    shared: 'Shared with you',
+    external: 'External',
+    toolkits: 'Toolkits',
+  } satisfies Record<View, string>,
   allViews: 'All sources',
   viewLabel: 'Source',
   tabs: { all: 'All', available: 'Available to connect', connected: 'Connected' } satisfies Record<
@@ -67,6 +69,7 @@ export const copy = {
   yours: 'Yours',
   sharedBy: (owner: string | null) => `Shared by ${owner || 'someone'}`,
   official: 'Official',
+  external: 'External',
   community: 'Community · unverified',
   sharedWithYou: 'Shared with you',
   toolkit: 'Toolkit',
@@ -125,6 +128,10 @@ export const copy = {
       title: 'Nothing shared with you yet',
       desc: 'When a teammate shares one of their MCP servers, it lands here and its tools become available to your agents.',
     },
+    external: {
+      title: 'No external servers',
+      desc: 'Built-in servers from other vendors (Linear, Notion, …) show up here unless an admin has turned them off.',
+    },
     toolkits: {
       title: 'No toolkits yet',
       desc: 'Platform-registered app toolkits (Gmail, Notion, …) show up here once an admin adds them.',
@@ -134,10 +141,12 @@ export const copy = {
   nothingConnectedDesc:
     'Connect a server or toolkit and its tools become available to your agents.',
   browseAvailable: 'Browse available',
-  // No toolkit yet (NAS-1599): only an admin can set the Composio key, so everyone else is told to ask.
+  // No Composio toolkit yet (NAS-1599): popular servers are listed without it, so this is an optional extra after
+  // the grid. Only an admin can set the Composio key, so everyone else is told to ask.
   toolkitSetup: {
-    title: 'Get app toolkits with Composio',
-    intro: 'Toolkits for apps like Gmail, Slack and Notion come from Composio. To list them here:',
+    title: 'More apps with Composio (optional)',
+    intro:
+      'Popular servers are already listed. Toolkits for more apps like Gmail and Slack come from Composio. To list them here:',
     steps: [
       'Go to Settings → MCP toolkits.',
       'Enter your Composio API key.',

@@ -1,9 +1,10 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configureMocks, mcpMockState } from '@nasiko/mocks/handlers'
 import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
-import { recordRequestBodies } from '@nasiko/testing/setup'
+import { recordRequestBodies, server } from '@nasiko/testing/setup'
 import { renderApp } from '@nasiko/testing/renderApp'
 import { copy } from './copy'
 
@@ -46,6 +47,50 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     await userEvent.type(screen.getByRole('searchbox', { name: copy.searchLabel }), 'ledger')
     await waitFor(() => expect(screen.queryByText('GitHub')).toBeNull())
     expect(screen.getByText('Finance ledger')).toBeInTheDocument()
+  })
+
+  it('tags a built-in vendor server External and Official, never Yours, in its own source', async () => {
+    // The platform's admin owns the rows it seeded, so the admin's own list carries them.
+    const builtin = {
+      connector_id: '5eed000e-0000-4000-8000-0000000000b1',
+      name: 'linear',
+      display_name: 'Linear External',
+      description: 'Find, create and update Linear issues.',
+      auth_type: 'oauth2',
+      is_active: true,
+      is_owner: true,
+      official: true,
+      builtin: true,
+      tool_count: 90,
+      is_connected: false,
+      source_kind: 'external_url',
+      build_status: null,
+      owner_username: 'admin',
+    }
+    server.use(
+      http.get('/api/mcp/connectors', () =>
+        HttpResponse.json({
+          data: { created_by_you: [builtin], shared_with_you: [], total: 1 },
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp('/mcp')
+    const linear = await card('Linear External')
+    expect(within(linear).getByText(copy.external)).toBeInTheDocument()
+    expect(within(linear).getByText(copy.official)).toBeInTheDocument()
+    expect(within(linear).queryByText(copy.yours)).toBeNull()
+
+    const source = async (name: string) => {
+      await userEvent.click(screen.getByRole('combobox', { name: copy.viewLabel }))
+      await userEvent.click(await screen.findByRole('option', { name }))
+    }
+    await source(copy.views.yours)
+    await waitFor(() => expect(screen.queryByText('Linear External')).toBeNull())
+    await source(copy.views.external)
+    expect(await screen.findByText('Linear External', {}, T)).toBeInTheDocument()
+    expect(screen.queryByText('Gmail')).toBeNull()
   })
 
   it('shows build states on upload cards, with no Connect control', async () => {

@@ -100,6 +100,31 @@ describe('MCP logic (plans/feat-mcp.md)', () => {
     expect(all.filter((s) => matchesQuery(s, '  SEARCH ')).map((s) => s.id)).toEqual(['a'])
   })
 
+  it('puts a built-in vendor server in its own External source, never in Yours or Shared', () => {
+    const builtin = { builtin: true, official: true }
+    const all = toServices(
+      {
+        created_by_you: [
+          server({ connector_id: 'a' }),
+          server({ connector_id: 'x', name: 'linear', ...builtin }),
+        ],
+        shared_with_you: [
+          server({ connector_id: 'b', name: 'ledger', owner_username: 'alice' }),
+          server({ connector_id: 'y', name: 'notion', owner_username: 'admin', ...builtin }),
+        ],
+      },
+      [toolkit({})],
+    )
+    const ids = (view: Parameters<typeof inView>[1]) =>
+      all.filter((s) => inView(s, view)).map((s) => s.id)
+    expect(ids('yours')).toEqual(['a'])
+    expect(ids('shared')).toEqual(['b'])
+    expect(ids('external')).toEqual(['x', 'y'])
+    expect(ids('toolkits')).toEqual(['t1'])
+    expect(all.find((s) => s.id === 'x')?.builtin).toBe(true)
+    expect(all.find((s) => s.id === 'a')?.builtin).toBe(false)
+  })
+
   it('matches a tool on its name or description, any case; a blank filter matches all', () => {
     const tool = { name: 'get_page', description: 'Read one page as Markdown.' }
     expect(matchesTool(tool, ' GET_')).toBe(true)

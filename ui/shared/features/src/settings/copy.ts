@@ -185,6 +185,27 @@ export const copy = {
     saveFailed: (reason: string) => `Could not save MCP toolkit settings: ${reason}`,
   },
 
+  // Settings → Workspace → MCP toolkits: the built-in remote MCP servers, listed for everyone without a Composio key.
+  builtinMcp: {
+    loadWhat: 'popular MCP servers',
+    loading: 'Loading popular MCP servers',
+    label: 'Popular servers',
+    hint: 'Well-known remote MCP servers everyone can connect to with their own sign-in or key, no Composio key needed. Switching one off hides it from the catalog; connections and agent permissions come back if you switch it on again.',
+    auth: { none: 'No sign-in', bearer: 'Own API key', oauth2: 'Own sign-in' } as Record<
+      string,
+      string
+    >,
+    switchLabel: (name: string) => `Offer ${name}`,
+    tools: (n: number) => `${n} tool${n === 1 ? '' : 's'}`,
+    offTitle: (name: string) => `Switch off ${name}?`,
+    offBody: (agents: number) =>
+      `${agents} agent${agents === 1 ? ' has' : 's have'} this server switched on and will lose its tools. Connections and permissions are kept if you switch it on again.`,
+    offConfirm: 'Switch off',
+    switchedOn: (name: string) => `${name} is on`,
+    switchedOff: (name: string) => `${name} is off`,
+    switchFailed: (name: string, reason: string) => `Could not change ${name}: ${reason}`,
+  },
+
   // Read-only: what the server runs, from its environment (OPENAI_MODEL, ROUTER_MODEL, DEFAULT_PROVIDER, NASIKO_FLOW_*).
   running: {
     orchestrator_model: {
