@@ -3,7 +3,7 @@ use futures::StreamExt;
 use reqwest::Client;
 use std::time::Instant;
 
-use crate::llm_backend::{LlmCallContext, SharedLlmBackend};
+use crate::llm_backend::{LlmCallContext, LlmFailure, SharedLlmBackend};
 use crate::models::*;
 
 /// Provider abstraction for different LLM backends.
@@ -189,12 +189,14 @@ impl LLMProvider {
             let body: serde_json::Value =
                 serde_json::to_value(request).map_err(|e| ProviderError::Parse(e.to_string()))?;
             let reply: serde_json::Value =
-                backend.chat(call, body).await.map_err(|e| match e.status {
-                    Some(status) => ProviderError::Api {
+                backend.chat(call, body).await.map_err(|e| match e.kind {
+                    LlmFailure::Provider(status) => ProviderError::Api {
                         status,
                         body: e.message,
                     },
-                    None => ProviderError::Network(e.message),
+                    LlmFailure::Transport | LlmFailure::Refused => {
+                        ProviderError::Network(e.message)
+                    }
                 })?;
             let resp: ChatCompletionResponse =
                 serde_json::from_value(reply).map_err(|e| ProviderError::Parse(e.to_string()))?;

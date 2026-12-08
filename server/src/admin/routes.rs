@@ -578,9 +578,10 @@ pub async fn stop_agent(state: &AppState, agent_id: Uuid, name: &str) -> Result<
     let id = ContainerId::from_uuid(agent_id);
     match state.runtime.scale(&id, 0).await {
         Ok(()) => {}
-        // An agent parked before parking scaled workloads to zero has none to stop.
-        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_))
-            if is_parked(state, agent_id).await => {}
+        // No workload to scale down is a stopped agent whatever its row says: one parked before
+        // parking scaled workloads to zero, or one whose workload is gone while its row still
+        // says running. Refusing would leave it unstoppable, and every later stop failing the same.
+        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_)) => {}
         Err(e) => return Err(StopError::Runtime(e)),
     }
     // By id: names are unique per owner only, so a name could record another user's agent.

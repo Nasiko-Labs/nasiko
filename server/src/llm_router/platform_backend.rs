@@ -133,6 +133,7 @@ impl LlmBackend for RouterBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nasiko_orchestrator::llm_backend::LlmFailure;
 
     fn resp(items: serde_json::Value) -> EmbeddingsResponse {
         serde_json::from_value(serde_json::json!({"data": items, "model": "m"})).unwrap()
@@ -153,11 +154,11 @@ mod tests {
             status: axum::http::StatusCode::BAD_REQUEST,
             message: "response_format unavailable".into(),
         });
-        assert_eq!(e.status, Some(400));
+        assert_eq!(e.kind, LlmFailure::Provider(400));
         assert!(e.message.contains("response_format"));
         assert_eq!(
-            llm_error(GatewayError::Upstream("down".into())).status,
-            None
+            llm_error(GatewayError::Upstream("down".into())).kind,
+            LlmFailure::Transport
         );
     }
 

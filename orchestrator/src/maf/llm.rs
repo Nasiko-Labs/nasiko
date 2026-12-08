@@ -417,13 +417,12 @@ impl LlmClient {
                 body.as_object_mut().unwrap().remove("model");
             }
             let started = std::time::Instant::now();
-            let value: serde_json::Value = backend.chat(&call, body).await.map_err(|e| {
-                if e.refused {
-                    LlmError::Refused(e.message)
-                } else {
-                    LlmError::Other(e.message)
-                }
-            })?;
+            let value: serde_json::Value =
+                backend.chat(&call, body).await.map_err(|e| match e.kind {
+                    crate::llm_backend::LlmFailure::Refused => LlmError::Refused(e.message),
+                    crate::llm_backend::LlmFailure::Provider(_)
+                    | crate::llm_backend::LlmFailure::Transport => LlmError::Other(e.message),
+                })?;
             let parsed: CompletionResponse = serde_json::from_value(value)
                 .map_err(|e| LlmError::Other(format!("LLM response parse error: {e}")))?;
             return self

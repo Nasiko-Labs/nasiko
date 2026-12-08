@@ -105,17 +105,25 @@ pub struct LlmCallContext {
     pub session_id: Option<String>,
 }
 
-/// A failed backend chat call. `status` is the upstream provider's HTTP status when it
-/// rejected the request (e.g. 400 for an unsupported `response_format`), so callers can
-/// retry with a different request; `None` for transport/config failures.
+/// A failed backend chat call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmError {
-    pub status: Option<u16>,
+    pub kind: LlmFailure,
     pub message: String,
+}
+
+/// Why a backend chat call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmFailure {
+    /// The upstream provider rejected the request with this HTTP status (e.g. 400 for an
+    /// unsupported `response_format`), so a caller can retry with a different request.
+    Provider(u16),
+    /// No answer from a provider: a transport or config failure.
+    Transport,
     /// The platform refused the call before any provider saw it (a limit of the caller's), and
-    /// `message` says why in words meant for them. Not worth retrying: the same call is refused
-    /// again.
-    pub refused: bool,
+    /// the message says why in words meant for them. Not worth retrying: the same call is
+    /// refused again.
+    Refused,
 }
 
 impl LlmError {
@@ -123,18 +131,16 @@ impl LlmError {
     /// config failure (`None`).
     pub fn failed(status: Option<u16>, message: impl Into<String>) -> Self {
         Self {
-            status,
+            kind: status.map_or(LlmFailure::Transport, LlmFailure::Provider),
             message: message.into(),
-            refused: false,
         }
     }
 
     /// A call the platform refused before making it, for `reason`.
     pub fn refused(reason: impl Into<String>) -> Self {
         Self {
-            status: None,
+            kind: LlmFailure::Refused,
             message: reason.into(),
-            refused: true,
         }
     }
 }
