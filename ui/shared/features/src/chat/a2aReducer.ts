@@ -47,7 +47,35 @@ export interface Step {
   durationMs?: number
   /** `via_agent`: set when a nested agent relayed this step (not a top-level call, EN-7). */
   via?: string
+  /** `run_dynamic_workflow`: the workflow execution its parallel tasks run under. */
+  executionId?: string
+  /** `run_dynamic_workflow`: one entry per parallel task, ordered by `stepIndex`. */
+  subTasks?: SubTask[]
 }
+
+export type SubTaskStatus = 'started' | 'working' | 'success' | 'failed' | 'awaiting_human'
+
+/** One parallel task started by a router tool call (`sub_task` data part). */
+export interface SubTask {
+  stepIndex: number
+  agent: string
+  status: SubTaskStatus
+  executionId: string
+  durationMs?: number
+  inputTokens?: number
+  outputTokens?: number
+  /** Tools the task's agent called, in order, deduplicated. */
+  tools?: string[]
+}
+
+const SUB_TASK_STATUSES: readonly SubTaskStatus[] = [
+  'started',
+  'working',
+  'success',
+  'failed',
+  'awaiting_human',
+]
+const RUNNING: readonly SubTaskStatus[] = ['started', 'working']
 
 /**
  * Pairing data per call step, by step key: the server's `turn` (several calls can share one,
@@ -77,6 +105,7 @@ export type TypedEvent =
       callId?: string
     }
   | { type: 'awaiting'; agent?: string; message?: string }
+  | { type: 'subTask'; parentId: string; turn: string; task: SubTask }
   | { type: 'agentNote'; agent: string; field: 'status' | 'content'; text: string }
   | { type: 'activity'; text: string }
   | { type: 'coding'; event: CodingEvent }
@@ -325,6 +354,31 @@ function dataEvents(d: Json): TypedEvent[] {
             status: ok ? 'ok' : 'error',
             durationMs: toNumber(d.duration_ms) ?? undefined,
             detail: str(d.result),
+            executionId: str(d.execution_id),
+          },
+        },
+      ]
+    }
+    case 'sub_task': {
+      const parentId = str(d.parent_id)
+      const stepIndex = toNumber(d.step_index)
+      const status = str(d.status) as SubTaskStatus | undefined
+      if (!parentId || stepIndex === null || !status || !SUB_TASK_STATUSES.includes(status))
+        return []
+      return [
+        {
+          type: 'subTask',
+          parentId,
+          turn: String(d.turn ?? ''),
+          task: {
+            stepIndex,
+            agent: str(d.agent) ?? '',
+            status,
+            executionId: str(d.execution_id) ?? '',
+            durationMs: toNumber(d.duration_ms) ?? undefined,
+            inputTokens: toNumber(d.input_tokens) ?? undefined,
+            outputTokens: toNumber(d.output_tokens) ?? undefined,
+            ...((t) => (t ? { tools: [t] } : {}))(str(d.tool)),
           },
         },
       ]
@@ -510,6 +564,8 @@ export function applyEvent(s: TurnState, e: TypedEvent): TurnState {
         : e.step
       return { ...s, steps }
     }
+    case 'subTask':
+      return applySubTask(s, e.parentId, e.turn, e.task)
     case 'activity':
       return { ...s, activity: [...s.activity, e.text].slice(-tuning.MAX_ACTIVITY) }
     case 'coding':
@@ -576,6 +632,70 @@ function applyPaired(
     status: step.status,
     durationMs: step.durationMs ?? open.durationMs,
     detail: step.detail ?? open.detail,
+    executionId: step.executionId ?? open.executionId,
+  }
+  return { ...s, steps }
+}
+
+/**
+ * Nest a `sub_task` under the call step it belongs to (same turn and call id), upserting by
+ * step index. A finish that arrives before its start just inserts; a later `started` never
+ * downgrades a finished task. Unknown parents are ignored.
+ */
+function applySubTask(s: TurnState, parentId: string, turn: string, task: SubTask): TurnState {
+  // Server has no tool call id inside the tool: parent is `<tool name>:<turn>`.
+  const sep = parentId.lastIndexOf(':')
+  const byName = sep > 0 ? { name: parentId.slice(0, sep), turn: parentId.slice(sep + 1) } : null
+  const matches = (x: TurnState['steps'][number]): boolean => {
+    const call = s.calls[x.key]
+    if (call?.callId === parentId && (turn === '' || call?.turn === turn)) return true
+    return byName !== null && x.name === byName.name && call?.turn === (turn || byName.turn)
+  }
+  // Several parallel calls in one turn share `<tool>:<turn>`: pick the one with this
+  // execution id, else the latest still-unbound call, so cards never merge.
+  const exec = task.executionId || undefined
+  let i = exec ? s.steps.findIndex((x) => matches(x) && x.executionId === exec) : -1
+  if (i < 0) {
+    for (let k = s.steps.length - 1; k >= 0; k--) {
+      const x = s.steps[k]
+      if (matches(x) && (!exec || !x.executionId)) {
+        i = k
+        break
+      }
+    }
+  }
+  if (i < 0) return s
+  const steps = [...s.steps]
+  const parent = steps[i]
+  const list = [...(parent.subTasks ?? [])]
+  const j = list.findIndex((t) => t.stepIndex === task.stepIndex)
+  if (j < 0) list.push(task)
+  else {
+    const prev = list[j]
+    const keepPrev =
+      RUNNING.includes(task.status) &&
+      !(task.status === 'working' && prev.status === 'started') &&
+      prev.status !== task.status
+    const tools = [...(prev.tools ?? [])]
+    for (const t of task.tools ?? []) if (!tools.includes(t)) tools.push(t)
+    list[j] = {
+      ...prev,
+      ...task,
+      status: keepPrev ? prev.status : task.status,
+      agent: task.agent || prev.agent,
+      executionId: task.executionId || prev.executionId,
+      durationMs: task.durationMs ?? prev.durationMs,
+      // A late started/working frame carries zero totals: keep the finished lane's usage.
+      inputTokens: keepPrev ? prev.inputTokens : (task.inputTokens ?? prev.inputTokens),
+      outputTokens: keepPrev ? prev.outputTokens : (task.outputTokens ?? prev.outputTokens),
+      ...(tools.length ? { tools } : {}),
+    }
+  }
+  list.sort((a, b) => a.stepIndex - b.stepIndex)
+  steps[i] = {
+    ...parent,
+    subTasks: list,
+    executionId: parent.executionId ?? (task.executionId || undefined),
   }
   return { ...s, steps }
 }

@@ -41,6 +41,8 @@ pub struct WorkerConfig {
     pub llm: LlmConfig,
     /// Where the LLM's metered calls are recorded besides `trace_usage`.
     pub ledger: Arc<dyn nasiko_pricing::UsageLedger>,
+    /// Where a run that ends `failed` is counted.
+    pub signals: Arc<dyn nasiko_types::signal::SignalSink>,
     /// In-process LLM router. When set, platform-key calls go through it (any provider) and
     /// the router writes `trace_usage`; `None` calls OpenAI directly with `llm.api_key`.
     pub backend: Option<crate::llm_backend::SharedLlmBackend>,
@@ -105,6 +107,7 @@ pub fn start_worker(
         llm,
         hitl_store,
         maf_executor,
+        signals: config.signals,
     };
     tokio::spawn(worker::run(
         deps,

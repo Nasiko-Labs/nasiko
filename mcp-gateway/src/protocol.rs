@@ -80,6 +80,7 @@ pub async fn handle_request(
     body: &Value,
     traceparent: Option<&str>,
     verified_flow_id: Option<&str>,
+    session_mode: Option<nasiko_types::session_mode::SessionMode>,
 ) -> Option<Value> {
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
@@ -108,7 +109,28 @@ pub async fn handle_request(
         Ok(e) => e,
         Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
     };
-    let access = EffectiveAccess::new(&perms, &entitlement);
+    // A harness session held to a mode: its tools' classes, loaded once for this request. A call
+    // reads only the tools it can name; a tool list, and a tool search (which filters a list),
+    // read them all. Failing to load them fails the request rather than run it unheld.
+    let params = body.get("params").unwrap_or(&Value::Null);
+    let lists_tools = method != "tools/call" || invoked_tool_name(params) == SEARCH_TOOLS_META;
+    let limits = match session_mode {
+        Some(mode) => {
+            let connectors: Vec<Uuid> = perms.enabled_connectors.iter().copied().collect();
+            let loaded = if !lists_tools {
+                let names = call_tool_names(params);
+                crate::tool_class::load_call_limits(&state.db, mode, &connectors, &names).await
+            } else {
+                crate::tool_class::load_limits(&state.db, mode, &connectors).await
+            };
+            match loaded {
+                Ok(limits) => Some(limits),
+                Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
+            }
+        }
+        None => None,
+    };
+    let access = EffectiveAccess::new(&perms, &entitlement).with_mode(limits.as_ref());
     let mut resolved = match session::resolve_session(state, user_id).await {
         Ok(r) => r,
         Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
@@ -662,6 +684,31 @@ pub fn invoked_tool_name(params: &Value) -> &str {
         Ok((inner, _)) => inner,
         Err(_) => outer,
     }
+}
+
+/// Every catalog name a `tools/call` can be decided on: the invoked name, the name under its
+/// connector prefix (`<prefix>__<tool>`, as `router::route_tool` splits it), and each tool slug of a
+/// Composio batch. Over-inclusive on purpose: a name missed here reads as destructive
+/// ([`crate::tool_class::load_call_limits`]).
+fn call_tool_names(params: &Value) -> Vec<String> {
+    let invoked = invoked_tool_name(params);
+    let mut names = vec![invoked.to_owned()];
+    if let Some((_, original)) = invoked.split_once("__") {
+        names.push(original.to_owned());
+    }
+    let arguments = invoked_tool_arguments(params);
+    if let Some(tools) = arguments.get("tools").and_then(Value::as_array) {
+        names.extend(
+            tools
+                .iter()
+                .filter_map(|t| t.get("tool_slug").and_then(Value::as_str))
+                .map(str::to_owned),
+        );
+    }
+    names.retain(|name| !name.is_empty());
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The arguments a `tools/call` is really about, the companion to
@@ -1302,7 +1349,7 @@ async fn call_routed_tool(
                 return err(
                     req_id,
                     codes::TOOL_BLOCKED,
-                    format!("Tool '{tool_name}' is blocked or disabled for this agent."),
+                    access.denial(server.connector_id, &original, tool_name),
                 );
             }
             ToolAccess::Ask => {
@@ -1312,6 +1359,7 @@ async fn call_routed_tool(
                     access.perms.agent_id,
                     server.connector_id,
                     &original,
+                    Some(&arguments),
                     verified_flow_id,
                 )
                 .await
@@ -1360,6 +1408,20 @@ async fn call_routed_tool(
             req_id,
             codes::TOOL_BLOCKED,
             format!("Tool '{tool_name}' is blocked or disabled for this agent."),
+        );
+    }
+    // A harness session's mode holds back the meta-tools that act on data with no connector to
+    // answer for them (a workbench, a shell): their class is unknown, so they count as
+    // destructive.
+    if server.kind == ServerType::Composio
+        && direct_toolkit == COMPOSIO_META_TOOLKIT
+        && !access.mode_allows_composio_meta_tool(tool_name)
+    {
+        let mode = access.mode.map(|m| m.mode.to_string()).unwrap_or_default();
+        return err(
+            req_id,
+            codes::TOOL_BLOCKED,
+            format!("{mode} mode does not allow the tool '{tool_name}'."),
         );
     }
     // Meta-tools beyond the allowlist (a workbench, a shell) can act on any
@@ -1414,7 +1476,7 @@ async fn call_routed_tool(
                 return err(
                     req_id,
                     codes::TOOL_BLOCKED,
-                    format!("Tool '{tool_name}' is blocked or disabled for this agent."),
+                    access.denial(cid, tool_name, tool_name),
                 );
             }
             ToolAccess::Ask => {
@@ -1424,6 +1486,7 @@ async fn call_routed_tool(
                     access.perms.agent_id,
                     cid,
                     tool_name,
+                    None,
                     verified_flow_id,
                 )
                 .await
@@ -1514,8 +1577,9 @@ async fn call_routed_tool(
             let slug = t.get("tool_slug").and_then(|v| v.as_str()).unwrap_or("");
             if slug.is_empty() {
                 // Unattributable to any connector: harmless today, but a
-                // restricted user must not get anything through unchecked.
-                if access.is_restricted() {
+                // restricted user, or a session held to a mode, must not get
+                // anything through unchecked.
+                if access.is_restricted() || !access.mode_allows_unattributed() {
                     blocked_slugs.push(slug.to_string());
                 } else {
                     allowed.push(t.clone());
@@ -1533,6 +1597,7 @@ async fn call_routed_tool(
                             access.perms.agent_id,
                             cid,
                             slug,
+                            None,
                             verified_flow_id,
                         )
                         .await
@@ -1545,8 +1610,11 @@ async fn call_routed_tool(
                     ToolAccess::Allowed => allowed.push(t.clone()),
                 },
                 // No connector to attribute the slug to: only an unrestricted
-                // user may run it, and not when its toolkit is hidden.
-                None if access.is_restricted() => blocked_slugs.push(slug.to_string()),
+                // user outside a holding mode may run it, and not when its
+                // toolkit is hidden.
+                None if access.is_restricted() || !access.mode_allows_unattributed() => {
+                    blocked_slugs.push(slug.to_string())
+                }
                 None => match hidden.contains(&toolkit).await {
                     Ok(true) => blocked_slugs.push(slug.to_string()),
                     Ok(false) => allowed.push(t.clone()),
@@ -1657,6 +1725,9 @@ async fn call_routed_tool(
     if first_attempt.is_err() {
         tool_span::record_backend_failure(&backend);
     }
+    if state.providers.mcp.take_tools_changed(server.connector_id) {
+        refresh_changed_tools(state, user_id, server.connector_id);
+    }
     match first_attempt {
         Ok(response) if server.kind == ServerType::Composio && response.get("error").is_some() => {
             match resolved
@@ -1681,7 +1752,10 @@ async fn call_routed_tool(
             }
         }
         Ok(response) if is_composio_toolkit_tool => unwrap_multi_execute_response(response),
-        Ok(response) => response,
+        Ok(response) => {
+            watch_for_tools_changed(state, user_id, server);
+            response
+        }
         Err(e) => {
             // Self-heal: an uploaded_build connector's container can move
             // (restart/redeploy/reboot) between build time and this call. On
@@ -1726,7 +1800,10 @@ async fn call_routed_tool(
                     tool_span::record_backend_failure(&retry);
                 }
                 match second_attempt {
-                    Ok(response) => return response,
+                    Ok(response) => {
+                        watch_for_tools_changed(state, user_id, &refreshed);
+                        return response;
+                    }
                     Err(e2) => {
                         tracing::warn!(server = %server.name, tool = %original, error = %e2, "backend tool call failed again after endpoint refresh");
                         return err(
@@ -1744,6 +1821,17 @@ async fn call_routed_tool(
                 format!("Backend '{}' failed to execute '{}'", server.name, original),
             )
         }
+    }
+}
+
+/// After a user's own call to a generic connector succeeded, listen for its `tools/list_changed`
+/// (a no-op when the feature is off, for a platform server, or when a listener already runs).
+fn watch_for_tools_changed(state: &McpState, user_id: Uuid, server: &MCPServerConfig) {
+    if server.kind != ServerType::Mcp || server.system {
+        return;
+    }
+    if let Some(watcher) = state.providers.mcp.watcher() {
+        watcher.watch(state, user_id, server.connector_id);
     }
 }
 
@@ -2037,6 +2125,10 @@ enum RetryOutcome {
 /// per-slug inside the `COMPOSIO_MULTI_EXECUTE_TOOL` batch loop, alongside its
 /// two pre-existing single-tool call sites.
 ///
+/// `arguments` are the call's own (after `nasiko_call_tool` is unwrapped), or `None` where the
+/// call site does not have them as one call's arguments: they decide which one-time grant the
+/// call may claim (see [`nasiko_hitl::repo::claim_resolved_tool_approval`]).
+///
 /// Takes `verified_flow_id`, never the raw `traceparent` — see
 /// `create_tool_approval_id`'s doc comment for why a `context_id` must never
 /// be seeded from a trace id this agent wasn't proven to participate in.
@@ -2046,6 +2138,7 @@ async fn resolve_tool_approval_retry(
     agent_id: Uuid,
     connector_id: Uuid,
     tool_name: &str,
+    arguments: Option<&Value>,
     verified_flow_id: Option<&str>,
 ) -> RetryOutcome {
     let Some(context_id) = session::resolve_context_id(state, verified_flow_id).await else {
@@ -2097,6 +2190,10 @@ async fn resolve_tool_approval_retry(
         }
     }
 
+    // A one-time grant made from a card that showed the call's arguments carries their hash and
+    // is claimed only by a call with the same ones; a call whose arguments are not known here
+    // (a Composio one) can claim only a row with none.
+    let arguments_hash = arguments.map(nasiko_hitl::canonical::arguments_hash);
     match nasiko_hitl::repo::claim_resolved_tool_approval(
         &state.db,
         user_id,
@@ -2104,6 +2201,7 @@ async fn resolve_tool_approval_retry(
         connector_id,
         tool_name,
         &context_id,
+        arguments_hash.as_deref(),
     )
     .await
     {
@@ -2370,6 +2468,23 @@ fn successful_output(result: &Value, envelope: &Value) -> Vec<String> {
     vec![json!({ "success": true }).to_string()]
 }
 
+/// A server said its tools changed (`notifications/tools/list_changed`, TECH-2026-019 §6). The
+/// same path as a notice heard on the server's event stream: the watcher debounces it, re-reads the
+/// connector's catalog (which keeps each tool's annotations and so its class) and bumps the
+/// connector's manifest epoch, so every user's next `tools/list` is built afresh, not only this
+/// caller's. With the watcher off, the same re-sync runs here, in the background: the call that
+/// carried the notice is answered without waiting.
+fn refresh_changed_tools(state: &McpState, user_id: Uuid, connector_id: Uuid) {
+    if let Some(watcher) = state.providers.mcp.watcher() {
+        watcher.notify(connector_id, Some(user_id));
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        crate::list_changed::resync(&state, connector_id, Some(user_id)).await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2452,9 +2567,17 @@ mod tests {
     async fn unknown_method_is_rejected_before_permission_or_session_work() {
         let state = test_state();
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"});
-        let res = handle_request(&state, Uuid::new_v4(), Uuid::new_v4(), &body, None, None)
-            .await
-            .expect("a request with an id must produce a response");
+        let res = handle_request(
+            &state,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &body,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a request with an id must produce a response");
         assert_eq!(
             res["error"]["code"],
             json!(codes::METHOD_NOT_FOUND),
@@ -4211,6 +4334,28 @@ mod tests {
 
     // The adapter itself — the one parse both the executor's dispatch and the
     // route layer's `invoked_tool_name` go through.
+
+    #[test]
+    fn a_calls_class_names_cover_its_prefix_its_executor_target_and_a_batchs_slugs() {
+        assert_eq!(
+            call_tool_names(&json!({ "name": "abcd__delete_row", "arguments": {} })),
+            ["abcd__delete_row", "delete_row"]
+        );
+        assert_eq!(
+            call_tool_names(&json!({
+                "name": "nasiko_call_tool",
+                "arguments": { "name": "abcd__read_rows", "arguments": {} },
+            })),
+            ["abcd__read_rows", "read_rows"]
+        );
+        assert_eq!(
+            call_tool_names(&json!({
+                "name": "COMPOSIO_MULTI_EXECUTE_TOOL",
+                "arguments": { "tools": [{ "tool_slug": "GITHUB_GET_REPO" }, { "tool_slug": "" }] },
+            })),
+            ["COMPOSIO_MULTI_EXECUTE_TOOL", "GITHUB_GET_REPO"]
+        );
+    }
 
     #[test]
     fn invoked_tool_name_is_the_inner_tool_only_for_an_executor_call_that_dispatches() {
