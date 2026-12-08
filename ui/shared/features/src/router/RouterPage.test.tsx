@@ -665,6 +665,25 @@ describe('providers', () => {
     expect(within(editor).getByLabelText(copy.fieldProvider)).toHaveTextContent(mine.display_name)
   })
 
+  it('with no added provider, says so where Yours would be and offers to add the first', async () => {
+    configureMocks({ routerVariants: ['router-no-custom'] })
+    renderApp('/providers')
+    await providersReady()
+    expect(await within(providers()).findByText(copy.noProvidersTitle)).toBeInTheDocument()
+    // Only the built-in providers are listed, and no group of anyone's own.
+    expect(within(providers()).getByRole('list', { name: copy.groups.builtIn })).toBeInTheDocument()
+    expect(within(providers()).queryByRole('list', { name: copy.groups.shared })).toBeNull()
+    await userEvent.click(within(providers()).getByRole('button', { name: copy.noProvidersAdd }))
+    expect(await screen.findByRole('dialog', { name: copy.cpNew })).toBeInTheDocument()
+  })
+
+  it('with an added provider to show, there is no such note', async () => {
+    renderApp('/providers')
+    await providersReady()
+    await within(providers()).findByRole('list', { name: copy.groups.builtIn })
+    expect(within(providers()).queryByText(copy.noProvidersTitle)).toBeNull()
+  })
+
   it('a failed catalog read shows its error without breaking the page', async () => {
     configureMocks({ routerVariants: ['router-catalog-fail'] })
     renderApp('/providers')

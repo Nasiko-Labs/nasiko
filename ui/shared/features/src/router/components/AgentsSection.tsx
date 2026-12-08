@@ -29,7 +29,7 @@ import {
   TableRow,
 } from '@nasiko/ui/primitives/table'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/tooltip'
-import { AgentLinkTo, AgentMark } from '@nasiko/features/agents/components/bits'
+import { AgentLinkTo } from '@nasiko/features/agents/components/bits'
 import { harnessIntegration, isHarness } from '@nasiko/features/agents/status'
 import type { Agent } from '@nasiko/features/agents/types'
 import { fmtInt, fmtLocalTime } from '@nasiko/ui/lib/format'
@@ -54,7 +54,7 @@ import {
   SpendCell,
   type SpendState,
 } from './agentCells'
-import { LinkButton } from './bits'
+import { AgentTile, LinkButton } from './bits'
 import { SharedRow, type SharedAgents } from './SharedRows'
 
 export interface AgentRow {
@@ -411,7 +411,7 @@ function Row({
       </TableCell>
       <TableCell className={CELL}>
         <div className="flex min-w-0 items-center gap-2" title={name}>
-          <AgentMark name={name} size={28} />
+          <AgentTile agent={agent} />
           <div className="min-w-0">
             <AgentLinkTo id={agent.id} className="block truncate font-medium">
               {name}

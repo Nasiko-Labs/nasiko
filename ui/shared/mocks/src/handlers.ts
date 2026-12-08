@@ -193,6 +193,7 @@ export const CHAT_PAGE_VARIANTS = [
  * `ROUTER_VARIANT_KEYS` in src/features/router/scenarioKeys.ts mirrors this list (a test checks it).
  * - `router-empty`: no configs (every agent on no config); `router-409`: delete answers "attached to 3 agent(s)";
  * - `router-custom-down`: custom-provider test and sync fail; `router-catalog-fail`: the provider catalog 500s;
+ * - `router-no-custom`: nobody has added a provider (the list is empty and the catalog has only built-in ones);
  * - `router-secrets-fail` / `router-no-secrets`: the secret list fails / is empty;
  * - `router-repin-fail`: a pin-only PATCH fails with a 500 (the second step of attach → re-pin);
  * - `router-usage-fail` / `router-usage-full`: by-agent usage fails / returns 1,000 rows;
@@ -206,6 +207,7 @@ export const ROUTER_PAGE_VARIANTS = [
   'router-empty',
   'router-409',
   'router-custom-down',
+  'router-no-custom',
   'router-catalog-fail',
   'router-price-gate',
   'router-secrets-fail',
@@ -1595,7 +1597,9 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       }
       const me = providerViewer()
       const custom = new Map(listCustom(getRouter(), me).map((c) => [c.label, c]))
-      const hidden = hiddenCustomLabels(getRouter(), me)
+      const hidden = hasVariant('router-no-custom')
+        ? new Set(getRouter().custom.map((c) => c.label))
+        : hiddenCustomLabels(getRouter(), me)
       return HttpResponse.json({
         data: [...byProvider.entries()].flatMap(([provider, models]) => {
           if (hidden.has(provider)) return []
@@ -2127,14 +2131,15 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     http.get('/api/custom-providers', () =>
       routed(() =>
         envelope(
-          listCustom(getRouter(), providerViewer()).map((c) =>
-            hasVariant('router-price-gate')
-              ? {
-                  ...c,
-                  last_pricing_sync_status: 'failed',
-                  last_pricing_sync_error: 'price book unreachable',
-                }
-              : c,
+          (hasVariant('router-no-custom') ? [] : listCustom(getRouter(), providerViewer())).map(
+            (c) =>
+              hasVariant('router-price-gate')
+                ? {
+                    ...c,
+                    last_pricing_sync_status: 'failed',
+                    last_pricing_sync_error: 'price book unreachable',
+                  }
+                : c,
           ),
         ),
       ),

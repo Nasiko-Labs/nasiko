@@ -17,7 +17,7 @@ import {
   DropdownMenuTrigger,
 } from '@nasiko/ui/primitives/dropdown-menu'
 import { TableCell, TableRow } from '@nasiko/ui/primitives/table'
-import { AgentLinkTo, AgentMark } from '@nasiko/features/agents/components/bits'
+import { AgentLinkTo } from '@nasiko/features/agents/components/bits'
 import type { Agent } from '@nasiko/features/agents/types'
 import { mineQuery, useSetMyConfig } from '../api'
 import { copy } from '../copy'
@@ -35,7 +35,7 @@ import {
   SpendCell,
   type SpendState,
 } from './agentCells'
-import { LinkButton } from './bits'
+import { AgentTile, LinkButton } from './bits'
 
 /** The menu's value for "no choice"; a config id is a UUID, so it cannot collide. */
 const DEFAULT = 'default'
@@ -102,7 +102,7 @@ export function SharedRow({
       </TableCell>
       <TableCell className={CELL}>
         <div className="flex min-w-0 items-center gap-2" title={name}>
-          <AgentMark name={name} size={28} />
+          <AgentTile agent={agent} />
           <AgentLinkTo id={agent.id} className="block min-w-0 truncate font-medium">
             {name}
           </AgentLinkTo>

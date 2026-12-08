@@ -226,6 +226,10 @@ export const copy = {
   providersTitle: 'Providers',
   providersSummary: (providers: number, models: number, attention: number) =>
     `${providers} ${providers === 1 ? 'provider' : 'providers'} · ${models} ${models === 1 ? 'model' : 'models'} you can use${attention ? ` · ${attention} ${attention === 1 ? 'needs' : 'need'} you` : ''}`,
+  noProvidersTitle: 'You haven’t added a provider yet',
+  noProvidersText:
+    'Add Together AI, Fireworks, Novita, Mistral, Azure OpenAI, AWS Bedrock or your own endpoint to use its models in a config. Calls to it spend the key you save with it.',
+  noProvidersAdd: 'Add your first provider',
   groups: {
     yours: 'Yours',
     yoursNote: 'Only you can use these. Every call spends the key you saved.',

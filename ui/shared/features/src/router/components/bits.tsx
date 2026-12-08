@@ -11,6 +11,8 @@ import { cn } from '@nasiko/ui/lib/utils'
 import { Announcer as SharedAnnouncer } from '@nasiko/ui/composites/announcer'
 import { ProviderIcon } from '@nasiko/ui/composites/provider-icon'
 import { AgentMark } from '@nasiko/features/agents/components/bits'
+import { harnessIntegration } from '@nasiko/features/agents/status'
+import type { Agent } from '@nasiko/features/agents/types'
 import { copy } from '../copy'
 import { sourceLabel } from '../format'
 import type { KeySource, Sentence } from '../routing'
@@ -143,5 +145,34 @@ export function ProviderGlyph({ provider }: { provider: string }) {
       className="size-3.5 shrink-0 text-muted-foreground"
       fallback={<Plug className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />}
     />
+  )
+}
+
+/** The monogram's tints, as the Marketplace's tiles: a chart series' fill under its edge shade. */
+const TINTS = [
+  'bg-chart-1/15 text-chart-1-edge',
+  'bg-chart-2/25 text-chart-2-edge',
+  'bg-chart-3/15 text-chart-3-edge',
+  'bg-chart-4/25 text-chart-4-edge',
+  'bg-chart-5/20 text-chart-5-edge',
+] as const
+
+/**
+ * An agent's tile in the agents table. A coding harness wears its maker's mark (Claude Code, Codex, Cursor); any
+ * other agent its monogram on one of five tints, picked from its id so it is the same on every visit.
+ */
+export function AgentTile({ agent }: { agent: Agent }) {
+  const name = agent.display_name || agent.name
+  const tint = TINTS[[...agent.id].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % TINTS.length]
+  const monogram = <AgentMark name={name} size={28} className={tint} />
+  const harness = harnessIntegration(agent)
+  return harness ? (
+    <ProviderIcon
+      provider={harness}
+      className="size-7 shrink-0 rounded-md bg-muted p-1.5 text-foreground"
+      fallback={monogram}
+    />
+  ) : (
+    monogram
   )
 }

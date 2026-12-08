@@ -180,39 +180,64 @@ export function ProvidersSection({
           onRetry={() => void catalog.refetch()}
         />
       ) : (
-        sections.map((s) => (
-          <div key={s.title} className="space-y-2">
-            <div>
+        <>
+          {/* No provider of anyone's adding to show: say what adding one is for, where "Yours" would be. */}
+          {custom.data && !customs.length ? (
+            <div className="space-y-2">
               <h3 className="flex items-center gap-1.5 text-sm font-medium">
-                <s.icon className="size-4 text-muted-foreground" aria-hidden />
-                {s.title}
+                <User className="size-4 text-muted-foreground" aria-hidden />
+                {copy.groups.yours}
               </h3>
-              <p className="text-xs text-muted-foreground">{s.note}</p>
+              <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-lg border border-dashed border-border px-4 py-4">
+                <div className="min-w-0 flex-1 basis-80">
+                  <p className="text-sm font-medium">{copy.noProvidersTitle}</p>
+                  <p className="text-sm text-muted-foreground">{copy.noProvidersText}</p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={onAdd}
+                  className="pointer-coarse:min-h-11"
+                >
+                  <Plus aria-hidden /> {copy.noProvidersAdd}
+                </Button>
+              </div>
             </div>
-            <ul
-              aria-label={s.title}
-              className="divide-y divide-border rounded-lg border border-border bg-card"
-            >
-              {s.rows.map((g) => {
-                const c = byLabel.get(g.provider)
-                const manage = !!c && canManage(c)
-                return (
-                  <ProviderItem
-                    key={g.provider}
-                    group={g}
-                    custom={c}
-                    routable={routable(g)}
-                    manage={manage}
-                    // Only while the configs are read: an unread list must not make every provider look unused.
-                    unused={!!c && manage && !!configs && !used.has(g.provider)}
-                    onEdit={onEdit}
-                    onUse={onUse}
-                  />
-                )
-              })}
-            </ul>
-          </div>
-        ))
+          ) : null}
+          {sections.map((s) => (
+            <div key={s.title} className="space-y-2">
+              <div>
+                <h3 className="flex items-center gap-1.5 text-sm font-medium">
+                  <s.icon className="size-4 text-muted-foreground" aria-hidden />
+                  {s.title}
+                </h3>
+                <p className="text-xs text-muted-foreground">{s.note}</p>
+              </div>
+              <ul
+                aria-label={s.title}
+                className="divide-y divide-border rounded-lg border border-border bg-card"
+              >
+                {s.rows.map((g) => {
+                  const c = byLabel.get(g.provider)
+                  const manage = !!c && canManage(c)
+                  return (
+                    <ProviderItem
+                      key={g.provider}
+                      group={g}
+                      custom={c}
+                      routable={routable(g)}
+                      manage={manage}
+                      // Only while the configs are read: an unread list must not make every provider look unused.
+                      unused={!!c && manage && !!configs && !used.has(g.provider)}
+                      onEdit={onEdit}
+                      onUse={onUse}
+                    />
+                  )
+                })}
+              </ul>
+            </div>
+          ))}
+        </>
       )}
       {custom.isError ? (
         <SectionError
