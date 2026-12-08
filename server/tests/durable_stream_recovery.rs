@@ -1,0 +1,382 @@
+//! A durable agent whose pod dies mid-reply finishes the turn in the same SSE response: the relay
+//! asks the agent for the task with `GetTask` and replays the settled result.
+//!
+//! Requires infra (Postgres :5432, Redis, S3):
+//!   cargo test -p nasiko-server --test durable_stream_recovery -- --test-threads=1
+
+mod common;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use axum::{Router, extract::State, routing::post};
+use futures::StreamExt;
+use serde_json::{Value, json};
+use serial_test::serial;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+const AGENT_TASK_ID: &str = "agent-task-1";
+const CUT_ERROR: &str = "connection to the agent was lost";
+const RECOVERY_NOTICE: &str = "collecting its reply";
+
+/// What the stub answers to one `GetTask`.
+enum Answer {
+    Rpc(Value),
+    Status(u16),
+    /// Signals `held`, waits for `release`, then answers.
+    Hold(Value),
+}
+
+#[derive(Clone, Default)]
+struct StubAgent {
+    streams: Arc<Mutex<u32>>,
+    get_tasks: Arc<Mutex<u32>>,
+    answers: Arc<Mutex<VecDeque<Answer>>>,
+    held: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+fn working_frame() -> String {
+    let event = json!({"jsonrpc": "2.0", "id": "1", "result": {"statusUpdate": {
+        "taskId": AGENT_TASK_ID, "contextId": "stub-ctx",
+        "status": {"state": "TASK_STATE_WORKING"}}}});
+    format!("data: {event}\n\n")
+}
+
+fn task_reply(state: &str, status_message: Value, artifacts: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
+        "id": AGENT_TASK_ID, "contextId": "stub-ctx",
+        "status": {"state": state, "message": status_message},
+        "artifacts": artifacts}}})
+}
+
+fn working() -> Value {
+    task_reply("TASK_STATE_WORKING", Value::Null, json!([]))
+}
+
+fn completed(text: &str) -> Value {
+    task_reply(
+        "TASK_STATE_COMPLETED",
+        Value::Null,
+        json!([{"artifactId": "a", "parts": [{"text": text}]}]),
+    )
+}
+
+async fn answer(
+    State(agent): State<StubAgent>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if req["method"] != "GetTask" {
+        *agent.streams.lock().unwrap() += 1;
+        // The pause lets the first frame reach the relay before the connection breaks.
+        let died = futures::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Err(std::io::Error::other("pod died"))
+        });
+        let frames =
+            futures::stream::once(async { Ok(bytes::Bytes::from(working_frame())) }).chain(died);
+        return axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(frames))
+            .unwrap();
+    }
+    *agent.get_tasks.lock().unwrap() += 1;
+    let next = agent.answers.lock().unwrap().pop_front();
+    match next {
+        Some(Answer::Rpc(v)) => axum::Json(v).into_response_(),
+        Some(Answer::Status(code)) => axum::response::Response::builder()
+            .status(code)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        Some(Answer::Hold(v)) => {
+            agent.held.notify_one();
+            agent.release.notified().await;
+            axum::Json(v).into_response_()
+        }
+        None => axum::response::Response::builder()
+            .status(500)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    }
+}
+
+trait IntoResponseExt {
+    fn into_response_(self) -> axum::response::Response;
+}
+
+impl<T: axum::response::IntoResponse> IntoResponseExt for T {
+    fn into_response_(self) -> axum::response::Response {
+        axum::response::IntoResponse::into_response(self)
+    }
+}
+
+async fn start_stub_agent(answers: Vec<Answer>) -> (String, StubAgent) {
+    let agent = StubAgent {
+        answers: Arc::new(Mutex::new(answers.into())),
+        ..StubAgent::default()
+    };
+    let app = Router::new()
+        .route("/", post(answer))
+        .with_state(agent.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, agent)
+}
+
+async fn seed_user(server: &common::TestServer, name: &str) -> String {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO users (username, email, password_hash, role) \
+         VALUES ($1, $1 || '@test.local', '', 'member'::user_role) RETURNING id",
+    )
+    .bind(name)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+    .to_string()
+}
+
+async fn seed_agent(server: &common::TestServer, owner: &str, url: &str, state_mode: &str) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (name, owner_id, url, status) VALUES ($1, $2::uuid, $3, 'running') \
+         RETURNING id",
+    )
+    .bind(format!("durable-agent-{}", Uuid::new_v4()))
+    .bind(owner)
+    .bind(url)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agents SET state_mode = $2 WHERE id = $1")
+        .bind(id)
+        .bind(state_mode)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    id
+}
+
+fn message(context_id: &str, agent_id: Uuid) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": Uuid::new_v4().to_string(),
+        "method": "message/stream",
+        "params": {
+            "message": {
+                "messageId": Uuid::new_v4().to_string(),
+                "contextId": context_id,
+                "role": "ROLE_USER",
+                "parts": [{ "text": "write the brief" }],
+            },
+            "metadata": { "agent_id": agent_id.to_string() },
+        },
+    })
+}
+
+fn send(
+    server: &common::TestServer,
+    user: &str,
+    name: &str,
+    context_id: &str,
+    agent_id: Uuid,
+) -> impl std::future::Future<Output = String> + use<> {
+    let request = common::as_member(
+        server.client.post(server.url("/api/orchestrator/a2a")),
+        user,
+        name,
+    )
+    .json(&message(context_id, agent_id));
+    async move {
+        let res = request.send().await.unwrap();
+        let status = res.status();
+        let text = res.text().await.unwrap();
+        assert_eq!(status, 200, "{text}");
+        text
+    }
+}
+
+async fn flow_status(server: &common::TestServer, agent_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM flows WHERE root_agent_id = $1")
+        .bind(agent_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+fn last_data_frame(body: &str) -> &str {
+    body.lines()
+        .rfind(|l| l.starts_with("data:"))
+        .unwrap_or_default()
+}
+
+/// Seeds a user and an agent of the given mode behind a stub that answers `GetTask` as scripted.
+async fn setup(
+    name: &str,
+    state_mode: &str,
+    answers: Vec<Answer>,
+) -> (common::TestServer, String, Uuid, StubAgent) {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, name).await;
+    let (url, stub) = start_stub_agent(answers).await;
+    let agent_id = seed_agent(&server, &user, &url, state_mode).await;
+    (server, user, agent_id, stub)
+}
+
+#[tokio::test]
+#[serial]
+async fn a_durable_agents_cut_reply_is_recovered_in_the_same_turn() {
+    let (server, user, agent_id, stub) = setup(
+        "recover-ok",
+        "durable",
+        vec![Answer::Rpc(working()), Answer::Rpc(completed("the brief"))],
+    )
+    .await;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-ok",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(RECOVERY_NOTICE), "{body}");
+    assert!(body.contains("the brief"), "{body}");
+    assert!(
+        last_data_frame(&body).contains("TASK_STATE_COMPLETED"),
+        "{body}"
+    );
+    assert!(!body.contains(CUT_ERROR), "{body}");
+    assert_eq!(flow_status(&server, agent_id).await, "completed");
+    assert_eq!(*stub.streams.lock().unwrap(), 1);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_recovered_question_pauses_the_turn() {
+    let question = json!({"parts": [{"text": "Which repository?"}],
+        "metadata": {"question_metadata": {"kind": "text"}}});
+    let (server, user, agent_id, _stub) = setup(
+        "recover-pause",
+        "durable",
+        vec![Answer::Rpc(task_reply(
+            "TASK_STATE_INPUT_REQUIRED",
+            question,
+            json!([]),
+        ))],
+    )
+    .await;
+    let context_id = Uuid::new_v4().to_string();
+
+    let body = send(&server, &user, "recover-pause", &context_id, agent_id).await;
+
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM hitl_requests WHERE context_id = $1")
+        .bind(&context_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "{body}");
+    assert!(!body.contains("TASK_STATE_COMPLETED"), "{body}");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_memory_agent_cut_off_is_not_recovered() {
+    let (server, user, agent_id, stub) = setup("recover-memory", "memory", vec![]).await;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-memory",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(CUT_ERROR), "{body}");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_task_the_agent_does_not_know_ends_with_the_cut_error() {
+    let unknown = json!({"jsonrpc": "2.0", "id": "1", "error": {"code": -32001, "message": "task not found"}});
+    let (server, user, agent_id, _stub) =
+        setup("recover-unknown", "durable", vec![Answer::Rpc(unknown)]).await;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-unknown",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(CUT_ERROR), "{body}");
+    assert_eq!(flow_status(&server, agent_id).await, "failed");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn polling_survives_an_agent_that_is_still_restarting() {
+    let (server, user, agent_id, _stub) = setup(
+        "recover-502",
+        "durable",
+        vec![
+            Answer::Status(502),
+            Answer::Status(502),
+            Answer::Rpc(completed("the brief")),
+        ],
+    )
+    .await;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-502",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains("the brief"), "{body}");
+    assert!(!body.contains(CUT_ERROR), "{body}");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn the_flow_stays_running_while_the_reply_is_recovered() {
+    let (server, user, agent_id, stub) = setup(
+        "recover-running",
+        "durable",
+        vec![Answer::Hold(completed("the brief"))],
+    )
+    .await;
+    let turn = tokio::spawn(send(
+        &server,
+        &user,
+        "recover-running",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    ));
+
+    stub.held.notified().await;
+    let during = flow_status(&server, agent_id).await;
+    stub.release.notify_one();
+    let body = turn.await.unwrap();
+
+    assert_eq!(during, "running");
+    assert!(body.contains("the brief"), "{body}");
+    assert_eq!(flow_status(&server, agent_id).await, "completed");
+    server.cleanup().await;
+}
