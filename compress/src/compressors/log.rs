@@ -40,19 +40,26 @@ pub(super) fn compress(input: &str, policy: &Policy<'_>) -> Option<String> {
         }
     }
 
-    // What explains a failed CI step is mostly the step's own output, with no error word.
+    // A CI log by the rule `ci::is_ci_log` and `detect` use: three runner marker lines. The CI
+    // rules below apply only in one, so a log without CI markers compresses as it always did,
+    // even if a line of it looks like an exit marker (`ERROR: Job failed: id=…`).
     let markers: Vec<bool> = lines.iter().map(|l| ci::is_marker_line(l)).collect();
-    let travis = lines
-        .iter()
-        .zip(&markers)
-        .any(|(l, m)| *m && l.contains("travis_"));
-    for step in ci::failing_steps(&visible, travis, policy.level.log_failing_step_lines()) {
-        keep[step].iter_mut().for_each(|k| *k = true);
+    let is_ci = markers.iter().filter(|m| **m).nth(2).is_some();
+
+    // What explains a failed CI step is mostly the step's own output, with no error word.
+    if is_ci {
+        let travis = lines
+            .iter()
+            .zip(&markers)
+            .any(|(l, m)| *m && l.contains("travis_"));
+        for step in ci::failing_steps(&visible, travis, policy.level.log_failing_step_lines()) {
+            keep[step].iter_mut().for_each(|k| *k = true);
+        }
     }
 
     // In a CI log, a failure line opens its detail (a stack trace behind sbt's `[info]`, a
     // test's last lines of output), so a few lines around each are kept too.
-    if markers.iter().filter(|m| **m).nth(2).is_some() {
+    if is_ci {
         let (before, after) = policy.level.ci_failure_context();
         let n = lines.len();
         for (i, v) in visible.iter().enumerate() {
@@ -337,6 +344,28 @@ mod tests {
         let out = compress(&input, &conservative()).unwrap();
         let kept: Vec<&str> = out.lines().filter(|l| !l.contains("elided")).collect();
         assert_eq!(kept.len(), 10 + 10 + 2);
+    }
+
+    #[test]
+    fn a_service_log_with_job_failed_lines_is_compressed_as_before() {
+        // `ERROR: Job failed` is GitLab's exit marker, but a service may log it too. Without
+        // runner markers it is a severe line, not the end of a failing step with 400 lines
+        // above it.
+        let ts = "2026-01-01T00:00:00Z";
+        let input: String = (0..2000)
+            .map(|i| {
+                if i % 500 == 499 {
+                    format!("{ts} ERROR: Job failed: id={i}\n")
+                } else {
+                    format!("{ts} INFO handled request {i}\n")
+                }
+            })
+            .collect();
+        let out = compress(&input, &conservative()).unwrap();
+        let kept: Vec<&str> = out.lines().filter(|l| !l.contains("elided")).collect();
+        // Head, tail, and the failure lines outside them (499, 999, 1499; 1999 is the last line).
+        assert_eq!(kept.len(), 10 + 10 + 3, "{out}");
+        assert!(!out.contains("handled request 498"));
     }
 
     #[test]
