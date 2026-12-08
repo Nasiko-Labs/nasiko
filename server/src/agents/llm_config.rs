@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, State},
     http::{StatusCode, header},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use chrono::{Duration, Utc};
 use nasiko_llm_router::{
@@ -37,6 +37,7 @@ const CONFIG_JSON: &str = "json_build_object(\
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/llm-config", patch(batch_update_llm_config))
         .route(
             "/{id}/llm-config",
             get(get_llm_config)
@@ -797,6 +798,243 @@ async fn apply_llm_config_update(
         "Agent LLM config updated successfully",
     )
     .into_response()
+}
+
+// ─── PATCH /llm-config (several agents) ───────────────────────────────────────
+
+/// Most agents one batch may name.
+const BATCH_MAX_AGENTS: usize = 200;
+
+/// One config for several agents, or none for all of them.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BatchAttachLlmConfigRequest {
+    /// The agents to change: 1 to 200, each the caller's own or one they may use.
+    pub agent_ids: Vec<Uuid>,
+    /// One of the caller's configs, or `null` to clear: an agent of theirs then follows their
+    /// default, and their choice for a shared agent is dropped.
+    /// Required: an omitted field must never read as "clear".
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[schema(value_type = Option<Uuid>)]
+    pub llm_config_id: Option<Option<Uuid>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct BatchLlmConfigUpdateResponse {
+    /// Every agent changed, deduplicated.
+    agent_ids: Vec<Uuid>,
+    /// Those of `agent_ids` the caller does not own: the change is their own choice for each.
+    shared_agent_ids: Vec<Uuid>,
+    llm_config_id: Option<Uuid>,
+}
+
+/// `crate::mcp::ApiResponse` envelope around [`BatchLlmConfigUpdateResponse`].
+#[derive(Serialize, ToSchema)]
+#[allow(dead_code)]
+pub(crate) struct BatchLlmConfigUpdateEnvelope {
+    data: BatchLlmConfigUpdateResponse,
+    status_code: u16,
+    message: String,
+}
+
+/// How a batch ended inside its transaction.
+enum BatchWrite {
+    Done,
+    /// The config is not a live config of the caller.
+    NoSuchConfig,
+    /// An agent was deleted or changed owner after it was checked; nothing was written.
+    AgentsMoved,
+}
+
+/// The named agents split by what the change means for each.
+struct BatchTargets {
+    /// The caller's own: the config is attached to the agent.
+    owned: Vec<Uuid>,
+    /// Someone else's that the caller may use: the config is the caller's choice for it.
+    shared: Vec<Uuid>,
+}
+
+/// Give several agents one of the caller's configs in one write: every agent changes or none
+/// does. An agent the caller owns gets the config attached, as `PATCH /{id}/llm-config` does
+/// (its model pin is cleared); an agent someone shared with them gets it as the caller's own
+/// choice, as `PUT /{id}/my-llm-config` does. `null` detaches the first and drops the second.
+/// Ownership decides which, for a superuser too: another owner's agent takes the superuser's
+/// own choice here, and its own config through the single-agent route.
+#[utoipa::path(
+    patch,
+    path = "/api/agents/llm-config",
+    tag = "agents",
+    request_body = BatchAttachLlmConfigRequest,
+    responses(
+        (status = 200, description = "Every named agent updated", body = BatchLlmConfigUpdateEnvelope),
+        (status = 400, description = "No agents, too many, `llm_config_id` omitted, or a config that is not a live config of the caller"),
+        (status = 404, description = "An agent does not exist, or the caller may not use it"),
+        (status = 409, description = "An agent was deleted or changed owner meanwhile; nothing changed"),
+    ),
+)]
+pub(crate) async fn batch_update_llm_config(
+    State(state): State<AppState>,
+    claims: Claims,
+    Json(req): Json<BatchAttachLlmConfigRequest>,
+) -> axum::response::Response {
+    let user_id = match claims.user_uuid() {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let Some(config_id) = req.llm_config_id else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "llm_config_id is required: a config id, or null to clear",
+        )
+            .into_response();
+    };
+    let mut agent_ids = req.agent_ids;
+    agent_ids.sort_unstable();
+    agent_ids.dedup();
+    if agent_ids.is_empty() || agent_ids.len() > BATCH_MAX_AGENTS {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("agent_ids must name 1 to {BATCH_MAX_AGENTS} agents"),
+        )
+            .into_response();
+    }
+    let targets = match batch_targets(&state, &claims, user_id, &agent_ids).await {
+        Ok(targets) => targets,
+        Err(resp) => return resp,
+    };
+    match write_batch(&state.db, user_id, &targets, config_id).await {
+        Ok(BatchWrite::Done) => {}
+        Ok(BatchWrite::NoSuchConfig) => {
+            return (StatusCode::BAD_REQUEST, "llm config not found").into_response();
+        }
+        Ok(BatchWrite::AgentsMoved) => {
+            return (
+                StatusCode::CONFLICT,
+                "an agent was deleted or changed owner meanwhile; nothing changed",
+            )
+                .into_response();
+        }
+        Err(e) => return db_error("batch update", e),
+    }
+    // A caller's choice for a shared agent is read per call, like the single route's: only an
+    // agent's own config is cached.
+    for agent_id in &targets.owned {
+        state.agent_llm_config_changed(*agent_id);
+    }
+    ApiResponse::ok(
+        json!({
+            "agent_ids": agent_ids,
+            "shared_agent_ids": targets.shared,
+            "llm_config_id": config_id,
+        }),
+        "Agent LLM configs updated successfully",
+    )
+    .into_response()
+}
+
+/// Split the named agents into the caller's own and the ones shared with them. `Err` is a
+/// ready-to-return 404 when one does not exist or is not theirs to use, as the single routes
+/// answer, decided before any write.
+async fn batch_targets(
+    state: &AppState,
+    claims: &Claims,
+    user_id: Uuid,
+    agent_ids: &[Uuid],
+) -> Result<BatchTargets, axum::response::Response> {
+    let not_found = || (StatusCode::NOT_FOUND, "agent not found").into_response();
+    let owners: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, owner_id FROM agents WHERE id = ANY($1) AND deleted_at IS NULL")
+            .bind(agent_ids)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| db_error("batch owner lookup", e))?;
+    if owners.len() != agent_ids.len() {
+        return Err(not_found());
+    }
+    let (owned, shared): (Vec<_>, Vec<_>) =
+        owners.into_iter().partition(|(_, owner)| *owner == user_id);
+    let owned: Vec<Uuid> = owned.into_iter().map(|(id, _)| id).collect();
+    let shared: Vec<Uuid> = shared.into_iter().map(|(id, _)| id).collect();
+    if !shared.is_empty() {
+        // One read for the whole list, by the running edition's access rule.
+        let identity: nasiko_auth::Identity = claims.clone().into();
+        let usable = state.auth.accessible_agents(&identity, &shared).await;
+        if usable.len() != shared.len() {
+            return Err(not_found());
+        }
+    }
+    Ok(BatchTargets { owned, shared })
+}
+
+/// The batch's writes in one transaction. Each statement re-checks what [`batch_targets`] read
+/// (the agent is live, and still the caller's or still someone else's), so an agent deleted or
+/// transferred since then ends the batch with nothing written; the config is held against a
+/// concurrent delete until the commit.
+async fn write_batch(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    targets: &BatchTargets,
+    config_id: Option<Uuid>,
+) -> Result<BatchWrite, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    if let Some(config_id) = config_id {
+        let live: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM llm_configs \
+             WHERE id = $1 AND created_by = $2 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(config_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Ok(BatchWrite::NoSuchConfig);
+        }
+    }
+    // A config change clears the agent's pin: it was set in the old config's context.
+    let attached = sqlx::query(
+        "UPDATE agents SET llm_config_id = $2, pinned_model = NULL, updated_at = now() \
+         WHERE id = ANY($1) AND owner_id = $3 AND deleted_at IS NULL",
+    )
+    .bind(&targets.owned)
+    .bind(config_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if attached != targets.owned.len() as u64 {
+        return Ok(BatchWrite::AgentsMoved);
+    }
+    match config_id {
+        Some(config_id) => {
+            let chosen = sqlx::query(
+                "INSERT INTO agent_user_llm_configs (user_id, agent_id, llm_config_id) \
+                 SELECT $1, id, $3 FROM agents \
+                 WHERE id = ANY($2) AND owner_id <> $1 AND deleted_at IS NULL \
+                 ON CONFLICT (user_id, agent_id) \
+                 DO UPDATE SET llm_config_id = EXCLUDED.llm_config_id, updated_at = now()",
+            )
+            .bind(user_id)
+            .bind(&targets.shared)
+            .bind(config_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if chosen != targets.shared.len() as u64 {
+                return Ok(BatchWrite::AgentsMoved);
+            }
+        }
+        // Succeeds when nothing was set, as the single route's DELETE does.
+        None => {
+            sqlx::query(
+                "DELETE FROM agent_user_llm_configs WHERE user_id = $1 AND agent_id = ANY($2)",
+            )
+            .bind(user_id)
+            .bind(&targets.shared)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(BatchWrite::Done)
 }
 
 // ─── DELETE /{id}/llm-config ──────────────────────────────────────────────────
