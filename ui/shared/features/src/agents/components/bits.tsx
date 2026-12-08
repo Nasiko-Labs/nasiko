@@ -155,13 +155,10 @@ export function AgentMark({
   name,
   iconUrl,
   size = 40,
-  className,
 }: {
   name: string
   iconUrl?: string | null
   size?: number
-  /** The monogram's colours, in place of the theme's tint. */
-  className?: string
 }) {
   const [broken, setBroken] = useState(false)
   const src = safeImageUrl(iconUrl)
@@ -189,10 +186,7 @@ export function AgentMark({
     <span
       aria-hidden
       style={style}
-      className={cn(
-        'inline-flex shrink-0 items-center justify-center rounded-md bg-primary/10 text-sm font-semibold text-primary-text',
-        className,
-      )}
+      className="inline-flex shrink-0 items-center justify-center rounded-md bg-primary/10 text-sm font-semibold text-primary-text"
     >
       {letters}
     </span>
