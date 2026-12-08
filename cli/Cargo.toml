@@ -24,6 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
 ureq.workspace = true
+# The process-wide TLS provider (src/main.rs): aws-lc-rs, which ureq then uses instead of ring.
+rustls.workspace = true
 dialoguer.workspace = true
 indicatif.workspace = true
 dirs.workspace = true
