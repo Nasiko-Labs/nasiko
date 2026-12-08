@@ -655,6 +655,16 @@ sequenceDiagram
     Note over G: Every agent G owns already has access — same default-allow rule applies
 ```
 
+### 9.4a Built-in servers
+
+A table of well-known remote MCP servers is compiled into the product (`mcp-gateway/src/builtin_catalog.rs`: Linear, Notion, Sentry,
+Atlassian, Stripe, Supabase, Neon, Tavily, Anakin, GitHub, Firecrawl, DeepWiki, Context7, Exa). At boot the server registers each
+one it has not seen, owned by the first superuser and shared publicly (`server/src/builtin_mcp.rs`), so every user sees it and connects with
+their own sign-in or API key; none carries a credential. A server is on while its connector has the public grant. Boot leaves an existing
+connector alone, so a superuser switching one off (Settings → MCP toolkits, `PUT /api/settings/mcp-catalog/{slug}`) survives a restart, and
+users' connections and agents' permissions are kept for when it is switched back on. Each entry's logo is a small `data:` image stored in the connector's `logo_url`, and a card shows the tool count the catalog remembers until a sync has found the real one. A connector a user registered at the same URL gets the
+built-in's logo when it has none. `BUILTIN_MCP_CATALOG=false` turns the whole table off.
+
 ### 9.5 Revoking a share
 
 ```mermaid
@@ -905,6 +915,7 @@ All settings are environment variables read by the single `Config` struct (`conf
 | Env var | Purpose | Default when unset |
 |---|---|---|
 | `COMPOSIO_API_KEY` | Enables Composio integration. A key saved by a superuser through `PUT /api/settings/composio` overrides it (clearing that key falls back to this one) | Composio features cleanly disabled, custom MCP servers unaffected |
+| `BUILTIN_MCP_CATALOG` | Register and share the built-in remote MCP servers at boot (section 9.4a) | `true` |
 | `COMPOSIO_BASE_URL` | Composio API endpoint | `https://backend.composio.dev` |
 | `COMPOSIO_WEBHOOK_SECRET` | HMAC verification for the expiry webhook | Webhook processing disabled |
 | `MCP_GATEWAY_PUBLIC_URL` | Injected into every agent as `MCP_GATEWAY_URL` | No MCP env is injected at deploy; agents deployed without it cannot reach the gateway until redeployed |
@@ -937,6 +948,8 @@ owner or a superuser via `DELETE`.
 | POST | `/api/mcp/s/{token}` | Same entry point with the credential in the path (`MCP_GATEWAY_CONNECT_URL`), for clients that accept only a URL; identical checks |
 
 **Management surface (session-JWT identity, access-controlled):**
+
+Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with whether each is on, its tool count and the agents using it; `PUT /api/settings/mcp-catalog/{slug}` with `{"enabled": bool}` switches one on or off.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
