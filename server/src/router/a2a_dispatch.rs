@@ -926,7 +926,7 @@ pub(crate) async fn orchestrator_stream(
     let guard = CpCallGuard::new(
         state.db.clone(),
         state.flow_guard.clone(),
-        flow_ctx,
+        flow_ctx.clone(),
         caller_uuid,
         state.spend_gate.clone(),
         user_id,
@@ -993,7 +993,9 @@ pub(crate) async fn orchestrator_stream(
                 })
             })
             .collect();
-        let deps = super::delegate_tool::DelegateDeps::from_state(state, user_id).await;
+        let deps =
+            super::delegate_tool::DelegateDeps::from_state(state, user_id, Some(flow_ctx.clone()))
+                .await;
         vec![Arc::new(
             super::delegate_tool::DelegateParallelTool::new(deps, roster, user_id)
                 .with_progress(delegate_tx),

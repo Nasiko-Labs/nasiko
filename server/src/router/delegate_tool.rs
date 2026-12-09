@@ -42,14 +42,24 @@ pub struct DelegateDeps {
     pub redis: nasiko_redis::SharedRedis,
     /// Fan-out cap for the run's DAG.
     pub max_fan_out: usize,
+    /// The chat turn's guard and flow. Worker steps run in their own per-step flows, so the turn's
+    /// token and wall-clock budget is charged here, from each finished step's lane event.
+    pub flow_guard: nasiko_flow::FlowGuard,
+    pub turn_flow: Option<nasiko_flow::FlowContext>,
 }
 
 impl DelegateDeps {
-    pub async fn from_state(state: &AppState, _user_id: Uuid) -> Self {
+    pub async fn from_state(
+        state: &AppState,
+        _user_id: Uuid,
+        turn_flow: Option<nasiko_flow::FlowContext>,
+    ) -> Self {
         Self {
             db: state.db.clone(),
             redis: state.redis.clone(),
             max_fan_out: state.flow_guard.config().max_fan_out as usize,
+            flow_guard: state.flow_guard.clone(),
+            turn_flow,
         }
     }
 }
@@ -213,6 +223,12 @@ async fn run_one(
         Ok((def, _)) => def,
         Err(e) => return format!("run_dynamic_workflow rejected: {e}"),
     };
+    // The turn's budget first: a turn already out of tokens or time starts no run.
+    if let Some(flow) = &deps.turn_flow
+        && let Err(rejection) = deps.flow_guard.check(flow, delegate::TOOL_NAME).await
+    {
+        return format!("run_dynamic_workflow refused: turn budget: {rejection}");
+    }
     let maf_json = serde_json::to_string(&def).unwrap_or_default();
     // One attempt: a retry would re-call every agent of a chat-planned fan-out.
     let execution_id: Uuid = match sqlx::query_scalar(
@@ -257,6 +273,9 @@ async fn run_one(
                 let Ok(payload) = msg.get_payload::<String>() else { continue };
                 match LaneMessage::decode(&payload) {
                     Some(LaneMessage::Step { event }) => {
+                        if let Some(text) = charge_turn(&deps, user_id, execution_id, &event).await {
+                            return text;
+                        }
                         if let Some(out) = &progress {
                             let _ = out.send(DelegateProgress::Step { execution_id, event });
                         }
@@ -272,6 +291,48 @@ async fn run_one(
             }
             () = &mut deadline => return running(execution_id),
         }
+    }
+}
+
+/// Charges a finished step's tokens to the chat turn's flow. Over budget (tokens or wall clock),
+/// the run is stopped and the planner told why.
+async fn charge_turn(
+    deps: &DelegateDeps,
+    user_id: Uuid,
+    execution_id: Uuid,
+    event: &nasiko_orchestrator::maf::progress::StepEvent,
+) -> Option<String> {
+    use nasiko_orchestrator::maf::progress::StepStatus;
+    let flow = deps.turn_flow.as_ref()?;
+    if matches!(event.status, StepStatus::Started | StepStatus::Working) {
+        return None;
+    }
+    let tokens = (event.input_tokens + event.output_tokens + event.tokens_used).max(0) as u64;
+    let over = if tokens > 0 {
+        deps.flow_guard.record_tokens(flow, tokens).await.err()
+    } else {
+        None
+    };
+    let over = match over {
+        Some(r) => Some(r),
+        None => deps.flow_guard.check(flow, delegate::TOOL_NAME).await.err(),
+    }?;
+    stop_run(deps, user_id, execution_id).await;
+    Some(format!(
+        "run_dynamic_workflow stopped: turn budget: {over}. Execution {execution_id}; partial results are under Runs."
+    ))
+}
+
+async fn stop_run(deps: &DelegateDeps, user_id: Uuid, execution_id: Uuid) {
+    use nasiko_orchestrator::maf::stop;
+    let ids = [execution_id];
+    match stop::stop_in_db(&deps.db, user_id, stop::StopScope::Executions(&ids)).await {
+        Ok(report) => {
+            if let Ok(mut conn) = deps.redis.connection().await {
+                let _ = stop::notify_owners(&mut conn, &report.were_running()).await;
+            }
+        }
+        Err(e) => tracing::warn!(%execution_id, error = %e, "turn budget: stopping run failed"),
     }
 }
 

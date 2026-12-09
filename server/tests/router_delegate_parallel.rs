@@ -175,12 +175,14 @@ async fn planner_fans_out_to_three_agents_concurrently() {
     let agent_url = slow_agent(load.clone()).await;
     let llm_url = fake_llm().await;
     let _ = (agent_url, Unmetered, At(String::new()));
+    let redis =
+        nasiko_redis::SharedRedis::new(redis::Client::open("redis://127.0.0.1:6379").unwrap());
     let deps = DelegateDeps {
         db: db.clone(),
-        redis: nasiko_redis::SharedRedis::new(
-            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
-        ),
+        redis: redis.clone(),
         max_fan_out: 8,
+        flow_guard: nasiko_flow::FlowGuard::new(redis, Default::default()),
+        turn_flow: None,
     };
     let tool: Arc<dyn ToolDyn> = Arc::new(DelegateParallelTool::new(deps, roster, user));
 
