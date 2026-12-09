@@ -1,5 +1,6 @@
 /**
- * `GET/PUT /api/settings/composio` (`oss/server/src/composio_settings.rs`): the Composio key and the toolkit picker.
+ * `GET/PUT /api/settings/composio` (`oss/server/src/composio_settings.rs`): the Composio key and the toolkit picker,
+ * and `GET /api/settings/mcp-catalog`, `PUT …/{slug}` (`oss/server/src/builtin_mcp.rs`): the built-in MCP servers.
  * The offered list is the server's `KNOWN_TOOLKITS`. Nothing is registered at first, the key is write-only (the
  * response says whether one is in effect and where it came from), and a PUT that switches toolkits on needs a key.
  */
@@ -34,17 +35,52 @@ const TOOLKITS: readonly (readonly [string, string])[] = [
   ['zendesk', 'Create and manage support tickets in Zendesk.'],
 ]
 
-/** A 1x1 PNG: the server sends each toolkit's real logo as a `data:` URI. */
+interface BuiltinServer {
+  slug: string
+  display_name: string
+  description: string
+  logo_url: string
+  auth_type: string
+  enabled: boolean
+  registered: boolean
+  tool_count: number
+  agents_using: number
+}
+
+/** A 1x1 PNG: the server sends each toolkit's and built-in's real logo as a `data:` URI. */
 const MOCK_LOGO =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+
+const builtinServers = (): BuiltinServer[] =>
+  [
+    ['linear', 'Linear External', 'oauth2', 90, 2],
+    ['notion', 'Notion External', 'oauth2', 14, 0],
+    ['github', 'GitHub External', 'bearer', 0, 0],
+    ['deepwiki', 'DeepWiki External', 'none', 3, 0],
+  ].map(([slug, display_name, auth_type, tool_count, agents_using]) => ({
+    slug: slug as string,
+    display_name: display_name as string,
+    description: `Tools from ${display_name as string}.`,
+    logo_url: MOCK_LOGO,
+    auth_type: auth_type as string,
+    enabled: true,
+    registered: true,
+    tool_count: tool_count as number,
+    agents_using: agents_using as number,
+  }))
 
 interface ComposioState {
   /** A key saved from the page (the server stores it encrypted). */
   keySaved: boolean
   enabled: Set<string>
+  builtin: BuiltinServer[]
 }
 
-const fresh = (): ComposioState => ({ keySaved: false, enabled: new Set() })
+const fresh = (): ComposioState => ({
+  keySaved: false,
+  enabled: new Set(),
+  builtin: builtinServers(),
+})
 let state = fresh()
 
 /** Drop what the mock was told (tests call this between cases). */
@@ -76,6 +112,21 @@ export function composioHandlers(session: { loggedIn: () => boolean; superuser: 
       ? new HttpResponse('requires superuser', { status: 403 })
       : HttpResponse.json({ error: 'missing or invalid token' }, { status: 401 })
   return [
+    http.get('/api/settings/mcp-catalog', () =>
+      session.loggedIn() && session.superuser() ? HttpResponse.json(state.builtin) : denied(),
+    ),
+    http.put('/api/settings/mcp-catalog/:slug', async ({ params, request }) => {
+      if (!session.loggedIn() || !session.superuser()) return denied()
+      const server = state.builtin.find((s) => s.slug === params.slug)
+      if (!server)
+        return HttpResponse.json(
+          { error: 'no such built-in server', code: 'unknown_server' },
+          { status: 404 },
+        )
+      const body = (await request.json().catch(() => ({}))) as { enabled?: boolean }
+      server.enabled = body.enabled === true
+      return HttpResponse.json(server)
+    }),
     http.get('/api/settings/composio', () =>
       session.loggedIn() && session.superuser() ? HttpResponse.json(view()) : denied(),
     ),

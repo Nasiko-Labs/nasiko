@@ -733,6 +733,9 @@ pub struct Config {
     /// (both per-user; the Helm chart's default seeds these plus Tavily, also
     /// `oauth2`).
     pub seed_connectors: String,
+    /// Whether the built-in catalog of well-known remote MCP servers is registered and shared at
+    /// boot (`BUILTIN_MCP_CATALOG`, default on). Off for an install with no outbound access.
+    pub builtin_mcp_catalog: bool,
     /// MCP tool search mode: `semantic` (embedding cosine, default), `keyword`
     /// (BM25 fallback), or `none` (eager fan-out, no search — rollback).
     pub mcp_tool_search_mode: String,
@@ -1190,6 +1193,7 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             seed_connectors: env_or("SEED_CONNECTORS", ""),
+            builtin_mcp_catalog: env_bool("BUILTIN_MCP_CATALOG", true),
             mcp_tool_search_mode: env_or("MCP_TOOL_SEARCH_MODE", "semantic"),
             mcp_tool_search_tool_limit: env_parse("MCP_TOOL_SEARCH_TOOL_LIMIT", 15),
             mcp_tool_search_meta_limit: env_parse("MCP_TOOL_SEARCH_META_LIMIT", 10),

@@ -22,6 +22,9 @@ use nasiko_leader::LockKey;
 
 /// Boot seeding (`SEED_AGENTS`, workflows, harness agents, toolkits), one replica at a time.
 const BOOT_SEED_LOCK: LockKey = LockKey::named("server.boot_seed");
+/// Registering the built-in MCP servers (`builtin_mcp::seed_builtin_connectors`), one replica at a time:
+/// two replicas would each register every server with its vendor and keep only one client.
+const BUILTIN_MCP_SEED_LOCK: LockKey = LockKey::named("server.builtin_mcp_seed");
 /// The startup agent reconcile, one replica at a time.
 const STARTUP_RECONCILE_LOCK: LockKey = LockKey::named("server.startup_reconcile");
 /// The hourly materialized-view refresh, on one replica per period.
@@ -885,6 +888,10 @@ impl AppState {
         tokio::spawn(async move {
             crate::seed::refresh_toolkit_logos(&state.db).await;
             crate::seed_connectors::seed_connectors_if_configured(&state).await;
+            nasiko_leader::single_flight(&state.db.clone(), BUILTIN_MCP_SEED_LOCK, || async {
+                crate::builtin_mcp::seed_builtin_connectors(&state).await;
+            })
+            .await;
         });
 
         // Covers e.g. a tenant cluster restore, which recreates the database

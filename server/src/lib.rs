@@ -19,6 +19,7 @@ pub mod agents;
 pub mod assessment;
 pub mod auth;
 pub mod build;
+pub mod builtin_mcp;
 pub mod capabilities;
 pub mod catalog;
 pub mod chat;
