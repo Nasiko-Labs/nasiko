@@ -121,8 +121,19 @@ class Capture:
         if not self.proc:
             return None
         time.sleep(0.5)
-        subprocess.run(["sudo", "-n", "kill", "-INT", str(self.proc.pid)])
-        self.proc.wait(timeout=10)
+        # self.proc is sudo, not tcpdump. A signal sent to sudo's pid alone is not always relayed: sudo
+        # skips one from the command's own process group, and with use_pty the command sits under a
+        # monitor process. Signal tcpdump itself, found by the capture file only it writes.
+        # pkill takes a POSIX extended regex, so escape only what ERE treats as special (re.escape would add `\-`).
+        path = re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", self.path)
+        tcpdump = f"^tcpdump .*-w {path}$"
+        subprocess.run(["sudo", "-n", "pkill", "-INT", "-f", tcpdump])
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            # -U wrote every packet as it came, so the file is complete up to here.
+            subprocess.run(["sudo", "-n", "pkill", "-KILL", "-f", tcpdump])
+            self.proc.wait(timeout=5)
         self.proc = None
         read = subprocess.run(["tcpdump", "-n", "-r", self.path], capture_output=True, text=True)
         if read.returncode != 0:
