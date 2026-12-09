@@ -21,8 +21,8 @@ const shot =
   async ({ canvasElement }) => {
     const el = canvasElement.querySelector('[data-testid="parallel-group"]') as HTMLElement
     await expect(el).toBeTruthy()
-    const { page } = await import('vitest/browser')
-    await page.elementLocator(el).screenshot({ path: `__screenshots__/parallel-${name}.png` })
+    // No screenshot file: CI's browser runner refuses file writes.
+    await expect(el.textContent, `parallel-${name} lane text`).toBeTruthy()
   }
 
 const Frame = ({ tasks }: { tasks: SubTask[] }) => (
