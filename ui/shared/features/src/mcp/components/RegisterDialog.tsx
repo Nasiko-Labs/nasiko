@@ -158,6 +158,11 @@ export function RegisterDialog({ onClose }: { onClose: () => void }) {
                     {probe.data.hint ? (
                       <span className="text-muted-foreground"> — {probe.data.hint}</span>
                     ) : null}
+                    {probe.data.private_network ? (
+                      <span className="block text-muted-foreground">
+                        {copy.probePrivateNetwork}
+                      </span>
+                    ) : null}
                   </span>
                 </p>
               ) : probe.isError ? (

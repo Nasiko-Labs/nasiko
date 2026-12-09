@@ -74,6 +74,11 @@ export const copy = {
   sharedWithYou: 'Shared with you',
   toolkit: 'Toolkit',
   publicChip: 'Public',
+  privateNetwork: 'Private network',
+  privateNetworkHint:
+    "Reached on your organization's private network. Only an admin can add or change it.",
+  probePrivateNetwork:
+    'This server is on your private network. Only admins can add or change private network servers.',
   noDescription: 'No description provided.',
   building: 'Building and deploying…',
   buildingHint: 'This may take a few minutes. Status updates automatically.',

@@ -125,6 +125,25 @@ describe('MCP logic (plans/feat-mcp.md)', () => {
     expect(all.find((s) => s.id === 'a')?.builtin).toBe(false)
   })
 
+  it('carries the private network flag onto a server card; toolkits and older servers are off', () => {
+    const all = toServices(
+      {
+        created_by_you: [
+          server({ connector_id: 'p', private_network: true }),
+          server({ connector_id: 'q', private_network: false }),
+          server({ connector_id: 'r' }),
+        ],
+        shared_with_you: [],
+      },
+      [toolkit({})],
+    )
+    const flag = (id: string) => all.find((s) => s.id === id)?.privateNetwork
+    expect(flag('p')).toBe(true)
+    expect(flag('q')).toBe(false)
+    expect(flag('r')).toBe(false)
+    expect(flag('t1')).toBe(false)
+  })
+
   it('matches a tool on its name or description, any case; a blank filter matches all', () => {
     const tool = { name: 'get_page', description: 'Read one page as Markdown.' }
     expect(matchesTool(tool, ' GET_')).toBe(true)

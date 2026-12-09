@@ -188,6 +188,11 @@ function Header({
             <span>{copy.ownerLine(owner)}</span>
             <Badge variant="outline">{c.is_owner ? copy.yours : copy.sharedWithYou}</Badge>
             {c.is_public ? <Badge variant="outline">{copy.publicChip}</Badge> : null}
+            {c.private_network ? (
+              <Badge variant="outline" title={copy.privateNetworkHint}>
+                {copy.privateNetwork}
+              </Badge>
+            ) : null}
           </span>
         }
         actions={

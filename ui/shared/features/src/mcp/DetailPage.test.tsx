@@ -173,6 +173,41 @@ describe('MCP server page (plans/feat-mcp.md §5)', () => {
     expect(within(header as HTMLElement).getAllByText(copy.publicChip).length).toBeGreaterThan(0)
   })
 
+  it('says in the header when the server is on the private network', async () => {
+    const id = idOf('docs-search')
+    server.use(
+      http.get(`/api/mcp/connectors/${id}`, () =>
+        HttpResponse.json({
+          data: {
+            connector_id: id,
+            name: 'docs-search',
+            display_name: 'Docs search',
+            url: 'http://10.20.0.5:8080/mcp',
+            auth_type: 'none',
+            is_active: true,
+            is_owner: true,
+            tool_count: 0,
+            is_connected: false,
+            tools: [],
+            is_public: false,
+            source_kind: 'external_url',
+            build_status: null,
+            private_network: true,
+          },
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp(`/mcp/${id}`)
+    await screen.findByRole('heading', { name: /Docs search/ }, T)
+    const header = screen.getByRole('heading', { level: 1 }).closest('header') ?? document.body
+    expect(within(header as HTMLElement).getByText(copy.privateNetwork)).toHaveAttribute(
+      'title',
+      copy.privateNetworkHint,
+    )
+  })
+
   it("shows a failed build's error and its log lines", async () => {
     renderApp(`/mcp/${idOf('sql-runner')}?tab=logs`)
     const logs = await panel(copy.logsTitle)

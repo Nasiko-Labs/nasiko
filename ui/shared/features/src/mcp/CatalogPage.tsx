@@ -376,6 +376,11 @@ const ServiceCard = memo(function ServiceCard({
             {s.official ? copy.official : copy.community}
           </Badge>
         ) : null}
+        {s.privateNetwork ? (
+          <Badge variant="outline" className="font-normal" title={copy.privateNetworkHint}>
+            {copy.privateNetwork}
+          </Badge>
+        ) : null}
         <div className="ml-auto flex items-center gap-1.5">
           {s.status && s.status !== 'active' ? <ServerStatusBadge status={s.status} /> : null}
           {canConnect(s) ? (

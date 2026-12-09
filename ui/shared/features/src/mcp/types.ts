@@ -39,6 +39,8 @@ export const connectorDtoSchema = z.looseObject({
   updated_at: nullableString,
   oauth_scopes: nullableString,
   oauth_send_resource: z.boolean().nullable().optional(),
+  /** Its URL is on an allowed private network (`MCP_PRIVATE_NETWORKS`): only an admin can add or change it. */
+  private_network: z.boolean().optional(),
 })
 export type ConnectorDto = z.infer<typeof connectorDtoSchema>
 
@@ -115,6 +117,8 @@ export const probeSchema = z.looseObject({
   hint: nullableString,
   supports_dcr: z.boolean().optional(),
   public_client: z.boolean().nullable().optional(),
+  /** The URL is on an allowed private network; a non-admin's probe of one is a 403 instead. */
+  private_network: z.boolean().optional(),
 })
 export type Probe = z.infer<typeof probeSchema>
 
