@@ -3,7 +3,11 @@
 //! A durable agent keeps its task in the shared task store, so a replacement pod can finish the
 //! turn. When the direct-chat SSE relay loses the agent connection it polls the agent's standard
 //! A2A `GetTask` until the task settles, then replays the result as SSE frames.
+//!
+//! Each poll resolves the agent's address afresh ([`current_hop`]): a replacement pod need not
+//! listen where the cut one did (a Kubernetes pod IP changes with the pod).
 
+use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,6 +16,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::time::Instant;
 use uuid::Uuid;
+
+use crate::agent_resolver::{Caller, resolve_target};
+use crate::agent_wake::AgentWake;
+use crate::state::AppState;
 
 /// The pause after the first `GetTask` poll; it doubles after each poll that finds the task still
 /// running, up to [`RECOVERY_MAX_POLL_INTERVAL`].
@@ -57,26 +65,69 @@ pub(crate) async fn can_resume(db: &PgPool, agent_id: Uuid) -> bool {
     }
 }
 
-/// Everything the original agent request carried, owned so it can move into the relay stream.
+/// Where one `GetTask` goes and what it carries.
+#[derive(Clone)]
 pub(crate) struct AgentHop {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub traceparent: String,
 }
 
-/// Polls `GetTask` until the task leaves `submitted`/`working`. Returns the task for any other
-/// state (terminal, `input-required`, `auth-required`), or `None` on a JSON-RPC error, a
-/// permanent HTTP error, or at the deadline. The deadline is the earlier of `turn_deadline` and
-/// [`RECOVERY_MAX_WAIT`] from now, and the wait never passes it: requests and sleeps are cut off
-/// at it. Polls back off from [`RECOVERY_POLL_INTERVAL`] to [`RECOVERY_MAX_POLL_INTERVAL`], jittered.
-pub(crate) async fn await_task(
+/// Where `agent_id` is reached now, through the same seams a dispatch uses: the wake, then the
+/// resolver (live runtime address, the injection proxy when memory is on, else the stored URL).
+/// Resolving this agent's own id is what keeps a poll from reaching another agent that took over
+/// the cut pod's address. `Err` says why it is not reachable yet; the caller retries.
+pub(crate) async fn current_hop(
+    state: &AppState,
+    agent_id: Uuid,
+    flow_id: &str,
+    traceparent: &str,
+) -> Result<AgentHop, String> {
+    state
+        .agent_wake
+        .before_forward(agent_id, Some(flow_id))
+        .await?;
+    let caller = Caller {
+        flow_id: Some(flow_id.to_owned()),
+    };
+    let target = resolve_target(state, agent_id, &caller)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_forward_target()
+        .ok_or_else(|| "the agent has no endpoint".to_string())?;
+    Ok(AgentHop {
+        url: target.url,
+        headers: target.headers,
+        traceparent: traceparent.to_owned(),
+    })
+}
+
+/// Polls `GetTask` until the task leaves `submitted`/`working`, asking `next_hop` where the agent
+/// is before every poll (a failed resolve is retried like a transport error). Returns the task
+/// for any other state (terminal, `input-required`, `auth-required`), or `None` on a JSON-RPC
+/// error, a permanent HTTP error, or at the deadline. The deadline is the earlier of
+/// `turn_deadline` and [`RECOVERY_MAX_WAIT`] from now, and the wait never passes it: resolves,
+/// requests and sleeps are cut off at it. Polls back off from [`RECOVERY_POLL_INTERVAL`] to
+/// [`RECOVERY_MAX_POLL_INTERVAL`], jittered.
+pub(crate) async fn await_task<F, Fut>(
     client: &reqwest::Client,
-    hop: &AgentHop,
+    next_hop: F,
     agent_task_id: &str,
     turn_deadline: Instant,
-) -> Option<Value> {
+) -> Option<Value>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<AgentHop, String>>,
+{
     let deadline = recovery_deadline(turn_deadline, Instant::now());
-    await_task_every(client, hop, agent_task_id, deadline, RECOVERY_POLL_INTERVAL).await
+    await_task_every(
+        client,
+        next_hop,
+        agent_task_id,
+        deadline,
+        RECOVERY_POLL_INTERVAL,
+    )
+    .await
 }
 
 /// When a recovery started at `now` gives up: at the turn's own deadline or after
@@ -98,21 +149,29 @@ fn jittered(pause: Duration) -> Duration {
     pause.mul_f64(rand::rng().random_range((1.0 - POLL_JITTER)..=(1.0 + POLL_JITTER)))
 }
 
-async fn await_task_every(
+async fn await_task_every<F, Fut>(
     client: &reqwest::Client,
-    hop: &AgentHop,
+    next_hop: F,
     agent_task_id: &str,
     deadline: Instant,
     poll: Duration,
-) -> Option<Value> {
+) -> Option<Value>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<AgentHop, String>>,
+{
     let mut polls = 0_u32;
     let mut last_problem = String::new();
     // Every await is bounded by `deadline`, so a hung request or a long sleep cannot overrun it.
     while Instant::now() < deadline {
         polls += 1;
-        let Ok(reply) =
-            tokio::time::timeout_at(deadline, get_task(client, hop, agent_task_id)).await
-        else {
+        let poll_once = async {
+            match next_hop().await {
+                Ok(hop) => get_task(client, &hop, agent_task_id).await,
+                Err(problem) => Reply::Retry(format!("agent not resolvable: {problem}")),
+            }
+        };
+        let Ok(reply) = tokio::time::timeout_at(deadline, poll_once).await else {
             break;
         };
         match reply {
@@ -263,6 +322,12 @@ mod tests {
 
     const TEST_POLL: Duration = Duration::from_millis(10);
 
+    /// A hop source that resolves to `hop` on every poll.
+    fn fixed(hop: &AgentHop) -> impl Fn() -> std::future::Ready<Result<AgentHop, String>> + use<> {
+        let hop = hop.clone();
+        move || std::future::ready(Ok(hop.clone()))
+    }
+
     type Seen = Arc<Mutex<Vec<Value>>>;
     type StubState = (Seen, Arc<Vec<Value>>);
 
@@ -316,7 +381,7 @@ mod tests {
 
         let got = await_task_every(
             &reqwest::Client::new(),
-            &hop,
+            fixed(&hop),
             "agent-task-1",
             far_deadline(),
             TEST_POLL,
@@ -342,7 +407,7 @@ mod tests {
 
         let got = await_task_every(
             &reqwest::Client::new(),
-            &hop,
+            fixed(&hop),
             "agent-task-1",
             far_deadline(),
             TEST_POLL,
@@ -360,7 +425,7 @@ mod tests {
 
         let got = await_task_every(
             &reqwest::Client::new(),
-            &hop,
+            fixed(&hop),
             "agent-task-1",
             deadline,
             TEST_POLL,
@@ -389,7 +454,7 @@ mod tests {
 
         let got = await_task_every(
             &reqwest::Client::new(),
-            &hop,
+            fixed(&hop),
             "agent-task-1",
             started + Duration::from_millis(300),
             TEST_POLL,
@@ -432,7 +497,7 @@ mod tests {
 
         let got = await_task_every(
             &reqwest::Client::new(),
-            &hop,
+            fixed(&hop),
             "agent-task-1",
             far_deadline(),
             TEST_POLL,
@@ -449,7 +514,7 @@ mod tests {
 
         let got = await_task_every(
             &reqwest::Client::new(),
-            &hop,
+            fixed(&hop),
             "agent-task-1",
             Instant::now() + Duration::from_millis(200),
             TEST_POLL,
@@ -466,7 +531,7 @@ mod tests {
 
         await_task_every(
             &reqwest::Client::new(),
-            &hop,
+            fixed(&hop),
             "agent-task-1",
             far_deadline(),
             TEST_POLL,
@@ -478,6 +543,52 @@ mod tests {
         assert_eq!(headers["a2a-version"], "1.0");
         assert_eq!(headers["authorization"], "Bearer test");
         assert_eq!(headers["traceparent"], hop.traceparent.as_str());
+    }
+
+    #[tokio::test]
+    async fn await_task_resolves_the_agent_afresh_on_every_poll() {
+        // The cut pod's address: nothing listens there any more.
+        let dead = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}/", listener.local_addr().unwrap())
+        };
+        let (live, seen) = stub_agent(vec![task(
+            "TASK_STATE_COMPLETED",
+            vec![json!({"artifactId":"a"})],
+        )])
+        .await;
+        let resolves = Arc::new(Mutex::new(0_u32));
+        let next_hop = {
+            let resolves = resolves.clone();
+            move || {
+                let mut n = resolves.lock().unwrap();
+                *n += 1;
+                let hop = match *n {
+                    // The replacement pod is not ready yet.
+                    1 => Err("agent workload is not running".to_string()),
+                    2 => Ok(AgentHop {
+                        url: dead.clone(),
+                        ..live.clone()
+                    }),
+                    _ => Ok(live.clone()),
+                };
+                std::future::ready(hop)
+            }
+        };
+
+        let got = await_task_every(
+            &reqwest::Client::new(),
+            next_hop,
+            "agent-task-1",
+            far_deadline(),
+            TEST_POLL,
+        )
+        .await
+        .expect("task recovered from the new address");
+
+        assert_eq!(got["status"]["state"], "TASK_STATE_COMPLETED");
+        assert_eq!(*resolves.lock().unwrap(), 3);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     fn frame_data(frame: &bytes::Bytes) -> String {

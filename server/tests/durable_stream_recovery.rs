@@ -19,6 +19,7 @@ use uuid::Uuid;
 const AGENT_TASK_ID: &str = "agent-task-1";
 const CUT_ERROR: &str = "connection to the agent was lost";
 const RECOVERY_NOTICE: &str = "collecting its reply";
+const CLEAN_CLOSE_ERROR: &str = "ended its reply before it finished";
 
 /// What the stub answers to one `GetTask`.
 enum Answer {
@@ -35,6 +36,13 @@ struct StubAgent {
     answers: Arc<Mutex<VecDeque<Answer>>>,
     held: Arc<Notify>,
     release: Arc<Notify>,
+    /// The reply stream ends cleanly after its first frame instead of breaking.
+    clean_close: Arc<Mutex<bool>>,
+    /// The reply stream signals `streamed` after its first frame and ends only once `cut` is
+    /// signalled.
+    hold_cut: Arc<Mutex<bool>>,
+    streamed: Arc<Notify>,
+    cut: Arc<Notify>,
 }
 
 fn working_frame() -> String {
@@ -70,13 +78,20 @@ async fn answer(
     let req: Value = serde_json::from_slice(&body).unwrap_or_default();
     if req["method"] != "GetTask" {
         *agent.streams.lock().unwrap() += 1;
-        // The pause lets the first frame reach the relay before the connection breaks.
-        let died = futures::stream::once(async {
+        let clean_close = *agent.clean_close.lock().unwrap();
+        let hold_cut = *agent.hold_cut.lock().unwrap();
+        // The pause lets the first frame reach the relay before the stream ends.
+        let ended = futures::stream::once(async move {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            Err(std::io::Error::other("pod died"))
-        });
+            if hold_cut {
+                agent.streamed.notify_one();
+                agent.cut.notified().await;
+            }
+            (!clean_close).then(|| Err(std::io::Error::other("pod died")))
+        })
+        .filter_map(std::future::ready);
         let frames =
-            futures::stream::once(async { Ok(bytes::Bytes::from(working_frame())) }).chain(died);
+            futures::stream::once(async { Ok(bytes::Bytes::from(working_frame())) }).chain(ended);
         return axum::response::Response::builder()
             .status(200)
             .header("content-type", "text/event-stream")
@@ -446,6 +461,121 @@ async fn the_flow_stays_running_while_the_reply_is_recovered() {
 
     assert_eq!(during, "running");
     assert!(body.contains("the brief"), "{body}");
+    assert_eq!(flow_status(&server, agent_id).await, "completed");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn recovery_asks_the_agents_current_address_not_the_cut_one() {
+    let (server, user, agent_id, old) = setup(
+        "recover-moved",
+        "durable",
+        vec![Answer::Rpc(completed("from the dead address"))],
+    )
+    .await;
+    *old.hold_cut.lock().unwrap() = true;
+    let (new_url, new) = start_stub_agent(vec![Answer::Rpc(completed("the brief"))]).await;
+    let turn = tokio::spawn(send(
+        &server,
+        &user,
+        "recover-moved",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    ));
+
+    // The replacement pod comes up at a new address while the old reply is still open.
+    old.streamed.notified().await;
+    sqlx::query("UPDATE agents SET url = $2 WHERE id = $1")
+        .bind(agent_id)
+        .bind(&new_url)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    old.cut.notify_one();
+    let body = turn.await.unwrap();
+
+    assert!(body.contains("the brief"), "{body}");
+    assert!(!body.contains("from the dead address"), "{body}");
+    assert_eq!(*old.get_tasks.lock().unwrap(), 0);
+    assert!(*new.get_tasks.lock().unwrap() >= 1);
+    assert_eq!(*new.streams.lock().unwrap(), 0);
+    assert_eq!(flow_status(&server, agent_id).await, "completed");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_durable_agents_reply_closed_mid_task_is_recovered() {
+    let (server, user, agent_id, stub) = setup(
+        "recover-clean",
+        "durable",
+        vec![Answer::Rpc(completed("the brief"))],
+    )
+    .await;
+    *stub.clean_close.lock().unwrap() = true;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-clean",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(RECOVERY_NOTICE), "{body}");
+    assert!(body.contains("the brief"), "{body}");
+    assert!(
+        last_data_frame(&body).contains("TASK_STATE_COMPLETED"),
+        "{body}"
+    );
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 1);
+    assert_eq!(flow_status(&server, agent_id).await, "completed");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_durable_agents_closed_reply_that_cannot_be_recovered_fails_the_turn() {
+    let unknown = json!({"jsonrpc": "2.0", "id": "1", "error": {"code": -32001, "message": "task not found"}});
+    let (server, user, agent_id, stub) =
+        setup("recover-clean-lost", "durable", vec![Answer::Rpc(unknown)]).await;
+    *stub.clean_close.lock().unwrap() = true;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-clean-lost",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(CLEAN_CLOSE_ERROR), "{body}");
+    assert_eq!(flow_status(&server, agent_id).await, "failed");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_memory_agents_closed_reply_completes_as_before() {
+    let (server, user, agent_id, stub) = setup("recover-clean-memory", "memory", vec![]).await;
+    *stub.clean_close.lock().unwrap() = true;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-clean-memory",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(!body.contains(RECOVERY_NOTICE), "{body}");
+    assert!(!body.contains(CUT_ERROR), "{body}");
+    assert!(!body.contains(CLEAN_CLOSE_ERROR), "{body}");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
     assert_eq!(flow_status(&server, agent_id).await, "completed");
     server.cleanup().await;
 }
