@@ -73,11 +73,12 @@ pub(crate) struct AgentHop {
     pub traceparent: String,
 }
 
-/// Agent statuses a replacement workload passes through on its way back to `running`: a poll that
-/// meets one keeps waiting. Any other status the resolver refuses (`stopped`, `failed`, `crashed`
-/// from the crash guardian, `registered`, ...) is set by an operator or a reconciler, not by the
-/// restart, and does not clear on its own.
-const TRANSITIONAL_STATUSES: [&str; 3] = ["deploying", "starting", "pending"];
+/// The `agents.status` values that clear on their own, so a poll that meets one keeps waiting: an
+/// update or redeploy (`deploying`). An ordinary pod restart leaves the row `running` and surfaces
+/// as a runtime-level wait (`WorkloadDown`) instead. Every other status the resolver refuses
+/// (`stopped`, `failed`, `crashed` from the crash guardian, `registered`, ...) is set by an operator
+/// or a reconciler and does not clear on its own.
+const TRANSITIONAL_STATUSES: [&str; 1] = ["deploying"];
 
 /// Why a poll could not be sent to the agent.
 #[derive(Debug)]
