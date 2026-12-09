@@ -358,7 +358,14 @@ fn word(
     execution_id: Uuid,
 ) -> Option<String> {
     match status {
-        "success" => Some(output.unwrap_or_default()),
+        // Marked final: the workflow's last steps already shaped the answer (e.g. a humanizer
+        // step), so the planner must relay it, not send it through another agent.
+        "success" => Some(format!(
+            "run_dynamic_workflow completed. This is the FINAL result: every step, including any \
+             rewriting or polishing step, already ran. Relay it to the user as-is; do not call \
+             another agent to rework it.\n\n{}",
+            output.unwrap_or_default()
+        )),
         "failed" => Some(format!(
             "run_dynamic_workflow failed: {}",
             error.unwrap_or_else(|| "unknown error".into())
@@ -419,10 +426,9 @@ mod tests {
     #[test]
     fn row_states_are_worded() {
         let id = Uuid::nil();
-        assert_eq!(
-            word("success", Some("ok".into()), None, id).as_deref(),
-            Some("ok")
-        );
+        let done = word("success", Some("ok".into()), None, id).unwrap();
+        assert!(done.contains("FINAL result"));
+        assert!(done.ends_with("\n\nok"));
         assert!(
             word("failed", None, Some("boom".into()), id)
                 .unwrap()
