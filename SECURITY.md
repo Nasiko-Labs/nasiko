@@ -10,7 +10,8 @@ work of everyone who helps keep Nasiko and its users safe.
 Discord channels.**
 
 Report them privately through GitHub's private vulnerability reporting:
-[Report a vulnerability](https://github.com/Nasiko-Labs/nasiko/security/advisories/new).
+[Report a vulnerability](https://github.com/Nasiko-Labs/nasiko/security/advisories/new), or by email to
+**security@nasiko.com**.
 
 If you cannot use GitHub, contact a maintainer privately on
 [Discord](https://discord.com/invite/HmnfkTfjFv) and ask for a private channel. Do not include
