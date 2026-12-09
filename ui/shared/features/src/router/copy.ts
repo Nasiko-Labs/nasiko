@@ -153,6 +153,10 @@ export const copy = {
   colModels: 'Models',
   colPrice: 'In / out per 1M',
   noPrice: 'no price',
+  /** Marks a speech model (speech-to-text or text-to-speech) in a provider's model list. */
+  voice: 'voice',
+  /** What a speech model's price is per, by the API's `price_unit`. */
+  priceUnit: { audio_minute: 'audio min', '1m_characters': '1M chars' } as Record<string, string>,
   noModels: 'No models synced',
   notRoutable: (p: string) =>
     `The router can’t call ${p}: it isn’t built in or a registered custom provider.`,

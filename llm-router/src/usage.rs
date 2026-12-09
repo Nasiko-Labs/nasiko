@@ -106,11 +106,26 @@ pub struct CallFailure {
     pub class: &'static str,
     /// The provider's HTTP status, when it answered with one.
     pub http_status: Option<u16>,
+    /// The provider turned the request away for its size (a 413, or a prompt over the model's
+    /// context window): a fault of this request, not of the model.
+    pub request_too_large: bool,
 }
 
 impl CallFailure {
     pub const fn new(class: &'static str, http_status: Option<u16>) -> Self {
-        Self { class, http_status }
+        Self {
+            class,
+            http_status,
+            request_too_large: false,
+        }
+    }
+
+    /// A `status` failure, judged by the provider's error text as well as its status.
+    pub fn from_status(status: u16, message: &str) -> Self {
+        Self {
+            request_too_large: status == 413 || names_context_overflow(message),
+            ..Self::new("status", Some(status))
+        }
     }
 
     /// The provider answered with a 4xx other than 408 (timeout) or 429 (rate limit): it turned
@@ -121,6 +136,21 @@ impl CallFailure {
                 .http_status
                 .is_some_and(|code| (400..500).contains(&code) && code != 408 && code != 429)
     }
+}
+
+/// Whether a provider's error text says the prompt exceeded the model's context window, in the
+/// wording OpenAI, Anthropic and the OpenAI-compatible hosts use.
+fn names_context_overflow(message: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "context length",
+        "prompt is too long",
+        "too many tokens",
+    ];
+    let message = message.to_ascii_lowercase();
+    PHRASES.iter().any(|phrase| message.contains(phrase))
 }
 
 /// The context every call of one request shares, so each failed attempt of a fallback chain can

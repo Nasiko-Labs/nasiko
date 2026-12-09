@@ -24,7 +24,7 @@ use tabled::settings::{Alignment, Style};
 use tabled::{Table, Tabled};
 
 pub use build::BuildArgs;
-pub use harvest::{HarvestArgs, Redo};
+pub use harvest::{CommitHarvestArgs, HarvestArgs, Redo};
 use store::{EvalConfig, Store, eval_root};
 
 fn open_store() -> Store {
@@ -56,10 +56,27 @@ pub fn harvest(args: &HarvestArgs) -> Result<()> {
     let summary = harvest::harvest(&store, args)?;
     println!(
         "{}: {} session logs found, {} already harvested",
-        summary.repo, summary.logs_found, summary.skipped_seen
+        summary.repo, summary.found, summary.skipped_seen
     );
+    print_harvest(&summary);
+    Ok(())
+}
+
+/// `nasiko eval local harvest-commits`: tasks from a repo's commit history, with no sessions.
+pub fn harvest_commits(args: &CommitHarvestArgs) -> Result<()> {
+    let store = open_store();
+    let summary = harvest::harvest_commits(&store, args)?;
+    println!(
+        "{}: {} commits looked at, {} already harvested (tasks from commit history, not sessions)",
+        summary.repo, summary.found, summary.skipped_seen
+    );
+    print_harvest(&summary);
+    Ok(())
+}
+
+fn print_harvest(summary: &harvest::HarvestSummary) {
     for (outcome, count) in &summary.outcomes {
-        println!("  {:<18} {count}", format!("{outcome:?}"));
+        println!("  {:<22} {count}", outcome.label());
     }
     if summary.new_tasks.is_empty() {
         println!("No new tasks.");
@@ -70,7 +87,6 @@ pub fn harvest(args: &HarvestArgs) -> Result<()> {
         ));
         println!("Run `nasiko eval tasks` to see them.");
     }
-    Ok(())
 }
 
 #[derive(Tabled)]

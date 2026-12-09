@@ -217,7 +217,7 @@ impl Descriptor {
             doc.pointer(at)
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
-                .with_context(|| format!("{file} is missing '{}'", at[1..].replace('/', ".")))
+                .with_context(|| format!("{file} is missing '{}'", &at[1..].replace('/', ".")))
         };
         let display_name = field(name_at)?;
         let version = field(version_at)?;

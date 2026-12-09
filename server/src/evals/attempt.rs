@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use nasiko_evals::grade::{self, FailureClass, Grade, GradeInput, Resolution};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::report::{self, AttemptRecord};
-use nasiko_evals::{PriceQuality, RouterUsage, TestPathRules, TokenUsage, agent, diff, harvest};
+use nasiko_evals::{PriceQuality, RouterUsage, TokenUsage, agent, diff, harvest, lang};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner, BatchStop};
 use serde_json::json;
 use uuid::Uuid;
@@ -183,6 +183,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         outcome.exit_code,
         outcome.output_text(agent::EXIT_CODE_FILE).as_deref(),
         record.as_ref().is_some_and(|r| r.hit_step_limit),
+        record.as_ref().is_some_and(|r| r.provider_failed),
     );
     let raw = outcome.output_text(agent::PATCH_FILE).unwrap_or_default();
     let model_patch = graded_patch(state, job.user_id, task, &spec, &raw).await?;
@@ -200,9 +201,20 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         save_artifact(state, &attempt, agent::EXPORT_FILE, export, &mut artifacts).await;
     }
 
-    // Nothing to grade: an empty patch cannot resolve anything, so skip the test build.
+    let tampered = nasiko_evals::tamper::findings(
+        &diff::parse_unified(&model_patch).unwrap_or_default(),
+        &diff::parse_unified(&task.patch).unwrap_or_default(),
+    );
+    if !tampered.is_empty() {
+        let text = tampered.join("\n");
+        save_artifact(state, &attempt, "tampered.txt", &text, &mut artifacts).await;
+    }
+    // Nothing to grade: an empty patch cannot resolve anything, and a tampered one is failed
+    // whatever its tests say, so skip the test build.
     let (script_exit, results) = if model_patch.trim().is_empty() {
         (Some(0), Default::default())
+    } else if !tampered.is_empty() {
+        (None, Default::default())
     } else {
         let graded = test_run(
             state.batch_runner.as_ref(),
@@ -225,6 +237,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         patch_is_empty: model_patch.trim().is_empty(),
         script_exit,
         results: &results,
+        tampered: !tampered.is_empty(),
     });
     let record = AttemptRecord {
         instance_id: task.instance_id.clone(),
@@ -241,8 +254,9 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     store::finish_attempt(&state.db, attempt.id, &record, &model_patch, &artifacts).await
 }
 
-/// The model's raw diff as graded: test files dropped, and its edits to inline Rust test
-/// modules undone (`nasiko_evals::harvest::graded_files`).
+/// The model's raw diff as graded: its edits to test files and to test configuration dropped
+/// (`nasiko_evals::lang::graded_changes`), and its edits to inline Rust test modules undone
+/// (`nasiko_evals::harvest::graded_files`). The grader applies the hidden tests over it.
 async fn graded_patch(
     state: &AppState,
     user_id: Uuid,
@@ -250,9 +264,9 @@ async fn graded_patch(
     spec: &nasiko_evals::spec::EnvSpec,
     raw: &str,
 ) -> Result<String> {
-    let files = diff::without_tests(
+    let files = lang::graded_changes(
         diff::parse_unified(raw).context("the agent's diff is unreadable")?,
-        &TestPathRules::from_globs(&spec.test_paths),
+        spec,
     );
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {
@@ -475,6 +489,14 @@ mod tests {
         let r = router_usage(&u);
         assert_eq!(r.usage.cache_write, 1);
         assert_eq!(r.worst_price, PriceQuality::Family);
+        let model_only = AttemptUsage {
+            worst_price_source: "ModelOnly".into(),
+            ..u.clone()
+        };
+        assert_eq!(
+            router_usage(&model_only).worst_price,
+            PriceQuality::ModelOnly
+        );
         let unknown = AttemptUsage {
             worst_price_source: "Nonsense".into(),
             ..u

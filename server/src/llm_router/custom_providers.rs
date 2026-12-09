@@ -53,6 +53,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::auth::Claims;
+use crate::llm_router::chat_models;
 use crate::mcp::ApiResponse;
 use crate::state::AppState;
 
@@ -96,6 +97,16 @@ pub(crate) struct ProviderView {
     pub last_sync_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_sync_status: Option<String>,
     pub last_sync_error: Option<String>,
+    /// Latest pricing sync (Portkey price book → `model_pricing`), the counterpart of
+    /// `last_sync_*` for the model catalog. Status is `ok` or `failed`; a sync that found
+    /// no prices to change is still `ok`. All null until a sync has recorded an outcome.
+    pub last_pricing_sync_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_pricing_sync_status: Option<String>,
+    pub last_pricing_sync_error: Option<String>,
+    /// When a price book was last applied and how many models it priced. Unlike the
+    /// fields above they survive a later failure: they describe the last good sync.
+    pub last_pricing_success_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_pricing_success_models: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Who registered it: they and superusers may change it.
     pub created_by: Uuid,
@@ -103,7 +114,9 @@ pub(crate) struct ProviderView {
 
 const VIEW_COLS: &str = "id, label, display_name, base_url, kind, api_version, default_model, \
      catalog_sync_enabled, (encrypted_api_key <> '') AS api_key_set, \
-     last_sync_at, last_sync_status, last_sync_error, created_at, created_by";
+     last_sync_at, last_sync_status, last_sync_error, \
+     last_pricing_sync_at, last_pricing_sync_status, last_pricing_sync_error, \
+     last_pricing_success_at, last_pricing_success_models, created_at, created_by";
 
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct CreateRequest {
@@ -149,6 +162,28 @@ pub(crate) struct UpdateRequest {
     pub api_key: Option<String>,
     pub default_model: Option<String>,
     pub catalog_sync_enabled: Option<bool>,
+}
+
+/// Refuse an update that supplies a field but leaves it blank. Omitting a field keeps its
+/// stored value; a blank one would store an empty name, URL, key or default model, which
+/// `create` refuses and which leaves the provider unreachable. `base_url` is the normalized
+/// value, so a URL that normalizes to nothing counts as blank.
+fn validate_update(body: &UpdateRequest, base_url: Option<&str>) -> Result<(), String> {
+    let supplied = [
+        ("display_name", body.display_name.as_deref()),
+        ("base_url", base_url),
+        ("api_key", body.api_key.as_deref()),
+        ("default_model", body.default_model.as_deref()),
+    ];
+    match supplied
+        .into_iter()
+        .find(|(_, value)| value.is_some_and(|v| v.trim().is_empty()))
+    {
+        Some((field, _)) => Err(format!(
+            "{field} cannot be blank; omit it to keep the current value"
+        )),
+        None => Ok(()),
+    }
 }
 
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -390,16 +425,8 @@ async fn fetch_model_list(
                     .collect()
             })
             .unwrap_or_default(),
-        // OpenAI-compatible / Azure: {"data": [{"id": …}]}
-        _ => body
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        // OpenAI-compatible / Azure: {"data": [{"id": …}]} (or a bare array)
+        _ => nasiko_llm_router::routing::catalog::model_ids(&body),
     }
 }
 
@@ -727,8 +754,8 @@ pub(crate) async fn update(
 ) -> Response {
     // The dialect is immutable, but normalizing an updated base URL needs it, so read
     // the stored kind first.
-    let kind = match managed(&state, &claims, id).await {
-        Ok((_, kind)) => kind,
+    let (label, kind) = match managed(&state, &claims, id).await {
+        Ok(owned) => owned,
         Err(r) => return r,
     };
     // `api_version` is validated against the stored kind: supplying one for a plain
@@ -753,10 +780,20 @@ pub(crate) async fn update(
         .as_deref()
         .map(|k| SecretsCrypto::for_platform_settings().encrypt(k.trim()));
     let base_url = body.base_url.as_deref().map(|b| dialect.normalize_base(b));
+    if let Err(msg) = validate_update(&body, base_url.as_deref()) {
+        return err(StatusCode::BAD_REQUEST, msg);
+    }
     if let Some(url) = &base_url
         && let Err(r) = check_endpoint(&claims, url).await
     {
         return r;
+    }
+    // The default model answers every request that names none, so it must be a chat model.
+    if let Some(default_model) = body.default_model.as_deref() {
+        let refusals = chat_models::refusals(&state.db, &label, &[default_model]).await;
+        if !refusals.is_empty() {
+            return err(StatusCode::BAD_REQUEST, refusals.join("; "));
+        }
     }
     let result = sqlx::query(
         "UPDATE custom_providers SET \
@@ -883,6 +920,114 @@ mod tests {
             Ok(ProviderDialect::BedrockConverse)
         );
         assert!(validate_dialect("bedrock", None).is_err());
+    }
+
+    fn update_request() -> UpdateRequest {
+        UpdateRequest {
+            display_name: None,
+            base_url: None,
+            api_version: None,
+            api_key: None,
+            default_model: None,
+            catalog_sync_enabled: None,
+        }
+    }
+
+    #[test]
+    fn update_validation_refuses_blank_fields_but_not_omitted_ones() {
+        // Nothing supplied keeps every stored value.
+        assert_eq!(validate_update(&update_request(), None), Ok(()));
+        let filled = UpdateRequest {
+            display_name: Some("Together".into()),
+            api_key: Some("sk-new".into()),
+            default_model: Some("meta-llama/Llama-3-8b".into()),
+            ..update_request()
+        };
+        assert_eq!(
+            validate_update(&filled, Some("https://api.together.xyz/v1")),
+            Ok(())
+        );
+
+        let blank_name = UpdateRequest {
+            display_name: Some("   ".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_name, None)
+                .unwrap_err()
+                .starts_with("display_name cannot be blank")
+        );
+        let blank_key = UpdateRequest {
+            api_key: Some("".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_key, None)
+                .unwrap_err()
+                .starts_with("api_key cannot be blank")
+        );
+        let blank_default = UpdateRequest {
+            default_model: Some(" ".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_default, None)
+                .unwrap_err()
+                .starts_with("default_model cannot be blank")
+        );
+        // The URL is judged after normalization: one that normalizes to nothing is blank.
+        assert!(
+            validate_update(&update_request(), Some(""))
+                .unwrap_err()
+                .starts_with("base_url cannot be blank")
+        );
+    }
+
+    /// Serve `body` from `GET /v1/models` behind a bearer check and run the endpoint
+    /// test's model fetch against it, the way an admin's registered base URL ends in `/v1`.
+    async fn fetch_listed_models(body: serde_json::Value) -> Vec<String> {
+        let mut server = mockito::Server::new_async().await;
+        let listing = server
+            .mock("GET", "/v1/models")
+            .match_header("authorization", "Bearer test-key")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let models = fetch_model_list(
+            &reqwest::Client::new(),
+            &ProviderDialect::OpenAi,
+            &format!("{}/v1", server.url()),
+            "test-key",
+        )
+        .await;
+        listing.assert_async().await;
+        models
+    }
+
+    #[tokio::test]
+    async fn model_list_reads_a_bare_array_listing_in_order() {
+        // Together's shape: the model objects as the whole body, with no `data` wrapper.
+        let models = fetch_listed_models(json!([
+            {"id": "deepseek-ai/DeepSeek-V4.1-Flash", "object": "model", "type": "chat"},
+            {"id": "BAAI/bge-base-en-v1.5", "object": "model", "type": "embedding"}
+        ]))
+        .await;
+        assert_eq!(
+            models,
+            vec!["deepseek-ai/DeepSeek-V4.1-Flash", "BAAI/bge-base-en-v1.5"]
+        );
+    }
+
+    #[tokio::test]
+    async fn model_list_still_reads_the_data_envelope() {
+        let models = fetch_listed_models(json!({
+            "object": "list",
+            "data": [{"id": "gpt-5.4", "object": "model"}, {"id": "gpt-5.4-mini", "object": "model"}]
+        }))
+        .await;
+        assert_eq!(models, vec!["gpt-5.4", "gpt-5.4-mini"]);
     }
 
     #[test]

@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::auth::Claims;
 use crate::embedding_change::{self, EmbeddingTarget};
+use crate::llm_router::chat_models;
 use crate::mcp::ApiResponse;
 use crate::state::AppState;
 
@@ -250,12 +251,36 @@ async fn openai_model_refusal(
     Some(format!("model '{model}' can't be used: {reason}"))
 }
 
-/// Refusals for the models a config names, checked against the provider it will call.
-///
+/// Refusals for the models a config names, checked against the provider it will call: a model
+/// the provider's own catalog lists as not serving chat (any provider), then, for built-in
+/// OpenAI, one the provider answers 404.
+async fn unservable_models(
+    state: &AppState,
+    user_id: Uuid,
+    provider: &str,
+    stored_secret_name: Option<&str>,
+    secret_value: Option<&str>,
+    models: &[&str],
+) -> Vec<String> {
+    let mut refusals = chat_models::refusals(&state.db, provider, models).await;
+    refusals.extend(
+        openai_unservable_models(
+            state,
+            user_id,
+            provider,
+            stored_secret_name,
+            secret_value,
+            models,
+        )
+        .await,
+    );
+    refusals
+}
+
 /// Built-in OpenAI only, with the key the router would use for a config without a stored
 /// secret: a key sent with this save, else the platform key, else the user's saved key. A
 /// config that points at a stored secret is not checked, so this never decrypts one.
-async fn unservable_models(
+async fn openai_unservable_models(
     state: &AppState,
     user_id: Uuid,
     provider: &str,

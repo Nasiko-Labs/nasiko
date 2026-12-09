@@ -55,10 +55,14 @@ mod task_model_tests {
 pub const DEFAULT_DELEGATION_AUDIENCE: &str = "nasiko-cp";
 
 fn nonempty_env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    trimmed_nonempty(std::env::var(key).ok())
+}
+
+/// A value with surrounding whitespace removed, or `None` when nothing is left. A
+/// secret written with `echo` keeps a trailing newline, and an API key sent as a header
+/// with one fails every request before it leaves the process.
+fn trimmed_nonempty(raw: Option<String>) -> Option<String> {
+    raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// `scheme://host[:port]` of a URL, or `None` when it has no scheme.
@@ -1135,9 +1139,9 @@ impl Config {
             admin_username: env_or("ADMIN_USERNAME", "admin"),
             admin_password: required_env("ADMIN_PASSWORD")?,
 
-            composio_api_key: std::env::var("COMPOSIO_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            // Trimmed: a key pasted into a Secret often carries a trailing newline, which
+            // makes every Composio request fail to build (`x-api-key` is not a valid header).
+            composio_api_key: nonempty_env("COMPOSIO_API_KEY"),
             composio_base_url: env_or("COMPOSIO_BASE_URL", "https://backend.composio.dev"),
             composio_webhook_secret: std::env::var("COMPOSIO_WEBHOOK_SECRET")
                 .ok()
@@ -1605,6 +1609,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_secret_from_env_loses_its_trailing_newline() {
+        assert_eq!(
+            trimmed_nonempty(Some("ak_example\n".to_string())),
+            Some("ak_example".to_string())
+        );
+        assert_eq!(trimmed_nonempty(Some(" \r\n".to_string())), None);
+        assert_eq!(trimmed_nonempty(None), None);
+    }
 
     #[test]
     fn an_unset_startup_budget_is_the_default_silently() {

@@ -31,6 +31,7 @@ import { useAnnounce } from '../announce'
 import { referencingConfigs, useDeleteCustomProvider, useSyncCustomProvider } from '../api'
 import { copy } from '../copy'
 import { routerError } from '../errors'
+import { modelPriceLabel } from '../format'
 import { isRoutable } from '../routing'
 import type { CustomProvider, ModelMapping, ProviderCatalog } from '../types'
 import { SectionError } from './SectionError'
@@ -48,8 +49,6 @@ const ROW = 'text-sm hover:bg-transparent max-sm:grid max-sm:gap-1.5 max-sm:px-4
 const CELL =
   'p-0 align-top whitespace-normal max-sm:block sm:px-1.5 sm:py-2.5 sm:first:pl-4 sm:last:pr-4'
 const HEAD = 'h-auto px-1.5 py-2 text-xs text-muted-foreground first:pl-4 last:pr-4'
-
-const price = (v: number | null | undefined) => (v === null || v === undefined ? null : `$${v}`)
 
 export function ProvidersSection({
   catalog,
@@ -201,11 +200,7 @@ function ProviderRow({
             {group.models.map((m) => (
               <li key={m.model} className="font-mono">
                 {m.model}{' '}
-                <span className="font-sans text-muted-foreground">
-                  {m.pricing_available
-                    ? `${price(m.input_price_per_1m)} / ${price(m.output_price_per_1m)}`
-                    : copy.noPrice}
-                </span>
+                <span className="font-sans text-muted-foreground">{modelPriceLabel(m)}</span>
               </li>
             ))}
           </ul>

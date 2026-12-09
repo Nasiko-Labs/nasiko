@@ -35,6 +35,7 @@ pub mod error;
 pub mod identity;
 pub mod injector;
 pub mod list_changed;
+pub mod logos;
 pub mod net;
 pub mod oauth;
 pub mod permissions;

@@ -172,6 +172,56 @@ mod tests {
         );
     }
 
+    /// Real pytest runs of the fix (`after`, three times; run 2 fails `test_flaky`) against the
+    /// old code, where the new test module does not even import: a collection error.
+    #[test]
+    fn real_pytest_runs_count_collection_errors_as_failing_and_drop_flaky_tests() {
+        use crate::testlog::{self, LogParserKind, PYTEST_REPORT_BEGIN, PYTEST_REPORT_END};
+        let read = |summary: &str, junit: &str| RunOutcome {
+            built: true,
+            results: testlog::parse(
+                LogParserKind::Pytest,
+                &format!("{summary}{PYTEST_REPORT_BEGIN}\n{junit}\n{PYTEST_REPORT_END}\n"),
+            ),
+        };
+        let run1 = read(
+            include_str!("../testdata/pytest/run1.rA.txt"),
+            include_str!("../testdata/pytest/run1.junit.xml"),
+        );
+        let run2 = read(
+            include_str!("../testdata/pytest/run2.rA.txt"),
+            include_str!("../testdata/pytest/run2.junit.xml"),
+        );
+        let old_code = run(
+            true,
+            &[
+                ("test_top.py::test_top", Passed),
+                ("tests/test_core.py", Failed),
+            ],
+        );
+        let runs = GateRuns {
+            pristine: run(false, &[]),
+            before: vec![old_code; 3],
+            after: vec![run1.clone(), run2, run1],
+        };
+        let GateVerdict::Reproducible(lists) = judge(&runs) else {
+            panic!("reproducible: {:?}", judge(&runs))
+        };
+        let core = |name: &str| format!("tests/test_core.py::{name}");
+        assert_eq!(lists.flaky, [core("test_flaky")]);
+        assert_eq!(lists.pass_to_pass, ["test_top.py::test_top"]);
+        for fixed in ["test_pass", "test_param[a b]", "TestGroup::test_method"] {
+            assert!(lists.fail_to_pass.contains(&core(fixed)), "{fixed}");
+        }
+        for never_passes in ["test_fail", "test_error", "test_param[3]", "test_skipped"] {
+            let id = core(never_passes);
+            assert!(
+                !lists.fail_to_pass.contains(&id) && !lists.pass_to_pass.contains(&id),
+                "{never_passes} fails or is skipped (e.g. needs the network) after the fix too"
+            );
+        }
+    }
+
     #[test]
     fn flaky_tests_are_dropped_and_gold_must_build() {
         let runs = GateRuns {

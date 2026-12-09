@@ -18,9 +18,17 @@
 //! `model_pricing` under the provider's label, and every one of those names would be
 //! offered for tier routing despite resolving to nothing but a 404 at call time. Azure
 //! routes by *deployment* name, which no price book can know.
+//!
+//! **A custom provider lists every model it serves, priced or not.** That includes a gated
+//! one (Together, Novita, Mistral, Fireworks): a model whose price comes from Portkey's
+//! lagging book, a seed or a hand-entered row, and a model no price states at all (image,
+//! video, embedding, rerank), is shown with `pricing_available: false`. The price gate
+//! (`nasiko_llm_router::routing::price_gate`) still decides what tier routing picks and what a
+//! call may use, so a listed model is not necessarily one the gateway will serve.
 
 use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use chrono::{DateTime, Utc};
+use nasiko_llm_router::routing::registry::is_voice_model;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
@@ -56,6 +64,11 @@ struct PricingRow {
     /// listing returned it. False ⇒ the row exists only because something priced it.
     /// The `COALESCE`d `provider`/`model` above cannot tell the two apart.
     served: bool,
+    /// What the provider's own list states for a model not billed per token (speech-to-text
+    /// per audio minute, text-to-speech per 1M characters). From `provider_models`, so
+    /// null for a price-only row.
+    unit_price: Option<Decimal>,
+    price_unit: Option<String>,
 }
 
 /// One model within a provider group. Field names mirror the `model_pricing` columns;
@@ -74,6 +87,22 @@ pub(crate) struct ModelEntry {
     /// Whether a currently-effective price row backs this model. `false` ⇒ the model is
     /// served but its cost is not tracked (shown as "cost not tracked" in the UI, not $0).
     pricing_available: bool,
+    /// Whether this is a dedicated voice (speech-to-text / text-to-speech) model, so the UI
+    /// can mark it. Derived from the model name on read; display only, never a routing gate.
+    is_voice: bool,
+    /// The price the provider's list states for a model not billed per token, in USD per
+    /// `price_unit`. Display only: it is not a token price, so `pricing_available` stays false
+    /// for a model that has only this, and cost is still not tracked for it.
+    unit_price: Option<f64>,
+    /// What `unit_price` is per: `audio_minute` (speech-to-text) or `1m_characters`
+    /// (text-to-speech).
+    price_unit: Option<String>,
+}
+
+/// A registered custom provider, as the catalog groups it.
+struct CustomProvider {
+    id: uuid::Uuid,
+    display_name: String,
 }
 
 /// A provider and its models, e.g. `{ "provider": "openai", "models": [...] }`.
@@ -125,6 +154,7 @@ pub(crate) async fn list_providers(
                COALESCE(pm.provider, mp.provider) AS provider,
                COALESCE(pm.model, mp.model)       AS model,
                pm.provider IS NOT NULL            AS served,
+               pm.unit_price, pm.price_unit,
                mp.input_price_per_1m, mp.output_price_per_1m,
                mp.cache_creation_price_per_1m, mp.cache_read_price_per_1m,
                mp.currency, mp.notes, mp.effective_from, mp.effective_until
@@ -157,7 +187,8 @@ pub(crate) async fn list_providers(
     // a `HIDDEN_PROVIDERS` entry (e.g. an admin registers "deepseek"); another member's
     // private one always is, models and all (`custom_providers::usable_by`).
     let custom = match sqlx::query_as::<_, (uuid::Uuid, String, String, bool)>(&format!(
-        "SELECT id, label, display_name, {} FROM custom_providers WHERE deleted_at IS NULL",
+        "SELECT id, label, display_name, {} FROM custom_providers \
+         WHERE deleted_at IS NULL",
         super::custom_providers::usable_by(1)
     ))
     .bind(caller)
@@ -176,10 +207,10 @@ pub(crate) async fn list_providers(
         .map(|c| c.1.clone())
         .collect();
     rows.retain(|r| !others.contains(&r.provider));
-    let custom_meta: std::collections::HashMap<String, (uuid::Uuid, String)> = custom
+    let custom_meta: std::collections::HashMap<String, CustomProvider> = custom
         .into_iter()
         .filter(|c| c.3)
-        .map(|(id, label, name, _)| (label, (id, name)))
+        .map(|(id, label, display_name, _)| (label, CustomProvider { id, display_name }))
         .collect();
     let custom_labels: std::collections::HashSet<String> = custom_meta.keys().cloned().collect();
 
@@ -188,6 +219,75 @@ pub(crate) async fn list_providers(
         "Providers retrieved successfully",
     )
     .into_response()
+}
+
+fn is_priced(row: &PricingRow) -> bool {
+    row.input_price_per_1m.is_some() || row.output_price_per_1m.is_some()
+}
+
+/// The price columns of one row, to copy onto a served model that names the same model
+/// differently.
+struct Price {
+    input: Option<Decimal>,
+    output: Option<Decimal>,
+    cache_creation: Option<Decimal>,
+    cache_read: Option<Decimal>,
+    currency: Option<String>,
+    notes: Option<String>,
+    effective_from: Option<DateTime<Utc>>,
+    effective_until: Option<DateTime<Utc>>,
+}
+
+/// A custom provider can serve a model under its own resource name (Fireworks lists
+/// `accounts/fireworks/models/gpt-oss-120b`) while the price book keys the plain
+/// `gpt-oss-120b`, so the exact-name join above pairs neither and the catalog says "no
+/// price" for a model that is priced. Give each such served model the price of the same
+/// provider's row that the pricing engine resolves it to (`resolve_model`'s canonical
+/// name), so the catalog shows what a call is billed at.
+///
+/// Only an existing price is copied, only within one provider, and only onto a model the
+/// provider serves: a price-only row is still never listed (see the module doc).
+fn price_served_models_by_canonical_name(
+    rows: &mut [PricingRow],
+    custom_labels: &std::collections::HashSet<String>,
+) {
+    let key = |row: &PricingRow| {
+        let provider = normalize_provider(&row.provider).to_owned();
+        let canonical = nasiko_pricing::resolve_model(Some(&provider), &row.model).canonical;
+        (provider, canonical)
+    };
+    let mut priced: std::collections::HashMap<(String, String), Price> =
+        std::collections::HashMap::new();
+    for row in rows.iter().filter(|r| is_priced(r)) {
+        let (provider, canonical) = key(row);
+        if custom_labels.contains(&provider) {
+            priced
+                .entry((provider, canonical))
+                .or_insert_with(|| Price {
+                    input: row.input_price_per_1m,
+                    output: row.output_price_per_1m,
+                    cache_creation: row.cache_creation_price_per_1m,
+                    cache_read: row.cache_read_price_per_1m,
+                    currency: row.currency.clone(),
+                    notes: row.notes.clone(),
+                    effective_from: row.effective_from,
+                    effective_until: row.effective_until,
+                });
+        }
+    }
+    for row in rows.iter_mut().filter(|r| r.served && !is_priced(r)) {
+        let Some(price) = priced.get(&key(row)) else {
+            continue;
+        };
+        row.input_price_per_1m = price.input;
+        row.output_price_per_1m = price.output;
+        row.cache_creation_price_per_1m = price.cache_creation;
+        row.cache_read_price_per_1m = price.cache_read;
+        row.currency = price.currency.clone();
+        row.notes = price.notes.clone();
+        row.effective_from = price.effective_from;
+        row.effective_until = price.effective_until;
+    }
 }
 
 /// Collapse provider-ordered rows into per-provider groups. Relies on the query's
@@ -205,10 +305,11 @@ fn normalize_provider(name: &str) -> &str {
 const HIDDEN_PROVIDERS: &[&str] = &["groq", "deepseek", "amazon-bedrock"];
 
 fn group_by_provider(
-    rows: Vec<PricingRow>,
+    mut rows: Vec<PricingRow>,
     custom_labels: &std::collections::HashSet<String>,
-    custom_meta: &std::collections::HashMap<String, (uuid::Uuid, String)>,
+    custom_meta: &std::collections::HashMap<String, CustomProvider>,
 ) -> Vec<ProviderCatalog> {
+    price_served_models_by_canonical_name(&mut rows, custom_labels);
     // A built-in whose own listing has synced (any served row) is authoritative too:
     // price-only names (`gemini-4-argon-lte-128k`, retired 1.5 seeds) are dropped. A
     // built-in with no listing yet keeps the union so the dropdown is never empty.
@@ -233,6 +334,9 @@ fn group_by_provider(
         let input = row.input_price_per_1m.and_then(|d| d.to_f64());
         let output = row.output_price_per_1m.and_then(|d| d.to_f64());
         let entry = ModelEntry {
+            is_voice: is_voice_model(&row.model),
+            unit_price: row.unit_price.and_then(|d| d.to_f64()),
+            price_unit: row.price_unit,
             model: row.model,
             // A price row provides both input and output; treat either present as priced.
             pricing_available: input.is_some() || output.is_some(),
@@ -255,7 +359,7 @@ fn group_by_provider(
         } else {
             let (provider_id, display_name) = custom_meta
                 .get(&provider)
-                .map(|(id, name)| (Some(*id), Some(name.clone())))
+                .map(|custom| (Some(custom.id), Some(custom.display_name.clone())))
                 .unwrap_or((None, None));
             out.push(ProviderCatalog {
                 provider,
@@ -287,6 +391,8 @@ mod tests {
             notes: None,
             effective_from: None,
             effective_until: None,
+            unit_price: None,
+            price_unit: None,
         }
     }
 
@@ -299,19 +405,34 @@ mod tests {
         }
     }
 
-    fn custom(labels: &[&str]) -> (HashSet<String>, HashMap<String, (uuid::Uuid, String)>) {
+    fn custom(labels: &[&str]) -> (HashSet<String>, HashMap<String, CustomProvider>) {
         let set: HashSet<String> = labels.iter().map(|s| (*s).to_string()).collect();
         let meta = labels
             .iter()
             .map(|l| {
                 (
                     (*l).to_string(),
-                    (uuid::Uuid::nil(), format!("{l} display")),
+                    CustomProvider {
+                        id: uuid::Uuid::nil(),
+                        display_name: format!("{l} display"),
+                    },
                 )
             })
             .collect();
         (set, meta)
     }
+
+    /// `row`, its price stamped as `notes` says the sync (or an operator) wrote it.
+    fn noted(notes: &str, row: PricingRow) -> PricingRow {
+        PricingRow {
+            notes: Some(notes.into()),
+            ..row
+        }
+    }
+
+    const LISTING: &str = "provider listing sync: fetched_at=2026-11-05T00:00:00Z";
+    const CORRECTION: &str = "reviewed price correction: https://x, read 2026-11-05";
+    const PORTKEY: &str = "portkey pricing sync: https://x/pricing/y.json; fetched_at=t";
 
     fn models_of(groups: &[ProviderCatalog], provider: &str) -> Vec<String> {
         groups
@@ -422,5 +543,154 @@ mod tests {
         let (labels, meta) = custom(&[]);
         let groups = group_by_provider(vec![priced("groq", "llama-3", false)], &labels, &meta);
         assert!(groups.is_empty());
+    }
+
+    fn entry_of<'a>(groups: &'a [ProviderCatalog], provider: &str, model: &str) -> &'a ModelEntry {
+        groups
+            .iter()
+            .find(|g| g.provider == provider)
+            .and_then(|g| g.models.iter().find(|m| m.model == model))
+            .unwrap_or_else(|| panic!("no {provider}/{model} in the catalog"))
+    }
+
+    /// Voice models are marked so the UI can tell them apart; chat models, including ones that
+    /// merely accept audio, are not.
+    #[test]
+    fn voice_models_are_marked_in_the_catalog() {
+        let (labels, meta) = custom(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "whisper-v3"),
+            unpriced("fire", "accounts/fireworks/models/gpt-oss-120b"),
+            unpriced("fire", "gpt-4o-audio-preview"),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert!(entry_of(&groups, "fire", "whisper-v3").is_voice);
+        assert!(!entry_of(&groups, "fire", "accounts/fireworks/models/gpt-oss-120b").is_voice);
+        assert!(!entry_of(&groups, "fire", "gpt-4o-audio-preview").is_voice);
+    }
+
+    /// Fireworks lists `accounts/fireworks/models/x` and its price book keys `x`: the
+    /// exact-name join pairs neither, but the engine bills the served name at `x`'s price,
+    /// so the catalog must show that price. The price-only row stays unlisted.
+    #[test]
+    fn served_resource_name_takes_the_price_of_its_plain_name() {
+        let (labels, meta) = custom(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "accounts/fireworks/models/gpt-oss-120b"),
+            priced("fire", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(
+            models_of(&groups, "fire"),
+            vec!["accounts/fireworks/models/gpt-oss-120b"]
+        );
+        let entry = entry_of(&groups, "fire", "accounts/fireworks/models/gpt-oss-120b");
+        assert!(entry.pricing_available);
+        assert_eq!(entry.input_price_per_1m, Some(1.0));
+        assert_eq!(entry.output_price_per_1m, Some(2.0));
+    }
+
+    /// A model nothing prices stays unpriced: the step copies an existing price, it
+    /// never invents one for the served models that merely sit beside a priced row.
+    #[test]
+    fn a_served_model_with_no_matching_price_stays_unpriced() {
+        let (labels, meta) = custom(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "accounts/fireworks/models/qwen3-embedding-8b"),
+            priced("fire", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert!(
+            !entry_of(
+                &groups,
+                "fire",
+                "accounts/fireworks/models/qwen3-embedding-8b"
+            )
+            .pricing_available
+        );
+    }
+
+    /// A customer's own deployment shares a name with a public model but not its price.
+    #[test]
+    fn another_accounts_model_does_not_take_the_public_price() {
+        let (labels, meta) = custom(&["fire"]);
+        let rows = vec![
+            unpriced("fire", "accounts/acme/models/gpt-oss-120b"),
+            priced("fire", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert!(!entry_of(&groups, "fire", "accounts/acme/models/gpt-oss-120b").pricing_available);
+    }
+
+    /// Prices belong to a provider: another provider's row for the same name is never borrowed.
+    #[test]
+    fn a_price_is_never_borrowed_across_providers() {
+        let (labels, meta) = custom(&["fire", "other"]);
+        let rows = vec![
+            unpriced("fire", "accounts/fireworks/models/gpt-oss-120b"),
+            priced("other", "gpt-oss-120b", false),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert!(
+            !entry_of(&groups, "fire", "accounts/fireworks/models/gpt-oss-120b").pricing_available
+        );
+    }
+    // ── The price gate does not hide a model from the catalog ───────────────
+
+    /// A gated provider (Together, Novita, Mistral, Fireworks) lists every model it serves, whatever
+    /// priced it: the gate still decides tier routing and calls, not what a user can see.
+    #[test]
+    fn a_gated_provider_lists_every_model_it_serves() {
+        let (labels, meta) = custom(&["together"]);
+        let rows = vec![
+            noted(LISTING, priced("together", "from-the-list", true)),
+            noted(CORRECTION, priced("together", "corrected", true)),
+            noted(PORTKEY, priced("together", "from-portkey", true)),
+            noted("operator: negotiated", priced("together", "by-hand", true)),
+            unpriced("together", "black-forest-labs/FLUX.1-schnell"),
+            unpriced("together", "BAAI/bge-base-en-v1.5"),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        assert_eq!(
+            models_of(&groups, "together"),
+            vec![
+                "from-the-list",
+                "corrected",
+                "from-portkey",
+                "by-hand",
+                "black-forest-labs/FLUX.1-schnell",
+                "BAAI/bge-base-en-v1.5",
+            ]
+        );
+        let flux = entry_of(&groups, "together", "black-forest-labs/FLUX.1-schnell");
+        assert!(
+            !flux.pricing_available,
+            "listed, but its cost is not tracked"
+        );
+        assert!(!flux.is_voice);
+    }
+
+    /// A speech model's per-unit price the provider's list stated reaches the catalog row, as a
+    /// unit price and not a token price: the model stays "cost not tracked".
+    #[test]
+    fn a_voice_models_unit_price_is_shown_but_is_not_a_token_price() {
+        let (labels, meta) = custom(&["together"]);
+        let rows = vec![
+            noted(LISTING, priced("together", "from-the-list", true)),
+            PricingRow {
+                unit_price: Some(Decimal::new(15, 4)),
+                price_unit: Some("audio_minute".into()),
+                ..unpriced("together", "openai/whisper-large-v3")
+            },
+            unpriced("together", "deepgram/aura-2"),
+        ];
+        let groups = group_by_provider(rows, &labels, &meta);
+        let whisper = entry_of(&groups, "together", "openai/whisper-large-v3");
+        assert_eq!(whisper.unit_price, Some(0.0015));
+        assert_eq!(whisper.price_unit.as_deref(), Some("audio_minute"));
+        assert!(!whisper.pricing_available, "not a token price");
+        let aura = entry_of(&groups, "together", "deepgram/aura-2");
+        assert_eq!(aura.unit_price, None);
+        assert_eq!(aura.price_unit, None);
     }
 }

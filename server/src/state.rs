@@ -883,6 +883,7 @@ impl AppState {
         // or delay, the agent and toolkit seeding above.
         let state = self.clone();
         tokio::spawn(async move {
+            crate::seed::refresh_toolkit_logos(&state.db).await;
             crate::seed_connectors::seed_connectors_if_configured(&state).await;
         });
 

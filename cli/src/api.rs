@@ -740,6 +740,9 @@ pub struct OciClient {
     agent: Agent,
     base_url: String,
     auth_header: Option<String>,
+    /// Whether a 401 should point at `nasiko registry login`. True for the
+    /// artifact registry; the control plane's registry signs in differently.
+    registry_login_hint: bool,
 }
 
 impl OciClient {
@@ -753,36 +756,46 @@ impl OciClient {
             ),
             base_url: entry.url.clone(),
             auth_header: entry.token.map(|t| format!("Bearer {t}")),
+            registry_login_hint: false,
         })
     }
 
+    /// The artifact registry, carrying whatever credential `nasiko registry
+    /// login` (or the `NASIKO_REGISTRY_USER`/`PASS` pair) provides — without
+    /// one, only public artifacts can be pulled.
     pub fn for_artifact_registry() -> Result<Option<Self>> {
-        match config::artifact_registry_url() {
-            Some(url) => {
-                use base64::Engine;
-                let auth = match (
-                    std::env::var("NASIKO_REGISTRY_USER"),
-                    std::env::var("NASIKO_REGISTRY_PASS"),
-                ) {
-                    (Ok(user), Ok(pass)) => {
-                        let encoded = base64::engine::general_purpose::STANDARD
-                            .encode(format!("{user}:{pass}"));
-                        Some(format!("Basic {encoded}"))
-                    }
-                    _ => None,
-                };
-                Ok(Some(Self {
-                    agent: Agent::new_with_config(
-                        ureq::config::Config::builder()
-                            .http_status_as_error(false)
-                            .build(),
-                    ),
-                    base_url: url.trim_end_matches('/').to_string(),
-                    auth_header: auth,
-                }))
-            }
-            None => Ok(None),
+        Ok(config::artifact_registry_url().map(|url| Self {
+            agent: Agent::new_with_config(
+                ureq::config::Config::builder()
+                    .http_status_as_error(false)
+                    .build(),
+            ),
+            base_url: url.trim_end_matches('/').to_string(),
+            auth_header: config::registry_auth_header(),
+            registry_login_hint: true,
+        }))
+    }
+
+    /// A pull failure, with the fix when there is one to offer.
+    ///
+    /// A 401 from the artifact registry means it wants a credential. With one
+    /// presented, the stored token was refused. Without one, the artifact is
+    /// private — or does not exist, since the registry answers a missing name
+    /// exactly as a private one so that private names cannot be guessed. The
+    /// remedy is the same command either way, so say it.
+    fn pull_error(&self, what: &str, status: u16) -> anyhow::Error {
+        if self.registry_login_hint && status == 401 {
+            let why = if self.auth_header.is_some() {
+                "the stored registry login was refused (the token was revoked or expired, or \
+                 the account's username changed since it was saved)"
+            } else {
+                "it does not exist, or it is private and no registry credential is stored"
+            };
+            return anyhow::anyhow!(
+                "{what}: HTTP 401 — {why}. Sign in with `nasiko registry login`."
+            );
         }
+        anyhow::anyhow!("{what}: HTTP {status}")
     }
 
     fn url(&self, path: &str) -> String {
@@ -887,6 +900,9 @@ impl OciClient {
     pub fn list_tags(&self, repo: &str) -> Result<String> {
         let url = self.url(&format!("/v2/{repo}/tags/list"));
         let mut resp = self.get(&url).call().context("tags list failed")?;
+        if resp.status().as_u16() == 401 {
+            return Err(self.pull_error("tags list", 401));
+        }
         check_status(&mut resp, &url).map_err(|e| anyhow::anyhow!("tags list: {e}"))?;
         Ok(resp.body_mut().read_to_string()?)
     }
@@ -894,6 +910,9 @@ impl OciClient {
     pub fn pull_manifest(&self, repo: &str, reference: &str) -> Result<String> {
         let url = self.url(&format!("/v2/{repo}/manifests/{reference}"));
         let mut resp = self.get(&url).call().context("manifest pull failed")?;
+        if resp.status().as_u16() == 401 {
+            return Err(self.pull_error("manifest pull", 401));
+        }
         check_status(&mut resp, &url).map_err(|e| anyhow::anyhow!("manifest pull: {e}"))?;
         Ok(resp.body_mut().read_to_string()?)
     }
@@ -901,6 +920,9 @@ impl OciClient {
     pub fn pull_blob(&self, repo: &str, digest: &str) -> Result<Vec<u8>> {
         let url = self.url(&format!("/v2/{repo}/blobs/{digest}"));
         let mut resp = self.get(&url).call().context("blob pull failed")?;
+        if resp.status().as_u16() == 401 {
+            return Err(self.pull_error("blob pull", 401));
+        }
         check_status(&mut resp, &url).map_err(|e| anyhow::anyhow!("blob pull: {e}"))?;
         Ok(resp.body_mut().read_to_vec()?)
     }
@@ -967,19 +989,63 @@ pub use nasiko_types::registry::{Artifact, SearchResponse};
 pub struct RegistryClient {
     agent: Agent,
     base_url: String,
+    /// Sent on every request. Without it the registry answers as it does for
+    /// anyone: public artifacts only, so a private one simply isn't listed.
+    auth_header: Option<String>,
+}
+
+/// Who the artifact registry says a credential belongs to (`GET /v1/auth/me`).
+#[derive(Debug, Deserialize)]
+pub struct RegistryAccount {
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_superuser: bool,
 }
 
 impl RegistryClient {
     pub fn new() -> Option<Self> {
         let url = config::artifact_registry_url()?;
-        Some(Self {
+        Some(Self::with_auth(&url, config::registry_auth_header()))
+    }
+
+    /// A client for `url` presenting `auth_header` — for checking a credential
+    /// before it is stored.
+    pub fn with_auth(url: &str, auth_header: Option<String>) -> Self {
+        Self {
             agent: Agent::new_with_config(
                 ureq::config::Config::builder()
                     .http_status_as_error(false)
                     .build(),
             ),
             base_url: url.trim_end_matches('/').to_string(),
-        })
+            auth_header,
+        }
+    }
+
+    fn get(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let mut r = self.agent.get(url);
+        if let Some(ref auth) = self.auth_header {
+            r = r.header("Authorization", auth);
+        }
+        r
+    }
+
+    /// The account this client's credential belongs to, or `None` when the
+    /// registry treats it as anonymous — no credential, or one it refused.
+    pub fn whoami(&self) -> Result<Option<RegistryAccount>> {
+        #[derive(Deserialize)]
+        struct Me {
+            data: Option<RegistryAccount>,
+        }
+        let url = format!("{}/v1/auth/me", self.base_url);
+        let mut resp = self.get(&url).call().context("cannot reach registry")?;
+        if resp.status().as_u16() >= 400 {
+            bail!("registry returned HTTP {}", resp.status().as_u16());
+        }
+        let me: Me = resp.body_mut().read_json()?;
+        Ok(me.data)
     }
 
     pub fn search(
@@ -1001,11 +1067,7 @@ impl RegistryClient {
     ) -> Result<Vec<Artifact>> {
         let path = search_query(query, artifact_type, framework, limit, min_score);
         let url = format!("{}{path}", self.base_url);
-        let mut resp = self
-            .agent
-            .get(&url)
-            .call()
-            .context("registry search failed")?;
+        let mut resp = self.get(&url).call().context("registry search failed")?;
         check_status(&mut resp, &url).map_err(|e| anyhow::anyhow!("registry search: {e}"))?;
         let sr: SearchResponse = read_json_body(&mut resp, &url)?;
         Ok(sr.data)

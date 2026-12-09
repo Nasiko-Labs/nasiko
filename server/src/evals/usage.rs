@@ -253,6 +253,7 @@ fn source_named(name: &str) -> PriceSource {
     match name {
         "Exact" => PriceSource::Exact,
         "Family" => PriceSource::Family,
+        "ModelOnly" => PriceSource::ModelOnly,
         "Static" => PriceSource::Static,
         "Ratio" => PriceSource::Ratio,
         _ => PriceSource::Default,
@@ -264,9 +265,10 @@ fn uncertainty(source: PriceSource) -> u8 {
     match source {
         PriceSource::Exact => 0,
         PriceSource::Family => 1,
-        PriceSource::Static => 2,
-        PriceSource::Ratio => 3,
-        PriceSource::Default => 4,
+        PriceSource::ModelOnly => 2,
+        PriceSource::Static => 3,
+        PriceSource::Ratio => 4,
+        PriceSource::Default => 5,
     }
 }
 

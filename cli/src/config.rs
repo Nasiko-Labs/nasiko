@@ -10,6 +10,15 @@ pub struct Config {
     pub clusters: std::collections::HashMap<String, ClusterEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_url: Option<String>,
+    /// The account a registry publishing token belongs to. The registry checks
+    /// it against the token, the way `docker login -u` is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_username: Option<String>,
+    /// A publishing token for the registry at `registry_url` — and only that
+    /// one. Changing `registry_url` clears it, since a token issued by one
+    /// registry must never be sent to another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,17 +361,169 @@ pub fn artifact_registry_url() -> Option<String> {
 }
 
 /// Set the registry URL in config.
+///
+/// Connecting to a *different* registry signs out of the old one: its token
+/// was issued by that registry and would be meaningless — and a leaked
+/// credential — anywhere else. Reconnecting to the same URL keeps the login,
+/// for the same reason `connect` keeps a cluster's.
 pub fn set_registry_url(url: &str) -> Result<()> {
     let mut config = load()?;
-    config.registry_url = Some(url.trim_end_matches('/').to_string());
+    let url = url.trim_end_matches('/').to_string();
+    if config.registry_url.as_deref() != Some(url.as_str()) {
+        config.registry_username = None;
+        config.registry_token = None;
+    }
+    config.registry_url = Some(url);
     save(&config)
 }
 
-/// Clear the registry URL from config.
+/// Clear the registry URL from config, and the login that belonged to it.
 pub fn clear_registry_url() -> Result<()> {
     let mut config = load()?;
     config.registry_url = None;
+    config.registry_username = None;
+    config.registry_token = None;
     save(&config)
+}
+
+/// Remember a publishing token for the registry at `url`, which becomes the
+/// connected registry: a stored login is only ever sent to the registry it is
+/// saved with (see [`registry_credentials`]), so saving it under any other URL
+/// would leave it unusable — or, worse, attached to a registry that never
+/// issued it.
+pub fn save_registry_login(url: &str, username: &str, token: &str) -> Result<()> {
+    let mut config = load()?;
+    bind_registry_login(&mut config, url, username, token);
+    save(&config)
+}
+
+fn bind_registry_login(config: &mut Config, url: &str, username: &str, token: &str) {
+    config.registry_url = Some(url.trim_end_matches('/').to_string());
+    config.registry_username = Some(username.to_string());
+    config.registry_token = Some(token.to_string());
+}
+
+/// Forget the stored registry token. The token itself stays valid until it is
+/// revoked in the registry — this only removes this machine's copy.
+pub fn clear_registry_login() -> Result<()> {
+    let mut config = load()?;
+    config.registry_username = None;
+    config.registry_token = None;
+    save(&config)
+}
+
+/// The credential to present to the artifact registry, as `(username, token)`.
+///
+/// `NASIKO_REGISTRY_USER` + `NASIKO_REGISTRY_PASS` win when both are set, so CI
+/// can supply a token without a config file. Otherwise the stored login — but
+/// only while the registry in use is the one it was issued by: pointing
+/// `NASIKO_REGISTRY_URL` somewhere else must not carry this machine's token
+/// there with it.
+pub fn registry_credentials() -> Option<(String, String)> {
+    if let (Ok(user), Ok(pass)) = (
+        std::env::var("NASIKO_REGISTRY_USER"),
+        std::env::var("NASIKO_REGISTRY_PASS"),
+    ) && !pass.is_empty()
+    {
+        return Some((user, pass));
+    }
+    let config = load().ok()?;
+    let issued_by = config.registry_url.as_deref()?;
+    let in_use = artifact_registry_url()?;
+    stored_login_applies(issued_by, &in_use)
+        .then(|| Some((config.registry_username?, config.registry_token?)))
+        .flatten()
+}
+
+/// Whether a login stored for `issued_by` may be sent to `in_use`.
+fn stored_login_applies(issued_by: &str, in_use: &str) -> bool {
+    issued_by.trim_end_matches('/') == in_use.trim_end_matches('/')
+}
+
+/// `Authorization` header for the artifact registry, when there is a credential.
+///
+/// Basic with the token as the password — exactly what `docker login` sends,
+/// so the CLI and Docker reach the same verification.
+pub fn registry_auth_header() -> Option<String> {
+    use base64::Engine as _;
+    let (user, token) = registry_credentials()?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"));
+    Some(format!("Basic {encoded}"))
+}
+
+/// `Authorization` header for the registry at `url`, but only when that is the
+/// registry in use. A project names the registry it came from, and this
+/// machine's credential must not follow that name anywhere else — any other
+/// registry is asked anonymously.
+pub fn registry_auth_header_for(url: &str) -> Option<String> {
+    let in_use = artifact_registry_url()?;
+    stored_login_applies(&in_use, url)
+        .then(registry_auth_header)
+        .flatten()
+}
+
+/// The registry credential, but only for `host` — the one the credential was
+/// issued by. For handing a credential to something that will contact a host
+/// named by the user (the control plane, during `nasiko import`): a reference
+/// to any other registry gets nothing.
+pub fn registry_credentials_for_host(host: &str) -> Option<(String, String)> {
+    let url = artifact_registry_url()?;
+    (host_of(&url) == host).then(registry_credentials).flatten()
+}
+
+/// `https://registry.example.com:8443/` → `registry.example.com:8443`.
+pub fn host_of(url: &str) -> &str {
+    url.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+}
+
+#[cfg(test)]
+mod registry_login_tests {
+    use super::{Config, bind_registry_login, host_of, stored_login_applies};
+
+    #[test]
+    fn a_login_is_saved_with_the_registry_it_was_issued_by() {
+        let mut config = Config {
+            registry_url: Some("https://registry-a.example".into()),
+            ..Default::default()
+        };
+        bind_registry_login(&mut config, "https://registry-b.example/", "maya", "tok");
+        let saved = config.registry_url.as_deref().unwrap();
+        assert_eq!(saved, "https://registry-b.example");
+        assert!(stored_login_applies(saved, "https://registry-b.example"));
+        assert!(!stored_login_applies(saved, "https://registry-a.example"));
+        assert_eq!(config.registry_username.as_deref(), Some("maya"));
+        assert_eq!(config.registry_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn a_stored_login_is_sent_only_to_the_registry_that_issued_it() {
+        assert!(stored_login_applies(
+            "https://registry.nasiko.dev",
+            "https://registry.nasiko.dev/"
+        ));
+        assert!(
+            !stored_login_applies("https://registry.nasiko.dev", "https://evil.example"),
+            "NASIKO_REGISTRY_URL pointing elsewhere must not take the token with it"
+        );
+        assert!(!stored_login_applies(
+            "https://registry.nasiko.dev",
+            "http://registry.nasiko.dev"
+        ));
+    }
+
+    #[test]
+    fn a_host_is_the_authority_without_scheme_or_path() {
+        assert_eq!(
+            host_of("https://registry.nasiko.dev/"),
+            "registry.nasiko.dev"
+        );
+        assert_eq!(host_of("http://localhost:3000"), "localhost:3000");
+        assert_eq!(host_of("https://r.example:8443/x/y"), "r.example:8443");
+    }
 }
 
 #[cfg(test)]
