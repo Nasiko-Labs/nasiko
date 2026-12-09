@@ -15,6 +15,7 @@ import type { AgentsState } from './agents'
 import { readMultipart } from './deploy'
 import type { HUser } from './seed-harness'
 import { MCP_ACCESS, MCP_CONNECTIONS, MCP_CONNECTORS, mcpBuildId, mcpConnectorId } from './seed-mcp'
+import { logoFor } from './mcpLogos'
 
 type Stance = 'allow' | 'ask' | 'block'
 type AuthType = 'none' | 'bearer' | 'basic' | 'oauth2' | 'url_param'
@@ -338,7 +339,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
     oauth_send_resource: c.oauth_send_resource,
     description: c.description,
     display_name: c.display_name,
-    logo_url: null,
+    logo_url: logoFor(c.name),
     is_active: c.is_active,
     oauth_configured: c.auth_type === 'oauth2',
     source_kind: c.source_kind,
@@ -472,7 +473,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
                 name: c.name,
                 display_name: label(c),
                 description: c.description,
-                logo_url: null,
+                logo_url: logoFor(c.name),
                 auth_flow: 'oauth',
                 tool_count: c.tools.length,
                 is_connected: !!connection(c)?.active,
@@ -940,7 +941,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
             name: c.name,
             display_name: label(c),
             description: c.description,
-            logo_url: null,
+            logo_url: logoFor(c.name),
             enabled: st.access.get(key(agentId, c.id))?.enabled ?? false,
             connected: true,
           }))
@@ -969,7 +970,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
               provider_type: c.provider,
               name: c.name,
               display_name: label(c),
-              logo_url: null,
+              logo_url: logoFor(c.name),
               auth_type: c.auth_type,
               status,
             }
