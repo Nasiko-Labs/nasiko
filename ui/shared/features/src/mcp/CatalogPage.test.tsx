@@ -41,11 +41,11 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     await source(copy.allViews)
     await userEvent.click(await screen.findByRole('tab', { name: /Connected/ }))
     await waitFor(() => expect(screen.queryByText('Slack')).toBeNull())
-    expect(screen.getByText('Github')).toBeInTheDocument()
+    expect(screen.getByText('GitHub')).toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('tab', { name: /^All/ }))
     await userEvent.type(screen.getByRole('searchbox', { name: copy.searchLabel }), 'ledger')
-    await waitFor(() => expect(screen.queryByText('Github')).toBeNull())
+    await waitFor(() => expect(screen.queryByText('GitHub')).toBeNull())
     expect(screen.getByText('Finance ledger')).toBeInTheDocument()
   })
 

@@ -77,10 +77,6 @@ pub struct AppState {
     /// `NoSpendGate`, which never refuses; the EE composition root replaces it
     /// with its budget check.
     pub spend_gate: Arc<dyn crate::spend_gate::SpendGate>,
-    /// Asked before each model call a workflow makes on the platform's key. OSS wires
-    /// `NoWorkflowCallGate`, which never refuses; a distribution with limits replaces it before
-    /// the app is built, which is when the MAF worker takes it.
-    pub workflow_call_gate: Arc<dyn crate::workflow_call_gate::WorkflowCallGate>,
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
@@ -619,7 +615,6 @@ impl AppState {
             llm_backend: routing_backend,
             orchestrator_policy,
             spend_gate,
-            workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
             session_admission,

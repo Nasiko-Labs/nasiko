@@ -85,7 +85,6 @@ pub mod titling;
 pub mod transcribe;
 pub mod usage;
 pub mod users;
-pub mod workflow_call_gate;
 
 use axum::handler::Handler;
 use axum::http::{HeaderValue, Method};
@@ -248,9 +247,9 @@ where
             signals: state.signals.clone(),
             // Platform-key calls go through the in-process router, so any configured
             // provider (OpenAI, Vertex, Anthropic, ...) serves them and the router alone
-            // writes their usage. Each asks the workflow call gate first.
-            backend: Some(crate::workflow_call_gate::GatedLlmBackend::wrap(
-                std::sync::Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
+            // writes their usage.
+            backend: Some(std::sync::Arc::new(
+                crate::llm_router::platform_backend::RouterBackend::new(
                     nasiko_llm_router::platform::PlatformLlm::new(
                         nasiko_llm_router::LlmRouterCtx {
                             ledger: state.usage_tracker.ledger(),
@@ -258,8 +257,7 @@ where
                             ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
                         },
                     ),
-                )),
-                state.workflow_call_gate.clone(),
+                ),
             )),
             concurrency: state.config.maf_worker_concurrency,
             heartbeat: std::time::Duration::from_secs(state.config.maf_heartbeat_secs),
