@@ -86,11 +86,18 @@ export function CatalogPage({
   )
   // The empty card repeats both header actions, so the header drops them (legacy: never each button twice).
   const scopeEmpty =
-    !!servers.data && !scoped.length && search.view !== 'shared' && search.view !== 'toolkits'
+    !!servers.data &&
+    !scoped.length &&
+    search.view !== 'shared' &&
+    search.view !== 'external' &&
+    search.view !== 'toolkits'
   // No toolkit yet: how to get some, in every view that would list them. Seeded servers (SEED_CONNECTORS) keep "All"
   // from ever being empty, so this can't wait for the empty card. In "Toolkits" it is the empty card.
   const noToolkits =
-    toolkits.data?.toolkits.length === 0 && search.view !== 'yours' && search.view !== 'shared'
+    toolkits.data?.toolkits.length === 0 &&
+    search.view !== 'yours' &&
+    search.view !== 'shared' &&
+    search.view !== 'external'
 
   const actions = (
     <>
@@ -209,7 +216,6 @@ export function CatalogPage({
           }
         />
       ) : null}
-      {noToolkits ? <ToolkitSetup admin={admin} /> : null}
       {!scoped.length ? (
         noToolkits && search.view === 'toolkits' ? null : (
           <ScopeEmpty view={search.view} actions={scopeEmpty ? actions : null} />
@@ -251,6 +257,7 @@ export function CatalogPage({
           {copy.allConnectedDesc}
         </EmptyState>
       )}
+      {noToolkits ? <ToolkitSetup admin={admin} /> : null}
       {dialogs}
     </div>
   )
@@ -356,9 +363,15 @@ const ServiceCard = memo(function ServiceCard({
           </Badge>
         ) : null}
         <Badge variant="outline" className="font-normal">
-          {s.kind === 'toolkit' ? copy.toolkit : s.shared ? copy.sharedBy(s.owner) : copy.yours}
+          {s.kind === 'toolkit'
+            ? copy.toolkit
+            : s.builtin
+              ? copy.external
+              : s.shared
+                ? copy.sharedBy(s.owner)
+                : copy.yours}
         </Badge>
-        {s.kind === 'server' && s.shared ? (
+        {s.kind === 'server' && (s.shared || s.builtin) ? (
           <Badge variant={s.official ? 'success' : 'muted'} className="font-normal">
             {s.official ? copy.official : copy.community}
           </Badge>
