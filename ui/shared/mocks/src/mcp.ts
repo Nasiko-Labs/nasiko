@@ -59,7 +59,7 @@ interface MockUploadRecord {
 
 interface MockConnector {
   id: string
-  provider: 'composio' | 'mcp_server'
+  provider: 'composio' | 'mcp_server' | 'system'
   name: string
   display_name: string | null
   description: string | null
@@ -71,11 +71,17 @@ interface MockConnector {
   oauth_send_resource: boolean | null
   owner_id: string | null
   is_active: boolean
-  source_kind: 'external_url' | 'uploaded_build'
+  source_kind: 'external_url' | 'uploaded_build' | 'system'
   build: MockBuild | null
   created_at: string
   updated_at: string
   tools: MockTool[]
+  /** The server's count where the seed lists fewer tools than it has. */
+  toolCount?: number
+  /** One of the platform's built-in External servers. */
+  builtin?: boolean
+  /** Listed by the MCP pages only (`seed-mcp.ts`). */
+  catalogOnly?: boolean
   public: boolean
   userGrants: { id: string; by: string; at: string }[]
   /** EE org-unit grants (`mcp_sharing.rs`); the OSS server has none. */
@@ -143,8 +149,9 @@ export function buildMcpState(
       id: mcpConnectorId(c.n),
       provider: c.provider,
       name: c.name,
-      display_name: c.display_name,
-      description: c.description,
+      // The server sends null for a missing name or description (the system servers have neither).
+      display_name: c.display_name || null,
+      description: c.description || null,
       // A build in progress has no container yet (`settle` sets its URL and tools when it runs).
       url: c.build?.status === 'building' ? null : c.url,
       auth_type: c.auth_type,
@@ -159,6 +166,9 @@ export function buildMcpState(
       created_at: at(c.daysAgo),
       updated_at: at(Math.max(0, c.daysAgo - 1)),
       tools: c.build?.status === 'building' ? [] : c.tools,
+      toolCount: c.toolCount,
+      builtin: c.builtin,
+      catalogOnly: c.catalogOnly,
       public: c.public,
       userGrants:
         grantee && grantee !== owner ? [{ id: grantee, by: owner ?? adminId, at: at(3) }] : [],
@@ -246,7 +256,7 @@ const key = (a: string, b: string) => `${a}:${b}`
 
 function canAccess(c: MockConnector, user: string): boolean {
   return (
-    c.provider === 'composio' ||
+    c.provider !== 'mcp_server' ||
     c.owner_id === user ||
     c.public ||
     c.userGrants.some((g) => g.id === user)
@@ -353,9 +363,12 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
     ...dto(c),
     is_owner: c.owner_id === me().id,
     version: c.build?.version ?? null,
-    tool_count: c.tools.length,
+    tool_count: c.toolCount ?? c.tools.length,
     is_connected: !!connection(c)?.active,
     owner_username: userLabel(c.owner_id),
+    // A superuser owns it: the platform's own (`connectors.rs`).
+    official: !!ctx.users().find((u) => u.id === c.owner_id)?.is_superuser,
+    builtin: c.builtin ?? false,
   })
   const label = (c: MockConnector) =>
     c.display_name ?? c.name.charAt(0).toUpperCase() + c.name.slice(1)
@@ -401,7 +414,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
           return ok({ created_by_you: [], shared_with_you: [], total: 0 })
         const mine = me().id
         const visible = s().connectors.filter(
-          (c) => c.provider === 'mcp_server' && canAccess(c, mine),
+          (c) => c.provider !== 'composio' && canAccess(c, mine),
         )
         const created = visible.filter((c) => c.owner_id === mine).map(view)
         const shared = visible.filter((c) => c.owner_id !== mine).map(view)
@@ -475,7 +488,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
                 description: c.description,
                 logo_url: logoFor(c.name),
                 auth_flow: 'oauth',
-                tool_count: c.tools.length,
+                tool_count: c.toolCount ?? c.tools.length,
                 is_connected: !!connection(c)?.active,
               }))
         return ok({ toolkits: list, total: list.length })

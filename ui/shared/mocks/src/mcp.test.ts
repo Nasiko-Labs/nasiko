@@ -17,7 +17,7 @@ describe('MCP mock', () => {
   it('uses the shared seed’s ids, and its access rows sit on the live seed’s first agents', () => {
     const st = mcpMockState()
     for (const c of MCP_CONNECTORS)
-      expect(st.connectors.find((x) => x.name === c.name)?.id).toBe(mcpConnectorId(c.n))
+      expect(st.connectors.find((x) => x.id === mcpConnectorId(c.n))?.name).toBe(c.name)
     const live = seed.agents.filter((a) => !a.deleted)
     for (const a of MCP_ACCESS) {
       const c = MCP_CONNECTORS.find((x) => x.name === a.name)!

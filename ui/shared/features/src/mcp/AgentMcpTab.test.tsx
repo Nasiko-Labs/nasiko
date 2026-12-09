@@ -51,7 +51,7 @@ describe("Agent detail's MCP tab (plans/feat-mcp.md §5.2)", () => {
     expect(res.ok).toBe(true)
     renderApp(`/agents/${id}?tab=mcp`)
     expect(await screen.findByText(copy.agentMcpSubLocal, {}, T)).toBeInTheDocument()
-    await userEvent.click(await screen.findByRole('button', { name: copy.expand('GitHub') }, T))
+    await userEvent.click(await screen.findByRole('button', { name: copy.expand('Github') }, T))
     const groups = await screen.findAllByRole('radiogroup', {}, T)
     for (const g of groups) {
       expect(within(g).getByRole('radio', { name: STANCE.allow.label })).toBeInTheDocument()
@@ -74,11 +74,11 @@ describe("Agent detail's MCP tab (plans/feat-mcp.md §5.2)", () => {
   it('shows a platform-run server as always on, whatever its access row says', async () => {
     const agent = seededAgent()
     const docs = mcpMockState().connectors.find((c) => c.name === 'docs-search')!
-    // The seed has no `system` server (Workspace, EE's only one), so one stands in, switched off in its row.
+    // The seed's own `system` servers list no tools, so one with tool rules stands in, switched off in its row.
     Object.assign(docs, { provider: 'system' })
     mcpMockState().access.get(`${agent}:${docs.id}`)!.enabled = false
     renderApp(`/agents/${agent}?tab=mcp`)
-    expect(await screen.findByText(copy.alwaysOn, {}, T)).toBeInTheDocument()
+    expect((await screen.findAllByText(copy.alwaysOn, {}, T)).length).toBeGreaterThan(0)
     expect(screen.queryByRole('switch', { name: copy.enable('Docs search') })).toBeNull()
     expect(screen.queryByRole('switch', { name: copy.disable('Docs search') })).toBeNull()
     await userEvent.click(screen.getByRole('button', { name: copy.expand('Docs search') }))
