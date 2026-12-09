@@ -1029,7 +1029,10 @@ pub(crate) async fn import_registry_reference(
     detached(registry_import(
         state,
         claims,
-        RegistryImportRequest { reference },
+        RegistryImportRequest {
+            reference,
+            credential: None,
+        },
     ))
     .await
 }
