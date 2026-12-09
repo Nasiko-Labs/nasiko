@@ -44,7 +44,7 @@ use crate::error::{McpError, Result};
 /// True when the `MCP_ALLOW_PRIVATE_URLS` dev/test bypass is set. Read per-call
 /// (not cached) so both the registration-time check and the connect-time
 /// resolver observe the same value regardless of construction order.
-fn private_urls_allowed() -> bool {
+pub(crate) fn private_urls_allowed() -> bool {
     std::env::var("MCP_ALLOW_PRIVATE_URLS").is_ok_and(|v| v == "true" || v == "1")
 }
 

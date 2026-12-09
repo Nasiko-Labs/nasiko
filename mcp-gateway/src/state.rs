@@ -16,6 +16,7 @@ use nasiko_orchestrator::providers::LLMProvider;
 
 use crate::authorizer::{ConnectorAuthorizer, OssConnectorAuthorizer};
 use crate::config::{McpConfig, ToolSearchMode};
+use crate::egress::EgressPolicy;
 use crate::endpoint_refresh::{EndpointRefresher, NoopEndpointRefresher};
 use crate::entitlements::{OssToolEntitlements, ToolEntitlements};
 use crate::provider::{ComposioBackend, ComposioProvider, Providers};
@@ -33,6 +34,9 @@ pub struct McpState {
     /// URLs (OAuth discovery/exchange/refresh against dynamically-discovered
     /// endpoints). Distinct from `http_client`, which may reach internal hosts.
     pub guarded_http_client: reqwest::Client,
+    /// Which addresses an MCP server may be at: public ones, plus the private ranges opened by
+    /// `MCP_PRIVATE_NETWORKS`. `Default` is public-only.
+    pub egress: Arc<EgressPolicy>,
     pub config: McpConfig,
     /// Tool backends: the Composio Tool Router client (when configured) + the
     /// shared generic MCP transport.
@@ -116,11 +120,18 @@ impl McpState {
             ToolSearchMode::Keyword => Arc::new(crate::search::Bm25SearchIndex::new()),
             ToolSearchMode::None => Arc::new(crate::search::NoopSearchIndex),
         };
+        if crate::net::private_urls_allowed() {
+            tracing::warn!(
+                "MCP_ALLOW_PRIVATE_URLS is on: the MCP gateway reaches any private or internal \
+                 address, MCP_PRIVATE_NETWORKS or not. For development and tests only"
+            );
+        }
         Self {
             db,
             redis,
             http_client,
             guarded_http_client: crate::net::guarded_http_client(),
+            egress: Arc::new(EgressPolicy::for_platform(config)),
             config: mcp_config,
             providers,
             authorizer: Arc::new(OssConnectorAuthorizer),

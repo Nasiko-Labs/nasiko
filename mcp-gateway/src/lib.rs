@@ -30,6 +30,7 @@ pub mod connect;
 pub mod connectors;
 pub mod credentials;
 pub mod description_backfill;
+pub mod egress;
 pub mod endpoint_refresh;
 pub mod entitlements;
 pub mod error;
