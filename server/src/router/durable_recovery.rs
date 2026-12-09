@@ -7,15 +7,25 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use rand::Rng;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// How long to wait between `GetTask` polls.
+/// The pause after the first `GetTask` poll; it doubles after each poll that finds the task still
+/// running, up to [`RECOVERY_MAX_POLL_INTERVAL`].
 pub(crate) const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// The longest pause between polls.
+pub(crate) const RECOVERY_MAX_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Budget for a single `GetTask` request, so a hung replacement pod cannot stall recovery.
 pub(crate) const RECOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// The longest a recovery waits, however much of the turn's own budget is left: an agent that
+/// opted in but cannot resume costs the user (and the platform) at most this, not the whole turn.
+pub(crate) const RECOVERY_MAX_WAIT: Duration = Duration::from_secs(180);
+/// Each pause is spread by up to this fraction either way, so turns cut at the same moment (a node
+/// lost with many agent pods on it) do not poll in lockstep.
+const POLL_JITTER: f64 = 0.2;
 
 /// Task states in which the agent is still running, so polling continues.
 const IN_PROGRESS_STATES: [&str; 2] = ["submitted", "working"];
@@ -56,15 +66,36 @@ pub(crate) struct AgentHop {
 
 /// Polls `GetTask` until the task leaves `submitted`/`working`. Returns the task for any other
 /// state (terminal, `input-required`, `auth-required`), or `None` on a JSON-RPC error, a
-/// permanent HTTP error, or at the deadline. The wait never passes `deadline`: requests and
-/// sleeps are cut off at it.
+/// permanent HTTP error, or at the deadline. The deadline is the earlier of `turn_deadline` and
+/// [`RECOVERY_MAX_WAIT`] from now, and the wait never passes it: requests and sleeps are cut off
+/// at it. Polls back off from [`RECOVERY_POLL_INTERVAL`] to [`RECOVERY_MAX_POLL_INTERVAL`], jittered.
 pub(crate) async fn await_task(
     client: &reqwest::Client,
     hop: &AgentHop,
     agent_task_id: &str,
-    deadline: Instant,
+    turn_deadline: Instant,
 ) -> Option<Value> {
+    let deadline = recovery_deadline(turn_deadline, Instant::now());
     await_task_every(client, hop, agent_task_id, deadline, RECOVERY_POLL_INTERVAL).await
+}
+
+/// When a recovery started at `now` gives up: at the turn's own deadline or after
+/// [`RECOVERY_MAX_WAIT`], whichever is first.
+fn recovery_deadline(turn_deadline: Instant, now: Instant) -> Instant {
+    turn_deadline.min(now + RECOVERY_MAX_WAIT)
+}
+
+/// The pause after the `poll`-th poll (counted from 1): `base` doubled each time, capped at
+/// [`RECOVERY_MAX_POLL_INTERVAL`].
+fn backoff(poll: u32, base: Duration) -> Duration {
+    let doublings = poll.saturating_sub(1).min(16);
+    base.saturating_mul(1_u32 << doublings)
+        .min(RECOVERY_MAX_POLL_INTERVAL)
+}
+
+/// `pause` spread by up to [`POLL_JITTER`] either way.
+fn jittered(pause: Duration) -> Duration {
+    pause.mul_f64(rand::rng().random_range((1.0 - POLL_JITTER)..=(1.0 + POLL_JITTER)))
 }
 
 async fn await_task_every(
@@ -114,7 +145,8 @@ async fn await_task_every(
                 last_problem = problem;
             }
         }
-        tokio::time::sleep_until(deadline.min(Instant::now() + poll)).await;
+        tokio::time::sleep_until(deadline.min(Instant::now() + jittered(backoff(polls, poll))))
+            .await;
     }
     tracing::warn!(
         agent_task_id,
@@ -486,5 +518,45 @@ mod tests {
             crate::router::a2a_dispatch::extract_failure_message(&frame_data(&frames[0])),
             Some("boom".to_string())
         );
+    }
+
+    #[test]
+    fn polls_back_off_from_three_to_fifteen_seconds() {
+        let pause = |poll| backoff(poll, RECOVERY_POLL_INTERVAL).as_secs();
+        assert_eq!(
+            [
+                pause(1),
+                pause(2),
+                pause(3),
+                pause(4),
+                pause(10),
+                pause(u32::MAX)
+            ],
+            [3, 6, 12, 15, 15, 15]
+        );
+    }
+
+    #[test]
+    fn a_pause_is_spread_by_at_most_a_fifth_either_way() {
+        let pause = Duration::from_secs(10);
+        let spread: Vec<Duration> = (0..500).map(|_| jittered(pause)).collect();
+        assert!(
+            spread
+                .iter()
+                .all(|d| *d >= Duration::from_secs(8) && *d <= Duration::from_secs(12))
+        );
+        assert!(
+            spread.iter().any(|d| *d != pause),
+            "the pauses are actually spread"
+        );
+    }
+
+    #[test]
+    fn recovery_waits_at_most_its_own_cap_within_the_turn_budget() {
+        let now = Instant::now();
+        let long_turn = now + Duration::from_secs(600);
+        assert_eq!(recovery_deadline(long_turn, now), now + RECOVERY_MAX_WAIT);
+        let short_turn = now + Duration::from_secs(60);
+        assert_eq!(recovery_deadline(short_turn, now), short_turn);
     }
 }
