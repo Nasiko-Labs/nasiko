@@ -32,29 +32,69 @@ async fn start() -> (common::TestServer, String) {
     (server, admin)
 }
 
+/// The built-in Linear as boot leaves it: the admin's connector recorded as the built-in, switched on
+/// and shared with everyone when `shared`, else switched off.
 async fn seed_linear(server: &common::TestServer, admin: &str, shared: bool) -> Uuid {
-    let owner: Uuid = admin.parse().unwrap();
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO mcp_connectors (provider_type, owner_id, name, url, auth_type) \
-         VALUES ('mcp_server', $1, 'linear', $2, 'oauth2') RETURNING id",
-    )
-    .bind(owner)
-    .bind(LINEAR_URL)
-    .fetch_one(&server.db)
-    .await
-    .unwrap();
+    let id = insert_connector(server, admin, "linear", Some(LINEAR_URL)).await;
+    record_builtin(server, "linear", id, shared).await;
     if shared {
-        sqlx::query(
-            "INSERT INTO mcp_connector_grants (connector_id, grant_type, grantee_id, granted_by) \
-             VALUES ($1, 'public', '*', $2)",
-        )
-        .bind(id)
-        .bind(owner)
-        .execute(&server.db)
-        .await
-        .unwrap();
+        share_publicly(server, admin, id).await;
     }
     id
+}
+
+/// A connector the admin made themselves, never recorded as a built-in.
+async fn insert_connector(
+    server: &common::TestServer,
+    admin: &str,
+    name: &str,
+    url: Option<&str>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mcp_connectors (provider_type, owner_id, name, url, auth_type) \
+         VALUES ('mcp_server', $1, $2, $3, 'oauth2') RETURNING id",
+    )
+    .bind(admin.parse::<Uuid>().unwrap())
+    .bind(name)
+    .bind(url)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+async fn record_builtin(server: &common::TestServer, slug: &str, id: Uuid, enabled: bool) {
+    sqlx::query(
+        "INSERT INTO mcp_builtin_connectors (slug, connector_id, enabled) VALUES ($1, $2, $3)",
+    )
+    .bind(slug)
+    .bind(id)
+    .bind(enabled)
+    .execute(&server.db)
+    .await
+    .unwrap();
+}
+
+async fn share_publicly(server: &common::TestServer, admin: &str, id: Uuid) {
+    sqlx::query(
+        "INSERT INTO mcp_connector_grants (connector_id, grant_type, grantee_id, granted_by) \
+         VALUES ($1, 'public', '*', $2)",
+    )
+    .bind(id)
+    .bind(admin.parse::<Uuid>().unwrap())
+    .execute(&server.db)
+    .await
+    .unwrap();
+}
+
+async fn is_public(server: &common::TestServer, id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mcp_connector_grants \
+         WHERE connector_id = $1 AND grant_type = 'public')",
+    )
+    .bind(id)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
 }
 
 async fn list(server: &common::TestServer, admin: &str) -> Vec<Value> {
@@ -536,15 +576,8 @@ async fn seed_every_built_in(server: &common::TestServer, admin: &str) {
         .fetch_one(&server.db)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO mcp_connector_grants (connector_id, grant_type, grantee_id, granted_by) \
-             VALUES ($1, 'public', '*', $2)",
-        )
-        .bind(id)
-        .bind(owner)
-        .execute(&server.db)
-        .await
-        .unwrap();
+        record_builtin(server, b.slug, id, true).await;
+        share_publicly(server, admin, id).await;
     }
 }
 
@@ -739,6 +772,134 @@ async fn switching_a_built_in_off_hides_it_from_a_user_who_holds_another_grant()
             .await
             .unwrap()
     );
+
+    server.cleanup().await;
+}
+
+async fn builtin_row(server: &common::TestServer, slug: &str) -> Option<(Uuid, bool)> {
+    sqlx::query_as("SELECT connector_id, enabled FROM mcp_builtin_connectors WHERE slug = $1")
+        .bind(slug)
+        .fetch_optional(&server.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn an_admins_own_connector_of_a_built_ins_name_is_never_taken_over() {
+    use nasiko_mcp_gateway::repo;
+
+    let (server, admin) = start().await;
+    let owner: Uuid = admin.parse().unwrap();
+    // The admin's private Linear, made before the catalog existed, shared with one colleague.
+    let own = insert_connector(&server, &admin, "linear", Some(LINEAR_URL)).await;
+    let alice = new_member(&server, "alice").await;
+    let alice_id: Uuid = alice.parse().unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_connector_grants (connector_id, grant_type, grantee_id, granted_by) \
+         VALUES ($1, 'user', $2, $3)",
+    )
+    .bind(own)
+    .bind(alice_id.to_string())
+    .bind(owner)
+    .execute(&server.db)
+    .await
+    .unwrap();
+
+    let listed = entry(&list(&server, &admin).await, "linear").clone();
+    assert_eq!(listed["registered"], false, "it is not the built-in");
+    assert!(
+        listed_names(&server, &admin)
+            .await
+            .contains(&"linear".to_string())
+    );
+    assert!(
+        repo::can_access_connector(&server.db, owner, own)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo::can_access_connector(&server.db, alice_id, own)
+            .await
+            .unwrap()
+    );
+
+    let (status, refused) = put(&server, &admin, "linear", true).await;
+    assert_eq!(status, 409);
+    assert_eq!(refused["code"], "name_taken");
+    assert!(!is_public(&server, own).await, "never shared with everyone");
+    assert!(builtin_row(&server, "linear").await.is_none());
+
+    let (status, _) = put(&server, &admin, "linear", false).await;
+    assert_eq!(status, 200);
+    assert!(
+        repo::can_access_connector(&server.db, alice_id, own)
+            .await
+            .unwrap(),
+        "switching the built-in off leaves the admin's own connector alone"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_superusers_upload_named_for_a_built_in_stays_listed_while_it_has_no_url() {
+    let (server, admin) = start().await;
+    // An uploaded server has no URL until its build deploys it, and keeps none if the build fails.
+    insert_connector(&server, &admin, "github", None).await;
+    assert!(
+        listed_names(&server, &admin)
+            .await
+            .contains(&"github".to_string())
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_shared_connector_at_a_built_ins_name_and_url_is_adopted() {
+    let (server, admin) = start().await;
+    // A `SEED_CONNECTORS` entry, or a built-in seeded before built-ins were recorded.
+    let seeded = insert_connector(&server, &admin, "linear", Some(LINEAR_URL)).await;
+    share_publicly(&server, &admin, seeded).await;
+
+    let (status, on) = put(&server, &admin, "linear", true).await;
+    assert_eq!(status, 200);
+    assert_eq!(on["enabled"], true);
+    assert_eq!(builtin_row(&server, "linear").await, Some((seeded, true)));
+
+    let (status, off) = put(&server, &admin, "linear", false).await;
+    assert_eq!(status, 200);
+    assert_eq!(off["enabled"], false);
+    assert!(!is_public(&server, seeded).await);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_switched_on_built_in_that_lost_its_share_reads_off_and_switching_on_shares_it() {
+    let (server, admin) = start().await;
+    // Registered and recorded, but the share failed: still on, so boot shares it again.
+    let linear = insert_connector(&server, &admin, "linear", Some(LINEAR_URL)).await;
+    record_builtin(&server, "linear", linear, true).await;
+
+    let listed = entry(&list(&server, &admin).await, "linear").clone();
+    assert_eq!(listed["registered"], true);
+    assert_eq!(
+        listed["enabled"], false,
+        "no one but its owner can reach it yet"
+    );
+    let alice = new_member(&server, "alice").await;
+    let view = member_view(&server, &alice, "alice").await;
+    assert!(view["shared_with_you"].as_array().unwrap().is_empty());
+
+    let (status, on) = put(&server, &admin, "linear", true).await;
+    assert_eq!(status, 200);
+    assert_eq!(on["enabled"], true);
+    assert!(is_public(&server, linear).await);
 
     server.cleanup().await;
 }

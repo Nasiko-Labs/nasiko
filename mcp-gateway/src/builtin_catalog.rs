@@ -176,14 +176,6 @@ pub fn for_url(url: &str) -> Option<&'static BuiltinMcp> {
     BUILTIN_MCP.iter().find(|b| normalize(b.url) == wanted)
 }
 
-/// The slugs and normalised URLs of every built-in, for SQL that has to recognise their rows.
-pub fn slugs_and_urls() -> (Vec<&'static str>, Vec<String>) {
-    (
-        BUILTIN_MCP.iter().map(|b| b.slug).collect(),
-        BUILTIN_MCP.iter().map(|b| normalize(b.url)).collect(),
-    )
-}
-
 fn normalize(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }

@@ -1,11 +1,12 @@
 //! Built-in MCP catalog: boot seeding, and the Settings routes that switch a server on or off.
 //!
 //! Each server in [`BUILTIN_MCP`] is a connector owned by the first superuser and shared
-//! publicly, so every user sees it and connects with their own sign-in or key. A server is "on"
-//! when its connector exists and carries the public grant, so no state of its own is stored.
-//! Boot registers and shares only a server it has not seen; one it finds is left alone, which is
-//! what keeps an admin's "off" through a restart. Boot never fails: a vendor being down is
-//! logged and retried at the next boot, or when an admin switches the server on.
+//! publicly, so every user sees it and connects with their own sign-in or key. Only a row in
+//! `mcp_builtin_connectors` makes a connector a built-in, and that row holds the admin's switch:
+//! a connector of the same name an admin made themselves is never taken over, shared or hidden.
+//! Boot registers a server it has not seen, and shares again one that is on but lost its public
+//! grant (a share that failed); one an admin switched off stays off. Boot never fails: a vendor
+//! being down is logged and retried at the next boot, or when an admin switches the server on.
 
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use axum::{
     routing::{get, put},
 };
 use futures::StreamExt;
-use nasiko_mcp_gateway::builtin_catalog::{BUILTIN_MCP, BuiltinMcp};
+use nasiko_mcp_gateway::builtin_catalog::{self, BUILTIN_MCP, BuiltinMcp};
 use nasiko_mcp_gateway::connectors::{self, NewConnectorInput, ShareTarget};
 use nasiko_mcp_gateway::error::McpError;
 use nasiko_mcp_gateway::repo::{self, McpConnector};
@@ -52,7 +53,7 @@ pub struct BuiltinState {
     pub description: &'static str,
     pub logo_url: &'static str,
     pub auth_type: &'static str,
-    /// Registered and shared with everyone.
+    /// Switched on and shared with everyone.
     pub enabled: bool,
     pub registered: bool,
     pub tool_count: i64,
@@ -68,8 +69,9 @@ pub struct UpdateBody {
 /// What the database holds for one built-in's connector.
 #[derive(Debug, sqlx::FromRow)]
 struct ConnectorRow {
-    name: String,
-    shared: bool,
+    slug: String,
+    /// Switched on and still carrying the public grant.
+    enabled: bool,
     tool_count: i64,
     agents_using: i64,
 }
@@ -81,7 +83,7 @@ fn state_of(b: &'static BuiltinMcp, row: Option<&ConnectorRow>) -> BuiltinState 
         description: b.description,
         logo_url: b.logo,
         auth_type: b.auth_type,
-        enabled: row.is_some_and(|r| r.shared),
+        enabled: row.is_some_and(|r| r.enabled),
         registered: row.is_some(),
         tool_count: row
             .map(|r| r.tool_count)
@@ -91,21 +93,56 @@ fn state_of(b: &'static BuiltinMcp, row: Option<&ConnectorRow>) -> BuiltinState 
     }
 }
 
-async fn load_rows(db: &PgPool, owner_id: Uuid) -> Result<Vec<ConnectorRow>, sqlx::Error> {
-    let names: Vec<&str> = BUILTIN_MCP.iter().map(|b| b.slug).collect();
+async fn load_rows(db: &PgPool) -> Result<Vec<ConnectorRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT c.name, \
-                EXISTS (SELECT 1 FROM mcp_connector_grants g \
-                        WHERE g.connector_id = c.id AND g.grant_type = 'public') AS shared, \
+        "SELECT b.slug, \
+                b.enabled AND EXISTS (SELECT 1 FROM mcp_connector_grants g \
+                        WHERE g.connector_id = c.id AND g.grant_type = 'public') AS enabled, \
                 (SELECT count(*) FROM mcp_connector_tools t WHERE t.connector_id = c.id) AS tool_count, \
                 (SELECT count(*) FROM mcp_agent_connector_access a \
                  WHERE a.connector_id = c.id AND a.enabled) AS agents_using \
-         FROM mcp_connectors c WHERE c.owner_id = $1 AND c.name = ANY($2)",
+         FROM mcp_builtin_connectors b JOIN mcp_connectors c ON c.id = b.connector_id",
     )
-    .bind(owner_id)
-    .bind(&names)
     .fetch_all(db)
     .await
+}
+
+/// A built-in's row in `mcp_builtin_connectors`: its connector and the admin's switch.
+#[derive(Debug, sqlx::FromRow)]
+struct Mark {
+    connector_id: Uuid,
+    enabled: bool,
+}
+
+async fn mark_of(db: &PgPool, slug: &str) -> Result<Option<Mark>, sqlx::Error> {
+    sqlx::query_as("SELECT connector_id, enabled FROM mcp_builtin_connectors WHERE slug = $1")
+        .bind(slug)
+        .fetch_optional(db)
+        .await
+}
+
+/// Record `connector_id` as the built-in `slug`, switched on.
+async fn mark(db: &PgPool, slug: &str, connector_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO mcp_builtin_connectors (slug, connector_id) VALUES ($1, $2) \
+         ON CONFLICT (slug) DO NOTHING",
+    )
+    .bind(slug)
+    .bind(connector_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+async fn set_enabled(db: &PgPool, slug: &str, enabled: bool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE mcp_builtin_connectors SET enabled = $2, updated_at = now() WHERE slug = $1",
+    )
+    .bind(slug)
+    .bind(enabled)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 fn register_input(b: &BuiltinMcp) -> NewConnectorInput {
@@ -129,18 +166,78 @@ fn register_input(b: &BuiltinMcp) -> NewConnectorInput {
     }
 }
 
-/// The owner's connector for `b`, registered first when there is none. The flag says it was
-/// registered now.
+/// A built-in's connector, and whether an admin has it on.
+struct Builtin {
+    connector: McpConnector,
+    enabled: bool,
+    registered_now: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RegisterError {
+    /// The owner has a connector of the built-in's name that is not the built-in; it is never taken over.
+    #[error("a connector named '{0}' that is not the built-in already exists")]
+    NameTaken(&'static str),
+    #[error(transparent)]
+    Mcp(#[from] McpError),
+}
+
+impl From<sqlx::Error> for RegisterError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Mcp(e.into())
+    }
+}
+
+/// Whether an owner's connector named for `b` may become the built-in: a server at the catalog's URL
+/// that is already shared with everyone (a `SEED_CONNECTORS` entry, or a built-in seeded before
+/// built-ins were recorded). A private one is the admin's own and is left alone.
+fn adoptable(c: &McpConnector, b: &BuiltinMcp, shared_with_everyone: bool) -> bool {
+    shared_with_everyone && is_server_at(&c.provider_type, c.url.as_deref(), b)
+}
+
+/// An `mcp_server` at `b`'s catalog URL (ignoring case and a trailing slash).
+fn is_server_at(provider_type: &str, url: Option<&str>, b: &BuiltinMcp) -> bool {
+    provider_type == "mcp_server"
+        && url
+            .and_then(builtin_catalog::for_url)
+            .is_some_and(|found| found.slug == b.slug)
+}
+
+/// The built-in's connector: the recorded one, else an adoptable one of its name, else a new
+/// registration.
 async fn ensure_registered(
     state: &AppState,
     owner_id: Uuid,
-    b: &BuiltinMcp,
-) -> Result<(McpConnector, bool), McpError> {
+    b: &'static BuiltinMcp,
+) -> Result<Builtin, RegisterError> {
+    if let Some(m) = mark_of(&state.db, b.slug).await?
+        && let Some(connector) = repo::get_connector_by_id(&state.db, m.connector_id).await?
+    {
+        return Ok(Builtin {
+            connector,
+            enabled: m.enabled,
+            registered_now: false,
+        });
+    }
     if let Some(existing) = repo::get_owned_connector_by_name(&state.db, owner_id, b.slug).await? {
-        return Ok((existing, false));
+        let shared = repo::is_public_connector(&state.db, existing.id).await?;
+        if !adoptable(&existing, b, shared) {
+            return Err(RegisterError::NameTaken(b.slug));
+        }
+        mark(&state.db, b.slug, existing.id).await?;
+        return Ok(Builtin {
+            connector: existing,
+            enabled: true,
+            registered_now: false,
+        });
     }
     let created = connectors::register_connector(&state.mcp, owner_id, register_input(b)).await?;
-    Ok((created, true))
+    mark(&state.db, b.slug, created.id).await?;
+    Ok(Builtin {
+        connector: created,
+        enabled: true,
+        registered_now: true,
+    })
 }
 
 async fn share_publicly(
@@ -196,30 +293,48 @@ async fn fill_missing_scopes(
     .map(|_| ())
 }
 
+/// Bring an existing built-in's connector up to the catalog: its logo and scopes.
+async fn refresh_existing(state: &AppState, connector_id: Uuid, b: &BuiltinMcp) {
+    if let Err(e) = refresh_logo(&state.db, connector_id, b.logo).await {
+        warn!(connector = b.slug, %e, "built-in MCP server logo not stored");
+    }
+    if let Some(scopes) = b.oauth_scopes
+        && let Err(e) = fill_missing_scopes(&state.db, connector_id, scopes).await
+    {
+        warn!(connector = b.slug, %e, "built-in MCP server scopes not stored");
+    }
+}
+
+/// Share a switched-on built-in that has no public grant: a new registration, or one whose share
+/// failed at an earlier boot.
+async fn share_if_missing(state: &AppState, owner_id: Uuid, connector_id: Uuid, b: &BuiltinMcp) {
+    match repo::is_public_connector(&state.db, connector_id).await {
+        Ok(true) => {}
+        Ok(false) => match share_publicly(state, owner_id, connector_id).await {
+            Ok(()) => info!(connector = b.slug, "built-in MCP server shared"),
+            Err(e) => {
+                warn!(connector = b.slug, %e, "built-in MCP server not shared, retrying next boot")
+            }
+        },
+        Err(e) => warn!(connector = b.slug, %e, "built-in MCP server share not checked"),
+    }
+}
+
 async fn seed_one(state: &AppState, owner_id: Uuid, b: &'static BuiltinMcp) {
     match ensure_registered(state, owner_id, b).await {
-        Ok((connector, true)) => {
-            match share_publicly(state, owner_id, connector.id).await {
-                Ok(()) => info!(
-                    connector = b.slug,
-                    "built-in MCP server registered and shared"
-                ),
-                Err(e) => {
-                    warn!(connector = b.slug, %e, "built-in MCP server registered but not shared")
-                }
+        Ok(builtin) => {
+            if builtin.registered_now {
+                info!(connector = b.slug, "built-in MCP server registered");
+            } else {
+                refresh_existing(state, builtin.connector.id, b).await;
             }
-            sync_if_open(state, owner_id, &connector, b).await;
+            if builtin.enabled {
+                share_if_missing(state, owner_id, builtin.connector.id, b).await;
+            }
+            sync_if_open(state, owner_id, &builtin.connector, b).await;
         }
-        Ok((connector, false)) => {
-            if let Err(e) = refresh_logo(&state.db, connector.id, b.logo).await {
-                warn!(connector = b.slug, %e, "built-in MCP server logo not stored");
-            }
-            if let Some(scopes) = b.oauth_scopes
-                && let Err(e) = fill_missing_scopes(&state.db, connector.id, scopes).await
-            {
-                warn!(connector = b.slug, %e, "built-in MCP server scopes not stored");
-            }
-            sync_if_open(state, owner_id, &connector, b).await;
+        Err(e @ RegisterError::NameTaken(_)) => {
+            warn!(connector = b.slug, %e, "built-in MCP server not registered, leaving the existing connector alone")
         }
         Err(e) => {
             warn!(connector = b.slug, %e, "built-in MCP server not registered, retrying next boot")
@@ -264,16 +379,13 @@ async fn list_catalog(State(state): State<AppState>) -> Response {
     if !state.config.builtin_mcp_catalog {
         return Json(Vec::<BuiltinState>::new()).into_response();
     }
-    let rows = match first_superuser(&state).await {
-        Some(owner_id) => match load_rows(&state.db, owner_id).await {
-            Ok(rows) => rows,
-            Err(e) => return internal("list built-in MCP servers", e),
-        },
-        None => Vec::new(),
+    let rows = match load_rows(&state.db).await {
+        Ok(rows) => rows,
+        Err(e) => return internal("list built-in MCP servers", e),
     };
     let servers: Vec<BuiltinState> = BUILTIN_MCP
         .iter()
-        .map(|b| state_of(b, rows.iter().find(|r| r.name == b.slug)))
+        .map(|b| state_of(b, rows.iter().find(|r| r.slug == b.slug)))
         .collect();
     Json(servers).into_response()
 }
@@ -308,37 +420,55 @@ async fn update_server(
     if let Err(response) = outcome {
         return response;
     }
-    match load_rows(&state.db, owner_id).await {
-        Ok(rows) => Json(state_of(b, rows.iter().find(|r| r.name == b.slug))).into_response(),
+    match load_rows(&state.db).await {
+        Ok(rows) => Json(state_of(b, rows.iter().find(|r| r.slug == b.slug))).into_response(),
         Err(e) => internal("reload built-in MCP server", e),
     }
 }
 
-async fn switch_on(state: &AppState, owner_id: Uuid, b: &BuiltinMcp) -> Result<(), Response> {
-    let (connector, _) = ensure_registered(state, owner_id, b)
+async fn switch_on(
+    state: &AppState,
+    owner_id: Uuid,
+    b: &'static BuiltinMcp,
+) -> Result<(), Response> {
+    let builtin = ensure_registered(state, owner_id, b)
         .await
-        .map_err(|e| failure(StatusCode::BAD_GATEWAY, "register_failed", e))?;
-    share_publicly(state, owner_id, connector.id)
+        .map_err(|e| match e {
+            RegisterError::NameTaken(_) => failure(
+                StatusCode::CONFLICT,
+                "name_taken",
+                format!("{e}; rename or delete it to use the built-in"),
+            ),
+            RegisterError::Mcp(e) => failure(StatusCode::BAD_GATEWAY, "register_failed", e),
+        })?;
+    set_enabled(&state.db, b.slug, true)
+        .await
+        .map_err(|e| internal("switch on built-in MCP server", e))?;
+    share_publicly(state, owner_id, builtin.connector.id)
         .await
         .map_err(|e| internal("share built-in MCP server", e))?;
-    sync_if_open(state, owner_id, &connector, b).await;
+    sync_if_open(state, owner_id, &builtin.connector, b).await;
     Ok(())
 }
 
-/// Remove the public grant. Users' own connections and agents' access rows are kept, so
-/// switching the server back on loses nothing.
+/// Record the switch as off, which takes the server out of everyone's reach, then remove the
+/// public grant. Users' own connections and agents' access rows are kept, so switching the server
+/// back on loses nothing.
 async fn switch_off(state: &AppState, owner_id: Uuid, b: &BuiltinMcp) -> Result<(), Response> {
-    let Some(connector) = repo::get_owned_connector_by_name(&state.db, owner_id, b.slug)
+    let Some(m) = mark_of(&state.db, b.slug)
         .await
         .map_err(|e| internal("look up built-in MCP server", e))?
     else {
         return Ok(());
     };
+    set_enabled(&state.db, b.slug, false)
+        .await
+        .map_err(|e| internal("switch off built-in MCP server", e))?;
     match connectors::revoke_share(
         &state.mcp,
         owner_id,
         true,
-        connector.id,
+        m.connector_id,
         ShareTarget::Public,
     )
     .await
@@ -365,10 +495,10 @@ mod tests {
     }
 
     #[test]
-    fn a_registered_server_is_on_only_while_shared() {
+    fn a_registered_server_shows_its_switch() {
         let mut row = ConnectorRow {
-            name: "linear".into(),
-            shared: true,
+            slug: "linear".into(),
+            enabled: true,
             tool_count: 90,
             agents_using: 2,
         };
@@ -376,7 +506,7 @@ mod tests {
         assert!(on.enabled && on.registered);
         assert_eq!(on.tool_count, 90);
         assert_eq!(on.agents_using, 2);
-        row.shared = false;
+        row.enabled = false;
         let off = state_of(linear(), Some(&row));
         assert!(!off.enabled && off.registered);
     }
@@ -384,8 +514,8 @@ mod tests {
     #[test]
     fn the_catalog_count_stands_in_until_a_sync_has_found_tools() {
         let unsynced = ConnectorRow {
-            name: "linear".into(),
-            shared: true,
+            slug: "linear".into(),
+            enabled: true,
             tool_count: 0,
             agents_using: 0,
         };
@@ -412,5 +542,33 @@ mod tests {
             assert_eq!(input.auth_type, b.auth_type);
             assert_eq!(input.oauth_scopes.as_deref(), b.oauth_scopes);
         }
+    }
+
+    #[test]
+    fn only_a_server_at_the_catalog_url_can_stand_for_a_built_in() {
+        assert!(is_server_at(
+            "mcp_server",
+            Some("https://MCP.linear.app/mcp/"),
+            linear()
+        ));
+        assert!(!is_server_at(
+            "mcp_server",
+            Some("https://linear.internal/mcp"),
+            linear()
+        ));
+        assert!(
+            !is_server_at("mcp_server", None, linear()),
+            "an upload still building"
+        );
+        assert!(!is_server_at(
+            "composio",
+            Some("https://mcp.linear.app/mcp"),
+            linear()
+        ));
+        assert!(!is_server_at(
+            "mcp_server",
+            Some("https://mcp.notion.com/mcp"),
+            linear()
+        ));
     }
 }

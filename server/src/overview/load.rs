@@ -656,14 +656,11 @@ async fn agents(db: &PgPool, scope: &Scope) -> Result<Vec<AgentRow>, sqlx::Error
 /// Every connector for a superuser; otherwise the MCP page's own rule (Composio ∪ owned ∪ granted).
 async fn connectors(db: &PgPool, scope: &Scope) -> Result<Vec<ConnectorRow>, McpError> {
     let rows = if scope.superuser {
-        let (names, urls) = nasiko_mcp_gateway::builtin_catalog::slugs_and_urls();
         let sql = format!(
             "SELECT * FROM mcp_connectors c WHERE NOT {} ORDER BY c.provider_type, c.name",
-            nasiko_mcp_gateway::repo::switched_off_builtin("$1", "$2")
+            nasiko_mcp_gateway::repo::SWITCHED_OFF_BUILTIN
         );
         sqlx::query_as::<_, McpConnector>(&sql)
-            .bind(&names)
-            .bind(&urls)
             .fetch_all(db)
             .await?
     } else {

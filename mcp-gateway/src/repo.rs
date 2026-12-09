@@ -397,23 +397,43 @@ pub async fn get_owned_connector_by_url(
     Ok(row)
 }
 
+/// SQL for "the row `c` is a built-in server an admin switched off" (`mcp_builtin_connectors`). Such a
+/// row is out of reach of everyone, its owner and anyone holding another grant included. Only the
+/// marker row makes a connector a built-in, so an admin's own connector of the same name or URL is
+/// never matched.
+pub const SWITCHED_OFF_BUILTIN: &str = "EXISTS (SELECT 1 FROM mcp_builtin_connectors off_b \
+     WHERE off_b.connector_id = c.id AND NOT off_b.enabled)";
+
+/// The connectors among `ids` that are the platform's copy of a built-in server.
+pub async fn builtin_connector_ids(db: &PgPool, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT connector_id FROM mcp_builtin_connectors WHERE connector_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Every connector the user can reach (Layer 1): composio ∪ owned ∪ granted.
 pub async fn list_accessible_connectors(db: &PgPool, user_id: Uuid) -> Result<Vec<McpConnector>> {
-    let rows = sqlx::query_as::<_, McpConnector>(
+    let sql = format!(
         r#"SELECT * FROM mcp_connectors c
-           WHERE (c.provider_type = 'composio' AND COALESCE(c.is_active, true))
+           WHERE ( (c.provider_type = 'composio' AND COALESCE(c.is_active, true))
               OR c.owner_id = $1
               OR EXISTS (
                    SELECT 1 FROM mcp_connector_grants g
                    WHERE g.connector_id = c.id
                      AND ( (g.grant_type = 'user'   AND g.grantee_id = $1::text)
                         OR (g.grant_type = 'public' AND g.grantee_id = '*') )
-                 )
+                 ) )
+             AND NOT {SWITCHED_OFF_BUILTIN}
            ORDER BY c.provider_type, c.name"#,
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
+    );
+    let rows = sqlx::query_as::<_, McpConnector>(&sql)
+        .bind(user_id)
+        .fetch_all(db)
+        .await?;
     Ok(rows)
 }
 
@@ -426,7 +446,7 @@ pub async fn list_accessible_mcp_connectors(
     db: &PgPool,
     user_id: Uuid,
 ) -> Result<Vec<McpConnector>> {
-    let rows = sqlx::query_as::<_, McpConnector>(
+    let sql = format!(
         r#"SELECT * FROM mcp_connectors c
            WHERE c.provider_type IN ('mcp_server', 'system') AND c.is_active = true
              AND ( c.owner_id = $1
@@ -436,11 +456,13 @@ pub async fn list_accessible_mcp_connectors(
                        AND ( (g.grant_type = 'user'   AND g.grantee_id = $1::text)
                           OR (g.grant_type = 'public' AND g.grantee_id = '*') )
                    ) )
+             AND NOT {SWITCHED_OFF_BUILTIN}
            ORDER BY c.name"#,
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
+    );
+    let rows = sqlx::query_as::<_, McpConnector>(&sql)
+        .bind(user_id)
+        .fetch_all(db)
+        .await?;
     Ok(rows)
 }
 
@@ -524,7 +546,7 @@ pub async fn list_owned_connectors(db: &PgPool, owner_id: Uuid) -> Result<Vec<Mc
 
 /// Layer 1 check for a single connector.
 pub async fn can_access_connector(db: &PgPool, user_id: Uuid, connector_id: Uuid) -> Result<bool> {
-    let ok = sqlx::query_scalar::<_, bool>(
+    let sql = format!(
         r#"SELECT EXISTS (
              SELECT 1 FROM mcp_connectors c
              WHERE c.id = $2 AND (
@@ -536,13 +558,14 @@ pub async fn can_access_connector(db: &PgPool, user_id: Uuid, connector_id: Uuid
                         AND ( (g.grant_type = 'user'   AND g.grantee_id = $1::text)
                            OR (g.grant_type = 'public' AND g.grantee_id = '*') )
                     )
-             )
+             ) AND NOT {SWITCHED_OFF_BUILTIN}
            )"#,
-    )
-    .bind(user_id)
-    .bind(connector_id)
-    .fetch_one(db)
-    .await?;
+    );
+    let ok = sqlx::query_scalar::<_, bool>(&sql)
+        .bind(user_id)
+        .bind(connector_id)
+        .fetch_one(db)
+        .await?;
     Ok(ok)
 }
 
