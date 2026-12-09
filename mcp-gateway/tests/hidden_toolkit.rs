@@ -32,6 +32,7 @@ fn composio_session() -> ResolvedSession {
             headers: HashMap::new(),
             transport: "streamable_http".into(),
             trusted: false,
+            private_network: false,
             system: false,
             tool_names: vec![],
             instructions: None,

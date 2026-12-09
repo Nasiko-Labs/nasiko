@@ -167,6 +167,7 @@ fn mcp_session(connector_id: Uuid, backend_url: &str) -> ResolvedSession {
             headers: HashMap::new(),
             transport: "streamable_http".into(),
             trusted: false,
+            private_network: false,
             system: false,
             tool_names: vec![],
             instructions: None,

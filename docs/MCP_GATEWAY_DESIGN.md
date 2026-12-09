@@ -295,6 +295,20 @@ A user can register a custom MCP server at an arbitrary URL. Two protections app
 
 Two kinds of connector are exempt and use an unguarded client, because their addresses never come from a user and are necessarily internal: an **uploaded MCP server** the platform built and deployed itself (its address comes from the container runtime), and a **`system` connector** the control plane serves on loopback. The exemption (`trusted`) is computed in one place from the connector's `source_kind`/`provider_type` columns and is never accepted as input (`mcp-gateway/src/net.rs`).
 
+### 7.4a Private networks
+
+When Nasiko runs inside a company's own network, the MCP servers worth connecting are often there too, on addresses the guard above refuses. `MCP_PRIVATE_NETWORKS` lets the operator open exactly those: a comma-separated list of `CIDR:PORT` entries (`[CIDR]:PORT` for IPv6), each opening one range on one port, for example `10.20.0.0/16:443,10.30.4.17:8080`. Unset, the gateway reaches public addresses only, as before.
+
+- **What can never be opened.** An entry that overlaps loopback, link-local (and so the cloud metadata address), `0.0.0.0/8`, multicast, or the other always-denied ranges fails startup. So does a port of `0`. The addresses of the platform's own Postgres, Redis and Kubernetes API are resolved at startup and carved out of every opened range, so an entry wide enough to cover them never reaches them (`mcp-gateway/src/egress.rs`).
+- **Who may add one.** Only a superuser or a user whose role is `admin` may register, probe, or change the URL of a connector that resolves into an opened range. Anyone else gets `403`. The URL is classified when it is saved, and every address it resolves to must be either public or opened on the URL's port; one disallowed address refuses the whole URL. A hostname is accepted only when its addresses fall inside an opened range: there is no separate list of hostnames.
+- **What is stored.** The connector is marked `private_network` (migration `0137`), and its DTOs carry the flag. A connector that resolves only to public addresses stays an ordinary one.
+- **The private client.** A private connector's traffic, its OAuth discovery and token exchange included, goes through a third HTTP client of its own. Its resolver admits public addresses and opened ones and refuses the rest at every connect, as the public client's does. It follows a redirect only to the same scheme, host and port. It keeps no idle connections, so a closed range takes effect on the next call. It also trusts the extra CA certificates in `MCP_EXTRA_CA_BUNDLE`, for servers whose certificates come from an internal CA.
+- **What the resolver cannot see.** A resolver is never told the port, and an IP-literal URL is never resolved at all. So before every call the gateway checks a private connector's saved URL again against the current `MCP_PRIVATE_NETWORKS` (`net::private_url_still_open`). Its port must still be opened, and an IP literal must still be reachable on it. A connector that fails is left out of the caller's tools, as if it were not configured. OAuth endpoints are checked with their port before each request.
+
+One limit remains. The resolver admits an address opened on any port, and the per-call check admits a port opened for any range. So a hostname that the network's own DNS later points at a different opened address could pair that address with another entry's port. Keep entries narrow, and treat the internal DNS as trusted.
+
+Network policy is the outer wall. The gateway's checks decide which requests it makes, but a cluster's egress rules should allow the server's pods to reach the same ranges and ports and nothing more.
+
 ### 7.5 Least-privilege default
 
 Nothing is visible, connected, or usable by default. A custom MCP server is invisible to everyone but its owner until an explicit grant exists. Ownership and grants gate *visibility* before any tool-level permission is even consulted — a two-layer check, described fully in §12.
@@ -932,6 +946,9 @@ All settings are environment variables read by the single `Config` struct (`conf
 | `MCP_TOOL_SEARCH_TOOL_LIMIT` | Max tools a query-aware `tools/list` returns | `15` |
 | `MCP_TOOL_SEARCH_META_LIMIT` | Max tools the `nasiko_search_tools` meta-tool returns | `10` |
 | `MCP_IDENTITY_SIGNING_KEY` | HMAC key for the identity header the gateway forwards to `system` backends | Derived from `JWT_SECRET` (domain-separated) |
+| `MCP_PRIVATE_NETWORKS` | Private ranges the gateway may reach, one port each: `CIDR:PORT` or `[CIDR]:PORT`, comma-separated (section 7.4a). An invalid entry, or one overlapping an always-denied range, fails startup | Public addresses only |
+| `MCP_EXTRA_CA_BUNDLE` | Path to a PEM file of extra CA certificates trusted for private network connectors only. A file that cannot be read, or that holds no certificate, fails startup | The system's roots only |
+| `MCP_ALLOW_PRIVATE_URLS` | Development only: turns the address checks off for every connector, logged at startup | Checks on |
 
 The agent gateway token is not configured: it is minted per agent at deploy and injected as `MCP_GATEWAY_TOKEN` (rotating on every redeploy, with a 15-minute grace for the superseded one).
 
@@ -963,8 +980,8 @@ Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with 
 | GET | `/api/mcp/connections` | List the caller's own connections |
 | DELETE | `/api/mcp/connections/{connector_id}` | Disconnect / revoke |
 | GET | `/api/mcp/composio/toolkits` | The platform's registered Composio toolkits |
-| GET / POST | `/api/mcp/connectors` | List connectors visible to the caller / register a custom MCP server |
-| POST | `/api/mcp/connectors/probe` | Detect a candidate server's required auth type before registering; for OAuth also `supports_dcr` and `public_client` (the authorization server accepts clients without a secret) |
+| GET / POST | `/api/mcp/connectors` | List connectors visible to the caller / register a custom MCP server (`403` for a URL on a private network unless the caller is a superuser or `admin`, section 7.4a) |
+| POST | `/api/mcp/connectors/probe` | Detect a candidate server's required auth type before registering; for OAuth also `supports_dcr` and `public_client` (the authorization server accepts clients without a secret); `private_network` says whether the URL is on an opened private range (`403` as for registering) |
 | POST | `/api/mcp/connectors/upload` | Upload your own MCP server's source as a zip; the platform builds and deploys it (deployer+) |
 | POST | `/api/mcp/connectors/upload-github` | Same, from a GitHub repository (deployer+) |
 | GET | `/api/mcp/connectors/{id}/build-status` | Build status of an uploaded server (owner or superuser) |

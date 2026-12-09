@@ -231,7 +231,14 @@ async fn ensure_registered(
             registered_now: false,
         });
     }
-    let created = connectors::register_connector(&state.mcp, owner_id, register_input(b)).await?;
+    let created = connectors::register_connector(
+        &state.mcp,
+        owner_id,
+        register_input(b),
+        // The built-in catalog is code, and every entry is a public https URL.
+        connectors::PrivateNetworkAccess::Allowed,
+    )
+    .await?;
     mark(&state.db, b.slug, created.id).await?;
     Ok(Builtin {
         connector: created,

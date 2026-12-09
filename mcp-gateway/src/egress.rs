@@ -41,6 +41,10 @@ pub struct EgressPolicy {
     allowed: Vec<PrivateNetwork>,
     /// Platform addresses inside an opened range, refused one by one.
     carved_out: Vec<IpRange>,
+    /// Lets `127.0.0.0/8` be opened like a private range. Only
+    /// [`Self::opening_loopback_for_tests`] sets it, and that exists only with the
+    /// `test-support` feature, which production builds never enable.
+    loopback_opened: bool,
 }
 
 impl EgressPolicy {
@@ -62,6 +66,19 @@ impl EgressPolicy {
         Self {
             allowed,
             carved_out,
+            loopback_opened: false,
+        }
+    }
+
+    /// A policy opening `allowed`, which may name `127.0.0.1` (built directly, since
+    /// `parse_private_networks` refuses loopback): integration tests run their "private" MCP
+    /// servers on loopback. Every other always-denied address stays denied.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn opening_loopback_for_tests(allowed: Vec<PrivateNetwork>) -> Self {
+        Self {
+            allowed,
+            carved_out: Vec::new(),
+            loopback_opened: true,
         }
     }
 
@@ -102,6 +119,12 @@ impl EgressPolicy {
         self.allowed.is_empty()
     }
 
+    /// Whether any opened range is opened on `port`. For a private connector whose address was
+    /// checked when it was saved: its port may have been closed since.
+    pub fn opens_port(&self, port: u16) -> bool {
+        self.allowed.iter().any(|network| network.port == port)
+    }
+
     /// Whether the gateway may connect to `ip` on `port`.
     pub fn reach(&self, ip: IpAddr, port: u16) -> Reach {
         self.decide(ip, |network, ip| network.allows(ip, port))
@@ -115,8 +138,9 @@ impl EgressPolicy {
 
     fn decide(&self, ip: IpAddr, opens: impl Fn(&PrivateNetwork, IpAddr) -> bool) -> Reach {
         let ip = unmap(ip);
+        let loopback_exempt = self.loopback_opened && ip.is_loopback() && ip.is_ipv4();
         let denied = ALWAYS_DENIED.iter().chain(&self.carved_out);
-        if denied.into_iter().any(|range| range.contains(ip)) {
+        if !loopback_exempt && denied.into_iter().any(|range| range.contains(ip)) {
             return Reach::Denied;
         }
         if !is_blocked_ip(ip) {
@@ -305,6 +329,35 @@ mod tests {
         assert_eq!(p.reach(ip("8.8.8.8"), 5432), Reach::Public);
         let carved: Vec<String> = p.carved_out.iter().map(ToString::to_string).collect();
         assert_eq!(carved, ["10.1.2.3/32", "10.1.2.4/32"]);
+    }
+
+    #[test]
+    fn opens_port_names_the_ports_of_every_entry() {
+        let p = policy("10.20.0.0/16:8000,[fd12::/48]:443", &[]);
+        assert!(p.opens_port(8000) && p.opens_port(443));
+        assert!(!p.opens_port(80));
+        assert!(!EgressPolicy::default().opens_port(443));
+    }
+
+    #[test]
+    fn the_test_policy_opens_ipv4_loopback_and_nothing_else_it_denies() {
+        let p = EgressPolicy::opening_loopback_for_tests(vec![PrivateNetwork {
+            range: IpRange::parse("127.0.0.1").unwrap(),
+            port: 9000,
+        }]);
+        assert_eq!(p.reach(ip("127.0.0.1"), 9000), Reach::Private);
+        assert_eq!(p.reach(ip("127.0.0.1"), 9001), Reach::Denied);
+        assert_eq!(p.reach(ip("127.0.0.2"), 9000), Reach::Denied);
+        assert_eq!(p.reach(ip("169.254.169.254"), 9000), Reach::Denied);
+        // A production policy never opens loopback, whatever its list holds.
+        let built = EgressPolicy::new(
+            vec![PrivateNetwork {
+                range: IpRange::parse("127.0.0.1").unwrap(),
+                port: 9000,
+            }],
+            [],
+        );
+        assert_eq!(built.reach(ip("127.0.0.1"), 9000), Reach::Denied);
     }
 
     #[test]

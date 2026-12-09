@@ -11,6 +11,12 @@ path = "src/lib.rs"
 name = "tool-search-bench"
 path = "src/bin/tool_search_bench.rs"
 
+[features]
+# Integration tests only (enabled from other crates' [dev-dependencies]): lets a test open
+# 127.0.0.1 as a "private network" (`EgressPolicy::opening_loopback_for_tests`,
+# `McpState::with_egress`). Never enable it for a binary that ships.
+test-support = []
+
 [dependencies]
 # Async runtime & data
 tokio.workspace = true

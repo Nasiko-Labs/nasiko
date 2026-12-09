@@ -280,6 +280,7 @@ fn composio_config(
         headers,
         transport: "streamable_http".to_string(),
         trusted: false,
+        private_network: false,
         system: false,
         tool_names: vec![],
         instructions: None,

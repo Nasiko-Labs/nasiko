@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{McpError, Result};
+use crate::net::OutboundClient;
 use crate::provider::first_str;
 use crate::provider::generic::MCP_PROTOCOL_VERSION;
 use crate::repo::{self, McpConnector, McpUserConnection};
@@ -94,7 +95,7 @@ async fn refresh(
     // Guarded client: the token endpoint was discovered from the target server's
     // response, so it must be SSRF-checked, not fetched with the internal client.
     let body = match send_refresh(
-        &state.guarded_http_client,
+        &state.outbound(connector.private_network),
         &request,
         granted_scope,
         &connector.name,
@@ -156,7 +157,7 @@ async fn refresh(
 /// client and the API (AADSTS90009), the simplest way to put an
 /// Entra-protected MCP server behind this gateway.
 async fn send_refresh(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     request: &RefreshRequest<'_>,
     granted_scope: Option<&str>,
     connector_name: &str,
@@ -220,11 +221,12 @@ impl RefreshRequest<'_> {
         form
     }
 
-    async fn send(&self, http: &reqwest::Client, scope: Option<&str>) -> RefreshOutcome {
-        if let Err(why) = crate::net::check_remote_endpoint(self.token_endpoint) {
+    async fn send(&self, http: &OutboundClient, scope: Option<&str>) -> RefreshOutcome {
+        if let Err(why) = http.check(self.token_endpoint).await {
             return RefreshOutcome::Failed(format!("token endpoint {why}"));
         }
         let mut request = http
+            .http()
             .post(self.token_endpoint)
             .timeout(REFRESH_TIMEOUT)
             .form(&self.form(scope));
@@ -415,7 +417,7 @@ pub fn verify_state(token: &str, key: &str) -> Option<OAuthState> {
 /// is a `Backend` error; every malformed or missing document is an `Oauth`
 /// error - they come from third-party servers, so neither is our 500.
 pub async fn discover_authorization(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     mcp_url: &str,
 ) -> Result<DiscoveredAuthorization> {
     let (challenge, open_status) = match fetch_auth_challenge(http, mcp_url).await? {
@@ -468,7 +470,7 @@ fn discovered_from(
 /// metadata itself (Entra ID behind Azure API Management). `None` when the
 /// origin publishes none either.
 async fn discover_from_origin(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     mcp_url: &str,
     challenge: &str,
 ) -> Option<DiscoveredAuthorization> {
@@ -522,7 +524,7 @@ fn authorization_server_host(mcp_url: &str, metadata: &Value) -> AuthorizationSe
 
 /// Authorization server metadata published at the MCP server's own origin.
 pub async fn fetch_origin_authorization_server_metadata(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     mcp_url: &str,
 ) -> Option<AuthorizationServerMetadata> {
     let (origin, _) = origin_and_path(mcp_url)?;
@@ -562,7 +564,7 @@ pub fn build_authorize_url(
 
 /// Exchange an authorization code for tokens (the callback step).
 pub async fn exchange_code(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     token_endpoint: &str,
     client_id: Option<&str>,
     client_secret: Option<&str>,
@@ -583,9 +585,11 @@ pub async fn exchange_code(
         form.push(("client_secret", secret.to_string()));
     }
 
-    crate::net::check_remote_endpoint(token_endpoint)
+    http.check(token_endpoint)
+        .await
         .map_err(|why| McpError::Oauth(format!("token endpoint {why}")))?;
     let mut req = http
+        .http()
         .post(token_endpoint)
         .timeout(DISCOVERY_TIMEOUT)
         .form(&form);
@@ -682,7 +686,8 @@ pub async fn begin_authorization(
     // Guarded client: discovery follows URLs from the target server's own
     // response (resource_metadata, authorization_servers, endpoints), which
     // are attacker-influenced and must be SSRF-checked.
-    let discovery = discover_authorization(&state.guarded_http_client, &server_url).await;
+    let discovery =
+        discover_authorization(&state.outbound(connector.private_network), &server_url).await;
     let (connector, requested_access) = if connector.oauth_configured() {
         let requested_access = requested_access_or_fallback(discovery, &connector, &server_url);
         let requested_access = apply_connector_overrides(requested_access, &connector, &server_url);
@@ -831,8 +836,12 @@ async fn dynamically_registered_client(
     let Some(endpoint) = discovery.registration_endpoint.as_deref() else {
         return Ok(StoredClient::default());
     };
-    let Some(registered) =
-        register_dynamic_client(&state.guarded_http_client, endpoint, redirect_uri).await?
+    let Some(registered) = register_dynamic_client(
+        &state.outbound(connector.private_network),
+        endpoint,
+        redirect_uri,
+    )
+    .await?
     else {
         return Ok(StoredClient::default());
     };
@@ -894,7 +903,7 @@ pub async fn handle_callback(
 
     let client_secret = client_secret_plain(&connector);
     let tokens = match exchange_code(
-        &state.guarded_http_client,
+        &state.outbound(connector.private_network),
         token_endpoint,
         connector.oauth_client_id.as_deref(),
         client_secret.as_deref(),
@@ -1038,7 +1047,7 @@ impl ClientOnboarding {
 /// resource names, for the probe endpoint so the frontend can decide whether
 /// to show client-credential fields. `None` when it cannot be discovered.
 pub async fn as_client_onboarding(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     resource_metadata: &Value,
 ) -> Option<ClientOnboarding> {
     let issuer = first_authorization_server(resource_metadata)?;
@@ -1049,7 +1058,7 @@ pub async fn as_client_onboarding(
 /// Client onboarding of the MCP server's own origin, for servers that name no
 /// resource metadata (see [`discover_from_origin`]).
 pub async fn origin_client_onboarding(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     mcp_url: &str,
 ) -> Option<ClientOnboarding> {
     let metadata = fetch_origin_authorization_server_metadata(http, mcp_url).await?;
@@ -1071,7 +1080,7 @@ pub async fn origin_client_onboarding(
 /// Returns the parsed resource metadata document, or `None` if no candidate
 /// URL returned a document with a non-empty `authorization_servers` array.
 pub async fn fetch_protected_resource_metadata(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     mcp_url: &str,
 ) -> Option<Value> {
     let (origin, path) = origin_and_path(mcp_url)?;
@@ -1098,9 +1107,10 @@ const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 /// POST a bare `initialize`. An OAuth-protected MCP server answers 401, and
 /// its `WWW-Authenticate` value (returned here) may name the resource
 /// metadata URL and the scope to request.
-async fn fetch_auth_challenge(http: &reqwest::Client, mcp_url: &str) -> Result<AuthProbe> {
-    crate::net::check_remote_endpoint(mcp_url).map_err(McpError::BadRequest)?;
+async fn fetch_auth_challenge(http: &OutboundClient, mcp_url: &str) -> Result<AuthProbe> {
+    http.check(mcp_url).await.map_err(McpError::BadRequest)?;
     let probe = http
+        .http()
         .post(mcp_url)
         .timeout(DISCOVERY_TIMEOUT)
         .header("Content-Type", "application/json")
@@ -1149,7 +1159,7 @@ fn not_an_oauth_server(status: u16) -> McpError {
 /// else RFC 9728's well-known URLs - some real OAuth-capable servers
 /// (confirmed: Atlassian) never include the `resource_metadata` pointer.
 async fn fetch_resource_metadata_for(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     mcp_url: &str,
     challenge: &str,
 ) -> Result<Value> {
@@ -1182,7 +1192,7 @@ fn first_authorization_server(resource_metadata: &Value) -> Option<&str> {
 /// The first metadata document found for `issuer`, trying
 /// [`authorization_server_metadata_urls`] in order.
 async fn fetch_authorization_server_metadata(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     issuer: &str,
 ) -> Option<AuthorizationServerMetadata> {
     for (url, source) in authorization_server_metadata_urls(issuer) {
@@ -1253,7 +1263,7 @@ fn parse_authorization_server_metadata(
     })
 }
 
-async fn fetch_resource_metadata_document(http: &reqwest::Client, url: &str) -> Option<Value> {
+async fn fetch_resource_metadata_document(http: &OutboundClient, url: &str) -> Option<Value> {
     fetch_json_document(http, url)
         .await
         .filter(|document| first_authorization_server(document).is_some())
@@ -1261,12 +1271,18 @@ async fn fetch_resource_metadata_document(http: &reqwest::Client, url: &str) -> 
 
 /// A JSON document from a successful `GET`; `None` for any failure, since
 /// every caller moves on to its next candidate URL.
-async fn fetch_json_document(http: &reqwest::Client, url: &str) -> Option<Value> {
-    if let Err(why) = crate::net::check_remote_endpoint(url) {
+async fn fetch_json_document(http: &OutboundClient, url: &str) -> Option<Value> {
+    if let Err(why) = http.check(url).await {
         tracing::warn!(%url, %why, "skipped an OAuth metadata URL");
         return None;
     }
-    let response = http.get(url).timeout(DISCOVERY_TIMEOUT).send().await.ok()?;
+    let response = http
+        .http()
+        .get(url)
+        .timeout(DISCOVERY_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -1369,13 +1385,15 @@ fn auth_param(www_authenticate: &str, name: &str) -> Option<String> {
 /// RFC 7591 dynamic client registration. `None` when the server refuses, so
 /// the caller can ask for a user-supplied client id instead.
 async fn register_dynamic_client(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     registration_endpoint: &str,
     redirect_uri: &str,
 ) -> Result<Option<RegisteredClient>> {
-    crate::net::check_remote_endpoint(registration_endpoint)
+    http.check(registration_endpoint)
+        .await
         .map_err(|why| McpError::Oauth(format!("registration endpoint {why}")))?;
     let response = http
+        .http()
         .post(registration_endpoint)
         .timeout(DISCOVERY_TIMEOUT)
         .json(&json!({
@@ -1505,6 +1523,7 @@ mod tests {
             container_image_tag: None,
             setup_status: None,
             setup_error: None,
+            private_network: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1698,7 +1717,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = reqwest::Client::new();
+        let client = OutboundClient::public(reqwest::Client::new());
         let doc =
             fetch_protected_resource_metadata(&client, &format!("{}/mcp", server.url())).await;
 
@@ -1726,7 +1745,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = reqwest::Client::new();
+        let client = OutboundClient::public(reqwest::Client::new());
         let doc =
             fetch_protected_resource_metadata(&client, &format!("{}/mcp", server.url())).await;
 
@@ -1749,7 +1768,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = reqwest::Client::new();
+        let client = OutboundClient::public(reqwest::Client::new());
         let doc =
             fetch_protected_resource_metadata(&client, &format!("{}/mcp", server.url())).await;
 
@@ -1772,7 +1791,7 @@ mod tests {
             .create_async()
             .await;
 
-        let client = reqwest::Client::new();
+        let client = OutboundClient::public(reqwest::Client::new());
         let doc =
             fetch_protected_resource_metadata(&client, &format!("{}/mcp", server.url())).await;
 
@@ -1848,10 +1867,12 @@ mod tests {
         )
         .await;
 
-        let discovered =
-            discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-                .await
-                .expect("OpenID Connect discovery succeeds");
+        let discovered = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect("OpenID Connect discovery succeeds");
 
         assert_eq!(
             discovered.authorization_endpoint,
@@ -1896,9 +1917,10 @@ mod tests {
             .await;
         let mcp_url = format!("{}/mcp", server.url());
 
-        let discovered = discover_authorization(&reqwest::Client::new(), &mcp_url)
-            .await
-            .expect("RFC 8414 discovery succeeds");
+        let discovered =
+            discover_authorization(&OutboundClient::public(reqwest::Client::new()), &mcp_url)
+                .await
+                .expect("RFC 8414 discovery succeeds");
 
         oidc.assert_async().await;
         assert_eq!(
@@ -1945,9 +1967,10 @@ mod tests {
         .await;
         let mcp_url = format!("{}/mcp", server.url());
 
-        let discovered = discover_authorization(&reqwest::Client::new(), &mcp_url)
-            .await
-            .expect("the original appended URL is still tried");
+        let discovered =
+            discover_authorization(&OutboundClient::public(reqwest::Client::new()), &mcp_url)
+                .await
+                .expect("the original appended URL is still tried");
 
         assert_eq!(discovered.token_endpoint, "https://as.example/token");
         assert_eq!(
@@ -1992,10 +2015,12 @@ mod tests {
         )
         .await;
 
-        let discovered =
-            discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-                .await
-                .expect("published metadata is enough without a 401");
+        let discovered = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect("published metadata is enough without a 401");
 
         assert_eq!(
             discovered.authorization_endpoint,
@@ -2013,9 +2038,12 @@ mod tests {
             .create_async()
             .await;
 
-        let err = discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-            .await
-            .expect_err("nothing to discover");
+        let err = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect_err("nothing to discover");
 
         assert!(matches!(err, McpError::BadRequest(_)), "got {err:?}");
         assert!(err.client_message().contains("expected 401"));
@@ -2027,9 +2055,12 @@ mod tests {
         let issuer = format!("{}/tenant/v2.0", server.url());
         mount_protected_mcp(&mut server, "", &issuer, &["api://app/.default"]).await;
 
-        let err = discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-            .await
-            .expect_err("no metadata document anywhere");
+        let err = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect_err("no metadata document anywhere");
 
         assert!(matches!(err, McpError::Oauth(_)), "got {err:?}");
         assert_eq!(err.http_status(), 502);
@@ -2092,10 +2123,12 @@ mod tests {
         )
         .await;
 
-        let discovered =
-            discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-                .await
-                .expect("origin metadata is used");
+        let discovered = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect("origin metadata is used");
 
         assert_eq!(
             discovered.authorization_endpoint,
@@ -2126,10 +2159,12 @@ mod tests {
         )
         .await;
 
-        let discovered =
-            discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-                .await
-                .expect("origin metadata is used");
+        let discovered = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect("origin metadata is used");
 
         assert_eq!(
             discovered.requested_access.scope.as_deref(),
@@ -2184,9 +2219,12 @@ mod tests {
         )
         .await;
 
-        let discovered = discover_authorization(&reqwest::Client::new(), &format!("{issuer}/mcp"))
-            .await
-            .expect("origin metadata is used");
+        let discovered = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{issuer}/mcp"),
+        )
+        .await
+        .expect("origin metadata is used");
 
         assert_eq!(
             discovered.registration_endpoint.as_deref(),
@@ -2213,9 +2251,12 @@ mod tests {
         )
         .await;
 
-        let discovered = discover_authorization(&reqwest::Client::new(), &format!("{issuer}/mcp"))
-            .await
-            .expect("origin metadata is used");
+        let discovered = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{issuer}/mcp"),
+        )
+        .await
+        .expect("origin metadata is used");
 
         assert_eq!(
             discovered.requested_access,
@@ -2231,9 +2272,12 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         mount_unusable_resource_metadata(&mut server, "").await;
 
-        let err = discover_authorization(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-            .await
-            .expect_err("nothing to discover");
+        let err = discover_authorization(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect_err("nothing to discover");
 
         assert!(
             matches!(&err, McpError::Oauth(m) if m.contains("no usable resource_metadata URL")),
@@ -2257,9 +2301,10 @@ mod tests {
         .await;
         let mcp_url = format!("{}/mcp", server.url());
 
-        let discovered = discover_authorization(&reqwest::Client::new(), &mcp_url)
-            .await
-            .expect("discovery succeeds");
+        let discovered =
+            discover_authorization(&OutboundClient::public(reqwest::Client::new()), &mcp_url)
+                .await
+                .expect("discovery succeeds");
 
         assert_eq!(discovered.requested_access.resource, Some(mcp_url));
     }
@@ -2468,7 +2513,7 @@ mod tests {
         let endpoint = format!("{}/token", server.url());
 
         let outcome = send_refresh(
-            &reqwest::Client::new(),
+            &OutboundClient::public(reqwest::Client::new()),
             &refresh_request(&endpoint),
             Some("api://app/mcp.access"),
             "entra",
@@ -2502,7 +2547,7 @@ mod tests {
         .await;
 
         let outcome = send_refresh(
-            &reqwest::Client::new(),
+            &OutboundClient::public(reqwest::Client::new()),
             &refresh_request(&endpoint),
             Some("api://app/mcp.access"),
             "working-provider",
@@ -2521,7 +2566,7 @@ mod tests {
         )
         .await;
         let outcome = send_refresh(
-            &reqwest::Client::new(),
+            &OutboundClient::public(reqwest::Client::new()),
             &refresh_request(&endpoint),
             None,
             "no-scope",

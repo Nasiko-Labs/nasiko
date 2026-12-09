@@ -87,6 +87,15 @@ async fn build_server_config(
     let Some(base_url) = connector.url.clone().filter(|u| !u.is_empty()) else {
         return Ok(Err(ConnectorUnusable::NotConfigured));
     };
+    // `MCP_PRIVATE_NETWORKS` may have changed since the URL was saved, and the private
+    // client's resolver sees neither its port nor an IP literal.
+    if connector.private_network && !crate::net::private_url_still_open(&state.egress, &base_url) {
+        tracing::warn!(
+            connector = %connector.name,
+            "private network connector's address or port is no longer in MCP_PRIVATE_NETWORKS — skipping"
+        );
+        return Ok(Err(ConnectorUnusable::NotConfigured));
+    }
     let auth_type = connector.auth_type.as_deref().unwrap_or("none");
     let mut headers = parse_headers(&connector.headers);
     let mut url = base_url;
@@ -178,6 +187,7 @@ async fn build_server_config(
         // connector row, no new query. Uploaded builds and system backends
         // both live inside the platform's own network, so both are trusted.
         trusted: connector.source_kind == repo::SourceKind::UploadedBuild || system,
+        private_network: connector.private_network,
         system,
         tool_names,
         instructions: connector.instructions.clone(),
@@ -488,6 +498,7 @@ mod tests {
             container_image_tag: None,
             setup_status: None,
             setup_error: None,
+            private_network: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

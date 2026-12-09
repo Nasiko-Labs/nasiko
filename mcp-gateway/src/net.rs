@@ -33,12 +33,21 @@
 //! accepted as external input anywhere (not in `NewConnectorInput`, the HTTP
 //! `CreateConnector` body, or any CLI argument) — see
 //! `provider/generic.rs::GenericMcpProvider`.
+//!
+//! A **third** client serves connectors on a private network the operator opened
+//! (`MCP_PRIVATE_NETWORKS`, [`crate::egress::EgressPolicy`]): [`private_http_client`]. Its
+//! resolver accepts public addresses and the opened ranges, nothing else, and it follows a
+//! redirect only within the same origin. A connector gets it only when its URL was classified
+//! private ([`classify_connector_url`]) at registration or on a URL change, which only an admin
+//! may do. Every other connector keeps the public-only client above, so a public connector whose
+//! DNS later points into an opened range is still refused.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
+use crate::egress::{EgressPolicy, Reach};
 use crate::error::{McpError, Result};
 
 /// True when the `MCP_ALLOW_PRIVATE_URLS` dev/test bypass is set. Read per-call
@@ -51,7 +60,7 @@ pub(crate) fn private_urls_allowed() -> bool {
 /// A reqwest DNS resolver that rejects any hostname resolving (even partially) to
 /// a private/internal address.
 ///
-/// [`validate_public_url`] guards at **registration/probe** time, but the actual
+/// [`classify_connector_url`] guards at **registration/probe** time, but the actual
 /// backend fetch happens later against the stored hostname — a hostile DNS could
 /// return a public IP at registration and a private one (e.g. `169.254.169.254`)
 /// at fetch time (DNS rebinding). Installing this resolver on the client used for
@@ -81,6 +90,73 @@ impl Resolve for GuardedResolver {
             Ok(iter)
         })
     }
+}
+
+/// The resolver of [`private_http_client`]: like [`GuardedResolver`], but an address inside a
+/// range the operator opened passes too. It can't see the port, so the port is checked where the
+/// URL is: [`classify_connector_url`] when the connector is saved, [`OutboundClient::check`] for
+/// OAuth endpoints, `credentials::build_server_config` on every call, and redirects never leave
+/// the origin.
+#[derive(Debug)]
+struct PolicyResolver {
+    policy: Arc<EgressPolicy>,
+}
+
+impl Resolve for PolicyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let policy = Arc::clone(&self.policy);
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let allow_private = private_urls_allowed();
+            let filtered: Vec<SocketAddr> = addrs
+                .filter(|sa| allow_private || policy.reach_any_port(sa.ip()) != Reach::Denied)
+                .collect();
+            if filtered.is_empty() {
+                return Err(format!(
+                    "host '{host}' did not resolve to a public address or one in \
+                     MCP_PRIVATE_NETWORKS"
+                )
+                .into());
+            }
+            let iter: Addrs = Box::new(filtered.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Client for connectors on a private network the operator opened (`private_network`). Its
+/// resolver accepts public addresses and `policy`'s opened ranges; a redirect is followed only
+/// within the same origin, so it can't carry a request to another host or port; no connection is
+/// reused (see [`guarded_http_client_no_reuse`]); `extra_roots` (`MCP_EXTRA_CA_BUNDLE`) are
+/// trusted alongside the public roots, for internal servers with a corporate CA.
+pub fn private_http_client(
+    policy: Arc<EgressPolicy>,
+    extra_roots: &[reqwest::Certificate],
+) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .dns_resolver(Arc::new(PolicyResolver { policy }))
+        .redirect(same_origin_redirect_policy())
+        .pool_max_idle_per_host(0);
+    for root in extra_roots {
+        builder = builder.add_root_certificate(root.clone());
+    }
+    builder
+        .build()
+        .expect("failed to build the private-network MCP client")
+}
+
+/// The certificates in the PEM bundle at `path` (`MCP_EXTRA_CA_BUNDLE`). An unreadable file, or
+/// one holding no certificate, is an error: a CA the operator named but the gateway silently
+/// ignored would fail every internal TLS connection with no clue why.
+pub fn load_extra_roots(path: &str) -> std::result::Result<Vec<reqwest::Certificate>, String> {
+    let pem = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|e| format!("{path} is not a PEM certificate bundle: {e}"))?;
+    if roots.is_empty() {
+        return Err(format!("{path} holds no PEM certificate"));
+    }
+    Ok(roots)
 }
 
 /// Build a reqwest client whose DNS resolution rejects private/internal targets
@@ -208,22 +284,64 @@ fn target_refusal(url: &reqwest::Url) -> Option<String> {
     }
 }
 
-/// Refuse a URL that another server handed the gateway (an OAuth server's
-/// metadata names its token and registration endpoints, a `401` names its
-/// resource metadata) when it points at a private or internal IP literal or
-/// `localhost`. Those requests go through the guarded client, whose resolver
-/// checks hostnames but never sees an IP literal (NAS-1770).
+/// An HTTP client for one connector's OAuth traffic, with the rules its URLs are held to: the
+/// public-only client for a public connector, the private client for a private one.
 ///
-/// The crate's own tests run OAuth servers on `127.0.0.1` with a plain client,
-/// so this check is off in them; [`target_refusal`] has its own tests.
-pub fn check_remote_endpoint(raw: &str) -> std::result::Result<(), String> {
-    if cfg!(test) {
-        return Ok(());
+/// OAuth follows URLs another server handed the gateway (its metadata names the token and
+/// registration endpoints, a `401` names the resource metadata), so each is checked with
+/// [`Self::check`] before it is fetched: the client's resolver checks hostnames, but never sees
+/// an IP literal (NAS-1770), nor the port.
+#[derive(Clone)]
+pub struct OutboundClient {
+    http: reqwest::Client,
+    /// `Some` for a private connector: the opened ranges its URLs may also reach.
+    private: Option<Arc<EgressPolicy>>,
+}
+
+impl OutboundClient {
+    /// For a public connector: `http` is the public-only client.
+    pub fn public(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            private: None,
+        }
     }
-    let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
-    match target_refusal(&url) {
-        Some(why) => Err(format!("refused a request to {why}")),
-        None => Ok(()),
+
+    /// For a private connector: `http` is [`private_http_client`] over `policy`.
+    pub fn private(http: reqwest::Client, policy: Arc<EgressPolicy>) -> Self {
+        Self {
+            http,
+            private: Some(policy),
+        }
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Refuse `raw` unless this client may send a request to it. Public rules: not `localhost`,
+    /// not a private or internal IP literal (a hostname is checked by the resolver when it
+    /// connects). Private rules: every address the host resolves to is public, or inside an
+    /// opened range on the URL's port.
+    ///
+    /// The crate's own tests run OAuth servers on `127.0.0.1` with a plain client, so this check
+    /// is off in them; [`target_refusal`] and [`classify_url`] have their own tests.
+    pub async fn check(&self, raw: &str) -> std::result::Result<(), String> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
+        let refusal = match &self.private {
+            None => target_refusal(&url),
+            Some(policy) => classify_url(policy, &url)
+                .await
+                .err()
+                .map(|why| format!("{raw} ({why})")),
+        };
+        match refusal {
+            Some(why) => Err(format!("refused a request to {why}")),
+            None => Ok(()),
+        }
     }
 }
 
@@ -307,22 +425,12 @@ fn is_plain_url_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-._~/?#&=%:@+,;!$*[]".contains(c)
 }
 
-/// Validate that `raw` is an `http(s)` URL whose host does not resolve to a
-/// private/internal address. Returns `BadRequest` otherwise.
-pub async fn validate_public_url(raw: &str) -> Result<()> {
-    // Opt-in bypass for local dev / tests (loopback backends). MUST stay unset in
-    // production — leaving it off is what makes the guard effective.
-    if private_urls_allowed() {
-        return Ok(());
-    }
-    check_public_url(raw).await.map_err(McpError::BadRequest)
-}
-
-/// The check behind [`validate_public_url`], with no bypass: `raw` must be an
-/// `http(s)` URL, and every address its host resolves to must be public.
-/// `Err` carries a message fit for a 400 body.
+/// The public-only URL check, with no bypass: `raw` must be an `http(s)` URL, and
+/// every address its host resolves to must be public. `Err` carries a message fit
+/// for a 400 body. (Connectors use [`classify_connector_url`], which also knows the
+/// private networks an operator opened.)
 ///
-/// Also used for agents registered by URL (`nasiko_server::catalog`), which
+/// Used for agents registered by URL (`nasiko_server::catalog`), which
 /// the agent proxy reaches the same way the gateway reaches an MCP server.
 /// Each caller owns its own opt-in for private URLs.
 pub async fn check_public_url(raw: &str) -> std::result::Result<(), String> {
@@ -354,6 +462,96 @@ pub async fn check_public_url(raw: &str) -> std::result::Result<(), String> {
         return Err("url host did not resolve".to_string());
     }
     Ok(())
+}
+
+/// Where a connector's URL is, for [`classify_connector_url`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlNetwork {
+    /// Every address the host resolves to is public.
+    Public,
+    /// At least one address is inside a range the operator opened, on its port; the rest are
+    /// public. Only an admin may save such a connector.
+    Private,
+}
+
+/// Validate a connector's URL and say where it is. `raw` must be an `http(s)` URL, and every
+/// address its host resolves to must be public, or private inside an opened range on the URL's
+/// port; anything else is `BadRequest`, with the message today's public-only check gives.
+///
+/// The `MCP_ALLOW_PRIVATE_URLS` development bypass passes every URL as `Public`.
+pub async fn classify_connector_url(policy: &EgressPolicy, raw: &str) -> Result<UrlNetwork> {
+    if private_urls_allowed() {
+        return Ok(UrlNetwork::Public);
+    }
+    let url =
+        reqwest::Url::parse(raw).map_err(|e| McpError::BadRequest(format!("invalid url: {e}")))?;
+    classify_url(policy, &url)
+        .await
+        .map_err(McpError::BadRequest)
+}
+
+/// The check behind [`classify_connector_url`] and a private [`OutboundClient::check`].
+async fn classify_url(
+    policy: &EgressPolicy,
+    url: &reqwest::Url,
+) -> std::result::Result<UrlNetwork, String> {
+    if private_urls_allowed() {
+        return Ok(UrlNetwork::Public);
+    }
+    match url.scheme() {
+        "http" | "https" => {}
+        s => return Err(format!("unsupported url scheme '{s}' (use http/https)")),
+    }
+    let host = url.host_str().ok_or("url has no host")?;
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err("url host is not allowed (loopback)".to_string());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    // `host_str` keeps an IPv6 literal's brackets, which `lookup_host` doesn't take.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("cannot resolve url host: {e}"))?;
+    let mut network = None;
+    for sa in addrs {
+        match policy.reach(sa.ip(), port) {
+            Reach::Denied => {
+                return Err("url resolves to a disallowed (private/internal) address".to_string());
+            }
+            Reach::Private => network = Some(UrlNetwork::Private),
+            Reach::Public => {
+                network.get_or_insert(UrlNetwork::Public);
+            }
+        }
+    }
+    network.ok_or_else(|| "url host did not resolve".to_string())
+}
+
+/// Whether a saved private network connector's URL is still open under `policy`, asked
+/// before every call. Its address was checked when it was saved, but `MCP_PRIVATE_NETWORKS`
+/// may have changed since, and the private client's resolver sees neither the port nor an
+/// IP literal (one is never resolved). So the port must still be opened by some entry, and
+/// an IP literal must still be reachable on it; a hostname's addresses are checked by the
+/// resolver on every connect.
+pub fn private_url_still_open(policy: &EgressPolicy, raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return false;
+    };
+    if !policy.opens_port(port) {
+        return false;
+    }
+    match host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        Ok(ip) => policy.reach(ip, port) != Reach::Denied,
+        Err(_) => true,
+    }
 }
 
 /// True if `ip` is loopback / private / link-local / unspecified / otherwise
@@ -400,6 +598,7 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nasiko_config::PrivateNetwork;
     use std::net::Ipv6Addr;
 
     #[test]
@@ -727,6 +926,192 @@ mod tests {
             validate_connector_headers(["X-Api-Key", "Metadata-Flavor"]),
             Err(McpError::BadRequest(_))
         ));
+    }
+
+    fn opened(networks: &str) -> EgressPolicy {
+        EgressPolicy::new(
+            nasiko_config::parse_private_networks(Some(networks)).unwrap(),
+            [],
+        )
+    }
+
+    // IP literals resolve without DNS, so these stay hermetic.
+    #[tokio::test]
+    async fn a_connector_url_is_public_private_or_refused() {
+        let policy = opened("10.20.0.0/16:8000");
+        let classify = |url: &'static str| {
+            let policy = policy.clone();
+            async move { classify_connector_url(&policy, url).await }
+        };
+        assert_eq!(
+            classify("https://93.184.216.34/mcp").await.unwrap(),
+            UrlNetwork::Public
+        );
+        assert_eq!(
+            classify("http://10.20.1.5:8000/mcp").await.unwrap(),
+            UrlNetwork::Private
+        );
+        assert_eq!(
+            classify("http://[::ffff:10.20.1.5]:8000/mcp")
+                .await
+                .unwrap(),
+            UrlNetwork::Private
+        );
+        for refused in [
+            "http://10.20.1.5:8001/mcp",
+            "http://10.20.1.5/mcp",
+            "http://10.21.0.1:8000/mcp",
+            "http://169.254.169.254:8000/latest/meta-data/",
+            "http://127.0.0.1:8000/mcp",
+            "http://localhost:8000/mcp",
+            "ftp://10.20.1.5:8000/mcp",
+            "not a url",
+        ] {
+            assert!(
+                matches!(classify(refused).await, Err(McpError::BadRequest(_))),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_nothing_opened_a_private_url_is_refused_as_before() {
+        let public_only = EgressPolicy::default();
+        let err = classify_connector_url(&public_only, "http://10.20.1.5:8000/mcp")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("url resolves to a disallowed (private/internal) address"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_saved_private_url_is_rechecked_against_the_current_policy() {
+        let policy = opened("10.0.0.0/24:8000");
+        // Still opened: the entry's address and port, and a hostname on that port.
+        assert!(private_url_still_open(&policy, "http://10.0.0.5:8000/mcp"));
+        assert!(private_url_still_open(
+            &policy,
+            "http://mcp.corp.internal:8000/mcp"
+        ));
+        // A public address stays reachable, as it would be for any connector.
+        assert!(private_url_still_open(
+            &policy,
+            "http://93.184.216.34:8000/mcp"
+        ));
+        // The port was closed, explicitly or by the scheme's default.
+        assert!(!private_url_still_open(&policy, "http://10.0.0.5:9000/mcp"));
+        assert!(!private_url_still_open(
+            &policy,
+            "https://mcp.corp.internal/mcp"
+        ));
+        // An IP literal outside every opened range is never resolved, so only this catches it.
+        assert!(!private_url_still_open(&policy, "http://10.9.9.9:8000/mcp"));
+        assert!(!private_url_still_open(
+            &policy,
+            "http://169.254.169.254:8000/"
+        ));
+        assert!(!private_url_still_open(&policy, "not a url"));
+    }
+
+    async fn one_answer_server(reply: &'static str) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn the_private_client_reaches_an_opened_range_and_nothing_else() {
+        let addr = one_answer_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        // A hostname, so the request goes through the resolver.
+        let url = format!("http://localhost:{}/mcp", addr.port());
+
+        let opened = EgressPolicy::opening_loopback_for_tests(vec![PrivateNetwork {
+            range: nasiko_config::private_networks::IpRange::parse("127.0.0.1").unwrap(),
+            port: addr.port(),
+        }]);
+        let reached = private_http_client(Arc::new(opened), &[])
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reached.text().await.unwrap(), "ok");
+
+        let closed = private_http_client(Arc::new(EgressPolicy::default()), &[])
+            .get(&url)
+            .send()
+            .await;
+        assert!(closed.is_err(), "a range nobody opened must not resolve");
+    }
+
+    #[tokio::test]
+    async fn the_private_client_follows_no_redirect_off_its_origin() {
+        let addr = one_answer_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://10.0.0.9:8000/mcp\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let opened = EgressPolicy::opening_loopback_for_tests(vec![PrivateNetwork {
+            range: nasiko_config::private_networks::IpRange::parse("127.0.0.1").unwrap(),
+            port: addr.port(),
+        }]);
+        let err = private_http_client(Arc::new(opened), &[])
+            .get(format!("http://localhost:{}/mcp", addr.port()))
+            .send()
+            .await
+            .expect_err("a redirect to another origin must not be followed");
+        assert!(err.is_redirect(), "{err}");
+    }
+
+    const TEST_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBcDCCARagAwIBAgIUHWQ/F0ignZ7BwS5sD9w3pyjLomgwCgYIKoZIzj0EAwIw
+HTEbMBkGA1UEAwwSbmFzaWtvLW1jcC10ZXN0LWNhMCAXDTI2MTIwOTExMDc1MVoY
+DzIxMjYxMTE1MTEwNzUxWjAdMRswGQYDVQQDDBJuYXNpa28tbWNwLXRlc3QtY2Ew
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ7nbfSJ1DrK4sY+ISzD/FamqrNqggI
+ZchJIj5K+a8lk5kHj+SQok48bSmHsT0YS+2ulMqItJK2FeYOewUY1c3UozIwMDAd
+BgNVHQ4EFgQUsJ2bPo68O9DG/hiDQ/a9B6y+dY8wDwYDVR0TAQH/BAUwAwEB/zAK
+BggqhkjOPQQDAgNIADBFAiEAsvozZ7PavdyTRN5mLeL1d2OUbJ+ZIZQgd6yJNUcN
+UFgCIA6Xaf++ltDpovvIfY/hI7Mg9r1tLUy1njpvYBux7Xje
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn the_extra_ca_bundle_must_hold_a_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let bundle = write("ca.pem", &format!("{TEST_CA}{TEST_CA}"));
+        assert_eq!(load_extra_roots(&bundle).unwrap().len(), 2);
+
+        let empty = write("empty.pem", "");
+        assert!(
+            load_extra_roots(&empty)
+                .unwrap_err()
+                .contains("no PEM certificate")
+        );
+        let missing = dir.path().join("missing.pem");
+        assert!(
+            load_extra_roots(&missing.to_string_lossy())
+                .unwrap_err()
+                .contains("cannot read")
+        );
+        // A certificate is accepted by the client builder too.
+        let roots = load_extra_roots(&bundle).unwrap();
+        private_http_client(Arc::new(EgressPolicy::default()), &roots);
     }
 
     #[tokio::test]

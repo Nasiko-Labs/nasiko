@@ -133,6 +133,8 @@ nasiko-bench-support = { workspace = true }
 nasiko-harness-shim = { workspace = true }
 # A phone's signing key, for the device pairing / signed-resolve tests.
 p256 = { workspace = true }
+# mcp_private_networks runs its "private" MCP servers on loopback.
+nasiko-mcp-gateway = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "control_plane"

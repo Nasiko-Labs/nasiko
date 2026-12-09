@@ -90,6 +90,10 @@ pub struct McpConnector {
     // column existed).
     pub setup_status: Option<String>,
     pub setup_error: Option<String>,
+    /// The URL is on a private network the operator opened (`MCP_PRIVATE_NETWORKS`):
+    /// reached through the private client, and only an admin may set or change it
+    /// (`0137_mcp_connector_private_network.sql`).
+    pub private_network: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -160,6 +164,8 @@ pub struct NewConnector {
     pub oauth_scopes: Option<String>,
     /// See [`McpConnector::oauth_send_resource`].
     pub oauth_send_resource: Option<bool>,
+    /// See [`McpConnector::private_network`].
+    pub private_network: bool,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -237,9 +243,9 @@ pub async fn create_connector(db: &PgPool, c: &NewConnector) -> Result<McpConnec
               instructions, auth_config_id, auth_scheme, use_composio_managed,
               url, transport, auth_type, url_param_name, credential_header_name,
               headers, is_active, source_kind, auto_enable, build_status,
-              oauth_scopes, oauth_send_resource)
+              oauth_scopes, oauth_send_resource, private_network)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-                   $21,$22)
+                   $21,$22,$23)
            RETURNING *"#,
     )
     .bind(&c.provider_type)
@@ -264,6 +270,7 @@ pub async fn create_connector(db: &PgPool, c: &NewConnector) -> Result<McpConnec
     .bind(&c.build_status)
     .bind(&c.oauth_scopes)
     .bind(c.oauth_send_resource)
+    .bind(c.private_network)
     .fetch_one(db)
     .await?;
     Ok(row)
@@ -513,27 +520,6 @@ pub async fn list_auto_enabled_system_connector_ids(
     Ok(ids)
 }
 
-/// True when `user_id` owns `agent_id` or holds a direct `user` grant on it.
-/// Public-only access does not count: such agents need approval to read the
-/// user's workspace (see `protocol::workspace_read_needs_approval`).
-pub async fn agent_owned_or_granted(db: &PgPool, agent_id: Uuid, user_id: Uuid) -> Result<bool> {
-    let ok = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS (
-             SELECT 1 FROM agents a
-             WHERE a.id = $1 AND a.deleted_at IS NULL
-               AND (a.owner_id = $2
-                    OR EXISTS (SELECT 1 FROM agent_grants g
-                               WHERE g.agent_id = a.id
-                                 AND g.grant_type = 'user'
-                                 AND g.grantee_id = $2::text)))"#,
-    )
-    .bind(agent_id)
-    .bind(user_id)
-    .fetch_one(db)
-    .await?;
-    Ok(ok)
-}
-
 pub async fn list_coding_agent_owner_toolkit_ids(db: &PgPool, agent_id: Uuid) -> Result<Vec<Uuid>> {
     let ids = sqlx::query_scalar::<_, Uuid>(
         r#"SELECT uc.connector_id
@@ -608,6 +594,8 @@ pub struct UpdateConnector {
     pub oauth_scopes: Option<String>,
     /// `None` leaves it unchanged; `Some(None)` resets to NULL (discovery decides).
     pub oauth_send_resource: Option<Option<bool>>,
+    /// Set whenever `url` is: what the new URL was classified as.
+    pub private_network: Option<bool>,
 }
 
 /// Partial-update a connector. Uses COALESCE so omitted (`None`) fields keep
@@ -628,7 +616,8 @@ pub async fn update_connector(db: &PgPool, id: Uuid, u: &UpdateConnector) -> Res
              is_active = COALESCE($12, is_active),
              oauth_scopes = CASE WHEN $13::text IS NULL THEN oauth_scopes
                                  ELSE NULLIF(BTRIM($13::text), '') END,
-             oauth_send_resource = CASE WHEN $15 THEN $14 ELSE oauth_send_resource END
+             oauth_send_resource = CASE WHEN $15 THEN $14 ELSE oauth_send_resource END,
+             private_network = COALESCE($16, private_network)
            WHERE id = $1
            RETURNING *"#,
     )
@@ -647,6 +636,7 @@ pub async fn update_connector(db: &PgPool, id: Uuid, u: &UpdateConnector) -> Res
     .bind(&u.oauth_scopes)
     .bind(u.oauth_send_resource.flatten())
     .bind(u.oauth_send_resource.is_some())
+    .bind(u.private_network)
     .fetch_one(db)
     .await?;
     Ok(row)

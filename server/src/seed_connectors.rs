@@ -194,7 +194,15 @@ async fn find_or_register(
             return None;
         }
     }
-    match connectors::register_connector(&state.mcp, owner_id, into_input(spec)).await {
+    match connectors::register_connector(
+        &state.mcp,
+        owner_id,
+        into_input(spec),
+        // The operator configured SEED_CONNECTORS, so its entries may use MCP_PRIVATE_NETWORKS.
+        connectors::PrivateNetworkAccess::Allowed,
+    )
+    .await
+    {
         Ok(c) => Some(c.id),
         Err(e) => {
             warn!(connector = %name, %e, "failed to seed connector");

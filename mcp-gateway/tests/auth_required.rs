@@ -271,6 +271,7 @@ fn composio_session(url: &str, toolkit_to_connector: HashMap<String, Uuid>) -> R
             headers: HashMap::new(),
             transport: "streamable_http".into(),
             trusted: false,
+            private_network: false,
             system: false,
             tool_names: vec![],
             instructions: None,

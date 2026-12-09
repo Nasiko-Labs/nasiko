@@ -352,6 +352,12 @@ pub struct MCPServerConfig {
     /// only in `credentials::build_server_config`, like `trusted`.
     #[serde(default)]
     pub system: bool,
+    /// The backend is on a private network the operator opened (`MCP_PRIVATE_NETWORKS`), so it is
+    /// reached through the private client, which accepts those ranges, instead of the public-only
+    /// one. Copied from the connector row in `credentials::build_server_config`; never set from
+    /// external input. `default` keeps configs cached before this field read as public.
+    #[serde(default)]
+    pub private_network: bool,
     /// Bare tool names this backend owns; populated only for system backends,
     /// from the synced `mcp_connector_tools` catalog, so bare-name routing is
     /// exact (`router::route_tool` matches against this, never a naming

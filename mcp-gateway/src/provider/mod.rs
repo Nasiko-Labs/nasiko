@@ -217,7 +217,8 @@ pub struct Providers {
 }
 
 impl Providers {
-    pub fn new(http: reqwest::Client, config: &McpConfig) -> Self {
+    /// `private` is the client for private-network connectors (`net::private_http_client`).
+    pub fn new(http: reqwest::Client, config: &McpConfig, private: reqwest::Client) -> Self {
         let composio = match config.composio_api_key.as_ref() {
             Some(key) => ComposioSlot::new(
                 Arc::new(ComposioProvider::new(
@@ -245,7 +246,8 @@ impl Providers {
                 crate::net::guarded_http_client_no_reuse(),
                 crate::net::trusted_http_client(),
             )
-            .with_composio_client(crate::net::guarded_http_client()),
+            .with_composio_client(crate::net::guarded_http_client())
+            .with_private_client(private),
         }
     }
 
