@@ -142,7 +142,6 @@ async fn fake_llm() -> String {
 
 #[tokio::test]
 #[serial]
-#[ignore = "run_dynamic_workflow now queues on the MAF worker; needs a worker harness"]
 async fn planner_fans_out_to_three_agents_concurrently() {
     let server = common::TestServer::start().await;
     let db = server.db.clone();
@@ -153,30 +152,62 @@ async fn planner_fans_out_to_three_agents_concurrently() {
     .fetch_one(&db)
     .await
     .unwrap();
+    let load = Load::default();
+    let agent_url = slow_agent(load.clone()).await;
     let mut roster = Vec::new();
     for name in ["dp-a", "dp-b", "dp-c"] {
         let id: Uuid = sqlx::query_scalar(
             "INSERT INTO agents (name, owner_id, image, status, url) \
-             VALUES ($1, $2, 'x:1.0.0', 'running', '') RETURNING id",
+             VALUES ($1, $2, 'x:1.0.0', 'running', $3) RETURNING id",
         )
         .bind(name)
         .bind(user)
+        .bind(&agent_url)
         .fetch_one(&db)
         .await
         .unwrap();
         roster.push(DelegateAgent {
             id,
             name: name.into(),
-            endpoint: String::new(),
+            endpoint: agent_url.clone(),
         });
     }
 
-    let load = Load::default();
-    let agent_url = slow_agent(load.clone()).await;
     let llm_url = fake_llm().await;
-    let _ = (agent_url, Unmetered, At(String::new()));
-    let redis =
-        nasiko_redis::SharedRedis::new(redis::Client::open("redis://127.0.0.1:6379").unwrap());
+    let redis_client = redis::Client::open("redis://127.0.0.1:6379").unwrap();
+    let redis = nasiko_redis::SharedRedis::new(redis_client.clone());
+    // The real MAF worker: the tool queues the run, the worker drives the DAG and calls the
+    // stub agents through `At`, and lanes flow back over Redis.
+    nasiko_orchestrator::maf::start_worker(
+        db.clone(),
+        redis_client,
+        reqwest::Client::new(),
+        nasiko_orchestrator::maf::AgentCalls {
+            client: reqwest::Client::new(),
+            meter: Arc::new(Unmetered),
+            outbound: Arc::new(nasiko_orchestrator::outbound::NoOutboundPrefix),
+            clock: nasiko_types::agent_clock::AgentClock::OFF,
+            targets: Arc::new(At(agent_url.clone())),
+        },
+        Arc::new(nasiko_flow::FlowGuard::new(
+            redis.clone(),
+            Default::default(),
+        )),
+        nasiko_orchestrator::maf::WorkerConfig {
+            llm: nasiko_orchestrator::maf::LlmConfig {
+                api_key: "k".into(),
+                base_url: Some(llm_url.clone()),
+                model: "fake-model".into(),
+            },
+            ledger: Arc::new(nasiko_pricing::NoUsageLedger),
+            signals: Arc::new(nasiko_types::signal::SwappableSignalSink::default()),
+            backend: None,
+            concurrency: 2,
+            heartbeat: Duration::from_secs(5),
+        },
+        Arc::new(nasiko_hitl::PgHitlStore::new(db.clone())),
+        Arc::new(nasiko_orchestrator::maf::runner::LinearMafExecutor),
+    );
     let deps = DelegateDeps {
         db: db.clone(),
         redis: redis.clone(),
@@ -200,7 +231,11 @@ async fn planner_fans_out_to_three_agents_concurrently() {
     orch.init().await.unwrap();
     let result = orch.run("do a, b and c").await.expect("turn finishes");
 
-    assert_eq!(load.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        load.calls.load(Ordering::SeqCst),
+        3,
+        "turn result: {result:?}"
+    );
     assert_eq!(
         load.peak.load(Ordering::SeqCst),
         3,
