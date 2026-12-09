@@ -148,13 +148,17 @@ export function ProviderGlyph({ provider }: { provider: string }) {
   )
 }
 
-/** The monogram's tints, as the Marketplace's tiles: a chart series' fill under its edge shade. */
+/**
+ * The monogram's tints, as the Marketplace's tiles: a chart series' fill. The letter is in the text's ink, not the
+ * series' edge shade as the Marketplace's icons are: an edge shade on its own tint is 3.1-3.6:1, under the 4.5:1 text
+ * needs (axe, `e2e/demo.spec.ts`).
+ */
 const TINTS = [
-  'bg-chart-1/15 text-chart-1-edge',
-  'bg-chart-2/25 text-chart-2-edge',
-  'bg-chart-3/15 text-chart-3-edge',
-  'bg-chart-4/25 text-chart-4-edge',
-  'bg-chart-5/20 text-chart-5-edge',
+  'bg-chart-1/15 text-foreground',
+  'bg-chart-2/25 text-foreground',
+  'bg-chart-3/15 text-foreground',
+  'bg-chart-4/25 text-foreground',
+  'bg-chart-5/20 text-foreground',
 ] as const
 
 /**

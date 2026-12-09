@@ -6,7 +6,7 @@
  * - Simple Icons (CC0) paths: OpenAI, Anthropic, Gemini and AWS from 13.21.0, Mistral and Azure from 16.40.0. Colours:
  *   Gemini and Mistral are Simple Icons' brand hex; Azure's blue and AWS's orange are those brands' own (Simple Icons'
  *   AWS navy does not show on a dark theme).
- * - The provider's own site, 2026-12-08 (their marks, used to name them; not openly licensed): Together AI (the nav
+ * - The provider's own site, 2026-12-08 (their marks, used only to name them; no open grant): Together AI (the nav
  *   logo's three shapes, in its colours), Fireworks (`/icon.svg`), Novita (`/logo/logo_small.svg`).
  * - Coding harnesses (the LLM router's agents table): Claude Code is Claude's mark in its clay, Codex is OpenAI's, and
  *   Cursor its own (Simple Icons 13.21.0, as `overview/map/brands.ts`).
