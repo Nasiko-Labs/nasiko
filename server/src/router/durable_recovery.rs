@@ -17,7 +17,7 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::agent_resolver::{Caller, resolve_target};
+use crate::agent_resolver::{Caller, ResolveError, resolve_target};
 use crate::agent_wake::AgentWake;
 use crate::state::AppState;
 
@@ -73,28 +73,65 @@ pub(crate) struct AgentHop {
     pub traceparent: String,
 }
 
+/// Agent statuses a replacement workload passes through on its way back to `running`: a poll that
+/// meets one keeps waiting. Any other status the resolver refuses (`stopped`, `failed`, `crashed`
+/// from the crash guardian, `registered`, ...) is set by an operator or a reconciler, not by the
+/// restart, and does not clear on its own.
+const TRANSITIONAL_STATUSES: [&str; 3] = ["deploying", "starting", "pending"];
+
+/// Why a poll could not be sent to the agent.
+#[derive(Debug)]
+pub(crate) enum Unreachable {
+    /// It may be reachable shortly (a replacement pod coming up); poll again.
+    NotYet(String),
+    /// Waiting will not change it; stop recovering.
+    Never(String),
+}
+
+/// Sorts a resolve failure into wait or give up. Retried: a row that says running while its
+/// workload does not yet (`WorkloadDown`, the replacement pod is pending), a park racing the
+/// request, a missing endpoint (the live lookup can fail while the pod is replaced and an
+/// in-cluster agent has no stored URL to fall back to), a database error, and a transitional
+/// status. Given up: a deleted agent and any other status.
+fn unreachable(error: &ResolveError) -> Unreachable {
+    let problem = error.to_string();
+    match error {
+        ResolveError::NotFound => Unreachable::Never(problem),
+        ResolveError::NotRunning(status) if !TRANSITIONAL_STATUSES.contains(&status.as_str()) => {
+            Unreachable::Never(problem)
+        }
+        ResolveError::NotRunning(_)
+        | ResolveError::WorkloadDown(_)
+        | ResolveError::ParkedMidRequest(_)
+        | ResolveError::NoEndpoint(_)
+        | ResolveError::Db(_) => Unreachable::NotYet(problem),
+    }
+}
+
 /// Where `agent_id` is reached now, through the same seams a dispatch uses: the wake, then the
 /// resolver (live runtime address, the injection proxy when memory is on, else the stored URL).
 /// Resolving this agent's own id is what keeps a poll from reaching another agent that took over
-/// the cut pod's address. `Err` says why it is not reachable yet; the caller retries.
+/// the cut pod's address. A refused wake is retried (a wake fails or is declined for reasons that
+/// pass); a harness agent, which has no endpoint at all, is given up on.
 pub(crate) async fn current_hop(
     state: &AppState,
     agent_id: Uuid,
     flow_id: &str,
     traceparent: &str,
-) -> Result<AgentHop, String> {
+) -> Result<AgentHop, Unreachable> {
     state
         .agent_wake
         .before_forward(agent_id, Some(flow_id))
-        .await?;
+        .await
+        .map_err(Unreachable::NotYet)?;
     let caller = Caller {
         flow_id: Some(flow_id.to_owned()),
     };
     let target = resolve_target(state, agent_id, &caller)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| unreachable(&error))?
         .into_forward_target()
-        .ok_or_else(|| "the agent has no endpoint".to_string())?;
+        .ok_or_else(|| Unreachable::Never("a harness agent has no endpoint".to_string()))?;
     Ok(AgentHop {
         url: target.url,
         headers: target.headers,
@@ -117,7 +154,7 @@ pub(crate) async fn await_task<F, Fut>(
 ) -> Option<Value>
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = Result<AgentHop, String>>,
+    Fut: Future<Output = Result<AgentHop, Unreachable>>,
 {
     let deadline = recovery_deadline(turn_deadline, Instant::now());
     await_task_every(
@@ -158,7 +195,7 @@ async fn await_task_every<F, Fut>(
 ) -> Option<Value>
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = Result<AgentHop, String>>,
+    Fut: Future<Output = Result<AgentHop, Unreachable>>,
 {
     let mut polls = 0_u32;
     let mut last_problem = String::new();
@@ -168,7 +205,12 @@ where
         let poll_once = async {
             match next_hop().await {
                 Ok(hop) => get_task(client, &hop, agent_task_id).await,
-                Err(problem) => Reply::Retry(format!("agent not resolvable: {problem}")),
+                Err(Unreachable::NotYet(problem)) => {
+                    Reply::Retry(format!("agent not reachable yet: {problem}"))
+                }
+                Err(Unreachable::Never(problem)) => {
+                    Reply::GiveUp(format!("agent not reachable: {problem}"))
+                }
             }
         };
         let Ok(reply) = tokio::time::timeout_at(deadline, poll_once).await else {
@@ -323,7 +365,9 @@ mod tests {
     const TEST_POLL: Duration = Duration::from_millis(10);
 
     /// A hop source that resolves to `hop` on every poll.
-    fn fixed(hop: &AgentHop) -> impl Fn() -> std::future::Ready<Result<AgentHop, String>> + use<> {
+    fn fixed(
+        hop: &AgentHop,
+    ) -> impl Fn() -> std::future::Ready<Result<AgentHop, Unreachable>> + use<> {
         let hop = hop.clone();
         move || std::future::ready(Ok(hop.clone()))
     }
@@ -565,7 +609,7 @@ mod tests {
                 *n += 1;
                 let hop = match *n {
                     // The replacement pod is not ready yet.
-                    1 => Err("agent workload is not running".to_string()),
+                    1 => Err(unreachable(&ResolveError::WorkloadDown("Pending".into()))),
                     2 => Ok(AgentHop {
                         url: dead.clone(),
                         ..live.clone()
@@ -589,6 +633,65 @@ mod tests {
         assert_eq!(got["status"]["state"], "TASK_STATE_COMPLETED");
         assert_eq!(*resolves.lock().unwrap(), 3);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Polls with a hop source that always fails with `error`; returns the result and how many
+    /// times the agent was resolved.
+    async fn poll_unresolvable(error: fn() -> ResolveError) -> (Option<Value>, u32) {
+        let resolves = Arc::new(Mutex::new(0_u32));
+        let next_hop = {
+            let resolves = resolves.clone();
+            move || {
+                *resolves.lock().unwrap() += 1;
+                std::future::ready(Err(unreachable(&error())))
+            }
+        };
+        let got = await_task_every(
+            &reqwest::Client::new(),
+            next_hop,
+            "agent-task-1",
+            Instant::now() + Duration::from_millis(200),
+            TEST_POLL,
+        )
+        .await;
+        let resolves = *resolves.lock().unwrap();
+        (got, resolves)
+    }
+
+    #[tokio::test]
+    async fn await_task_gives_up_at_once_on_a_deleted_agent() {
+        let (got, resolves) = poll_unresolvable(|| ResolveError::NotFound).await;
+        assert!(got.is_none());
+        assert_eq!(resolves, 1);
+    }
+
+    #[tokio::test]
+    async fn await_task_gives_up_at_once_on_a_stopped_or_crashed_agent() {
+        let settled: [fn() -> ResolveError; 3] = [
+            || ResolveError::NotRunning("stopped".into()),
+            || ResolveError::NotRunning("crashed".into()),
+            || ResolveError::NotRunning("failed".into()),
+        ];
+        for error in settled {
+            let (got, resolves) = poll_unresolvable(error).await;
+            assert!(got.is_none());
+            assert_eq!(resolves, 1, "{:?}", error());
+        }
+    }
+
+    #[tokio::test]
+    async fn await_task_keeps_polling_an_agent_that_is_coming_back() {
+        let coming_back: [fn() -> ResolveError; 4] = [
+            || ResolveError::NotRunning("deploying".into()),
+            || ResolveError::WorkloadDown("Pending".into()),
+            || ResolveError::ParkedMidRequest("waking".into()),
+            || ResolveError::NoEndpoint("agent".into()),
+        ];
+        for error in coming_back {
+            let (got, resolves) = poll_unresolvable(error).await;
+            assert!(got.is_none());
+            assert!(resolves > 1, "{:?}", error());
+        }
     }
 
     fn frame_data(frame: &bytes::Bytes) -> String {

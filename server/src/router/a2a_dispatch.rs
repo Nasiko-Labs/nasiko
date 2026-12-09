@@ -2039,7 +2039,6 @@ async fn agent_stream(
                                 // calls are only accepted for a running flow. `can_resume` is
                                 // checked last so only a reply that ended mid-task ever queries.
                                 let may_recover = !recovered
-                                    && final_disposition == a2a::StreamDisposition::Continue
                                     && !cut.as_ref().is_some_and(reqwest::Error::is_timeout);
                                 if may_recover
                                     && let Some(open_task_id) = last_task.as_ref().filter(|o| !o.terminal).map(|o| o.task_id.clone())
