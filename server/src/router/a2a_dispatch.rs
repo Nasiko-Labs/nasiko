@@ -377,7 +377,13 @@ pub async fn a2a_dispatch_handler(
         }
         agent_stream(&state, dispatch)
             .await
-            .map(|events| Sse::new(events).into_response())
+            // Recovering a cut reply can leave the client waiting minutes with nothing sent; a
+            // proxy in between can cut a connection that stays idle that long.
+            .map(|events| {
+                Sse::new(events)
+                    .keep_alive(KeepAlive::default())
+                    .into_response()
+            })
     } else {
         orchestrator_stream(
             &state,
