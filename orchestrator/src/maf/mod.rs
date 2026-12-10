@@ -1,8 +1,11 @@
 // ── MAF (Multi-Agent Flow) orchestrator ──────────────────────────────────────
 pub mod decomposer;
+pub mod delegate;
 pub mod executor;
+pub mod lanes;
 pub mod llm;
 pub mod planner;
+pub mod progress;
 pub mod runner;
 pub mod stop;
 pub mod types;

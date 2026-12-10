@@ -485,12 +485,16 @@ fn run_as_user(spec: &DeploymentSpec) -> Option<String> {
 
 /// A named-volume mount of `volume`'s `subpath` at `target` (Docker's `volume-subpath`).
 /// Shared with the sandbox provider so both lay the workspace mount out identically.
+/// `no_copy: true` disables Docker's volume copy-up, which would otherwise overwrite an
+/// empty subpath's `65534:65534` ownership (set by `ensure_agent_memory_subdir`) with the
+/// image's `WORKDIR` `root:root` metadata on container creation.
 fn volume_subpath_mount(target: &str, volume: &str, subpath: &str) -> Mount {
     Mount {
         target: Some(target.to_owned()),
         source: Some(volume.to_owned()),
         typ: Some(MountTypeEnum::VOLUME),
         volume_options: Some(MountVolumeOptions {
+            no_copy: Some(true),
             subpath: Some(subpath.to_owned()),
             ..Default::default()
         }),
@@ -2597,6 +2601,11 @@ mod writable_tests {
         assert_eq!(
             vol_opts.subpath.as_deref(),
             Some(format!("{TEST_OWNER}/test-agent-42").as_str())
+        );
+        assert_eq!(
+            vol_opts.no_copy,
+            Some(true),
+            "no_copy must be set so Docker copy-up does not overwrite 65534:65534 ownership"
         );
     }
 
