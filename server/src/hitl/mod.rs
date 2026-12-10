@@ -22,7 +22,7 @@ use nasiko_hitl::{
     AUTH_OUTCOME_CONFIRMED, AUTH_OUTCOME_DENIED, AUTH_REPLY_AUTHORIZED, FailureKind, HitlOrigin,
     HitlRequest, NewHitlRequest, ResumeStatus,
 };
-use nasiko_types::a2a::StreamDisposition;
+use nasiko_types::a2a::{self as a2a, StreamDisposition};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -31,9 +31,10 @@ use crate::agent_wake::AgentWake;
 use crate::hitl::continuation::ContinuationGuard;
 use crate::hitl::lost_task::is_task_not_found;
 use crate::router::a2a_dispatch::{
-    OrchestratorTurn, build_hitl_stream_data, build_pause_question, normalize_agent_event,
-    orchestrator_stream, pause_kind,
+    CLEAN_CLOSE_REASON, OrchestratorTurn, build_hitl_stream_data, build_pause_question,
+    normalize_agent_event, orchestrator_stream, pause_kind, stream_cut_reason,
 };
+use crate::router::durable_recovery::{CutReplyRecovery, RECOVERY_NOTICE};
 use crate::state::AppState;
 use crate::telemetry::agent_request::RequestOutcome;
 
@@ -561,6 +562,15 @@ async fn deliver(state: AppState, row: HitlRequest) {
         // Each delivery is one request in flight to the agent; the backoff between redeliveries
         // is not.
         let mut in_flight = state.genai_metrics.begin_agent_request(&agent_id_str);
+        // A durable agent's reply cut off mid-task is recovered within this send's own budget.
+        let mut recovery = CutReplyRecovery::new(
+            state.clone(),
+            row.agent_id,
+            flow_ctx.flow_id.clone(),
+            crate::telemetry::traceparent_for(&flow_ctx),
+            tokio::time::Instant::now()
+                + Duration::from_secs(AGENT_RESUME_REQUEST_TIMEOUT_SECS as u64),
+        );
         let attempt = post_resume(
             &build_req,
             &req_body,
@@ -568,6 +578,7 @@ async fn deliver(state: AppState, row: HitlRequest) {
             &context_id,
             &answer,
             &continuation,
+            &mut recovery,
         )
         .await;
         in_flight.set_outcome(resume_attempt_outcome(&attempt));
@@ -1099,6 +1110,7 @@ async fn post_resume(
     context_id: &str,
     answer: &str,
     continuation: &ContinuationGuard,
+    recovery: &mut CutReplyRecovery,
 ) -> ResumeAttempt {
     let response = match build_req(req_body).send().await {
         Ok(response) => response,
@@ -1121,7 +1133,7 @@ async fn post_resume(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/event-stream"));
     let reply = if is_sse {
-        consume_sse_to_terminal(response, task_id, context_id, continuation).await
+        consume_sse_to_terminal(response, task_id, context_id, continuation, recovery).await
     } else {
         consume_json_to_terminal(
             response,
@@ -1151,23 +1163,69 @@ async fn post_resume(
 /// `agent_proxy.rs`'s own accumulation logic (`artifact_chunk_text`/`task_reply_text`/
 /// `message_parts_text`) rather than re-deriving it. `Err` only on a transport error mid-stream;
 /// a stream that closes with no explicit terminal event is treated as `Completed`, mirroring
-/// `agent_stream`'s own "stream closed" == done assumption for well-behaved agents.
+/// `agent_stream`'s own "stream closed" == done assumption for well-behaved agents. Like
+/// `agent_stream`, a durable agent's reply that ends mid-task is first recovered
+/// ([`CutReplyRecovery`]); one that cannot be ends `Failed` with why it was cut.
 async fn consume_sse_to_terminal(
     response: reqwest::Response,
     task_id: &str,
     context_id: &str,
     continuation: &ContinuationGuard,
+    recovery: &mut CutReplyRecovery,
 ) -> Result<ResumeReply, String> {
-    let mut byte_stream = response.bytes_stream();
+    // Swappable: after a recovery it replays the settled task instead of the dead stream.
+    let mut byte_stream: std::pin::Pin<
+        Box<dyn futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>,
+    > = Box::pin(response.bytes_stream());
     let mut bytes_read = 0usize;
     let mut buffer = String::new();
     let mut last_data: Option<String> = None;
     let mut artifact_text = String::new();
     let mut terminal_text: Option<String> = None;
+    // The task's last state, so a reply that ends while it is still open can be recovered.
+    let mut last_task: Option<crate::agents::open_tasks::Observed> = None;
+    // Why the stream was cut, once a recovery started: the resume's outcome if it settles on
+    // nothing usable.
+    let mut cut_reason: Option<String> = None;
 
-    while let Some(chunk) = byte_stream.next().await {
-        let chunk =
-            chunk.map_err(|e| format!("agent stream broke after {bytes_read} bytes: {e}"))?;
+    loop {
+        let chunk = match byte_stream.next().await {
+            Some(Ok(chunk)) => chunk,
+            ended => {
+                let cut = ended.and_then(Result::err);
+                // A durable agent keeps its task across a pod restart, so the resume is finished
+                // from the agent's `GetTask` (see `durable_recovery`). The resume's flow is still
+                // `running` here, which is what lets the restarted agent's model calls through.
+                if let Some(open_task_id) = recovery.begin(cut.as_ref(), last_task.as_ref()).await {
+                    cut_reason = Some(cut.as_ref().map_or_else(
+                        || CLEAN_CLOSE_REASON.to_string(),
+                        |e| stream_cut_reason(e, AGENT_RESUME_REQUEST_TIMEOUT_SECS as u64),
+                    ));
+                    let notice =
+                        a2a::agent_message(context_id, task_id, a2a::text_part(RECOVERY_NOTICE));
+                    continuation.push(a2a::to_sse_data(&a2a::status_event(
+                        a2a::working_with_message(task_id, context_id, notice),
+                    )));
+                    if let Some(frames) = recovery.settled_frames(&open_task_id).await {
+                        buffer.clear();
+                        byte_stream = Box::pin(futures::stream::iter(frames.into_iter().map(Ok)));
+                        continue;
+                    }
+                }
+                if let Some(reason) = cut_reason {
+                    // A recovery that failed or settled on no usable state: the resume did not
+                    // finish, so it ends with why the reply was cut, as a live turn would.
+                    continuation.push(a2a::to_sse_data(&a2a::status_event(a2a::failed(
+                        task_id, context_id, &reason,
+                    ))));
+                    return Ok((StreamDisposition::Failed, None, None));
+                }
+                if let Some(e) = cut {
+                    return Err(format!("agent stream broke after {bytes_read} bytes: {e}"));
+                }
+                break;
+            }
+        };
         bytes_read += chunk.len();
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
@@ -1197,6 +1255,9 @@ async fn consume_sse_to_terminal(
             continuation.push(normalize_agent_event(data, task_id, context_id));
 
             if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(observed) = crate::agents::open_tasks::observe(&event) {
+                    last_task = Some(observed);
+                }
                 let result = event.get("result").unwrap_or(&event);
                 if let Some(text) = crate::agent_proxy::artifact_chunk_text(result) {
                     artifact_text.push_str(&text);

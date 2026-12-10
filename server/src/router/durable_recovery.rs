@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::agent_resolver::{Caller, ResolveError, resolve_target};
 use crate::agent_wake::AgentWake;
+use crate::agents::open_tasks::Observed;
 use crate::state::AppState;
 
 /// The pause after the first `GetTask` poll; it doubles after each poll that finds the task still
@@ -34,6 +35,10 @@ pub(crate) const RECOVERY_MAX_WAIT: Duration = Duration::from_secs(180);
 /// Each pause is spread by up to this fraction either way, so turns cut at the same moment (a node
 /// lost with many agent pods on it) do not poll in lockstep.
 const POLL_JITTER: f64 = 0.2;
+
+/// Shown while a relay waits for a restarted durable agent to finish its turn.
+pub(crate) const RECOVERY_NOTICE: &str =
+    "The agent restarted while answering; collecting its reply.";
 
 /// Task states in which the agent is still running, so polling continues.
 const IN_PROGRESS_STATES: [&str; 2] = ["submitted", "working"];
@@ -62,6 +67,90 @@ pub(crate) async fn can_resume(db: &PgPool, agent_id: Uuid) -> bool {
             tracing::warn!(%agent_id, %error, "could not check whether the agent can resume a cut reply");
             false
         }
+    }
+}
+
+/// One relay's recovery of a durable agent's reply that ended mid-task: what it needs to find the
+/// agent again (its own id, so a poll never reaches another agent that took over the cut pod's
+/// address), the relay's flow and trace, and the relay's own deadline. Attempted at most once.
+///
+/// Shared by every relay of an agent's reply (direct chat, the HITL resume), which differ only in
+/// what they do with each event, so the decision and the polling live here once.
+pub(crate) struct CutReplyRecovery {
+    state: AppState,
+    agent_id: Uuid,
+    flow_id: String,
+    traceparent: String,
+    deadline: Instant,
+    attempted: bool,
+}
+
+impl CutReplyRecovery {
+    pub(crate) fn new(
+        state: AppState,
+        agent_id: Uuid,
+        flow_id: String,
+        traceparent: String,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            state,
+            agent_id,
+            flow_id,
+            traceparent,
+            deadline,
+            attempted: false,
+        }
+    }
+
+    /// Whether a recovery was started for this relay.
+    pub(crate) fn attempted(&self) -> bool {
+        self.attempted
+    }
+
+    /// Called when the relayed reply ended (`cut` is why; `None` is a clean close) with
+    /// `last_task` the last task state it carried. Returns the id of the task to recover, or
+    /// `None` when there is nothing worth recovering: a recovery was already attempted, the reply
+    /// ran out the relay's own time, the task was closed or never seen, or the agent did not opt in
+    /// ([`can_resume`], checked last so only a reply that ended mid-task ever queries).
+    pub(crate) async fn begin(
+        &mut self,
+        cut: Option<&reqwest::Error>,
+        last_task: Option<&Observed>,
+    ) -> Option<String> {
+        if self.attempted || cut.is_some_and(reqwest::Error::is_timeout) {
+            return None;
+        }
+        let open_task_id = last_task.filter(|o| !o.terminal)?.task_id.clone();
+        if !can_resume(&self.state.db, self.agent_id).await {
+            return None;
+        }
+        self.attempted = true;
+        tracing::info!(
+            agent_id = %self.agent_id,
+            agent_task_id = %open_task_id,
+            closed_cleanly = cut.is_none(),
+            seconds_to_deadline = self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+            "agent reply ended mid-task; recovering the task with GetTask"
+        );
+        Some(open_task_id)
+    }
+
+    /// Waits for the task to settle ([`await_task`]) and returns the frames that replay it, or
+    /// `None` when it could not be recovered.
+    pub(crate) async fn settled_frames(&self, agent_task_id: &str) -> Option<Vec<Bytes>> {
+        let next_hop = || current_hop(&self.state, self.agent_id, &self.flow_id, &self.traceparent);
+        let task = await_task(
+            &self.state.agent_client,
+            next_hop,
+            agent_task_id,
+            self.deadline,
+        )
+        .await?;
+        Some(task_frames(&task))
     }
 }
 

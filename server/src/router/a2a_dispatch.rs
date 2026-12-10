@@ -2085,14 +2085,15 @@ async fn agent_stream(
 
     if content_type.contains("text/event-stream") {
         let byte_stream = response.bytes_stream();
-        // What recovering a durable agent's cut reply needs: the state to resolve the agent's
-        // address afresh on every poll (a replacement pod can listen elsewhere), the turn's
-        // trace, and the turn's own deadline.
-        let recovery_client = state.agent_client.clone();
-        let recovery_state = state.clone();
-        let recovery_traceparent = crate::telemetry::traceparent_for(&flow_ctx);
-        let recovery_deadline = tokio::time::Instant::from_std(
-            agent_start + std::time::Duration::from_secs(call_timeout_secs),
+        // Recovers a durable agent's cut reply within the turn's own deadline.
+        let mut recovery = super::durable_recovery::CutReplyRecovery::new(
+            state.clone(),
+            agent.id,
+            flow_id.clone(),
+            crate::telemetry::traceparent_for(&flow_ctx),
+            tokio::time::Instant::from_std(
+                agent_start + std::time::Duration::from_secs(call_timeout_secs),
+            ),
         );
         let spend_gate = state.spend_gate.clone();
         let flow_id_cleanup = flow_id;
@@ -2120,7 +2121,6 @@ async fn agent_stream(
             let mut pinned: std::pin::Pin<
                 Box<dyn futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>,
             > = Box::pin(byte_stream);
-            let mut recovered = false;
             // Why the stream was cut, kept so a recovery that settles on nothing usable still
             // ends the turn with the cut error rather than a silent "completed".
             let mut cut_reason: Option<String> = None;
@@ -2138,14 +2138,6 @@ async fn agent_stream(
             // `tool_from_status_text`. `(turn seq, tool name, started-at)`.
             let mut open_tool: Option<(u64, String, Instant)> = None;
             let mut tool_seq: u64 = 0;
-            let next_hop = || {
-                super::durable_recovery::current_hop(
-                    &recovery_state,
-                    agent_id_for_hitl,
-                    &flow_id_cleanup,
-                    &recovery_traceparent,
-                )
-            };
 
             loop {
                 if agent_done { break; }
@@ -2170,43 +2162,17 @@ async fn agent_stream(
                                 // The flow stays `running` meanwhile, as the resumed agent's model
                                 // calls are only accepted for a running flow. `can_resume` is
                                 // checked last so only a reply that ended mid-task ever queries.
-                                let may_recover = !recovered
-                                    && !cut.as_ref().is_some_and(reqwest::Error::is_timeout);
-                                if may_recover
-                                    && let Some(open_task_id) = last_task.as_ref().filter(|o| !o.terminal).map(|o| o.task_id.clone())
-                                    && super::durable_recovery::can_resume(&db, agent_id_for_hitl).await
-                                {
-                                    recovered = true;
+                                if let Some(open_task_id) = recovery.begin(cut.as_ref(), last_task.as_ref()).await {
                                     cut_reason = Some(reason.clone());
-                                    tracing::info!(
-                                        agent_id = %agent_id_for_hitl,
-                                        agent_task_id = %open_task_id,
-                                        closed_cleanly = cut.is_none(),
-                                        seconds_to_deadline = recovery_deadline
-                                            .saturating_duration_since(tokio::time::Instant::now())
-                                            .as_secs(),
-                                        "agent reply ended mid-task; recovering the task with GetTask"
-                                    );
-                                    let notice = a2a::agent_message(&context_id, &task_id, a2a::text_part(RECOVERY_NOTICE));
+                                    let notice = a2a::agent_message(&context_id, &task_id, a2a::text_part(super::durable_recovery::RECOVERY_NOTICE));
                                     yield Ok(to_sse(a2a::status_event(a2a::working_with_message(&task_id, &context_id, notice))));
-                                    // While `await_task` runs, `flow_rx` is not polled and the
+                                    // While the task is awaited, `flow_rx` is not polled and the
                                     // resumed agent's flow events are not relayed: the biased
                                     // select reaches the replay's terminal frame first. Lagged
                                     // events are skipped harmlessly.
-                                    if let Some(task) = super::durable_recovery::await_task(
-                                        &recovery_client,
-                                        &next_hop,
-                                        &open_task_id,
-                                        recovery_deadline,
-                                    )
-                                    .await
-                                    {
+                                    if let Some(frames) = recovery.settled_frames(&open_task_id).await {
                                         buffer.clear();
-                                        pinned = Box::pin(futures::stream::iter(
-                                            super::durable_recovery::task_frames(&task)
-                                                .into_iter()
-                                                .map(Ok),
-                                        ));
+                                        pinned = Box::pin(futures::stream::iter(frames.into_iter().map(Ok)));
                                         continue;
                                     }
                                 } else if cut.is_none() {
@@ -2297,7 +2263,7 @@ async fn agent_stream(
 
             // A recovery that settled on a task with no usable final state replays a status the
             // relay reads as "keep going"; the turn did not complete, so it ends with the cut error.
-            if recovered && final_disposition == a2a::StreamDisposition::Continue && agent_error.is_none() {
+            if recovery.attempted() && final_disposition == a2a::StreamDisposition::Continue && agent_error.is_none() {
                 agent_error = cut_reason;
             }
 
@@ -3651,15 +3617,12 @@ async fn ensure_coding_chat_session(
 /// resolved by id in `CpCallGuard::before_call`.
 const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
 
-/// Shown while the relay waits for a restarted durable agent to finish its turn.
-const RECOVERY_NOTICE: &str = "The agent restarted while answering; collecting its reply.";
-
 /// Why a turn failed when a resumable agent closed its reply mid-task and the task could not be
 /// recovered.
-const CLEAN_CLOSE_REASON: &str = "The agent ended its reply before it finished.";
+pub(crate) const CLEAN_CLOSE_REASON: &str = "The agent ended its reply before it finished.";
 
 /// Why the agent's reply stream ended before its final event, in words for the user.
-fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
+pub(crate) fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     if err.is_timeout() {
         format!(
             "The agent did not finish within the {call_timeout_secs}-second limit, so its reply was cut off."

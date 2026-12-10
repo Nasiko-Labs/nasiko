@@ -1,7 +1,7 @@
 pub mod a2a_dispatch;
 pub mod delegate_tool;
 pub mod devices;
-mod durable_recovery;
+pub(crate) mod durable_recovery;
 pub mod hitl;
 pub mod usage_meta;
 
