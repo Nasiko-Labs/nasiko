@@ -2693,7 +2693,7 @@ handlerGroups.overview = overviewHandlers({
   seed: getSeed,
   connectors: () =>
     getMcp()
-      .connectors.filter((c) => c.is_active)
+      .connectors.filter((c) => c.is_active && !c.catalogOnly)
       .map((c) => ({
         id: c.id,
         name: c.name,

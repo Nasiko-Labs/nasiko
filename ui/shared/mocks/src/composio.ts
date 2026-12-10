@@ -5,6 +5,7 @@
  * response says whether one is in effect and where it came from), and a PUT that switches toolkits on needs a key.
  */
 import { http, HttpResponse } from 'msw'
+import { logoFor } from './mcpLogos'
 
 const TOOLKITS: readonly (readonly [string, string])[] = [
   ['airtable', 'Read and write records in Airtable bases.'],
@@ -39,17 +40,13 @@ interface BuiltinServer {
   slug: string
   display_name: string
   description: string
-  logo_url: string
+  logo_url: string | null
   auth_type: string
   enabled: boolean
   registered: boolean
   tool_count: number
   agents_using: number
 }
-
-/** A 1x1 PNG: the server sends each toolkit's and built-in's real logo as a `data:` URI. */
-const MOCK_LOGO =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
 
 const builtinServers = (): BuiltinServer[] =>
   [
@@ -61,7 +58,7 @@ const builtinServers = (): BuiltinServer[] =>
     slug: slug as string,
     display_name: display_name as string,
     description: `Tools from ${display_name as string}.`,
-    logo_url: MOCK_LOGO,
+    logo_url: logoFor(slug as string),
     auth_type: auth_type as string,
     enabled: true,
     registered: true,
@@ -99,7 +96,7 @@ function view() {
       toolkit,
       display_name: display(toolkit),
       description,
-      logo_url: MOCK_LOGO,
+      logo_url: logoFor(toolkit),
       enabled: state.enabled.has(toolkit),
     })),
     failed: [],
