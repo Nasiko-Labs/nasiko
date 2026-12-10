@@ -200,12 +200,21 @@ agents/hackernews/llm.go
 agents/hackernews/main.go
 agents/hackernews/mcp.go
 agents/hackernews/tools.go
+agents/harness-coder/AgentCard.json
+agents/harness-coder/Dockerfile
+agents/harness-video/AgentCard.json
+agents/harness-video/Dockerfile
+agents/harness-video/README.md
+agents/harness-video/tests/test_video_kit.py
+agents/harness-video/video_kit.py
 agents/harnesses/.gitignore
 agents/harnesses/README.md
 agents/harnesses/claude-code/Dockerfile
 agents/harnesses/claude-code/README.md
 agents/harnesses/codex/Dockerfile
 agents/harnesses/codex/README.md
+agents/harnesses/nasiko/Dockerfile
+agents/harnesses/nasiko/README.md
 agents/harnesses/opencode/Dockerfile
 agents/harnesses/opencode/README.md
 agents/hr-agent/AgentCard.json
@@ -508,6 +517,7 @@ compress/Cargo.toml
 compress/examples/report.rs
 compress/src/compress.rs
 compress/src/compressed.rs
+compress/src/compressors/ci.rs
 compress/src/compressors/code.rs
 compress/src/compressors/diff.rs
 compress/src/compressors/json.rs
@@ -641,6 +651,17 @@ github/src/models.rs
 github/src/service.rs
 github/tests/history.rs
 github/tests/integration.rs
+harness-rs/Cargo.toml
+harness-rs/src/a2a.rs
+harness-rs/src/a2a_map.rs
+harness-rs/src/a2a_store.rs
+harness-rs/src/acp.rs
+harness-rs/src/acp_map.rs
+harness-rs/src/config.rs
+harness-rs/src/lib.rs
+harness-rs/src/main.rs
+harness-rs/src/runner.rs
+harness-rs/tests/e2e.rs
 harness-shim/Cargo.toml
 harness-shim/src/bin/harness-supervisor.rs
 harness-shim/src/buffer.rs
@@ -664,6 +685,12 @@ harness-shim/tests/eviction.rs
 harness-shim/tests/handshake.rs
 harness-shim/tests/relay.rs
 harness-shim/tests/supervisor.rs
+harness-tools/Cargo.toml
+harness-tools/src/gateway.rs
+harness-tools/src/lib.rs
+harness-tools/src/text.rs
+harness-tools/src/tools.rs
+harness-tools/src/workspace.rs
 hitl/Cargo.toml
 hitl/src/attest.rs
 hitl/src/authz.rs
@@ -754,6 +781,7 @@ llm-router/src/providers/mod.rs
 llm-router/src/providers/openai.rs
 llm-router/src/providers/openrouter.rs
 llm-router/src/providers/sse.rs
+llm-router/src/providers/test_support.rs
 llm-router/src/providers/vertex.rs
 llm-router/src/providers/vertex_auth.rs
 llm-router/src/range_view.rs
@@ -768,9 +796,14 @@ llm-router/src/routing/cells.rs
 llm-router/src/routing/classifier.rs
 llm-router/src/routing/classifier/linear.rs
 llm-router/src/routing/classifier_hosted.rs
+llm-router/src/routing/listing_prices.rs
 llm-router/src/routing/mod.rs
 llm-router/src/routing/patterns.rs
+llm-router/src/routing/price_corrections.rs
+llm-router/src/routing/price_gate.rs
+llm-router/src/routing/price_provenance.rs
 llm-router/src/routing/pricing_sync.rs
+llm-router/src/routing/refusals.rs
 llm-router/src/routing/registry.rs
 llm-router/src/routing/salience.rs
 llm-router/src/routing/salience_classifier.rs
@@ -784,6 +817,7 @@ mcp-gateway/src/agent_tokens.rs
 mcp-gateway/src/aggregator.rs
 mcp-gateway/src/authorizer.rs
 mcp-gateway/src/bin/tool_search_bench.rs
+mcp-gateway/src/builtin_catalog.rs
 mcp-gateway/src/cache.rs
 mcp-gateway/src/catalog.rs
 mcp-gateway/src/config.rs
@@ -798,6 +832,7 @@ mcp-gateway/src/identity.rs
 mcp-gateway/src/injector.rs
 mcp-gateway/src/lib.rs
 mcp-gateway/src/list_changed.rs
+mcp-gateway/src/logos.rs
 mcp-gateway/src/net.rs
 mcp-gateway/src/oauth.rs
 mcp-gateway/src/permissions.rs
@@ -822,6 +857,10 @@ mcp-gateway/tests/hidden_toolkit.rs
 mcp-gateway/tests/http_clients.rs
 mcp-gateway/tests/tool_approval.rs
 mcp-gateway/tests/tool_search_savings.rs
+mcp-servers/video-gen/Dockerfile
+mcp-servers/video-gen/README.md
+mcp-servers/video-gen/server.py
+mcp-servers/video-gen/tests/test_server.py
 migrations/0001_schema.sql
 migrations/0002_oci.sql
 migrations/0003_mcp.sql
@@ -951,6 +990,13 @@ migrations/0127_external_agent_reachability_and_auth.sql
 migrations/0128_session_modes.sql
 migrations/0129_mcp_tool_class.sql
 migrations/0130_sandbox_posture.sql
+migrations/0131_agent_listed.sql
+migrations/0132_custom_provider_pricing_sync_status.sql
+migrations/0133_provider_models_supports_tools.sql
+migrations/0134_provider_models_unit_price.sql
+migrations/0135_oci_blob_size.sql
+migrations/0136_mcp_builtin_connectors.sql
+migrations/0137_harness_catalog_nasiko.sql
 migrations/storage-classes.txt
 observability/Cargo.toml
 observability/config/otel-collector.yaml
@@ -986,6 +1032,10 @@ oci/src/routes/manifests.rs
 oci/src/routes/mod.rs
 oci/src/routes/tags.rs
 oci/src/storage.rs
+oci/tests/blob_access.rs
+oci/tests/common/mod.rs
+oci/tests/deletion.rs
+oci/tests/sweep.rs
 orchestrator/Cargo.toml
 orchestrator/examples/backfill_embeddings.rs
 orchestrator/src/agent_registry.rs
@@ -995,10 +1045,13 @@ orchestrator/src/error.rs
 orchestrator/src/lib.rs
 orchestrator/src/llm_backend.rs
 orchestrator/src/maf/decomposer.rs
+orchestrator/src/maf/delegate.rs
 orchestrator/src/maf/executor.rs
+orchestrator/src/maf/lanes.rs
 orchestrator/src/maf/llm.rs
 orchestrator/src/maf/mod.rs
 orchestrator/src/maf/planner.rs
+orchestrator/src/maf/progress.rs
 orchestrator/src/maf/runner.rs
 orchestrator/src/maf/stop.rs
 orchestrator/src/maf/types.rs
@@ -1099,6 +1152,8 @@ scripts/install.sh
 scripts/measure-cli.sh
 scripts/measure-cli/make_history.py
 scripts/measure-cli/measure.py
+scripts/measure-cli/on_macos.py
+scripts/measure-cli/on_windows.py
 scripts/measure-cli/stub_server.py
 secrets/Cargo.toml
 secrets/src/lib.rs
@@ -1174,6 +1229,7 @@ server/src/bin/seed_finops_demo.rs
 server/src/bin/seed_fleet_demo.rs
 server/src/build/mod.rs
 server/src/build/routes.rs
+server/src/builtin_mcp.rs
 server/src/capabilities/generator.rs
 server/src/capabilities/mod.rs
 server/src/capabilities/routes.rs
@@ -1256,6 +1312,9 @@ server/src/coding_agent_turn_summary_backfill.rs
 server/src/coding_agent_usage.rs
 server/src/composio_settings.rs
 server/src/context_selection.rs
+server/src/cp_mcp/extra.rs
+server/src/cp_mcp/mod.rs
+server/src/cp_mcp/tools.rs
 server/src/current_time.rs
 server/src/dashboard_limit.rs
 server/src/embedding_change.rs
@@ -1292,6 +1351,7 @@ server/src/hitl/mod.rs
 server/src/invalidation.rs
 server/src/lib.rs
 server/src/llm_configs.rs
+server/src/llm_router/chat_models.rs
 server/src/llm_router/custom_providers.rs
 server/src/llm_router/mod.rs
 server/src/llm_router/model_registry.rs
@@ -1354,7 +1414,9 @@ server/src/rate_limit.rs
 server/src/refusal.rs
 server/src/registry_a2a.rs
 server/src/router/a2a_dispatch.rs
+server/src/router/delegate_tool.rs
 server/src/router/devices.rs
+server/src/router/durable_recovery.rs
 server/src/router/hitl.rs
 server/src/router/mod.rs
 server/src/router/usage_meta.rs
@@ -1420,6 +1482,7 @@ server/src/usage/routes.rs
 server/src/usage/tracker.rs
 server/src/users/mod.rs
 server/src/users/routes.rs
+server/src/workflow_call_gate.rs
 server/tests/admin_authz.rs
 server/tests/agent_compress_toggle.rs
 server/tests/agent_current_time.rs
@@ -1428,6 +1491,7 @@ server/tests/agent_deploy_parkable.rs
 server/tests/agent_deploy_replicas.rs
 server/tests/agent_hours.rs
 server/tests/agent_lifecycle.rs
+server/tests/agent_llm_config_batch.rs
 server/tests/agent_my_llm_config.rs
 server/tests/agent_parking_schema.rs
 server/tests/agent_proxy_agent_caller.rs
@@ -1457,6 +1521,7 @@ server/tests/auth_flow.rs
 server/tests/build_rbac.rs
 server/tests/build_status_enum_regression.rs
 server/tests/build_worker_claim.rs
+server/tests/builtin_mcp.rs
 server/tests/catalog_acl.rs
 server/tests/change_password.rs
 server/tests/chat_files.rs
@@ -1472,6 +1537,7 @@ server/tests/coding_hitl_delegate.rs
 server/tests/coding_session_router_live.rs
 server/tests/common/mod.rs
 server/tests/compact_tools_usage.rs
+server/tests/composio_logos.rs
 server/tests/composio_settings.rs
 server/tests/cors_native_origins.rs
 server/tests/cost_path_differential.rs
@@ -1481,6 +1547,7 @@ server/tests/deploy_env.rs
 server/tests/direct_dispatch_wakes_parked_agent.rs
 server/tests/direct_turn_budget_refusal.rs
 server/tests/discovered_agents.rs
+server/tests/durable_stream_recovery.rs
 server/tests/eval_api.rs
 server/tests/eval_usage.rs
 server/tests/external_agent_lifecycle.rs
@@ -1543,6 +1610,7 @@ server/tests/hitl_stream_metadata.rs
 server/tests/initialize_admin_gate.rs
 server/tests/internal_agent_seed.rs
 server/tests/jwt_auth.rs
+server/tests/listed_internal_agent.rs
 server/tests/live_orchestrator_stream.rs
 server/tests/live_pricing_sync.rs
 server/tests/live_trace_spend.rs
@@ -1552,6 +1620,7 @@ server/tests/llm_router_body_limits.rs
 server/tests/login_log_line.rs
 server/tests/maf_flow.rs
 server/tests/maf_hitl_discovery.rs
+server/tests/maf_parallel_steps.rs
 server/tests/maf_step_flow_retry.rs
 server/tests/maf_worker.rs
 server/tests/mcp_agent_access_defaults.rs
@@ -1598,6 +1667,7 @@ server/tests/orchestrator_session_isolation.rs
 server/tests/orchestrator_usage.rs
 server/tests/overview.rs
 server/tests/parked_agent_wake.rs
+server/tests/price_gate.rs
 server/tests/pricing_sync.rs
 server/tests/proxy_middleware.rs
 server/tests/rate_limiting.rs
@@ -1607,7 +1677,10 @@ server/tests/registry_discovery.rs
 server/tests/request_log_redaction.rs
 server/tests/restart_status_rollback.rs
 server/tests/routed_turn_wakes_parked_agent.rs
+server/tests/router_delegate_parallel.rs
 server/tests/router_flow.rs
+server/tests/router_pricing_e2e.rs
+server/tests/router_tool_capability.rs
 server/tests/runtime_gaps.rs
 server/tests/sandbox_minutes.rs
 server/tests/secret_precedence.rs
@@ -1647,6 +1720,10 @@ spa/tests/fixtures/spa/csp.json
 spa/tests/fixtures/spa/index.html
 spa/tests/fixtures/spa/index.html.br
 spa/tests/fixtures/spa/routes.json
+step-dag/Cargo.toml
+step-dag/src/dag.rs
+step-dag/src/lib.rs
+step-dag/src/scheduler.rs
 tool-compact/Cargo.toml
 tool-compact/eval/extra-cases.json
 tool-compact/src/decode.rs
@@ -1673,6 +1750,7 @@ types/src/maf.rs
 types/src/mcp_class.rs
 types/src/registry.rs
 types/src/session_mode.rs
+types/src/signal.rs
 types/tests/serialization.rs
 types/tests/stream_disposition.rs
 ui/.env.example
@@ -1826,6 +1904,7 @@ ui/shared/app-shell/src/routes/_app/mcp.$connectorId.tsx
 ui/shared/app-shell/src/routes/_app/mcp.builds.tsx
 ui/shared/app-shell/src/routes/_app/mcp.index.tsx
 ui/shared/app-shell/src/routes/_app/optimization.tsx
+ui/shared/app-shell/src/routes/_app/providers.tsx
 ui/shared/app-shell/src/routes/_app/router.tsx
 ui/shared/app-shell/src/routes/_app/sessions.$sessionId.tsx
 ui/shared/app-shell/src/routes/_app/sessions.index.tsx
@@ -1959,6 +2038,7 @@ ui/shared/features/src/chat/__fixtures__/live-direct-agent-failed.json
 ui/shared/features/src/chat/__fixtures__/live-direct-simulated.json
 ui/shared/features/src/chat/__fixtures__/live-routed.json
 ui/shared/features/src/chat/a2aReducer.coding.test.ts
+ui/shared/features/src/chat/a2aReducer.subtask.test.ts
 ui/shared/features/src/chat/a2aReducer.test.ts
 ui/shared/features/src/chat/a2aReducer.ts
 ui/shared/features/src/chat/a2aReducer.weave.test.ts
@@ -1995,6 +2075,8 @@ ui/shared/features/src/chat/components/NewChat.tsx
 ui/shared/features/src/chat/components/NewSessionModeSlot.tsx
 ui/shared/features/src/chat/components/OpenChatLink.tsx
 ui/shared/features/src/chat/components/PageParts.tsx
+ui/shared/features/src/chat/components/ParallelGroup.stories.tsx
+ui/shared/features/src/chat/components/ParallelGroup.tsx
 ui/shared/features/src/chat/components/PlanChecklist.tsx
 ui/shared/features/src/chat/components/RecordedCalls.tsx
 ui/shared/features/src/chat/components/RequestCard.tsx
@@ -2014,6 +2096,10 @@ ui/shared/features/src/chat/components/TurnSummary.tsx
 ui/shared/features/src/chat/components/TurnView.tsx
 ui/shared/features/src/chat/components/WaitingList.tsx
 ui/shared/features/src/chat/components/WaitingPill.tsx
+ui/shared/features/src/chat/components/__screenshots__/parallel-done.png
+ui/shared/features/src/chat/components/__screenshots__/parallel-one-failed.png
+ui/shared/features/src/chat/components/__screenshots__/parallel-running.png
+ui/shared/features/src/chat/components/__screenshots__/parallel-with-tools.png
 ui/shared/features/src/chat/components/turnParts.tsx
 ui/shared/features/src/chat/components/turnStyles.ts
 ui/shared/features/src/chat/copy.ts
@@ -2043,6 +2129,8 @@ ui/shared/features/src/chat/railGroups.ts
 ui/shared/features/src/chat/railOrder.ts
 ui/shared/features/src/chat/reconcile.logic.test.ts
 ui/shared/features/src/chat/reconcile.ts
+ui/shared/features/src/chat/recorded.parallel.test.ts
+ui/shared/features/src/chat/recorded.subtask.test.ts
 ui/shared/features/src/chat/recorded.test.tsx
 ui/shared/features/src/chat/recorded.ts
 ui/shared/features/src/chat/registry.test.ts
@@ -2260,6 +2348,7 @@ ui/shared/features/src/hub/HubTimeline.test.tsx
 ui/shared/features/src/hub/LedgerPage.live.test.tsx
 ui/shared/features/src/hub/LedgerPage.test.tsx
 ui/shared/features/src/hub/api.ts
+ui/shared/features/src/hub/budgetLines.ts
 ui/shared/features/src/hub/components/BucketPanel.tsx
 ui/shared/features/src/hub/components/DayLinks.tsx
 ui/shared/features/src/hub/components/HubTable.tsx
@@ -2344,7 +2433,6 @@ ui/shared/features/src/onboarding/HarnessStep.tsx
 ui/shared/features/src/onboarding/ModelStep.tsx
 ui/shared/features/src/onboarding/OnboardingDialog.test.tsx
 ui/shared/features/src/onboarding/OnboardingDialog.tsx
-ui/shared/features/src/onboarding/ProviderIcon.tsx
 ui/shared/features/src/onboarding/api.ts
 ui/shared/features/src/onboarding/copy.ts
 ui/shared/features/src/onboarding/guideDeploys.ts
@@ -2535,11 +2623,12 @@ ui/shared/features/src/overview/village/worlds/tundra.tsx
 ui/shared/features/src/overview/village/worlds/types.ts
 ui/shared/features/src/overview/village/zones.ts
 ui/shared/features/src/router/AgentsGrouping.test.tsx
+ui/shared/features/src/router/ProvidersPage.tsx
 ui/shared/features/src/router/RouterPage.live.test.tsx
 ui/shared/features/src/router/RouterPage.test.tsx
 ui/shared/features/src/router/RouterPage.tsx
 ui/shared/features/src/router/RoutingSheet.test.tsx
-ui/shared/features/src/router/SharedSection.test.tsx
+ui/shared/features/src/router/SharedRows.test.tsx
 ui/shared/features/src/router/__fixtures__/nasiko-llm-config-attach-help.txt
 ui/shared/features/src/router/__fixtures__/nasiko-llm-config-create-help.txt
 ui/shared/features/src/router/__fixtures__/nasiko-llm-config-detach-help.txt
@@ -2551,11 +2640,14 @@ ui/shared/features/src/router/components/ConfigsSection.tsx
 ui/shared/features/src/router/components/CustomProviderSheet.tsx
 ui/shared/features/src/router/components/DeleteConfigDialog.tsx
 ui/shared/features/src/router/components/HowRouting.tsx
+ui/shared/features/src/router/components/ModelsSection.tsx
+ui/shared/features/src/router/components/NeedsYou.tsx
 ui/shared/features/src/router/components/ProvidersSection.tsx
 ui/shared/features/src/router/components/RoutingCard.tsx
 ui/shared/features/src/router/components/RoutingSheet.tsx
 ui/shared/features/src/router/components/SectionError.tsx
-ui/shared/features/src/router/components/SharedSection.tsx
+ui/shared/features/src/router/components/SharedRows.tsx
+ui/shared/features/src/router/components/agentCells.tsx
 ui/shared/features/src/router/components/bits.tsx
 ui/shared/features/src/router/copy.ts
 ui/shared/features/src/router/cursorRouting.test.tsx
@@ -2565,6 +2657,8 @@ ui/shared/features/src/router/focus.ts
 ui/shared/features/src/router/form.ts
 ui/shared/features/src/router/format.ts
 ui/shared/features/src/router/logic.test.ts
+ui/shared/features/src/router/needs.test.ts
+ui/shared/features/src/router/needs.ts
 ui/shared/features/src/router/prefs.ts
 ui/shared/features/src/router/prevNext.test.tsx
 ui/shared/features/src/router/routing.ts
@@ -2598,6 +2692,8 @@ ui/shared/features/src/sessions/prevNext.test.tsx
 ui/shared/features/src/sessions/search.ts
 ui/shared/features/src/sessions/subagents.test.tsx
 ui/shared/features/src/settings/AppearancePage.tsx
+ui/shared/features/src/settings/BuiltinMcpSection.test.tsx
+ui/shared/features/src/settings/BuiltinMcpSection.tsx
 ui/shared/features/src/settings/ComposioSection.test.tsx
 ui/shared/features/src/settings/ComposioSection.tsx
 ui/shared/features/src/settings/PasswordPage.test.tsx
@@ -2746,6 +2842,8 @@ ui/shared/mocks/src/harnessUsage.test.ts
 ui/shared/mocks/src/harnessUsage.ts
 ui/shared/mocks/src/mcp.test.ts
 ui/shared/mocks/src/mcp.ts
+ui/shared/mocks/src/mcpLogos.test.ts
+ui/shared/mocks/src/mcpLogos.ts
 ui/shared/mocks/src/observability.test.ts
 ui/shared/mocks/src/observability.ts
 ui/shared/mocks/src/onboarding.test.ts
@@ -2993,6 +3091,7 @@ ui/shared/ui/src/composites/panel.test.tsx
 ui/shared/ui/src/composites/panel.tsx
 ui/shared/ui/src/composites/prev-next.test.tsx
 ui/shared/ui/src/composites/prev-next.tsx
+ui/shared/ui/src/composites/provider-icon.tsx
 ui/shared/ui/src/composites/reveal.tsx
 ui/shared/ui/src/composites/search-input.tsx
 ui/shared/ui/src/composites/spotlight-card.tsx
@@ -3084,7 +3183,10 @@ utils/src/lib.rs
 utils/src/logs_level.rs
 utils/src/net.rs
 utils/src/redact.rs
+utils/src/secret_scan.rs
+utils/src/source_artifact.rs
 utils/src/source_files.rs
+utils/src/source_package.rs
 utils/src/term.rs
 utils/src/version.rs
 utils/src/zip.rs
