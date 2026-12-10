@@ -91,6 +91,13 @@ export interface CustomProvider {
   last_sync_at: string | null
   last_sync_status: string | null
   last_sync_error: string | null
+  /** The latest price update, `ok` or `failed`; all absent on servers that don't record it, null until one has run. */
+  last_pricing_sync_at?: string | null
+  last_pricing_sync_status?: string | null
+  last_pricing_sync_error?: string | null
+  /** The last price update that worked and how many models it priced; a later failure doesn't clear them. */
+  last_pricing_success_at?: string | null
+  last_pricing_success_models?: number | null
   created_at: string
   /** Who registered it (they and superusers may change it); absent on servers where only superusers could. */
   created_by?: string

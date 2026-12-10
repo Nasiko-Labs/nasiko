@@ -83,7 +83,9 @@ import {
   deleteCustom,
   listConfigs,
   listCustom,
+  customCatalogModels,
   hiddenCustomLabels,
+  SEED_CUSTOM_LABEL,
   listSecrets,
   deleteSecret,
   managedCustom,
@@ -195,9 +197,14 @@ export const CHAT_PAGE_VARIANTS = [
  * `ROUTER_VARIANT_KEYS` in src/features/router/scenarioKeys.ts mirrors this list (a test checks it).
  * - `router-empty`: no configs (every agent on no config); `router-409`: delete answers "attached to 3 agent(s)";
  * - `router-custom-down`: custom-provider test and sync fail; `router-catalog-fail`: the provider catalog 500s;
+ * - `router-no-custom`: nobody has added a provider yet: no added provider, and no config or agent on one. This
+ *   is where the browser starts (`configureMocks({ routerFirstRun })`, browser.ts), so adding one shows it;
+ *   `router-custom` is the seed's added provider instead (as `router-price-gate` and `router-custom-down` are too);
  * - `router-secrets-fail` / `router-no-secrets`: the secret list fails / is empty;
  * - `router-repin-fail`: a pin-only PATCH fails with a 500 (the second step of attach → re-pin);
  * - `router-usage-fail` / `router-usage-full`: by-agent usage fails / returns 1,000 rows;
+ * - `router-price-gate`: the custom provider's listing says its model can't call tools, and its last price update
+ *   failed (its model has no confirmed price in every variant).
  * - `router-legacy`: configs made elsewhere (openrouter, a missing saved key, a deleted custom provider, off-catalog models).
  * - `router-budgets-empty` / `router-budgets-fail`: aliases of `budgets-empty` / `budgets-fail` (plans/feat-budget-burn.md
  *   eng D2), kept so the documented router variants still work.
@@ -206,7 +213,10 @@ export const ROUTER_PAGE_VARIANTS = [
   'router-empty',
   'router-409',
   'router-custom-down',
+  'router-no-custom',
+  'router-custom',
   'router-catalog-fail',
+  'router-price-gate',
   'router-secrets-fail',
   'router-no-secrets',
   'router-repin-fail',
@@ -676,12 +686,22 @@ const SETTINGS_RUNNING = {
 /** Partial-live mode: the live user's id, learned from their `owner=` agent list (the mock has no session). */
 let liveOwner: string | null = null
 let routerKey = ''
+/** The browser starts as someone who has added no provider (`configureMocks({ routerFirstRun })`). */
+let routerFirstRun = false
+/** No provider has been added: asked for by name, or the browser's start unless a variant about the seed's one is on. */
+const noCustom = () =>
+  hasVariant('router-no-custom') ||
+  (routerFirstRun &&
+    !hasVariant('router-custom') &&
+    !hasVariant('router-price-gate') &&
+    !hasVariant('router-custom-down'))
 function getRouter(): RouterState {
-  const key = `${hasVariant('router-empty')}:${hasVariant('router-legacy')}`
+  const key = `${hasVariant('router-empty')}:${hasVariant('router-legacy')}:${noCustom()}`
   if (!routerState || routerKey !== key) {
     routerState = buildRouterState(getAgents().agents, nowFn(), {
       empty: hasVariant('router-empty'),
       legacy: hasVariant('router-legacy'),
+      noCustom: noCustom(),
       registrar: getHarnessSeed().users.find((u) => u.is_superuser && u.id !== ADMIN_ID)?.id,
     })
     routerKey = key
@@ -780,6 +800,8 @@ export function configureMocks(
     chatVariants?: readonly (typeof CHAT_PAGE_VARIANTS)[number][]
     /** Router page variants that combine, e.g. `['router-legacy']` (plan §6). */
     routerVariants?: readonly (typeof ROUTER_PAGE_VARIANTS)[number][]
+    /** Start the router's mock as someone who has added no provider (the browser does; tests keep the seed's). */
+    routerFirstRun?: boolean
     /** Budget page variants that combine, e.g. `['budgets-empty']` (plans/feat-budget-burn.md). */
     budgetVariants?: readonly (typeof BUDGETS_PAGE_VARIANTS)[number][]
     /** Evals page variants that combine, e.g. `['evals-empty', 'evals-admin']`. */
@@ -807,6 +829,10 @@ export function configureMocks(
   if (opts.evalsVariants !== undefined) setFamily(EVALS_PAGE_VARIANTS, opts.evalsVariants)
   if (opts.routerVariants !== undefined) {
     setFamily(ROUTER_PAGE_VARIANTS, opts.routerVariants)
+    routerState = null
+  }
+  if (opts.routerFirstRun !== undefined) {
+    routerFirstRun = opts.routerFirstRun
     routerState = null
   }
   // Budgets are a layer's (EE): its own `onMockReset` clears the world these variants rebuild.
@@ -1600,7 +1626,11 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     http.get('/api/llm-router/providers', () => {
       if (hasVariant('router-catalog-fail')) return text('internal error', 500)
       const byProvider = new Map<string, S['ModelEntry'][]>()
-      for (const m of SEED_MODELS) {
+      // The seed's models, then the list of each provider registered since (the seed's own is in the seed's models).
+      const registered = getRouter()
+        .custom.filter((c) => !c.deleted && !SEED_MODELS.some((m) => m.provider === c.label))
+        .flatMap((c) => customCatalogModels(c).map((m) => ({ ...m, provider: c.label })))
+      for (const m of [...SEED_MODELS, ...registered]) {
         const priced = m.inPerM > 0 || m.outPerM > 0
         // ModelEntry (llm_router/providers.rs, ea233d20) carries cache prices, notes and the pricing row's validity.
         const row = (notes: string, daysAgo: number): S['ModelEntry'] => ({
@@ -1624,10 +1654,19 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       const me = providerViewer()
       const custom = new Map(listCustom(getRouter(), me).map((c) => [c.label, c]))
       const hidden = hiddenCustomLabels(getRouter(), me)
+      // The seed catalog's own models for the seed's added provider: gone with it.
+      if (noCustom() && !custom.has(SEED_CUSTOM_LABEL)) hidden.add(SEED_CUSTOM_LABEL)
       return HttpResponse.json({
         data: [...byProvider.entries()].flatMap(([provider, models]) => {
           if (hidden.has(provider)) return []
           const c = custom.get(provider)
+          if (c && hasVariant('router-price-gate'))
+            return {
+              provider,
+              provider_id: c.id,
+              display_name: c.display_name,
+              models: models.map((m) => ({ ...m, supports_tools: false })),
+            }
           return c
             ? { provider, provider_id: c.id, display_name: c.display_name, models }
             : { provider, models }
@@ -1981,6 +2020,38 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     http.get('/api/agents/:id/llm-config', ({ params: prm }) =>
       routed(() => envelope(resolveRouting(getRouter(), routingAgent(String(prm.id))))),
     ),
+    // agents/llm_config.rs batch_update_llm_config: every check before the writes, so all change or none does. An
+    // agent of the caller's own gets the config attached; one shared with them gets it as the caller's own choice.
+    http.patch('/api/agents/llm-config', async ({ request }) => {
+      const body = (await request.json().catch(() => ({}))) as {
+        agent_ids?: string[]
+        llm_config_id?: string | null
+      }
+      return routed(() => {
+        if (!('llm_config_id' in body))
+          throw new MockHttpError(400, 'llm_config_id is required: a config id, or null to clear')
+        const ids = [...new Set(body.agent_ids ?? [])]
+        if (!ids.length || ids.length > 200)
+          throw new MockHttpError(400, 'agent_ids must name 1 to 200 agents')
+        const agents = ids.map(usableAgent)
+        const configId = body.llm_config_id ?? null
+        const s = getRouter()
+        if (
+          configId &&
+          !s.configs.some((c) => c.id === configId && c.created_by === ADMIN_ID && !c.deleted)
+        )
+          throw new MockHttpError(400, 'llm config not found')
+        const shared = agents.filter((a) => a.owner_id !== ADMIN_ID)
+        for (const a of agents)
+          if (a.owner_id === ADMIN_ID) patchRouting(s, a, { llm_config_id: configId })
+          else myChoice(s, a, ADMIN_ID, { configId })
+        return envelope({
+          agent_ids: ids,
+          shared_agent_ids: shared.map((a) => a.id),
+          llm_config_id: configId,
+        })
+      })
+    }),
     http.patch('/api/agents/:id/llm-config', async ({ params: prm, request }) => {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
       return routed(() =>
@@ -2111,7 +2182,19 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     // the key) holds the caller's own, and for a superuser other superusers' (`usable_by`); edit, delete and sync
     // for its creator or a superuser (`managed`: 403).
     http.get('/api/custom-providers', () =>
-      routed(() => envelope(listCustom(getRouter(), providerViewer()))),
+      routed(() =>
+        envelope(
+          listCustom(getRouter(), providerViewer()).map((c) =>
+            hasVariant('router-price-gate')
+              ? {
+                  ...c,
+                  last_pricing_sync_status: 'failed',
+                  last_pricing_sync_error: 'price book unreachable',
+                }
+              : c,
+          ),
+        ),
+      ),
     ),
     http.post('/api/custom-providers', async ({ request }) => {
       const body = (await request.json().catch(() => ({}))) as { base_url?: string }

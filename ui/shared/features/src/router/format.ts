@@ -38,3 +38,21 @@ export function sourceLabel(source: RoutingSource, viewerIsOwner: boolean): stri
     return viewerIsOwner ? copy.source.default : copy.source.ownerDefault
   return copy.source.none
 }
+
+/** The built-in providers' names as people write them; an added provider keeps the name it was given. */
+const PROVIDER_NAMES: Readonly<Record<string, string>> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+  gemini: 'Google Gemini',
+  openrouter: 'OpenRouter',
+  mistral: 'Mistral',
+  groq: 'Groq',
+  xai: 'xAI',
+  deepseek: 'DeepSeek',
+  bedrock: 'AWS Bedrock',
+  azure: 'Azure OpenAI',
+}
+
+export const providerName = (provider: string, displayName?: string | null): string =>
+  displayName || PROVIDER_NAMES[provider] || provider
