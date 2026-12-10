@@ -25,8 +25,12 @@ nasiko-types.workspace = true
 sha2 = { workspace = true }
 base64 = { workspace = true }
 p256 = { workspace = true }
+# Jitter between `GetTask` polls (`task_recovery.rs`), so cut replies do not poll in lockstep.
+rand = { workspace = true }
 
 [dev-dependencies]
+# Stub agents answering `GetTask` in `task_recovery.rs`'s tests.
+axum = { workspace = true }
 regex = { workspace = true }
 tokio = { workspace = true }
 # `simulated` gives the dispatcher tests a real (non-Docker) ContainerRuntime.
