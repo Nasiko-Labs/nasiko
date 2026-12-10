@@ -10,10 +10,10 @@ import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
 import { copy } from './copy'
 
-/** The page: the breadcrumb past "Evals", then the content, narrower than other pages (the user, 2026-11-24). */
+/** The page: the breadcrumb past "Evals", then the content, at the same width and padding as other pages (the user, 2026-12-10). */
 export function Page({ trail, children }: { trail?: ReactNode[]; children: ReactNode }) {
   return (
-    <div className="mx-auto flex min-h-[calc(100dvh-6rem)] w-full max-w-6xl flex-col gap-4">
+    <div className="flex min-h-[calc(100dvh-6rem)] w-full flex-col gap-4">
       <TopBar trail={trail ?? []} />
       {children}
     </div>
