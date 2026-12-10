@@ -129,12 +129,17 @@ class Capture:
         tcpdump = f"^tcpdump .*-w {path}$"
         subprocess.run(["sudo", "-n", "pkill", "-INT", "-f", tcpdump])
         try:
-            self.proc.wait(timeout=10)
+            self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            # -U wrote every packet as it came, so the file is complete up to here.
+            # A capture that has seen no packet can sit in a blocking read that SIGINT does not end until
+            # the next packet arrives. -U wrote every packet as it came, so the file is complete up to here.
             subprocess.run(["sudo", "-n", "pkill", "-KILL", "-f", tcpdump])
             self.proc.wait(timeout=5)
         self.proc = None
+        # -U flushes the file header with the first packet; killed before any packet, tcpdump leaves an
+        # empty file. Empty therefore means the process sent nothing, which is a result, not a failure.
+        if os.path.getsize(self.path) == 0:
+            return []
         read = subprocess.run(["tcpdump", "-n", "-r", self.path], capture_output=True, text=True)
         if read.returncode != 0:
             read = subprocess.run(["sudo", "-n", "tcpdump", "-n", "-r", self.path], capture_output=True, text=True)
@@ -175,6 +180,10 @@ def run_once(binary, args, home, server_log, capture, name):
     t = parse_time_l(timing)
     with open(server_log) as f:
         exchanges = [json.loads(line) for line in f.readlines()[before:]]
+    if hosts == [] and exchanges:
+        # The stand-in server saw requests, so the capture should have too: an empty one is a broken capture.
+        raise SystemExit(f"measure-cli: `nasiko {' '.join(args)}` made {len(exchanges)} requests, but the packet "
+                         "capture is empty")
     peaks = [(c2 - c1) / (t2 - t1) * 100 for (t1, _, c1), (t2, _, c2) in zip(samples, samples[1:]) if t2 > t1]
     cpu = t["user"] + t["sys"]
     by_endpoint = {}
