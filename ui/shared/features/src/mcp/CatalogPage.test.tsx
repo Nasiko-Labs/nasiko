@@ -10,18 +10,16 @@ import { copy } from './copy'
 
 setupPinnedSeed()
 afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
-
-const T = { timeout: 8000 }
 /** A catalog card, found by its title. */
 const card = async (label: string) =>
-  (await screen.findByText(label, { selector: 'a, span.font-medium' }, T)).closest(
+  (await screen.findByText(label, { selector: 'a, span.font-medium' })).closest(
     '[data-slot="card"]',
   ) as HTMLElement
 
 describe('MCP catalog (plans/feat-mcp.md §2)', () => {
   it('lists custom servers and toolkits with counts, and filters by scope, tab and search', async () => {
     renderApp('/mcp')
-    expect(await screen.findByRole('link', { name: 'Docs search' }, T)).toHaveAttribute(
+    expect(await screen.findByRole('link', { name: 'Docs search' })).toHaveAttribute(
       'href',
       expect.stringMatching(/^\/mcp\/5eed000e-/),
     )
@@ -89,7 +87,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     await source(copy.views.yours)
     await waitFor(() => expect(screen.queryByText('Linear External')).toBeNull())
     await source(copy.views.external)
-    expect(await screen.findByText('Linear External', {}, T)).toBeInTheDocument()
+    expect(await screen.findByText('Linear External')).toBeInTheDocument()
     expect(screen.queryByText('Gmail')).toBeNull()
   })
 
@@ -109,18 +107,16 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     await userEvent.click(
       within(wiki).getByRole('button', { name: copy.connectNamed('Wiki reader') }),
     )
-    expect(await screen.findByText(copy.connectedToast('Wiki reader'), {}, T)).toBeInTheDocument()
-    const off = await within(wiki).findByRole(
-      'button',
-      { name: copy.disconnectNamed('Wiki reader') },
-      T,
-    )
+    expect(await screen.findByText(copy.connectedToast('Wiki reader'))).toBeInTheDocument()
+    const off = await within(wiki).findByRole('button', {
+      name: copy.disconnectNamed('Wiki reader'),
+    })
     await userEvent.click(off)
     const dialog = await screen.findByRole('alertdialog')
     expect(within(dialog).getByText(copy.disconnectBody)).toBeInTheDocument()
     await userEvent.click(within(dialog).getByRole('button', { name: copy.disconnect }))
     expect(
-      await within(wiki).findByRole('button', { name: copy.connectNamed('Wiki reader') }, T),
+      await within(wiki).findByRole('button', { name: copy.connectNamed('Wiki reader') }),
     ).toBeInTheDocument()
   })
 
@@ -136,9 +132,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     expect(await within(dialog).findByText(copy.required)).toBeInTheDocument()
     await userEvent.type(within(dialog).getByLabelText(copy.keyLabel), 'sk-ledger')
     await userEvent.click(within(dialog).getByRole('button', { name: copy.connect }))
-    expect(
-      await screen.findByText(copy.connectedToast('Finance ledger'), {}, T),
-    ).toBeInTheDocument()
+    expect(await screen.findByText(copy.connectedToast('Finance ledger'))).toBeInTheDocument()
     await bodies.flush()
     expect(bodies.requests.find((r) => r.url.pathname === '/api/mcp/connect')?.body).toEqual({
       connector_id: expect.stringMatching(/^5eed000e-/),
@@ -162,14 +156,14 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     )
     popup.closed = true
     expect(
-      await within(gmail).findByRole('button', { name: copy.disconnectNamed('Gmail') }, T),
+      await within(gmail).findByRole('button', { name: copy.disconnectNamed('Gmail') }),
     ).toBeInTheDocument()
   })
 
   it('offers both actions on an empty catalog, and not twice', async () => {
     configureMocks({ variant: 'mcp-empty' })
     renderApp('/mcp')
-    expect(await screen.findByText(copy.empty.all.title, {}, T)).toBeInTheDocument()
+    expect(await screen.findByText(copy.empty.all.title)).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: copy.register })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: copy.upload })).toHaveLength(1)
   })
@@ -177,7 +171,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
   it('walks an admin to Settings → MCP toolkits while there are no toolkits', async () => {
     configureMocks({ variant: 'mcp-empty' })
     renderApp('/mcp?view=toolkits')
-    expect(await screen.findByText(copy.toolkitSetup.title, {}, T)).toBeInTheDocument()
+    expect(await screen.findByText(copy.toolkitSetup.title)).toBeInTheDocument()
     // The steps are the Toolkits view's empty card, not a second one.
     expect(screen.queryByText(copy.empty.toolkits.title)).toBeNull()
     expect(screen.getByRole('link', { name: copy.toolkitSetup.open })).toHaveAttribute(
@@ -189,21 +183,21 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
   it('tells anyone else to ask an admin, with no Settings link', async () => {
     configureMocks({ variant: 'mcp-empty', superuser: false })
     renderApp('/mcp')
-    expect(await screen.findByText(copy.toolkitSetup.askAdmin, {}, T)).toBeInTheDocument()
+    expect(await screen.findByText(copy.toolkitSetup.askAdmin)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: copy.toolkitSetup.open })).toBeNull()
   })
 
   it('still lists custom servers when the toolkit list fails, and says so', async () => {
     configureMocks({ variant: 'mcp-toolkits-fail' })
     renderApp('/mcp')
-    expect(await screen.findByText(copy.toolkitsFailed, {}, T)).toBeInTheDocument()
+    expect(await screen.findByText(copy.toolkitsFailed)).toBeInTheDocument()
     expect(screen.getByText('Docs search')).toBeInTheDocument()
   })
 
   it('registers a server after probing it, then opens its page', async () => {
     const bodies = recordRequestBodies()
     const { router } = renderApp('/mcp')
-    await userEvent.click(await screen.findByRole('button', { name: copy.register }, T))
+    await userEvent.click(await screen.findByRole('button', { name: copy.register }))
     const dialog = await screen.findByRole('dialog')
     await userEvent.type(within(dialog).getByLabelText(copy.fields.name.label), 'tickets')
     await userEvent.type(
@@ -217,7 +211,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
       within(dialog).getByLabelText(copy.fields.credential_header_name.label),
     ).toBeInTheDocument()
     await userEvent.click(within(dialog).getByRole('button', { name: copy.registerTitle }))
-    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/mcp\/5eed000e-/), T)
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/mcp\/5eed000e-/))
     await bodies.flush()
     expect(
       bodies.requests.find((r) => r.method === 'POST' && r.url.pathname === '/api/mcp/connectors')
@@ -232,7 +226,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
 
   it('shows a name clash from the server on the register form', async () => {
     renderApp('/mcp')
-    await userEvent.click(await screen.findByRole('button', { name: copy.register }, T))
+    await userEvent.click(await screen.findByRole('button', { name: copy.register }))
     const dialog = await screen.findByRole('dialog')
     await userEvent.type(within(dialog).getByLabelText(copy.fields.name.label), 'docs-search')
     await userEvent.type(
@@ -249,7 +243,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
 
   it('imports from GitHub: the new server shows as building', async () => {
     renderApp('/mcp')
-    await userEvent.click(await screen.findByRole('button', { name: copy.upload }, T))
+    await userEvent.click(await screen.findByRole('button', { name: copy.upload }))
     await userEvent.click(await screen.findByRole('button', { name: new RegExp(copy.githubTitle) }))
     const dialog = await screen.findByRole('dialog')
     await userEvent.type(within(dialog).getByLabelText(copy.uploadName.label), 'repo-tools')
@@ -269,7 +263,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
       'https://github.com/x/y',
     )
     await userEvent.click(within(dialog).getByRole('button', { name: copy.uploadSubmit }))
-    expect(await screen.findByText(copy.uploadQueued('repo-tools'), {}, T)).toBeInTheDocument()
+    expect(await screen.findByText(copy.uploadQueued('repo-tools'))).toBeInTheDocument()
     const c = await card('repo-tools')
     expect(within(c).getByText(copy.building)).toBeInTheDocument()
     expect(mcpMockState().connectors.some((x) => x.name === 'repo-tools')).toBe(true)
@@ -277,17 +271,17 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
 
   it("the upload toast's Open goes to the Builds page, not the connector page — a first-time failure would 404 there", async () => {
     renderApp('/mcp')
-    await userEvent.click(await screen.findByRole('button', { name: copy.upload }, T))
+    await userEvent.click(await screen.findByRole('button', { name: copy.upload }))
     await userEvent.click(await screen.findByRole('button', { name: new RegExp(copy.zipTitle) }))
     const dialog = await screen.findByRole('dialog')
     await userEvent.type(within(dialog).getByLabelText(copy.uploadName.label), 'edge-case-server')
     const file = new File(['dummy zip bytes'], 'edge-case-server.zip', { type: 'application/zip' })
     await userEvent.upload(within(dialog).getByLabelText(copy.file), file)
     await userEvent.click(within(dialog).getByRole('button', { name: copy.uploadSubmit }))
-    const toastAction = await screen.findByRole('button', { name: copy.open }, T)
+    const toastAction = await screen.findByRole('button', { name: copy.open })
     await userEvent.click(toastAction)
     // Lands on the Builds page (its description, not a 404) with the name already searched.
-    expect(await screen.findByText(copy.builds.description, {}, T)).toBeInTheDocument()
+    expect(await screen.findByText(copy.builds.description)).toBeInTheDocument()
     expect(screen.getByRole('searchbox', { name: copy.builds.searchLabel })).toHaveValue(
       'edge-case-server',
     )
