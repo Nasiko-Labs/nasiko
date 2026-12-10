@@ -1155,7 +1155,7 @@ pub async fn execute_step(
                 step_results[i].status = "failed".to_string();
                 step_results[i].error = Some(err.clone());
                 persist_step(db, execution_id, step_results, i, 0).await;
-                return StepLoopOutcome::Failed(err.into());
+                return StepLoopOutcome::Failed(e.run_error(err));
             }
         }
     };
@@ -1382,31 +1382,7 @@ pub async fn execute_step(
     // legitimate call to the same agent.
     flow_guard.record_return(&flow_ctx).await;
 
-    // Close the flow now the agent call has returned.
-    //
-    // MAF was the only dispatch path that never did this — it only ever
-    // INSERTed. Two consequences it fixes: the MCP gateway authorises any
-    // caller presenting this trace id for as long as the row is `running`
-    // and younger than `flow_timeout_secs`, so leaving it open held the
-    // window open for the full 120s no matter when the call actually
-    // ended; and the rows accumulated permanently in `running`, polluting
-    // `/api/flows/*`. Closed on failure too — a failed step's window
-    // should shut at least as promptly as a successful one's.
-    if let Err(e) = sqlx::query(
-        r#"UPDATE flows SET status = 'completed',
-           duration_ms = EXTRACT(EPOCH FROM (now() - created_at))::bigint * 1000,
-           completed_at = now()
-           WHERE flow_id = $1"#,
-    )
-    .bind(&trace_id)
-    .execute(db)
-    .await
-    {
-        tracing::warn!(
-            error = %e, flow_id = %trace_id,
-            "maf: could not close flow — its authorization window stays open until it ages out"
-        );
-    }
+    close_step_flow(db, &trace_id).await;
 
     let raw_response = match raw_response {
         Ok(AgentCallOutcome::Completed(text)) => text,
@@ -1459,6 +1435,31 @@ pub async fn execute_step(
         prompt_usage.total_tokens,
     )
     .await
+}
+
+/// Closes a step's flow once its agent call has returned, on failure as on success.
+///
+/// MAF was once the only dispatch path that never did this — it only ever INSERTed. Two
+/// consequences it fixes: the MCP gateway authorises any caller presenting this trace id for as
+/// long as the row is `running` and younger than `flow_timeout_secs`, so leaving it open held the
+/// window open long after the call ended; and the rows accumulated in `running`, polluting
+/// `/api/flows/*`. A failed step's window should shut at least as promptly as a successful one's.
+async fn close_step_flow(db: &PgPool, trace_id: &str) {
+    if let Err(e) = sqlx::query(
+        r#"UPDATE flows SET status = 'completed',
+           duration_ms = EXTRACT(EPOCH FROM (now() - created_at))::bigint * 1000,
+           completed_at = now()
+           WHERE flow_id = $1"#,
+    )
+    .bind(trace_id)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(
+            error = %e, flow_id = %trace_id,
+            "maf: could not close flow — its authorization window stays open until it ages out"
+        );
+    }
 }
 
 /// Resumes exactly the paused step: sends the human's answer on the SAME `taskId`/`contextId`
@@ -1549,6 +1550,8 @@ pub async fn continue_paused_step(
         ),
     )
     .await;
+    // Reopened above for this call; shut again now it has returned, as `execute_step` does.
+    close_step_flow(db, &trace_id).await;
 
     let raw_response = match call_result {
         Ok(AgentCallOutcome::Completed(text)) => text,
@@ -1651,7 +1654,7 @@ async fn finish_step(
                 step_results[i].latency_ms = latency_ms;
                 step_results[i].error = Some(err.clone());
                 persist_step(db, execution_id, step_results, i, 0).await;
-                return StepLoopOutcome::Failed(err.into());
+                return StepLoopOutcome::Failed(e.run_error(err));
             }
         }
     };
@@ -1814,7 +1817,7 @@ pub async fn finish_run_with_context(
         generate_final_output(context, guidelines, llm, outbound, outbound_prefix),
     )
     .await
-    .map_err(|e| final_output_failure(&e))?;
+    .map_err(|e| e.run_error(final_output_failure(&e)))?;
     total_tokens += output_usage.total_tokens;
 
     // Report what the platform recorded, not what MAF counted.

@@ -1,5 +1,6 @@
 //! A retried MAF step reopens the flow its last attempt closed, so its agent's model and tool
-//! calls are authorized again; a flow row of another user's under the same id stays closed.
+//! calls are authorized again; a flow row of another user's under the same id stays closed. A
+//! step resumed after a human's answer reopens its flow the same way and closes it again.
 //!
 //! Requires infra (Postgres :5432, Redis, S3):
 //!   cargo test -p nasiko-server --test maf_step_flow_retry -- --test-threads=1
@@ -14,8 +15,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
 use nasiko_orchestrator::maf::llm::LlmClient;
-use nasiko_orchestrator::maf::types::{MafDefinition, MafStep, RunError, StepOutcome};
-use nasiko_orchestrator::maf::{LinearMafExecutor, MafExecutor, MafRunContext};
+use nasiko_orchestrator::maf::types::{MafDefinition, MafStep, PausedStep, RunError, StepOutcome};
+use nasiko_orchestrator::maf::{LinearMafExecutor, MafExecutor, MafResume, MafRunContext};
 use nasiko_orchestrator::target::ForwardTarget;
 use nasiko_orchestrator::{AgentTargetResolver, ResolveCaller, ResolveFailure};
 use serde_json::{Value, json};
@@ -27,6 +28,17 @@ use uuid::Uuid;
 /// `llm-router/src/resolver`), with the default flow timeout.
 const LIVE_FLOW: &str = "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id = $1 AND status = 'running' \
                          AND created_at > now() - make_interval(secs => 600))";
+
+/// The longest one run of a test workflow may take: a hang fails the test instead of holding the
+/// shared test database.
+const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `run`, failing the test once [`RUN_TIMEOUT`] has passed.
+async fn within<T>(run: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(RUN_TIMEOUT, run)
+        .await
+        .expect("the run finished within its time limit")
+}
 
 struct Unmetered;
 
@@ -64,6 +76,8 @@ struct Agent {
     db: PgPool,
     seen_live: Arc<Mutex<Vec<bool>>>,
     fail_first: bool,
+    /// The first call asks a human instead of answering.
+    pause_first: bool,
 }
 
 /// A stub agent that records, per call, whether the gateway would authorize its calls. With
@@ -92,6 +106,14 @@ async fn stub_agent(agent: Agent) -> String {
         };
         if agent.fail_first && call == 1 {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if agent.pause_first && call == 1 {
+            return Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": {
+                "id": "t1", "contextId": "ctx",
+                "status": { "state": "TASK_STATE_INPUT_REQUIRED",
+                            "message": { "parts": [{ "text": "Which one?" }] } }
+            }}))
+            .into_response();
         }
         Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": {
             "id": "t1", "contextId": "ctx",
@@ -241,9 +263,46 @@ impl MafRun {
             user_id: self.user_id,
             progress: None,
         };
-        LinearMafExecutor
-            .run(&ctx, &self.definition, Some("please"))
-            .await
+        within(LinearMafExecutor.run(&ctx, &self.definition, Some("please"))).await
+    }
+
+    /// Resumes the run's paused step with `answer`.
+    async fn resume(
+        &self,
+        db: &PgPool,
+        agent_url: &str,
+        paused: PausedStep,
+        answer: &str,
+    ) -> Result<StepOutcome, RunError> {
+        let targets = At(agent_url.to_string());
+        let ctx = MafRunContext {
+            client: &self.client,
+            agent_calls: &self.meter,
+            targets: &targets,
+            outbound: &nasiko_orchestrator::outbound::NoOutboundPrefix,
+            clock: nasiko_types::agent_clock::AgentClock::OFF,
+            db,
+            flow_guard: &self.flow_guard,
+            llm: &self.llm,
+            execution_id: self.execution_id,
+            user_id: self.user_id,
+            progress: None,
+        };
+        let resume = MafResume {
+            step_results: nasiko_orchestrator::maf::executor::load_prior_results(
+                db,
+                self.execution_id,
+            )
+            .await,
+            tokens_used: 0,
+            cost_used: 0.0,
+            output_generation: "Summarize.".into(),
+            step_index: paused.step_index as usize,
+            task_id: paused.task_id,
+            context_id: paused.context_id,
+            answer: answer.into(),
+        };
+        within(LinearMafExecutor.resume(&ctx, &self.definition, resume)).await
     }
 
     /// The flow the step's agent calls under (one per step, so the only one of this run).
@@ -267,6 +326,7 @@ async fn a_retried_step_runs_under_a_live_flow_again() {
         db: server.db.clone(),
         seen_live: seen_live.clone(),
         fail_first: true,
+        pause_first: false,
     })
     .await;
     let run = MafRun::new(&server.db, user, agent_id).await;
@@ -313,6 +373,7 @@ async fn a_flow_of_another_users_under_the_steps_id_stays_closed() {
         db: server.db.clone(),
         seen_live: seen_live.clone(),
         fail_first: false,
+        pause_first: false,
     })
     .await;
     let run = MafRun::new(&server.db, user, agent_id).await;
@@ -339,5 +400,48 @@ async fn a_flow_of_another_users_under_the_steps_id_stays_closed() {
             .await
             .unwrap();
     assert_eq!((owner, status.as_str()), (other, "completed"));
+    server.cleanup().await;
+}
+
+/// The resumed half of a step runs under its reopened flow and closes it when the agent answers,
+/// as the first half did: left `running`, the step's agent stayed authorized at the MCP gateway
+/// and the flow counted as live until the sweeper aged it out.
+#[tokio::test]
+#[serial]
+async fn a_resumed_step_closes_the_flow_it_reopened() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server.db, "resume-user").await;
+    let agent_id = seed_agent(&server.db, user).await;
+    let seen_live = Arc::new(Mutex::new(Vec::new()));
+    let agent = stub_agent(Agent {
+        db: server.db.clone(),
+        seen_live: seen_live.clone(),
+        fail_first: false,
+        pause_first: true,
+    })
+    .await;
+    let run = MafRun::new(&server.db, user, agent_id).await;
+    let paused = match run.attempt(&server.db, &agent).await {
+        Ok(StepOutcome::AwaitingHuman(paused)) => paused,
+        other => panic!("expected the step to pause: {:?}", other.err()),
+    };
+    let (flow_id, status) = run.step_flow(&server.db).await;
+    assert_eq!(status, "completed", "the pause closes the step's flow");
+
+    match run.resume(&server.db, &agent, paused, "the first").await {
+        Ok(StepOutcome::Completed(result)) => assert_eq!(result.output, "final answer"),
+        other => panic!("expected the resumed run to finish: {:?}", other.err()),
+    }
+
+    assert_eq!(
+        *seen_live.lock().unwrap(),
+        vec![true, true],
+        "the resumed call ran under a live flow"
+    );
+    assert_eq!(
+        run.step_flow(&server.db).await,
+        (flow_id, "completed".into()),
+        "the resumed call closed the flow again"
+    );
     server.cleanup().await;
 }

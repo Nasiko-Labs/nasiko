@@ -1038,6 +1038,32 @@ async fn mark_failed(db: &PgPool, signals: &dyn SignalSink, execution_id: Uuid, 
         Ok(None) => write_spend_of_stopped(db, execution_id, &spend).await,
         Err(e) => error!("MAF execution {execution_id}: failed to mark failed: {e}"),
     }
+    close_open_step_flows(db, execution_id, error).await;
+}
+
+/// Closes, as failed, every step flow of a run that has ended for good. A step that did not get
+/// to close its own (its run cut short mid-call, or a parallel sibling dropped when another step
+/// failed) would otherwise stay `running`: still authorizing its agent at the MCP gateway and
+/// the LLM router, and counted as live until the flow sweeper ages it out. Guarded on `running`
+/// like every other completion site, so a step that closed its flow keeps its own outcome.
+async fn close_open_step_flows(db: &PgPool, execution_id: Uuid, error: &str) {
+    // Every step flow carries its run as its session (`executor::execute_step`).
+    if let Err(e) = sqlx::query(
+        r#"UPDATE flows SET status = 'failed', error_message = $2,
+           duration_ms = EXTRACT(EPOCH FROM (now() - created_at))::bigint * 1000,
+           completed_at = now()
+           WHERE session_id = $1 AND status = 'running'"#,
+    )
+    .bind(execution_id.to_string())
+    .bind(error)
+    .execute(db)
+    .await
+    {
+        warn!(
+            "MAF execution {execution_id}: could not close its open step flows, they stay \
+             running until the flow sweeper ages them out: {e}"
+        );
+    }
 }
 
 /// Cancels the question a pause just recorded when the execution was stopped in the moment

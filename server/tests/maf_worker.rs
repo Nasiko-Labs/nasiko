@@ -1322,6 +1322,134 @@ async fn any_other_failure_is_still_retried_up_to_its_attempt_limit() {
     assert_eq!(status, "failed");
 }
 
+/// Opens a step flow for its run, as a step's agent call does, then ends the run with `error`
+/// without closing it: what an interrupted step leaves behind.
+struct FailingWithOpenFlow {
+    error: nasiko_orchestrator::maf::types::RunError,
+}
+
+#[async_trait]
+impl MafExecutor for FailingWithOpenFlow {
+    async fn run(
+        &self,
+        ctx: &MafRunContext<'_>,
+        _maf_def: &MafDefinition,
+        _content: Option<&str>,
+    ) -> Result<StepOutcome, nasiko_orchestrator::maf::types::RunError> {
+        insert_running_flow(ctx.db, ctx.user_id, &ctx.execution_id.to_string()).await;
+        Err(self.error.clone())
+    }
+
+    async fn resume(
+        &self,
+        ctx: &MafRunContext<'_>,
+        maf_def: &MafDefinition,
+        _resume: MafResume,
+    ) -> Result<StepOutcome, nasiko_orchestrator::maf::types::RunError> {
+        self.run(ctx, maf_def, None).await
+    }
+}
+
+/// A `running` flow of `user_id`'s under `session_id`; returns its id.
+async fn insert_running_flow(db: &sqlx::PgPool, user_id: Uuid, session_id: &str) -> String {
+    let flow_id = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO flows (flow_id, user_id, root_agent_name, title, status, session_id) \
+         VALUES ($1, $2, 'step-agent', 'a step', 'running', $3)",
+    )
+    .bind(&flow_id)
+    .bind(user_id)
+    .bind(session_id)
+    .execute(db)
+    .await
+    .expect("insert flow");
+    flow_id
+}
+
+/// The status, error and whether a completion time is set, of every flow under `session_id`.
+async fn flows_of(db: &sqlx::PgPool, session_id: &str) -> Vec<(String, Option<String>, bool)> {
+    sqlx::query_as(
+        "SELECT status, error_message, completed_at IS NOT NULL FROM flows WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_all(db)
+    .await
+    .expect("read flows")
+}
+
+/// A failed step's flow is closed with the run: a `running` row keeps the step's agent
+/// authorized at the MCP gateway and counts as a live flow until the sweeper ages it out.
+#[tokio::test]
+#[serial]
+async fn a_run_that_fails_for_good_closes_the_flows_its_steps_left_running() {
+    let server = common::TestServer::start().await;
+    let redis = redis::Client::open(test_redis_url()).expect("redis url");
+    let mut conn = fresh_stream(&redis).await;
+    let (user_id, run) = queue_owned_run(&server.db, &mut conn).await;
+    let elsewhere = format!("other-session-{}", Uuid::new_v4().simple());
+    insert_running_flow(&server.db, user_id, &elsewhere).await;
+    let reason = "step 1 (agent 'writer') timed out after 600s";
+    start_with(
+        &server.db,
+        redis,
+        1,
+        FailingWithOpenFlow {
+            error: nasiko_orchestrator::maf::types::RunError::TimedOut(reason.into()),
+        },
+    );
+
+    assert!(
+        wait_for_status(&server.db, run, "failed").await,
+        "the run failed"
+    );
+
+    assert_eq!(
+        flows_of(&server.db, &run.to_string()).await,
+        vec![("failed".to_string(), Some(reason.to_string()), true)],
+        "the step's flow is closed as failed, with the run's error"
+    );
+    assert_eq!(
+        flows_of(&server.db, &elsewhere).await,
+        vec![("running".to_string(), None, false)],
+        "a flow of another session is left alone"
+    );
+    server.cleanup().await;
+}
+
+/// The run in the crash test: a step after a human's answer fails, which ends a resumed run on
+/// its first attempt.
+#[tokio::test]
+#[serial]
+async fn a_resumed_run_that_fails_closes_the_flows_its_steps_left_running() {
+    let server = common::TestServer::start().await;
+    let redis = redis::Client::open(test_redis_url()).expect("redis url");
+    let mut conn = fresh_stream(&redis).await;
+    let user_id = insert_user(&server.db).await;
+    let maf_id = insert_workflow(&server.db, user_id).await;
+    let run = insert_run(&server.db, user_id, maf_id, "awaiting_human").await;
+    queue(&mut conn, run, user_id, true).await;
+    let reason = "step 1 (agent 'writer') failed: error decoding response body";
+    start_with(
+        &server.db,
+        redis,
+        1,
+        FailingWithOpenFlow {
+            error: nasiko_orchestrator::maf::types::RunError::Failed(reason.into()),
+        },
+    );
+
+    assert!(
+        wait_for_status(&server.db, run, "failed").await,
+        "the run failed"
+    );
+
+    assert_eq!(
+        flows_of(&server.db, &run.to_string()).await,
+        vec![("failed".to_string(), Some(reason.to_string()), true)]
+    );
+    server.cleanup().await;
+}
+
 // ─── Failure signals ───────────────────────────────────────────────────────
 
 /// The signals the worker recorded.
