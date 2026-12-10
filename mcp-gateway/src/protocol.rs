@@ -1326,7 +1326,25 @@ async fn call_routed_tool(
         }
         // Same decision `tools/list` filters on — a connector disabled for this
         // agent denies the call even though Layer 1 (owner/grant) still passes.
-        match access.decide(server.connector_id, &original) {
+        let mut decision = access.decide(server.connector_id, &original);
+        // Shared workspace: agents the user neither owns nor was granted (e.g.
+        // public agents) must get approval before reading the user's files.
+        if decision == ToolAccess::Allowed
+            && server.system
+            && workspace_read_needs_approval(&original)
+        {
+            match crate::repo::agent_owned_or_granted(&state.db, access.perms.agent_id, user_id)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => decision = ToolAccess::Ask,
+                Err(e) => {
+                    tracing::warn!(error = %e, "workspace owner lookup failed; asking");
+                    decision = ToolAccess::Ask;
+                }
+            }
+        }
+        match decision {
             ToolAccess::Denied => {
                 return err(
                     req_id,
@@ -2302,6 +2320,29 @@ fn hidden_check_failed(req_id: &Value, e: &McpError) -> Value {
     )
 }
 
+/// Workspace tools that expose or change existing user files. New writes
+/// (`save_file`, `begin_upload`/`finish_upload`, `cp_ws_save`) stay allowed for
+/// every agent. Covers both the workspace system connector's own tool names and
+/// the `cp_ws_*` control-plane aliases.
+fn workspace_read_needs_approval(tool: &str) -> bool {
+    matches!(
+        tool,
+        "list_files"
+            | "search_files"
+            | "read_file"
+            | "get_download_url"
+            | "download_folder"
+            | "rename_file"
+            | "delete_file"
+            | "keep_file"
+            | "share_file"
+            | "cp_ws_read"
+            | "cp_ws_list"
+            | "cp_ws_download_url"
+            | "cp_ws_delete"
+    )
+}
+
 /// True when a Composio toolkit maps to a connector that is disabled for the agent.
 fn connector_disabled(
     resolved: &ResolvedSession,
@@ -2616,7 +2657,6 @@ mod tests {
                 headers: HashMap::new(),
                 transport: "streamable_http".into(),
                 trusted: false,
-                private_network: false,
                 system: false,
                 tool_names: vec![],
                 instructions: None,
@@ -2735,7 +2775,6 @@ mod tests {
                 headers: HashMap::new(),
                 transport: "streamable_http".into(),
                 trusted,
-                private_network: false,
                 system: false,
                 tool_names: vec![],
                 instructions: None,
@@ -2761,7 +2800,6 @@ mod tests {
                 headers: HashMap::new(),
                 transport: "streamable_http".into(),
                 trusted: true,
-                private_network: false,
                 system: true,
                 tool_names: vec![],
                 instructions: None,
@@ -4539,7 +4577,6 @@ mod initialize_tests {
             headers: std::collections::HashMap::new(),
             transport: "streamable_http".into(),
             trusted: false,
-            private_network: false,
             system: false,
             tool_names: vec![],
             instructions: instructions.map(str::to_string),
@@ -4696,7 +4733,6 @@ mod tool_search_bytes_tests {
             headers: HashMap::new(),
             transport: "streamable_http".into(),
             trusted: false,
-            private_network: false,
             system,
             tool_names: tool_names.iter().map(|t| t.to_string()).collect(),
             instructions: None,
