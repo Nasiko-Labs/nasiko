@@ -70,6 +70,68 @@ pub(crate) async fn can_resume(db: &PgPool, agent_id: Uuid) -> bool {
     }
 }
 
+/// How close to the turn's deadline a cut counts as the turn running out of time. The call's own
+/// total timeout starts a moment after the deadline the relay computes from the turn's start, so
+/// a cut by that timeout lands just past the deadline; one that lands earlier is something else.
+const DEADLINE_SLACK: Duration = Duration::from_secs(1);
+
+/// Whether the turn has used up its own time budget by now, so nothing is left to recover within.
+/// Whether the cut was a timeout plays no part: a killed pod vanishes without closing its
+/// connection, and the server learns of it when its TCP keepalive probes go unanswered (reqwest
+/// keeps alive after 15 seconds idle by default), which surfaces as a timeout long before the
+/// turn's own deadline.
+pub(crate) fn budget_spent(deadline: Instant) -> bool {
+    Instant::now() + DEADLINE_SLACK >= deadline
+}
+
+/// Why a reply that ended without its final event was not recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoverySkip {
+    /// This turn already recovered once.
+    AlreadyRecovered,
+    /// The turn's own deadline has passed.
+    DeadlinePassed,
+    /// The reply never reported a task.
+    NoTask,
+    /// The reply's last task state was already final.
+    TaskFinished,
+    /// The agent is not durable, or its card does not declare [`RESUMABLE_TASKS_EXTENSION`].
+    NotResumable,
+}
+
+impl RecoverySkip {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadyRecovered => "already recovered once this turn",
+            Self::DeadlinePassed => "the turn's deadline has passed",
+            Self::NoTask => "the reply reported no task",
+            Self::TaskFinished => "the task was already final",
+            Self::NotResumable => "the agent is not durable or does not declare resumable tasks",
+        }
+    }
+}
+
+/// The task to recover once a reply ended without its final event, or why not. The opt-in
+/// lookup ([`can_resume`]) is left to the caller, after this, so a reply with nothing worth
+/// recovering never queries.
+pub(crate) fn recoverable_task(
+    already_recovered: bool,
+    budget_spent: bool,
+    last_task: Option<&Observed>,
+) -> Result<String, RecoverySkip> {
+    if already_recovered {
+        return Err(RecoverySkip::AlreadyRecovered);
+    }
+    if budget_spent {
+        return Err(RecoverySkip::DeadlinePassed);
+    }
+    match last_task {
+        None => Err(RecoverySkip::NoTask),
+        Some(task) if task.terminal => Err(RecoverySkip::TaskFinished),
+        Some(task) => Ok(task.task_id.clone()),
+    }
+}
+
 /// One relay's recovery of a durable agent's reply that ended mid-task: what it needs to find the
 /// agent again (its own id, so a poll never reaches another agent that took over the cut pod's
 /// address), the relay's flow and trace, and the relay's own deadline. Attempted at most once.
@@ -108,23 +170,43 @@ impl CutReplyRecovery {
         self.attempted
     }
 
+    /// Whether the relay has used up its own time ([`budget_spent`]): only then is a timeout the
+    /// call's limit rather than a lost connection.
+    pub(crate) fn budget_spent(&self) -> bool {
+        budget_spent(self.deadline)
+    }
+
     /// Called when the relayed reply ended (`cut` is why; `None` is a clean close) with
     /// `last_task` the last task state it carried. Returns the id of the task to recover, or
-    /// `None` when there is nothing worth recovering: a recovery was already attempted, the reply
-    /// ran out the relay's own time, the task was closed or never seen, or the agent did not opt in
-    /// ([`can_resume`], checked last so only a reply that ended mid-task ever queries).
+    /// `None` when there is nothing worth recovering ([`recoverable_task`], then the opt-in
+    /// [`can_resume`], checked last so only a reply that ended mid-task ever queries). How the
+    /// reply ended plays no part: a killed pod's connection usually ends in a timeout well before
+    /// the relay's deadline. A broken reply, or one that ended with its task still open, that is
+    /// not recovered logs why.
     pub(crate) async fn begin(
         &mut self,
         cut: Option<&reqwest::Error>,
         last_task: Option<&Observed>,
     ) -> Option<String> {
-        if self.attempted || cut.is_some_and(reqwest::Error::is_timeout) {
-            return None;
-        }
-        let open_task_id = last_task.filter(|o| !o.terminal)?.task_id.clone();
-        if !can_resume(&self.state.db, self.agent_id).await {
-            return None;
-        }
+        let candidate = match recoverable_task(self.attempted, self.budget_spent(), last_task) {
+            Ok(id) if can_resume(&self.state.db, self.agent_id).await => Ok(id),
+            Ok(_) => Err(RecoverySkip::NotResumable),
+            Err(skip) => Err(skip),
+        };
+        let open_task_id = match candidate {
+            Ok(id) => id,
+            Err(skip) => {
+                if cut.is_some() || last_task.is_some_and(|o| !o.terminal) {
+                    tracing::warn!(
+                        agent_id = %self.agent_id,
+                        closed_cleanly = cut.is_none(),
+                        skipped_because = skip.as_str(),
+                        "agent reply ended mid-task and was not recovered"
+                    );
+                }
+                return None;
+            }
+        };
         self.attempted = true;
         tracing::info!(
             agent_id = %self.agent_id,
@@ -868,5 +950,59 @@ mod tests {
         assert_eq!(recovery_deadline(long_turn, now), now + RECOVERY_MAX_WAIT);
         let short_turn = now + Duration::from_secs(60);
         assert_eq!(recovery_deadline(short_turn, now), short_turn);
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn task(terminal: bool) -> Observed {
+        Observed {
+            task_id: "agent-task-1".into(),
+            state: if terminal { "completed" } else { "working" }.into(),
+            terminal,
+        }
+    }
+
+    #[test]
+    fn an_open_task_is_recovered_whatever_ended_the_reply() {
+        // The gate no longer asks how the reply ended: a timeout well before the deadline (a
+        // killed pod noticed by TCP keepalive) is recovered like a broken connection.
+        assert_eq!(
+            recoverable_task(false, false, Some(&task(false))),
+            Ok("agent-task-1".to_string())
+        );
+    }
+
+    #[test]
+    fn each_gate_says_why_it_skipped() {
+        let open = task(false);
+        assert_eq!(
+            recoverable_task(true, false, Some(&open)),
+            Err(RecoverySkip::AlreadyRecovered)
+        );
+        assert_eq!(
+            recoverable_task(false, true, Some(&open)),
+            Err(RecoverySkip::DeadlinePassed)
+        );
+        assert_eq!(
+            recoverable_task(false, false, None),
+            Err(RecoverySkip::NoTask)
+        );
+        assert_eq!(
+            recoverable_task(false, false, Some(&task(true))),
+            Err(RecoverySkip::TaskFinished)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_is_spent_only_at_the_turns_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        // 31 seconds into a 600-second turn, as on prod when the pod was killed.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(!budget_spent(deadline));
+        tokio::time::advance(Duration::from_secs(569)).await;
+        assert!(budget_spent(deadline));
     }
 }

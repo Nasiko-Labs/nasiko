@@ -1199,7 +1199,13 @@ async fn consume_sse_to_terminal(
                 if let Some(open_task_id) = recovery.begin(cut.as_ref(), last_task.as_ref()).await {
                     cut_reason = Some(cut.as_ref().map_or_else(
                         || CLEAN_CLOSE_REASON.to_string(),
-                        |e| stream_cut_reason(e, AGENT_RESUME_REQUEST_TIMEOUT_SECS as u64),
+                        |e| {
+                            stream_cut_reason(
+                                e,
+                                AGENT_RESUME_REQUEST_TIMEOUT_SECS as u64,
+                                recovery.budget_spent(),
+                            )
+                        },
                     ));
                     let notice =
                         a2a::agent_message(context_id, task_id, a2a::text_part(RECOVERY_NOTICE));

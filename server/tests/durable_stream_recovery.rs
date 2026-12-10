@@ -43,6 +43,9 @@ struct StubAgent {
     hold_cut: Arc<Mutex<bool>>,
     streamed: Arc<Notify>,
     cut: Arc<Notify>,
+    /// The reply opens with the 1.0 `result.task` frame a2a-sdk sends first, as agents in
+    /// production do, before the working status update.
+    task_frame_first: Arc<Mutex<bool>>,
 }
 
 fn working_frame() -> String {
@@ -50,6 +53,11 @@ fn working_frame() -> String {
         "taskId": AGENT_TASK_ID, "contextId": "stub-ctx",
         "status": {"state": "TASK_STATE_WORKING"}}}});
     format!("data: {event}\n\n")
+}
+
+/// The 1.0 `result.task` frame an a2a-sdk agent opens its reply with.
+fn task_frame() -> String {
+    format!("data: {}\n\n", working())
 }
 
 fn task_reply(state: &str, status_message: Value, artifacts: Value) -> Value {
@@ -80,6 +88,11 @@ async fn answer(
         *agent.streams.lock().unwrap() += 1;
         let clean_close = *agent.clean_close.lock().unwrap();
         let hold_cut = *agent.hold_cut.lock().unwrap();
+        let first = if *agent.task_frame_first.lock().unwrap() {
+            format!("{}{}", task_frame(), working_frame())
+        } else {
+            working_frame()
+        };
         // The pause lets the first frame reach the relay before the stream ends.
         let ended = futures::stream::once(async move {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -90,8 +103,7 @@ async fn answer(
             (!clean_close).then(|| Err(std::io::Error::other("pod died")))
         })
         .filter_map(std::future::ready);
-        let frames =
-            futures::stream::once(async { Ok(bytes::Bytes::from(working_frame())) }).chain(ended);
+        let frames = futures::stream::once(async { Ok(bytes::Bytes::from(first)) }).chain(ended);
         return axum::response::Response::builder()
             .status(200)
             .header("content-type", "text/event-stream")
@@ -247,7 +259,24 @@ async fn setup_with(
     capabilities: Value,
     answers: Vec<Answer>,
 ) -> (common::TestServer, String, Uuid, StubAgent) {
-    let server = common::TestServer::start().await;
+    setup_on(
+        common::TestServer::start().await,
+        name,
+        state_mode,
+        capabilities,
+        answers,
+    )
+    .await
+}
+
+/// [`setup_with`] on a server already started (for one with its own config).
+async fn setup_on(
+    server: common::TestServer,
+    name: &str,
+    state_mode: &str,
+    capabilities: Value,
+    answers: Vec<Answer>,
+) -> (common::TestServer, String, Uuid, StubAgent) {
     let user = seed_user(&server, name).await;
     let (url, stub) = start_stub_agent(answers).await;
     let agent_id = seed_agent(&server, &user, &url, state_mode, capabilities).await;
@@ -577,5 +606,68 @@ async fn a_memory_agents_closed_reply_completes_as_before() {
     assert!(!body.contains(CLEAN_CLOSE_ERROR), "{body}");
     assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
     assert_eq!(flow_status(&server, agent_id).await, "completed");
+    server.cleanup().await;
+}
+
+/// Production's shape: the reply opens with a 1.0 `result.task` frame, then a working status
+/// update, then the pod dies. The turn is recovered from `GetTask` as for any other cut.
+#[tokio::test]
+#[serial]
+async fn a_reply_opened_with_a_task_frame_and_cut_is_recovered() {
+    let (server, user, agent_id, stub) = setup(
+        "recover-task-frame",
+        "durable",
+        vec![Answer::Rpc(completed("the brief"))],
+    )
+    .await;
+    *stub.task_frame_first.lock().unwrap() = true;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-task-frame",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(RECOVERY_NOTICE), "{body}");
+    assert!(body.contains("the brief"), "{body}");
+    assert_eq!(flow_status(&server, agent_id).await, "completed");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 1);
+    server.cleanup().await;
+}
+
+/// A reply that is still open when the turn's own time runs out is not recovered: there is no
+/// time left to recover within, and the user is told the turn hit its limit.
+#[tokio::test]
+#[serial]
+async fn a_reply_that_outlasts_the_turns_time_limit_is_not_recovered() {
+    let server = common::TestServer::start_with(|c| c.agent_call_timeout_secs = 2).await;
+    let (server, user, agent_id, stub) = setup_on(
+        server,
+        "recover-deadline",
+        "durable",
+        resumable_capabilities(),
+        vec![Answer::Rpc(completed("too late"))],
+    )
+    .await;
+    *stub.task_frame_first.lock().unwrap() = true;
+    // The reply stays open and silent until the call's own time limit ends it.
+    *stub.hold_cut.lock().unwrap() = true;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-deadline",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains("2-second limit"), "{body}");
+    assert!(!body.contains(RECOVERY_NOTICE), "{body}");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
+    assert_eq!(flow_status(&server, agent_id).await, "failed");
     server.cleanup().await;
 }

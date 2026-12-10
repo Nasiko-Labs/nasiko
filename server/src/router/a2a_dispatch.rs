@@ -2163,9 +2163,12 @@ async fn agent_stream(
                             ended => {
                                 // `None`: the agent closed its reply; `Some(Err)`: it broke off.
                                 let cut = ended.and_then(Result::err);
+                                // The turn ran out of time only if its own deadline has passed: a
+                                // killed pod's connection usually ends in a timeout well before it.
+                                let budget_spent = recovery.budget_spent();
                                 let reason = cut.as_ref().map_or_else(
                                     || CLEAN_CLOSE_REASON.to_string(),
-                                    |e| stream_cut_reason(e, call_timeout_secs),
+                                    |e| stream_cut_reason(e, call_timeout_secs, budget_spent),
                                 );
                                 // A durable agent keeps its task across a pod restart: ask it
                                 // for the task and replay the result through this same loop. A
@@ -3633,9 +3636,15 @@ const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
 /// recovered.
 pub(crate) const CLEAN_CLOSE_REASON: &str = "The agent ended its reply before it finished.";
 
-/// Why the agent's reply stream ended before its final event, in words for the user.
-pub(crate) fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
-    if err.is_timeout() {
+/// Why the agent's reply stream ended before its final event, in words for the user. A timeout is
+/// the call's time limit only once the turn's budget is spent (`budget_spent`); an earlier one is
+/// a lost connection (a killed pod is noticed by unanswered TCP keepalives, which also time out).
+pub(crate) fn stream_cut_reason(
+    err: &reqwest::Error,
+    call_timeout_secs: u64,
+    budget_spent: bool,
+) -> String {
+    if err.is_timeout() && budget_spent {
         format!(
             "The agent did not finish within the {call_timeout_secs}-second limit, so its reply was cut off."
         )
@@ -4662,7 +4671,14 @@ mod stream_cut_tests {
             }
         };
 
-        let reason = stream_cut_reason(&err, 180);
+        let reason = stream_cut_reason(&err, 180, true);
         assert!(reason.contains("180-second limit"), "{reason}");
+        // The same timeout before the turn's budget is spent is a lost connection (a killed pod is
+        // noticed through unanswered TCP keepalives), not the time limit.
+        let reason = stream_cut_reason(&err, 180, false);
+        assert!(
+            reason.contains("connection to the agent was lost"),
+            "{reason}"
+        );
     }
 }
