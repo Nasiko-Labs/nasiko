@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, configure } from '@testing-library/react'
 import { MotionGlobalConfig } from 'motion/react'
 import { setupServer } from 'msw/node'
+import { toast } from 'sonner'
 import { afterAll, afterEach, beforeAll, beforeEach, vi } from 'vitest'
 import { allHandlers, resetAgentsMock } from '@nasiko/mocks/handlers'
 import { editionHandlers } from '@edition/mocks'
@@ -160,6 +161,9 @@ export function recordRequestBodies() {
 beforeAll(() => server.listen({ onUnhandledRequest: 'error' }))
 afterEach(async () => {
   cleanup()
+  // Sonner keeps undismissed toasts in a module-level store and replays them to the next Toaster, actions still bound
+  // to this test's router: the next test would see them, and could click one (setup.test.tsx).
+  toast.dismiss()
   // After unmount: a rendered app's queries are cancelled and dropped before the environment can be torn down.
   await clearQueryClients()
   server.resetHandlers()
