@@ -92,7 +92,7 @@ pub struct McpConnector {
     pub setup_error: Option<String>,
     /// The URL is on a private network the operator opened (`MCP_PRIVATE_NETWORKS`):
     /// reached through the private client, and only an admin may set or change it
-    /// (`0137_mcp_connector_private_network.sql`).
+    /// (`0138_mcp_connector_private_network.sql`).
     pub private_network: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
