@@ -13,10 +13,11 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 /// Closes the pending direct-chat questions this person's new message to `agent_id` on
-/// `context_id` answers, and completes the flows they paused. Called once a direct turn is
-/// accepted, before it is forwarded: a pause the forwarded turn raises is a new question this must
-/// not close. Best effort, like the rest of the pause bookkeeping: a failure is logged and never
-/// stops the turn, whose message to the agent this does not touch.
+/// `context_id` answers, and completes the flows they paused. Called once the agent has accepted
+/// the turn (a success status), before any of its reply is relayed: an agent that refused or never
+/// got the message leaves the question open, and a pause this turn raises is persisted only at the
+/// stream's end, so it is never closed here. Best effort, like the rest of the pause bookkeeping:
+/// a failure is logged and never stops the turn, whose message to the agent this does not touch.
 pub(crate) async fn close_questions_answered_in_chat(
     state: &AppState,
     user_id: Uuid,

@@ -370,16 +370,6 @@ pub async fn a2a_dispatch_handler(
             context_report: Some(history.report),
         };
         let dispatch = open_direct_dispatch(&state, turn).await?;
-        // This message answers any question the agent left open on this context: close it now,
-        // before the forward, so a pause the forwarded turn raises is never mistaken for it.
-        crate::hitl::typed_answer::close_questions_answered_in_chat(
-            &state,
-            user_id,
-            dispatch.turn.agent.id,
-            &dispatch.turn.context_id,
-            &dispatch.turn.user_message,
-        )
-        .await;
         // A wake can take up to `AGENT_STARTUP_BUDGET_SECS`. A client that streams is answered
         // at once and told the agent is waking; any other waits for the agent, as before.
         if streams_reply(&req.method) && dispatch.turn.agent.is_parked() {
@@ -2086,6 +2076,18 @@ async fn agent_stream(
             message: agent_rejection_message(status, &agent.name, !file_parts.is_empty()),
         });
     }
+
+    // The agent accepted this message, so it answers any question the agent left open on this
+    // context. Closed here, before anything is relayed: a pause this turn raises is persisted
+    // only at the stream's end, so it is never mistaken for the one this message answers.
+    crate::hitl::typed_answer::close_questions_answered_in_chat(
+        state,
+        user_id,
+        agent.id,
+        context_id,
+        user_message,
+    )
+    .await;
 
     let content_type = response
         .headers()

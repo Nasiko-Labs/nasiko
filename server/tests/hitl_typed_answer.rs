@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 const QUESTION: &str = "Which source should I use? 1, 2 or 3";
 const DONE_REPLY: &str = "Using source 1.";
+/// A typed answer the stub agent refuses with a 503, as an agent that is down or restarting would.
+const REFUSED_ANSWER: &str = "refuse this one";
 /// How long the resume dispatcher is given to (wrongly) deliver a closed row a second time.
 const DISPATCHER_GRACE: Duration = Duration::from_secs(3);
 
@@ -62,11 +64,18 @@ async fn stub_agent(
         .as_str()
         .unwrap_or_default()
         .to_string();
+    let refuse = text.ends_with(REFUSED_ANSWER);
     let first = {
         let mut seen = received.lock().unwrap();
         seen.push(text);
         seen.len() == 1
     };
+    if refuse {
+        return axum::response::Response::builder()
+            .status(503)
+            .body(axum::body::Body::from("agent unavailable"))
+            .unwrap();
+    }
     let event = if first {
         nasiko_types::a2a::status_event(nasiko_types::a2a::input_required(
             &task_id,
@@ -155,7 +164,6 @@ impl Fixture {
         .send()
         .await
         .unwrap();
-        assert_eq!(res.status(), 200);
         res.text().await.unwrap()
     }
 
@@ -410,6 +418,31 @@ async fn a_button_answer_still_resumes_the_agent() {
     assert_eq!(received.len(), 2);
     assert_eq!(received[1], "2");
     assert_eq!(fx.row(id).await.2.unwrap()["answer"], "2");
+
+    fx.server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_typed_answer_the_agent_refuses_leaves_the_question_open() {
+    let fx = fixture().await;
+    let id = fx.pause().await;
+
+    fx.send(REFUSED_ANSWER).await;
+
+    assert_eq!(
+        fx.received().len(),
+        2,
+        "the typed answer did reach the agent"
+    );
+    let (status, resume_status, human_response) = fx.row(id).await;
+    assert_eq!(
+        (status.as_str(), resume_status.as_str()),
+        ("pending", "not_started")
+    );
+    assert!(human_response.is_none());
+    assert_eq!(fx.flow_status_of(id).await, "paused");
+    assert!(fx.pending_ids().await.contains(&id.to_string()));
 
     fx.server.cleanup().await;
 }
