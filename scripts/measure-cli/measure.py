@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Measures the `nasiko` CLI's memory, CPU and network use on macOS (run by oss/scripts/measure-cli.sh).
+"""Measures the `nasiko` CLI's memory, CPU and network use on macOS or Windows (run by
+oss/scripts/measure-cli.sh; on Windows, `python measure.py`).
 
 Usage: measure.py <nasiko-binary> > resources.json
 
-Cases (NAS-1835):
+Cases (NAS-1835, NAS-2029):
   status          `nasiko status`
   agents-status   `nasiko agents status`
   chat            `nasiko chat --new "<question>"`, one turn
@@ -14,21 +15,22 @@ Cases (NAS-1835):
 `nasiko agents setup` starts the import as a detached `nasiko agents import-worker`; it is run
 directly here (the same code, without the detaching) so its resources are its own.
 
-Each command runs in a fresh, isolated HOME against a stand-in server on 127.0.0.1 (stub_server.py)
-that answers as the real one does, so the numbers are the CLI's own and repeatable: no other
-machine, account or network state is involved.
+Each command runs with none of the CLI's state from another run, against a stand-in server on
+127.0.0.1 (stub_server.py) that answers as the real one does, so the numbers are the CLI's own and
+repeatable: no other machine, account or network state is involved.
 
-  memory   peak RSS and peak memory footprint (what Activity Monitor shows as "Memory"), from
-           /usr/bin/time -l; average RSS from sampling `ps` every SAMPLE_S seconds
-  CPU      CPU seconds (user + system) from /usr/bin/time -l; average % = CPU seconds / wall time
-           (for runs of a second or more), peak % = the largest increase in CPU time between two
-           samples (100 % = one core)
+This file is the cases and the arithmetic. How a process is measured is the platform's, and each
+platform's file says what its figures are: on_macos.py, on_windows.py.
+
+  memory   peak and average resident memory, and the peak of what the system's own monitor shows
+  CPU      CPU seconds; average % = CPU seconds / wall time (for runs of a second or more), peak %
+           = the largest increase in CPU time between two samples (100 % = one core)
   network  requests and bytes sent and received at the HTTP level (request and response lines,
            headers and bodies), counted by the stand-in server. TLS to a real server adds a
            handshake per connection and about 1-2 % per request on top.
-  hosts    every remote address the `nasiko` process exchanged packets with, from a packet capture
-           filtered to the process (tcpdump on pktap; needs root, as on CI's macOS runners).
-           null when it could not be captured.
+  hosts    every remote address the `nasiko` process connected to, recorded by the system and
+           filtered to the process (needs root or an elevated shell, as CI's runners have).
+           null when it could not be recorded.
 
 Commands that finish in well under a second run REPEAT times; each figure is the median.
 """
@@ -45,7 +47,6 @@ import time
 import base64
 import hashlib
 import platform
-import re
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +56,13 @@ SMALL = tuple(int(x) for x in os.environ.get("SMALL", "20 10").split())  # sessi
 LARGE = tuple(int(x) for x in os.environ.get("LARGE", "1000 40").split())
 IDLE_WATCH_S = int(os.environ.get("IDLE_WATCH_S", "30"))
 PRINCIPAL = "11111111-1111-1111-1111-111111111111"
+
+if platform.system() == "Darwin":
+    import on_macos as host
+elif platform.system() == "Windows":
+    import on_windows as host
+else:
+    raise SystemExit("measure-cli: this measures macOS and Windows")
 
 
 def log(msg):
@@ -67,7 +75,7 @@ def fake_token():
 
 
 def make_home(root, name, port):
-    home = os.path.join(root, name)
+    home = host.fresh_home(root, name)
     os.makedirs(os.path.join(home, ".nasiko", "integrations"), mode=0o700)
     url = f"http://127.0.0.1:{port}"
     with open(os.path.join(home, ".nasiko", "config.json"), "w") as f:
@@ -81,124 +89,35 @@ def make_home(root, name, port):
     return home
 
 
-def cpu_seconds(ps_time):
-    """`ps -o time=` on macOS: [[dd-]hh:]mm:ss.cc"""
-    days, _, rest = ps_time.strip().rpartition("-")
-    parts = [float(p) for p in rest.split(":")]
-    seconds = sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
-    return seconds + (int(days) * 86400 if days else 0)
-
-
-def parse_time_l(path):
-    out = {}
-    with open(path) as f:
-        lines = f.read().splitlines()
-    first = lines[0].split()
-    out["real"], out["user"], out["sys"] = float(first[0]), float(first[2]), float(first[4])
-    for line in lines[1:]:
-        value, _, label = line.strip().partition("  ")
-        out[label.strip()] = int(value)
-    return out
-
-
-class Capture:
-    """A packet capture of everything the process named `nasiko` sends, when root is available."""
-
-    def __init__(self, workdir):
-        self.ok = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
-        self.workdir = workdir
-        self.proc = None
-
-    def start(self, name):
-        if not self.ok:
-            return
-        self.path = os.path.join(self.workdir, f"{name}.pcapng")
-        self.proc = subprocess.Popen(["sudo", "-n", "tcpdump", "-i", "pktap,all", "-Q", "proc=nasiko and dir=out",
-                                      "-U", "-w", self.path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        time.sleep(1.5)  # tcpdump needs a moment before it captures
-
-    def stop(self):
-        if not self.proc:
-            return None
-        time.sleep(0.5)
-        # self.proc is sudo, not tcpdump. A signal sent to sudo's pid alone is not always relayed: sudo
-        # skips one from the command's own process group, and with use_pty the command sits under a
-        # monitor process. Signal tcpdump itself, found by the capture file only it writes.
-        # pkill takes a POSIX extended regex, so escape only what ERE treats as special (re.escape would add `\-`).
-        path = re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", self.path)
-        tcpdump = f"^tcpdump .*-w {path}$"
-        subprocess.run(["sudo", "-n", "pkill", "-INT", "-f", tcpdump])
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            # A capture that has seen no packet can sit in a blocking read that SIGINT does not end until
-            # the next packet arrives. -U wrote every packet as it came, so the file is complete up to here.
-            subprocess.run(["sudo", "-n", "pkill", "-KILL", "-f", tcpdump])
-            self.proc.wait(timeout=5)
-        self.proc = None
-        # -U flushes the file header with the first packet; killed before any packet, tcpdump leaves an
-        # empty file. Empty therefore means the process sent nothing, which is a result, not a failure.
-        if os.path.getsize(self.path) == 0:
-            return []
-        read = subprocess.run(["tcpdump", "-n", "-r", self.path], capture_output=True, text=True)
-        if read.returncode != 0:
-            read = subprocess.run(["sudo", "-n", "tcpdump", "-n", "-r", self.path], capture_output=True, text=True)
-        hosts = set()
-        for line in read.stdout.splitlines():
-            # "12:00:00.000000 [metadata] IP 127.0.0.1.52344 > 127.0.0.1.8080: Flags ...": the
-            # destination of every packet the process sent, wherever pktap's metadata puts it.
-            match = re.search(r"\bIP6? \S+ > (\S+?)\.(\w+):", line)
-            if match:
-                hosts.add(f"{match.group(1)}:{match.group(2)}")
-        if read.returncode != 0 or (not hosts and read.stdout.strip()):
-            raise SystemExit(f"measure-cli: could not read the packet capture:\n{read.stderr}{read.stdout[:400]}")
-        return sorted(hosts)
-
-
-def run_once(binary, args, home, server_log, capture, name):
-    env = {"HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", "TERM": "dumb"}
+def run_once(binary, args, home, scratch, server_log, capture, name):
     with open(server_log) as f:
         before = sum(1 for _ in f)
-    timing = os.path.join(home, f"time-{name}.txt")
     capture.start(name)
-    proc = subprocess.Popen(["/usr/bin/time", "-l", "-o", timing, binary, *args], env=env, cwd=home,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    pid, samples = None, []
-    while proc.poll() is None:
-        if pid is None:
-            found = subprocess.run(["pgrep", "-P", str(proc.pid)], capture_output=True, text=True).stdout.split()
-            pid = found[0] if found else None
-        if pid:
-            ps = subprocess.run(["ps", "-o", "rss=,time=", "-p", pid], capture_output=True, text=True).stdout.split()
-            if len(ps) == 2:
-                samples.append((time.monotonic(), int(ps[0]) * 1024, cpu_seconds(ps[1])))
-        time.sleep(SAMPLE_S)
-    output = proc.stdout.read().decode(errors="replace")
+    m = host.measure_process(binary, args, home, scratch, name, SAMPLE_S)
     hosts = capture.stop()
-    if proc.returncode != 0:
-        raise SystemExit(f"measure-cli: `nasiko {' '.join(args)}` exited {proc.returncode}:\n{output}")
-    t = parse_time_l(timing)
+    if m["returncode"] != 0:
+        raise SystemExit(f"measure-cli: `nasiko {' '.join(args)}` exited {m['returncode']}:\n{m['output']}")
     with open(server_log) as f:
         exchanges = [json.loads(line) for line in f.readlines()[before:]]
     if hosts == [] and exchanges:
-        # The stand-in server saw requests, so the capture should have too: an empty one is a broken capture.
-        raise SystemExit(f"measure-cli: `nasiko {' '.join(args)}` made {len(exchanges)} requests, but the packet "
-                         "capture is empty")
+        # The stand-in server saw requests, so the record should have too: an empty one is a broken record.
+        raise SystemExit(f"measure-cli: `nasiko {' '.join(args)}` made {len(exchanges)} requests, but no "
+                         "connection of its was recorded")
+    samples, cpu = m["samples"], m["cpu_s"]
     peaks = [(c2 - c1) / (t2 - t1) * 100 for (t1, _, c1), (t2, _, c2) in zip(samples, samples[1:]) if t2 > t1]
-    cpu = t["user"] + t["sys"]
     by_endpoint = {}
     for e in exchanges:
         key = f"{e['method']} {e['path']}"
         by_endpoint[key] = by_endpoint.get(key, 0) + 1
     return {
-        "wall_s": t["real"],
+        "wall_s": m["wall_s"],
         "cpu_s": round(cpu, 3),
         # Below a second, CPU and wall time are a few timer ticks each and their ratio is noise.
-        "cpu_pct_avg": round(cpu / t["real"] * 100, 1) if t["real"] >= 1 else None,
+        "cpu_pct_avg": round(cpu / m["wall_s"] * 100, 1) if m["wall_s"] >= 1 else None,
         "cpu_pct_peak": round(max(peaks), 1) if peaks else None,
         "rss_mb_avg": round(statistics.mean(s[1] for s in samples) / 2**20, 1) if samples else None,
-        "rss_mb_peak": round(t["maximum resident set size"] / 2**20, 1),
-        "footprint_mb_peak": round(t.get("peak memory footprint", 0) / 2**20, 1),
+        "rss_mb_peak": round(m["rss_peak_bytes"] / 2**20, 1),
+        "footprint_mb_peak": round(m["footprint_peak_bytes"] / 2**20, 1),
         "network": {
             "requests": len(exchanges),
             "bytes_sent": sum(e["sent"] for e in exchanges),
@@ -207,7 +126,7 @@ def run_once(binary, args, home, server_log, capture, name):
             "events_uploaded": sum(e.get("events", 0) for e in exchanges),
             "hosts": hosts,
         },
-        "output": output[-400:],
+        "output": m["output"][-400:],
     }
 
 
@@ -227,39 +146,24 @@ def median_of(runs):
     return out
 
 
-def left_running(binary):
-    """The measured binary's processes still alive, their network sockets, and any launchd job."""
-    real = os.path.realpath(binary)
-    procs = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout.splitlines()
-    alive = [line.strip() for line in procs
-             if len(line.split(None, 1)) == 2 and os.path.realpath(line.split(None, 1)[1]) == real]
-    jobs = [line for line in subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout.splitlines()
-            if "nasiko" in line.lower()]
-    sockets = []
-    for pid in (line.split()[0] for line in alive):
-        out = subprocess.run(["lsof", "-nP", "-a", "-p", pid, "-i"], capture_output=True, text=True).stdout
-        sockets += out.splitlines()[1:]
-    return alive, jobs, sockets
-
-
 def main():
     binary = os.path.abspath(sys.argv[1])
-    if os.path.basename(binary) != "nasiko":
-        raise SystemExit("measure-cli: the binary must be named `nasiko` (the packet capture filters on the name)")
-    if platform.system() != "Darwin":
-        raise SystemExit("measure-cli: this measures macOS")
+    if os.path.basename(binary) != host.BINARY_NAME:
+        raise SystemExit(f"measure-cli: the binary must be named `{host.BINARY_NAME}` (its connections are found "
+                         "by that name)")
     root = tempfile.mkdtemp(prefix="measure-cli-")
     server_log = os.path.join(root, "server.jsonl")
     port_file = os.path.join(root, "port")
     server = subprocess.Popen([sys.executable, os.path.join(HERE, "stub_server.py"), port_file, server_log])
+    capture = None
     try:
         for _ in range(50):
             if os.path.exists(port_file) and open(port_file).read():
                 break
             time.sleep(0.1)
         port = int(open(port_file).read())
-        capture = Capture(root)
-        log(f"stand-in server on 127.0.0.1:{port}; host capture {'on' if capture.ok else 'off (no root)'}")
+        capture = host.Capture(root)
+        log(f"stand-in server on 127.0.0.1:{port}; host capture {'on' if capture.ok else 'off (not root)'}")
         version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip()
         cases = []
 
@@ -273,7 +177,7 @@ def main():
             runs = []
             for n in range(REPEAT):
                 home = make_home(root, f"{case_id}-{n}", port)
-                runs.append(run_once(binary, args, home, server_log, capture, f"{case_id}-{n}"))
+                runs.append(run_once(binary, args, home, root, server_log, capture, f"{case_id}-{n}"))
             cases.append({"id": case_id, "title": title, **median_of(runs)})
 
         for case_id, (sessions, turns) in (("import-small", SMALL), ("import-large", LARGE)):
@@ -282,7 +186,7 @@ def main():
                                               str(sessions), str(turns)], capture_output=True, text=True,
                                              check=True).stdout)
             log(f"{case_id}: {made['sessions']} sessions, {made['turns']} turns, {made['bytes'] / 2**20:.1f} MiB")
-            result = run_once(binary, ["agents", "import-worker"], home, server_log, capture, case_id)
+            result = run_once(binary, ["agents", "import-worker"], home, root, server_log, capture, case_id)
             result["runs"] = 1
             if result["network"]["events_uploaded"] != made["turns"]:
                 raise SystemExit(f"measure-cli: {case_id} uploaded {result['network']['events_uploaded']} of "
@@ -293,13 +197,11 @@ def main():
             log(f"{case_id}: {result['wall_s']} s, {result['network']['requests']} requests")
 
         log(f"after-import: watching {IDLE_WATCH_S} s")
-        seen = {"processes": set(), "launchd_jobs": set(), "network_sockets": set()}
+        seen = {key: set() for key in host.LEFT_RUNNING_KEYS}
         deadline = time.monotonic() + IDLE_WATCH_S
         while time.monotonic() < deadline:
-            alive, jobs, sockets = left_running(binary)
-            seen["processes"].update(alive)
-            seen["launchd_jobs"].update(jobs)
-            seen["network_sockets"].update(sockets)
+            for key, found in zip(host.LEFT_RUNNING_KEYS, host.left_running(binary)):
+                seen[key].update(found)
             time.sleep(1)
         after = {k: sorted(v) for k, v in seen.items()}
         after["watched_s"] = IDLE_WATCH_S
@@ -307,20 +209,18 @@ def main():
 
         with open(binary, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
-        sw = subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip()
-        sysctl = lambda k: subprocess.run(["sysctl", "-n", k], capture_output=True, text=True).stdout.strip()
         for case in cases:
             case.pop("output", None)
         json.dump({
             "cli_version": version.split()[-1] if version else None,
             "binary_sha256": digest,
             "measured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "machine": {"os": f"macOS {sw}", "arch": platform.machine(), "model": sysctl("hw.model"),
-                        "cpus": int(sysctl("hw.ncpu")), "memory_gb": round(int(sysctl("hw.memsize")) / 2**30)},
+            "machine": host.machine(),
             "method": {"sample_s": SAMPLE_S, "repeat": REPEAT, "server": "stand-in on 127.0.0.1 (HTTP)",
-                       "hosts_captured": capture.ok,
+                       "hosts_captured": capture.ok, "hosts_method": host.HOSTS_METHOD,
                        "notes": "CPU % is of one core. Network bytes are HTTP-level; TLS adds a handshake per "
-                                "connection. The import uploads usage only (no chat history), the hosted default."},
+                                "connection. The import uploads usage only (no chat history), the hosted default. "
+                                + host.MEMORY_NOTE},
             "cases": cases,
             "after_import": after,
         }, sys.stdout, indent=2)
@@ -328,6 +228,9 @@ def main():
     finally:
         server.send_signal(signal.SIGTERM)
         server.wait()
+        if capture:
+            capture.close()
+        host.leave_home_clean(root)
         shutil.rmtree(root, ignore_errors=True)
 
 
