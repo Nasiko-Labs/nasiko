@@ -42,7 +42,7 @@ export function Disclosure({
           <Button
             id={titleId}
             variant="ghost"
-            className="min-h-11 w-full justify-start gap-2 rounded-none px-0 py-2 text-left text-base hover:bg-transparent"
+            className="h-auto min-h-11 w-full justify-start gap-2 rounded-none px-0 py-2 text-left text-base whitespace-normal hover:bg-transparent"
           />
         }
       >

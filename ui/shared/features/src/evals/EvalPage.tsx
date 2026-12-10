@@ -315,7 +315,7 @@ function Building({
         </Label>
       </Callout>
 
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         <Panel title={copy.build.tasks} hint={copy.build.stagesHint}>
           <ul aria-live="polite">
             {rows.map((r) => (
@@ -516,7 +516,7 @@ function Ready({
         <b className="font-semibold">{s3}</b>
       </p>
 
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         <Panel title={copy.build.tasks} hint={copy.ready.tasksHint}>
           <SectionLabel>{copy.ready.readyToRun}</SectionLabel>
           {usable.length ? (

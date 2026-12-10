@@ -129,7 +129,7 @@ export function RequirementsCompact({
         render={
           <Button
             variant="ghost"
-            className="min-h-11 w-full justify-start gap-2 px-0 text-left text-xs font-normal text-muted-foreground hover:bg-transparent"
+            className="h-auto min-h-11 w-full justify-start gap-2 px-0 py-2 text-left text-xs font-normal whitespace-normal text-muted-foreground hover:bg-transparent"
           />
         }
       >

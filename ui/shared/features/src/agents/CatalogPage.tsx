@@ -346,7 +346,10 @@ export function CatalogPage({
           ))}
         </AgentTable>
       ) : (
-        <ul data-tour="agents-grid" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <ul
+          data-tour="agents-grid"
+          className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
+        >
           {shown.map((a) => (
             <li key={a.id}>
               <AgentCard {...item(a)} />
