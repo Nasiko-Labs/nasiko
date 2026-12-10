@@ -13,6 +13,7 @@
 
 pub mod continuation;
 mod lost_task;
+pub(crate) mod typed_answer;
 
 use std::time::Duration;
 
