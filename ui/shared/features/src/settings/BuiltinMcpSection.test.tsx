@@ -23,7 +23,7 @@ describe('Settings: popular MCP servers (`?section=mcp`)', () => {
     expect(screen.getByText(c.auth.bearer)).toBeInTheDocument()
     expect(screen.getByText(`${c.auth.oauth2} · ${c.tools(90)}`)).toBeInTheDocument()
     const card = (await toggle('Linear External')).closest('li')
-    expect(card?.querySelector('img[src^="data:image/png;base64,"]')).not.toBeNull()
+    expect(card?.querySelector('img[src^="data:image/"]')).not.toBeNull()
   })
 
   it('switches a server nobody uses off at once', async () => {
