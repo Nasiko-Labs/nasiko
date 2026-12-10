@@ -73,7 +73,9 @@ async fn t01_state_build_verify() {
     };
 
     let user_id = "integration-test-user-42";
-    let state = svc.build_state(user_id).expect("build_state failed");
+    let state = svc
+        .build_state(user_id, "test-nonce")
+        .expect("build_state failed");
 
     println!("  state string  : {state}");
     assert!(
@@ -105,7 +107,7 @@ async fn t02_state_tampered_rejected() {
         }
     };
 
-    let state = svc.build_state("user-1").unwrap();
+    let state = svc.build_state("user-1", "test-nonce").unwrap();
     let tampered = {
         let mut s = state.clone();
         let last = s.pop().unwrap();
@@ -190,7 +192,7 @@ async fn t04_authorization_url() {
     };
 
     let url = svc
-        .authorization_url("test-user-99")
+        .authorization_url("test-user-99", "test-nonce")
         .expect("authorization_url failed");
 
     println!("  authorization URL: {url}");
@@ -252,8 +254,12 @@ async fn t06_verify_token_invalid() {
         }
     };
 
+    // Hyphenated on purpose. GitHub 401s anything here, so the value is
+    // arbitrary — but a well-formed `ghp_` + 36 alphanumerics matches the
+    // publish gate's token pattern (scripts/lib/oss-paths.sh), which fails
+    // closed and would abort the OSS sync the next time this file changes.
     let valid = svc
-        .verify_token("ghp_thisisnotarealtokenxxxxxxxxxxxxxxxxxx")
+        .verify_token("ghp_not-a-real-token-only-here-to-assert-401")
         .await
         .expect("verify_token should return Ok(false) on 401, not Err");
 

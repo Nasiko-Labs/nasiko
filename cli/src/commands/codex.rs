@@ -6,20 +6,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use nasiko_utils::term;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-use crate::commands::coding_agent_router::{self, AgentSpec, ConnectionBinding};
+use crate::commands::coding_agent_router::{
+    self, AgentSpec, ConnectionBinding, RoutingOptions, RoutingSummary,
+};
 
 const CONFIG_VERSION: u32 = 1;
 const PROVIDER_ID: &str = "nasiko";
 const PROVIDER_NAME: &str = "Nasiko LLM Router (managed by nasiko)";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SavedItem {
-    present: bool,
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedItem {
+    pub(crate) present: bool,
     #[serde(default)]
-    snapshot: String,
+    pub(crate) snapshot: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,56 +39,116 @@ struct ConnectionState {
     installed_model_provider: String,
     installed_model: String,
     installed_provider: String,
+    /// Whether `[mcp_servers]` existed before connect touched it, the pre-existing
+    /// `[mcp_servers.nasiko]` item if any, and the item connect installed — `None` when no
+    /// credential was minted, so disconnect has nothing to restore. Older state files omit all
+    /// three; absent means not installed.
+    #[serde(default)]
+    original_mcp_servers_present: bool,
+    #[serde(default)]
+    original_mcp_server: SavedItem,
+    #[serde(default)]
+    installed_mcp_server: Option<String>,
 }
 
-pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
-    let codex =
-        which::which("codex").context("Codex is not installed or 'codex' is not on PATH")?;
+fn agent_spec() -> AgentSpec<'static> {
+    AgentSpec {
+        id: "codex",
+        display_name: "Codex CLI",
+        default_name: "codex",
+    }
+}
+
+pub(crate) fn codex_binary() -> Result<PathBuf> {
+    which::which("codex").context("Codex is not installed or 'codex' is not on PATH")
+}
+
+/// Checks everything `connect` would — the `codex` binary and a readable `config.toml` here, then
+/// the routing agent, the LLM config and whether the router accepts that config for Codex. A
+/// reconnect runs it before removing the working connection, so anything that would fail leaves
+/// the connection as it is.
+/// Changes nothing on this machine. With the control plane it is not entirely side-effect free:
+/// a new LLM config is attached to the routing agent for the length of the check and then put
+/// back (with its pinned model), and asking for the default agent creates it if it doesn't exist.
+pub fn check(options: &RoutingOptions<'_>) -> Result<()> {
+    codex_binary()?;
+    read_config(&config_path())?;
+    let executable = std::env::current_exe().context("cannot locate the nasiko executable")?;
+    let prepared =
+        coding_agent_router::prepare(agent_spec(), options.agent, options.llm_config, executable)?;
+    let checked = routed_model(&prepared.resolved_config)
+        .and_then(|routed| verify_routing(&prepared, &routed.model));
+    match (checked, coding_agent_router::put_back_config(&prepared)) {
+        (Ok(()), undone) => undone,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(undo)) => Err(undo.context(format!("{error:#}"))),
+    }
+}
+
+/// Connects Codex, returning the LLM config change it made to its routing agent.
+pub fn connect(options: &RoutingOptions<'_>) -> Result<coding_agent_router::ConfigChange> {
+    let codex = codex_binary()?;
     if state_path().exists() {
-        bail!("Codex routing is already connected; run `nasiko disconnect codex` first");
+        bail!(
+            "Codex routing is already connected; run `{} disconnect codex` first",
+            crate::commands::local_agents::cli_name()
+        );
     }
     let executable = std::env::current_exe().context("cannot locate the nasiko executable")?;
-    let prepared = coding_agent_router::prepare(
-        AgentSpec {
-            id: "codex",
-            display_name: "Codex CLI",
-            default_name: "codex",
-        },
-        agent,
-        llm_config,
-        executable.clone(),
-    )?;
-    let result = install_prepared(&prepared, &codex, &executable);
-    let (config_path, model) = match result {
-        Ok(installed) => installed,
-        Err(error) => {
-            return match coding_agent_router::rollback_config(&prepared) {
-                Ok(()) => Err(error),
-                Err(rollback) => Err(error.context(format!(
-                    "Codex install failed and the prior Nasiko LLM config could not be restored: {rollback:#}"
-                ))),
-            };
-        }
+    let prepared =
+        coding_agent_router::prepare(agent_spec(), options.agent, options.llm_config, executable)?;
+    // Both checks below run before anything local is written, so an unusable config costs
+    // only the LLM-config restore — never a half-installed `config.toml`.
+    let routed = match routed_model(&prepared.resolved_config) {
+        Ok(routed) => routed,
+        Err(error) => return rollback_after(&prepared, error),
     };
-    let provider = prepared.resolved_config["provider"]
-        .as_str()
-        .expect("provider was validated during installation");
-    println!(
-        "Connected Codex routing to Nasiko ({}, {provider}/{model}).",
-        prepared.binding.cluster
-    );
+    // A `check` just before has already had the router accept this config.
+    if !options.checked
+        && let Err(error) = verify_routing(&prepared, &routed.model)
+    {
+        return rollback_after(&prepared, error);
+    }
+    let config_path = match install_prepared(&prepared, &codex, &routed.model) {
+        Ok(config_path) => config_path,
+        Err(error) => return rollback_after(&prepared, error),
+    };
+    term::print_success(&format!(
+        "Connected Codex routing to Nasiko ({}, {}/{}).",
+        prepared.binding.cluster, routed.provider, routed.model
+    ));
     println!("Config:                    {}", config_path.display());
-    println!("Provider:                  nasiko ({model})");
-    println!("Session reporting is separate: nasiko agents install codex");
-    Ok(())
+    println!("Provider:                  nasiko ({})", routed.model);
+    Ok(prepared.config_change())
+}
+
+/// The current connection, if any, for `nasiko status`'s overview.
+pub fn summary() -> Result<Option<RoutingSummary>> {
+    Ok(load_state()?.map(|state| {
+        RoutingSummary::from_binding(&state.binding, state.installed_mcp_server.is_some())
+    }))
+}
+
+/// Whether `mcp_servers` (if present) can hold a new sub-table: absent (a `[mcp_servers]` header
+/// will be created) or already the `[mcp_servers]` header form. The inline `mcp_servers = { ... }`
+/// form some tools generate is deliberately excluded even though `TableLike::insert` can write
+/// into it: `installed_mcp_server` is snapshotted (`build_state`) as a freshly built header-style
+/// item, but reading an entry back out of an inline table always renders it inline
+/// (`nasiko = { url = ... }`), so `restore_mcp_server`'s "did this change since connect"
+/// comparison would never match and the entry would linger forever, un-restorable, after every
+/// disconnect. Anything else (a scalar, an array, ...) can't hold `mcp_servers.nasiko` either way.
+pub(crate) fn mcp_servers_are_writable(document: &DocumentMut) -> bool {
+    document
+        .get("mcp_servers")
+        .map(|item| item.as_table().is_some())
+        .unwrap_or(true)
 }
 
 fn install_prepared(
     prepared: &coding_agent_router::PreparedConnection,
     codex: &Path,
-    executable: &Path,
-) -> Result<(PathBuf, String)> {
-    let model = responses_model(&prepared.resolved_config)?.to_string();
+    model: &str,
+) -> Result<PathBuf> {
     let config_path = config_path();
     let original_config = fs::read(&config_path).ok();
     let mut document = read_config(&config_path)?;
@@ -94,10 +157,8 @@ fn install_prepared(
         config_path.clone(),
         original_config.is_some(),
         &document,
-        executable,
-        &prepared.binding.cluster_url,
-        &model,
-    );
+        model,
+    )?;
     apply_installed(&mut document, &state)?;
     install_local(
         &state_path(),
@@ -120,32 +181,111 @@ fn install_prepared(
             ))),
         };
     }
-    Ok((config_path, model))
+    Ok(config_path)
 }
 
-fn responses_model(config: &serde_json::Value) -> Result<&str> {
-    let provider = config
-        .get("provider")
-        .and_then(serde_json::Value::as_str)
+/// The provider/model pair Codex is pointed at, read off the resolved Nasiko LLM config.
+#[derive(Debug)]
+struct RoutedModel {
+    provider: String,
+    model: String,
+}
+
+/// Config fields that can name the model, in the order the router itself falls back through
+/// them (`llm-router/src/resolver/mod.rs:640`). `tier2_model` outranks `tier1_model` there,
+/// so it does here too.
+const MODEL_FIELDS: [&str; 4] = ["model", "tier2_model", "tier1_model", "tier3_model"];
+
+/// Codex names a model in its own config, so the pair has to be readable before anything is
+/// written.
+///
+/// The provider is **not** restricted to an allowlist: the router's Responses surface
+/// forwards OpenAI natively and translates every other provider through the chat IR
+/// (`llm-router/src/handlers/responses.rs:128`), including DB-registered custom providers
+/// such as Bedrock Converse (`llm-router/src/providers/mod.rs:54`). Whether a given provider
+/// is actually routable is settled by `verify_routing`, which asks the router.
+///
+/// `model` is nullable — a tier-routed config leaves it unset — and for an agent that *has*
+/// an LLM config the router ignores whatever the client asked for and routes on the config
+/// row itself (`resolver/mod.rs:637`; `providers/openai.rs:330` "resolved model is
+/// authoritative"). So the name written into `config.toml` is a label, and [`MODEL_FIELDS`]
+/// picks the same one the router will fall back to. The resolver's last two steps — a custom
+/// provider's registered default, then the deployment's `DEFAULT_MODEL` — are not in this
+/// row, so a config naming none of the four is reported rather than guessed at.
+fn routed_model(config: &serde_json::Value) -> Result<RoutedModel> {
+    let provider = config_string(config, "provider")
         .context("resolved Nasiko LLM config is missing a provider")?;
-    if !matches!(provider, "openai" | "anthropic" | "gemini") {
-        bail!("Codex Responses routing does not support provider '{provider}'");
-    }
+    let model = MODEL_FIELDS
+        .iter()
+        .find_map(|field| config_string(config, field))
+        .with_context(|| {
+            format!(
+                "resolved Nasiko LLM config names no model — it relies on this deployment's \
+                 default, which Codex cannot name. Set one with \
+                 `{} update <config> --model <model>`",
+                crate::commands::local_agents::llm_config_hint()
+            )
+        })?;
+    Ok(RoutedModel { provider, model })
+}
+
+/// A trimmed, non-blank string field of the resolved LLM config.
+fn config_string(config: &serde_json::Value, field: &str) -> Option<String> {
     config
-        .get("model")
+        .get(field)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .context("resolved Nasiko LLM config is missing a model")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Fails `connect` when the router itself refuses this LLM config, so an unroutable provider
+/// surfaces here rather than as a 400 on the first Codex turn. Anything the probe could not
+/// establish is a warning: routing installs either way.
+fn verify_routing(prepared: &coding_agent_router::PreparedConnection, model: &str) -> Result<()> {
+    match coding_agent_router::preflight_routing(&prepared.entry, &prepared.binding.agent_id, model)
+    {
+        coding_agent_router::RoutingPreflight::Reachable => Ok(()),
+        coding_agent_router::RoutingPreflight::Rejected(reason) => bail!(
+            "Nasiko cannot route Codex with this LLM config: {reason}. Choose another with `{cli} connect codex --config <name>`",
+            cli = crate::commands::local_agents::cli_name()
+        ),
+        coding_agent_router::RoutingPreflight::Inconclusive(reason) => {
+            term::print_warning(&format!(
+                "could not verify LLM routing before connecting ({reason})"
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// Puts the agent's previous LLM config back after a failed connect.
+fn rollback_after<T>(
+    prepared: &coding_agent_router::PreparedConnection,
+    error: anyhow::Error,
+) -> Result<T> {
+    coding_agent_router::fail_after_prepare(prepared, "Codex connect failed", error)
 }
 
 pub fn disconnect(force: bool) -> Result<()> {
     let Some(state) = load_state()? else {
-        println!("Codex routing: not connected");
+        term::print_info("Codex routing: not connected");
         return Ok(());
     };
     coding_agent_router::disconnect_preflight("Codex", &["codex"], force)?;
     let mut document = read_config(&state.config_path)?;
+    // Remove the MCP server registration and revoke its credential before touching the
+    // unrelated LLM-routing settings below, so a warning from either step never masks whether
+    // the routing restore itself succeeded.
+    if let Some(installed) = &state.installed_mcp_server {
+        restore_mcp_server(
+            &mut document,
+            state.original_mcp_servers_present,
+            &state.original_mcp_server,
+            installed,
+        )?;
+        coding_agent_router::revoke_bound_mcp_credential_best_effort(&state.binding);
+    }
     restore_if_unchanged(
         &mut document,
         "model_provider",
@@ -169,19 +309,60 @@ pub fn disconnect(force: bool) -> Result<()> {
     } else {
         coding_agent_router::atomic_write(&state.config_path, rendered.as_bytes())?;
     }
+    coding_agent_router::revoke_bound_routing_tokens_best_effort(&state.binding, "Codex");
     fs::remove_file(state_path()).context("failed to remove Codex routing state")?;
-    println!("Disconnected Codex routing from Nasiko.");
-    println!("Session reporting, hooks, auth, history, and the registered agent were kept.");
+    term::print_success("Disconnected Codex routing from Nasiko.");
+    println!("Codex auth, history, and the registered agent were kept.");
     println!("Restart Codex so the restored provider settings take effect.");
     Ok(())
 }
 
+pub(crate) struct LegacyMcp {
+    pub(crate) binding: ConnectionBinding,
+    pub(crate) config_path: PathBuf,
+    pub(crate) original_mcp_servers_present: bool,
+    pub(crate) original_mcp_server: SavedItem,
+    pub(crate) installed_mcp_server: String,
+}
+
+pub(crate) fn legacy_mcp() -> Result<Option<LegacyMcp>> {
+    Ok(load_state()?.and_then(|state| {
+        state.installed_mcp_server.map(|installed| LegacyMcp {
+            binding: state.binding,
+            config_path: state.config_path,
+            original_mcp_servers_present: state.original_mcp_servers_present,
+            original_mcp_server: state.original_mcp_server,
+            installed_mcp_server: installed,
+        })
+    }))
+}
+
+pub(crate) fn forget_legacy_mcp() -> Result<()> {
+    let Some(mut state) = load_state()? else {
+        return Ok(());
+    };
+    if state.installed_mcp_server.is_none() {
+        return Ok(());
+    }
+    state.original_mcp_servers_present = false;
+    state.original_mcp_server = SavedItem::default();
+    state.installed_mcp_server = None;
+    coding_agent_router::atomic_write_json(&state_path(), &state)
+}
+
 pub fn status() -> Result<()> {
     let reporting = crate::commands::integration::reporting_status_for("codex")?;
+    let value = coding_agent_router::status_value;
     let Some(state) = load_state()? else {
-        println!("Codex routing:           not connected");
-        println!("Codex session reporting: {reporting}");
-        println!("Connect routing with: nasiko connect codex");
+        println!("Codex routing:           {}", value("not connected"));
+        println!("Codex session reporting: {}", value(&reporting));
+        println!(
+            "Connect routing with: {}",
+            term::cyan(&format!(
+                "{} connect codex",
+                crate::commands::local_agents::cli_name()
+            ))
+        );
         return Ok(());
     };
     let document = read_config(&state.config_path)?;
@@ -189,7 +370,7 @@ pub fn status() -> Result<()> {
         == Some(state.installed_model_provider.as_str())
         && current_snapshot(&document, "model").as_deref() == Some(state.installed_model.as_str())
         && provider_snapshot(&document).as_deref() == Some(state.installed_provider.as_str());
-    println!("Codex routing:           connected");
+    println!("Codex routing:           {}", value("connected"));
     println!(
         "Cluster:                 {} ({})",
         state.binding.cluster, state.binding.cluster_url
@@ -197,25 +378,28 @@ pub fn status() -> Result<()> {
     println!("Agent:                   {}", state.binding.agent_name);
     println!(
         "Nasiko auth:             {}",
-        coding_agent_router::auth_status(&state.binding)?
+        value(coding_agent_router::auth_status(&state.binding)?)
     );
     println!("Config:                  {}", state.config_path.display());
     println!(
         "Router settings:         {}",
-        if active {
+        value(if active {
             "active"
         } else {
             "changed since connect"
-        }
+        })
     );
-    println!("Codex session reporting: {reporting}");
+    println!("Codex session reporting: {}", value(&reporting));
     Ok(())
 }
 
 /// Command-backed Codex provider auth. Stdout must contain only the bearer token.
 pub fn credential() -> Result<()> {
     let state = load_state()?.ok_or_else(|| {
-        anyhow::anyhow!("Codex routing is not connected; run: nasiko connect codex")
+        anyhow::anyhow!(
+            "Nasiko LLM routing was disconnected for Codex. Restart Codex to use your own provider, or reconnect with: {} connect codex",
+            crate::commands::local_agents::cli_name()
+        )
     })?;
     println!("{}", coding_agent_router::credential(&state.binding)?.token);
     Ok(())
@@ -251,7 +435,7 @@ fn load_state() -> Result<Option<ConnectionState>> {
     Ok(state)
 }
 
-fn read_config(path: &Path) -> Result<DocumentMut> {
+pub(crate) fn read_config(path: &Path) -> Result<DocumentMut> {
     if !path.exists() {
         return Ok(DocumentMut::new());
     }
@@ -276,12 +460,18 @@ fn build_state(
     config_path: PathBuf,
     original_config_present: bool,
     document: &DocumentMut,
-    executable: &Path,
-    cluster_url: &str,
     model: &str,
-) -> ConnectionState {
-    let installed_provider = provider_item(executable, cluster_url);
-    ConnectionState {
+) -> Result<ConnectionState> {
+    // `prepare()` always fills in `ConnectionBinding.executable` (the CLI's own binary path,
+    // installed as the command-backed `auth.command` entry Codex invokes to obtain a bearer
+    // token); reading it here instead of taking a separate parameter avoids passing the same
+    // value into this function twice.
+    let executable = binding
+        .executable
+        .as_deref()
+        .context("Codex connection is missing the nasiko executable path")?;
+    let installed_provider = provider_item(executable, &binding.cluster_url);
+    Ok(ConnectionState {
         binding,
         config_version: CONFIG_VERSION,
         config_path,
@@ -293,7 +483,20 @@ fn build_state(
         installed_model_provider: snapshot(&value(PROVIDER_ID)),
         installed_model: snapshot(&value(model)),
         installed_provider: snapshot(&installed_provider),
-    }
+        original_mcp_servers_present: false,
+        original_mcp_server: SavedItem::default(),
+        installed_mcp_server: None,
+    })
+}
+
+/// Nasiko installs the credential-in-URL form here (`connect_url`, `/api/mcp/s/{token}`) rather
+/// than an `Authorization` header — a deliberate choice, not a Codex limitation this CLI has
+/// verified either way (Codex isn't installed on every machine that builds this crate); the
+/// header form is untested against a real Codex MCP client.
+pub(crate) fn mcp_server_item(credential: &coding_agent_router::McpCredential) -> Item {
+    let mut server = Table::new();
+    server["url"] = value(credential.connect_url.as_str());
+    Item::Table(server)
 }
 
 fn provider_item(executable: &Path, cluster_url: &str) -> Item {
@@ -352,7 +555,7 @@ fn install_local(
     Ok(())
 }
 
-fn validate_config(codex: &Path, codex_home: &Path) -> Result<()> {
+pub(crate) fn validate_config(codex: &Path, codex_home: &Path) -> Result<()> {
     let output = Command::new(codex)
         .arg("--strict-config")
         .arg("--version")
@@ -375,7 +578,9 @@ fn restore_if_unchanged(
     original: &SavedItem,
 ) -> Result<()> {
     if current_snapshot(document, key).as_deref() != Some(installed) {
-        eprintln!("warning: Codex setting '{key}' changed since connect; leaving it unchanged");
+        term::print_warning(&format!(
+            "Codex setting '{key}' changed since connect; leaving it unchanged"
+        ));
         return Ok(());
     }
     restore_top_level(document, key, original)
@@ -383,8 +588,8 @@ fn restore_if_unchanged(
 
 fn restore_provider(document: &mut DocumentMut, state: &ConnectionState) -> Result<()> {
     if provider_snapshot(document).as_deref() != Some(state.installed_provider.as_str()) {
-        eprintln!(
-            "warning: Codex setting 'model_providers.nasiko' changed since connect; leaving it unchanged"
+        term::print_warning(
+            "Codex setting 'model_providers.nasiko' changed since connect; leaving it unchanged",
         );
         return Ok(());
     }
@@ -405,6 +610,33 @@ fn restore_provider(document: &mut DocumentMut, state: &ConnectionState) -> Resu
     Ok(())
 }
 
+pub(crate) fn restore_mcp_server(
+    document: &mut DocumentMut,
+    original_servers_present: bool,
+    original: &SavedItem,
+    installed: &str,
+) -> Result<()> {
+    if mcp_server_snapshot(document).as_deref() != Some(installed) {
+        term::print_warning(&format!(
+            "Codex setting 'mcp_servers.{}' changed since connect; leaving it unchanged",
+            coding_agent_router::MCP_SERVER_NAME
+        ));
+        return Ok(());
+    }
+    let Some(servers) = document.get_mut("mcp_servers").and_then(Item::as_table_mut) else {
+        return Ok(());
+    };
+    if original.present {
+        servers[coding_agent_router::MCP_SERVER_NAME] = decode(&original.snapshot)?;
+    } else {
+        servers.remove(coding_agent_router::MCP_SERVER_NAME);
+    }
+    if servers.is_empty() && !original_servers_present {
+        document.remove("mcp_servers");
+    }
+    Ok(())
+}
+
 fn restore_top_level(document: &mut DocumentMut, key: &str, original: &SavedItem) -> Result<()> {
     if original.present {
         document[key] = decode(&original.snapshot)?;
@@ -414,20 +646,20 @@ fn restore_top_level(document: &mut DocumentMut, key: &str, original: &SavedItem
     Ok(())
 }
 
-fn capture(item: Option<&Item>) -> SavedItem {
+pub(crate) fn capture(item: Option<&Item>) -> SavedItem {
     SavedItem {
         present: item.is_some(),
         snapshot: item.map(snapshot).unwrap_or_default(),
     }
 }
 
-fn snapshot(item: &Item) -> String {
+pub(crate) fn snapshot(item: &Item) -> String {
     let mut document = DocumentMut::new();
     document["saved"] = item.clone();
     document.to_string()
 }
 
-fn decode(snapshot: &str) -> Result<Item> {
+pub(crate) fn decode(snapshot: &str) -> Result<Item> {
     let mut document = snapshot
         .parse::<DocumentMut>()
         .context("invalid saved Codex TOML item")?;
@@ -451,7 +683,18 @@ fn provider_snapshot(document: &DocumentMut) -> Option<String> {
     provider_item_ref(document).map(snapshot)
 }
 
-fn restore_file(path: &Path, content: Option<&[u8]>) -> Result<()> {
+pub(crate) fn mcp_server_item_ref(document: &DocumentMut) -> Option<&Item> {
+    document
+        .get("mcp_servers")
+        .and_then(Item::as_table)
+        .and_then(|servers| servers.get(coding_agent_router::MCP_SERVER_NAME))
+}
+
+pub(crate) fn mcp_server_snapshot(document: &DocumentMut) -> Option<String> {
+    mcp_server_item_ref(document).map(snapshot)
+}
+
+pub(crate) fn restore_file(path: &Path, content: Option<&[u8]>) -> Result<()> {
     match content {
         Some(content) => coding_agent_router::atomic_write(path, content),
         None => remove_if_exists(path),
@@ -467,7 +710,7 @@ fn recover_failed_validation(
     remove_if_exists(state_path).context("state cleanup failed")
 }
 
-fn remove_if_exists(path: &Path) -> Result<()> {
+pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -499,10 +742,9 @@ mod tests {
             "/tmp/config.toml".into(),
             true,
             &document,
-            Path::new("/Applications/Nasiko CLI/nasiko"),
-            "https://cp.example/",
             "gpt-5.4",
-        );
+        )
+        .unwrap();
         let mut installed = document;
         apply_installed(&mut installed, &state).unwrap();
         (installed, state)
@@ -613,6 +855,48 @@ base_url = "https://user.example"
     }
 
     #[test]
+    fn a_new_routing_connection_never_touches_mcp_servers() {
+        let original = "[mcp_servers.other]\nurl = \"https://other.example\"\n";
+        let (document, state) = installed(original);
+        assert_eq!(
+            document["mcp_servers"]["other"]["url"].as_str(),
+            Some("https://other.example")
+        );
+        assert!(
+            document["mcp_servers"]
+                .get(coding_agent_router::MCP_SERVER_NAME)
+                .is_none()
+        );
+        assert!(state.installed_mcp_server.is_none());
+        assert!(!state.original_mcp_servers_present);
+    }
+
+    #[test]
+    fn state_lacking_the_mcp_fields_still_deserializes() {
+        let state: ConnectionState = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "cluster": "local",
+            "cluster_url": "https://cp.example/",
+            "agent_id": "agent-id",
+            "agent_name": "codex",
+            "config_version": 1,
+            "config_path": "/tmp/config.toml",
+            "original_config_present": true,
+            "original_model_providers_present": true,
+            "original_model_provider": {"present": false},
+            "original_model": {"present": false},
+            "original_provider": {"present": false},
+            "installed_model_provider": "nasiko",
+            "installed_model": "gpt-5.4",
+            "installed_provider": "nasiko"
+        }))
+        .unwrap();
+        assert!(!state.original_mcp_servers_present);
+        assert!(!state.original_mcp_server.present);
+        assert!(state.installed_mcp_server.is_none());
+    }
+
+    #[test]
     fn installed_schema_is_accepted_by_codex_0148_when_available() {
         let Ok(codex) = which::which("codex") else {
             return;
@@ -624,24 +908,84 @@ base_url = "https://user.example"
     }
 
     #[test]
-    fn codex_provider_validation_accepts_responses_providers() {
+    fn routed_model_accepts_every_provider_the_router_can_reach() {
+        // Built-in, translated built-in, and DB-registered custom providers alike: the
+        // Responses surface translates anything that isn't OpenAI, so the CLI no longer
+        // keeps an allowlist of its own.
         for (provider, model) in [
             ("openai", "gpt-5.4"),
             ("anthropic", "claude-opus-4"),
             ("gemini", "gemini-2.5-pro"),
+            ("openrouter", "z-ai/glm-4.6"),
+            ("bedrock-provider", "anthropic.claude-sonnet-4-v1:0"),
+            ("azure-prod", "gpt-4o"),
         ] {
-            assert_eq!(
-                responses_model(&serde_json::json!({"provider":provider,"model":model})).unwrap(),
-                model
-            );
+            let routed =
+                routed_model(&serde_json::json!({"provider":provider,"model":model})).unwrap();
+            assert_eq!(routed.provider, provider);
+            assert_eq!(routed.model, model);
         }
-        let error =
-            responses_model(&serde_json::json!({"provider":"other","model":"m"})).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("does not support provider 'other'")
+    }
+
+    #[test]
+    fn a_tier_routed_config_names_the_model_the_router_falls_back_to() {
+        // `model` is nullable: a tier-routed config leaves it unset, and the router falls
+        // back through tier2 → tier1 → tier3 (`resolver/mod.rs:640`). Codex still has to
+        // write *a* model, so it writes that same one rather than refusing to connect.
+        let tiered = serde_json::json!({
+            "provider": "bedrock-provider",
+            "model": serde_json::Value::Null,
+            "tier1_model": "anthropic.claude-haiku-4-v1:0",
+            "tier2_model": "anthropic.claude-sonnet-4-v1:0",
+            "tier3_model": "anthropic.claude-opus-4-v1:0",
+        });
+        assert_eq!(
+            routed_model(&tiered).unwrap().model,
+            "anthropic.claude-sonnet-4-v1:0"
         );
+
+        // An explicit `model` still outranks every tier.
+        let explicit = serde_json::json!({
+            "provider": "bedrock-provider",
+            "model": "anthropic.claude-opus-4-v1:0",
+            "tier2_model": "anthropic.claude-sonnet-4-v1:0",
+        });
+        assert_eq!(
+            routed_model(&explicit).unwrap().model,
+            "anthropic.claude-opus-4-v1:0"
+        );
+
+        // Lower tiers are reached only when the ones above them are absent.
+        let only_tier3 = serde_json::json!({
+            "provider": "bedrock-provider",
+            "tier3_model": "anthropic.claude-opus-4-v1:0",
+        });
+        assert_eq!(
+            routed_model(&only_tier3).unwrap().model,
+            "anthropic.claude-opus-4-v1:0"
+        );
+    }
+
+    #[test]
+    fn routed_model_rejects_a_config_that_names_no_provider_or_no_model_at_all() {
+        for (config, expected) in [
+            (
+                serde_json::json!({"model": "gpt-5.4"}),
+                "missing a provider",
+            ),
+            (
+                serde_json::json!({"provider": "  ", "model": "gpt-5.4"}),
+                "missing a provider",
+            ),
+            (serde_json::json!({"provider": "openai"}), "names no model"),
+            (
+                serde_json::json!({"provider": "openai", "model": "  ", "tier2_model": ""}),
+                "names no model",
+            ),
+        ] {
+            let error = routed_model(&config).unwrap_err();
+            assert!(error.to_string().contains(expected), "{config}: {error}");
+        }
     }
 
     #[cfg(unix)]

@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use nasiko_types::{
     CapturePolicy, CodingAgentEventV1, CodingAgentTimestampQuality, CodingAgentToolAssociation,
-    CodingAgentToolCallStatus,
+    CodingAgentToolCall, CodingAgentToolCallStatus,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,7 @@ const MAX_ERROR_BYTES: usize = 4_096;
 struct ClaimedEvent {
     user_id: Uuid,
     event_id: String,
+    agent_id: Uuid,
     payload: Value,
     session_id: String,
     otlp_attempts: i32,
@@ -30,9 +31,12 @@ struct ClaimedEvent {
     otlp_log_delivered_at: Option<DateTime<Utc>>,
 }
 
-pub async fn run(db: PgPool, http: reqwest::Client, endpoint: String) {
+/// Exports pending receipts forever. `accept_chat_history` is the server's
+/// `CodingAgentIngestConfig::accept_chat_history`: off, a receipt stored before it was
+/// turned off is exported without its chat history.
+pub async fn run(db: PgPool, http: reqwest::Client, endpoint: String, accept_chat_history: bool) {
     loop {
-        match export_once(&db, &http, &endpoint).await {
+        match export_batch(&db, &http, &endpoint, accept_chat_history).await {
             Ok(0) => tokio::time::sleep(POLL_INTERVAL).await,
             Ok(_) => {}
             Err(error) => {
@@ -43,12 +47,23 @@ pub async fn run(db: PgPool, http: reqwest::Client, endpoint: String) {
     }
 }
 
-/// Claims and exports one bounded batch. Claims are committed before any HTTP
-/// call; the claim UUID prevents a stale worker from finalizing a reclaimed row.
+/// [`export_batch`] on a server that keeps chat history (the open-source default).
 pub async fn export_once(
     db: &PgPool,
     http: &reqwest::Client,
     endpoint: &str,
+) -> anyhow::Result<usize> {
+    export_batch(db, http, endpoint, true).await
+}
+
+/// Claims and exports one bounded batch. Claims are committed before any HTTP
+/// call; the claim UUID prevents a stale worker from finalizing a reclaimed row.
+/// Without `accept_chat_history`, each receipt is exported without its chat history.
+pub async fn export_batch(
+    db: &PgPool,
+    http: &reqwest::Client,
+    endpoint: &str,
+    accept_chat_history: bool,
 ) -> anyhow::Result<usize> {
     let claimed = claim_batch(db).await?;
     let count = claimed.len();
@@ -60,8 +75,13 @@ pub async fn export_once(
                 return Ok::<(), anyhow::Error>(());
             }
         };
-        let mut event = event;
+        let mut event = if accept_chat_history {
+            event
+        } else {
+            event.without_content()
+        };
         event.session.id = row.session_id.clone();
+        relabel_from_router(db, row.agent_id, &mut event).await;
         let delivery = async {
             if row.otlp_trace_delivered_at.is_none() {
                 post_json(
@@ -100,38 +120,179 @@ pub async fn export_once(
     Ok(count)
 }
 
+/// Receipts the outbox may claim now: due for a first attempt or a retry, or
+/// claimed by a worker that has not finished within `STALE_AFTER` — one that
+/// crashed or restarted mid-export — so its claim is taken over. `$1` is
+/// `STALE_AFTER`. `e` is the receipt.
+///
+/// The leading `IN` restates the claim index's (0071) predicate verbatim: the
+/// planner does not infer it from the `OR` below, and without it every user's
+/// pick falls back to scanning all their receipts — hundreds of milliseconds
+/// per claim at an import's scale instead of under one.
+const CLAIMABLE: &str = "(e.otlp_state IN ('pending', 'failed', 'processing')
+        AND ((e.otlp_state IN ('pending', 'failed')
+                AND (e.otlp_next_attempt_at IS NULL OR e.otlp_next_attempt_at <= now()))
+            OR (e.otlp_state = 'processing' AND e.otlp_last_attempt_at < now() - $1::interval)))";
+
+/// Claims up to `BATCH_SIZE` receipts, committing the claim before any export.
+///
+/// Live turns before historical ones (`otlp_historical`, set at ingest), and
+/// round-robin across users within each: every user with claimable work gets
+/// their oldest-received turn into the batch before anyone gets a second. A
+/// history import is thousands of one user's turns; without this it would sit
+/// in front of everyone else's live session until it drained.
+///
+/// Built to stay cheap under that backlog: a skip scan over the claim index
+/// (0071) visits each user once, and each user contributes at most a batch of
+/// candidates, so the cost follows users × batch, not the backlog's size.
+/// The candidates are then locked `SKIP LOCKED`, re-checking that each is still
+/// claimable, so a concurrent worker never claims the same receipt twice.
 async fn claim_batch(db: &PgPool) -> Result<Vec<ClaimedEvent>, sqlx::Error> {
+    static CLAIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"WITH RECURSIVE claimants AS (
+                   (SELECT e.user_id FROM coding_agent_telemetry_events e
+                     WHERE {CLAIMABLE} ORDER BY e.user_id LIMIT 1)
+                   UNION ALL
+                   SELECT (SELECT e.user_id FROM coding_agent_telemetry_events e
+                            WHERE {CLAIMABLE} AND e.user_id > c.user_id
+                            ORDER BY e.user_id LIMIT 1)
+                     FROM claimants c
+                    WHERE c.user_id IS NOT NULL
+               ),
+               candidates AS (
+                   SELECT pick.user_id, pick.event_id, pick.otlp_historical, pick.received_at,
+                          row_number() OVER (PARTITION BY pick.user_id
+                                             ORDER BY pick.otlp_historical, pick.received_at)
+                              AS user_turn
+                     FROM claimants c
+                     CROSS JOIN LATERAL (
+                         SELECT e.user_id, e.event_id, e.otlp_historical, e.received_at
+                           FROM coding_agent_telemetry_events e
+                          WHERE e.user_id = c.user_id AND {CLAIMABLE}
+                          ORDER BY e.otlp_historical, e.received_at
+                          LIMIT $2
+                     ) pick
+                    WHERE c.user_id IS NOT NULL
+               ),
+               ready AS (
+                   SELECT e.user_id, e.event_id
+                     FROM coding_agent_telemetry_events e
+                     JOIN (SELECT user_id, event_id FROM candidates
+                            ORDER BY otlp_historical, user_turn, received_at
+                            LIMIT $2) chosen
+                       ON chosen.user_id = e.user_id AND chosen.event_id = e.event_id
+                    WHERE {CLAIMABLE}
+                      FOR UPDATE OF e SKIP LOCKED
+               )
+               UPDATE coding_agent_telemetry_events AS events
+               SET otlp_state = 'processing', otlp_attempts = events.otlp_attempts + 1,
+                   otlp_last_attempt_at = now(), otlp_next_attempt_at = NULL,
+                   otlp_last_error = NULL, otlp_last_error_at = NULL, otlp_claim_id = $3
+               FROM ready
+               WHERE events.user_id = ready.user_id AND events.event_id = ready.event_id
+               RETURNING events.user_id, events.event_id, events.agent_id, events.payload,
+                         events.session_id, events.otlp_attempts, events.otlp_claim_id,
+                         events.otlp_trace_delivered_at, events.otlp_log_delivered_at"#
+        )
+    });
     let claim_id = Uuid::new_v4();
     let mut tx = db.begin().await?;
-    let claimed = sqlx::query_as(
-        r#"WITH ready AS (
-               SELECT user_id, event_id
-               FROM coding_agent_telemetry_events
-               WHERE (otlp_state IN ('pending', 'failed')
-                      AND (otlp_next_attempt_at IS NULL OR otlp_next_attempt_at <= now()))
-                  OR (otlp_state = 'processing'
-                      AND otlp_last_attempt_at < now() - $1::interval)
-               ORDER BY received_at
-               FOR UPDATE SKIP LOCKED
-               LIMIT $2
-           )
-           UPDATE coding_agent_telemetry_events AS events
-           SET otlp_state = 'processing', otlp_attempts = events.otlp_attempts + 1,
-               otlp_last_attempt_at = now(), otlp_next_attempt_at = NULL,
-               otlp_last_error = NULL, otlp_last_error_at = NULL, otlp_claim_id = $3
-           FROM ready
-           WHERE events.user_id = ready.user_id AND events.event_id = ready.event_id
-            RETURNING events.user_id, events.event_id, events.payload, events.session_id,
-                      events.otlp_attempts, events.otlp_claim_id,
-                      events.otlp_trace_delivered_at, events.otlp_log_delivered_at"#,
-    )
-    .bind(STALE_AFTER)
-    .bind(BATCH_SIZE)
-    .bind(claim_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let claimed = sqlx::query_as(&CLAIM)
+        .bind(STALE_AFTER)
+        .bind(BATCH_SIZE)
+        .bind(claim_id)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(claimed)
+}
+
+/// How far outside a turn's own window a router call may sit and still be taken as
+/// part of that turn. The turn's bounds are stamped by the coding agent's hook on the
+/// developer's machine, while `token_usage` is stamped by the server, so the two clocks
+/// can disagree slightly. Kept far below the gap between consecutive turns, so a
+/// neighbouring turn's calls are never pulled in.
+pub(crate) const ROUTER_MATCH_TOLERANCE: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Replace each reported LLM call's `provider`/`model` with what the router actually
+/// used, when the control plane served this turn.
+///
+/// A coding agent's hook can only report what its own config names, and that is wrong
+/// twice over for a routed agent: the provider is guessed from the model string (a
+/// Bedrock-style `anthropic.claude-*` id falls through to `openai`), and tier routing
+/// means the model the client names is often not the one that served the call — a turn
+/// configured for `claude-opus-4-7` is routinely answered by `claude-sonnet-4-6`.
+/// Pricing a sonnet call at opus rates, against the wrong provider's book, is wrong in
+/// both directions.
+///
+/// `token_usage` is the authoritative record: the router writes one row per call with
+/// the provider and model that really served it. When no row matches, the agent did not
+/// route through us (reporting-only install), so the reported labels are left alone.
+///
+/// Ingest applies the same relabel before it writes the turn's `trace_usage` row
+/// (`coding_agent_usage`), so the row it writes is the one a read-back of this
+/// export would produce.
+pub(crate) async fn relabel_from_router(
+    db: &PgPool,
+    agent_id: Uuid,
+    event: &mut CodingAgentEventV1,
+) {
+    if event.turn.llm_calls.is_empty() {
+        return;
+    }
+    let routed = match routed_labels(db, agent_id, event).await {
+        Ok(routed) => routed,
+        Err(error) => {
+            // Labels are cosmetic next to delivering the span at all; a lookup
+            // failure must not fail the export.
+            tracing::warn!(error = %error, "router relabel lookup failed");
+            return;
+        }
+    };
+    let Some((provider, model)) = routed else {
+        return;
+    };
+    apply_routed_labels(event, &provider, &model);
+}
+
+/// Stamp one `(provider, model)` pair onto every LLM call of a turn.
+fn apply_routed_labels(event: &mut CodingAgentEventV1, provider: &str, model: &str) {
+    for call in &mut event.turn.llm_calls {
+        call.provider = provider.to_string();
+        call.model = model.to_string();
+    }
+}
+
+/// The `(provider, model)` the router used most often within this turn's window.
+///
+/// Modal rather than first: a turn can span several calls, and tier routing may move
+/// between models inside one turn. The event carries a single synthesized LLM call, so
+/// the pair that served most of the turn is the honest single label for it.
+///
+/// Keyed on the receipt's agent, which is its session's agent by construction (ingest
+/// rejects a turn whose session belongs to another): ingest relabels before the
+/// session row of a brand-new session exists, and both paths must agree.
+async fn routed_labels(
+    db: &PgPool,
+    agent_id: Uuid,
+    event: &CodingAgentEventV1,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT tu.provider, tu.model
+           FROM trace_usage tu
+           WHERE tu.agent_id = $1
+             AND tu.started_at >= $2
+             AND tu.started_at <= $3
+           GROUP BY tu.provider, tu.model
+           ORDER BY count(*) DESC, max(tu.started_at) DESC
+           LIMIT 1"#,
+    )
+    .bind(agent_id)
+    .bind(event.turn.started_at - ROUTER_MATCH_TOLERANCE)
+    .bind(event.turn.ended_at + ROUTER_MATCH_TOLERANCE)
+    .fetch_optional(db)
+    .await
 }
 
 async fn mark_trace_delivered(db: &PgPool, row: &ClaimedEvent) -> Result<bool, sqlx::Error> {
@@ -258,6 +419,7 @@ pub(crate) fn trace_payload(event: &CodingAgentEventV1) -> Value {
         let mut attributes = common_attributes(event);
         attributes.extend([
             string_attr("gen_ai.operation.name", "chat"),
+            string_attr("nasiko.usage.prompt_convention", "exclusive"),
             string_attr("gen_ai.system", &call.provider),
             string_attr("gen_ai.provider.name", &call.provider),
             string_attr("gen_ai.request.model", &call.model),
@@ -273,6 +435,43 @@ pub(crate) fn trace_payload(event: &CodingAgentEventV1) -> Value {
                 call.cache_creation_tokens,
             ),
         ]);
+        if let Some(accounting) = &call.accounting {
+            for (key, value) in [
+                (
+                    "nasiko.usage.cache_creation_5m_tokens",
+                    accounting.cache_creation_5m_tokens,
+                ),
+                (
+                    "nasiko.usage.cache_creation_1h_tokens",
+                    accounting.cache_creation_1h_tokens,
+                ),
+            ] {
+                if let Some(value) = value {
+                    attributes.push(int_attr(key, value));
+                }
+            }
+            for (key, value) in [
+                ("nasiko.usage.speed", accounting.speed.as_deref()),
+                (
+                    "nasiko.usage.service_tier",
+                    accounting.service_tier.as_deref(),
+                ),
+                (
+                    "nasiko.usage.inference_geo",
+                    accounting.inference_geo.as_deref(),
+                ),
+                ("nasiko.usage.request_id", accounting.request_id.as_deref()),
+                ("nasiko.usage.message_id", accounting.message_id.as_deref()),
+            ] {
+                if let Some(value) = value {
+                    attributes.push(string_attr(key, value));
+                }
+            }
+            attributes.push(bool_attr(
+                "nasiko.usage.conflicting_observations",
+                accounting.conflicting_observations,
+            ));
+        }
         span(
             &trace_id,
             &scoped_id(
@@ -332,8 +531,7 @@ pub(crate) fn trace_payload(event: &CodingAgentEventV1) -> Value {
                 ));
             }
         }
-        let started_at = tool.started_at.unwrap_or(event.turn.started_at);
-        let ended_at = tool.ended_at.unwrap_or(started_at).max(started_at);
+        let (started_at, ended_at) = tool_span_window(event, tool);
         let mut value = span(
             &trace_id,
             &scoped_id(
@@ -349,13 +547,9 @@ pub(crate) fn trace_payload(event: &CodingAgentEventV1) -> Value {
             (started_at, ended_at),
             attributes,
         );
-        value["status"] = match tool.status {
-            CodingAgentToolCallStatus::Succeeded => json!({"code": 1}),
-            CodingAgentToolCallStatus::Failed
-            | CodingAgentToolCallStatus::Denied
-            | CodingAgentToolCallStatus::TimedOut
-            | CodingAgentToolCallStatus::Cancelled => json!({"code": 2}),
-            _ => json!({}),
+        value["status"] = match tool_span_status_code(tool.status) {
+            0 => json!({}),
+            code => json!({ "code": code }),
         };
         value
     }));
@@ -451,6 +645,33 @@ pub(crate) fn log_payload(event: &CodingAgentEventV1) -> Value {
     })
 }
 
+/// A tool span's bounds: its own times where the agent reported them, else the
+/// turn's start, never ending before it starts.
+pub(crate) fn tool_span_window(
+    event: &CodingAgentEventV1,
+    tool: &CodingAgentToolCall,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let started_at = tool.started_at.unwrap_or(event.turn.started_at);
+    (
+        started_at,
+        tool.ended_at.unwrap_or(started_at).max(started_at),
+    )
+}
+
+/// OTLP status code of a tool span: 1 ok, 2 error, 0 unset (still running or unknown).
+pub(crate) fn tool_span_status_code(status: CodingAgentToolCallStatus) -> u8 {
+    match status {
+        CodingAgentToolCallStatus::Succeeded => 1,
+        CodingAgentToolCallStatus::Failed
+        | CodingAgentToolCallStatus::Denied
+        | CodingAgentToolCallStatus::TimedOut
+        | CodingAgentToolCallStatus::Cancelled => 2,
+        CodingAgentToolCallStatus::Pending
+        | CodingAgentToolCallStatus::Running
+        | CodingAgentToolCallStatus::Unknown => 0,
+    }
+}
+
 fn tool_status(status: CodingAgentToolCallStatus) -> &'static str {
     match status {
         CodingAgentToolCallStatus::Pending => "pending",
@@ -481,11 +702,57 @@ fn timestamp_quality(quality: CodingAgentTimestampQuality) -> &'static str {
     }
 }
 
-fn bounded_json(value: &Value) -> String {
+pub(crate) fn bounded_json(value: &Value) -> String {
     truncate_chars(
         &serde_json::to_string(value).unwrap_or_else(|_| "null".into()),
         MAX_CONTENT_CHARS,
     )
+}
+
+/// Upsert one `tool_calls` row per turn tool call, inside the ingest transaction.
+/// Bodies (`arguments`, `output`) only under the content capture policy.
+pub(crate) async fn write_tool_calls(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &CodingAgentEventV1,
+    session_id: &str,
+    agent_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+    with_bodies: bool,
+) -> Result<(), sqlx::Error> {
+    let trace_id = trace_id_for_event(event);
+    for tool in &event.turn.tool_calls {
+        let (started_at, ended_at) = tool_span_window(event, tool);
+        let duration = tool
+            .duration_ms
+            .map(|d| d as i64)
+            .unwrap_or_else(|| (ended_at - started_at).num_milliseconds().max(0));
+        sqlx::query(
+            "INSERT INTO tool_calls (trace_id, call_id, user_id, agent_id, agent_name, session_id,
+                 tool_name, tool_kind, status, error, arguments, output, duration_ms, started_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+             ON CONFLICT (trace_id, call_id) DO UPDATE SET
+                 status = EXCLUDED.status, error = EXCLUDED.error,
+                 arguments = EXCLUDED.arguments, output = EXCLUDED.output,
+                 duration_ms = EXCLUDED.duration_ms, started_at = EXCLUDED.started_at",
+        )
+        .bind(&trace_id)
+        .bind(&tool.id)
+        .bind(user_id)
+        .bind(agent_id)
+        .bind(&event.source.agent_name)
+        .bind(session_id)
+        .bind(&tool.name)
+        .bind(&tool.kind)
+        .bind(tool_status(tool.status))
+        .bind(&tool.error)
+        .bind(with_bodies.then(|| tool.arguments.clone()).flatten())
+        .bind(with_bodies.then(|| tool.output.clone()).flatten())
+        .bind(duration)
+        .bind(started_at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn trace_id_for_event(event: &CodingAgentEventV1) -> String {
@@ -563,7 +830,7 @@ fn scoped_id(domain: &str, service: &str, session: &str, identity: &str, len: us
     hex::encode(hasher.finalize())[..len].to_owned()
 }
 
-fn truncate_chars(value: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         value.to_owned()
     } else {
@@ -610,6 +877,9 @@ mod tests {
             session: CodingAgentSession {
                 id: coding_agent_session_id("claude", "session"),
                 source_id: "session".into(),
+                title: None,
+                parent: None,
+                place: None,
             },
             turn: CodingAgentTurn {
                 id: "turn".into(),
@@ -627,6 +897,7 @@ mod tests {
                         output_tokens: 3,
                         cache_read_tokens: 5,
                         cache_creation_tokens: 7,
+                        accounting: None,
                         started_at: start,
                         ended_at: end,
                     })
@@ -635,6 +906,46 @@ mod tests {
             },
             capture_policy: policy,
         }
+    }
+
+    #[test]
+    fn router_labels_replace_what_the_client_guessed() {
+        // What a routed Codex turn actually reports: the provider guessed from a
+        // Bedrock-style model id (`anthropic.claude-*` falls through to "openai"),
+        // and the model the client is configured for rather than the one tier
+        // routing picked.
+        let mut event = event(CapturePolicy::Content);
+        for call in &mut event.turn.llm_calls {
+            call.provider = "openai".into();
+            call.model = "anthropic.claude-opus-4-7".into();
+        }
+
+        apply_routed_labels(
+            &mut event,
+            "bedrock-provider",
+            "anthropic.claude-sonnet-4-6",
+        );
+
+        for call in &event.turn.llm_calls {
+            assert_eq!(call.provider, "bedrock-provider");
+            assert_eq!(call.model, "anthropic.claude-sonnet-4-6");
+        }
+
+        // The corrected pair is what reaches the span, so the session view prices
+        // against the book that actually served the call.
+        let payload = trace_payload(&event);
+        let chat = spans(&payload)
+            .iter()
+            .find(|span| span["name"].as_str() == Some("chat anthropic.claude-sonnet-4-6"))
+            .expect("chat span carries the routed model");
+        assert_eq!(
+            attr(&chat["attributes"], "gen_ai.provider.name").unwrap()["stringValue"],
+            "bedrock-provider"
+        );
+        assert_eq!(
+            attr(&chat["attributes"], "gen_ai.request.model").unwrap()["stringValue"],
+            "anthropic.claude-sonnet-4-6"
+        );
     }
 
     fn spans(payload: &Value) -> &Vec<Value> {
@@ -672,6 +983,30 @@ mod tests {
     }
 
     #[test]
+    fn emitted_usage_round_trips_without_subtracting_cache_twice() {
+        let mut event = event(CapturePolicy::Content);
+        event.turn.llm_calls[0].input_tokens = 100;
+        let payload = trace_payload(&event);
+        for (span, call) in spans(&payload).iter().skip(1).zip(&event.turn.llm_calls) {
+            let attributes = span["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|attr| {
+                    let value = &attr["value"];
+                    let decoded = value.get("intValue").or_else(|| value.get("stringValue"))?;
+                    Some((attr["key"].as_str().unwrap().to_owned(), decoded.clone()))
+                })
+                .collect();
+            let usage = nasiko_observability::extract_usage_attrs(&attributes);
+            assert_eq!(usage.input, call.input_tokens);
+            assert_eq!(usage.output, call.output_tokens);
+            assert_eq!(usage.cache_read, call.cache_read_tokens);
+            assert_eq!(usage.cache_creation, call.cache_creation_tokens);
+        }
+    }
+
+    #[test]
     fn content_policy_controls_only_trace_content() {
         let content = trace_payload(&event(CapturePolicy::Content));
         assert_eq!(
@@ -699,6 +1034,16 @@ mod tests {
         let encoded = serde_json::to_string(&log).unwrap();
         assert!(!encoded.contains("prompt"));
         assert!(!encoded.contains("response"));
+    }
+
+    #[test]
+    fn session_titles_do_not_change_otlp_payloads_or_trace_identity() {
+        let mut event = event(CapturePolicy::Content);
+        let trace = trace_payload(&event);
+        let logs = log_payload(&event);
+        event.session.title = Some("Private external session title".into());
+        assert_eq!(trace_payload(&event), trace);
+        assert_eq!(log_payload(&event), logs);
     }
 
     #[test]

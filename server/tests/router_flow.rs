@@ -170,6 +170,7 @@ async fn test_a2a_empty_text_returns_400() {
 #[serial]
 async fn test_router_stats_empty_returns_valid_json() {
     let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
 
     let resp = as_superuser(server.client.get(server.url("/api/orchestrator/stats")))
         .send()
@@ -180,6 +181,67 @@ async fn test_router_stats_empty_returns_valid_json() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["data"], json!([]));
     assert_eq!(body["total"], 0);
+
+    server.cleanup().await;
+}
+
+/// Routing stats count every user's chats, so a member is refused.
+#[tokio::test]
+#[serial]
+async fn test_router_stats_refuses_a_member() {
+    let server = common::TestServer::start().await;
+    let member = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, username, email, is_superuser)
+         VALUES ($1, 'stats-member', 'stats-member@orchestrator-test.com', false)",
+    )
+    .bind(member)
+    .execute(&server.db)
+    .await
+    .expect("insert member");
+
+    let resp = common::as_member(
+        server.client.get(server.url("/api/orchestrator/stats")),
+        &member.to_string(),
+        "stats-member",
+    )
+    .send()
+    .await
+    .unwrap();
+
+    assert_eq!(resp.status(), 403);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "forbidden", "the error envelope: {body}");
+
+    server.cleanup().await;
+}
+
+/// An admin who is not a superuser sees every user's FinOps usage, so they read
+/// routing stats too.
+#[tokio::test]
+#[serial]
+async fn test_router_stats_admits_an_admin() {
+    let server = common::TestServer::start().await;
+    let admin = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, username, email, is_superuser, role)
+         VALUES ($1, 'stats-admin', 'stats-admin@orchestrator-test.com', false, 'admin')",
+    )
+    .bind(admin)
+    .execute(&server.db)
+    .await
+    .expect("insert admin");
+
+    let resp = common::as_member(
+        server.client.get(server.url("/api/orchestrator/stats")),
+        &admin.to_string(),
+        "stats-admin",
+    )
+    .send()
+    .await
+    .unwrap();
+
+    assert_eq!(resp.status(), 200);
 
     server.cleanup().await;
 }
@@ -290,6 +352,79 @@ async fn insert_running_agent(db: &PgPool, name: &str) -> Uuid {
     .fetch_one(db)
     .await
     .expect("insert running agent")
+}
+
+/// Insert a running agent with `is_internal = true` — must never be a routing candidate.
+async fn insert_internal_agent(db: &PgPool, name: &str) -> Uuid {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO agents (name, description, status, owner_id, url, skills, is_internal)
+         VALUES ($1, 'Internal test agent', 'running', $2,
+                 'http://orchestrator-test-nonexistent.local:8080', '[]'::jsonb, true)
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(Uuid::parse_str(SUPERUSER_ID).unwrap())
+    .fetch_one(db)
+    .await
+    .expect("insert internal agent")
+}
+
+/// An `is_internal` agent is the ONLY running agent — the routing engine
+/// must still report NoAgentsAvailable (503), proving the exclusion actually
+/// removes it from the candidate pool rather than just hiding it from a list.
+#[tokio::test]
+#[serial]
+async fn test_routing_excludes_internal_tagged_agent() {
+    let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
+    insert_internal_agent(&server.db, "internal-only-agent").await;
+
+    let resp = as_superuser(
+        server
+            .client
+            .post(server.url("/api/orchestrator/a2a"))
+            .json(&stream_body("what can you help me with?")),
+    )
+    .send()
+    .await
+    .unwrap();
+
+    assert_eq!(
+        resp.status(),
+        503,
+        "an is_internal agent must never be a routing candidate, even as the only one"
+    );
+
+    server.cleanup().await;
+}
+
+/// With one normal agent AND one `is_internal` agent, routing must select
+/// the normal one — proving the exclusion doesn't disturb ordinary candidates.
+#[tokio::test]
+#[serial]
+async fn test_routing_selects_normal_agent_alongside_an_internal_one() {
+    let server = common::TestServer::start().await;
+    insert_test_user(&server.db).await;
+    insert_running_agent(&server.db, "normal-alongside-internal").await;
+    insert_internal_agent(&server.db, "internal-alongside-normal").await;
+
+    let resp = as_superuser(
+        server
+            .client
+            .post(server.url("/api/orchestrator/a2a"))
+            .json(&stream_body("what can you help me with?")),
+    )
+    .send()
+    .await
+    .unwrap();
+
+    assert_ne!(
+        resp.status(),
+        503,
+        "the normal agent must still be selected even with an internal one also present"
+    );
+
+    server.cleanup().await;
 }
 
 /// With 1 running agent the routing engine selects it (Stage 1 skips Ollama —

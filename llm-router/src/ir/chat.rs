@@ -8,6 +8,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// The key a prompt-cache breakpoint travels under: Anthropic's own, and the one OpenRouter reads
+/// on OpenAI-shaped content parts. The IR keeps a marker where the agent put it — on a text
+/// content part, on a tool call or on a tool definition (the last two in their `extra`).
+pub const CACHE_CONTROL: &str = "cache_control";
+
 fn function_kind() -> String {
     "function".to_string()
 }
@@ -45,6 +50,32 @@ impl ChatRequest {
     pub fn is_streaming(&self) -> bool {
         self.stream.unwrap_or(false)
     }
+
+    /// How many cache markers the request carries, on content parts, tool calls and tools.
+    pub fn cache_marker_count(&self) -> usize {
+        self.cache_markers().count()
+    }
+
+    /// Every cache marker the request carries, on content parts, tool calls and tools.
+    pub fn cache_markers(&self) -> impl Iterator<Item = &Value> {
+        let parts = self
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_ref()?.as_array())
+            .flatten()
+            .filter_map(|part| part.get(CACHE_CONTROL));
+        let calls = self
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().flatten())
+            .filter_map(|call| call.extra.get(CACHE_CONTROL));
+        let tools = self
+            .tools
+            .iter()
+            .flatten()
+            .filter_map(|tool| tool.extra.get(CACHE_CONTROL));
+        parts.chain(calls).chain(tools)
+    }
 }
 
 /// An OpenAI chat message (`system` | `user` | `assistant` | `tool`).
@@ -67,6 +98,28 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn has_cache_markers(&self) -> bool {
+        let in_parts = matches!(&self.content, Some(Value::Array(parts))
+            if parts.iter().any(|part| part.get(CACHE_CONTROL).is_some()));
+        in_parts
+            || self
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|call| call.extra.contains_key(CACHE_CONTROL))
+    }
+
+    pub fn strip_cache_markers(&mut self) {
+        if let Some(Value::Array(parts)) = &mut self.content {
+            for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+                part.remove(CACHE_CONTROL);
+            }
+        }
+        for call in self.tool_calls.iter_mut().flatten() {
+            call.extra.remove(CACHE_CONTROL);
+        }
+    }
+
     /// Best-effort plain text of the content: a string as-is, or the concatenation of
     /// `text` parts in an array; `None` for null/other shapes.
     pub fn text(&self) -> Option<String> {
@@ -81,6 +134,41 @@ impl Message {
             }
             _ => None,
         }
+    }
+
+    /// The content's text parts when at least one carries a cache marker; `None` otherwise, so
+    /// a provider keeps sending unmarked content exactly as it did before markers were kept.
+    pub fn marked_text_parts(&self) -> Option<Vec<&Value>> {
+        let Some(Value::Array(parts)) = &self.content else {
+            return None;
+        };
+        let text_parts: Vec<&Value> = parts
+            .iter()
+            .filter(|p| p.get("text").and_then(Value::as_str).is_some())
+            .collect();
+        text_parts
+            .iter()
+            .any(|p| p.get(CACHE_CONTROL).is_some())
+            .then_some(text_parts)
+    }
+
+    /// The last cache marker on the content, on any part (text or media), for a provider that
+    /// marks a whole tool result.
+    pub fn last_cache_marker(&self) -> Option<&Value> {
+        let Some(Value::Array(parts)) = &self.content else {
+            return None;
+        };
+        parts.iter().rev().find_map(|p| p.get(CACHE_CONTROL))
+    }
+
+    /// Whether the message carries a cache marker, on a content part or a tool call.
+    pub fn carries_cache_marker(&self) -> bool {
+        self.last_cache_marker().is_some()
+            || self
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|call| call.extra.contains_key(CACHE_CONTROL))
     }
 }
 
@@ -102,6 +190,11 @@ pub struct FunctionDef {
     /// JSON Schema for the tool's arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
+    /// OpenAI structured outputs: the model's arguments must match `parameters` exactly. Kept so
+    /// an agent that relies on it still gets it; adapters for other providers build their own
+    /// tool shape field by field and never send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 /// An assistant tool call (OpenAI shape). `function.arguments` is a JSON **string**.
@@ -155,6 +248,94 @@ pub struct Usage {
     pub completion_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<i64>,
+    /// Prompt tokens served from the provider's cache. Anthropic reports
+    /// `cache_read_input_tokens`; OpenAI reports `prompt_tokens_details.cached_tokens`
+    /// (lifted into this flat field by [`Usage::normalize_openai_details`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<i64>,
+    /// Prompt tokens written into the provider's cache (Anthropic
+    /// `cache_creation_input_tokens`; OpenAI doesn't expose a write count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<i64>,
+    /// Cache writes subdivided by reported TTL; never additional prompt tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<CacheCreationUsage>,
+    /// OpenAI nests cache counts under `usage.prompt_tokens_details`; kept so the
+    /// flat `cache_read_input_tokens` can be filled from it after deserialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CacheCreationUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_5m_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_1h_input_tokens: Option<i64>,
+}
+
+/// OpenAI's `usage.prompt_tokens_details` — the only place OpenAI reports cache reads.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PromptTokensDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<i64>,
+}
+
+impl Usage {
+    /// Lift OpenAI's nested `prompt_tokens_details.cached_tokens` into the flat
+    /// `cache_read_input_tokens` (no-op for Anthropic, which sets the flat field
+    /// directly), and make `prompt_tokens` count only *uncached* input.
+    ///
+    /// The second half matters for billing. `calculate_token_cost` charges
+    /// `input_tokens` at the full input rate AND `cache_read_input_tokens` at
+    /// the cache rate, then sums them — so a prompt count that still includes
+    /// cache reads is billed twice. Providers disagree on this:
+    ///
+    /// - OpenAI: `prompt_tokens` **includes** the cached tokens → subtract here.
+    /// - Anthropic: `input_tokens` already **excludes** them → nothing to do
+    ///   (it sets the flat field and never sends the nested block).
+    /// - Gemini: `promptTokenCount` **includes** them, but reports the count in
+    ///   `cachedContentTokenCount` rather than the nested block, so its adapter
+    ///   subtracts at its own mapping site (`providers/gemini.rs`).
+    ///
+    /// Subtraction is keyed on the nested block being the *source* of the
+    /// cache-read count, so an explicit flat value still wins and is never
+    /// double-counted. The block is consumed, making repeated calls a no-op.
+    pub fn normalize_openai_details(&mut self) {
+        let Some(nested) = self.prompt_tokens_details.take() else {
+            return;
+        };
+        if self.cache_read_input_tokens.is_some() {
+            return;
+        }
+        self.cache_read_input_tokens = nested.cached_tokens;
+        if let Some(cached) = nested.cached_tokens
+            && let Some(prompt) = self.prompt_tokens
+        {
+            self.prompt_tokens = Some((prompt - cached).max(0));
+        }
+    }
+
+    pub fn into_cache_inclusive(mut self) -> Self {
+        if self.prompt_tokens_details.is_some() {
+            return self;
+        }
+        let read = self.cache_read_input_tokens.unwrap_or(0);
+        let written = self.cache_creation_input_tokens.unwrap_or(0);
+        if read == 0 && written == 0 {
+            return self;
+        }
+        if let Some(uncached) = self.prompt_tokens {
+            let prompt = uncached + read + written;
+            self.prompt_tokens = Some(prompt);
+            self.total_tokens = Some(prompt + self.completion_tokens.unwrap_or(0));
+        }
+        self.prompt_tokens_details = Some(PromptTokensDetails {
+            cached_tokens: Some(read),
+        });
+        self.cache_read_input_tokens = None;
+        self
+    }
 }
 
 /// A streaming chunk (`chat.completion.chunk`).
@@ -203,6 +384,8 @@ pub struct ToolCallDelta {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<FunctionCallDelta>,
+    #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -217,6 +400,201 @@ pub struct FunctionCallDelta {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn usage(value: serde_json::Value) -> Usage {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_uncached_prompt_count_becomes_cache_inclusive_with_the_read_count_nested() {
+        let wire = usage(json!({
+            "prompt_tokens": 4,
+            "completion_tokens": 75,
+            "total_tokens": 79,
+            "cache_read_input_tokens": 10431,
+            "cache_creation_input_tokens": 0
+        }))
+        .into_cache_inclusive();
+
+        assert_eq!(wire.prompt_tokens, Some(10435));
+        assert_eq!(wire.total_tokens, Some(10510));
+        assert_eq!(
+            wire.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            Some(10431)
+        );
+        assert_eq!(wire.cache_read_input_tokens, None);
+        assert_eq!(wire.completion_tokens, Some(75));
+    }
+
+    #[test]
+    fn cache_writes_count_as_prompt_tokens_but_not_as_cached() {
+        let wire = usage(json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "cache_creation_input_tokens": 5000
+        }))
+        .into_cache_inclusive();
+
+        assert_eq!(wire.prompt_tokens, Some(5010));
+        assert_eq!(wire.total_tokens, Some(5015));
+        assert_eq!(
+            wire.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            Some(0)
+        );
+        assert_eq!(wire.cache_creation_input_tokens, Some(5000));
+    }
+
+    #[test]
+    fn usage_already_in_openai_shape_or_without_cache_is_left_as_it_is() {
+        for value in [
+            json!({ "prompt_tokens": 10000, "completion_tokens": 500, "total_tokens": 10500,
+                    "prompt_tokens_details": { "cached_tokens": 8000 } }),
+            json!({ "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15 }),
+            json!({ "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 }),
+        ] {
+            let before = serde_json::to_value(usage(value.clone())).unwrap();
+            let after = serde_json::to_value(usage(value.clone()).into_cache_inclusive()).unwrap();
+
+            assert_eq!(after, before, "{value}");
+        }
+    }
+
+    #[test]
+    fn making_usage_cache_inclusive_twice_changes_nothing_more() {
+        let once = usage(json!({
+            "prompt_tokens": 4, "completion_tokens": 75, "total_tokens": 79,
+            "cache_read_input_tokens": 10431
+        }))
+        .into_cache_inclusive();
+        let twice = once.clone().into_cache_inclusive();
+
+        assert_eq!(
+            serde_json::to_value(twice).unwrap(),
+            serde_json::to_value(once).unwrap()
+        );
+    }
+
+    /// BUG-15: an agent's `"strict": true` reached OpenAI stripped, on every request.
+    #[test]
+    fn a_tools_strict_flag_survives_the_round_trip() {
+        let tool = json!({"type": "function", "function": {
+            "name": "read_log", "parameters": {"type": "object"}, "strict": true}});
+        let parsed: ToolDef = serde_json::from_value(tool).unwrap();
+        assert_eq!(parsed.function.strict, Some(true));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["function"]["strict"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn a_tool_without_strict_gains_no_field() {
+        let tool = json!({"type": "function", "function": {"name": "read_log"}});
+        let parsed: ToolDef = serde_json::from_value(tool).unwrap();
+        assert!(
+            serde_json::to_value(&parsed).unwrap()["function"]
+                .get("strict")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn openai_usage_lifts_nested_cached_tokens_into_flat_cache_read() {
+        // OpenAI reports cache reads nested under prompt_tokens_details.
+        let mut usage: Usage = serde_json::from_value(json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "prompt_tokens_details": { "cached_tokens": 640 }
+        }))
+        .unwrap();
+        assert_eq!(
+            usage.cache_read_input_tokens, None,
+            "nested until normalized"
+        );
+        usage.normalize_openai_details();
+        assert_eq!(usage.cache_read_input_tokens, Some(640));
+        assert_eq!(usage.cache_creation_input_tokens, None);
+    }
+
+    #[test]
+    fn openai_prompt_tokens_become_uncached_only() {
+        // The regression this guards: `calculate_token_cost` charges
+        // input_tokens at the full rate AND cache_read at the cache rate, so a
+        // cache-inclusive prompt count is billed twice. gpt-4o at $2.50/$1.25
+        // per 1M with 10k prompt / 8k cached was billed 10k+8k instead of
+        // 2k+8k — a ~40% overstatement.
+        let mut usage: Usage = serde_json::from_value(json!({
+            "prompt_tokens": 10000,
+            "completion_tokens": 500,
+            "total_tokens": 10500,
+            "prompt_tokens_details": { "cached_tokens": 8000 }
+        }))
+        .unwrap();
+        usage.normalize_openai_details();
+        assert_eq!(usage.cache_read_input_tokens, Some(8000));
+        assert_eq!(
+            usage.prompt_tokens,
+            Some(2000),
+            "prompt_tokens must exclude the cached portion"
+        );
+    }
+
+    #[test]
+    fn normalize_is_idempotent_and_cannot_subtract_twice() {
+        let mut usage: Usage = serde_json::from_value(json!({
+            "prompt_tokens": 10000,
+            "prompt_tokens_details": { "cached_tokens": 8000 }
+        }))
+        .unwrap();
+        usage.normalize_openai_details();
+        usage.normalize_openai_details();
+        assert_eq!(usage.prompt_tokens, Some(2000));
+        assert_eq!(usage.cache_read_input_tokens, Some(8000));
+    }
+
+    #[test]
+    fn anthropic_shape_prompt_tokens_are_left_alone() {
+        // Anthropic's `input_tokens` already excludes cache reads, so touching
+        // it would under-bill. It never sends the nested block.
+        let mut usage = Usage {
+            prompt_tokens: Some(2000),
+            cache_read_input_tokens: Some(8000),
+            ..Default::default()
+        };
+        usage.normalize_openai_details();
+        assert_eq!(usage.prompt_tokens, Some(2000));
+        assert_eq!(usage.cache_read_input_tokens, Some(8000));
+    }
+
+    #[test]
+    fn cached_larger_than_prompt_clamps_to_zero() {
+        // Never emit a negative token count — the cost trigger would read it
+        // as a credit against the bill.
+        let mut usage: Usage = serde_json::from_value(json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 640 }
+        }))
+        .unwrap();
+        usage.normalize_openai_details();
+        assert_eq!(usage.prompt_tokens, Some(0));
+    }
+
+    #[test]
+    fn normalize_keeps_explicit_flat_cache_read_over_nested() {
+        // Anthropic sets the flat field directly; normalization must not clobber it.
+        let mut usage = Usage {
+            cache_read_input_tokens: Some(42),
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: Some(999),
+            }),
+            ..Default::default()
+        };
+        usage.normalize_openai_details();
+        assert_eq!(usage.cache_read_input_tokens, Some(42));
+    }
 
     #[test]
     fn parses_openai_request_with_tools_and_preserves_unknown_fields() {
@@ -319,6 +697,7 @@ mod tests {
                 prompt_tokens: Some(10),
                 completion_tokens: Some(2),
                 total_tokens: Some(12),
+                ..Default::default()
             }),
             extra: Map::new(),
         };
@@ -350,6 +729,7 @@ mod tests {
                             name: Some("f".into()),
                             arguments: Some("{\"a\":".into()),
                         }),
+                        ..ToolCallDelta::default()
                     }]),
                 },
                 finish_reason: None,

@@ -72,12 +72,7 @@ pub async fn connect_service(
     }
 
     if connector.is_composio() {
-        let outcome =
-            composio_connect(state, user_id, &connector, input.redirect_url.as_deref()).await?;
-        if matches!(outcome, ConnectOutcome::Connected { .. }) {
-            grant_user_agents_access(&state.db, user_id, connector.id).await;
-        }
-        return Ok(outcome);
+        return composio_connect(state, user_id, &connector, input.redirect_url.as_deref()).await;
     }
 
     let outcome = match connector.auth_type.as_deref().unwrap_or("none") {
@@ -123,53 +118,7 @@ pub async fn connect_service(
         }
     };
 
-    // Auto-grant all the user's agents access to this connector on connect.
-    if let ConnectOutcome::Connected { connector_id, .. } = &outcome {
-        grant_user_agents_access(&state.db, user_id, *connector_id).await;
-    }
-
     Ok(outcome)
-}
-
-/// Auto-grant all of `user_id`'s non-deleted agents access to `connector_id`.
-/// Best-effort: failures are logged, never block the connect response.
-///
-/// Preserves any existing enabled/tool_rules state per agent — this runs on
-/// every successful `connect` (including reconnecting/refreshing credentials
-/// on an already-connected connector), so it must not silently re-enable a
-/// connector someone disabled for one of their agents, or wipe block/ask
-/// rules they'd configured. Only a genuinely first-time grant (no existing
-/// row for that agent) gets the enabled-by-default, no-rules starting state.
-pub async fn grant_user_agents_access(db: &sqlx::PgPool, user_id: Uuid, connector_id: Uuid) {
-    let agent_ids: Vec<Uuid> = match sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM agents WHERE owner_id = $1 AND deleted_at IS NULL",
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            tracing::warn!(%user_id, %connector_id, %e, "failed to list agents for auto-grant");
-            return;
-        }
-    };
-    for agent_id in agent_ids {
-        let existing = repo::get_agent_connector_access_row(db, agent_id, connector_id)
-            .await
-            .ok()
-            .flatten();
-        let enabled = existing.as_ref().map(|r| r.enabled).unwrap_or(true);
-        let tool_rules = existing
-            .map(|r| r.tool_rules)
-            .unwrap_or_else(|| serde_json::json!([]));
-        if let Err(e) =
-            repo::upsert_agent_connector_access(db, agent_id, connector_id, enabled, &tool_rules)
-                .await
-        {
-            tracing::warn!(%agent_id, %connector_id, %e, "failed to auto-grant agent connector access");
-        }
-    }
 }
 
 /// Remove all of `user_id`'s agents' access rows for `connector_id` on disconnect.
@@ -242,16 +191,21 @@ async fn resolve_target(
 }
 
 /// Composio OAuth connect: reuse an active/pending connection or initiate a new one.
-async fn composio_connect(
+/// `pub(crate)`: also called directly by `protocol.rs`'s `handle_auth_required` to mint a
+/// real, clickable re-auth link for an inline HITL pause, without `connect_service`'s extra
+/// `can_access_connector` re-check — the caller
+/// there already knows the connector is real and already reachable by this call.
+pub(crate) async fn composio_connect(
     state: &McpState,
     user_id: Uuid,
     connector: &McpConnector,
     redirect_url: Option<&str>,
 ) -> Result<ConnectOutcome> {
-    let auth_config_id = connector
-        .auth_config_id
-        .as_deref()
-        .ok_or_else(|| McpError::Internal("composio connector missing auth_config_id".into()))?;
+    let auth_config_id = connector.auth_config_id.as_deref().ok_or_else(|| {
+        McpError::NotConfigured(
+            "this Composio connector isn't fully set up (no auth config); reconnect it".into(),
+        )
+    })?;
 
     if let Some(existing) = repo::get_user_connection(&state.db, user_id, connector.id).await? {
         match existing.status.as_str() {
@@ -329,7 +283,7 @@ pub async fn list_connections_view(state: &McpState, user_id: Uuid) -> Result<Va
         .collect();
 
     // Best-effort sync of pending composio connections.
-    if let Some(provider) = &state.providers.composio {
+    if let Some(provider) = state.providers.composio.get() {
         for conn in repo::list_user_connections(&state.db, user_id, None).await? {
             if conn.status != "INITIATED" {
                 continue;
@@ -398,7 +352,7 @@ pub async fn disconnect(
     // Best-effort Composio token revoke.
     let mut composio_revoked = false;
     if let (Some(provider), Some(account_id)) = (
-        &state.providers.composio,
+        state.providers.composio.get(),
         connection.connected_account_id.as_deref(),
     ) {
         composio_revoked = provider
@@ -475,7 +429,7 @@ pub async fn handle_composio_callback(
     let Some(auth_config_id) = connector.auth_config_id.as_deref() else {
         return CallbackOutcome::Message("Connector is not a Composio connector.".to_string());
     };
-    let Some(provider) = &state.providers.composio else {
+    let Some(provider) = state.providers.composio.get() else {
         return CallbackOutcome::Message("Composio is not configured.".to_string());
     };
 
@@ -489,8 +443,32 @@ pub async fn handle_composio_callback(
                 let _ =
                     repo::update_connection_account_id(&state.db, connection.id, account_id).await;
             }
-            grant_user_agents_access(&state.db, user_id, connector_id).await;
             session::invalidate_session_cache(state, user_id).await;
+            // Same auto-resolve hook as the generic OAuth2 callback
+            // (`oauth.rs::handle_callback`) — a Composio connector going
+            // ACTIVE is just as much "the credential now works" as a
+            // generic connector's token exchange succeeding.
+            match nasiko_hitl::repo::resolve_pending_auth_required_for_connector(
+                &state.db,
+                user_id,
+                connector_id,
+            )
+            .await
+            {
+                Ok(resolved) if !resolved.is_empty() => {
+                    tracing::info!(
+                        connector = %connector.name, %user_id, resolved_count = resolved.len(),
+                        "auto-resolved pending auth_required hitl requests after composio callback"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e, connector = %connector.name, %user_id,
+                        "failed to auto-resolve pending auth_required hitl requests"
+                    );
+                }
+            }
             match success_url {
                 // Explicit success_url — redirect there (never off-origin).
                 Some(dest) => CallbackOutcome::Redirect(crate::net::safe_redirect(

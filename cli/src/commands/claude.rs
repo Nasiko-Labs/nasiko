@@ -5,13 +5,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use nasiko_utils::term;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::api::Client;
-use crate::commands::coding_agent_router::{self, AgentSpec, ConnectionBinding};
+use crate::commands::coding_agent_router::{
+    self, AgentSpec, ConnectionBinding, RoutingOptions, RoutingSummary,
+};
 
 const DEFAULT_AGENT_NAME: &str = "claude-code";
+/// Claude Code's own default API endpoint — what `disconnect` writes when there was no
+/// `ANTHROPIC_BASE_URL` before `connect`.
+const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct SavedValue {
@@ -29,31 +35,68 @@ struct ConnectionState {
     original_env_present: bool,
     original_helper: SavedValue,
     original_base_url: SavedValue,
+    /// Whether the Nasiko MCP gateway was registered with Claude Code's own `claude mcp` store
+    /// (settings.json carries no `mcpServers`, so this is the only record of it). Older state
+    /// files omit this field; absent means not installed, matching a control plane with no
+    /// public gateway URL to register.
+    #[serde(default)]
+    mcp_installed: bool,
 }
 
 /// One-time setup. Claude subsequently invokes the hidden credential helper itself.
-pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
-    which::which("claude").context("Claude Code is not installed or 'claude' is not on PATH")?;
+fn agent_spec() -> AgentSpec<'static> {
+    AgentSpec {
+        id: "claude",
+        display_name: "Claude Code",
+        default_name: DEFAULT_AGENT_NAME,
+    }
+}
+
+fn claude_binary() -> Result<PathBuf> {
+    which::which("claude").context("Claude Code is not installed or 'claude' is not on PATH")
+}
+
+/// What `connect` needs on this machine before it asks the control plane for anything: the
+/// `claude` binary, and `settings.json` with an `env` object it can write into.
+fn local_requirements() -> Result<(PathBuf, Map<String, Value>, String)> {
+    let claude = claude_binary()?;
+    let settings = read_json_object(&claude_settings_path())?;
+    let helper_command = helper_command()?;
+    // Checked on a copy: `connect` records whether `env` existed before it adds one.
+    ensure_env_object(&mut settings.clone())?;
+    Ok((claude, settings, helper_command))
+}
+
+/// Checks everything `connect` would — what it needs on this machine, then the routing agent and
+/// the LLM config with the control plane. A reconnect runs it before removing the working
+/// connection, so anything that would fail leaves the connection as it is.
+/// Changes nothing on this machine. With the control plane it is not entirely side-effect free:
+/// a new LLM config is attached to the routing agent for the length of the check and then put
+/// back (with its pinned model), and asking for the default agent creates it if it doesn't exist.
+pub fn check(options: &RoutingOptions<'_>) -> Result<()> {
+    local_requirements()?;
+    let executable = std::env::current_exe().context("cannot locate the nasiko executable")?;
+    let prepared =
+        coding_agent_router::prepare(agent_spec(), options.agent, options.llm_config, executable)?;
+    coding_agent_router::put_back_config(&prepared)
+}
+
+/// Connects Claude Code, returning the LLM config change it made to its routing agent.
+pub fn connect(options: &RoutingOptions<'_>) -> Result<coding_agent_router::ConfigChange> {
     if state_path().exists() {
         bail!(
-            "Claude Code is already connected; run `nasiko disconnect claude` before reconnecting"
+            "Claude Code is already connected; run `{cli} disconnect claude` before reconnecting",
+            cli = crate::commands::local_agents::cli_name()
         );
     }
-    let executable = std::env::current_exe().context("cannot locate the nasiko executable")?;
-    let prepared = coding_agent_router::prepare(
-        AgentSpec {
-            id: "claude",
-            display_name: "Claude Code",
-            default_name: DEFAULT_AGENT_NAME,
-        },
-        agent,
-        llm_config,
-        executable,
-    )?;
-
+    // Everything local is read and checked before the control plane is changed, so nothing
+    // between `prepare` and the install below can fail without rolling it back.
+    let (_, mut settings, helper_command) = local_requirements()?;
     let settings_path = claude_settings_path();
-    let mut settings = read_json_object(&settings_path)?;
-    let helper_command = helper_command()?;
+    let executable = std::env::current_exe().context("cannot locate the nasiko executable")?;
+    let prepared =
+        coding_agent_router::prepare(agent_spec(), options.agent, options.llm_config, executable)?;
+
     let original_env_present = settings.contains_key("env");
     let original_helper = capture(settings.get("apiKeyHelper"));
     let original_base_url = capture(
@@ -76,6 +119,7 @@ pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
         original_env_present,
         original_helper,
         original_base_url,
+        mcp_installed: false,
     };
     let install_result = (|| -> Result<()> {
         coding_agent_router::atomic_write_json(&state_path(), &state)?;
@@ -86,12 +130,7 @@ pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
         Ok(())
     })();
     if let Err(error) = install_result {
-        return match coding_agent_router::rollback_config(&prepared) {
-            Ok(()) => Err(error),
-            Err(rollback) => Err(error.context(format!(
-                "local install failed and the prior Nasiko LLM config could not be restored: {rollback:#}"
-            ))),
-        };
+        return coding_agent_router::fail_after_prepare(&prepared, "local install failed", error);
     }
 
     let provider = prepared
@@ -104,12 +143,23 @@ pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("policy-selected");
-    println!(
+    term::print_success(&format!(
         "Connected Claude Code to Nasiko ({}, {provider}/{model}).",
         state.binding.cluster
+    ));
+    println!(
+        "Run `claude` normally. Disconnect with: {}",
+        term::cyan(&format!(
+            "{} disconnect claude",
+            crate::commands::local_agents::cli_name()
+        ))
     );
-    println!("Run `claude` normally. Disconnect with: nasiko disconnect claude");
-    Ok(())
+    Ok(prepared.config_change())
+}
+
+fn teardown_mcp_gateway(binding: &ConnectionBinding) {
+    crate::commands::coding_agent_mcp::unregister_claude_best_effort();
+    coding_agent_router::revoke_bound_mcp_credential_best_effort(binding);
 }
 
 pub fn disconnect(force: bool) -> Result<()> {
@@ -119,11 +169,30 @@ pub fn disconnect(force: bool) -> Result<()> {
 fn disconnect_internal(print: bool, force: bool) -> Result<()> {
     let Some(state) = load_state()? else {
         if print {
-            println!("Claude Code is not connected to Nasiko.");
+            term::print_info("Claude Code is not connected to Nasiko.");
         }
         return Ok(());
     };
     coding_agent_router::disconnect_preflight("Claude Code", &["claude"], force)?;
+    if state.mcp_installed {
+        teardown_mcp_gateway(&state.binding);
+    }
+    restore_settings(&state)?;
+    coding_agent_router::revoke_bound_routing_tokens_best_effort(&state.binding, "Claude Code");
+    fs::remove_file(state_path()).context("failed to remove Claude connection state")?;
+    if print {
+        term::print_success("Disconnected Claude Code from Nasiko.");
+        println!(
+            "Open Claude Code sessions switch back with their next message; run /login in any that asks."
+        );
+    }
+    Ok(())
+}
+
+/// Restores `settings.json`'s `apiKeyHelper`/`env.ANTHROPIC_BASE_URL` to what `connect` captured
+/// before it touched them, warning instead of clobbering if either changed since connect. Used by
+/// `disconnect`.
+fn restore_settings(state: &ConnectionState) -> Result<()> {
     let mut settings = read_json_object(&state.settings_path)?;
     restore_top_level(
         &mut settings,
@@ -136,21 +205,53 @@ fn disconnect_internal(print: bool, force: bool) -> Result<()> {
         "ANTHROPIC_BASE_URL",
         &Value::String(state.binding.cluster_url.trim_end_matches('/').to_string()),
         &state.original_base_url,
-        state.original_env_present,
     )?;
-    write_json_atomic(&state.settings_path, &Value::Object(settings))?;
-    fs::remove_file(state_path()).context("failed to remove Claude connection state")?;
-    if print {
-        println!("Disconnected Claude Code from Nasiko.");
-        println!("Restart Claude Code so the restored API settings take effect.");
+    write_json_atomic(&state.settings_path, &Value::Object(settings))
+}
+
+/// The current connection, if any, for `nasiko status`'s overview.
+pub fn summary() -> Result<Option<RoutingSummary>> {
+    Ok(
+        load_state()?
+            .map(|state| RoutingSummary::from_binding(&state.binding, state.mcp_installed)),
+    )
+}
+
+pub fn legacy_mcp_binding() -> Result<Option<ConnectionBinding>> {
+    Ok(load_state()?
+        .filter(|state| state.mcp_installed)
+        .map(|state| state.binding))
+}
+
+pub fn forget_legacy_mcp() -> Result<()> {
+    let Some(mut state) = load_state()? else {
+        return Ok(());
+    };
+    if !state.mcp_installed {
+        return Ok(());
     }
-    Ok(())
+    state.mcp_installed = false;
+    coding_agent_router::atomic_write_json(&state_path(), &state)
+}
+
+/// Where `connect` writes Claude Code's routing settings.
+pub fn settings_path() -> PathBuf {
+    claude_settings_path()
 }
 
 pub fn status() -> Result<()> {
+    let reporting = crate::commands::integration::reporting_status_for("claude")?;
+    let value = coding_agent_router::status_value;
     let Some(state) = load_state()? else {
-        println!("Claude Code is not connected to Nasiko.");
-        println!("Connect with: nasiko connect claude");
+        println!("Claude Code routing:           {}", value("not connected"));
+        println!("Claude Code session reporting: {}", value(&reporting));
+        println!(
+            "Connect with: {}",
+            term::cyan(&format!(
+                "{} connect claude",
+                crate::commands::local_agents::cli_name()
+            ))
+        );
         return Ok(());
     };
     let settings = read_json_object(&state.settings_path)?;
@@ -161,28 +262,35 @@ pub fn status() -> Result<()> {
         .and_then(|env| env.get("ANTHROPIC_BASE_URL"))
         == Some(&Value::String(state.binding.cluster_url.clone()));
     let auth = coding_agent_router::auth_status(&state.binding)?;
-    println!("Claude Code: connected");
+    println!("Claude Code routing:           {}", value("connected"));
     println!(
-        "Cluster:     {} ({})",
+        "Cluster:                       {} ({})",
         state.binding.cluster, state.binding.cluster_url
     );
-    println!("Agent:       {}", state.binding.agent_name);
-    println!("Nasiko auth: {auth}");
     println!(
-        "Settings:    {}",
-        if helper_ok && base_ok {
+        "Agent:                         {}",
+        state.binding.agent_name
+    );
+    println!("Nasiko auth:                   {}", value(auth));
+    println!(
+        "Settings:                      {}",
+        value(if helper_ok && base_ok {
             "active"
         } else {
             "changed since connect"
-        }
+        })
     );
+    println!("Claude Code session reporting: {}", value(&reporting));
     Ok(())
 }
 
 /// Hidden `apiKeyHelper` entry point. Stdout must contain only the credential.
 pub fn credential() -> Result<()> {
     let state = load_state()?.ok_or_else(|| {
-        anyhow::anyhow!("Claude Code is not connected; run: nasiko connect claude")
+        anyhow::anyhow!(
+            "Claude Code is not connected; run: {} connect claude",
+            crate::commands::local_agents::cli_name()
+        )
     })?;
     println!("{}", coding_agent_router::credential(&state.binding)?.token);
     Ok(())
@@ -308,7 +416,9 @@ fn restore_top_level(
     original: &SavedValue,
 ) {
     if settings.get(key) != Some(installed) {
-        eprintln!("warning: Claude setting '{key}' changed since connect; leaving it unchanged");
+        term::print_warning(&format!(
+            "Claude setting '{key}' changed since connect; leaving it unchanged"
+        ));
         return;
     }
     if original.present {
@@ -318,33 +428,34 @@ fn restore_top_level(
     }
 }
 
+/// Restores `env.{key}` to its pre-connect value. When there was none, it writes
+/// `ANTHROPIC_DEFAULT_BASE_URL` instead of removing the key: a running Claude Code session
+/// applies an `env` key it sees set but keeps one that was deleted, so removing it would leave
+/// every open session still sending requests to the cluster after the disconnect.
 fn restore_env(
     settings: &mut Map<String, Value>,
     key: &str,
     installed: &Value,
     original: &SavedValue,
-    original_env_present: bool,
 ) -> Result<()> {
     let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) else {
-        eprintln!(
-            "warning: Claude setting 'env.{key}' changed since connect; leaving it unchanged"
-        );
+        term::print_warning(&format!(
+            "Claude setting 'env.{key}' changed since connect; leaving it unchanged"
+        ));
         return Ok(());
     };
     if env.get(key) != Some(installed) {
-        eprintln!(
-            "warning: Claude setting 'env.{key}' changed since connect; leaving it unchanged"
-        );
+        term::print_warning(&format!(
+            "Claude setting 'env.{key}' changed since connect; leaving it unchanged"
+        ));
         return Ok(());
     }
-    if original.present {
-        env.insert(key.into(), original.value.clone());
+    let restored = if original.present {
+        original.value.clone()
     } else {
-        env.remove(key);
-    }
-    if env.is_empty() && !original_env_present {
-        settings.remove("env");
-    }
+        Value::String(ANTHROPIC_DEFAULT_BASE_URL.into())
+    };
+    env.insert(key.into(), restored);
     Ok(())
 }
 
@@ -376,6 +487,7 @@ mod tests {
         assert_eq!(state.binding.cluster, "local");
         assert!(state.binding.principal_id.is_none());
         assert!(state.binding.executable.is_none());
+        assert!(!state.mcp_installed);
     }
 
     #[test]
@@ -417,13 +529,59 @@ mod tests {
                 present: false,
                 value: Value::Null,
             },
-            true,
         )
         .unwrap();
         assert_eq!(settings["theme"], "dark");
         assert_eq!(settings["env"]["OTHER"], "keep");
         assert!(!settings.contains_key("apiKeyHelper"));
-        assert!(settings["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            ANTHROPIC_DEFAULT_BASE_URL
+        );
+    }
+
+    #[test]
+    fn restore_writes_back_a_url_the_user_had_before_connect() {
+        let mut settings = json!({"env": {"ANTHROPIC_BASE_URL": "https://nasiko"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        restore_env(
+            &mut settings,
+            "ANTHROPIC_BASE_URL",
+            &json!("https://nasiko"),
+            &SavedValue {
+                present: true,
+                value: json!("https://corp-proxy"),
+            },
+        )
+        .unwrap();
+        assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], "https://corp-proxy");
+    }
+
+    /// A running Claude Code session applies an `env` key it sees set, but keeps an `env` key
+    /// that was deleted, so `disconnect` overwrites the URL instead of removing it — even when
+    /// `connect` created the `env` object itself.
+    #[test]
+    fn restore_overwrites_the_url_even_when_connect_created_env() {
+        let mut settings = json!({"env": {"ANTHROPIC_BASE_URL": "https://nasiko"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        restore_env(
+            &mut settings,
+            "ANTHROPIC_BASE_URL",
+            &json!("https://nasiko"),
+            &SavedValue {
+                present: false,
+                value: Value::Null,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            settings["env"],
+            json!({"ANTHROPIC_BASE_URL": ANTHROPIC_DEFAULT_BASE_URL})
+        );
     }
 
     #[test]
@@ -447,5 +605,58 @@ mod tests {
     #[test]
     fn shell_quotes_apostrophes() {
         assert_eq!(shell_quote(Path::new("/tmp/a'b")), "'/tmp/a'\\''b'");
+    }
+
+    fn state_for(settings_path: PathBuf) -> ConnectionState {
+        ConnectionState {
+            binding: ConnectionBinding {
+                version: coding_agent_router::STATE_VERSION,
+                integration_id: Some("claude".into()),
+                cluster: "local".into(),
+                cluster_url: "https://nasiko".into(),
+                principal_id: None,
+                agent_id: "agent".into(),
+                agent_name: "claude-code".into(),
+                executable: None,
+            },
+            settings_path,
+            helper_command: "nasiko helper".into(),
+            original_env_present: true,
+            original_helper: SavedValue {
+                present: false,
+                value: Value::Null,
+            },
+            original_base_url: SavedValue {
+                present: false,
+                value: Value::Null,
+            },
+            mcp_installed: true,
+        }
+    }
+
+    /// Covers `restore_settings`, used by `disconnect`: the shell-out to `claude mcp
+    /// remove`/`add-json` itself stays untested, since it would touch the real Claude Code
+    /// installation.
+    #[test]
+    fn restore_settings_writes_back_the_captured_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        fs::write(
+            &settings_path,
+            serde_json::to_vec(&json!({
+                "apiKeyHelper": "nasiko helper",
+                "env": {"ANTHROPIC_BASE_URL": "https://nasiko", "OTHER": "keep"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        restore_settings(&state_for(settings_path.clone())).unwrap();
+        let restored: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        assert!(!restored.as_object().unwrap().contains_key("apiKeyHelper"));
+        assert_eq!(restored["env"]["OTHER"], "keep");
+        assert_eq!(
+            restored["env"]["ANTHROPIC_BASE_URL"],
+            ANTHROPIC_DEFAULT_BASE_URL
+        );
     }
 }

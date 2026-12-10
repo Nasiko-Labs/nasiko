@@ -12,6 +12,11 @@ pub struct OAuthStateClaims {
     /// OAuth flow that initiated this state: `"connect"` (link GitHub to an
     /// existing authenticated user) or `"login"` (sign in via GitHub SSO).
     pub flow: Option<String>,
+    /// The browser binding the flow was started with. The caller set the same
+    /// value in a cookie on that browser, and must refuse a callback whose
+    /// cookie does not match: a state handed to someone else's browser is
+    /// otherwise a valid login or connect for whoever minted it.
+    pub nonce: String,
 }
 
 // ── Token exchange ─────────────────────────────────────────────────────────

@@ -148,9 +148,7 @@ async fn clone_pre_build_rejection_restores_existing_agent_instead_of_deleting()
 
     let build_id = Uuid::new_v4();
     execute_clone_and_deploy(
-        server.runtime.clone() as Arc<dyn nasiko_runtime::ContainerRuntime>,
-        server.db.clone(),
-        reqwest::Client::new(),
+        &server.state,
         build_id,
         agent_id,
         uid,
@@ -159,12 +157,8 @@ async fn clone_pre_build_rejection_restores_existing_agent_instead_of_deleting()
         tar_path,
         vec![8000],
         HashMap::new(),
-        None,
-        None,
-        "docker".to_string(),
-        String::new(),
-        1,
-        "512Mi".to_string(),
+        // version_override: None = detect from the source tarball, which is
+        // what each of these tests varies to drive its outcome.
         None,
         Some("1.0.0".to_string()),
         Some("nasiko/existing:1.0.0".to_string()),
@@ -232,9 +226,7 @@ async fn clone_genuine_deploy_failure_on_existing_agent_restores_instead_of_dele
     let build_id = Uuid::new_v4();
     seed_build(&server, build_id, agent_id, "2.0.0").await;
     execute_clone_and_deploy(
-        server.runtime.clone() as Arc<dyn nasiko_runtime::ContainerRuntime>,
-        server.db.clone(),
-        reqwest::Client::new(),
+        &server.state,
         build_id,
         agent_id,
         uid,
@@ -243,12 +235,8 @@ async fn clone_genuine_deploy_failure_on_existing_agent_restores_instead_of_dele
         tar_path,
         vec![8000],
         HashMap::new(),
-        None,
-        None,
-        "docker".to_string(),
-        String::new(),
-        1,
-        "512Mi".to_string(),
+        // version_override: None = detect from the source tarball, which is
+        // what each of these tests varies to drive its outcome.
         None,
         Some("1.0.0".to_string()),
         Some("nasiko/existing:1.0.0".to_string()),
@@ -270,6 +258,99 @@ async fn clone_genuine_deploy_failure_on_existing_agent_restores_instead_of_dele
     assert_eq!(row.2, "running");
 
     server.cleanup().await;
+}
+
+/// A deploy the runtime declines is no failure of the agent: the existing one is put back as it
+/// was (as for any failed deploy of an existing agent), and the user is told the declining
+/// layer's words, not the generic reason.
+#[tokio::test]
+#[serial]
+async fn clone_declined_deploy_on_existing_agent_restores_it_and_stores_the_message() {
+    const MESSAGE: &str = "This agent cannot be started right now. Try again later.";
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let uid: Uuid = admin["user_id"].as_str().unwrap().parse().unwrap();
+
+    let agent_id = Uuid::new_v4();
+    seed_agent(
+        &server,
+        agent_id,
+        uid,
+        "existing-cli-agent-deploy-declined",
+        "1.0.0",
+        "nasiko/existing:1.0.0",
+        "stopped",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE agents SET version = 'latest', image = 'nasiko/existing:latest', \
+         status = 'deploying' WHERE id = $1",
+    )
+    .bind(agent_id)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    server
+        .runtime
+        .set_decline_deploy(Some(("start_refused", MESSAGE)));
+
+    let tar_gz = make_tar_gz(&[
+        ("AgentCard.json", br#"{"version": "2.0.0"}"#),
+        ("Dockerfile", b"FROM scratch"),
+    ]);
+    let tar_path = std::env::temp_dir().join(format!("test-clone-{}.tar.gz", Uuid::new_v4()));
+    std::fs::write(&tar_path, &tar_gz).unwrap();
+
+    let build_id = Uuid::new_v4();
+    seed_build(&server, build_id, agent_id, "2.0.0").await;
+    execute_clone_and_deploy(
+        &server.state,
+        build_id,
+        agent_id,
+        uid,
+        "upload-declined".to_string(),
+        "existing-cli-agent-deploy-declined".to_string(),
+        tar_path,
+        vec![8000],
+        HashMap::new(),
+        None,
+        Some("1.0.0".to_string()),
+        Some("nasiko/existing:1.0.0".to_string()),
+        Some("stopped".to_string()),
+    )
+    .await;
+
+    let row: (String, Option<String>, String) =
+        sqlx::query_as("SELECT version, image, status FROM agents WHERE id = $1")
+            .bind(agent_id)
+            .fetch_one(&server.db)
+            .await
+            .expect("the agent must still exist");
+    assert_eq!(row.0, "1.0.0");
+    assert_eq!(row.1.as_deref(), Some("nasiko/existing:1.0.0"));
+    assert_eq!(row.2, "stopped", "a decline is not a failure");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT error_message FROM upload_status WHERE upload_id = $1")
+            .bind("upload-declined")
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some(MESSAGE));
+
+    server.cleanup().await;
+}
+
+#[derive(Default)]
+struct RecordingDeletionHook(std::sync::Mutex<Vec<Uuid>>);
+
+#[async_trait::async_trait]
+impl nasiko_server::agent_lifecycle::AgentDeletionHook for RecordingDeletionHook {
+    async fn on_agent_deleted(&self, agent_id: Uuid) {
+        self.0
+            .lock()
+            .expect("recording hook lock poisoned")
+            .push(agent_id);
+    }
 }
 
 #[tokio::test]
@@ -299,10 +380,16 @@ async fn clone_pre_build_rejection_on_brand_new_agent_still_cleans_up() {
     std::fs::write(&tar_path, &tar_gz).unwrap();
 
     let build_id = Uuid::new_v4();
+    // Records what it was called with rather than a Noop, so this test actually observes the
+    // hook firing with the right agent id — not just that the agent row disappeared (which the
+    // hook contributes nothing to, and would pass identically if the hook call were deleted).
+    let recorder = Arc::new(RecordingDeletionHook::default());
+    server
+        .state
+        .agent_deletion_hook
+        .install(recorder.clone() as Arc<dyn nasiko_server::agent_lifecycle::AgentDeletionHook>);
     execute_clone_and_deploy(
-        server.runtime.clone() as Arc<dyn nasiko_runtime::ContainerRuntime>,
-        server.db.clone(),
-        reqwest::Client::new(),
+        &server.state,
         build_id,
         agent_id,
         uid,
@@ -311,14 +398,10 @@ async fn clone_pre_build_rejection_on_brand_new_agent_still_cleans_up() {
         tar_path,
         vec![8000],
         HashMap::new(),
+        // version_override: None = detect from the source tarball, which is
+        // what each of these tests varies to drive its outcome.
         None,
         None,
-        "docker".to_string(),
-        String::new(),
-        1,
-        "512Mi".to_string(),
-        None,
-        None, // no prior state — this is a first-ever deploy
         None,
         None,
     )
@@ -332,6 +415,15 @@ async fn clone_pre_build_rejection_on_brand_new_agent_still_cleans_up() {
     assert!(
         !exists,
         "a brand-new agent with nothing to restore should still be cleaned up"
+    );
+    assert_eq!(
+        recorder
+            .0
+            .lock()
+            .expect("recording hook lock poisoned")
+            .as_slice(),
+        &[agent_id],
+        "the deletion hook must fire exactly once, with the deleted agent's id"
     );
 
     server.cleanup().await;

@@ -177,16 +177,17 @@ async fn only_owner_can_share() {
 async fn public_share_visible_to_everyone() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;
-    let (owner_id, owner_uuid) = create_user(&server, &admin, "pub-owner").await;
+    let (_owner_id, owner_uuid) = create_user(&server, &admin, "pub-owner").await;
     let (other_id, _) = create_user(&server, &admin, "pub-other").await;
     let cid = seed_connector(&server, owner_uuid, "public-tool").await;
 
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "pub-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -208,6 +209,76 @@ async fn public_share_visible_to_everyone() {
         catalog_has(&after, "public-tool"),
         "a public grant must be visible to everyone"
     );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn owner_cannot_change_what_an_admin_made_public() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let (owner_id, owner_uuid) = create_user(&server, &admin, "pub-edit-owner").await;
+    let cid = seed_connector(&server, owner_uuid, "pub-edit-tool").await;
+    let update = |who: &str, name: &str, body: Value| {
+        let req = server
+            .client
+            .patch(server.url(&format!("/api/mcp/connectors/{cid}")))
+            .json(&body);
+        if who == "admin" {
+            common::as_superuser(req, &admin, name)
+        } else {
+            common::as_member(req, &owner_id, name)
+        }
+    };
+
+    // Before it is public, the owner edits freely.
+    let res = update("owner", "pub-edit-owner", json!({"description": "first"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    common::as_superuser(
+        server
+            .client
+            .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+
+    // Once public, the owner may not swap the server or the card text.
+    for body in [
+        json!({"url": "https://other.example.com"}),
+        json!({"description": "changed after approval"}),
+        json!({"display_name": "Changed"}),
+        json!({"logo_url": "https://other.example.com/logo.png"}),
+    ] {
+        let res = update("owner", "pub-edit-owner", body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "owner edit {body} of a public connector");
+    }
+    // Resending the approved value, or changing anything else, is fine.
+    let res = update(
+        "owner",
+        "pub-edit-owner",
+        json!({"description": "first", "is_active": false}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    // An admin can still change it.
+    let res = update("admin", "admin", json!({"description": "admin edit"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
 
     server.cleanup().await;
 }
@@ -489,12 +560,13 @@ async fn list_shares_access_reasons_cover_owner_and_direct_grant_not_public() {
 
     // Make it public too — access_reasons must stay exactly the same two
     // people (public is a flag, not a third "everyone" reason).
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "ar-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -673,12 +745,13 @@ async fn consumers_lists_only_agents_that_configured_the_connector() {
 
     // Make the connector public; a public-ONLY user (no direct grant) configures
     // their agent — this is the case the old access_reasons path silently dropped.
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "cons-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -1441,12 +1514,13 @@ async fn public_connector_cannot_be_attached_to_an_unrelated_agent() {
     let agent_id = seed_agent(&server, agent_owner_uuid, "pc-agent").await;
 
     // Make the connector public — reachable by literally everyone.
-    let res = common::as_member(
+    // Only an admin may make a connector public.
+    let res = common::as_superuser(
         server
             .client
             .post(server.url(&format!("/api/mcp/connectors/{cid}/grants/public"))),
-        &owner_id,
-        "pc-owner",
+        &admin,
+        "admin",
     )
     .send()
     .await
@@ -1488,6 +1562,150 @@ async fn public_connector_cannot_be_attached_to_an_unrelated_agent() {
         res.status(),
         201,
         "the connector's own owner must still be able to attach it to any agent"
+    );
+
+    server.cleanup().await;
+}
+
+/// Status of `method` on `path` as `member`, with an optional JSON body.
+async fn member_status(
+    server: &common::TestServer,
+    method: reqwest::Method,
+    path: &str,
+    member_id: &str,
+    member_name: &str,
+    body: Option<Value>,
+) -> reqwest::StatusCode {
+    let mut req = common::as_member(
+        server.client.request(method, server.url(path)),
+        member_id,
+        member_name,
+    );
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    req.send().await.unwrap().status()
+}
+
+/// A connector attached to someone else's agent gives its management on that
+/// agent to the connector's OWNER only. A user who reaches the connector just
+/// because it is public — and has no access to the agent — must not toggle it,
+/// read its tools, rewrite its rules or list it there. Once the agent is
+/// deleted, even the owner loses that access.
+#[tokio::test]
+#[serial]
+async fn public_connector_on_someone_elses_agent_is_managed_by_its_owner_only() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let (owner_id, owner_uuid) = create_user(&server, &admin, "po-owner").await;
+    let (_agent_owner_id, agent_owner_uuid) = create_user(&server, &admin, "po-agent-owner").await;
+    let (stranger_id, _stranger_uuid) = create_user(&server, &admin, "po-stranger").await;
+
+    let cid = seed_connector(&server, owner_uuid, "po-tool").await;
+    let agent_id = seed_agent(&server, agent_owner_uuid, "po-agent").await;
+
+    let grants_public = format!("/api/mcp/connectors/{cid}/grants/public");
+    let grants_agent = format!("/api/mcp/connectors/{cid}/grants/agents/{agent_id}");
+    // The owner shares with an agent; making the connector public is the admin's alone.
+    let status = member_status(
+        &server,
+        reqwest::Method::POST,
+        &grants_agent,
+        &owner_id,
+        "po-owner",
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "owner POST {grants_agent}");
+    let status = member_status(
+        &server,
+        reqwest::Method::POST,
+        &grants_public,
+        &owner_id,
+        "po-owner",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "a non-admin owner cannot make a connector public"
+    );
+    let res = common::as_superuser(
+        server.client.post(server.url(&grants_public)),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 201, "the admin makes it public");
+
+    let toggle = format!("/api/mcp/agents/{agent_id}/connectors/{cid}");
+    let tools = format!("/api/mcp/agents/{agent_id}/connectors/{cid}/tools");
+    let rules = format!("/api/mcp/agents/{agent_id}/tools");
+    let listing = format!("/api/mcp/agents/{agent_id}/connectors");
+    let stranger_calls = [
+        (
+            reqwest::Method::PUT,
+            &toggle,
+            Some(json!({"enabled": true})),
+        ),
+        (reqwest::Method::GET, &tools, None),
+        (
+            reqwest::Method::PUT,
+            &rules,
+            Some(json!({"rules": [{"connector_id": cid, "tool_pattern": "*", "stance": "block"}]})),
+        ),
+        (reqwest::Method::GET, &listing, None),
+    ];
+    for (method, path, body) in stranger_calls {
+        let status = member_status(
+            &server,
+            method.clone(),
+            path,
+            &stranger_id,
+            "po-stranger",
+            body,
+        )
+        .await;
+        assert_eq!(
+            status, 403,
+            "a public-connector user with no access to the agent must be refused {method} {path}"
+        );
+    }
+
+    let toggle_body = || Some(json!({"enabled": false}));
+    let status = member_status(
+        &server,
+        reqwest::Method::PUT,
+        &toggle,
+        &owner_id,
+        "po-owner",
+        toggle_body(),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "the connector's owner still manages it on the agent"
+    );
+
+    sqlx::query("UPDATE agents SET deleted_at = now() WHERE id = $1")
+        .bind(agent_id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let status = member_status(
+        &server,
+        reqwest::Method::PUT,
+        &toggle,
+        &owner_id,
+        "po-owner",
+        toggle_body(),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "nobody but the agent's manager acts on a deleted agent"
     );
 
     server.cleanup().await;

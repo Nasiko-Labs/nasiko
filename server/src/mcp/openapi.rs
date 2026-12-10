@@ -3,7 +3,7 @@
 //! Kept as its own `OpenApi` derive (rather than adding these paths to the
 //! main `crate::openapi::ApiDoc`) so the MCP surface stays self-contained;
 //! `crate::openapi` merges [`McpApiDoc`] into the served spec the same way
-//! `ee/server/src/openapi.rs` merges via `spec.merge(...)`.
+//! The EE server merges via `spec.merge(...)`.
 
 use utoipa::OpenApi;
 
@@ -17,6 +17,7 @@ use super::handlers;
         handlers::upload::upload_github,
         handlers::upload::build_status,
         handlers::upload::build_logs,
+        handlers::upload::stop,
         handlers::upload::list_my_uploads,
         handlers::catalog::get_catalog,
         handlers::catalog::list_toolkits,
@@ -31,6 +32,8 @@ use super::handlers;
         handlers::connectors::list,
         handlers::connectors::get,
         handlers::connectors::update,
+        handlers::connectors::set_hints_trust,
+        handlers::connectors::set_tool_class,
         handlers::connectors::delete,
         handlers::connectors::probe,
         handlers::connectors::pin,
@@ -55,6 +58,7 @@ use super::handlers;
         handlers::oauth::status,
         handlers::oauth::revoke,
         handlers::permissions::list_connectors,
+        handlers::permissions::list_caller_connections,
         handlers::permissions::set_connector_access,
         handlers::permissions::list_connector_tools,
         handlers::permissions::list_tool_rules,

@@ -30,14 +30,14 @@ async fn insert_user(db: &sqlx::PgPool, username: &str) -> Uuid {
 }
 
 async fn insert_agent(db: &sqlx::PgPool, name: &str, owner_id: Uuid) {
-    sqlx::query(
-        "INSERT INTO agents (name, owner_id, version, image) VALUES ($1, $2, '1.0.0', 'img:1')",
-    )
-    .bind(name)
-    .bind(owner_id)
-    .execute(db)
-    .await
-    .expect("insert test agent");
+    let image = format!("nasiko/{}:1.0.0", name);
+    sqlx::query("INSERT INTO agents (name, owner_id, version, image) VALUES ($1, $2, '1.0.0', $3)")
+        .bind(name)
+        .bind(owner_id)
+        .bind(image)
+        .execute(db)
+        .await
+        .expect("insert test agent");
 }
 
 #[tokio::test]
@@ -185,6 +185,74 @@ async fn complete_upload_rejects_final_chunk_that_pushes_past_total_cap() {
     assert_eq!(
         remaining, 0,
         "overflowed upload session must be deleted, not left dangling"
+    );
+
+    server.cleanup().await;
+}
+
+/// A whole layer in the final PUT (what BuildKit sends) is streamed into staged
+/// chunks, so it is not held to one chunk's size: 65 MiB here, one staged piece
+/// of 64 MiB plus the rest as the final chunk.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_whole_blob_in_the_final_put_is_staged_as_it_streams() {
+    use sha2::{Digest, Sha256};
+
+    let server = common::TestServer::start().await;
+    let owner_id = insert_user(&server.db, "oci-stream-owner").await;
+    let agent_name = format!("oci-stream-agent-{}", Uuid::new_v4());
+    insert_agent(&server.db, &agent_name, owner_id).await;
+
+    let init = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/v2/nasiko/{agent_name}/blobs/uploads/"))),
+        &owner_id.to_string(),
+        "oci-stream-owner",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(init.status(), 202);
+    let upload_uuid = init
+        .headers()
+        .get("Docker-Upload-UUID")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let blob: Vec<u8> = (0..65 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&blob)));
+    let complete = common::as_member(
+        server.client.put(server.url(&format!(
+            "/v2/nasiko/{agent_name}/blobs/uploads/{upload_uuid}?digest={digest}"
+        ))),
+        &owner_id.to_string(),
+        "oci-stream-owner",
+    )
+    .body(blob.clone())
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(complete.status(), 201, "{}", complete.text().await.unwrap());
+
+    let fetched = common::as_member(
+        server
+            .client
+            .get(server.url(&format!("/v2/nasiko/{agent_name}/blobs/{digest}"))),
+        &owner_id.to_string(),
+        "oci-stream-owner",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(fetched.status(), 200);
+    let body = fetched.bytes().await.unwrap();
+    assert_eq!(body.len(), blob.len());
+    assert_eq!(
+        format!("sha256:{}", hex::encode(Sha256::digest(&body))),
+        digest
     );
 
     server.cleanup().await;

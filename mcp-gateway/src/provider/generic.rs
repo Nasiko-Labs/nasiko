@@ -11,22 +11,25 @@
 //! either `application/json` or a `text/event-stream` (SSE) body carrying one
 //! `data:` frame — this client handles both, exactly like the PoC.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::error::{McpError, Result};
-use crate::types::MCPServerConfig;
+use crate::list_changed::ListChangedWatcher;
+use crate::types::{MCPServerConfig, ServerType};
 
 /// Protocol version advertised in the MCP `initialize` handshake when this
 /// gateway calls OUT to a backend MCP server. Servers that only speak an
 /// older revision negotiate down in their response.
 ///
-/// Distinct from `types::PROTOCOL_VERSION`, which is what this gateway
-/// advertises INWARD to agents calling it — a separate concern, correctly
-/// pinned independently. Every other outbound call to a backend (probing,
+/// Distinct from `types::SUPPORTED_PROTOCOL_VERSIONS`/`LATEST_PROTOCOL_VERSION`,
+/// which govern what this gateway advertises INWARD to agents calling it —
+/// negotiated per client in `protocol::handle_initialize`, not a single pinned
+/// constant — a separate concern. Every other outbound call to a backend (probing,
 /// OAuth discovery) must reuse *this* constant rather than hardcoding its own
 /// copy of the version string: `connectors::probe_initialize` and
 /// `oauth`'s discovery probe both used to hardcode the older "2024-11-05"
@@ -76,11 +79,21 @@ enum Attempt {
     NeedsSession,
 }
 
+/// What opening a backend's server-to-client event stream found.
+pub enum ListenOpen {
+    /// The backend has no such stream (MCP makes it optional).
+    Unsupported,
+    /// An open `text/event-stream` response.
+    Stream(reqwest::Response),
+}
+
 #[derive(Clone)]
 pub struct GenericMcpProvider {
     /// SSRF/DNS-rebinding-guarded client — used for every backend whose URL a
     /// user typed in (`server.trusted == false`, the default).
     guarded: reqwest::Client,
+    /// Client for Composio backends; defaults to `guarded`.
+    composio: reqwest::Client,
     /// The platform's own shared client — used only for `server.trusted ==
     /// true` (an uploaded-build connector's URL, resolved by
     /// `ContainerRuntime::endpoint()`, never user-typed). See `net.rs`'s
@@ -91,6 +104,13 @@ pub struct GenericMcpProvider {
     /// horizontally-scaled nodes would be wrong — each node negotiates its own,
     /// re-negotiating on demand if a cached one goes stale.
     sessions: Arc<Mutex<HashMap<String, String>>>,
+    /// Connectors whose server announced `notifications/tools/list_changed` in a response, until
+    /// the caller takes the notice ([`take_tools_changed`](Self::take_tools_changed)).
+    tools_changed: Arc<Mutex<HashSet<Uuid>>>,
+    /// Told when a backend's event stream says its tools changed, between calls. Shared by every
+    /// clone of the provider and set once, at startup (`install_watcher`); unset, no stream is
+    /// opened and only a notice that rides a call's own response is acted on.
+    watcher: Arc<OnceLock<ListChangedWatcher>>,
 }
 
 impl GenericMcpProvider {
@@ -98,16 +118,48 @@ impl GenericMcpProvider {
     /// `server.trusted == true` (see the struct's field docs).
     pub fn new(guarded: reqwest::Client, plain: reqwest::Client) -> Self {
         Self {
+            composio: guarded.clone(),
             guarded,
             plain,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            tools_changed: Arc::new(Mutex::new(HashSet::new())),
+            watcher: Arc::new(OnceLock::new()),
         }
     }
 
-    /// The client to use for one backend, per its `trusted` flag.
+    /// Give the provider the watcher to tell about `tools/list_changed`. `false` when one is
+    /// already installed (the first stays).
+    pub fn install_watcher(&self, watcher: ListChangedWatcher) -> bool {
+        self.watcher.set(watcher).is_ok()
+    }
+
+    /// The installed watcher, when the feature is on.
+    pub fn watcher(&self) -> Option<&ListChangedWatcher> {
+        self.watcher.get().filter(|w| w.enabled())
+    }
+
+    /// Whether `connector_id`'s server announced since the last call that its tools changed
+    /// (`notifications/tools/list_changed`, TECH-2026-019 §6); the notice is taken, so it is
+    /// acted on once.
+    pub fn take_tools_changed(&self, connector_id: Uuid) -> bool {
+        self.tools_changed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&connector_id)
+    }
+
+    /// Use `client` for Composio backends instead of `guarded`.
+    pub fn with_composio_client(mut self, client: reqwest::Client) -> Self {
+        self.composio = client;
+        self
+    }
+
+    /// The client to use for one backend, per its `trusted` flag and kind.
     fn client_for(&self, server: &MCPServerConfig) -> &reqwest::Client {
         if server.trusted {
             &self.plain
+        } else if server.kind == ServerType::Composio {
+            &self.composio
         } else {
             &self.guarded
         }
@@ -132,7 +184,12 @@ impl GenericMcpProvider {
         timeout: Duration,
         traceparent: Option<&str>,
     ) -> Result<Value> {
-        let cached = self.sessions.lock().unwrap().get(&server.url).cloned();
+        let cached = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&server.url)
+            .cloned();
         // Fast path: stateless backends (and already-negotiated sessions) return
         // here on the first attempt, exactly like the original bare request.
         if let Attempt::Done(v) = self
@@ -148,7 +205,7 @@ impl GenericMcpProvider {
         if let Some(sid) = &session_id {
             self.sessions
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .insert(server.url.clone(), sid.clone());
         }
         match self
@@ -190,7 +247,11 @@ impl GenericMcpProvider {
         if let Some(sid) = session_id {
             req = req.header("Mcp-Session-Id", sid);
         }
-        for (k, v) in &server.headers {
+        for (k, v) in server
+            .headers
+            .iter()
+            .filter(|(k, _)| crate::net::connector_header_allowed(k))
+        {
             req = req.header(k.as_str(), v.as_str());
         }
 
@@ -220,6 +281,12 @@ impl GenericMcpProvider {
             )));
         }
 
+        if announces_tools_changed(&content_type, &text) {
+            self.tools_changed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(server.connector_id);
+        }
         let parsed = parse_jsonrpc(&content_type, &text, &server.name)?;
         // Some backends don't follow the "400/404 + 'session'" convention
         // above — they answer with HTTP 200 and a JSON-RPC-level `error`
@@ -234,6 +301,60 @@ impl GenericMcpProvider {
             return Ok(Attempt::NeedsSession);
         }
         Ok(Attempt::Done(parsed))
+    }
+
+    /// Open the backend's server-to-client event stream (`GET` on its endpoint), the channel
+    /// MCP servers announce `tools/list_changed` on between calls. The caller reads it.
+    ///
+    /// Unlike a call, the response is returned unread and the request has no overall timeout
+    /// (it would end the stream); `timeout` bounds only the wait for the response head.
+    pub async fn open_list_changed_stream(
+        &self,
+        server: &MCPServerConfig,
+        timeout: Duration,
+    ) -> Result<ListenOpen> {
+        let cached = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&server.url)
+            .cloned();
+        let session = match cached {
+            Some(sid) => Some(sid),
+            None => {
+                let sid = self.initialize_session(server, timeout, None).await?;
+                if let Some(sid) = &sid {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(server.url.clone(), sid.clone());
+                }
+                sid
+            }
+        };
+        let mut req = self
+            .client_for(server)
+            .get(&server.url)
+            .header("Accept", "text/event-stream");
+        if let Some(sid) = &session {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        for (k, v) in server
+            .headers
+            .iter()
+            .filter(|(k, _)| crate::net::connector_header_allowed(k))
+        {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| {
+                McpError::Backend(format!(
+                    "backend '{}' did not open its event stream in time",
+                    server.name
+                ))
+            })??;
+        classify_stream_response(self, server, session.as_deref(), resp)
     }
 
     /// Perform the MCP `initialize` handshake, returning the negotiated
@@ -265,7 +386,11 @@ impl GenericMcpProvider {
         if let Some(tp) = traceparent {
             req = req.header("traceparent", tp);
         }
-        for (k, v) in &server.headers {
+        for (k, v) in server
+            .headers
+            .iter()
+            .filter(|(k, _)| crate::net::connector_header_allowed(k))
+        {
             req = req.header(k.as_str(), v.as_str());
         }
 
@@ -301,7 +426,11 @@ impl GenericMcpProvider {
             if let Some(tp) = traceparent {
                 n = n.header("traceparent", tp);
             }
-            for (k, v) in &server.headers {
+            for (k, v) in server
+                .headers
+                .iter()
+                .filter(|(k, _)| crate::net::connector_header_allowed(k))
+            {
                 n = n.header(k.as_str(), v.as_str());
             }
             let _ = n.send().await;
@@ -366,29 +495,143 @@ impl GenericMcpProvider {
 
 /// Parse an MCP response body into a JSON value. The streamable-HTTP transport
 /// may answer with either `application/json` or a `text/event-stream` (SSE) body
-/// carrying one `data:` JSON-RPC frame — handle both. `pub(crate)` so
+/// carrying the JSON-RPC response, possibly after notifications the server sends
+/// first (`notifications/tools/list_changed`, progress) — the response is the
+/// first frame that is not a notification. `pub(crate)` so
 /// `connectors::probe_initialize` can reuse it (best-effort `instructions`
 /// capture from a raw, possibly-SSE, probe response).
 pub(crate) fn parse_jsonrpc(content_type: &str, text: &str, server_name: &str) -> Result<Value> {
     if content_type.contains("text/event-stream") {
-        // Read SSE frames until the first non-empty `data:` payload.
-        for raw in text.lines() {
-            let line = raw.trim();
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-                if !data.is_empty() && data != "[DONE]" {
-                    return Ok(serde_json::from_str(data)?);
-                }
+        for frame in sse_frames(text) {
+            let frame: Value = serde_json::from_str(frame)?;
+            if !is_notification(&frame) {
+                return Ok(frame);
             }
         }
         return Err(McpError::Backend(format!(
-            "backend '{server_name}' returned an empty event-stream"
+            "backend '{server_name}' returned no response in its event-stream"
         )));
     }
     Ok(serde_json::from_str(text)?)
 }
 
+/// The non-empty `data:` payloads of an SSE body.
+fn sse_frames(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter_map(|raw| raw.trim().strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|data| !data.is_empty() && *data != "[DONE]")
+}
+
+/// A JSON-RPC notification: a method and no id.
+fn is_notification(frame: &Value) -> bool {
+    frame.get("method").is_some() && frame.get("id").is_none()
+}
+
+/// Whether `frame` is the `notifications/tools/list_changed` notification.
+pub(crate) fn is_tools_list_changed(frame: &Value) -> bool {
+    is_notification(frame) && frame["method"] == "notifications/tools/list_changed"
+}
+
+/// Whether an SSE body carries `notifications/tools/list_changed`.
+fn announces_tools_changed(content_type: &str, text: &str) -> bool {
+    content_type.contains("text/event-stream")
+        && sse_frames(text).any(|frame| {
+            serde_json::from_str::<Value>(frame).is_ok_and(|frame| is_tools_list_changed(&frame))
+        })
+}
+
+/// What an event-stream `GET` answered: a stream, "no stream here", or a failure worth retrying.
+fn classify_stream_response(
+    provider: &GenericMcpProvider,
+    server: &MCPServerConfig,
+    session: Option<&str>,
+    resp: reqwest::Response,
+) -> Result<ListenOpen> {
+    let status = resp.status();
+    if status.is_success() {
+        let is_stream = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+        return Ok(if is_stream {
+            ListenOpen::Stream(resp)
+        } else {
+            ListenOpen::Unsupported
+        });
+    }
+    match status.as_u16() {
+        // 404 on a request that carried a session is the session having ended, not a missing
+        // stream: forget it so the next attempt negotiates a new one.
+        404 if session.is_some() => {
+            provider
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&server.url);
+            Err(McpError::Backend(format!(
+                "backend '{}' ended its MCP session",
+                server.name
+            )))
+        }
+        404 | 405 | 501 => Ok(ListenOpen::Unsupported),
+        code => Err(McpError::Backend(format!(
+            "backend '{}' refused its event stream: HTTP {code}",
+            server.name
+        ))),
+    }
+}
+
 /// Truncate on a char boundary for safe error messages.
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SSE: &str = "text/event-stream";
+
+    #[test]
+    fn the_response_is_found_after_notifications_the_server_sends_first() {
+        let body = "event: message\n\
+            data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n\
+            data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+        let parsed = parse_jsonrpc(SSE, body, "db").unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["result"]["ok"], true);
+        assert!(announces_tools_changed(SSE, body));
+    }
+
+    #[test]
+    fn a_plain_response_announces_nothing() {
+        let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        assert!(!announces_tools_changed(SSE, body));
+        assert!(!announces_tools_changed(
+            "application/json",
+            "{\"method\":\"notifications/tools/list_changed\"}"
+        ));
+        let other = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
+            data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        assert!(!announces_tools_changed(SSE, other));
+    }
+
+    #[test]
+    fn an_event_stream_of_only_notifications_has_no_response() {
+        let body =
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
+        assert!(parse_jsonrpc(SSE, body, "db").is_err());
+    }
+
+    #[test]
+    fn a_notice_is_taken_once_per_connector() {
+        let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
+        let (changed, other) = (Uuid::new_v4(), Uuid::new_v4());
+        provider.tools_changed.lock().unwrap().insert(changed);
+        assert!(!provider.take_tools_changed(other));
+        assert!(provider.take_tools_changed(changed));
+        assert!(!provider.take_tools_changed(changed), "acted on once");
+    }
 }

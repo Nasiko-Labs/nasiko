@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::handler;
 use super::logs::{LogLine, LogQuery, parse_container_logs, parse_loki_logs, query_proxy_logs};
+use crate::auth::Claims;
 use crate::state::AppState;
 
 // ---------------------------------------------------------------------------
@@ -50,6 +51,81 @@ pub(super) async fn resolve_agent(db: &PgPool, agent_ref: &str) -> Option<(Uuid,
     }
 }
 
+/// Resolve an agent without revealing inaccessible same-name or UUID rows.
+pub(super) async fn resolve_accessible_agent(
+    state: &AppState,
+    claims: &Claims,
+    agent_ref: &str,
+) -> Option<(Uuid, String)> {
+    let candidates: Vec<(Uuid, String)> = if let Ok(id) = agent_ref.parse::<Uuid>() {
+        sqlx::query_as("SELECT id, name FROM agents WHERE id = $1 AND deleted_at IS NULL")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await
+            .ok()?
+    } else {
+        sqlx::query_as(
+            "SELECT id, name FROM agents WHERE name = $1 AND deleted_at IS NULL ORDER BY id",
+        )
+        .bind(agent_ref)
+        .fetch_all(&state.db)
+        .await
+        .ok()?
+    };
+
+    for (id, name) in candidates {
+        if crate::acl::can_access_agent(state, claims, id).await {
+            return Some((id, name));
+        }
+    }
+    None
+}
+
+pub(super) async fn agent_name_fully_accessible(
+    state: &AppState,
+    claims: &Claims,
+    agent_name: &str,
+) -> bool {
+    if claims.is_superuser {
+        return true;
+    }
+    let Ok(ids) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM agents WHERE name = $1 AND deleted_at IS NULL",
+    )
+    .bind(agent_name)
+    .fetch_all(&state.db)
+    .await
+    else {
+        return false;
+    };
+    for id in ids {
+        if !crate::acl::can_access_agent(state, claims, id).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether no one else has, or had, an agent by any name the caller's live agents bear. Spend rows
+/// are matched by agent name, and names are unique per owner only, so a "my agents" read that
+/// counts every caller's calls is safe only while this holds.
+///
+/// Deleted agents count: spend rows are keyed by agent name and outlive the agent.
+pub(super) async fn agent_names_owned_by_caller(state: &AppState, claims: &Claims) -> bool {
+    let Ok(caller_id) = claims.user_uuid() else {
+        return false;
+    };
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM agents mine JOIN agents other ON other.name = mine.name \
+         WHERE mine.owner_id = $1 AND mine.deleted_at IS NULL \
+           AND other.owner_id IS DISTINCT FROM $1)",
+    )
+    .bind(caller_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Public orchestrator factories
 // ---------------------------------------------------------------------------
@@ -64,16 +140,78 @@ pub fn router() -> Router<AppState> {
 /// Protected observability router — mounted under /api/observability (auth required).
 ///
 /// Path params with `{agent_ref}` accept either a UUID or agent name.
+///
+/// Deliberately unthrottled, like the rest of this router. `/finops/*` carried
+/// a 20/min per-user window for a while because each request fans out several
+/// Tempo searches, but the TokenOps dashboard spends those on a single page
+/// load (dashboard for the current *and* previous window, timeseries, calendar,
+/// attributions) and again on every view toggle and calendar-day click, so
+/// normal use hit `429` within a minute. These are authenticated read-only
+/// reporting endpoints; the cost belongs in Tempo query bounds, not in a
+/// request counter that breaks the UI long before it protects anything.
 pub fn protected_router(state: AppState) -> Router<AppState> {
-    Router::new()
+    // The dashboard reads, capped per server (`dashboard_limit`).
+    let dashboard_routes = Router::new()
+        .route("/finops/dashboard", get(handler::get_finops_dashboard))
+        .route("/finops/savings", get(handler::get_finops_savings))
+        .route("/finops/model-routing", get(handler::get_model_routing))
+        .route("/finops/context-savings", get(handler::get_context_savings))
+        .route(
+            "/finops/context-savings/agents",
+            get(handler::get_context_savings_agents),
+        )
+        .route(
+            "/finops/context-savings/top-requests",
+            get(handler::get_context_savings_top_requests),
+        )
+        .route("/finops/agent-hours", get(handler::get_agent_hours))
+        .route(
+            "/finops/spend-timeseries",
+            get(handler::get_finops_spend_timeseries),
+        )
+        .route(
+            "/finops/spend-calendar",
+            get(handler::get_finops_spend_calendar),
+        )
+        .route(
+            "/finops/spend-calendar/day",
+            get(handler::get_finops_spend_calendar_day),
+        )
+        .route(
+            "/finops/attributions",
+            get(handler::get_finops_attributions),
+        )
         .route("/session/list", get(handler::get_all_sessions))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::dashboard_limit::limit,
+        ))
+        // After the cap: it waits on a model call, and would hold a dashboard slot that long.
+        .route("/finops/insights", post(handler::get_finops_insights));
+
+    Router::new()
+        .route("/session/ensure", post(handler::ensure_session))
         .route("/session/{session_id}", get(handler::get_session_details))
+        .route(
+            "/session/{session_id}/tool-calls",
+            get(handler::get_session_tool_calls),
+        )
+        .route(
+            "/session/{session_id}/turns",
+            get(handler::get_session_turns),
+        )
         .route("/trace/{trace_id}", get(handler::get_trace_details))
         .route("/span/{trace_id}/{span_id}", get(handler::get_span_details))
         .route("/agent/{agent_id}/stats", get(handler::get_agent_stats))
-        .route("/finops/dashboard", get(handler::get_finops_dashboard))
-        .route("/finops/insights", post(handler::get_finops_insights))
-        .route("/finops/agent-hours", get(handler::get_agent_hours))
+        // Superuser-only: one locked tiering run now (local/live lakehouse testing).
+        .route("/lakehouse/tier", post(handler::trigger_tiering))
+        // Coding-harness usage (H-1). Any signed-in caller, narrowed inside the
+        // handler: OSS answers only the caller's own level.
+        .route(
+            "/coding-agents/usage",
+            get(super::coding_agents::get_coding_agent_usage),
+        )
+        .merge(dashboard_routes)
         // Owner-scoped: authenticated, then narrowed by the agent ACL inside the
         // handler. Deliberately NOT admin-gated — an agent's owner may see their
         // own agent's usage. Distinct path from `/agent/{id}/stats`, which is
@@ -143,10 +281,12 @@ fn default_limit() -> usize {
 )]
 pub(crate) async fn agent_logs(
     State(state): State<AppState>,
+    claims: Claims,
     Path(agent_ref): Path<String>,
     Query(params): Query<LogParams>,
 ) -> Response {
-    let Some((agent_id, agent_name)) = resolve_agent(&state.db, &agent_ref).await else {
+    let Some((agent_id, agent_name)) = resolve_accessible_agent(&state, &claims, &agent_ref).await
+    else {
         return (
             StatusCode::NOT_FOUND,
             format!("Agent '{}' not found", agent_ref),
@@ -187,10 +327,11 @@ pub(crate) async fn agent_logs(
     }
 
     // ── Source 3: Loki (optional — fails soft when the stack is absent) ─────
-    if let Ok(entries) = state
-        .observability
-        .query_logs(&agent_name, q.since, q.until, q.limit)
-        .await
+    if agent_name_fully_accessible(&state, &claims, &agent_name).await
+        && let Ok(entries) = state
+            .observability
+            .query_logs(&agent_name, q.since, q.until, q.limit)
+            .await
     {
         all_logs.extend(parse_loki_logs(entries));
     }
@@ -233,9 +374,11 @@ pub(crate) async fn agent_logs(
 )]
 pub(crate) async fn agent_logs_stream(
     State(state): State<AppState>,
+    claims: Claims,
     Path(agent_ref): Path<String>,
 ) -> Response {
-    let Some((agent_id, _agent_name)) = resolve_agent(&state.db, &agent_ref).await else {
+    let Some((agent_id, _agent_name)) = resolve_accessible_agent(&state, &claims, &agent_ref).await
+    else {
         return (
             StatusCode::NOT_FOUND,
             format!("Agent '{}' not found", agent_ref),
@@ -338,16 +481,19 @@ struct Metrics {
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let agents_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-
-    let agents_running: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE status = 'running'")
+    // A deleted agent's row stays for history; it is not an agent any more.
+    let agents_total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE deleted_at IS NULL")
             .fetch_one(&state.db)
             .await
             .unwrap_or(0);
+
+    let agents_running: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agents WHERE status = 'running' AND deleted_at IS NULL",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
 
     let containers_total = state
         .runtime
@@ -378,10 +524,13 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         .await
         .unwrap_or(0);
 
-    let token_usage_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM token_usage")
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
+    let token_usage_total: i64 = sqlx::query_scalar(
+        // Hot trace_usage rows plus tiered trace_usage_daily rows.
+        "SELECT COALESCE(SUM(traces), 0)::bigint FROM trace_spend",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
 
     Json(Metrics {
         agents_total,
@@ -406,7 +555,7 @@ struct ReadinessCheck {
 async fn readiness(State(state): State<AppState>) -> impl IntoResponse {
     let pg_ok = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
 
-    let redis_ok = match state.redis.get_multiplexed_async_connection().await {
+    let redis_ok = match state.redis.connection().await {
         Ok(mut conn) => redis::cmd("PING")
             .query_async::<String>(&mut conn)
             .await

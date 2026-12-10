@@ -239,6 +239,72 @@ async fn test_update_maf_name_via_put() {
     server.cleanup().await;
 }
 
+/// Regression: `update_maf` must persist each
+/// step's array POSITION as `step_index`, never the caller-supplied value verbatim — otherwise a
+/// client that sends reordered/non-sequential `step_index`s desyncs the stored steps from their
+/// `Vec` position, and the MAF executor's HITL resume path (`run_maf_from`) indexes that `Vec` by
+/// `step_index` unchecked, which can panic and take down the whole MAF worker.
+#[tokio::test]
+#[serial]
+async fn test_update_maf_normalizes_step_index_to_array_position() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_agent(&server, user_id).await;
+
+    let res: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflows"))
+            .json(&create_maf_body("Reindex Test", agent_id)),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let maf_id = res["data"]["id"].as_str().unwrap();
+
+    // Deliberately bogus, non-sequential `step_index` values on the wire — a client sending
+    // reordered or duplicated indices must never be trusted verbatim.
+    let update_res = auth(
+        server
+            .client
+            .put(server.url(&format!("/api/maf/workflow/{maf_id}")))
+            .json(&json!({
+                "steps": [
+                    { "step_index": 7, "agent_id": agent_id, "task_description": "first step" },
+                    { "step_index": 7, "agent_id": agent_id, "task_description": "second step" },
+                    { "step_index": 2, "agent_id": agent_id, "task_description": "third step" },
+                ]
+            })),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(update_res.status(), 200);
+    let updated: Value = update_res.json().await.unwrap();
+
+    let steps = updated["data"]["maf_json"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    for (i, step) in steps.iter().enumerate() {
+        assert_eq!(
+            step["step_index"].as_i64().unwrap(),
+            i as i64,
+            "stored step_index must be the array position, never the caller-supplied value"
+        );
+    }
+    // Order (and therefore content) must follow submission order, not the bogus indices.
+    assert_eq!(steps[0]["task_description"], "first step");
+    assert_eq!(steps[1]["task_description"], "second step");
+    assert_eq!(steps[2]["task_description"], "third step");
+
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn test_delete_maf_soft_delete() {
@@ -955,6 +1021,896 @@ async fn test_maf_not_visible_to_other_user_in_list() {
         .unwrap();
     let items = res["data"]["data"].as_array().unwrap();
     assert_eq!(items.len(), 0, "user B should not see user A's MAFs");
+
+    server.cleanup().await;
+}
+
+// ─── Draft promotion ───────────────────────────────────────────────────────
+//
+// `from-instruction` is what normally writes a draft, but it calls the external
+// decomposer service — so these seed the row it would have written and test the
+// part that matters here: promotion is a status change and nothing else.
+
+/// Insert a draft carrying fully resolved steps, as `from-instruction` leaves it.
+async fn seed_draft_with_steps(
+    server: &common::TestServer,
+    user_id: Uuid,
+    agent_id: Uuid,
+) -> (Uuid, Value) {
+    let maf_json = json!({
+        "description": null,
+        "output_generation": null,
+        "steps": [{
+            "step_id": Uuid::new_v4(),
+            "step_index": 0,
+            "agent_id": agent_id,
+            "agent_name": "MAF Test Agent",
+            "agent_endpoint": "http://fake-agent.local/a2a",
+            "task_description": "Summarise the provided text"
+        }]
+    });
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO mafs (user_id, name, description, maf_json, status, drafted_at)
+         VALUES ($1, $2, $3, $4::jsonb, 'draft', now()) RETURNING id",
+    )
+    .bind(user_id)
+    .bind("Seeded draft")
+    .bind("summarise the provided text")
+    .bind(maf_json.to_string())
+    .fetch_one(&server.db)
+    .await
+    .expect("seed_draft_with_steps");
+    (id, maf_json)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_promote_flips_status_without_touching_steps() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_agent(&server, user_id).await;
+    let (draft_id, seeded_json) = seed_draft_with_steps(&server, user_id, agent_id).await;
+
+    let res = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/promote"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["data"]["status"], "active");
+
+    // The whole point: the plan that was reviewed is the plan that survives.
+    // A re-decompose would renumber `step_id` even if it produced the same text.
+    assert_eq!(
+        body["data"]["maf_json"], seeded_json,
+        "promotion must leave maf_json byte-for-byte identical"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_promote_empty_draft_is_400() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+
+    // What `POST /maf/workflow/draft` writes: the sentence, no steps.
+    let res: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflow/draft"))
+            .json(&json!({"instruction": "something I typed but never decomposed"})),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let draft_id = res["data"]["id"].as_str().unwrap();
+
+    // Promoting it would otherwise yield an active workflow that runs zero
+    // steps and reports success.
+    let promote = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/promote"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(promote.status(), 400);
+
+    let status: String = sqlx::query_scalar("SELECT status FROM mafs WHERE id = $1")
+        .bind(Uuid::parse_str(draft_id).unwrap())
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        status, "draft",
+        "a refused promotion must not change status"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_promote_is_not_repeatable_and_is_owner_only() {
+    let server = common::TestServer::start().await;
+    let owner = Uuid::new_v4();
+    let stranger = Uuid::new_v4();
+    seed_user(&server, owner).await;
+    seed_user(&server, stranger).await;
+    let agent_id = seed_agent(&server, owner).await;
+    let (draft_id, _) = seed_draft_with_steps(&server, owner, agent_id).await;
+
+    // Someone else's draft is not promotable.
+    let res = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/promote"))),
+        stranger,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 403);
+
+    // The owner promotes once...
+    let first = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/promote"))),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(first.status(), 200);
+
+    // ...and a second attempt is refused rather than re-running anything.
+    let second = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/promote"))),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(second.status(), 400);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_draft_runs_before_and_after_promotion() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_agent(&server, user_id).await;
+    let (draft_id, _) = seed_draft_with_steps(&server, user_id, agent_id).await;
+
+    // A draft with steps runs without being deployed first — trying a workflow
+    // out must not require committing to it.
+    let early = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/run"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(early.status(), 202, "a draft with steps is runnable");
+
+    // Before promotion it is in the drafts list only.
+    let in_list = |body: &Value| {
+        body["data"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == draft_id.to_string())
+    };
+    let workflows: Value = auth(server.client.get(server.url("/api/maf/workflows")), user_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let drafts: Value = auth(
+        server.client.get(server.url("/api/maf/workflow/drafts")),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(!in_list(&workflows), "a draft is not a live workflow");
+    assert!(in_list(&drafts));
+
+    auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/promote"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+
+    // After promotion it is runnable, and `drafted_at` keeps it in the drafts
+    // list so an idea can still be followed from sentence to runs.
+    let run = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/run"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(run.status(), 202);
+
+    let workflows: Value = auth(server.client.get(server.url("/api/maf/workflows")), user_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let drafts: Value = auth(
+        server.client.get(server.url("/api/maf/workflow/drafts")),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(in_list(&workflows));
+    assert!(in_list(&drafts));
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_draft_is_editable() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_agent(&server, user_id).await;
+    let (draft_id, _) = seed_draft_with_steps(&server, user_id, agent_id).await;
+
+    // Fixing a step the decomposer got wrong must not require deploying the
+    // workflow first. This used to 404 on a row GET returns 200 for.
+    let res = auth(
+        server
+            .client
+            .put(server.url(&format!("/api/maf/workflow/{draft_id}")))
+            .json(&json!({
+                "name": "Edited while still a draft",
+                "steps": [{
+                    "step_index": 0,
+                    "agent_id": agent_id,
+                    "task_description": "A corrected task description"
+                }]
+            })),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["data"]["name"], "Edited while still a draft");
+    assert_eq!(
+        body["data"]["maf_json"]["steps"][0]["task_description"],
+        "A corrected task description"
+    );
+    // Editing is not deploying: the row is still a draft afterwards.
+    assert_eq!(body["data"]["status"], "draft");
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_run_stepless_workflow_is_400() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+
+    // The row `POST /maf/workflow/draft` writes: a sentence, no steps. Running
+    // it would otherwise enqueue an execution that iterates nothing and
+    // reports success.
+    let saved: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflow/draft"))
+            .json(&json!({"instruction": "typed but never decomposed"})),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let draft_id = saved["data"]["id"].as_str().unwrap();
+
+    let run = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{draft_id}/run"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(run.status(), 400);
+
+    // Nothing was enqueued.
+    let execs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM maf_executions WHERE maf_id = $1")
+        .bind(Uuid::parse_str(draft_id).unwrap())
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(execs, 0);
+
+    server.cleanup().await;
+}
+
+/// The open-source edition stores only the step fields it defines. A client that
+/// sends more — the branching fields an enterprise server understands, or a stale
+/// `step_index` — gets exactly the workflow it always got: the extras are dropped
+/// on create and on update, and the workflow still runs.
+#[tokio::test]
+#[serial]
+async fn test_extra_step_fields_are_dropped_and_the_workflow_still_runs() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_agent(&server, user_id).await;
+
+    let extra_fields = json!({
+        "name": "Extras",
+        "steps": [
+            { "agent_id": agent_id, "task_description": "first",
+              "node_id": "a", "from": ["__start__"],
+              "to": [{ "node_id": "b", "when": "always" }, { "node_id": "__end__", "when": "never" }] },
+            { "agent_id": agent_id, "task_description": "second", "node_id": "b", "step_index": 9 }
+        ]
+    });
+    let created = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflows"))
+            .json(&extra_fields),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(created.status(), 201);
+    let created: Value = created.json().await.unwrap();
+    let maf_id = created["data"]["id"].as_str().unwrap().to_string();
+
+    let stored_keys = |body: &Value| -> Vec<Vec<String>> {
+        body["data"]["maf_json"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let mut keys: Vec<String> = s.as_object().unwrap().keys().cloned().collect();
+                keys.sort();
+                keys
+            })
+            .collect()
+    };
+    let expected: Vec<String> = [
+        "agent_endpoint",
+        "agent_id",
+        "agent_name",
+        "step_id",
+        "step_index",
+        "task_description",
+    ]
+    .iter()
+    .map(|k| k.to_string())
+    .collect();
+    assert!(
+        stored_keys(&created).iter().all(|keys| keys == &expected),
+        "only the fields this edition defines are stored: {:?}",
+        stored_keys(&created)
+    );
+    assert_eq!(created["data"]["maf_json"]["steps"][1]["step_index"], 1);
+
+    let updated = auth(
+        server
+            .client
+            .put(server.url(&format!("/api/maf/workflow/{maf_id}")))
+            .json(&json!({ "steps": extra_fields["steps"] })),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(updated.status(), 200);
+    let updated: Value = updated.json().await.unwrap();
+    assert!(stored_keys(&updated).iter().all(|keys| keys == &expected));
+
+    let run = auth(
+        server
+            .client
+            .post(server.url(&format!("/api/maf/workflow/{maf_id}/run"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(run.status(), 202, "no policy gates a run in this edition");
+
+    server.cleanup().await;
+}
+
+/// A step with no trace id never called its agent (a step that didn't run, or
+/// failed before the call), so the usage report doesn't wait on it: only steps
+/// that did call an agent and have no usage yet count as unresolved.
+#[tokio::test]
+#[serial]
+async fn test_usage_counts_only_steps_that_called_an_agent_as_unresolved() {
+    let server = common::TestServer::start_with(|config| {
+        config.observability_enabled = true;
+        config.trace_usage_sync_secs = 3600;
+    })
+    .await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_agent(&server, user_id).await;
+    let created: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflows"))
+            .json(&create_maf_body("Usage", agent_id)),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let maf_id: Uuid = created["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    let step = |index: i32| nasiko_orchestrator::maf::types::MafStep {
+        step_id: Uuid::new_v4(),
+        step_index: index,
+        agent_id,
+        agent_name: "MAF Test Agent".to_string(),
+        agent_endpoint: String::new(),
+        task_description: format!("task {index}"),
+        ext: serde_json::Map::new(),
+    };
+    let mut ran = nasiko_orchestrator::maf::executor::pending_result(&step(0));
+    ran.status = "success".to_string();
+    ran.trace_id = Some("0af7651916cd43dd8448eb211c80319c".to_string());
+    let mut never_called = nasiko_orchestrator::maf::executor::pending_result(&step(1));
+    never_called.status = "skipped".to_string();
+    let execution_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO maf_executions (maf_id, user_id, status, max_attempts, maf_json, step_results, completed_at) \
+         VALUES ($1, $2, 'success', 3, '{}'::jsonb, $3::jsonb, now()) RETURNING id",
+    )
+    .bind(maf_id)
+    .bind(user_id)
+    .bind(serde_json::to_string(&vec![ran, never_called]).unwrap())
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+
+    let usage: Value = auth(
+        server
+            .client
+            .get(server.url(&format!("/api/maf/execution/{execution_id}/usage"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+
+    assert_eq!(usage["data"]["unresolved_steps"], 1, "{usage}");
+    assert_eq!(
+        usage["data"]["complete"], false,
+        "the step that called its agent is still awaited"
+    );
+
+    server.cleanup().await;
+}
+
+/// Q1-4: a run costs MAF's own calls plus its agent steps. The execution usage endpoint and the
+/// TokenOps workflow view must both say so, and the workflow view takes its tokens from the
+/// steps' traces rather than from the step records (which never carry any).
+#[tokio::test]
+#[serial]
+async fn test_run_cost_is_maf_cost_plus_step_cost_in_both_views() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_agent(&server, user_id).await;
+    let created: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflows"))
+            .json(&create_maf_body("Costed", agent_id)),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let maf_id: Uuid = created["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    let traces = [
+        "1b4f0e9846d24b1c9a2f6e7d8c9b0a11",
+        "2c5a1f0957e35c2d0b3a7f8e9d0c1b22",
+    ];
+    let steps: Vec<_> = traces
+        .iter()
+        .zip(0..)
+        .map(|(trace, index)| {
+            let mut ran = nasiko_orchestrator::maf::executor::pending_result(
+                &nasiko_orchestrator::maf::types::MafStep {
+                    step_id: Uuid::new_v4(),
+                    step_index: index,
+                    agent_id,
+                    agent_name: "MAF Test Agent".to_string(),
+                    agent_endpoint: String::new(),
+                    task_description: format!("task {index}"),
+                    ext: serde_json::Map::new(),
+                },
+            );
+            ran.status = "success".to_string();
+            ran.trace_id = Some(trace.to_string());
+            ran
+        })
+        .collect();
+    // MAF's own planning and selection calls cost 0.50.
+    let execution_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO maf_executions (maf_id, user_id, status, max_attempts, maf_json, step_results, \
+                                     cost_usd, started_at, completed_at) \
+         VALUES ($1, $2, 'success', 3, '{}'::jsonb, $3::jsonb, 0.5, now(), now()) RETURNING id",
+    )
+    .bind(maf_id)
+    .bind(user_id)
+    .bind(serde_json::to_string(&steps).unwrap())
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    // The two agent steps cost 1.00 and 0.25.
+    for (trace, cost) in traces.iter().zip([1.0, 0.25]) {
+        sqlx::query(
+            "INSERT INTO trace_usage (trace_id, agent_name, agent_id, user_id, model, provider, \
+                                      input_tokens, output_tokens, cost_usd, started_at) \
+             VALUES ($1, 'MAF Test Agent', $2, $3, 'gpt-4o', 'openai', 100, 10, $4, now())",
+        )
+        .bind(trace)
+        .bind(agent_id)
+        .bind(user_id)
+        .bind(cost)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    }
+
+    let usage: Value = auth(
+        server
+            .client
+            .get(server.url(&format!("/api/maf/execution/{execution_id}/usage"))),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let endpoint_cost = usage["data"]["totals"]["cost_usd"].as_f64().unwrap();
+    assert!((endpoint_cost - 1.75).abs() < 1e-9, "{usage}");
+
+    let view: Value = auth(
+        server
+            .client
+            .get(server.url("/api/observability/finops/attributions?range=7d&view=workflow")),
+        user_id,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let row = view["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["maf_id"] == maf_id.to_string())
+        .unwrap_or_else(|| panic!("the workflow must be listed: {view}"));
+    let view_cost = row["total_cost"].as_f64().unwrap();
+    assert!((view_cost - endpoint_cost).abs() < 1e-6, "{view}");
+    assert_eq!(row["prompt_tokens"], 200, "{view}");
+    assert_eq!(row["completion_tokens"], 20, "{view}");
+
+    server.cleanup().await;
+}
+
+// ─── Stopping runs ──────────────────────────────────────────────────────────
+
+/// A run of `maf_id` in `status`, written straight to the table so no worker picks it up.
+async fn seed_run(server: &common::TestServer, user_id: Uuid, maf_id: &str, status: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO maf_executions (user_id, maf_id, status, step_results) \
+         VALUES ($1, $2::uuid, $3, '[]'::jsonb) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(maf_id)
+    .bind(status)
+    .fetch_one(&server.db)
+    .await
+    .expect("seed_run")
+}
+
+#[tokio::test]
+#[serial]
+async fn test_stop_one_run_is_owner_only_and_not_repeatable() {
+    let server = common::TestServer::start().await;
+    let owner = Uuid::new_v4();
+    seed_user(&server, owner).await;
+    let other = Uuid::new_v4();
+    seed_user(&server, other).await;
+    let agent_id = seed_agent(&server, owner).await;
+    let maf: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflows"))
+            .json(&create_maf_body("Stop One MAF", agent_id)),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let maf_id = maf["data"]["id"].as_str().unwrap();
+    let run = seed_run(&server, owner, maf_id, "pending").await;
+    let stop_url = server.url(&format!("/api/maf/execution/{run}/stop"));
+
+    let by_other = auth(server.client.post(&stop_url), other)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_other.status(), 404, "someone else's run is not found");
+
+    let stopped = auth(server.client.post(&stop_url), owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 200);
+    let body: Value = stopped.json().await.unwrap();
+    assert_eq!(body["data"]["previous_status"], "pending");
+
+    let again = auth(server.client.post(&stop_url), owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 409, "a stopped run is already finished");
+
+    let execution: Value = auth(
+        server
+            .client
+            .get(server.url(&format!("/api/maf/execution/{run}"))),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(execution["data"]["status"], "stopped");
+    assert!(
+        !execution["data"]["completed_at"].is_null(),
+        "a stopped run has ended"
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_bulk_stop_by_ids_or_workflow() {
+    let server = common::TestServer::start().await;
+    let owner = Uuid::new_v4();
+    seed_user(&server, owner).await;
+    let other = Uuid::new_v4();
+    seed_user(&server, other).await;
+    let agent_id = seed_agent(&server, owner).await;
+    let maf: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflows"))
+            .json(&create_maf_body("Stop Many MAF", agent_id)),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let maf_id = maf["data"]["id"].as_str().unwrap();
+    let queued = seed_run(&server, owner, maf_id, "pending").await;
+    let paused = seed_run(&server, owner, maf_id, "awaiting_human").await;
+    let done = seed_run(&server, owner, maf_id, "success").await;
+    let bulk_url = server.url("/api/maf/executions/stop");
+
+    for bad in [
+        json!({}),
+        json!({ "execution_ids": [queued], "workflow_id": maf_id }),
+        json!({ "execution_ids": ["not-a-uuid"] }),
+    ] {
+        let res = auth(server.client.post(&bulk_url).json(&bad), owner)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{bad}");
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["status_code"], 400, "answered in the envelope: {bad}");
+    }
+    let malformed = auth(
+        server
+            .client
+            .post(&bulk_url)
+            .header("content-type", "application/json")
+            .body("{not json"),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(malformed.status(), 400);
+    let body: Value = malformed.json().await.unwrap();
+    assert_eq!(
+        body["status_code"], 400,
+        "a malformed body is answered in the envelope"
+    );
+
+    let by_other = auth(
+        server
+            .client
+            .post(&bulk_url)
+            .json(&json!({ "workflow_id": maf_id })),
+        other,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        by_other.status(),
+        403,
+        "only the workflow's owner stops its runs"
+    );
+
+    let unknown = Uuid::new_v4();
+    let by_ids: Value = auth(
+        server
+            .client
+            .post(&bulk_url)
+            .json(&json!({ "execution_ids": [queued, done, unknown] })),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(by_ids["data"]["stopped"][0]["id"], queued.to_string());
+    assert_eq!(
+        by_ids["data"]["already_finished"][0]["id"],
+        done.to_string()
+    );
+    assert_eq!(by_ids["data"]["already_finished"][0]["status"], "success");
+    assert_eq!(by_ids["data"]["not_found"][0], unknown.to_string());
+
+    let by_workflow: Value = auth(
+        server
+            .client
+            .post(&bulk_url)
+            .json(&json!({ "workflow_id": maf_id })),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let stopped = by_workflow["data"]["stopped"].as_array().unwrap();
+    assert_eq!(stopped.len(), 1, "only the paused run was still unfinished");
+    assert_eq!(stopped[0]["id"], paused.to_string());
+    assert_eq!(stopped[0]["previous_status"], "awaiting_human");
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_success_rate_leaves_stopped_runs_out() {
+    let server = common::TestServer::start().await;
+    let owner = Uuid::new_v4();
+    seed_user(&server, owner).await;
+    let agent_id = seed_agent(&server, owner).await;
+    let maf: Value = auth(
+        server
+            .client
+            .post(server.url("/api/maf/workflows"))
+            .json(&create_maf_body("Success Rate MAF", agent_id)),
+        owner,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let maf_id = maf["data"]["id"].as_str().unwrap();
+    seed_run(&server, owner, maf_id, "success").await;
+    seed_run(&server, owner, maf_id, "failed").await;
+    seed_run(&server, owner, maf_id, "stopped").await;
+
+    let list: Value = auth(server.client.get(server.url("/api/maf/workflows")), owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = list["data"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == maf_id)
+        .expect("the workflow is listed")
+        .clone();
+    assert_eq!(
+        row["success_rate"], 50.0,
+        "one of the two runs that finished on their own"
+    );
 
     server.cleanup().await;
 }

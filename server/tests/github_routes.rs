@@ -100,6 +100,106 @@ async fn test_github_login_status_reports_configured() {
     server.cleanup().await;
 }
 
+// ─── /api/github/login-link and /api/auth/github/start ─────────────────────
+
+/// A start link takes the browser that opens it to GitHub with the binding
+/// cookie set, but only a browser signed in as the user who asked for the link,
+/// and only once.
+#[tokio::test]
+#[serial]
+async fn test_github_start_link_works_once_and_only_for_its_own_user() {
+    let server = common::TestServer::start_with(|config| {
+        config.github_client_id = Some("test-client-id".into());
+        config.github_client_secret = Some("test-client-secret".into());
+        config.github_callback_url = Some("http://localhost:9090/api/auth/github/callback".into());
+    })
+    .await;
+    let admin = init_admin(&server).await;
+    let admin_id = admin["user_id"].as_str().unwrap().to_owned();
+    let admin_token = common::sign_token(&admin_id, "admin", true, "admin");
+    let other: serde_json::Value = server
+        .client
+        .post(server.url("/api/users"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!({"username": "gh-other", "email": "gh-other@test.local"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let other_token =
+        common::sign_token(other["id"].as_str().unwrap(), "gh-other", false, "member");
+
+    let unauthenticated = server
+        .client
+        .get(server.url("/api/github/login-link"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), 401);
+
+    // The link points at the server's own callback origin; take its path here.
+    let new_link = || async {
+        let body: serde_json::Value = server
+            .client
+            .get(server.url("/api/github/login-link"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let url = body["auth_url"].as_str().unwrap().to_owned();
+        let path = url
+            .strip_prefix("http://localhost:9090")
+            .unwrap()
+            .to_owned();
+        assert!(path.starts_with("/api/auth/github/start?code="), "{url}");
+        path
+    };
+    // A browser, not the CLI: the session is the cookie, and redirects are not followed.
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let open = |path: String, token: Option<String>| {
+        let mut req = browser.get(server.url(&path));
+        if let Some(token) = token {
+            req = req.header(reqwest::header::COOKIE, format!("access_token={token}"));
+        }
+        req.send()
+    };
+
+    // Not signed in (a link preview, the wrong browser), or signed in as someone else: refused,
+    // and the link is kept for its own user.
+    let link = new_link().await;
+    assert_eq!(open(link.clone(), None).await.unwrap().status(), 403);
+    assert_eq!(
+        open(link.clone(), Some(other_token))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Its own user's browser goes to GitHub with the binding cookie set.
+    let res = open(link.clone(), Some(admin_token.clone())).await.unwrap();
+    assert!(res.status().is_redirection(), "{}", res.status());
+    let location = res.headers()[reqwest::header::LOCATION].to_str().unwrap();
+    assert!(
+        location.starts_with("https://github.com/login/oauth/authorize"),
+        "{location}"
+    );
+    let cookie = res.headers()[reqwest::header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.starts_with("github_oauth="), "{cookie}");
+    // Once only.
+    assert_eq!(open(link, Some(admin_token)).await.unwrap().status(), 400);
+
+    server.cleanup().await;
+}
+
 // ─── /api/github/user ──────────────────────────────────────────────────────
 
 #[tokio::test]

@@ -1,0 +1,1094 @@
+/*
+ * The Map view's board: the "Fleet Runtime / TokenOps" design (2026-10-16) with the Org beside it, at its own
+ * coordinates (layout.ts) on a frame the canvas's viewport moves and scales. Unlayered on purpose, so it beats the
+ * layered Tailwind utilities on the ui primitives it draws with (`.fb-hit` resets a Button to nothing first). The
+ * colours are the design's palette, kept as variables in tones.css, light and dark; they mean one thing each: red failing (or,
+ * on a line, spend going up), orange slow or costly, green healthy, grey idle, blue spend. Every state colour is one of
+ * the Teams card's tones (its bars: --fb-ok-strong and friends; its people tiles: --fb-ok and friends); brand colours
+ * are kept for the providers only. The palette is also scoped to `.fb-tones`, so the System card beside the board
+ * draws its dots in the same tones.
+ */
+@import "./tones.css";
+.fb {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background-color: var(--fb-canvas);
+  background-image: radial-gradient(var(--fb-dot) 1.4px, transparent 1.5px);
+  background-size: 22px 22px;
+}
+
+.fb-note {
+  position: absolute;
+  margin: 0;
+  font-size: 12px;
+  color: var(--fb-ink2);
+}
+.fb-frame {
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  color: var(--fb-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+}
+/*
+ * The lines draw under the cards (they run in the board's gaps and end at a card's edge); the few that run inside a
+ * card draw over it, in the overlay. Neither takes a click.
+ */
+.fb-lines {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+/* A Button drawn as the design's own element: nothing of the primitive's look is kept. */
+.fb .fb-hit {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  display: block;
+  min-width: 0;
+}
+.fb .fb-hit:focus-visible,
+.fb-frame a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.fb-h {
+  position: absolute;
+  margin: 0;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 500;
+  letter-spacing: 0.16px;
+  color: var(--fb-h);
+}
+/* A column: its cards stacked, each as tall as it holds, one gap apart (layout.ts GAP). */
+.fb-stack {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+}
+/* Every card has the same padding and the same title row (Ans, 2026-10-17: one set of measurements inside cards). */
+.fb-card {
+  position: relative;
+  box-sizing: border-box;
+  background: var(--fb-card);
+  border: 1px solid var(--fb-line);
+  border-radius: 8px;
+  padding: 12px;
+  cursor: pointer;
+  /* Each card lifts a little off the canvas (Ans, 2026-11-05). */
+  box-shadow: var(--fb-lift);
+}
+.fb-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  height: 20px;
+  margin-bottom: 10px;
+}
+.fb-title h3 {
+  margin: 0;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fb-ink);
+}
+.fb .fb-cardpick {
+  display: inline;
+  border-radius: 4px;
+}
+.fb .fb-cardpick:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--fb-subline);
+  text-underline-offset: 3px;
+}
+.fb-count {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fb-ink3);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.fb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 20px;
+}
+.fb-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fb-ink);
+}
+.fb-val {
+  flex: none;
+  color: var(--fb-ink2);
+  font-variant-numeric: tabular-nums;
+}
+.fb-red {
+  color: var(--fb-red);
+}
+
+/*
+ * Selection: the part filled like the sidebar's current page, what it touches a lighter fill, the rest quiet. A row's
+ * fill reaches 4px past it (a shadow, so nothing moves); small parts (a harness cell, a model's segment, a mark) get a
+ * soft ring instead, which keeps their colour readable.
+ */
+.fb-focus .fb-dim {
+  opacity: 0.28;
+}
+.fb-frame .fb-hit,
+.fb-frame .fb-dim,
+.fb-frame .fb-hcol,
+.fb-frame .fb-prow,
+.fb-frame .fb-card,
+.fb-frame .fb-card > *,
+.fb-frame .fb-cardfade {
+  transition:
+    opacity 160ms ease-out,
+    background-color 120ms ease-out,
+    box-shadow 120ms ease-out;
+}
+.fb .fb-rowhit {
+  border-radius: 5px;
+}
+.fb .fb-rowhit:hover {
+  background: var(--fb-hover);
+  box-shadow: 0 0 0 4px var(--fb-hover);
+}
+.fb .fb-rowhit.fb-rel,
+.fb .fb-team.fb-rel {
+  background: var(--fb-rel);
+  box-shadow: 0 0 0 4px var(--fb-rel);
+}
+.fb .fb-rowhit.fb-sel,
+.fb .fb-team.fb-sel {
+  background: var(--fb-sel);
+  box-shadow: 0 0 0 4px var(--fb-sel);
+}
+.fb .fb-rowhit.fb-sel .fb-name {
+  font-weight: 500;
+}
+.fb .fb-cell.fb-sel {
+  border-radius: 4px;
+  box-shadow:
+    0 0 0 2px var(--fb-card),
+    0 0 0 4px var(--fb-selring);
+}
+.fb .fb-model.fb-rel .fb-name {
+  color: var(--fb-ink);
+}
+/* A picked card: a light grey ring, the other cards faded (with their lines, Lines dims them). */
+.fb .fb-card.fb-cardsel {
+  border-color: var(--fb-cardring);
+  box-shadow:
+    0 0 0 4px color-mix(in oklab, var(--fb-cardring) 55%, transparent),
+    var(--fb-lift);
+}
+/* Only the content fades: the card stays opaque, so the lines under it stay hidden. */
+.fb .fb-card.fb-cardfade > * {
+  opacity: 0.35;
+}
+.fb-picking .fb-h {
+  opacity: 0.6;
+}
+/* A card dimmed by a selection fades its content only, like a faded card, so the lines under it stay hidden. */
+.fb-focus .fb-card.fb-dim {
+  opacity: 1;
+}
+.fb-focus .fb-card.fb-dim > * {
+  opacity: 0.28;
+}
+/* A whole card lit with a selection (the savings, when a router is picked). */
+.fb .fb-card.fb-rel {
+  border-color: var(--fb-selring);
+  box-shadow:
+    0 0 0 4px var(--fb-rel),
+    var(--fb-lift);
+}
+@media (prefers-reduced-motion: reduce) {
+  .fb-frame .fb-hit,
+  .fb-frame .fb-dim,
+  .fb-frame .fb-hcol,
+  .fb-frame .fb-prow,
+  .fb-frame .fb-card,
+  .fb-frame .fb-card > *,
+  .fb-frame .fb-cardfade {
+    transition: none;
+  }
+}
+
+/* Token lines: spend runs its tokens along the line; calls are a lighter, finer dash. */
+.fb-ln {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: opacity 160ms ease-out;
+}
+.fb-ln.spend {
+  stroke: var(--fb-flow);
+  opacity: 0.5;
+}
+.fb-ln.calls {
+  stroke: var(--fb-call);
+  stroke-dasharray: 2 4;
+  opacity: 0.5;
+}
+.fb-ln.hot {
+  stroke: var(--fb-hot);
+}
+.fb-ln.spend.hot {
+  opacity: 0.85;
+}
+.fb-ln.on,
+.fb-ln.spend.hot.on {
+  opacity: 1;
+}
+.fb-ln.calls.on {
+  stroke: var(--fb-flow);
+  opacity: 0.6;
+}
+/* Failing: a part in error at one end. Strong red, over the calls' lit blue; calls keep their dash. */
+.fb-ln.failing,
+.fb-ln.calls.failing.on {
+  stroke: var(--fb-bad);
+  opacity: 0.85;
+}
+.fb-ln.failing.on {
+  opacity: 1;
+}
+.fb-ln.off,
+.fb-ln.spend.hot.off,
+.fb-ln.failing.off {
+  opacity: 0.07;
+}
+/* Hovering the bill: every line it pays for turns green; red stays where spend is going up or a part fails. */
+.fb-paying .fb-ln.spend:not(.hot, .failing),
+.fb-paying .fb-ln.calls:not(.hot, .failing) {
+  stroke: var(--fb-ok-strong);
+  opacity: 0.75;
+}
+.fb-paying .fb-run:not(.hot, .failing) {
+  stroke: var(--fb-good);
+}
+.fb-run {
+  fill: none;
+  stroke: var(--fb-token);
+  stroke-linecap: round;
+  stroke-dasharray: 0.01 36;
+  opacity: 0.35;
+  animation: fb-run 2.4s linear infinite;
+}
+.fb-run.hot,
+.fb-run.failing {
+  stroke: var(--fb-hot-token);
+}
+.fb-run.on {
+  opacity: 0.8;
+}
+@keyframes fb-run {
+  to {
+    stroke-dashoffset: -36.01;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fb-run,
+  .fb-ln {
+    animation: none;
+    transition: none;
+  }
+}
+/* The lines' key, hung from the Map canvas's top right corner (MapCanvas). */
+.fb-legend {
+  display: flex;
+  gap: 16px;
+  white-space: nowrap;
+  margin: 0;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--fb-ink2);
+}
+.fb-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.fb-legend svg {
+  overflow: visible;
+}
+
+/* Day tiles and states. */
+.t-ok {
+  background: var(--fb-ok);
+}
+.t-bad {
+  background: var(--fb-bad2);
+}
+.t-warn {
+  background: var(--fb-warn);
+}
+.t-idle {
+  background: var(--fb-idle);
+}
+.t-none {
+  background: var(--fb-none);
+}
+
+/* Agents: one row each (so each has its own lines): the name and its dot, the spend, eighteen days as tiles. */
+.fb-agents {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fb .fb-agent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  height: 23px;
+}
+.fb-aname {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.fb-agent .fb-val {
+  text-align: right;
+}
+.fb-days {
+  display: grid;
+  grid-template-columns: repeat(9, 10px);
+  grid-template-rows: 10px 10px;
+  gap: 3px;
+}
+.fb-days > span {
+  border-radius: 3px;
+}
+
+/* Workflows: the Teams card's row shape; the bar cut into a segment per step, the last ten days as tiles. */
+.fb-steps {
+  display: flex;
+  gap: 2px;
+  height: 5px;
+}
+.fb-steps > i {
+  flex: 1;
+  border-radius: 3px;
+  background: var(--fb-ok-strong);
+}
+.fb-steps > .b-warn {
+  background: var(--fb-warn-strong);
+}
+.fb-steps > .b-bad {
+  background: var(--fb-bad-strong);
+}
+.fb-steps > .b-idle,
+.fb-steps > .b-none {
+  background: var(--fb-track);
+}
+.fb-flow .fb-people > span {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+
+.fb-mark {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 4px;
+  color: #fff;
+  background: var(--fb-tooltile);
+}
+.fb-mark svg {
+  width: 62%;
+  height: 62%;
+  fill: currentColor;
+}
+.fb-mono {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+.m-claude {
+  background: var(--fb-anthropic-tile);
+}
+.m-openai,
+.m-cursor {
+  background: var(--fb-openai);
+  color: var(--fb-card);
+}
+.m-gemini {
+  background: none;
+  color: var(--fb-gemini);
+}
+.m-gemini svg {
+  width: 88%;
+  height: 88%;
+}
+.m-none {
+  background: var(--fb-other);
+}
+
+/* Connectors and tools: a row each, its 16 px mark, its name, a dot where it needs a look, what calls it. */
+.fb-tlist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fb .fb-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+  font-size: 13px;
+}
+.fb-tool .fb-name {
+  flex: 1;
+}
+.fb .fb-tool.fb-off {
+  opacity: 0.38;
+}
+.fb-focus .fb-tool.fb-off.fb-dim {
+  opacity: 0.12;
+}
+.fb-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.fb-dot.t-ok {
+  background: var(--fb-ok-strong);
+}
+.fb-dot.t-warn {
+  background: var(--fb-warn-strong);
+}
+.fb-dot.t-bad {
+  background: var(--fb-bad-strong);
+}
+.fb-dot.t-idle {
+  background: var(--fb-n1);
+}
+.fb-dot.t-none {
+  background: var(--fb-n2);
+}
+
+/* Local harnesses, under the agents: a row per kind, 52 seats each across the card (installs by spend, then grey). */
+.fb-harness {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.fb-hcol .fb-row {
+  font-size: 13px;
+}
+.fb-hcol {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+/* A kind picked whole: its row filled like a picked part, seats and all. */
+.fb .fb-hcol.fb-sel {
+  background: var(--fb-sel);
+  box-shadow: 0 0 0 4px var(--fb-sel);
+}
+.fb .fb-hcol:not(.fb-sel):hover {
+  background: var(--fb-hover);
+  box-shadow: 0 0 0 4px var(--fb-hover);
+}
+.fb .fb-khead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 20px;
+  border-radius: 4px;
+}
+.fb-hcol.fb-sel .fb-khead .fb-name {
+  font-weight: 500;
+}
+.fb-hgrid {
+  display: grid;
+  grid-template-columns: repeat(26, minmax(0, 1fr));
+  gap: 3px;
+}
+.fb-slot {
+  aspect-ratio: 1;
+  border-radius: 3px;
+  background: var(--fb-slot);
+}
+.fb .fb-cell {
+  aspect-ratio: 1;
+  border-radius: 3px;
+}
+/* Installs by spend in the teams' greens: busy the bar's green, light use the people tiles' green. */
+.fb .h-high,
+.fb-key .h-high {
+  background: var(--fb-ok-strong);
+}
+.fb .h-low,
+.fb-key .h-low {
+  background: var(--fb-ok);
+}
+.fb .h-empty,
+.fb-key .h-empty {
+  background: var(--fb-idle);
+}
+.fb .h-bad,
+.fb-key .h-bad {
+  background: var(--fb-bad-strong);
+}
+.fb .h-warn,
+.fb-key .h-warn {
+  background: var(--fb-warn-strong);
+}
+
+.fb-change {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 13px;
+  line-height: 18px;
+  background: var(--fb-good-bg);
+  color: var(--fb-good);
+}
+.fb-change.up {
+  background: var(--fb-up-bg);
+  color: var(--fb-up);
+}
+/* Total spend as a bill: the amount, then lines with dotted leaders, rules between the sides, the total. */
+.fb-amount {
+  display: block;
+  font-size: 26px;
+  line-height: 32px;
+  font-weight: 500;
+  letter-spacing: -0.2px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fb-ink);
+}
+.fb-rule {
+  display: block;
+  margin: 8px 0 6px;
+  border-top: 1px dashed var(--fb-subline);
+}
+.fb-bhead {
+  margin: 0 0 2px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--fb-ink3);
+}
+.fb-bline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  font-size: 13px;
+}
+/* A button sizes to its content: a bill line that is one fills the card, so its leader and amount line up. */
+.fb .fb-billrow {
+  width: 100%;
+}
+.fb-billcard .fb-rowhit .fb-bline,
+.fb-billcard > .fb-bline {
+  padding: 0 1px;
+}
+.fb-leader {
+  flex: 1;
+  min-width: 8px;
+  align-self: flex-end;
+  margin-bottom: 6px;
+  border-bottom: 1px dotted var(--fb-subline);
+}
+.fb-bline .fb-name {
+  flex: none;
+  max-width: 60%;
+}
+.fb-saveline .fb-val {
+  color: var(--fb-good);
+}
+.fb-btotal {
+  font-weight: 600;
+}
+.fb-btotal .fb-val {
+  color: var(--fb-ink);
+}
+.fb-billcard .fb-btotal {
+  margin-top: 4px;
+  padding-top: 4px;
+  height: 26px;
+  border-top: 3px double var(--fb-subline);
+}
+/* LLM routers: a row each, its main provider's mark, a dot on one that is down, its share of the agents' spend. */
+.fb-rlist {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.fb .fb-rrow {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fb-rrow .fb-row {
+  justify-content: flex-start;
+  font-size: 13px;
+}
+.fb-rrow .fb-name {
+  flex: 1;
+}
+.fb-rshare {
+  background: var(--fb-spark);
+}
+/* No router: its own section under the routers, a dashed mark, its bar grey (nothing routes it). */
+.fb-rlist + .fb-rule {
+  margin: 12px 0 10px;
+}
+/* It sits in the card itself, not a list: a button sizes to its content, so it is told to fill the row. */
+.fb .fb-direct {
+  width: 100%;
+}
+.fb-nomark {
+  background: none;
+  border: 1px dashed var(--fb-ink3);
+}
+.fb-dshare {
+  background: var(--fb-other);
+}
+.fb-dsub {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--fb-ink3);
+}
+/*
+ * An empty card's body (FleetBoard's Blank): ghost rows in the empty tiles' grey, in the card's own shape and fading out
+ * downward, then what lands here and the step that fills it.
+ */
+.fb-blank {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+.fb-ghost {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-self: stretch;
+  mask-image: linear-gradient(#000 25%, transparent);
+}
+.fb-grow {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.fb-gline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fb-gline i,
+.fb-gtiles {
+  display: block;
+  height: 8px;
+  border-radius: 3px;
+  background: var(--fb-none);
+}
+.fb-gline .fb-gmark {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+.fb-gline .fb-gval {
+  flex: none;
+  width: 36px;
+  margin-left: auto;
+}
+.fb-gtiles {
+  background: repeating-linear-gradient(90deg, var(--fb-none) 0 11px, transparent 11px 14px);
+}
+.fb-btext {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fb-ink2);
+  text-wrap: pretty;
+}
+
+/* Providers and models: a section per provider, its models each a row (name, spend) over a full-width bar. */
+.fb-prows {
+  display: flex;
+  flex-direction: column;
+}
+.fb-prow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fb-prow + .fb-prow {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--fb-line);
+}
+.fb .fb-phead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+  font-weight: 500;
+}
+.fb .fb-model {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+.fb-model .fb-name {
+  color: var(--fb-ink2);
+}
+/* Every bar on the board is 5 px tall (Ans, 2026-11-05: "the same height as of in providers and models"). */
+.fb-bar {
+  position: relative;
+  display: block;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--fb-rest);
+}
+.fb-bar > i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  border-radius: 3px;
+}
+.p-anthropic {
+  background: var(--fb-anthropic);
+}
+.p-google,
+.p-gemini {
+  background: var(--fb-gemini);
+}
+.p-openai {
+  background: var(--fb-openai);
+}
+.p-cursor {
+  background: var(--fb-cursor);
+}
+.p-none {
+  background: var(--fb-other);
+}
+.p-anthropic.s0 {
+  background: var(--fb-a0);
+}
+.p-anthropic.s1 {
+  background: var(--fb-a1);
+}
+.p-anthropic.s2 {
+  background: var(--fb-a2);
+}
+.p-openai.s0 {
+  background: var(--fb-o0);
+}
+.p-openai.s1 {
+  background: var(--fb-o1);
+}
+.p-openai.s2 {
+  background: var(--fb-o2);
+}
+.p-google.s0,
+.p-gemini.s0 {
+  background: var(--fb-b0);
+}
+.p-google.s1,
+.p-gemini.s1 {
+  background: var(--fb-b1);
+}
+.p-google.s2,
+.p-gemini.s2 {
+  background: var(--fb-b2);
+}
+.p-none.s0,
+.p-cursor.s0 {
+  background: var(--fb-n0);
+}
+.p-none.s1,
+.p-cursor.s1 {
+  background: var(--fb-n1);
+}
+.p-none.s2,
+.p-cursor.s2 {
+  background: var(--fb-n2);
+}
+
+/* Org: every team against its own budget, its people as tiles; the org's line branches down the left to each. */
+.fb-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fb-ink2);
+}
+.fb-teamlist {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 4px;
+}
+.fb .fb-team {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-radius: 5px;
+}
+.fb-team .fb-row {
+  font-size: 13px;
+}
+.fb-team .fb-val {
+  font-size: 12px;
+}
+.fb-of {
+  color: var(--fb-ink3);
+}
+.fb-bbar {
+  position: relative;
+  display: block;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--fb-track);
+}
+.fb-bbar i {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  border-radius: 3px;
+}
+.fb-bbar .b-ok {
+  background: var(--fb-ok-strong);
+}
+.fb-bbar .b-warn {
+  background: var(--fb-warn-strong);
+}
+.fb-bbar .b-bad {
+  background: var(--fb-bad-strong);
+}
+.fb-bbar.none .fb-bfill {
+  background: var(--fb-other);
+}
+.fb-bbar .fb-btick {
+  top: -3px;
+  width: 2px;
+  height: 11px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--fb-tick);
+}
+.fb-trow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 10px;
+}
+.fb-people {
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+}
+.fb-people > span {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+.fb-people > .fb-more {
+  width: auto;
+  height: auto;
+  margin-left: 2px;
+  font-size: 10px;
+  line-height: 10px;
+  color: var(--fb-ink3);
+}
+.fb-pace {
+  font-size: 11px;
+  line-height: 10px;
+  white-space: nowrap;
+  color: var(--fb-ink3);
+  font-variant-numeric: tabular-nums;
+}
+.fb-pace.fb-red {
+  color: var(--fb-up);
+}
+.fb-warn {
+  color: var(--fb-spike);
+}
+
+/* A card's colour key, in the drawer (CardPanel), drawn in the board's tones. */
+.fb-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fb-ink2);
+}
+.fb-key > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.fb-key i {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+/* Monthly budget: the gauge and its numbers (opens the token battery), then what no budget governs. */
+.fb-chip {
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  background: var(--fb-good-bg);
+  color: var(--fb-good);
+}
+.fb-chip.up {
+  background: var(--fb-up-bg);
+  color: var(--fb-up);
+}
+.fb .fb-bread {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+}
+/* Sized here: the Button primitive sizes any svg in it to an icon's 16 px, and unlayered CSS beats that. */
+.fb .fb-bread .fb-gauge {
+  flex: none;
+  display: block;
+  width: 96px;
+  height: 56px;
+}
+.fb-gtrack {
+  stroke: var(--fb-track);
+}
+.fb-garc.g-ok {
+  stroke: var(--fb-ok-strong);
+}
+.fb-garc.g-warn {
+  stroke: var(--fb-warn-strong);
+}
+.fb-garc.g-bad {
+  stroke: var(--fb-bad-strong);
+}
+.fb-gtick {
+  stroke: var(--fb-tick);
+  stroke-width: 1.5;
+}
+.fb-breadout {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-bottom: 2px;
+}
+.fb-bamount {
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--fb-ink);
+}
+.fb-faint {
+  color: var(--fb-ink3);
+}
+/* Under the gauge: what no budget governs. */
+.fb-bunder {
+  display: flex;
+  flex-direction: column;
+  margin-top: 10px;
+}
+.fb-budget .fb-btotal {
+  font-size: 13px;
+  font-weight: 600;
+}
+.fb-budget .fb-bline {
+  font-size: 12px;
+  height: 18px;
+}
+
+/* Saved: laid out like the bill, a small turning globe in the title row's corner. */
+.fb-savedcard .fb-btotal {
+  font-weight: 600;
+}
+/* The globe: a wire sphere, its meridians turning (each one's width eased like a cosine). */
+.fb-globe {
+  flex: none;
+  align-self: center;
+  width: 40px;
+  height: 40px;
+  margin: -10px 0;
+  overflow: visible;
+}
+.fb-gshell,
+.fb-glat,
+.fb-glon {
+  fill: none;
+  stroke: var(--fb-good);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.fb-gshell {
+  opacity: 0.6;
+}
+.fb-glat {
+  opacity: 0.4;
+}
+.fb-glon {
+  opacity: 0.5;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: fb-turn 12s ease-in-out infinite;
+}
+@keyframes fb-turn {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(-1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fb-glon {
+    animation: none;
+  }
+}
+
+.fb-good {
+  color: var(--fb-good);
+}

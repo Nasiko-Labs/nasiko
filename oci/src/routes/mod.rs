@@ -6,6 +6,7 @@ pub mod tags;
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
+    handler::Handler,
     http::StatusCode,
     middleware,
     response::IntoResponse,
@@ -112,18 +113,19 @@ pub fn router(state: OciState) -> Router {
         .route(
             "/v2/{owner}/{repo}/blobs/uploads/{uuid}",
             patch(blobs::patch_upload)
-                .put(blobs::complete_upload)
+                // Streams its body into staged chunks, bounded by the upload cap.
+                .put(blobs::complete_upload.layer(DefaultBodyLimit::disable()))
                 // end-13: resume a partial upload after losing local bookkeeping.
                 .get(blobs::upload_status)
-                // Abandon a session and free its buffer immediately.
+                // Abandon a session and remove its staged chunks immediately.
                 .delete(blobs::cancel_upload),
         )
         .route("/v2/{owner}/{repo}/tags/list", get(tags::list_tags))
         // Defense-in-depth: reject oversized request bodies at the router/
         // middleware layer, before a handler (and its manual
         // `axum::body::to_bytes(.., MAX_CHUNK_BYTES)` call) even runs. Mirrors
-        // the same per-chunk cap used inside `blobs::patch_upload` /
-        // `blobs::complete_upload` so both layers agree.
+        // the same per-chunk cap used inside `blobs::patch_upload`
+        // (`blobs::complete_upload` streams instead, and opts out above).
         .layer(DefaultBodyLimit::max(blobs::MAX_CHUNK_BYTES))
         .layer(middleware::from_fn(normalize_image_name))
         .with_state(state)

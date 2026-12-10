@@ -13,22 +13,87 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::agents::Agent;
-use super::model::Turn;
+use super::model::{SessionSnapshot, Turn};
 use super::queue::{self, QueueDestination, QueueRecord};
-use super::state::{self, IntegrationState, SessionLock};
+use super::sanitize::sanitized;
+use super::state::{self, AgentState, IntegrationState, SessionLock};
 
-const REPORT_BUDGET: Duration = Duration::from_secs(9);
+pub(super) const REPORT_BUDGET: Duration = Duration::from_secs(9);
 
+/// What a hook runs: capture the session the payload names, then start delivery.
 pub fn run(agent: Agent) -> Result<()> {
     let deadline = Instant::now() + REPORT_BUDGET;
     let raw = read_payload()?;
-    let snapshot = agent.snapshot(&raw, deadline)?;
+    let mut queued_any = false;
+    let mut first_error = None;
+    for snapshot in agent.hook_snapshots(&raw, deadline)? {
+        // A snapshot has turns only when the event completed one; once that turn is captured (queued,
+        // or captured before), the hook's spooled copy of it has served its purpose.
+        let completed = snapshot.as_ref().is_ok_and(|s| !s.turns.is_empty());
+        match snapshot
+            .and_then(|snapshot| capture_snapshot(agent, snapshot, deadline, CaptureMode::Hook))
+        {
+            Ok(captured) => {
+                queued_any |= !captured.queued.is_empty();
+                if completed {
+                    agent.release_hook_turn(&raw);
+                }
+            }
+            Err(error) => {
+                log(&format!("capture failed: {error:#}"));
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if queued_any {
+        spawn_sync()?;
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Who is capturing, which decides what is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// A hook: each capture is logged, since the hook's output is all there is to go on.
+    Hook,
+    /// An import: its own progress says what happened, so a line per session would only be noise.
+    Import,
+}
+
+impl CaptureMode {
+    fn log(self, message: &str) {
+        if self == Self::Hook {
+            log(message);
+        }
+    }
+}
+
+/// What one capture did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Captured {
+    /// Complete turns not captured before.
+    pub pending: usize,
+    /// Event ids of the turns queued for delivery.
+    pub queued: Vec<String>,
+    /// Turns quarantined before they reached the queue because they could not be made valid.
+    pub rejected: usize,
+}
+
+/// Queues the completed turns of `snapshot` that aren't captured yet. Delivery is the caller's: the hook
+/// starts `sync` per report, an import as each of its windows is read.
+pub fn capture_snapshot(
+    agent: Agent,
+    snapshot: SessionSnapshot,
+    deadline: Instant,
+    mode: CaptureMode,
+) -> Result<Captured> {
     let spec = agent.spec();
     let settings = IntegrationState::load()?;
     let Some(agent_state) = settings.get(spec.id) else {
         bail!(
-            "{} is not installed — run: nasiko agents install {}",
+            "{} is not installed — run: {} connect {} --no-routing --reporting",
             spec.display_name,
+            crate::commands::local_agents::cli_name(),
             spec.id
         );
     };
@@ -38,66 +103,112 @@ pub fn run(agent: Agent) -> Result<()> {
         &snapshot.session_id,
         deadline.saturating_duration_since(Instant::now()),
     )?;
+    let captured = capture_locked(
+        spec.id,
+        agent_state,
+        &destination,
+        &snapshot,
+        &lock,
+        mode,
+        |record| queue::enqueue(record).map(|_| ()),
+    )?;
+    drop(lock);
+
+    if captured.pending > 0 {
+        mode.log(&format!(
+            "session {} — queued {} completed turn(s) for {}; quarantined {}",
+            snapshot.session_id,
+            captured.queued.len(),
+            destination.cluster_name,
+            captured.rejected
+        ));
+    }
+    Ok(captured)
+}
+
+/// The part of a capture that runs under the session lock: complete turns not yet in the watermark are
+/// cleaned of what the event contract refuses and queued through `enqueue` (those still invalid are
+/// quarantined), then marked captured.
+fn capture_locked(
+    agent_id: &str,
+    agent_state: &AgentState,
+    destination: &QueueDestination,
+    snapshot: &SessionSnapshot,
+    lock: &SessionLock,
+    mode: CaptureMode,
+    enqueue: impl Fn(&QueueRecord) -> Result<()>,
+) -> Result<Captured> {
     let completed = complete_turns(&snapshot.turns);
     if completed.is_empty() {
-        log(&format!(
+        mode.log(&format!(
             "session {} — no completed turns; deferred",
             snapshot.session_id
         ));
-        return Ok(());
+        return Ok(Captured::default());
     }
-    let progress = lock.progress()?;
+    let destination_key =
+        state::destination_key(&destination.cluster_url, destination.principal_id);
+    let progress = lock.progress(&destination_key)?;
     if progress.migrated_legacy_counts {
-        log(&format!(
+        mode.log(&format!(
             "session {} — migrated legacy progress; replaying complete turns once",
             snapshot.session_id
         ));
     }
     let pending = pending_turns(&completed, &progress.captured_turn_ids);
-    let mut queued = 0;
-    let mut rejected = 0;
+    let mut captured = Captured {
+        pending: pending.len(),
+        ..Captured::default()
+    };
+    // Chat history only with the consent this CLI records, given for a cluster that keeps it; a
+    // yes an older CLI saved under its default doesn't count. Everything else is usage.
+    let capture_content = agent_state.capture_content && agent_state.chat_history;
     for turn in &pending {
-        let record = QueueRecord::new(
-            destination.clone(),
-            canonical_event(
-                spec.id,
-                &agent_state.agent_name,
-                &snapshot.session_id,
-                turn,
-                agent_state.capture_content,
-            ),
-        );
+        let record = QueueRecord {
+            chat_history: capture_content,
+            ..QueueRecord::new(
+                destination.clone(),
+                sanitized(canonical_event(
+                    agent_id,
+                    &agent_state.agent_name,
+                    snapshot,
+                    turn,
+                    capture_content,
+                )),
+            )
+        };
         if let Err(error) = record.event.validate() {
             queue::reject_invalid(&record, &error)?;
-            lock.mark_captured(std::slice::from_ref(&record.event.turn.id))?;
-            rejected += 1;
-            log(&format!(
+            lock.mark_captured(
+                &destination_key,
+                std::slice::from_ref(&record.event.turn.id),
+            )?;
+            captured.rejected += 1;
+            mode.log(&format!(
                 "session {} turn {} — quarantined invalid event: {error}",
                 snapshot.session_id, record.event.turn.id
             ));
             continue;
         }
-        queue_then_mark(&record, &lock)?;
-        queued += 1;
+        ordered_commit(
+            || enqueue(&record),
+            || {
+                lock.mark_captured(
+                    &destination_key,
+                    std::slice::from_ref(&record.event.turn.id),
+                )
+            },
+        )?;
+        captured.queued.push(record.event.event_id.clone());
     }
-    drop(lock);
-
-    if queued > 0 {
-        spawn_sync()?;
-    }
-    if !pending.is_empty() {
-        log(&format!(
-            "session {} — queued {queued} completed turn(s) for {}; quarantined {rejected}",
-            snapshot.session_id, destination.cluster_name
-        ));
-    }
-    Ok(())
+    Ok(captured)
 }
 
-fn destination_from_state(agent_state: &super::state::AgentState) -> Result<QueueDestination> {
+fn destination_from_state(agent_state: &AgentState) -> Result<QueueDestination> {
     let binding = agent_state.binding.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
-            "installed integration has no cluster binding; reinstall it with: nasiko agents install <agent>"
+            "installed integration has no cluster binding; reinstall it with: {} connect <agent> --no-routing --reporting",
+            crate::commands::local_agents::cli_name()
         )
     })?;
     Ok(QueueDestination {
@@ -110,10 +221,12 @@ fn destination_from_state(agent_state: &super::state::AgentState) -> Result<Queu
 fn canonical_event(
     agent_id: &str,
     agent_name: &str,
-    source_session_id: &str,
+    snapshot: &SessionSnapshot,
     turn: &Turn,
     capture_content: bool,
 ) -> CodingAgentEventV1 {
+    let source_session_id = snapshot.session_id.as_str();
+    let title = snapshot.title.as_deref();
     CodingAgentEventV1 {
         version: CODING_AGENT_EVENT_VERSION,
         event_id: coding_agent_event_id(agent_id, source_session_id, &turn.uuid),
@@ -125,6 +238,12 @@ fn canonical_event(
         session: CodingAgentSession {
             id: coding_agent_session_id(agent_id, source_session_id),
             source_id: source_session_id.to_string(),
+            title: title.filter(|_| capture_content).map(|title| {
+                bounded_text_to(title, nasiko_types::CODING_AGENT_SESSION_TITLE_MAX_BYTES)
+            }),
+            parent: snapshot.parent.clone(),
+            // Local folders and branch names travel only with chat history, like the title.
+            place: snapshot.place.clone().filter(|_| capture_content),
         },
         turn: CodingAgentTurn {
             id: turn.uuid.clone(),
@@ -143,6 +262,7 @@ fn canonical_event(
                     output_tokens: call.output_tokens,
                     cache_read_tokens: call.cache_read_tokens,
                     cache_creation_tokens: call.cache_creation_tokens,
+                    accounting: call.accounting.clone(),
                     started_at: call.started_at,
                     ended_at: call.ended_at,
                 })
@@ -184,6 +304,15 @@ fn canonical_event(
     }
 }
 
+/// The event a capture would queue for `turn`, with content, for tests elsewhere in the integration.
+#[cfg(test)]
+pub(super) fn canonical_event_for_test(
+    snapshot: &SessionSnapshot,
+    turn: &Turn,
+) -> CodingAgentEventV1 {
+    canonical_event("cursor", "cursor", snapshot, turn, true)
+}
+
 fn bounded_value(value: &serde_json::Value) -> serde_json::Value {
     let serialized = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
     if serialized.len() <= CODING_AGENT_CONTENT_MAX_BYTES {
@@ -209,13 +338,6 @@ fn bounded_text_to(value: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}{suffix}", &value[..end])
-}
-
-fn queue_then_mark(record: &QueueRecord, lock: &SessionLock) -> Result<()> {
-    ordered_commit(
-        || queue::enqueue(record).map(|_| ()),
-        || lock.mark_captured(std::slice::from_ref(&record.event.turn.id)),
-    )
 }
 
 fn ordered_commit(
@@ -244,7 +366,7 @@ fn pending_turns(turns: &[Turn], captured: &HashSet<String>) -> Vec<Turn> {
 
 fn spawn_sync() -> Result<()> {
     Command::new(std::env::current_exe()?)
-        .args(["integration", "sync"])
+        .args(["agents", "sync"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -286,6 +408,7 @@ mod tests {
                     output_tokens: 1,
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
+                    accounting: None,
                     started_at: at,
                     ended_at: at,
                 })
@@ -305,6 +428,201 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "c"]
         );
+    }
+
+    /// Captures one turn (with NUL characters in its prompt and title) for an agent saved with chat
+    /// history on, bound to `cluster_url`; returns what was queued.
+    fn capture_with_content_on(consented: bool) -> Vec<CodingAgentEventV1> {
+        let dir = tempfile::tempdir().unwrap();
+        let lock =
+            SessionLock::acquire(&dir.path().join("s.lock"), dir.path().join("s.json")).unwrap();
+        let state = AgentState {
+            agent_name: "claude-code".into(),
+            capture_content: true,
+            chat_history: consented,
+            hook_version: 3,
+            binding: None,
+        };
+        let destination = QueueDestination {
+            cluster_name: "cluster".into(),
+            cluster_url: "https://cluster.example".into(),
+            principal_id: uuid::Uuid::new_v4(),
+        };
+        let mut dirty = turn("a", true);
+        dirty.prompt = "read\0this".into();
+        let snapshot = SessionSnapshot {
+            place: None,
+            session_id: "session".into(),
+            title: Some("t\0".into()),
+            turns: vec![dirty],
+            parent: None,
+        };
+        let queued = std::cell::RefCell::new(Vec::new());
+
+        let captured = capture_locked(
+            "claude",
+            &state,
+            &destination,
+            &snapshot,
+            &lock,
+            CaptureMode::Import,
+            |record| {
+                queued.borrow_mut().push(record.event.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!((captured.queued.len(), captured.rejected), (1, 0));
+        let queued = queued.into_inner();
+        assert_eq!(captured.queued[0], queued[0].event_id);
+        queued
+    }
+
+    #[test]
+    fn a_turn_with_nul_characters_is_queued_clean_instead_of_quarantined() {
+        let event = &capture_with_content_on(true)[0];
+        assert_eq!(event.turn.prompt.as_deref(), Some("readthis"));
+        assert_eq!(event.session.title.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn a_yes_saved_by_an_older_cli_captures_usage_only() {
+        let event = &capture_with_content_on(false)[0];
+        assert_eq!(event.capture_policy, CapturePolicy::MetadataOnly);
+        assert_eq!((&event.turn.prompt, &event.turn.response), (&None, &None));
+        assert_eq!(event.session.title, None);
+        assert!(
+            !event.turn.llm_calls.is_empty(),
+            "token usage is still reported"
+        );
+    }
+
+    #[test]
+    fn importing_a_session_again_queues_only_turns_not_captured_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock =
+            SessionLock::acquire(&dir.path().join("s.lock"), dir.path().join("s.json")).unwrap();
+        let state = AgentState {
+            agent_name: "codex".into(),
+            capture_content: true,
+            chat_history: true,
+            hook_version: 2,
+            binding: None,
+        };
+        let destination = QueueDestination {
+            cluster_name: "cluster".into(),
+            cluster_url: "https://cluster.example".into(),
+            principal_id: uuid::Uuid::new_v4(),
+        };
+        let snapshot = |ids: &[&str]| SessionSnapshot {
+            place: None,
+            session_id: "session".into(),
+            title: None,
+            turns: ids.iter().map(|id| turn(id, true)).collect(),
+            parent: None,
+        };
+        let queued = std::cell::RefCell::new(Vec::new());
+        let enqueue = |record: &QueueRecord| {
+            queued.borrow_mut().push(record.event.turn.id.clone());
+            Ok(())
+        };
+
+        let first = capture_locked(
+            "codex",
+            &state,
+            &destination,
+            &snapshot(&["a", "b"]),
+            &lock,
+            CaptureMode::Hook,
+            enqueue,
+        )
+        .unwrap();
+        let again = capture_locked(
+            "codex",
+            &state,
+            &destination,
+            &snapshot(&["a", "b"]),
+            &lock,
+            CaptureMode::Hook,
+            enqueue,
+        )
+        .unwrap();
+        let grown = capture_locked(
+            "codex",
+            &state,
+            &destination,
+            &snapshot(&["a", "b", "c"]),
+            &lock,
+            CaptureMode::Hook,
+            enqueue,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (first.queued.len(), again.queued.len(), grown.queued.len()),
+            (2, 0, 1)
+        );
+        assert_eq!(*queued.borrow(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_session_captured_for_one_control_plane_is_captured_again_for_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock =
+            SessionLock::acquire(&dir.path().join("s.lock"), dir.path().join("s.json")).unwrap();
+        let state = AgentState {
+            agent_name: "claude-code".into(),
+            capture_content: true,
+            chat_history: true,
+            hook_version: 4,
+            binding: None,
+        };
+        let server = |url: &str| QueueDestination {
+            cluster_name: "cluster".into(),
+            cluster_url: url.into(),
+            principal_id: uuid::Uuid::new_v4(),
+        };
+        let (server_1, server_2) = (server("https://one.example"), server("https://two.example"));
+        let snapshot = SessionSnapshot {
+            place: None,
+            session_id: "session".into(),
+            title: None,
+            turns: vec![turn("a", true), turn("b", true)],
+            parent: None,
+        };
+        let queued = std::cell::RefCell::new(Vec::new());
+        let capture = |destination: &QueueDestination| {
+            capture_locked(
+                "claude",
+                &state,
+                destination,
+                &snapshot,
+                &lock,
+                CaptureMode::Import,
+                |record| {
+                    queued.borrow_mut().push((
+                        record.destination.cluster_url.clone(),
+                        record.event.turn.id.clone(),
+                    ));
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .queued
+            .len()
+        };
+
+        let counts = (capture(&server_1), capture(&server_2), capture(&server_2));
+
+        assert_eq!(counts, (2, 2, 0));
+        let to_server_2: Vec<String> = queued
+            .borrow()
+            .iter()
+            .filter(|(url, _)| url == "https://two.example")
+            .map(|(_, turn)| turn.clone())
+            .collect();
+        assert_eq!(to_server_2, ["a", "b"]);
     }
 
     #[test]
@@ -336,6 +654,7 @@ mod tests {
         let state = super::super::state::AgentState {
             agent_name: "alice-claude-code".into(),
             capture_content: true,
+            chat_history: true,
             hook_version: 1,
             binding: Some(super::super::state::InstallationBinding {
                 cluster_name: "cluster-a".into(),
@@ -355,6 +674,7 @@ mod tests {
         let state = super::super::state::AgentState {
             agent_name: "alice-claude-code".into(),
             capture_content: true,
+            chat_history: true,
             hook_version: 1,
             binding: None,
         };
@@ -386,11 +706,19 @@ mod tests {
             association: nasiko_types::CodingAgentToolAssociation::Exact,
             timestamp_quality: nasiko_types::CodingAgentTimestampQuality::Exact,
         });
-        let first = canonical_event("claude", "claude-code", "same", &turn, false);
-        let second = canonical_event("claude", "claude-code", "same", &turn, false);
+        let session = SessionSnapshot {
+            place: None,
+            session_id: "same".into(),
+            title: Some("Claude session title".into()),
+            turns: vec![turn.clone()],
+            parent: None,
+        };
+        let first = canonical_event("claude", "claude-code", &session, &turn, false);
+        let second = canonical_event("claude", "claude-code", &session, &turn, false);
         assert_eq!(first.event_id, second.event_id);
         assert_eq!(first, second);
         assert_eq!(first.session.id, "claude:same");
+        assert!(first.session.title.is_none());
         assert!(first.turn.prompt.is_none());
         assert!(first.turn.response.is_none());
         assert_eq!(first.turn.tool_calls[0].name, "Read");
@@ -400,14 +728,49 @@ mod tests {
         assert!(first.validate().is_ok());
         assert_ne!(
             first.event_id,
-            canonical_event("opencode", "opencode", "same", &turn, false).event_id
+            canonical_event("opencode", "opencode", &session, &turn, false).event_id
         );
-        let content = canonical_event("claude", "claude-code", "same", &turn, true);
+        let content = canonical_event("claude", "claude-code", &session, &turn, true);
         assert_eq!(
             content.turn.tool_calls[0].arguments,
             Some(serde_json::json!({"path": "secret"}))
         );
+        assert_eq!(
+            content.session.title.as_deref(),
+            Some("Claude session title")
+        );
         assert!(content.validate().is_ok());
+    }
+
+    #[test]
+    fn a_subagent_session_event_carries_its_parent_and_only_its_own_turn() {
+        let child = turn("child-turn", true);
+        let session = SessionSnapshot {
+            place: None,
+            session_id: "parent:agent-a1".into(),
+            title: None,
+            turns: vec![child.clone()],
+            parent: super::super::model::subagent_parent(
+                "parent:agent-a1",
+                "parent",
+                Some("toolu_1"),
+                Some("Explore"),
+            ),
+        };
+
+        let event = canonical_event("claude", "claude-code", &session, &child, true);
+
+        let parent = event.session.parent.as_ref().unwrap();
+        assert_eq!(parent.source_id, "parent");
+        assert_eq!(parent.tool_call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(parent.agent_type.as_deref(), Some("Explore"));
+        assert_eq!(event.session.source_id, "parent:agent-a1");
+        assert_eq!(event.turn.llm_calls.len(), 1);
+        assert_eq!(
+            sanitized(event.clone()).session.parent,
+            event.session.parent
+        );
+        assert_eq!(event.validate(), Ok(()));
     }
 
     #[test]

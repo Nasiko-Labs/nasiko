@@ -23,13 +23,33 @@ fn flow_config_default_max_flow_tokens() {
 #[test]
 fn flow_config_default_flow_timeout_secs() {
     let cfg = FlowConfig::default();
-    assert_eq!(cfg.flow_timeout_secs, 120);
+    assert_eq!(cfg.flow_timeout_secs, 600);
 }
 
 #[test]
 fn flow_config_default_state_ttl_secs() {
     let cfg = FlowConfig::default();
-    assert_eq!(cfg.flow_state_ttl_secs, 300);
+    assert_eq!(cfg.flow_state_ttl_secs, 660);
+}
+
+/// The guard reads `started_at` out of the flow's Redis key, so a TTL at or
+/// below the timeout expires the state the timeout check depends on: the check
+/// then passes silently and the depth/fan-out counters reset mid-flow. The two
+/// must never be configured independently into that state.
+#[test]
+fn state_ttl_always_outlives_the_flow_timeout() {
+    for timeout in [1, 60, 120, 600, 3_600, 86_400] {
+        assert!(
+            nasiko_flow::state_ttl_for(timeout) > timeout,
+            "state TTL must outlive a {timeout}s flow timeout"
+        );
+    }
+}
+
+#[test]
+fn flow_config_default_state_ttl_outlives_its_own_timeout() {
+    let cfg = FlowConfig::default();
+    assert!(cfg.flow_state_ttl_secs > cfg.flow_timeout_secs);
 }
 
 // ── FlowRejection Display ──────────────────────────────────────────────────
@@ -110,7 +130,10 @@ fn flow_rejection_guard_unavailable_display() {
 fn unreachable_guard() -> FlowGuard {
     let client =
         redis::Client::open("redis://127.0.0.1:1/").expect("client creation always succeeds");
-    FlowGuard::new(client, FlowConfig::default())
+    FlowGuard::new(
+        nasiko_redis::SharedRedis::new(client),
+        FlowConfig::default(),
+    )
 }
 
 #[tokio::test]
@@ -171,7 +194,7 @@ fn guard_config_accessor() {
         ..FlowConfig::default()
     };
     let client = redis::Client::open("redis://127.0.0.1:1/").unwrap();
-    let guard = FlowGuard::new(client, cfg);
+    let guard = FlowGuard::new(nasiko_redis::SharedRedis::new(client), cfg);
     assert_eq!(guard.config().max_depth, 3);
 }
 
@@ -189,7 +212,7 @@ async fn guard_enforces_depth_limit() {
         max_depth: 2,
         ..FlowConfig::default()
     };
-    let guard = FlowGuard::new(client, config);
+    let guard = FlowGuard::new(nasiko_redis::SharedRedis::new(client), config);
 
     let ctx = FlowContext::new_root();
     guard.init_flow(&ctx, "agent-root").await;
@@ -217,7 +240,7 @@ async fn guard_enforces_fan_out_limit() {
         max_depth: 100,
         ..FlowConfig::default()
     };
-    let guard = FlowGuard::new(client, config);
+    let guard = FlowGuard::new(nasiko_redis::SharedRedis::new(client), config);
 
     let ctx = FlowContext::new_root();
     guard.init_flow(&ctx, "root").await;
@@ -242,7 +265,7 @@ async fn guard_allows_within_limits() {
         max_fan_out: 10,
         ..FlowConfig::default()
     };
-    let guard = FlowGuard::new(client, config);
+    let guard = FlowGuard::new(nasiko_redis::SharedRedis::new(client), config);
 
     let ctx = FlowContext::new_root();
     guard.init_flow(&ctx, "root").await;
@@ -257,7 +280,10 @@ async fn guard_allows_within_limits() {
 async fn guard_cycle_detected_via_check() {
     let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".into());
     let client = redis::Client::open(url).unwrap();
-    let guard = FlowGuard::new(client, FlowConfig::default());
+    let guard = FlowGuard::new(
+        nasiko_redis::SharedRedis::new(client),
+        FlowConfig::default(),
+    );
 
     let ctx = FlowContext::new_root();
     guard.init_flow(&ctx, "agent-a").await;
@@ -284,7 +310,7 @@ async fn guard_token_budget_exhausted() {
         max_flow_tokens: 100,
         ..FlowConfig::default()
     };
-    let guard = FlowGuard::new(client, config);
+    let guard = FlowGuard::new(nasiko_redis::SharedRedis::new(client), config);
 
     let ctx = FlowContext::new_root();
     guard.init_flow(&ctx, "root").await;
@@ -309,7 +335,7 @@ async fn guard_record_return_decrements_depth() {
         max_depth: 2,
         ..FlowConfig::default()
     };
-    let guard = FlowGuard::new(client, config);
+    let guard = FlowGuard::new(nasiko_redis::SharedRedis::new(client), config);
 
     let ctx = FlowContext::new_root();
     guard.init_flow(&ctx, "root").await;

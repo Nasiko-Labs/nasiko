@@ -15,9 +15,17 @@ path = "src/bin/llm-router.rs"
 [dependencies]
 # Internal — AES-GCM (per-user HKDF) decrypt of user_secrets via try_for_user
 nasiko-secrets.workspace = true
+nasiko-session-token.workspace = true
+nasiko-pricing.workspace = true
+nasiko-savings.workspace = true
+# Internal — structural payload compression at the egress seam (src/compress.rs)
+nasiko-compress.workspace = true
+# Internal — opt-in compact tool schemas at the egress seam (src/compact_tools.rs)
+nasiko-tool-compact.workspace = true
 
 # Web / async
 axum = { workspace = true }
+tower-http = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 
@@ -32,9 +40,17 @@ rand_distr = { workspace = true }
 
 # Storage & outbound HTTP (the crate owns these via LlmRouterCtx — no nasiko-server dep)
 sqlx = { workspace = true }
-reqwest = { workspace = true, features = ["json", "stream"] }
+reqwest = { workspace = true, features = ["json", "stream", "multipart"] }
 futures = { workspace = true }
 async-stream = { workspace = true }
+bytes = { workspace = true }
+base64 = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+
+# Word and Excel attachments read as text (src/providers/media/office.rs)
+zip = { workspace = true }
+quick-xml = { workspace = true }
 
 # Auth (agent-identity JWT verify)
 jsonwebtoken = { workspace = true }
@@ -45,6 +61,7 @@ uuid = { workspace = true }
 
 # Router decision cache (S3) — sticky (conv_id, agent_id) → model across turns/scale
 redis = { workspace = true }
+nasiko-redis = { workspace = true }
 
 # Errors / time / logging
 thiserror = { workspace = true }
@@ -57,5 +74,9 @@ tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
-base64 = { workspace = true }
 mockito = { workspace = true }
+tower = { workspace = true }
+zstd.workspace = true
+# examples/compact_tools_eval.rs: o200k_base token counts (measurement only; never a
+# dependency of the library or the router).
+tiktoken-rs = "=0.12.1"

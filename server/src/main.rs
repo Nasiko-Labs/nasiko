@@ -1,19 +1,22 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::Request;
+use axum::response::Response;
+use nasiko_server::spa::{self, Spa};
 use nasiko_server::telemetry::{TelemetryConfig, init_telemetry};
 use rust_embed::Embed;
 
+// `NASIKO_UI` is resolved by build.rs — see the comment there for why this
+// path cannot be a literal (this crate sits at a different depth in the public
+// repo, where the `oss/` prefix is stripped).
+//
+// One folder, not an overlay chain: a Vite build is self-contained. It carries
+// `index.html`, the hashed `assets/`, and the `routes.json` / `csp.json`
+// sidecars that `nasiko_server::spa` reads at startup.
 #[derive(Embed)]
-#[folder = "../ui/web/"]
+#[folder = "$NASIKO_UI/oss/app/dist/"]
 struct OssAssets;
-
-#[derive(Embed)]
-#[folder = "../ui/common/"]
-#[prefix = "common/"]
-struct CommonAssets;
 
 /// `depends_on: condition: service_healthy` guarantees Postgres itself is
 /// ready, but the container's own DNS resolution can still have a brief
@@ -22,14 +25,14 @@ struct CommonAssets;
 /// "temporary failure in name resolution" rather than a connection refusal.
 /// Retrying here absorbs that instead of crashing the whole server on a
 /// transient blip.
-async fn connect_to_postgres_with_retry(database_url: &str) -> sqlx::PgPool {
+async fn connect_to_postgres_with_retry(database_url: &str, max_connections: u32) -> sqlx::PgPool {
     const MAX_ATTEMPTS: u32 = 10;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
     let mut last_err = None;
     for attempt in 1..=MAX_ATTEMPTS {
         match sqlx::postgres::PgPoolOptions::new()
-            .max_connections(50)
+            .max_connections(max_connections)
             .connect(database_url)
             .await
         {
@@ -57,24 +60,57 @@ async fn connect_to_postgres_with_retry(database_url: &str) -> sqlx::PgPool {
 #[tokio::main]
 async fn main() {
     let _ = dotenvy::dotenv();
+    // Explicitly select ring as the Rustls crypto provider (the workspace
+    // convention). Required because sqlx/reqwest (ring) and the AWS SDK's HTTP
+    // client (aws-lc-rs) both pull in rustls, and rustls panics at first use if
+    // no provider is installed when multiple are compiled in — the redis client
+    // builds its rediss:// config through the process-default provider.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // First, so a panic anywhere in startup is reported too. Held until `main` returns.
+    let _error_reporting = nasiko_server::error_reporting::init(
+        nasiko_server::error_reporting::ErrorReportingConfig::from_env(),
+        "oss",
+    );
     let telemetry_config = TelemetryConfig::from_env();
     init_telemetry(&telemetry_config);
 
-    let config = nasiko_config::Config::from_env().expect("invalid config");
-    config
-        .validate_secrets_key()
-        .expect("invalid SECRETS_ENCRYPTION_KEY at startup");
+    let config = nasiko_config::Config::from_env()
+        .unwrap_or_else(|e| nasiko_config::exit_invalid_config(format!("{e:#}")));
+    if let Err(e) = config.validate_secrets_key() {
+        nasiko_config::exit_invalid_config(format!("SECRETS_ENCRYPTION_KEY: {e}"));
+    }
+    config.warn_unset_optional_keys();
     let bind = config.bind.clone();
 
     // Build DB pool early so it can be shared with auth services. Raised from sqlx's
     // default of 10 — load testing showed 10 saturates under a few hundred concurrent
     // requests (server CPU stays idle while sqlx's own acquire-timeout logs show
     // requests queuing tens of seconds for a connection).
-    let db = connect_to_postgres_with_retry(&config.database_url).await;
+    let db =
+        connect_to_postgres_with_retry(&config.database_url, config.database_max_connections).await;
 
-    let jwt_secret = std::env::var("JWT_SECRET").expect("JWT_SECRET must be set");
+    let jwt_secret = nasiko_utils::required_env("JWT_SECRET")
+        .unwrap_or_else(|e| nasiko_config::exit_invalid_config(e));
     let auth: Arc<dyn nasiko_auth::AuthService> =
         Arc::new(nasiko_auth::AuthServiceImpl::new(db.clone(), jwt_secret));
+
+    // Built before the runtime because the Docker runtime's `ImageSource` reads
+    // the same store the registry writes; one instance, handed to both.
+    //
+    // This edition ships the S3-compatible backend only. A provider it cannot
+    // serve must stop the boot rather than fall through to S3, which would
+    // write every artifact to a store the operator did not ask for and only
+    // surface once the intended one turned out to be empty.
+    if !nasiko_config::uses_s3_storage(&config.storage_provider) {
+        panic!(
+            "STORAGE_PROVIDER={} is not available in this edition, which ships the \
+             S3-compatible object store only. Leave STORAGE_PROVIDER unset or set it to 's3'.",
+            config.storage_provider
+        );
+    }
+    let oci_storage: Arc<dyn nasiko_runtime::BlobStore> =
+        Arc::new(nasiko_oci::storage::S3Storage::from_env(config.oci_storage_bucket.clone()).await);
 
     let runtime: Arc<dyn nasiko_runtime::ContainerRuntime> = match config.agent_runtime.as_str() {
         "simulated" => {
@@ -83,81 +119,86 @@ async fn main() {
             Arc::new(nasiko_runtime::SimulatedRuntime::new(sim_agent_url))
         }
         _ => Arc::new(
-            nasiko_server::runtime::build_docker_runtime(&config, db.clone())
+            nasiko_server::runtime::build_docker_runtime(&config, db.clone(), oci_storage.clone())
                 .await
                 .expect("failed to create Docker runtime"),
         ),
     };
 
+    let image_source: Arc<dyn nasiko_runtime::ImageSource> = Arc::new(nasiko_oci::OciState::new(
+        db.clone(),
+        oci_storage.clone(),
+        config.agent_image_registry.clone(),
+    ));
+    let docker_sandbox =
+        nasiko_server::sandbox_wiring::connect_docker_sandbox(&config, Some(image_source)).await;
+    let sandbox = nasiko_server::sandbox_wiring::build_sandbox_provider(&config, docker_sandbox);
+
     nasiko_server::state::AppState::run_migrations(&db).await;
-    let state =
-        nasiko_server::state::AppState::from_config_with_db(config, auth, runtime, db).await;
+    let agent_scaling = Arc::new(nasiko_server::agent_scaling::SingleReplica::new(
+        runtime.clone(),
+        db.clone(),
+    ));
+    let state = nasiko_server::state::AppState::from_config_with_sandbox(
+        config,
+        auth,
+        runtime,
+        oci_storage,
+        db,
+        agent_scaling,
+        sandbox,
+    )
+    .await;
     state.init().await;
+    // Replay evals run their containers on the local daemon, when enabled.
+    if state.config.evals.enabled {
+        match nasiko_server::evals::runner::connect_docker_runner(&state.config).await {
+            Ok(runner) => state.batch_runner.install(runner),
+            Err(e) => tracing::error!(error = %e, "evals: no Docker daemon for eval jobs"),
+        }
+    }
+    nasiko_server::evals::spawn_worker(&state);
+    // Clear stale coding-agent session leases left by a prior crash, then keep
+    // reconciling session rows against live containers in the background.
+    nasiko_server::coding::spawn_reconciler(state.clone());
+    // Suspend harness sandboxes that have gone quiet.
+    nasiko_server::sessions::spawn_reaper(state.clone());
+    // Purge expired session-token revocations so the table only holds tokens that
+    // could still verify (the turn path records them; they self-expire anyway).
+    tokio::spawn(nasiko_server::coding::revocation::sweep_loop(
+        state.db.clone(),
+    ));
+    let shutdown = state.shutdown.clone();
+    let drain_delay = std::time::Duration::from_secs(state.config.shutdown_drain_delay_secs);
+    let grace = std::time::Duration::from_secs(state.config.shutdown_grace_secs);
+    tokio::spawn(nasiko_server::shutdown::drain_on_terminate(
+        shutdown.clone(),
+        drain_delay,
+    ));
     let app = nasiko_server::build_app(state, static_handler);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.unwrap();
     tracing::info!("nasiko-server (OSS) listening on {bind}");
-    axum::serve(listener, app).await.unwrap();
+    // Peer addresses (for per-address limits), an idle-connection limit and a drain on SIGTERM:
+    // see `serve` and `shutdown`.
+    nasiko_server::serve::serve(listener, app, shutdown, grace).await;
+    tracing::info!("nasiko-server stopped");
 }
 
-/// Short max-age lets repeat page loads skip the network entirely, while
-/// `must-revalidate` + the ETag bound staleness after a deploy to ~5 minutes
-/// instead of relying on users to hard-refresh (assets aren't content-hashed,
-/// so a stale cached JS/CSS file would silently run against a new backend).
-/// 5 min is safe at a once-a-day deploy cadence; revisit if deploys get more frequent.
-// Debug builds serve from disk (rust-embed), so nothing is cached there at all:
-// `just run` is for editing the frontend, and a UI change must show up on the
-// next reload with no hard-refresh and no stale module. `no-store` rather than
-// `no-cache` because the latter still stores and revalidates, which leaves room
-// for a stale ES module to be reused. Use `just run-prod` to exercise the
-// release headers below.
-const STATIC_CACHE_CONTROL: &str = if cfg!(debug_assertions) {
-    "no-store"
-} else {
-    "max-age=300, must-revalidate"
+/// The open-source shell loads no third-party script; its inline scripts are pinned by hash from
+/// `csp.json`. The one extra host is the Calendly frame on the free assessment's last step.
+const CSP_EXTRAS: spa::CspExtras = spa::CspExtras {
+    script_src: &[],
+    connect_src: &[],
+    img_src: &[],
+    // The free assessment's last step embeds the sales Calendly as a plain iframe (no script).
+    frame_src: &["https://calendly.com"],
 };
 
+/// Release caches the parsed manifest here; debug re-reads it per request so a
+/// `just build-ui` is picked up without a restart. See `spa::serve`.
+static SPA: OnceLock<Spa> = OnceLock::new();
+
 async fn static_handler(req: Request<Body>) -> Response {
-    let path = req.uri().path().trim_start_matches('/');
-    let path = if path.is_empty() { "index.html" } else { path };
-
-    if let Some(file) = OssAssets::get(path).or_else(|| CommonAssets::get(path)) {
-        let etag = format!("\"{}\"", hex::encode(file.metadata.sha256_hash()));
-        if req
-            .headers()
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            == Some(etag.as_str())
-        {
-            return (
-                StatusCode::NOT_MODIFIED,
-                [
-                    (header::CACHE_CONTROL, STATIC_CACHE_CONTROL.to_string()),
-                    (header::ETAG, etag),
-                ],
-            )
-                .into_response();
-        }
-
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        return (
-            [
-                (header::CONTENT_TYPE, mime.as_ref().to_string()),
-                (header::CACHE_CONTROL, STATIC_CACHE_CONTROL.to_string()),
-                (header::ETAG, etag),
-            ],
-            file.data,
-        )
-            .into_response();
-    }
-
-    if let Some(file) = OssAssets::get("404.html") {
-        return (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/html")],
-            file.data,
-        )
-            .into_response();
-    }
-    StatusCode::NOT_FOUND.into_response()
+    spa::serve::<OssAssets>(&req, &SPA, &CSP_EXTRAS)
 }

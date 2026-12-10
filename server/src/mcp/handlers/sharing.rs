@@ -30,7 +30,8 @@ pub fn grant_response(
     }
 }
 
-/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants.
+/// `GET /api/mcp/connectors/{id}/grants` — list a connector's grants. The people who can reach
+/// it come with their email addresses only for a caller who can manage users.
 #[utoipa::path(
     get,
     path = "/api/mcp/connectors/{id}/grants",
@@ -47,8 +48,10 @@ pub async fn list(
     AppPath(id): AppPath<Uuid>,
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
+    let shows_emails = state.auth.can_manage_users(&claims.clone().into()).await;
     Ok(ApiResponse::ok(
-        service::connectors::list_shares(&state, caller, claims.is_superuser, id).await?,
+        service::connectors::list_shares(&state, caller, claims.is_superuser, shows_emails, id)
+            .await?,
         "Connector grants retrieved successfully",
     ))
 }
@@ -282,9 +285,8 @@ pub struct ResolveShareTargetQuery {
 }
 
 /// `GET /api/mcp/share-targets/resolve?username=` — exact username → user_id,
-/// for `share add`/`share remove` to target someone outside the caller's own
-/// org-visibility scope (unlike `search_targets` above, this is intentionally
-/// NOT scoped — see `service::connectors::resolve_share_target`'s doc comment).
+/// for `share add`/`share remove`, within the caller's org-visibility scope like
+/// `search_targets` above (see `service::connectors::resolve_share_target`).
 #[utoipa::path(
     get,
     path = "/api/mcp/share-targets/resolve",
@@ -297,11 +299,11 @@ pub struct ResolveShareTargetQuery {
 )]
 pub async fn resolve_target(
     State(state): State<AppState>,
-    _claims: Claims,
+    claims: Claims,
     AppQuery(query): AppQuery<ResolveShareTargetQuery>,
 ) -> Result<ApiResponse, ApiError> {
     Ok(ApiResponse::ok(
-        service::connectors::resolve_share_target(&state, &query.username).await?,
+        service::connectors::resolve_share_target(&state, claims, &query.username).await?,
         "Share target resolved successfully",
     ))
 }

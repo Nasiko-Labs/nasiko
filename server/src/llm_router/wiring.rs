@@ -9,46 +9,35 @@
 
 use std::collections::HashMap;
 
-use sqlx::PgPool;
 use uuid::Uuid;
 
-/// Inject LLM gateway wiring into `env_vars` for `agent_id`, choosing the env-var set by
-/// the agent's `inbound_format` column (which SDK its code speaks). `owner_id` becomes the
-/// JWT `owner_id` claim for per-user secret resolution (`None`/nil ⇒ platform-key path).
+/// Inject LLM gateway wiring into `env_vars` for `agent_id`: the base URL and key of every
+/// SDK the router serves (OpenAI, Anthropic, Gemini). `owner_id` becomes the JWT `owner_id`
+/// claim for per-user secret resolution (`None`/nil ⇒ platform-key path).
 ///
 /// Best-effort: a configuration failure is logged and the deploy proceeds. Deploy is
 /// authoritative — when the gateway is configured, the injected `*_BASE_URL`/`*_API_KEY`
 /// overwrite any pre-existing values.
-pub async fn inject_agent_llm_env(
-    db: &PgPool,
+pub fn inject_agent_llm_env(
     env_vars: &mut HashMap<String, String>,
     agent_id: Uuid,
     owner_id: Option<Uuid>,
 ) {
-    let inbound_format = fetch_inbound_format(db, agent_id).await;
     let cfg = nasiko_llm_router::GatewayConfig::from_env();
     let ctx = nasiko_llm_router::LlmInjectCtx {
         agent_id: agent_id.to_string(),
         owner_id: owner_id.map(|u| u.to_string()).unwrap_or_default(),
-        inbound_format,
     };
     match nasiko_llm_router::inject_llm_env(env_vars, &ctx, &cfg) {
-        Ok(()) => tracing::info!(%agent_id, ?inbound_format, "injected LLM gateway wiring"),
+        Ok(()) => tracing::info!(%agent_id, "injected LLM gateway wiring"),
         Err(e) => {
-            tracing::warn!(%agent_id, error = %e, "skipped LLM gateway wiring (not configured)")
+            // `e` names the missing setting (AGENT_JWT_SECRET or LLM_GATEWAY_BASE_URL).
+            tracing::warn!(
+                %agent_id,
+                error = %e,
+                "skipped LLM gateway wiring: this agent's model calls won't go through the LLM \
+                 router, so it needs its own provider key"
+            )
         }
     }
-}
-
-/// Read `agents.inbound_format`; missing row / unknown value / query error → OpenAI
-/// (the backward-compatible default).
-async fn fetch_inbound_format(db: &PgPool, agent_id: Uuid) -> nasiko_llm_router::InboundFormat {
-    let raw: Option<String> = sqlx::query_scalar("SELECT inbound_format FROM agents WHERE id = $1")
-        .bind(agent_id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-    raw.map(|s| nasiko_llm_router::InboundFormat::from_label(&s))
-        .unwrap_or_default()
 }

@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 use crate::auth::Claims;
 use crate::state::AppState;
-use nasiko_orchestrator::providers::LLMProvider;
 
 use super::generator::{CapabilityGenerator, GeneratedCard, GeneratorError};
 
@@ -36,10 +35,17 @@ struct GenerateResponse {
 
 async fn generate(
     State(state): State<AppState>,
-    _claims: Claims,
+    claims: Claims,
     Json(body): Json<GenerateRequest>,
 ) -> impl IntoResponse {
-    let generator = make_generator(&state);
+    let user_id = match claims.user_uuid() {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let generator = match make_generator(&state, user_id).await {
+        Ok(g) => g,
+        Err(refusal) => return refusal,
+    };
     let agent_name = body.agent_name.as_deref().unwrap_or("unnamed-agent");
 
     match generator
@@ -106,7 +112,10 @@ async fn generate_and_apply(
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
 
-    let generator = make_generator(&state);
+    let generator = match make_generator(&state, owner_id).await {
+        Ok(g) => g,
+        Err(refusal) => return refusal,
+    };
 
     let (card, _result) = match generator.generate(&source_code, &agent_name, None).await {
         Ok(r) => r,
@@ -195,31 +204,12 @@ async fn resolve_source(
 }
 
 fn extract_text_from_zip(data: &[u8]) -> Result<String, zip::result::ZipError> {
+    use nasiko_utils::source_files::{MAX_SOURCE_FILE_BYTES, is_agent_source_file};
     use std::io::Read;
 
     let cursor = std::io::Cursor::new(data);
     let mut archive = zip::ZipArchive::new(cursor)?;
     let mut combined = String::new();
-
-    let code_extensions = [
-        "py",
-        "rs",
-        "ts",
-        "js",
-        "go",
-        "java",
-        "rb",
-        "ex",
-        "exs",
-        "toml",
-        "yaml",
-        "yml",
-        "json",
-        "md",
-        "txt",
-        "dockerfile",
-        "sh",
-    ];
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
@@ -227,15 +217,17 @@ fn extract_text_from_zip(data: &[u8]) -> Result<String, zip::result::ZipError> {
             continue;
         }
 
-        let name = file.name().to_string();
-        let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+        // One entry with a name zip rejects (e.g. not UTF-8) is skipped, not the whole archive.
+        let Ok(name) = file.name().map(|n| n.into_owned()) else {
+            continue;
+        };
+        let file_name = name.rsplit('/').next().unwrap_or(&name);
 
-        if !code_extensions.contains(&ext.as_str()) && !name.to_lowercase().contains("dockerfile") {
+        if !is_agent_source_file(file_name) {
             continue;
         }
 
-        // Skip large files (>50KB)
-        if file.size() > 50_000 {
+        if file.size() > MAX_SOURCE_FILE_BYTES {
             combined.push_str(&format!("\n--- {name} (skipped, too large) ---\n"));
             continue;
         }
@@ -250,19 +242,36 @@ fn extract_text_from_zip(data: &[u8]) -> Result<String, zip::result::ZipError> {
     Ok(combined)
 }
 
-fn make_generator(state: &AppState) -> CapabilityGenerator {
-    let provider = LLMProvider::from_env(state.http_client.clone());
+async fn make_generator(
+    state: &AppState,
+    user_id: Uuid,
+) -> Result<CapabilityGenerator, axum::response::Response> {
+    // No saved user key: the call goes through the in-process LLM router.
+    let provider = nasiko_orchestrator::user_key::routed_llm_provider(
+        &state.db,
+        state.http_client.clone(),
+        user_id,
+        Some(&state.llm_backend),
+        "capability_generation",
+    )
+    .await;
     // `state.config.capability_generator_model` is already loaded via
     // `env_or("CAPABILITY_GENERATOR_MODEL", "gpt-4o-mini")`
     // (oss/config/src/lib.rs) — read that resolved config value instead of
     // re-reading the env var here with a hardcoded placeholder
     // ("deepseek-v4-flash") that doesn't exist on a real OpenAI-compatible
     // endpoint and 404s every call once the env var is unset.
-    CapabilityGenerator::new(provider, state.config.capability_generator_model.clone())
+    Ok(CapabilityGenerator::new(
+        provider,
+        state.config.capability_generator_model.clone(),
+    ))
 }
 
 fn error_response(e: GeneratorError) -> axum::response::Response {
     let (status, message) = match &e {
+        GeneratorError::Provider(p) if p.is_rejected_key() => {
+            (StatusCode::BAD_GATEWAY, "OpenAI rejected the API key.")
+        }
         GeneratorError::Provider(_) => (
             StatusCode::BAD_GATEWAY,
             "capability generator provider error",

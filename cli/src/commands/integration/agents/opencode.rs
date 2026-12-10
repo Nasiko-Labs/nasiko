@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use super::super::catalog::{AgentSpec, Support};
 use super::super::launcher;
-use super::super::model::{LlmCall, SessionSnapshot, ToolCall, Turn};
+use super::super::model::{LlmCall, SessionSnapshot, ToolCall, Turn, subagent_parent};
 
-pub const INSTALL_VERSION: u32 = 4;
+pub const INSTALL_VERSION: u32 = 8;
 pub const SPEC: AgentSpec = AgentSpec {
     id: "opencode",
     display_name: "OpenCode",
@@ -25,10 +25,21 @@ pub const SPEC: AgentSpec = AgentSpec {
 
 const PLUGIN_NAME: &str = "nasiko-session-report.js";
 
+/// What the plugin sends (and an import rebuilds): a session's messages, and for a subagent's session
+/// the session that spawned it.
 #[derive(Debug, Deserialize)]
 struct HookPayload {
     session_id: String,
-    messages: Vec<Message>,
+    messages: Vec<Value>,
+    /// The spawning session, for a subagent's (OpenCode's `parentID`).
+    #[serde(default)]
+    parent_id: Option<String>,
+    /// The agent the session runs: a name, or an object naming it.
+    #[serde(default)]
+    agent: Option<Value>,
+    /// The parent's `task` tool call that spawned this session, when known.
+    #[serde(default)]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,10 +153,27 @@ pub fn snapshot(raw: &str) -> Result<SessionSnapshot> {
             raw.chars().take(200).collect::<String>()
         )
     })?;
+    let parent = payload.parent_id.as_deref().and_then(|parent_id| {
+        subagent_parent(
+            &payload.session_id,
+            parent_id,
+            payload.tool_call_id.as_deref(),
+            payload.agent.as_ref().and_then(agent_name),
+        )
+    });
+    let messages = normalize_messages(payload.messages)?;
     Ok(SessionSnapshot {
+        place: None,
         session_id: payload.session_id,
-        turns: turns_from_messages(&payload.messages),
+        title: None,
+        turns: turns_from_messages(&messages),
+        parent,
     })
+}
+
+/// An agent as OpenCode names it: the string itself, or an object's `name`.
+fn agent_name(agent: &Value) -> Option<&str> {
+    agent.as_str().or_else(|| agent.get("name")?.as_str())
 }
 
 fn plugin_path() -> PathBuf {
@@ -165,26 +193,54 @@ fn plugin_body(script: &Path) -> String {
     let script = serde_json::to_string(&script.to_string_lossy()).expect("serializable path");
     format!(
         r#"// Managed by nasiko - do not edit. nasiko-hook-version: {INSTALL_VERSION}
-export const NasikoSessionReporter = async ({{ client }}) => ({{
-  event: async ({{ event }}) => {{
-    if (event.type !== "session.idle") return
-    try {{
-      const response = await client.session.messages({{ path: {{ id: event.properties.sessionID }} }})
-      if (!response.data) return
-      const payload = JSON.stringify({{ session_id: event.properties.sessionID, messages: response.data }})
-      const process = Bun.spawn([{script}], {{
-        stdin: new TextEncoder().encode(payload), stdout: "ignore", stderr: "ignore",
-      }})
-      const completed = await Promise.race([
-        process.exited.then(() => true),
-        Bun.sleep(8000).then(() => false),
-      ])
-      if (!completed) process.unref()
-    }} catch {{
-      // Telemetry must never interrupt the coding session.
+export default {{
+  id: "nasiko.session-report",
+  async server({{ client }}) {{
+    // A session's parent and agent never change, so each is looked up once. A subagent's session
+    // carries its parent, which links it to the session that spawned it.
+    const sessions = new Map()
+    const sessionInfo = (sessionID) => {{
+      if (typeof client.session.get !== "function") return Promise.resolve({{}})
+      if (!sessions.has(sessionID)) {{
+        sessions.set(sessionID, client.session.get({{ path: {{ id: sessionID }} }}).then(
+          (response) => ({{
+            parent_id: response?.data?.parentID || undefined,
+            agent: response?.data?.agent || undefined,
+          }}),
+          () => {{
+            sessions.delete(sessionID)
+            return {{}}
+          }},
+        ))
+      }}
+      return sessions.get(sessionID)
+    }}
+    return {{
+      event: async ({{ event }}) => {{
+        if (event.type !== "session.idle") return
+        const sessionID = event.properties?.sessionID
+        if (!sessionID) return
+        try {{
+          const response = await client.session.messages({{ path: {{ id: sessionID }} }})
+          const messages = response?.data
+          if (!Array.isArray(messages)) return
+          const session = await sessionInfo(sessionID)
+          const payload = JSON.stringify({{ session_id: sessionID, ...session, messages }})
+          const process = Bun.spawn([{script}], {{
+            stdin: new TextEncoder().encode(payload), stdout: "ignore", stderr: "ignore",
+          }})
+          const completed = await Promise.race([
+            process.exited.then(() => true),
+            Bun.sleep(8000).then(() => false),
+          ])
+          if (!completed) process.unref()
+        }} catch {{
+          // Telemetry must never interrupt the coding session.
+        }}
+      }},
     }}
   }},
-}})
+}}
 "#
     )
 }
@@ -192,6 +248,144 @@ export const NasikoSessionReporter = async ({{ client }}) => ({{
 fn plugin_targets_script(body: &str, script: &Path) -> bool {
     let script = serde_json::to_string(&script.to_string_lossy()).expect("serializable path");
     body.contains(&format!("Bun.spawn([{script}]"))
+}
+
+fn normalize_messages(mut values: Vec<Value>) -> Result<Vec<Message>> {
+    // V2's session context is newest-first, while turn ownership is established
+    // by encountering the user message before its assistant responses.
+    values.sort_by_key(|value| {
+        value
+            .pointer("/info/time/created")
+            .or_else(|| value.pointer("/time/created"))
+            .and_then(Value::as_i64)
+            .unwrap_or_default()
+    });
+    let mut messages = Vec::new();
+    let mut parent_id = None;
+    for value in values {
+        if value.get("info").is_some() {
+            let message: Message = serde_json::from_value(value)
+                .context("OpenCode V1 session message has an unexpected shape")?;
+            if message.info.role == "user" {
+                parent_id = Some(message.info.id.clone());
+            }
+            messages.push(message);
+            continue;
+        }
+
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        match kind {
+            "user" => {
+                parent_id = Some(id.clone());
+                messages.push(Message {
+                    info: MessageInfo {
+                        id,
+                        role: "user".into(),
+                        parent_id: None,
+                        provider_id: None,
+                        model_id: None,
+                        finish: None,
+                        summary: None,
+                        error: None,
+                        time: serde_json::from_value(value["time"].clone()).unwrap_or_default(),
+                        tokens: Tokens::default(),
+                    },
+                    parts: vec![Part {
+                        kind: "text".into(),
+                        text: value.get("text").and_then(Value::as_str).map(str::to_owned),
+                        ignored: false,
+                        synthetic: false,
+                        call_id: None,
+                        tool: None,
+                        name: None,
+                        message_id: None,
+                        state: None,
+                    }],
+                });
+            }
+            "assistant" => {
+                let parts = value
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                        Some("text") => Some(Part {
+                            kind: "text".into(),
+                            text: part.get("text").and_then(Value::as_str).map(str::to_owned),
+                            ignored: false,
+                            synthetic: false,
+                            call_id: None,
+                            tool: None,
+                            name: None,
+                            message_id: None,
+                            state: None,
+                        }),
+                        Some("tool") => {
+                            let mut state = part.get("state").cloned().unwrap_or(Value::Null);
+                            if let (Some(state), Some(content)) = (
+                                state.as_object_mut(),
+                                part.get("state").and_then(|s| s.get("content")),
+                            ) {
+                                state.entry("output").or_insert_with(|| content.clone());
+                            }
+                            if let (Some(state), Some(time)) =
+                                (state.as_object_mut(), part.get("time"))
+                            {
+                                state.entry("time").or_insert_with(|| time.clone());
+                            }
+                            Some(Part {
+                                kind: "tool".into(),
+                                text: None,
+                                ignored: false,
+                                synthetic: false,
+                                call_id: part.get("id").and_then(Value::as_str).map(str::to_owned),
+                                tool: part.get("name").and_then(Value::as_str).map(str::to_owned),
+                                name: None,
+                                message_id: Some(id.clone()),
+                                state: Some(state),
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                messages.push(Message {
+                    info: MessageInfo {
+                        id,
+                        role: "assistant".into(),
+                        parent_id: parent_id.clone(),
+                        provider_id: value
+                            .pointer("/model/providerID")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        model_id: value
+                            .pointer("/model/id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        finish: value
+                            .get("finish")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        summary: None,
+                        error: value.get("error").cloned(),
+                        time: serde_json::from_value(value["time"].clone()).unwrap_or_default(),
+                        tokens: serde_json::from_value(value["tokens"].clone()).unwrap_or_default(),
+                    },
+                    parts,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(messages)
 }
 
 fn turns_from_messages(messages: &[Message]) -> Vec<Turn> {
@@ -253,6 +447,7 @@ fn turns_from_messages(messages: &[Message]) -> Vec<Turn> {
                         .saturating_add(token(info.tokens.reasoning)),
                     cache_read_tokens: token(info.tokens.cache.read),
                     cache_creation_tokens: token(info.tokens.cache.write),
+                    accounting: None,
                     started_at,
                     ended_at,
                 });
@@ -411,7 +606,15 @@ mod tests {
     #[test]
     fn plugin_bounds_its_wait_for_the_reporter() {
         let body = plugin_body(Path::new("/tmp/report script"));
+        assert!(body.contains("export default"));
+        assert!(body.contains("id: \"nasiko.session-report\""));
+        assert!(body.contains("async server({ client })"));
+        assert!(body.contains("event.properties?.sessionID"));
+        assert!(body.contains("client.session.messages({ path: { id: sessionID } })"));
+        assert!(!body.contains("setup(ctx)"));
         assert!(body.contains("session.idle"));
+        assert!(body.contains("client.session.get({ path: { id: sessionID } })"));
+        assert!(body.contains("parent_id: response?.data?.parentID"));
         assert!(body.contains("process.exited.then"));
         assert_eq!(launcher::version_marker(&body), Some(INSTALL_VERSION));
         assert!(body.contains("Bun.sleep(8000)"));
@@ -421,6 +624,98 @@ mod tests {
             Path::new("/tmp/report script")
         ));
         assert!(!plugin_targets_script(&body, Path::new("/tmp/old script")));
+    }
+
+    #[test]
+    fn a_subagent_session_is_linked_to_the_session_that_spawned_it() {
+        let payload = r#"{"session_id":"ses_child","parent_id":"ses_root","agent":"explore","tool_call_id":"call-1","messages":[
+          {"info":{"id":"u","role":"user","time":{"created":1000}},"parts":[{"type":"text","text":"Look"}]},
+          {"info":{"id":"a","role":"assistant","parentID":"u","finish":"stop","time":{"created":1100,"completed":1200},"tokens":{"input":1,"output":1}},"parts":[{"type":"text","text":"Found"}]}
+        ]}"#;
+
+        let snapshot = snapshot(payload).unwrap();
+
+        let parent = snapshot.parent.unwrap();
+        assert_eq!(parent.source_id, "ses_root");
+        assert_eq!(parent.tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(parent.agent_type.as_deref(), Some("explore"));
+        let named =
+            r#"{"session_id":"c","parent_id":"p","agent":{"name":"general"},"messages":[]}"#;
+        assert_eq!(snapshot_agent_type(named).as_deref(), Some("general"));
+        let root = r#"{"session_id":"s","messages":[]}"#;
+        assert!(super::snapshot(root).unwrap().parent.is_none());
+    }
+
+    fn snapshot_agent_type(raw: &str) -> Option<String> {
+        snapshot(raw).unwrap().parent?.agent_type
+    }
+
+    /// Loads the plugin the way OpenCode does (default export with `server()`),
+    /// then drives one idle event through a fake client and a stubbed `Bun`.
+    #[test]
+    fn plugin_loads_and_reports_an_idle_session_when_node_is_available() {
+        let Ok(node) = which::which("node") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.mjs");
+        std::fs::write(&path, plugin_body(Path::new("/tmp/report script"))).unwrap();
+        let harness = r#"
+import { pathToFileURL } from "node:url"
+const spawned = []
+globalThis.Bun = {
+  spawn: (argv, options) => {
+    spawned.push({ argv, stdin: new TextDecoder().decode(options.stdin) })
+    return { exited: Promise.resolve(0), unref() {} }
+  },
+  sleep: () => new Promise(() => {}),
+}
+const plugin = (await import(pathToFileURL(process.argv[1]).href)).default
+if (typeof plugin?.server !== "function") throw new Error("default export lacks server()")
+const client = { session: {
+  messages: async ({ path }) => ({ data: [{ info: { id: path.id } }] }),
+  get: async ({ path }) => ({ data: { id: path.id, parentID: "ses_root" } }),
+} }
+const hooks = await plugin.server({ client })
+await hooks.event({ event: { type: "message.updated", properties: { sessionID: "ignored" } } })
+await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_1" } } })
+console.log(JSON.stringify({ id: plugin.id, spawned }))
+"#;
+        let output = std::process::Command::new(node)
+            .args(["--input-type=module", "-e", harness])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["id"], "nasiko.session-report");
+        let spawned = result["spawned"].as_array().unwrap();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0]["argv"][0], "/tmp/report script");
+        let payload: Value = serde_json::from_str(spawned[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["session_id"], "ses_1");
+        assert_eq!(payload["parent_id"], "ses_root");
+        assert_eq!(payload["messages"][0]["info"]["id"], "ses_1");
+    }
+
+    #[test]
+    fn parses_v2_session_context() {
+        let payload = r#"{"session_id":"s","messages":[
+          {"id":"msg_a","type":"assistant","time":{"created":1100,"completed":1500},"agent":"build","model":{"providerID":"openai","id":"gpt-5"},"finish":"stop","tokens":{"input":10,"output":4,"reasoning":1,"cache":{"read":2,"write":3}},"content":[
+            {"type":"tool","id":"call-1","name":"shell","time":{"created":1200,"completed":1300},"state":{"status":"completed","input":{"command":"redacted"},"content":[{"type":"text","text":"ok"}]}},
+            {"type":"text","text":"Done"}
+          ]},
+          {"id":"msg_u","type":"user","time":{"created":1000},"text":"Do it"}
+        ]}"#;
+        let snapshot = snapshot(payload).unwrap();
+        assert_eq!(snapshot.turns.len(), 1);
+        assert_eq!(snapshot.turns[0].response.as_deref(), Some("Done"));
+        assert_eq!(snapshot.turns[0].calls[0].output_tokens, 5);
+        assert_eq!(snapshot.turns[0].tool_calls[0].id, "call-1");
     }
 
     #[test]

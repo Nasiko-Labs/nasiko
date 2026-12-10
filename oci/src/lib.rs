@@ -8,11 +8,8 @@ pub mod storage;
 use std::sync::Arc;
 
 use axum::Router;
-use bytes::BytesMut;
-use dashmap::DashMap;
+use nasiko_runtime::BlobStore;
 use sqlx::PgPool;
-use storage::S3Storage;
-use uuid::Uuid;
 
 pub use authz::{
     BUILD_SERVICE_USERNAME, BuildServiceIdentity, Caller, CallerIdentity, PullOnlyIdentity, Writer,
@@ -21,19 +18,24 @@ pub use authz::{
 /// Shared state for the OCI registry.
 /// Construct this in the host binary. Pass to `axum_routes()` for the default
 /// orchestrator, or use the `ops` module directly for custom route wiring.
+///
+/// Holds no per-process state: an upload session lives in `oci_uploads` and its
+/// chunks in `storage`, so any replica can take any request of a session.
 #[derive(Clone)]
 pub struct OciState {
     pub pool: PgPool,
-    pub storage: S3Storage,
-    pub upload_buffers: Arc<DashMap<Uuid, BytesMut>>,
+    pub storage: Arc<dyn BlobStore>,
+    /// The host agent images are qualified with (`AGENT_IMAGE_REGISTRY`); empty when unset.
+    /// Only images on this host or with no host count as platform repositories.
+    pub platform_registry_host: String,
 }
 
 impl OciState {
-    pub fn new(pool: PgPool, storage: S3Storage) -> Self {
+    pub fn new(pool: PgPool, storage: Arc<dyn BlobStore>, platform_registry_host: String) -> Self {
         Self {
             pool,
             storage,
-            upload_buffers: Arc::new(DashMap::new()),
+            platform_registry_host,
         }
     }
 }

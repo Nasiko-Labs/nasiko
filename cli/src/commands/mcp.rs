@@ -3,11 +3,41 @@
 //! OAuth, and per-agent tool permissions.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::api::Client;
+
+/// `--oauth-send-resource`: whether authorize requests carry the RFC 8707 `resource` parameter.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum SendResourceArg {
+    /// Let discovery decide.
+    Auto,
+    True,
+    False,
+}
+
+impl SendResourceArg {
+    /// Registration treats an absent field as automatic, so `auto` sends nothing.
+    fn to_register_json(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::True => Some(true),
+            Self::False => Some(false),
+        }
+    }
+
+    /// On update an omitted field means unchanged, so `auto` must be an explicit null.
+    fn to_update_json(self) -> Value {
+        match self.to_register_json() {
+            Some(b) => Value::Bool(b),
+            None => Value::Null,
+        }
+    }
+}
 
 // ─── Shared helpers ─────────────────────────────────────────────────────────
 
@@ -45,6 +75,58 @@ fn resolve_agent_id(client: &Client, name_or_id: &str) -> Result<String> {
     }
 }
 
+fn resolve_connector_id(client: &Client, agent_id: &str, reference: &str) -> Result<String> {
+    if uuid::Uuid::parse_str(reference).is_ok() {
+        return Ok(reference.to_string());
+    }
+    let resp: Value = client.get_json(&format!("/mcp/agents/{agent_id}/connectors"))?;
+    let connectors = resp
+        .get("data")
+        .and_then(|v| v.get("connectors"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let id_of = |c: &Value| {
+        c.get("connector_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let named: Vec<String> = connectors
+        .iter()
+        .filter(|c| c.get("name").and_then(|v| v.as_str()) == Some(reference))
+        .filter_map(id_of)
+        .collect();
+    match named.as_slice() {
+        [id] => return Ok(id.clone()),
+        [] => {}
+        ids => bail!(
+            "connector name '{reference}' is ambiguous — {} connectors visible to this agent share it: {}. Use the connector ID instead.",
+            ids.len(),
+            ids.join(", ")
+        ),
+    }
+    if connectors
+        .iter()
+        .filter_map(id_of)
+        .any(|id| id == reference)
+    {
+        return Ok(reference.to_string());
+    }
+    let mut names: Vec<&str> = connectors
+        .iter()
+        .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        bail!("no connector '{reference}' is visible to this agent");
+    }
+    bail!(
+        "no connector '{reference}' is visible to this agent; visible: {}",
+        names.join(", ")
+    )
+}
+
 /// Parse repeatable `--header "Key: Value"` flags into a map.
 fn parse_headers(raw: &[String]) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
@@ -71,6 +153,17 @@ fn parse_kv_env(raw: &[String]) -> Result<HashMap<String, String>> {
         out.insert(k.to_string(), v.to_string());
     }
     Ok(out)
+}
+
+/// Whether registering a connector should ask for an OAuth client ID. Only a person at a
+/// terminal is asked; a script gets dynamic client registration, which is what leaving the
+/// prompt empty means.
+fn should_prompt_for_oauth_client(
+    auth_type: &str,
+    oauth_client_id: Option<&str>,
+    interactive: bool,
+) -> bool {
+    auth_type == "oauth2" && oauth_client_id.is_none() && interactive
 }
 
 fn confirm(prompt: &str, yes: bool) -> Result<bool> {
@@ -162,22 +255,85 @@ pub fn connect(
     let resp = resp.get("data").cloned().unwrap_or(Value::Null);
 
     let name = s(&resp, "name");
+    let connector_id = s(&resp, "connector_id");
     match resp.get("status").and_then(|v| v.as_str()) {
-        Some("connected") => println!(
-            "Connected to '{name}' (connector {}).",
-            s(&resp, "connector_id")
-        ),
-        Some("initiated") => println!(
-            "Composio authorization started for '{name}'.\n\nOpen this URL to finish connecting:\n\n  {}\n",
-            s(&resp, "oauth_url")
-        ),
-        Some("oauth_required") => println!(
-            "Authorization required for '{name}'.\n\nOpen this URL to finish connecting:\n\n  {}\n",
-            s(&resp, "authorization_url")
-        ),
+        Some("connected") => println!("Connected to '{name}' (connector {connector_id})."),
+        Some("initiated") => {
+            println!("Composio authorization started for '{name}'.");
+            finish_in_browser(&client, name, connector_id, s(&resp, "oauth_url"))?;
+        }
+        Some("oauth_required") => {
+            println!("Authorization required for '{name}'.");
+            finish_in_browser(&client, name, connector_id, s(&resp, "authorization_url"))?;
+        }
         other => println!("{}", other.unwrap_or("done")),
     }
     Ok(())
+}
+
+/// How long `connect` waits for the browser sign-in. Composio drops an unfinished link after
+/// ten minutes, so waiting longer could only end in a timeout.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
+const SIGN_IN_POLL: Duration = Duration::from_secs(2);
+
+/// Prints the sign-in URL, then — on a terminal — opens it and waits until the server marks
+/// the connection active. Without a terminal it only prints the URL, so a script never blocks
+/// on a sign-in nobody is there to do.
+fn finish_in_browser(client: &Client, name: &str, connector_id: &str, url: &str) -> Result<()> {
+    println!("\nOpen this URL to finish connecting:\n\n  {url}\n");
+    if !std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    crate::util::open_browser(url);
+    eprintln!("Opened your browser. Waiting for you to finish signing in (Ctrl-C to stop)...");
+    wait_for_connection(client, connector_id, SIGN_IN_WAIT, SIGN_IN_POLL)?;
+    println!("Connected to '{name}' (connector {connector_id}).");
+    Ok(())
+}
+
+/// Polls the caller's connections until `connector_id` is `ACTIVE`. Listing them is also what
+/// makes the server re-check a pending Composio link, so the poll itself advances the status.
+fn wait_for_connection(
+    client: &Client,
+    connector_id: &str,
+    wait: Duration,
+    poll: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match connection_status(client, connector_id)?.as_deref() {
+            Some("ACTIVE") => return Ok(()),
+            Some("EXPIRED") => bail!(
+                "the sign-in for connector {connector_id} failed or expired; run the command again"
+            ),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "stopped waiting after {} minutes; once you've signed in, check with `{} mcp connections`",
+                wait.as_secs() / 60,
+                crate::commands::local_agents::cli_name()
+            );
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// The caller's connection status for one connector, or `None` while it has none.
+fn connection_status(client: &Client, connector_id: &str) -> Result<Option<String>> {
+    let resp: Value = client.get_json("/mcp/connections")?;
+    let status = resp
+        .pointer("/data/connections")
+        .and_then(|v| v.as_array())
+        .and_then(|connections| {
+            connections
+                .iter()
+                .find(|c| c.get("connector_id").and_then(|v| v.as_str()) == Some(connector_id))
+        })
+        .and_then(|c| c.get("status"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    Ok(status)
 }
 
 pub fn connections(json: bool) -> Result<()> {
@@ -394,6 +550,9 @@ pub fn connector_probe(url: &str, json: bool) -> Result<()> {
             s(&data, "auth_type"),
             s(&data, "hint"),
         );
+        if let Some(public) = data.get("public_client").and_then(Value::as_bool) {
+            println!("  Public client (no secret needed): {public}");
+        }
     })
 }
 
@@ -413,36 +572,41 @@ pub fn connector_register(
     logo_url: Option<&str>,
     oauth_client_id: Option<&str>,
     oauth_client_secret: Option<&str>,
+    oauth_scopes: Option<&str>,
+    oauth_send_resource: Option<SendResourceArg>,
 ) -> Result<()> {
     let client = Client::from_active_cluster()?;
     let headers = parse_headers(headers)?;
 
     // Prompt for OAuth credentials when auth_type is oauth2 and none were supplied.
-    let (oauth_client_id, oauth_client_secret) =
-        if auth_type == "oauth2" && oauth_client_id.is_none() {
-            let cid: String = dialoguer::Input::new()
-                .with_prompt("OAuth client ID (leave empty for Dynamic Client Registration)")
-                .allow_empty(true)
-                .interact_text()?;
-            if cid.is_empty() {
-                (None, None)
-            } else {
-                let secret: String = dialoguer::Password::new()
-                    .with_prompt("OAuth client secret")
-                    .interact()?;
-                let secret = if secret.is_empty() {
-                    None
-                } else {
-                    Some(secret)
-                };
-                (Some(cid), secret)
-            }
+    let (oauth_client_id, oauth_client_secret) = if should_prompt_for_oauth_client(
+        auth_type,
+        oauth_client_id,
+        std::io::stdin().is_terminal(),
+    ) {
+        let cid: String = dialoguer::Input::new()
+            .with_prompt("OAuth client ID (leave empty for Dynamic Client Registration)")
+            .allow_empty(true)
+            .interact_text()?;
+        if cid.is_empty() {
+            (None, None)
         } else {
-            (
-                oauth_client_id.map(str::to_string),
-                oauth_client_secret.map(str::to_string),
-            )
-        };
+            let secret: String = dialoguer::Password::new()
+                .with_prompt("OAuth client secret (leave empty for a public client)")
+                .interact()?;
+            let secret = if secret.is_empty() {
+                None
+            } else {
+                Some(secret)
+            };
+            (Some(cid), secret)
+        }
+    } else {
+        (
+            oauth_client_id.map(str::to_string),
+            oauth_client_secret.map(str::to_string),
+        )
+    };
 
     let body = serde_json::json!({
         "name": name,
@@ -459,6 +623,8 @@ pub fn connector_register(
         "logo_url": logo_url,
         "oauth_client_id": oauth_client_id,
         "oauth_client_secret": oauth_client_secret,
+        "oauth_scopes": oauth_scopes,
+        "oauth_send_resource": oauth_send_resource.and_then(SendResourceArg::to_register_json),
     });
     let resp: Value = client.post_json("/mcp/connectors", &body)?;
     let resp = resp.get("data").cloned().unwrap_or(Value::Null);
@@ -492,10 +658,12 @@ pub fn connector_update(
     display_name: Option<&str>,
     logo_url: Option<&str>,
     active: Option<bool>,
+    oauth_scopes: Option<&str>,
+    oauth_send_resource: Option<SendResourceArg>,
 ) -> Result<()> {
     let client = Client::from_active_cluster()?;
     let headers = parse_headers(headers)?;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "name": name,
         "url": url,
         "transport": transport,
@@ -507,7 +675,12 @@ pub fn connector_update(
         "display_name": display_name,
         "logo_url": logo_url,
         "is_active": active,
+        "oauth_scopes": oauth_scopes,
     });
+    // A JSON null resets to automatic on update, so the key must be absent when the flag is.
+    if let Some(choice) = oauth_send_resource {
+        body["oauth_send_resource"] = choice.to_update_json();
+    }
     let resp: Value = client.patch_json(&format!("/mcp/connectors/{connector_id}"), &body)?;
     let resp = resp.get("data").cloned().unwrap_or(Value::Null);
     println!("Updated connector '{}' ({connector_id}).", s(&resp, "name"));
@@ -1090,15 +1263,16 @@ pub fn agent_tools_connectors(agent: &str, json: bool) -> Result<()> {
     })
 }
 
-fn set_connector_enabled(agent: &str, connector_id: &str, enabled: bool) -> Result<()> {
+fn set_connector_enabled(agent: &str, connector: &str, enabled: bool) -> Result<()> {
     let client = Client::from_active_cluster()?;
     let agent_id = resolve_agent_id(&client, agent)?;
+    let connector_id = resolve_connector_id(&client, &agent_id, connector)?;
     let _: Value = client.put_json(
         &format!("/mcp/agents/{agent_id}/connectors/{connector_id}"),
         &serde_json::json!({ "enabled": enabled }),
     )?;
     println!(
-        "Connector {connector_id} {} for agent '{agent}'.",
+        "Connector {connector} {} for agent '{agent}'.",
         if enabled { "enabled" } else { "disabled" }
     );
     Ok(())
@@ -1112,9 +1286,10 @@ pub fn agent_tools_disable(agent: &str, connector_id: &str) -> Result<()> {
     set_connector_enabled(agent, connector_id, false)
 }
 
-pub fn agent_tools_tools(agent: &str, connector_id: &str, json: bool) -> Result<()> {
+pub fn agent_tools_tools(agent: &str, connector: &str, json: bool) -> Result<()> {
     let client = Client::from_active_cluster()?;
     let agent_id = resolve_agent_id(&client, agent)?;
+    let connector_id = resolve_connector_id(&client, &agent_id, connector)?;
     let resp: Value = client.get_json(&format!(
         "/mcp/agents/{agent_id}/connectors/{connector_id}/tools"
     ))?;
@@ -1221,11 +1396,12 @@ pub fn agent_tools_set_rule(
 fn agent_tools_set_rule_with(
     client: &Client,
     agent: &str,
-    connector_id: &str,
+    connector: &str,
     pattern: &str,
     stance: &str,
 ) -> Result<()> {
     let agent_id = resolve_agent_id(client, agent)?;
+    let connector_id = resolve_connector_id(client, &agent_id, connector)?;
 
     let existing: Value = client.get_json(&format!("/mcp/agents/{agent_id}/tools"))?;
     let existing_rules = existing
@@ -1234,7 +1410,7 @@ fn agent_tools_set_rule_with(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let rules = merge_tool_rule(&existing_rules, connector_id, pattern, stance);
+    let rules = merge_tool_rule(&existing_rules, &connector_id, pattern, stance);
 
     let count = rules.len();
     let _: Value = client.put_json(
@@ -1242,7 +1418,7 @@ fn agent_tools_set_rule_with(
         &serde_json::json!({ "rules": rules }),
     )?;
     println!(
-        "Set '{pattern}' → {stance} for connector {connector_id} on agent '{agent}' ({count} rule(s) now active for this connector)."
+        "Set '{pattern}' → {stance} for connector {connector} on agent '{agent}' ({count} rule(s) now active for this connector)."
     );
     Ok(())
 }
@@ -1308,7 +1484,7 @@ fn connector_upload_with(
         queued.connector_id, queued.build_id
     );
     println!("Waiting for the server to build and deploy... (this can take a few minutes)");
-    client.poll_mcp_build_status(&queued.connector_id)?;
+    client.poll_mcp_build_status(&queued.build_id)?;
     println!("\nConnector '{name}' is live ({}).", queued.connector_id);
     println!("Run 'nasiko mcp agent-tools connectors <agent>' to grant an agent access to it.");
     Ok(())
@@ -1351,7 +1527,7 @@ fn connector_upload_github_with(
         queued.connector_id, queued.build_id
     );
     println!("Waiting for the server to clone, build, and deploy... (this can take a few minutes)");
-    client.poll_mcp_build_status(&queued.connector_id)?;
+    client.poll_mcp_build_status(&queued.build_id)?;
     println!("\nConnector '{name}' is live ({}).", queued.connector_id);
     println!("Run 'nasiko mcp agent-tools connectors <agent>' to grant an agent access to it.");
     Ok(())
@@ -1753,6 +1929,15 @@ mod tests {
     fn set_rule_sends_only_the_target_connectors_merged_rules() {
         let mut server = mockito::Server::new();
         let agent_id = "550e8400-e29b-41d4-a716-446655440000";
+        let _connectors = server
+            .mock(
+                "GET",
+                format!("/api/mcp/agents/{agent_id}/connectors").as_str(),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data": {"connectors": [{"connector_id": "conn-a", "name": "crm"}]}}"#)
+            .create();
 
         let _get = server
             .mock("GET", format!("/api/mcp/agents/{agent_id}/tools").as_str())
@@ -1794,6 +1979,15 @@ mod tests {
     fn set_rule_by_agent_name_resolves_before_reading_tools() {
         let mut server = mockito::Server::new();
         let agent_id = "550e8400-e29b-41d4-a716-446655440000";
+        let _connectors = server
+            .mock(
+                "GET",
+                format!("/api/mcp/agents/{agent_id}/connectors").as_str(),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data": {"connectors": [{"connector_id": "conn-a", "name": "crm"}]}}"#)
+            .create();
 
         let _agents = server
             .mock("GET", "/api/agents")
@@ -1818,6 +2012,69 @@ mod tests {
 
         let client = Client::for_test(&server.url(), None);
         agent_tools_set_rule_with(&client, "research-agent-1", "conn-a", "echo", "allow").unwrap();
+    }
+
+    fn connectors_server(body: &str) -> (mockito::ServerGuard, Client) {
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/api/mcp/agents/agent/connectors")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create();
+        let client = Client::for_test(&server.url(), None);
+        (server, client)
+    }
+
+    #[test]
+    fn a_connector_uuid_is_used_as_is_without_a_lookup() {
+        let client = Client::for_test("http://127.0.0.1:1", None);
+        let id = "650e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(resolve_connector_id(&client, "agent", id).unwrap(), id);
+    }
+
+    #[test]
+    fn a_connector_name_resolves_to_its_id() {
+        let (_server, client) = connectors_server(
+            r#"{"data": {"connectors": [
+                {"connector_id": "w-1", "name": "workspace"},
+                {"connector_id": "p-1", "name": "platform-control"}
+            ]}}"#,
+        );
+        assert_eq!(
+            resolve_connector_id(&client, "agent", "platform-control").unwrap(),
+            "p-1"
+        );
+        assert_eq!(
+            resolve_connector_id(&client, "agent", "w-1").unwrap(),
+            "w-1"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_or_unknown_connector_name_is_refused_with_the_choices() {
+        let (_server, client) = connectors_server(
+            r#"{"data": {"connectors": [
+                {"connector_id": "a-1", "name": "crm"},
+                {"connector_id": "a-2", "name": "crm"},
+                {"connector_id": "w-1", "name": "workspace"}
+            ]}}"#,
+        );
+        let ambiguous = resolve_connector_id(&client, "agent", "crm")
+            .unwrap_err()
+            .to_string();
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(ambiguous.contains("a-1, a-2"), "{ambiguous}");
+        let unknown = resolve_connector_id(&client, "agent", "nope")
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("visible: crm, workspace"), "{unknown}");
+
+        let (_server, client) = connectors_server(r#"{"data": {"connectors": []}}"#);
+        let none = resolve_connector_id(&client, "agent", "nope")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(none, "no connector 'nope' is visible to this agent");
     }
 
     #[test]
@@ -1911,12 +2168,26 @@ mod tests {
             .with_status(401)
             .with_body(r#"{"error":"session expired"}"#)
             .create();
-        let client = Client::for_test(&server.url(), None);
+        let client = Client::for_test(&server.url(), Some("stale-token"));
         let err = connections_with(&client, false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("401"), "got: {msg}");
         assert!(msg.contains("session expired"), "got: {msg}");
         assert!(msg.contains("nasiko auth login"), "got: {msg}");
+    }
+
+    #[test]
+    fn a_401_without_any_token_says_not_logged_in() {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/api/mcp/connections")
+            .with_status(401)
+            .with_body(r#"{"error":"missing token"}"#)
+            .create();
+        let client = Client::for_test(&server.url(), None);
+        let msg = connections_with(&client, false).unwrap_err().to_string();
+        assert!(msg.contains("not logged in to"), "got: {msg}");
+        assert!(msg.contains("auth login"), "got: {msg}");
     }
 
     #[test]
@@ -1957,6 +2228,44 @@ mod tests {
         path
     }
 
+    fn mock_connection_status(server: &mut mockito::Server, status: &str) -> mockito::Mock {
+        server
+            .mock("GET", "/api/mcp/connections")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                r#"{{"data":{{"connections":[{{"connector_id":"other","status":"ACTIVE"}},{{"connector_id":"c-1","status":"{status}"}}],"total":2}}}}"#
+            ))
+            .create()
+    }
+
+    #[test]
+    fn wait_for_connection_returns_once_active() {
+        let mut server = mockito::Server::new();
+        mock_connection_status(&mut server, "ACTIVE");
+        let client = Client::for_test(&server.url(), None);
+        wait_for_connection(&client, "c-1", Duration::ZERO, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn wait_for_connection_fails_on_expired() {
+        let mut server = mockito::Server::new();
+        mock_connection_status(&mut server, "EXPIRED");
+        let client = Client::for_test(&server.url(), None);
+        let err = wait_for_connection(&client, "c-1", Duration::from_secs(60), Duration::ZERO)
+            .unwrap_err();
+        assert!(err.to_string().contains("failed or expired"), "{err}");
+    }
+
+    #[test]
+    fn wait_for_connection_times_out_while_pending() {
+        let mut server = mockito::Server::new();
+        mock_connection_status(&mut server, "INITIATED");
+        let client = Client::for_test(&server.url(), None);
+        let err = wait_for_connection(&client, "c-1", Duration::ZERO, Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains("stopped waiting"), "{err}");
+    }
+
     #[test]
     fn connector_upload_with_queues_then_polls_to_running() {
         let zip_path = write_temp_zip("nasiko-cli-mcp-test-upload.zip");
@@ -1968,10 +2277,10 @@ mod tests {
             .with_body(r#"{"data":{"connector_id":"c-1","build_id":"b-1"},"status_code":202,"message":"MCP server build queued"}"#)
             .create();
         server
-            .mock("GET", "/api/mcp/connectors/c-1/build-status")
+            .mock("GET", "/api/mcp/connectors/uploads/b-1")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"data":{"build_status":"running"},"status_code":200,"message":"build status retrieved successfully"}"#)
+            .with_body(r#"{"data":{"upload_id":"b-1","connector_id":"c-1","connector_name":"my-server","status":"success"},"status_code":200,"message":"upload status retrieved successfully"}"#)
             .create();
         let client = Client::for_test(&server.url(), None);
         connector_upload_with(&client, &zip_path, "my-server", "v1", &HashMap::new()).unwrap();
@@ -1994,10 +2303,10 @@ mod tests {
             .with_body(r#"{"data":{"connector_id":"c-2","build_id":"b-2"},"status_code":202,"message":"MCP server build queued"}"#)
             .create();
         server
-            .mock("GET", "/api/mcp/connectors/c-2/build-status")
+            .mock("GET", "/api/mcp/connectors/uploads/b-2")
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"data":{"build_status":"running"},"status_code":200,"message":"build status retrieved successfully"}"#)
+            .with_body(r#"{"data":{"upload_id":"b-2","connector_id":"c-2","connector_name":"my-server","status":"success"},"status_code":200,"message":"upload status retrieved successfully"}"#)
             .create();
         let client = Client::for_test(&server.url(), None);
         connector_upload_github_with(
@@ -2281,5 +2590,17 @@ mod tests {
 
         let client = Client::for_test(&server.url(), None);
         connector_revoke_agent_with(&client, "conn-r", "worker-bot").unwrap();
+    }
+    #[test]
+    fn only_a_terminal_is_asked_for_an_oauth_client_id() {
+        assert!(should_prompt_for_oauth_client("oauth2", None, true));
+        // A script falls through to dynamic client registration.
+        assert!(!should_prompt_for_oauth_client("oauth2", None, false));
+    }
+
+    #[test]
+    fn a_supplied_client_id_or_another_auth_type_is_never_prompted_for() {
+        assert!(!should_prompt_for_oauth_client("oauth2", Some("id"), true));
+        assert!(!should_prompt_for_oauth_client("bearer", None, true));
     }
 }

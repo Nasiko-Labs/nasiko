@@ -19,6 +19,10 @@ fn cfg(url: String) -> MCPServerConfig {
         url,
         headers: HashMap::new(),
         transport: "streamable_http".into(),
+        trusted: false,
+        system: false,
+        tool_names: vec![],
+        instructions: None,
     }
 }
 
@@ -35,7 +39,7 @@ async fn generic_parses_application_json() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     let tools = provider
         .list_tools(
             &cfg(format!("{}/mcp", srv.url())),
@@ -61,7 +65,7 @@ async fn generic_parses_event_stream() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}});
     let resp = provider
         .request(
@@ -84,7 +88,7 @@ async fn generic_non_2xx_is_error() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
     assert!(
         provider
@@ -111,7 +115,7 @@ async fn generic_injects_auth_headers() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), "Bearer sk-xyz".to_string());
     let server = MCPServerConfig {
@@ -121,6 +125,10 @@ async fn generic_injects_auth_headers() {
         url: format!("{}/mcp", srv.url()),
         headers,
         transport: "streamable_http".into(),
+        trusted: false,
+        system: false,
+        tool_names: vec![],
+        instructions: None,
     };
     provider
         .list_tools(&server, std::time::Duration::from_secs(5), None)
@@ -141,7 +149,7 @@ async fn generic_propagates_traceparent_when_provided() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     provider
         .list_tools(
             &cfg(format!("{}/mcp", srv.url())),
@@ -165,7 +173,7 @@ async fn generic_omits_traceparent_when_absent() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     provider
         .list_tools(
             &cfg(format!("{}/mcp", srv.url())),
@@ -223,7 +231,7 @@ async fn generic_stateful_backend_negotiates_session() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     let tools = provider
         .list_tools(
             &cfg(format!("{}/mcp", srv.url())),
@@ -251,7 +259,7 @@ async fn generic_non_session_400_stays_error() {
         .create_async()
         .await;
 
-    let provider = GenericMcpProvider::new(reqwest::Client::new());
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), reqwest::Client::new());
     let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
     assert!(
         provider
@@ -471,33 +479,37 @@ async fn composio_check_status_not_found() {
 }
 
 #[tokio::test]
-async fn composio_list_toolkit_tools_scopes_to_requested_toolkit() {
-    // Reproduces the live finding: the server ignores `toolkit_slugs` and returns
-    // tools from unrelated toolkits (github request → 1password/21risk tools).
-    // The client must scope the result to the requested toolkit regardless.
+async fn composio_list_toolkit_tools_calls_v3_1_with_singular_toolkit_slug() {
+    // Guards the v3 → v3.1 migration (see `list_toolkit_tools`'s doc comment in
+    // composio.rs): v3's plural `toolkit_slugs` filter was unreliable, so the client must send
+    // v3.1's documented singular `toolkit_slug` against `/api/v3.1/tools` — not the old
+    // `/api/v3/tools` endpoint or the old plural param name.
     let mut srv = mockito::Server::new_async().await;
-    srv.mock("GET", mockito::Matcher::Regex("/api/v3/tools.*".into()))
+    let m = srv
+        .mock("GET", "/api/v3.1/tools")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "toolkit_slug".into(),
+            "github".into(),
+        ))
         .with_status(200)
         .with_body(
             r#"{"items":[
                 {"slug":"GITHUB_CREATE_AN_ISSUE","description":"create issue"},
-                {"slug":"GITHUB_LIST_REPOS","description":"list repos","toolkit":{"slug":"github"}},
-                {"slug":"_1PASSWORD_COUNT_COMPANIES","description":"unrelated"},
-                {"slug":"_21RISK_GET_COMPLIANCE","description":"unrelated","toolkit":{"slug":"21risk"}}
+                {"slug":"GITHUB_LIST_REPOS","description":"list repos","toolkit":{"slug":"github"}}
             ]}"#,
         )
         .create_async()
         .await;
+
     let tools = composio(srv.url())
         .list_toolkit_tools("github")
         .await
         .unwrap();
+
+    m.assert_async().await;
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(
-        names,
-        vec!["GITHUB_CREATE_AN_ISSUE", "GITHUB_LIST_REPOS"],
-        "only github tools may be returned"
-    );
+    assert_eq!(names, vec!["GITHUB_CREATE_AN_ISSUE", "GITHUB_LIST_REPOS"]);
+    assert_eq!(tools[0].description.as_deref(), Some("create issue"));
 }
 
 #[tokio::test]
@@ -587,4 +599,149 @@ async fn composio_patch_and_revoke_status_semantics() {
     let p2 = composio(srv2.url());
     assert!(!p2.patch_session("s2", &accounts).await.unwrap());
     assert!(!p2.revoke_connection("ca_2").await.unwrap());
+}
+
+// ─── SSRF-guard `trusted` split (Step 7) ─────────────────────────────────────
+//
+// The single most important test in the whole MCP-server-upload plan: proves
+// `trusted: true` configs route around the SSRF guard (as an uploaded-build
+// connector's platform-resolved container address must), while `trusted: false`
+// configs are still rejected exactly as before. Deliberately targets the mock
+// server via the *hostname* "localhost", not the literal IP "127.0.0.1" —
+// reqwest/hyper only invoke a custom DNS `Resolve` implementation (which is
+// where `GuardedResolver` lives) for hostnames; a literal IP in the URL bypasses
+// resolution entirely, which would make this test pass regardless of whether
+// the guard actually works.
+
+fn loopback_cfg(port: u16, trusted: bool) -> MCPServerConfig {
+    MCPServerConfig {
+        connector_id: Uuid::new_v4(),
+        kind: ServerType::Mcp,
+        name: "loopback-test".into(),
+        url: format!("http://localhost:{port}/mcp"),
+        headers: HashMap::new(),
+        transport: "streamable_http".into(),
+        trusted,
+        system: false,
+        tool_names: vec![],
+        instructions: None,
+    }
+}
+
+#[tokio::test]
+async fn trusted_config_bypasses_ssrf_guard_against_loopback() {
+    let mut srv = mockito::Server::new_async().await;
+    let port = srv.socket_address().port();
+    let m = srv
+        .mock("POST", "/mcp")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#)
+        .create_async()
+        .await;
+
+    let provider = GenericMcpProvider::new(
+        nasiko_mcp_gateway::net::guarded_http_client(),
+        reqwest::Client::new(),
+    );
+    let server = loopback_cfg(port, true);
+    provider
+        .list_tools(&server, std::time::Duration::from_secs(5), None)
+        .await
+        .expect("trusted=true must reach a loopback backend via the plain client");
+    m.assert_async().await;
+}
+
+#[tokio::test]
+async fn untrusted_config_is_still_rejected_by_ssrf_guard_against_loopback() {
+    let mut srv = mockito::Server::new_async().await;
+    let port = srv.socket_address().port();
+    // No mock registered — if the guard fails to reject, the request would 404,
+    // which would also fail the assertion below, but for the wrong reason. The
+    // guard must fail at DNS-resolution time, before any HTTP request is sent.
+    let _never_called = srv
+        .mock("POST", "/mcp")
+        .expect(0)
+        .with_status(200)
+        .create_async()
+        .await;
+
+    let provider = GenericMcpProvider::new(
+        nasiko_mcp_gateway::net::guarded_http_client(),
+        reqwest::Client::new(),
+    );
+    let server = loopback_cfg(port, false);
+    let err = provider
+        .list_tools(&server, std::time::Duration::from_secs(5), None)
+        .await
+        .expect_err("trusted=false must be rejected by the SSRF guard for a loopback address");
+    // reqwest wraps the resolver's error ("http error: error sending request...")
+    // so the guard's own message lives in the `source()` chain, not top-level
+    // Display — walk it to confirm this is genuinely GuardedResolver's rejection
+    // and not some other transport failure.
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&err);
+    let mut found = false;
+    while let Some(e) = cause {
+        if e.to_string().contains("did not resolve to any allowed") {
+            found = true;
+            break;
+        }
+        cause = e.source();
+    }
+    assert!(
+        found,
+        "expected the GuardedResolver's rejection in the error chain, got: {err}"
+    );
+    _never_called.assert_async().await;
+}
+
+/// User-registered servers get a new connection per request; Composio reuses one.
+#[tokio::test]
+async fn only_composio_reuses_connections() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (kind, expected) in [(ServerType::Mcp, 2), (ServerType::Composio, 1)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let mut buf = [0u8; 8192];
+                    while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                        if sock.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let provider = GenericMcpProvider::new(
+            nasiko_mcp_gateway::net::guarded_http_client_no_reuse(),
+            reqwest::Client::new(),
+        )
+        .with_composio_client(nasiko_mcp_gateway::net::guarded_http_client());
+        // The literal IP skips the guard's resolver.
+        let server = MCPServerConfig {
+            kind,
+            url: format!("http://{addr}/mcp"),
+            ..loopback_cfg(addr.port(), false)
+        };
+        for _ in 0..2 {
+            provider
+                .list_tools(&server, std::time::Duration::from_secs(5), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), expected, "{kind:?}");
+    }
 }

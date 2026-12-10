@@ -108,6 +108,7 @@ pub async fn seed(
             image: "bench/sim-agent:latest".into(),
             min_replicas: 1,
             max_replicas: 1,
+            replica_target: None,
             env_vars: HashMap::new(),
             ports: vec![8000],
             resources: None,
@@ -119,6 +120,9 @@ pub async fn seed(
             writable: false,
             writable_path: None,
             owner_id,
+            force_pull: false,
+            parkable: false,
+            overrides: Default::default(),
         };
         runtime
             .deploy(&spec)

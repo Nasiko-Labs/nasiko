@@ -1,35 +1,42 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::agent_lifecycle::SwappableAgentDeletionHook;
 use crate::state::AppState;
 
 const MAX_ATTEMPTS: i32 = 3;
-/// How old a job must be before it is considered stuck (not legitimately slow).
-/// Must exceed the runtime's build_timeout (Docker + K8s both default to 30 min).
-/// 2× headroom avoids false positives on large images.
-const STUCK_JOB_MINS: i64 = 60;
+/// How often a running job refreshes its `picked_at`, the lease that says some replica is still
+/// executing it.
+const LEASE_HEARTBEAT: Duration = Duration::from_secs(60);
+/// How long a job's lease may go unrefreshed before the job counts as stuck: its replica died or
+/// was killed mid-build. Several heartbeats, so one slow database write never trips it.
+const STUCK_JOB_MINS: i64 = 5;
 
 use super::update::{AgentVersionRow, execute_agent_rollback, execute_agent_update};
 use super::upload::{
     BuildJobPayload, McpBuildSourcePayload, execute_clone_and_deploy,
-    execute_github_clone_and_deploy, execute_upload_and_deploy,
+    execute_github_clone_and_deploy, execute_upload_and_deploy, open_job_env,
 };
 use crate::build::routes::execute_build;
 
 /// A job targets exactly one of an agent or an MCP connector — enforced by
 /// `chk_build_jobs_one_target` (`038_mcp_connector_uploads.sql`), so `agent_id`
 /// and `connector_id` are never both `Some`.
+///
+/// `pub` alongside [`claim_next_job`], so an integration test can assert *which*
+/// job a claim returned rather than only that one was returned.
 #[derive(Debug, sqlx::FromRow)]
-struct BuildJob {
-    id: Uuid,
-    agent_id: Option<Uuid>,
-    connector_id: Option<Uuid>,
-    payload: serde_json::Value,
-    attempt: i32,
+pub struct BuildJob {
+    pub id: Uuid,
+    pub agent_id: Option<Uuid>,
+    pub connector_id: Option<Uuid>,
+    pub payload: serde_json::Value,
+    pub attempt: i32,
 }
 
 /// Main build worker loop. Spawned once at server startup.
@@ -37,47 +44,50 @@ struct BuildJob {
 /// Receives notifications on `notify` when a new job is queued; also polls
 /// every 5 seconds as a fallback in case a notification is lost.
 ///
-/// A separate periodic sweep (every 10 minutes) re-runs `recover_stuck_jobs` to
+/// A separate periodic sweep (every minute) re-runs `recover_stuck_jobs` to
 /// catch jobs left `in_progress` by a crashed replica — without this, a multi-replica
 /// cluster where no replica restarts would leave stuck jobs stranded indefinitely.
 ///
-/// After each successful claim, drains the queue immediately before sleeping
-/// to avoid a 5-second lag when multiple jobs arrive in a burst.
+/// Drains the queue immediately after each wake-up rather than sleeping between
+/// jobs, so a burst of uploads doesn't pay the 5-second poll lag per job.
+///
+/// Up to `config.build_concurrency` jobs run at once. Two jobs for the *same*
+/// agent or connector never overlap — [`claim_next_job`] skips a target that
+/// already has a build in flight.
+///
+/// Stops claiming once the server drains (`state.shutdown`); jobs already running keep their
+/// leases until the process exits, and are recovered by another replica after that.
 pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
-    recover_stuck_jobs(&state.db).await;
+    recover_stuck_jobs(&state.db, &state.agent_deletion_hook).await;
 
     // First tick fires after the interval, not immediately — startup already ran recovery.
-    let recovery_start = tokio::time::Instant::now() + Duration::from_secs(10 * 60);
-    let mut recovery_tick = tokio::time::interval_at(recovery_start, Duration::from_secs(10 * 60));
+    let recovery_start = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut recovery_tick = tokio::time::interval_at(recovery_start, Duration::from_secs(60));
     recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    tracing::info!("build worker: started");
+    // Config clamps this to 1..=256, but the field is a plain `usize` that test
+    // and bench harnesses set by struct literal — a 0 would make the drain loop
+    // body unreachable and silently park the worker forever.
+    let concurrency = state.config.build_concurrency.max(1);
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
+    tracing::info!(concurrency, "build worker: started");
     loop {
-        tokio::select! {
-            msg = notify.recv() => {
-                if msg.is_none() {
-                    // Sender was dropped — server is shutting down.
-                    tracing::info!("build worker: notification channel closed, exiting");
-                    return;
-                }
-            }
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-            _ = recovery_tick.tick() => {
-                recover_stuck_jobs(&state.db).await;
-                // Fall through to the drain loop: recovered jobs are now pending.
-            }
+        if state.shutdown.is_cancelled() {
+            tracing::info!(
+                in_flight = tasks.len(),
+                "build worker: server stopping, no longer claiming"
+            );
+            return;
         }
-        // Drain: keep claiming jobs until the queue is empty.
-        // Claim runs in the outer task (minimal, no panic risk).
-        // Execute runs in a spawned task for panic isolation.
-        // Separating the two means we always have the job_id available in the panic arm,
-        // enabling immediate reset instead of waiting up to STUCK_JOB_MINS.
-        loop {
-            // Phase 1: claim (no panic risk — just DB reads/writes)
-            let job = match claim_next_job(&state).await {
+        // Drain: claim while there is a free slot and the queue has a claimable job.
+        // Claim runs here in the worker loop (minimal, no panic risk); execute runs
+        // in a spawned task so a panicking build can't take the worker down.
+        while tasks.len() < concurrency {
+            let job = match claim_next_job(&state.db).await {
                 Ok(Some(j)) => j,
                 Ok(None) => {
-                    tracing::debug!("build worker: queue empty");
+                    tracing::debug!("build worker: nothing claimable");
                     break;
                 }
                 Err(e) => {
@@ -98,7 +108,7 @@ pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
                 // without this call the target would stay in a non-terminal state forever
                 // with no path back (RUN-4, extended to MCP connectors).
                 if let Some(agent_id) = job.agent_id {
-                    fail_agent_terminal(&state.db, agent_id).await;
+                    fail_agent_terminal(&state.db, agent_id, &state.agent_deletion_hook).await;
                 } else if let Some(connector_id) = job.connector_id {
                     crate::mcp::build::fail_mcp_connector_terminal(&state.db, connector_id).await;
                 }
@@ -106,29 +116,98 @@ pub async fn run(state: AppState, mut notify: mpsc::Receiver<()>) {
                 continue; // try next job
             }
 
-            // Phase 2: execute in a spawned task (panic-isolated)
             let state_clone = state.clone();
-            match tokio::task::spawn(async move { execute_claimed_job(state_clone, job).await })
-                .await
-            {
-                Ok(()) => {} // job finished (success or failure recorded in DB by execute_claimed_job)
-                Err(ref e) if e.is_panic() => {
-                    tracing::error!(job_id = %job_id, "build worker: job panicked — resetting immediately");
-                    reset_panicked_job(&state.db, job_id, old_attempt).await;
+            let db = state.db.clone();
+            let deletion_hook = state.agent_deletion_hook.clone();
+            tasks.spawn(async move {
+                // Nested spawn keeps the panic-isolation contract: job_id and
+                // old_attempt stay in scope here, so a panicking build resets
+                // immediately instead of waiting out STUCK_JOB_MINS. The outer
+                // task only awaits and writes to the DB — it can't itself panic.
+                let execution = tokio::task::spawn(execute_claimed_job(state_clone, job));
+                let outcome = tokio::select! {
+                    outcome = execution => outcome,
+                    never = heartbeat_lease(&db, job_id, old_attempt + 1) => match never {},
+                };
+                match outcome {
+                    // Job finished; success or failure already recorded in the DB
+                    // by execute_claimed_job.
+                    Ok(()) => {}
+                    Err(ref e) if e.is_panic() => {
+                        tracing::error!(job_id = %job_id, "build worker: job panicked — resetting immediately");
+                        reset_panicked_job(&db, job_id, old_attempt, &deletion_hook).await;
+                    }
+                    // Only reachable if the inner task is aborted, which nothing
+                    // does — dropping its handle detaches rather than cancels.
+                    Err(_) => {}
                 }
-                Err(_) => break, // task cancelled (server shutdown)
+            });
+        }
+
+        tokio::select! {
+            _ = state.shutdown.cancelled() => {}
+            // A slot freed up — loop back and refill it without waiting for the poll.
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
+            msg = notify.recv() => {
+                if msg.is_none() {
+                    // Sender was dropped — server is shutting down. Return without
+                    // draining: in-flight jobs stay 'in_progress' and are re-queued by
+                    // recover_stuck_jobs on the next boot, exactly as they are today
+                    // when the runtime aborts them. Awaiting them instead could block
+                    // for a full build_timeout (30 min) only to be killed at the pod's
+                    // termination grace period.
+                    tracing::info!(in_flight = tasks.len(), "build worker: notification channel closed, exiting");
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = recovery_tick.tick() => {
+                recover_stuck_jobs(&state.db, &state.agent_deletion_hook).await;
+                // Fall through to the drain loop: recovered jobs are now pending.
             }
         }
     }
 }
 
-/// Handle jobs left `in_progress` for longer than `STUCK_JOB_MINS`.
+/// Refresh a running job's lease every [`LEASE_HEARTBEAT`] until dropped (the job finished).
 ///
-/// Called at startup and periodically (every 10 min) so stuck jobs from a crashed
-/// replica are recovered without requiring a server restart.
-/// The `make_interval` form keeps the threshold in one place rather than
-/// embedding it as a string literal in two separate SQL statements.
-async fn recover_stuck_jobs(db: &PgPool) {
+/// Fenced on `attempt`: if this replica stalled long enough for the lease to lapse and another
+/// replica re-claimed the job, the attempt has moved on and this beat changes nothing.
+async fn heartbeat_lease(db: &PgPool, job_id: Uuid, attempt: i32) -> std::convert::Infallible {
+    let mut beat = tokio::time::interval(LEASE_HEARTBEAT);
+    beat.tick().await; // the claim itself just set picked_at
+    loop {
+        beat.tick().await;
+        let renewed = sqlx::query(
+            "UPDATE build_jobs SET picked_at = now()
+             WHERE id = $1 AND status = 'in_progress' AND attempt = $2",
+        )
+        .bind(job_id)
+        .bind(attempt)
+        .execute(db)
+        .await;
+        match renewed {
+            Ok(r) if r.rows_affected() == 0 => {
+                tracing::warn!(job_id = %job_id, "build worker: job lease lost to another replica");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(job_id = %job_id, error = %e, "build worker: lease heartbeat failed")
+            }
+        }
+    }
+}
+
+/// Handle jobs whose lease (`picked_at`, refreshed by [`heartbeat_lease`] while the job runs)
+/// has gone unrefreshed for `STUCK_JOB_MINS`: the replica running them died.
+///
+/// Called at startup and every minute so stuck jobs from a crashed replica are recovered without
+/// requiring a server restart. The `make_interval` form keeps the threshold in one place rather
+/// than embedding it as a string literal in two separate SQL statements.
+///
+/// A job running on any replica, this one included, is refreshing its lease and so is never
+/// swept, however long the build takes.
+async fn recover_stuck_jobs(db: &PgPool, deletion_hook: &Arc<SwappableAgentDeletionHook>) {
     // Permanently fail exhausted jobs (>= MAX_ATTEMPTS attempts already made).
     // RETURNING agent_id, connector_id so we can also drive the target to a
     // terminal state (RUN-4, extended to MCP connectors) — otherwise its
@@ -146,7 +225,7 @@ async fn recover_stuck_jobs(db: &PgPool) {
         Ok(rows) => {
             for (agent_id, connector_id) in rows {
                 if let Some(agent_id) = agent_id {
-                    fail_agent_terminal(db, agent_id).await;
+                    fail_agent_terminal(db, agent_id, deletion_hook).await;
                 } else if let Some(connector_id) = connector_id {
                     crate::mcp::build::fail_mcp_connector_terminal(db, connector_id).await;
                 }
@@ -178,19 +257,82 @@ async fn recover_stuck_jobs(db: &PgPool) {
 /// Claim one pending job from the queue.
 ///
 /// Sets status to `in_progress` and increments attempt within a transaction.
-/// Returns `Ok(None)` if the queue is empty. The returned `job.attempt` is the
-/// pre-increment value; the DB now holds `attempt + 1`.
-async fn claim_next_job(state: &AppState) -> anyhow::Result<Option<BuildJob>> {
-    let mut tx = state.db.begin().await?;
+/// Returns `Ok(None)` if the queue holds nothing claimable. The returned
+/// `job.attempt` is the pre-increment value; the DB now holds `attempt + 1`.
+///
+/// `FOR UPDATE SKIP LOCKED` stops two claimers taking the *same* row, across
+/// this worker's slots and across replicas.
+///
+/// The same-target clause below reads committed state, so on its own it would
+/// leave a window across replicas: a claim transaction that has not yet
+/// committed is invisible to another replica's subquery, so both could claim
+/// siblings of one target. The advisory lock closes that by serializing the
+/// read-then-write per target, which is why the two clauses are both needed.
+///
+/// `pub` (not `pub(crate)`) so the same-target clause is directly testable from
+/// an integration test — same reasoning as [`infer_build_status`]. Takes the
+/// pool rather than `AppState` because that is all it touches, which also lets
+/// a test drive it against a bare migrated database with no worker running.
+pub async fn claim_next_job(db: &PgPool) -> anyhow::Result<Option<BuildJob>> {
+    let mut tx = db.begin().await?;
 
+    // The NOT EXISTS clause serializes per target. Two builds of the same agent
+    // resolve to the same `image_tag` (`agents::build_image_tag` is
+    // name + version) and would deploy the same container_id, so running them
+    // concurrently makes the surviving image nondeterministic. The serial
+    // worker used to prevent this implicitly; with build_concurrency > 1 it has
+    // to be explicit.
+    //
+    // Skipped, not failed: the row stays 'pending' and is claimed on a later
+    // drain pass once its in-flight sibling finishes.
+    //
+    // Bounded by STUCK_JOB_MINS so an orphan can't block a target forever: a
+    // replica SIGKILLed mid-build leaves an 'in_progress' row nobody will ever
+    // complete, and without this bound every later build of that agent would
+    // wait for the recovery sweep to clear it. Past the threshold the row is
+    // about to be swept anyway, so it stops counting as a live sibling.
+    //
+    // NOT EXISTS rather than NOT IN: `=` is NULL-safe, so a job targeting an
+    // agent is never blocked by an in-flight connector job (and vice versa)
+    // without needing IS NOT NULL guards. Every row sets exactly one of the two
+    // columns — enforced by `chk_build_jobs_one_target`.
+    //
+    // The advisory lock makes the same-target rule hold across replicas too.
+    // NOT EXISTS reads committed state, so two replicas can both pass it before
+    // either commits; taking a lock keyed on the target id serializes the
+    // read-then-write, and the loser's subquery then sees the winner's
+    // 'in_progress' row. `try_` (not the blocking form) keeps the existing
+    // semantics: a contended target yields false, the row is filtered out and
+    // stays 'pending' for the next drain, rather than holding the transaction
+    // open. The lock is released when this transaction ends, a moment later.
+    //
+    // Note the predicate runs on every candidate row the scan considers, not
+    // only the one LIMIT returns, so a busy queue briefly holds a lock per
+    // candidate. Harmless — they last until this transaction commits — but it
+    // means a concurrent replica can come up empty while work exists and pick
+    // it up on the next drain instead.
+    //
+    // The 'a:'/'c:' prefixes keep the two id spaces apart, so an agent and a
+    // connector that happened to share a UUID can't collide on one lock key.
+    // COALESCE picks whichever column is set — exactly one always is.
     let job = sqlx::query_as::<_, BuildJob>(
         "SELECT id, agent_id, connector_id, payload, attempt
-         FROM build_jobs
+         FROM build_jobs j
          WHERE status = 'pending'
-         ORDER BY created_at
+           AND NOT EXISTS (
+                 SELECT 1 FROM build_jobs b
+                 WHERE b.status = 'in_progress'
+                   AND b.picked_at > now() - make_interval(mins => $1::int)
+                   AND (b.agent_id = j.agent_id OR b.connector_id = j.connector_id)
+               )
+           AND pg_try_advisory_xact_lock(
+                 hashtext(coalesce('a:' || j.agent_id::text, 'c:' || j.connector_id::text))
+               )
+         ORDER BY created_at, id
          FOR UPDATE SKIP LOCKED
          LIMIT 1",
     )
+    .bind(STUCK_JOB_MINS)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -248,15 +390,35 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
             image_tag,
             ports,
             env,
+            env_encrypted,
             writable,
             writable_path,
+            workload_kind,
+            prior_version,
+            prior_image,
+            prior_status,
         } => {
-            let mut platform_env = state.agent_env(agent_id).await;
-            platform_env.extend(env);
+            let job_env = match open_job_env(owner_id, env, env_encrypted) {
+                Ok(env) => env,
+                Err(e) => {
+                    tracing::error!(job_id = %job.id, %agent_id, %e, "build worker: job env does not decrypt, failing");
+                    mark_job(
+                        &state.db,
+                        job.id,
+                        "failed",
+                        Some("job env could not be decrypted"),
+                    )
+                    .await;
+                    fail_agent_terminal(&state.db, agent_id, &state.agent_deletion_hook).await;
+                    return;
+                }
+            };
+            // Empty (old job rows) or unrecognized → `Agent`, the pre-existing
+            // behavior.
+            let workload_kind =
+                nasiko_runtime::WorkloadKind::from_db_str(&workload_kind).unwrap_or_default();
             execute_upload_and_deploy(
-                state.runtime.clone(),
-                state.db.clone(),
-                state.http_client.clone(),
+                &state,
                 build_id,
                 agent_id,
                 owner_id,
@@ -265,16 +427,13 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                 std::path::PathBuf::from(&zip_path),
                 image_tag,
                 ports,
-                platform_env,
-                // Inject server LLM secrets at execution — not persisted in the payload (RUN-5).
-                state.config.openai_api_key.clone(),
-                state.config.openai_base_url.clone(),
-                state.config.agent_runtime.clone(),
-                state.config.agent_image_registry.clone(),
-                state.config.agent_max_replicas,
+                job_env,
                 writable,
                 writable_path,
-                state.config.agent_default_memory.clone(),
+                workload_kind,
+                prior_version,
+                prior_image,
+                prior_status,
             )
             .await;
         }
@@ -290,6 +449,7 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
             new_version,
             prev_version,
             prev_image,
+            prev_status,
             changelog,
             writable,
             writable_path,
@@ -323,6 +483,7 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                 new_version,
                 prev_version,
                 prev_image,
+                prev_status,
                 changelog,
                 writable,
                 writable_path,
@@ -369,33 +530,29 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
             upload_id,
             name,
             tar_gz_path,
-            image_tag,
+            image_tag: _,
             ports,
             env,
         } => {
-            let mut platform_env = state.agent_env(agent_id).await;
-            platform_env.extend(env);
             // This legacy job variant is never actually enqueued anymore
             // (superseded by `GithubClone`), kept for in-flight compat.
             execute_clone_and_deploy(
-                state.runtime.clone(),
-                state.db.clone(),
-                state.http_client.clone(),
+                &state,
                 build_id,
                 agent_id,
                 owner_id,
                 upload_id,
                 name,
                 std::path::PathBuf::from(&tar_gz_path),
-                image_tag,
                 ports,
-                platform_env,
-                state.config.openai_api_key.clone(),
-                state.config.openai_base_url.clone(),
-                state.config.agent_runtime.clone(),
-                state.config.agent_image_registry.clone(),
-                state.config.agent_max_replicas,
-                state.config.agent_default_memory.clone(),
+                env,
+                None,
+                // This legacy job variant is never actually enqueued
+                // anymore (superseded by `GithubClone`), so there's no
+                // snapshot to restore on a version conflict.
+                None,
+                None,
+                None,
             )
             .await;
         }
@@ -455,6 +612,7 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                 state.http_client.clone(),
                 state.config.git_clone_allowed_hosts.clone(),
                 state.config.capability_generator_model.clone(),
+                state.llm_backend.clone(),
             )
             .await;
         }
@@ -498,6 +656,10 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
                 state.config.mcp_description_model.clone(),
             )
             .await;
+            // Rebuild search index so newly synced tools are discoverable.
+            if let Err(e) = state.mcp.search_index.rebuild(&state.db).await {
+                tracing::warn!(%e, "search index rebuild after MCP build failed");
+            }
         }
     }
 
@@ -528,6 +690,9 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
     };
 
     mark_job(&state.db, job.id, status, err.as_deref()).await;
+    if let (Some(agent_id), "done") = (job.agent_id, status) {
+        super::sandbox_smoke::smoke_after_build(&state, agent_id, build_id).await;
+    }
     // If the agent was deleted mid-build, the cascade will have deleted this build_jobs row —
     // the UPDATE above is a no-op (0 rows affected) and that's fine.
 }
@@ -537,7 +702,12 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
 /// `old_attempt` is the pre-increment value from the claim. The DB now holds `old_attempt + 1`.
 /// If that value is at or above `MAX_ATTEMPTS`, the job is permanently failed;
 /// otherwise it is reset to `pending` for immediate retry.
-async fn reset_panicked_job(db: &PgPool, job_id: Uuid, old_attempt: i32) {
+async fn reset_panicked_job(
+    db: &PgPool,
+    job_id: Uuid,
+    old_attempt: i32,
+    deletion_hook: &Arc<SwappableAgentDeletionHook>,
+) {
     if old_attempt >= MAX_ATTEMPTS {
         mark_job(db, job_id, "failed", Some("job panicked during execution")).await;
         // Also terminalize the agent/connector so any waiting SSE/poll stops (RUN-4,
@@ -551,7 +721,7 @@ async fn reset_panicked_job(db: &PgPool, job_id: Uuid, old_attempt: i32) {
             .await
         {
             if let Some(agent_id) = agent_id {
-                fail_agent_terminal(db, agent_id).await;
+                fail_agent_terminal(db, agent_id, deletion_hook).await;
             } else if let Some(connector_id) = connector_id {
                 crate::mcp::build::fail_mcp_connector_terminal(db, connector_id).await;
             }
@@ -578,7 +748,11 @@ async fn reset_panicked_job(db: &PgPool, job_id: Uuid, old_attempt: i32) {
 /// rather than set to `status='failed'`, so no orphaned record is left. For existing
 /// agents that exceeded max attempts on an update/rollback the row is kept (the caller
 /// may still want to redeploy or inspect history).
-async fn fail_agent_terminal(db: &PgPool, agent_id: Uuid) {
+async fn fail_agent_terminal(
+    db: &PgPool,
+    agent_id: Uuid,
+    deletion_hook: &Arc<SwappableAgentDeletionHook>,
+) {
     let _ = sqlx::query(
         "UPDATE agent_builds SET status = 'failed', updated_at = now() \
          WHERE agent_id = $1 AND status = 'building'",
@@ -586,7 +760,7 @@ async fn fail_agent_terminal(db: &PgPool, agent_id: Uuid) {
     .bind(agent_id)
     .execute(db)
     .await;
-    super::utils::delete_agent_or_mark_failed(db, agent_id).await;
+    super::utils::delete_agent_or_mark_failed(db, agent_id, deletion_hook).await;
 }
 
 /// Reads the terminal status of `build_id` from whichever `*_builds` table
@@ -644,6 +818,7 @@ fn decrypt_build_secrets(env: &HashMap<String, String>, owner_id: Uuid) -> HashM
 mod tests {
     use super::super::upload::McpBuildSourcePayload;
     use super::*;
+    use serial_test::serial;
 
     #[test]
     fn mcp_server_upload_payload_round_trips_through_json() {
@@ -664,7 +839,10 @@ mod tests {
         assert_eq!(payload.label(), restored.label());
     }
 
+    /// Mutates process environment, so it must not overlap another test in
+    /// this binary that sets the same variable.
     #[test]
+    #[serial]
     fn decrypt_build_secrets_recovers_encrypted_values_and_drops_bad_ones() {
         // 32 bytes of 0x41 ('A'), base64-encoded — same fixture value used by
         // oss/server/tests/common/mod.rs's test harness.

@@ -17,11 +17,13 @@ use rig::OneOrMany;
 use rig::completion::message::{ToolResultContent, UserContent};
 use rig::completion::{
     AssistantContent, CompletionModel as _, CompletionRequestBuilder, CompletionResponse, Message,
+    ToolDefinition,
 };
 use rig::prelude::CompletionClient as _;
 use rig::providers::openai;
 
 use crate::github::short_hash;
+use crate::mcp;
 use crate::slack;
 use crate::telemetry;
 use crate::tools::build_tools;
@@ -34,6 +36,11 @@ const MAX_TOOL_TURNS: usize = 20;
 /// Sampling temperature for the digest — low, because this is factual reporting, not creative
 /// text.
 const COMPLETION_TEMPERATURE: f64 = 0.2;
+
+/// What a caller sees when this agent has no model key at all. At deploy the platform's LLM
+/// router puts the agent's gateway token in `OPENAI_API_KEY`, so an empty value means neither
+/// the router nor the agent's secrets supplied a key.
+const MISSING_KEY_MESSAGE: &str = "OPENAI_API_KEY is not set for this agent. Add it in the agent's secrets, or configure a platform key.";
 
 /// A live progress message per tool call, for callers that stream status back to a caller
 /// (the A2A path). `None` for callers that only want the final digest (the Slack scheduler).
@@ -49,10 +56,14 @@ pub struct RepoWatchAgent {
     /// scheduled/notification use case, where nobody types a query naming specific repos).
     /// Configured as `GITHUB_REPO="owner/a owner/b"` — space-separated in one env var.
     default_repos: Vec<String>,
+    /// MCP gateway client -- `None` when the platform didn't inject
+    /// `MCP_GATEWAY_URL`/`MCP_GATEWAY_TOKEN`. Configured ONCE at startup;
+    /// the per-user binding rides the forwarded traceparent (see mcp.rs).
+    mcp: Option<std::sync::Arc<mcp::McpClient>>,
 }
 
 impl RepoWatchAgent {
-    pub fn new() -> Self {
+    pub fn new(mcp: Option<std::sync::Arc<mcp::McpClient>>) -> Self {
         let default_repos = std::env::var("GITHUB_REPO")
             .map(|s| s.split_whitespace().map(String::from).collect())
             .unwrap_or_default();
@@ -62,6 +73,7 @@ impl RepoWatchAgent {
             api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
             model: std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into()),
             default_repos,
+            mcp,
         }
     }
 
@@ -75,18 +87,48 @@ impl RepoWatchAgent {
         remote_cx: Option<&opentelemetry::Context>,
         progress: ProgressSink,
     ) -> Result<String, String> {
+        if self.api_key.is_empty() {
+            return Err(MISSING_KEY_MESSAGE.to_owned());
+        }
         // `CompletionsClient` (the classic `/chat/completions` shape), not the default
         // `openai::Client` (OpenAI's newer Responses API) — DeepSeek and other
         // OpenAI-compatible providers implement the former, not the latter.
+        // Forward the inbound trace context as a W3C `traceparent` default header so the
+        // LLM gateway can attribute these completions to the originating user flow.
+        // Bound once: the same header authorizes the gateway tool calls below,
+        // where it names the flow whose user the platform resolves
+        // (docs/MCP_GATEWAY_AGENT_AUTH.md).
+        let traceparent = remote_cx
+            .and_then(telemetry::traceparent_for_context)
+            .unwrap_or_default();
+        let mut headers = reqwest::header::HeaderMap::new();
+        if !traceparent.is_empty()
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&traceparent)
+        {
+            headers.insert("traceparent", value);
+        }
         let client = openai::CompletionsClient::builder()
             .api_key(&self.api_key)
             .base_url(&self.base_url)
+            .http_headers(headers)
             .build()
             .map_err(|e| format!("LLM client setup failed: {e}"))?;
         let model = client.completion_model(&self.model);
-        let (toolset, tool_defs) = build_tools();
+        let (toolset, builtin_tool_defs) = build_tools();
+        // One session per digest: `tools/list` is query-aware, so the set depends
+        // on this run's traceparent and grows when the model searches (see mcp.rs).
+        let mut mcp_session = match &self.mcp {
+            Some(client) => Some(mcp::McpSession::open(client.clone(), &traceparent).await),
+            None => None,
+        };
         let now = chrono::Utc::now();
         let system = system_prompt(&self.default_repos, now);
+        // The prompt lists only the built-in tools, so without this the model
+        // ignores whatever the gateway granted (see mcp.rs).
+        let system = match &mcp_session {
+            Some(session) => format!("{system}{}", session.system_prompt_hint()),
+            None => system,
+        };
 
         let mut history: Vec<Message> = Vec::new();
         let mut prompt = Message::user(prompt_text);
@@ -94,6 +136,24 @@ impl RepoWatchAgent {
         let capture = telemetry::capture_content();
 
         for _ in 0..MAX_TOOL_TURNS {
+            // Rebuilt every round: a `nasiko_search_tools` call adds the tools it
+            // found, and the model can only call what it is shown. The gateway
+            // speaks the OpenAI function shape; rig wants its own struct.
+            let mut tool_defs = builtin_tool_defs.clone();
+            if let Some(session) = &mcp_session {
+                tool_defs.extend(session.tool_defs().iter().filter_map(|tool| {
+                    let function = tool.get("function")?;
+                    Some(ToolDefinition {
+                        name: function.get("name")?.as_str()?.to_string(),
+                        description: function
+                            .get("description")
+                            .and_then(|d| d.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        parameters: function.get("parameters").cloned().unwrap_or_default(),
+                    })
+                }));
+            }
             let req = model
                 .completion_request(prompt.clone())
                 .preamble(system.clone())
@@ -145,9 +205,16 @@ impl RepoWatchAgent {
                     ));
                 }
 
-                let result = toolset
-                    .call(&tc.function.name, tc.function.arguments.to_string())
-                    .await;
+                let result = match &mut mcp_session {
+                    Some(session) if session.handles(&tc.function.name) => Ok(session
+                        .call_tool(&tc.function.name, &tc.function.arguments.to_string())
+                        .await),
+                    _ => {
+                        toolset
+                            .call(&tc.function.name, tc.function.arguments.to_string())
+                            .await
+                    }
+                };
                 let result_text = result.unwrap_or_else(|e| format!("Error: {e}"));
 
                 let tool_msg = Message::User {
@@ -199,7 +266,7 @@ impl RepoWatchAgent {
 
 impl Default for RepoWatchAgent {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
@@ -367,7 +434,7 @@ diffs, and pull requests — since a point in time, and flag anything risky, acr
 more repos in a single request. You MUST use your tools; never answer from memory.\n\n\
 {default_line}\
 The window-survey tools (list_commits, compare_diff, search_prs) take `repos` as a list of \
-\"owner/name\" strings (e.g. [\"Nasiko-Labs/nasiko-cloud-rs\"]) — pass every repo the user \
+\"owner/name\" strings (e.g. [\"your-org/service-a\"]) — pass every repo the user \
 asked about in one call. The per-commit tools (get_commit, read_file, find_references) take a \
 single `repo` string.\n\n\
 The current UTC time is {now_str}. If the user doesn't give an explicit time window, report \

@@ -5,13 +5,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use nasiko_utils::term;
 use serde::{Deserialize, Serialize};
 
-use crate::commands::coding_agent_router::{self, AgentSpec, ConnectionBinding};
+use crate::commands::coding_agent_router::{
+    self, AgentSpec, ConnectionBinding, RoutingOptions, RoutingSummary,
+};
 
 const ROUTER_VERSION: u32 = 1;
 const ROUTER_PLUGIN: &str = "nasiko-llm-router.js";
 const ROUTER_MARKER: &str = "nasiko-router-version:";
+/// The credential helper's error once OpenCode routing is disconnected (followed by the CLI name
+/// and `connect opencode`). The generated plugin recognizes it by [`DISCONNECTED_MARKER`] and shows
+/// it as is, instead of a generic helper failure, in an OpenCode session started before the
+/// disconnect.
+const DISCONNECTED_MESSAGE: &str = "Nasiko LLM routing was disconnected for OpenCode. Restart OpenCode to use your own providers, or reconnect with:";
+const DISCONNECTED_MARKER: &str = "Nasiko LLM routing was disconnected";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConnectionState {
@@ -19,19 +28,27 @@ struct ConnectionState {
     binding: ConnectionBinding,
     plugin_path: PathBuf,
     plugin_version: u32,
+    /// Whether the generated plugin embeds an MCP gateway credential. Older state files omit
+    /// this field; absent means not installed, matching a control plane with no public gateway
+    /// URL.
+    #[serde(default)]
+    mcp_installed: bool,
 }
 
-pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
+/// Connects OpenCode, returning the LLM config change it made to its routing agent.
+pub fn connect(options: &RoutingOptions<'_>) -> Result<coding_agent_router::ConfigChange> {
     let _opencode = which::which("opencode")
         .context("OpenCode is not installed or 'opencode' is not on PATH")?;
     let nasiko = std::env::current_exe().context("cannot locate the nasiko executable")?;
-    let plugin_path = config_path().join("plugins").join(ROUTER_PLUGIN);
-    if let Some(previous) = load_state()?
+    let plugin_path = plugin_path();
+    let previous_state = load_state()?;
+    if let Some(previous) = &previous_state
         && previous.plugin_path != plugin_path
     {
         bail!(
-            "OpenCode routing is connected through {}; run `nasiko disconnect opencode` before reconnecting with a different config directory",
-            previous.plugin_path.display()
+            "OpenCode routing is connected through {}; run `{} disconnect opencode` before reconnecting with a different config directory",
+            previous.plugin_path.display(),
+            crate::commands::local_agents::cli_name()
         );
     }
     if plugin_path.exists() {
@@ -45,23 +62,26 @@ pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
             display_name: "OpenCode",
             default_name: "opencode",
         },
-        agent,
-        llm_config,
+        options.agent,
+        options.llm_config,
         nasiko.clone(),
     )?;
     let state = ConnectionState {
         binding: prepared.binding.clone(),
         plugin_path: plugin_path.clone(),
         plugin_version: ROUTER_VERSION,
+        mcp_installed: false,
     };
     let body = plugin_body(&nasiko, &state.binding.cluster_url);
     if let Err(error) = install_artifacts(&state_path(), &plugin_path, &state, body.as_bytes()) {
-        return match coding_agent_router::rollback_config(&prepared) {
-            Ok(()) => Err(error),
-            Err(rollback) => Err(error.context(format!(
-                "local install failed and the prior Nasiko LLM config could not be restored: {rollback:#}"
-            ))),
-        };
+        return coding_agent_router::fail_after_prepare(&prepared, "local install failed", error);
+    }
+
+    if let Some(previous) = previous_state
+        .as_ref()
+        .filter(|previous| previous.mcp_installed)
+    {
+        coding_agent_router::revoke_bound_mcp_credential_best_effort(&previous.binding);
     }
 
     let provider = prepared
@@ -74,45 +94,89 @@ pub fn connect(agent: Option<&str>, llm_config: Option<&str>) -> Result<()> {
         .get("model")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("policy-selected");
-    println!(
+    term::print_success(&format!(
         "Connected OpenCode to Nasiko ({}, {provider}/{model}).",
         state.binding.cluster
-    );
+    ));
     println!("Routing:          nasiko/router");
     println!("Installed plugin: {}", plugin_path.display());
     println!("Restart OpenCode so it loads the new router plugin.");
-    println!("Session reporting is separate: nasiko agents install opencode");
-    Ok(())
+    Ok(prepared.config_change())
+}
+
+/// The current connection, if any, for `nasiko status`'s overview.
+pub fn summary() -> Result<Option<RoutingSummary>> {
+    Ok(
+        load_state()?
+            .map(|state| RoutingSummary::from_binding(&state.binding, state.mcp_installed)),
+    )
+}
+
+/// Where `connect` installs the router plugin.
+pub fn plugin_path() -> PathBuf {
+    config_path().join("plugins").join(ROUTER_PLUGIN)
 }
 
 pub fn disconnect(force: bool) -> Result<()> {
     let Some(state) = load_state()? else {
-        println!("OpenCode routing is not connected to Nasiko.");
+        term::print_info("OpenCode routing is not connected to Nasiko.");
         return Ok(());
     };
     coding_agent_router::disconnect_preflight("OpenCode", &["opencode"], force)?;
+    if state.mcp_installed {
+        coding_agent_router::revoke_bound_mcp_credential_best_effort(&state.binding);
+    }
     remove_managed_plugin_or_preserve(&state.plugin_path)?;
+    coding_agent_router::revoke_bound_routing_tokens_best_effort(&state.binding, "OpenCode");
     let path = state_path();
     if path.exists() {
         fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
     }
-    println!("Disconnected OpenCode routing from Nasiko.");
-    println!("Session reporting, queued telemetry, history, and the registered agent were kept.");
+    term::print_success("Disconnected OpenCode routing from Nasiko.");
+    println!("Queued telemetry, history, and the registered agent were kept.");
     println!("Restart OpenCode so it unloads the router plugin.");
     Ok(())
 }
 
-pub fn status() -> Result<()> {
-    let Some(state) = load_state()? else {
-        println!("OpenCode routing:          not connected");
-        println!(
-            "OpenCode session reporting: {}",
-            crate::commands::integration::reporting_status_for("opencode")?
-        );
-        println!("Connect routing with: nasiko connect opencode");
+pub fn legacy_mcp_binding() -> Result<Option<ConnectionBinding>> {
+    Ok(load_state()?
+        .filter(|state| state.mcp_installed)
+        .map(|state| state.binding))
+}
+
+pub fn forget_legacy_mcp() -> Result<()> {
+    let Some(mut state) = load_state()?.filter(|state| state.mcp_installed) else {
         return Ok(());
     };
-    println!("OpenCode routing:          connected");
+    let executable = match state.binding.executable.clone() {
+        Some(executable) => executable,
+        None => std::env::current_exe().context("cannot locate the nasiko executable")?,
+    };
+    state.mcp_installed = false;
+    let body = plugin_body(&executable, &state.binding.cluster_url);
+    install_artifacts(&state_path(), &state.plugin_path, &state, body.as_bytes())
+}
+
+pub fn status() -> Result<()> {
+    let value = coding_agent_router::status_value;
+    let Some(state) = load_state()? else {
+        println!("OpenCode routing:          {}", value("not connected"));
+        println!(
+            "OpenCode session reporting: {}",
+            value(&crate::commands::integration::reporting_status_for(
+                "opencode"
+            )?)
+        );
+        println!(
+            "Connect routing with: {}",
+            term::cyan(&format!(
+                "{} connect opencode",
+                crate::commands::local_agents::cli_name()
+            ))
+        );
+        return Ok(());
+    };
+    println!("OpenCode routing:          {}", value("connected"));
     println!(
         "Cluster:                   {} ({})",
         state.binding.cluster, state.binding.cluster_url
@@ -120,13 +184,18 @@ pub fn status() -> Result<()> {
     println!("Agent:                     {}", state.binding.agent_name);
     println!(
         "Nasiko auth:               {}",
-        coding_agent_router::auth_status(&state.binding)?
+        value(coding_agent_router::auth_status(&state.binding)?)
     );
-    println!("Router plugin:             {}", plugin_status(&state));
+    println!(
+        "Router plugin:             {}",
+        value(&plugin_status(&state))
+    );
     println!("Provider/model:            nasiko/router");
     println!(
         "OpenCode session reporting: {}",
-        crate::commands::integration::reporting_status_for("opencode")?
+        value(&crate::commands::integration::reporting_status_for(
+            "opencode"
+        )?)
     );
     Ok(())
 }
@@ -134,7 +203,10 @@ pub fn status() -> Result<()> {
 /// Hidden helper called by the generated plugin. Stdout is credential JSON only.
 pub fn credential() -> Result<()> {
     let state = load_state()?.ok_or_else(|| {
-        anyhow::anyhow!("OpenCode routing is not connected; run: nasiko connect opencode")
+        anyhow::anyhow!(
+            "{DISCONNECTED_MESSAGE} {}",
+            crate::commands::local_agents::cli_name()
+        )
     })?;
     let credential = coding_agent_router::credential(&state.binding)?;
     println!("{}", serde_json::to_string(&credential)?);
@@ -237,7 +309,7 @@ fn remove_managed_plugin_or_preserve(path: &Path) -> Result<()> {
     }
     let body = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     if let Err(error) = require_managed_plugin(path, &body) {
-        eprintln!("warning: {error}; leaving it unchanged");
+        term::print_warning(&format!("{error}; leaving it unchanged"));
         return Ok(());
     }
     fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))
@@ -292,6 +364,12 @@ fn plugin_body(executable: &Path, cluster_url: &str) -> String {
         serde_json::to_string(&executable.to_string_lossy()).expect("serializable path");
     let base_url = serde_json::to_string(&format!("{}/v1", cluster_url.trim_end_matches('/')))
         .expect("serializable URL");
+    let status_command = format!(
+        "{} status opencode",
+        crate::commands::local_agents::cli_name()
+    );
+    let disconnected_marker =
+        serde_json::to_string(DISCONNECTED_MARKER).expect("serializable marker");
     format!(
         r#"// Managed by nasiko - do not edit. nasiko-router-version: {ROUTER_VERSION}
 const NASIKO = {executable}
@@ -318,9 +396,13 @@ export const NasikoLlmRouter = async () => {{
       process.kill()
       await process.exited.catch(() => undefined)
     }}
-    const [output] = await Promise.all([outputPromise, errorPromise])
-    if (status === timeout) throw new Error("Nasiko credential helper timed out; run `nasiko status opencode`")
-    if (status !== 0) throw new Error("Nasiko credential helper failed; run `nasiko status opencode`")
+    const [output, errorOutput] = await Promise.all([outputPromise, errorPromise])
+    if (status === timeout) throw new Error("Nasiko credential helper timed out; run `{status_command}`")
+    if (status !== 0) {{
+      const disconnected = errorOutput.split("\n").find((line) => line.includes({disconnected_marker}))
+      if (disconnected) throw new Error(disconnected.replace(/^Error:\s*/, "").trim())
+      throw new Error("Nasiko credential helper failed; run `{status_command}`")
+    }}
     let credential
     try {{
       credential = JSON.parse(output)
@@ -389,6 +471,21 @@ mod tests {
     }
 
     #[test]
+    fn state_lacking_the_mcp_field_still_deserializes() {
+        let state: ConnectionState = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "cluster": "local",
+            "cluster_url": "https://nasiko.example/",
+            "agent_id": "agent",
+            "agent_name": "opencode-owner",
+            "plugin_path": "/tmp/plugins/nasiko-llm-router.js",
+            "plugin_version": 1
+        }))
+        .unwrap();
+        assert!(!state.mcp_installed);
+    }
+
+    #[test]
     fn config_path_precedence_is_deterministic() {
         assert_eq!(
             config_path_from(
@@ -406,6 +503,19 @@ mod tests {
             config_path_from(None, None, "/home/me".into()),
             PathBuf::from("/home/me/.config/opencode")
         );
+    }
+
+    /// An OpenCode session started before `disconnect` keeps the plugin in memory: once its
+    /// cached token is refused, the helper's disconnected error must reach the user as is.
+    #[test]
+    fn generated_plugin_surfaces_the_disconnected_helper_error() {
+        let body = plugin_body(Path::new("/usr/local/bin/nasiko"), "https://cp/");
+        assert!(DISCONNECTED_MESSAGE.starts_with(DISCONNECTED_MARKER));
+        assert!(body.contains(&format!(
+            "line.includes({})",
+            serde_json::to_string(DISCONNECTED_MARKER).unwrap()
+        )));
+        assert!(body.contains("Nasiko credential helper failed"));
     }
 
     #[test]
@@ -427,6 +537,14 @@ mod tests {
         assert!(body.contains("response.status !== 401 || attempt === 1"));
         assert!(body.contains("headers.set(\"Authorization\", `Bearer ${current.token}`)"));
         assert!(!body.contains("enabled_providers"));
+    }
+
+    #[test]
+    fn the_router_plugin_never_carries_an_mcp_block() {
+        let body = plugin_body(Path::new("/nasiko"), "https://cp/");
+        assert!(!body.contains("config.mcp"));
+        assert!(!body.contains("MCP_URL"));
+        assert!(!body.contains("MCP_TOKEN"));
     }
 
     #[test]
@@ -508,6 +626,7 @@ mod tests {
             binding: binding(),
             plugin_path: plugin.clone(),
             plugin_version: ROUTER_VERSION,
+            mcp_installed: false,
         };
         assert!(
             install_artifacts(

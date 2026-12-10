@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     extract::{Multipart, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::post,
 };
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,18 @@ pub(crate) struct AgentMetadata {
     version: String,
     skills: serde_json::Value,
     capabilities: serde_json::Value,
+    /// Flattened `skills[].tags`, deduplicated. Feeds `agents.tags`, which the
+    /// generated `search_vector` column indexes — an agent with no tags is
+    /// findable by name and description only.
+    tags: Vec<String>,
+    /// `writable` / `writablePath` from the card: deploy the agent with a
+    /// persistent, private `/workspace` volume (the `--writable` flag's effect),
+    /// which some agents (e.g. an opencode harness whose `$HOME` is `/workspace`)
+    /// need to start at all under the read-only root filesystem. Absent = false =
+    /// read-only, so a card that doesn't ask for it deploys exactly as before.
+    writable: bool,
+    /// Container mount target for that volume; `None` = the default `/workspace`.
+    writable_path: Option<String>,
 }
 
 pub(crate) fn read_agent_card(dir: &std::path::Path) -> Result<AgentMetadata, String> {
@@ -56,13 +68,43 @@ pub(crate) fn read_agent_card(dir: &std::path::Path) -> Result<AgentMetadata, St
         .map_err(|e| format!("cannot read AgentCard.json: {e}"))?;
     let card: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| format!("invalid AgentCard.json: {e}"))?;
+    Ok(agent_metadata_from_card(&card))
+}
 
-    Ok(AgentMetadata {
-        name: card
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("agent")
-            .to_string(),
+/// Map a parsed AgentCard onto the catalog columns. Shared by the source
+/// import, which reads the card off disk, and the image import, which reads it
+/// out of the pushed manifest — so an agent describes itself identically in the
+/// catalog however it was published.
+pub(crate) fn agent_metadata_from_card(card: &serde_json::Value) -> AgentMetadata {
+    // Optional deploy hint: a card that needs a persistent writable workspace sets
+    // `writable` (and optionally `writablePath`). Accept the snake-case spelling too, so
+    // a hand-written card isn't silently ignored. Absent = read-only (unchanged behavior).
+    let writable_path = card
+        .get("writablePath")
+        .or_else(|| card.get("writable_path"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    // A path implies writable, matching the CLI's `--writable-path` (agents/deploy.rs).
+    let writable = card
+        .get("writable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || writable_path.is_some();
+    AgentMetadata {
+        // Slugified, because this feeds `build_image_tag` and an OCI repository
+        // name may not contain spaces or uppercase. A card naming itself
+        // "Infrastructure Manager" otherwise produced the tag
+        // `nasiko/Infrastructure Manager:1.0.0`, which docker rejects — the
+        // import 500'd after the agent row had already committed. Matches the
+        // slug rule registry publishers apply, so a round-trip through the
+        // registry keeps one stable name.
+        name: crate::agents::image_name_slug(
+            card.get("name").and_then(|v| v.as_str()).unwrap_or("agent"),
+        ),
+        // (`build_image_tag` slugifies the image reference's own name segment
+        // too; the catalog row is slugified here so the stored name and the
+        // image it resolves to never drift apart.)
+        // The human-readable original is preserved here for the UI.
         display_name: card.get("name").and_then(|v| v.as_str()).map(String::from),
         description: card
             .get("description")
@@ -87,7 +129,65 @@ pub(crate) fn read_agent_card(dir: &std::path::Path) -> Result<AgentMetadata, St
                 "pushNotifications": false,
                 "stateTransitionHistory": false,
             })),
-    })
+        // Same derivation registry publishers use for `org.nasiko.tags`, so a
+        // round trip through the registry keeps one set of tags.
+        tags: {
+            let mut seen: Vec<String> = Vec::new();
+            for tag in card
+                .get("skills")
+                .and_then(|s| s.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.get("tags").and_then(|t| t.as_array()))
+                .flatten()
+                .filter_map(|t| t.as_str())
+            {
+                if !seen.iter().any(|existing| existing == tag) {
+                    seen.push(tag.to_string());
+                }
+            }
+            seen
+        },
+        writable,
+        writable_path,
+    }
+}
+
+/// Manifest annotation an agent's AgentCard travels in. A registry that doesn't
+/// know the convention stores and serves it untouched, so this stays a plain
+/// OCI pull.
+const AGENT_CARD_ANNOTATION: &str = "org.nasiko.agent_card";
+
+/// Media types the manifest fetch accepts. The index types come first so a
+/// multi-platform tag resolves to its *index* rather than one platform's
+/// manifest: the index is where a publisher puts the `org.nasiko.*` annotations,
+/// because child manifests are referenced by digest and cannot be rewritten.
+const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
+     application/vnd.docker.distribution.manifest.list.v2+json, \
+     application/vnd.oci.image.manifest.v1+json, \
+     application/vnd.docker.distribution.manifest.v2+json";
+
+/// Read the AgentCard a publisher embedded in an image's manifest annotations.
+///
+/// Reads the manifest the import already fetched — no second request, and no
+/// second HTTP client to keep SSRF-hardened. Uses only what the OCI
+/// Distribution spec guarantees, so an image published to any registry carries
+/// its card, not just one published to ours.
+///
+/// `None` whenever the card is absent or unusable: an image is perfectly
+/// deployable without one, so this never fails an import.
+fn agent_card_from_manifest(manifest: &serde_json::Value) -> Option<serde_json::Value> {
+    let raw = manifest
+        .pointer("/annotations")?
+        .get(AGENT_CARD_ANNOTATION)?
+        .as_str()?;
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(card) if card.is_object() => Some(card),
+        _ => {
+            tracing::warn!("import: agent card annotation is not a JSON object — ignoring");
+            None
+        }
+    }
 }
 
 /// Run a blocking archive/filesystem closure on Tokio's blocking pool so a large
@@ -102,6 +202,38 @@ where
         tracing::error!(%e, "run_blocking: background task join failed");
         "background task failed".to_string()
     })?
+}
+
+/// Run an import on its own task and wait for it. An import builds and deploys
+/// inside its request, for minutes, and a client that leaves part way (a closed
+/// tab, a reload) drops the request: on the request's own task the import would
+/// stop wherever it was, its agent left `deploying` for good. Here only the wait
+/// is dropped, and the import still ends `running` or `failed`.
+async fn detached(work: impl Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(work).await.unwrap_or_else(|e| {
+        tracing::error!(%e, "import: task failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+    })
+}
+
+/// The response body for an install whose image build failed: a plain-language reason the
+/// UI shows directly, plus the `build_id` so it can fetch the full log from
+/// `GET /api/builds/{id}/logs`. JSON (parsed by the client's error handler) rather than the
+/// bare `"internal error"` this path used to return, which told the user nothing.
+fn build_failed_body(build_id: Uuid) -> String {
+    serde_json::json!({
+        "error": "The agent's image failed to build. See the build logs for details.",
+        "build_id": build_id,
+    })
+    .to_string()
+}
+
+/// An import that stopped after registering its agent `deploying` leaves it `failed`.
+async fn mark_agent_failed(db: &sqlx::PgPool, agent_id: Uuid) {
+    let _ = sqlx::query("UPDATE agents SET status = 'failed', updated_at = now() WHERE id = $1")
+        .bind(agent_id)
+        .execute(db)
+        .await;
 }
 
 /// Find the caller's own agent by name, if any.
@@ -136,9 +268,21 @@ pub(crate) async fn build_and_deploy(
 ) -> Result<ImportResult, (StatusCode, String)> {
     let image_tag = crate::agents::build_image_tag(
         &state.config.agent_image_registry,
+        owner_id,
         &meta.name,
         &meta.version,
     );
+
+    // Validate image namespace
+    crate::agents::validate_image_ref(
+        &state.db,
+        &state.config.agent_image_registry,
+        &state.config.agent_image_registry_aliases,
+        &image_tag,
+        owner_id,
+        false, // Import is deployer-gated, but still validate non-superusers
+    )
+    .await?;
 
     // Verify Dockerfile exists
     if !source_dir.join("Dockerfile").exists() {
@@ -166,8 +310,11 @@ pub(crate) async fn build_and_deploy(
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
         })?;
 
+    // `deploying` until it runs or fails, as every other deploy path writes it
+    // (agents/upload.rs): left at the column's `registered` default, the agent
+    // read as never deployed for the whole build.
     let agent_id: Uuid = if let Some(id) = existing_id {
-        sqlx::query("UPDATE agents SET version = $1, image = $2, updated_at = now() WHERE id = $3 AND owner_id = $4")
+        sqlx::query("UPDATE agents SET version = $1, image = $2, status = 'deploying', updated_at = now() WHERE id = $3 AND owner_id = $4")
             .bind(&meta.version)
             .bind(&image_tag)
             .bind(id)
@@ -180,9 +327,14 @@ pub(crate) async fn build_and_deploy(
             })?;
         id
     } else {
+        state
+            .agent_admission
+            .admit(&mut tx, owner_id, &meta.name)
+            .await
+            .map_err(|(status, body)| (status, body.0.to_string()))?;
         sqlx::query_scalar(
-            r#"INSERT INTO agents (name, display_name, description, owner_id, version, image, skills, capabilities)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            r#"INSERT INTO agents (name, display_name, description, owner_id, version, image, skills, capabilities, tags, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'deploying')
                RETURNING id"#,
         )
         .bind(&meta.name)
@@ -193,6 +345,7 @@ pub(crate) async fn build_and_deploy(
         .bind(&image_tag)
         .bind(&meta.skills)
         .bind(&meta.capabilities)
+        .bind(&meta.tags)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
@@ -287,46 +440,82 @@ pub(crate) async fn build_and_deploy(
     // TODO: migrate to new runtime API — build() now takes tar bytes, not a directory path.
     // For now, read the directory into a tar archive in-memory.
     let source_dir_owned = source_dir.to_path_buf();
-    let tar_bytes = run_blocking(move || crate::build::tar_directory(&source_dir_owned))
-        .await
-        .map_err(|e| {
-            tracing::error!(%e, %agent_id, %build_id, "build_and_deploy: tar source");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error".to_string(),
+    let built = match run_blocking(move || crate::build::tar_directory(&source_dir_owned)).await {
+        Ok(tar_bytes) => state
+            .runtime
+            .build(&tar_bytes, &image_tag)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    match built {
+        Err(log) => {
+            // The build log (Docker's step output / the BuildKit runner's log, or the
+            // single failing line) is the only record of *why* an install failed — persist
+            // it on the build row and hand it back so the user sees it instead of a bare
+            // 500. Without this the real reason reached nobody but the server log.
+            tracing::error!(%log, %agent_id, %build_id, "build_and_deploy: build failed");
+            let _ = sqlx::query(
+                "UPDATE agent_builds SET status = 'failed', updated_at = now() WHERE id = $1",
             )
-        })?;
-    if let Err(e) = state.runtime.build(&tar_bytes, &image_tag).await {
-        tracing::error!(%e, %agent_id, %build_id, "build_and_deploy: docker build failed");
-        let _ = sqlx::query("UPDATE agent_builds SET status = 'failed' WHERE id = $1")
             .bind(build_id)
             .execute(&state.db)
             .await;
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal error".to_string(),
-        ));
+            crate::agents::utils::store_build_logs(
+                &state.db,
+                state.oci_storage.as_ref(),
+                build_id,
+                &log,
+            )
+            .await;
+            mark_agent_failed(&state.db, agent_id).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                build_failed_body(build_id),
+            ));
+        }
+        Ok(report) => {
+            // Keep the successful build's output too, so the Builds view can show what ran.
+            let _ = sqlx::query(
+                "UPDATE agent_builds SET status = 'success', updated_at = now() WHERE id = $1",
+            )
+            .bind(build_id)
+            .execute(&state.db)
+            .await;
+            crate::agents::utils::store_build_logs(
+                &state.db,
+                state.oci_storage.as_ref(),
+                build_id,
+                &report.logs,
+            )
+            .await;
+        }
     }
 
-    // Mark build successful
-    let _ =
-        sqlx::query("UPDATE agent_builds SET status = 'success', updated_at = now() WHERE id = $1")
-            .bind(build_id)
-            .execute(&state.db)
-            .await;
-
+    let scaling = state.agent_scaling.begin_deploy(agent_id).await;
+    let plan = match scaling.plan().await {
+        Ok(plan) => plan,
+        Err(e) => {
+            tracing::error!(%e, %agent_id, "build_and_deploy: read the deploy plan");
+            mark_agent_failed(&state.db, agent_id).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string(),
+            ));
+        }
+    };
     // Deploy container — UUID-keyed (see build_agent_spec) so import re-targets the
     // existing workload on re-import and can't collide cross-team on the name.
     // Seed from agent_env (per-agent secrets + platform OPENAI_*/PORT fallback) like
     // every other deploy path (agents/upload.rs, deployments.rs::restart) — this path
     // used to start from an empty map, so imported agents booted with no LLM env at
     // all and failed on their first call with a 401.
-    let mut env_vars = state.agent_env(agent_id).await;
-    crate::llm_router::wiring::inject_agent_llm_env(
-        &state.db,
-        &mut env_vars,
+    let env_vars = crate::agents::deploy_env::build(
+        state,
         agent_id,
-        Some(owner_id),
+        owner_id,
+        Default::default(),
+        crate::agents::deploy_env::StateModeOnDeploy::Reset,
     )
     .await;
     let mut spec = crate::agents::build_agent_spec(
@@ -336,10 +525,12 @@ pub(crate) async fn build_and_deploy(
         vec![],
         env_vars,
         &state.config.agent_default_memory,
-        state.config.agent_max_replicas,
-        // Catalog import has no --writable equivalent yet.
-        false,
-        None,
+        plan,
+        // Honor the card's writable hint (default read-only): an agent that declares it
+        // needs a persistent /workspace (e.g. an opencode harness) installs working from
+        // one click, instead of deploying read-only and failing to start.
+        meta.writable,
+        meta.writable_path.clone(),
         owner_id,
     );
     crate::agents::attach_pull_credential(
@@ -351,7 +542,7 @@ pub(crate) async fn build_and_deploy(
     )
     .await;
 
-    let container_name = match state.runtime.deploy(&spec).await {
+    let container_name = match scaling.deploy(&spec).await {
         Ok(status) => {
             // Sibling deploy paths (agents/upload.rs, agents/update.rs) all mark
             // the agent `running` with its resolved URL immediately after a
@@ -387,12 +578,7 @@ pub(crate) async fn build_and_deploy(
         }
         Err(e) => {
             tracing::warn!(agent_id = %agent_id, %e, "deploy after build failed");
-            let _ = sqlx::query(
-                "UPDATE agents SET status = 'failed', updated_at = now() WHERE id = $1",
-            )
-            .bind(agent_id)
-            .execute(&state.db)
-            .await;
+            mark_agent_failed(&state.db, agent_id).await;
             None
         }
     };
@@ -430,8 +616,12 @@ pub(crate) async fn build_and_deploy(
 pub(crate) async fn import_upload(
     State(state): State<AppState>,
     claims: Claims,
-    mut multipart: Multipart,
-) -> impl IntoResponse {
+    multipart: Multipart,
+) -> Response {
+    detached(upload_import(state, claims, multipart)).await
+}
+
+async fn upload_import(state: AppState, claims: Claims, mut multipart: Multipart) -> Response {
     let owner_id = match claims.user_uuid() {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -516,7 +706,11 @@ pub(crate) async fn import_github(
     State(state): State<AppState>,
     claims: Claims,
     Json(req): Json<GithubImportRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    detached(github_import(state, claims, req)).await
+}
+
+async fn github_import(state: AppState, claims: Claims, req: GithubImportRequest) -> Response {
     let owner_id = match claims.user_uuid() {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -621,10 +815,10 @@ const SOURCE_MEDIA_TYPE: &str = "application/vnd.nasiko.agent.v1.tar+gzip";
 
 /// Registry hosts always allowed for import, independent of any env var or the
 /// settings-page registry — Nasiko's own registry works out of the box.
-const BUILTIN_ALLOWED_REGISTRY_HOSTS: &[&str] = &["registry.nasiko.dev"];
+const BUILTIN_ALLOWED_REGISTRY_HOSTS: &[&str] = &["registry.nasiko.com"];
 
 /// Extract the bare host from a configured registry URL such as
-/// `https://registry.nasiko.dev` or `registry.nasiko.dev:5000/path`: scheme and
+/// `https://registry.nasiko.com` or `registry.nasiko.com:5000/path`: scheme and
 /// path are stripped; any port is left for `validate_registry_host` to normalize.
 fn registry_url_host(url: &str) -> Option<String> {
     let s = url.trim();
@@ -668,6 +862,24 @@ async fn effective_allowed_hosts(state: &AppState) -> Vec<String> {
     allowed
 }
 
+/// Split an OCI reference into `(repo_with_host, tag)`, defaulting the tag to
+/// `latest`.
+///
+/// The tag separator is the `:` *after* the last `/`. A naive
+/// `rsplit_once(':')` mis-parses a ported registry host with no tag —
+/// `localhost:5000/nasiko/a` becomes repo `localhost` + tag `5000/nasiko/a`,
+/// which then fails host validation for the wrong reason.
+fn split_reference_tag(reference: &str) -> (String, String) {
+    let last_slash = reference.rfind('/').map_or(0, |i| i + 1);
+    match reference[last_slash..].find(':') {
+        Some(rel) => {
+            let at = last_slash + rel;
+            (reference[..at].to_string(), reference[at + 1..].to_string())
+        }
+        None => (reference.to_string(), "latest".to_string()),
+    }
+}
+
 fn validate_registry_host(host: &str, allowed: &[String]) -> Result<(), (StatusCode, String)> {
     if allowed.is_empty() {
         return Err((
@@ -691,8 +903,8 @@ fn validate_registry_host(host: &str, allowed: &[String]) -> Result<(), (StatusC
 }
 
 /// Import an agent from an OCI registry: a source-tarball layer is built and
-/// deployed like `/import/upload`; a plain container image is pulled and
-/// deployed directly.
+/// deployed like `/import/upload`; a plain container image is deployed
+/// directly, pulled by the runtime.
 #[utoipa::path(
     post,
     path = "/api/import/registry",
@@ -704,26 +916,26 @@ fn validate_registry_host(host: &str, allowed: &[String]) -> Result<(), (StatusC
         (status = 403, description = "Registry import disabled or host not allowed"),
         (status = 422, description = "Registry host not in the allowed list"),
         (status = 502, description = "Registry unreachable or returned an error"),
-        (status = 504, description = "docker pull timed out"),
     ),
 )]
 pub(crate) async fn import_registry(
     State(state): State<AppState>,
     claims: Claims,
     Json(req): Json<RegistryImportRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    detached(registry_import(state, claims, req)).await
+}
+
+async fn registry_import(state: AppState, claims: Claims, req: RegistryImportRequest) -> Response {
     let owner_id = match claims.user_uuid() {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
 
     // Parse OCI reference: "registry.host/owner/name:tag"
-    let (repo_with_host, tag) = match req.reference.rsplit_once(':') {
-        Some((r, t)) => (r.to_string(), t.to_string()),
-        None => (req.reference.clone(), "latest".to_string()),
-    };
+    let (repo_with_host, tag) = split_reference_tag(&req.reference);
 
-    // Split host from repo path: "registry.nasiko.dev/nasiko/agent" → ("registry.nasiko.dev", "nasiko/agent")
+    // Split host from repo path: "registry.nasiko.com/nasiko/agent" → ("registry.nasiko.com", "nasiko/agent")
     let (host, repo) = match repo_with_host.split_once('/') {
         Some((h, r)) => (h, r.to_string()),
         None => {
@@ -762,7 +974,7 @@ pub(crate) async fn import_registry(
     let manifest_url = format!("{}/v2/{}/manifests/{}", registry_url, repo, tag);
     let manifest_res = registry_client
         .get(&manifest_url)
-        .header("Accept", "application/vnd.oci.image.manifest.v1+json")
+        .header("Accept", MANIFEST_ACCEPT)
         .send()
         .await;
 
@@ -896,52 +1108,86 @@ pub(crate) async fn import_registry(
             Err((code, msg)) => (code, msg).into_response(),
         }
     } else {
-        // Container image: pull via docker and deploy directly
-        let image_ref = format!(
-            "{}/{}",
-            registry_url
-                .trim_start_matches("https://")
-                .trim_start_matches("http://"),
-            repo
-        );
-        let image_with_tag = format!("{}:{}", image_ref, tag);
-
-        // Use docker pull to fetch the image, bounded by a timeout so a hung/slow
-        // registry can't block the handler indefinitely (CAT-5; mirrors the
-        // git-clone path which already wraps in tokio::time::timeout).
-        const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-        let pull_fut = tokio::process::Command::new("docker")
-            .args(["pull", &image_with_tag])
-            .output();
-
-        match tokio::time::timeout(PULL_TIMEOUT, pull_fut).await {
-            Err(_) => {
-                return (StatusCode::GATEWAY_TIMEOUT, "docker pull timed out").into_response();
-            }
-            Ok(Ok(output)) if !output.status.success() => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                tracing::error!(%stderr, %image_with_tag, "import_registry: docker pull failed");
-                return (StatusCode::BAD_GATEWAY, "docker pull failed").into_response();
-            }
-            Ok(Err(e)) => {
-                tracing::error!(%e, "import_registry: docker pull spawn error");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-            }
-            Ok(Ok(_)) => {}
-        }
+        // Container image: deployed straight from the reference. The manifest
+        // fetched above proves it exists, and the runtime pulls it itself
+        // (Docker's daemon on create, Kubernetes' kubelet), so the server needs
+        // no `docker` binary of its own: a server image without one imports too.
+        let image_with_tag = format!("{host}/{repo}:{tag}");
 
         // Derive agent name from repo
         let agent_name = repo.rsplit('/').next().unwrap_or("agent").to_string();
 
+        // Describe the agent from the card the publisher embedded in the
+        // manifest. Without this an image import registered a bare name and
+        // version — no description, no skills — and skills are what the routing
+        // engine shortlists on, so an image-imported agent was effectively
+        // invisible to routing next to a source-imported one.
+        //
+        // Name and version deliberately keep coming from the image reference,
+        // not the card: the reference is what the caller asked to deploy, and
+        // taking the name from the card here would resurrect the split where
+        // one agent lands under two names depending on how it was published.
+        let described = agent_card_from_manifest(&manifest)
+            .as_ref()
+            .map(agent_metadata_from_card);
+        let (display_name, description, skills, capabilities, tags) = match &described {
+            Some(m) => (
+                m.display_name.clone(),
+                m.description.clone(),
+                Some(&m.skills),
+                Some(&m.capabilities),
+                Some(&m.tags),
+            ),
+            None => (None, None, None, None, None),
+        };
+
         // Register agent in catalog — only update if this caller owns the existing entry.
+        let mut tx = match state.db.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                tracing::error!(%e, %agent_name, %owner_id, "import_registry: begin tx");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+            }
+        };
+        if let Err(refusal) = state
+            .agent_admission
+            .admit(&mut tx, owner_id, &agent_name)
+            .await
+        {
+            return refusal.into_response();
+        }
         let agent_id: Uuid = match sqlx::query_scalar(
             // Conflict target is the (owner_id, name) partial unique index
             // (migration 015); the owner is part of the key, so a conflict
             // only ever updates the same owner's row (no cross-owner takeover).
-            r#"INSERT INTO agents (name, display_name, owner_id, version, image)
-               VALUES ($1, $1, $2, $3, $4)
+            // COALESCE, not EXCLUDED, for the card-derived columns: an import
+            // with no card must leave whatever a previous one established
+            // rather than blanking it.
+            //
+            // `skills`/`capabilities` are NOT NULL, so the insert side spells
+            // out the same fallbacks the column defaults use — `DEFAULT` is not
+            // an expression and cannot appear inside COALESCE.
+            //
+            // `deploying` until the pull and deploy settle, as `build_and_deploy` writes it.
+            r#"INSERT INTO agents (name, display_name, owner_id, version, image,
+                                   description, skills, capabilities, tags, status)
+               VALUES ($1, COALESCE($5, $1), $2, $3, $4, $6,
+                       COALESCE($7, '[]'::jsonb),
+                       COALESCE($8, '{"streaming": false, "chat_agent": false,
+                                      "pushNotifications": false,
+                                      "stateTransitionHistory": false}'::jsonb),
+                       COALESCE($9, '{}'::text[]), 'deploying')
                ON CONFLICT (owner_id, name) WHERE deleted_at IS NULL DO UPDATE
-                 SET version = EXCLUDED.version, image = EXCLUDED.image, updated_at = now()
+                 SET version = EXCLUDED.version,
+                     image = EXCLUDED.image,
+                     status = 'deploying',
+                     display_name = COALESCE($5, agents.display_name),
+                     description = COALESCE($6, agents.description),
+                     skills = COALESCE($7, agents.skills),
+                     capabilities = COALESCE($8, agents.capabilities),
+                     tags = COALESCE($9, agents.tags),
+                     updated_at = now()
+                 WHERE agents.workload_kind <> 'harness'
                RETURNING id"#,
         )
         .bind(&agent_name)
@@ -951,14 +1197,19 @@ pub(crate) async fn import_registry(
         // below keeps the original OCI tag for pulls.
         .bind(tag.strip_prefix('v').unwrap_or(&tag))
         .bind(&image_with_tag)
-        .fetch_optional(&state.db)
+        .bind(&display_name)
+        .bind(&description)
+        .bind(skills)
+        .bind(capabilities)
+        .bind(tags)
+        .fetch_optional(&mut *tx)
         .await
         {
             Ok(Some(id)) => id,
             Ok(None) => {
                 return (
                     StatusCode::CONFLICT,
-                    "agent name already in use by another owner",
+                    "agent name already in use by another owner, or by a harness agent",
                 )
                     .into_response();
             }
@@ -967,20 +1218,39 @@ pub(crate) async fn import_registry(
                 return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
             }
         };
+        if let Err(e) = tx.commit().await {
+            tracing::error!(%e, %agent_id, "import_registry: commit tx");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
 
+        let scaling = state.agent_scaling.begin_deploy(agent_id).await;
+        let plan = match scaling.plan().await {
+            Ok(plan) => plan,
+            Err(e) => {
+                tracing::error!(%e, %agent_id, "import_registry: read the deploy plan");
+                mark_agent_failed(&state.db, agent_id).await;
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+            }
+        };
         // Deploy — UUID-keyed (see build_agent_spec).
         // Seed from agent_env (per-agent secrets + platform OPENAI_*/PORT fallback) like
         // every other deploy path (agents/upload.rs, deployments.rs::restart) — this path
         // used to start from an empty map, so imported agents booted with no LLM env at
         // all and failed on their first call with a 401.
-        let mut env_vars = state.agent_env(agent_id).await;
-        crate::llm_router::wiring::inject_agent_llm_env(
-            &state.db,
-            &mut env_vars,
+        let env_vars = crate::agents::deploy_env::build(
+            &state,
             agent_id,
-            Some(owner_id),
+            owner_id,
+            Default::default(),
+            crate::agents::deploy_env::StateModeOnDeploy::Reset,
         )
         .await;
+        // Honor the writable hint from the card the publisher embedded in the manifest
+        // (default read-only), the same as the source path above.
+        let (writable, writable_path) = match &described {
+            Some(m) => (m.writable, m.writable_path.clone()),
+            None => (false, None),
+        };
         let mut spec = crate::agents::build_agent_spec(
             agent_id,
             &agent_name,
@@ -988,10 +1258,9 @@ pub(crate) async fn import_registry(
             vec![],
             env_vars,
             &state.config.agent_default_memory,
-            state.config.agent_max_replicas,
-            // Catalog import has no --writable equivalent yet.
-            false,
-            None,
+            plan,
+            writable,
+            writable_path,
             owner_id,
         );
         crate::agents::attach_pull_credential(
@@ -1003,7 +1272,7 @@ pub(crate) async fn import_registry(
         )
         .await;
 
-        let container_name = match state.runtime.deploy(&spec).await {
+        let container_name = match scaling.deploy(&spec).await {
             Ok(status) => {
                 let agent_url = crate::agents::resolve_agent_url(
                     &state.runtime,
@@ -1020,12 +1289,7 @@ pub(crate) async fn import_registry(
             }
             Err(e) => {
                 tracing::warn!(agent_id = %agent_id, %e, "deploy after pull failed");
-                let _ = sqlx::query(
-                    "UPDATE agents SET status = 'failed', updated_at = now() WHERE id = $1",
-                )
-                .bind(agent_id)
-                .execute(&state.db)
-                .await;
+                mark_agent_failed(&state.db, agent_id).await;
                 None
             }
         };
@@ -1046,23 +1310,133 @@ pub(crate) async fn import_registry(
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTIN_ALLOWED_REGISTRY_HOSTS, find_owned_agent, read_agent_card, registry_url_host,
+        BUILTIN_ALLOWED_REGISTRY_HOSTS, agent_card_from_manifest, agent_metadata_from_card,
+        find_owned_agent, read_agent_card, registry_url_host, split_reference_tag,
         validate_registry_host,
     };
+
+    /// A manifest shaped like the one a multi-platform publish produces: the
+    /// `org.nasiko.*` annotations sit on the index, since child manifests are
+    /// referenced by digest and cannot be rewritten.
+    fn index_with_card(card: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [],
+            "annotations": {
+                "org.nasiko.type": "agent",
+                "org.nasiko.agent_card": serde_json::to_string(card).unwrap(),
+            }
+        })
+    }
+
+    #[test]
+    fn an_image_import_describes_itself_from_the_embedded_card() {
+        // The bug this locks out: the image branch registered only name and
+        // version, so an image-imported agent had no skills — and skills are
+        // what the routing engine shortlists on, making it invisible to routing
+        // next to a source-imported agent.
+        let card = serde_json::json!({
+            "name": "DevOps Engineer",
+            "description": "CI/CD pipelines and incident response",
+            "version": "1.0.0",
+            "capabilities": {"streaming": true},
+            "skills": [{"id": "ci", "tags": ["ci-cd"]}],
+        });
+        let found = agent_card_from_manifest(&index_with_card(&card)).expect("card");
+        let meta = agent_metadata_from_card(&found);
+
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("CI/CD pipelines and incident response")
+        );
+        assert_eq!(meta.display_name.as_deref(), Some("DevOps Engineer"));
+        assert_eq!(meta.skills[0]["id"], "ci");
+        assert_eq!(meta.capabilities["streaming"], true);
+        assert_eq!(meta.tags, vec!["ci-cd"]);
+    }
+
+    #[test]
+    fn tags_flatten_across_skills_and_deduplicate() {
+        // `agents.tags` feeds the generated search_vector, so a repeated tag
+        // would weight search without adding anything, and the same list has to
+        // come out however many skills mention it.
+        let card = serde_json::json!({
+            "skills": [
+                {"id": "a", "tags": ["infra", "dns"]},
+                {"id": "b", "tags": ["dns", "tls"]},
+                {"id": "c"},
+            ],
+        });
+        let meta = agent_metadata_from_card(&card);
+        assert_eq!(meta.tags, vec!["infra", "dns", "tls"]);
+    }
+
+    #[test]
+    fn a_card_with_no_skills_yields_no_tags_not_a_panic() {
+        let meta = agent_metadata_from_card(&serde_json::json!({"name": "bare"}));
+        assert!(meta.tags.is_empty());
+        assert_eq!(meta.skills, serde_json::json!([]));
+        // Slug and display name still come through, so the agent is nameable.
+        assert_eq!(meta.name, "bare");
+    }
+
+    #[test]
+    fn writable_hint_is_read_off_the_card_and_defaults_off() {
+        // Default: a card that says nothing deploys read-only, as before.
+        let plain = agent_metadata_from_card(&serde_json::json!({"name": "a"}));
+        assert!(!plain.writable);
+        assert_eq!(plain.writable_path, None);
+
+        // Explicit opt-in.
+        let yes = agent_metadata_from_card(&serde_json::json!({"name": "a", "writable": true}));
+        assert!(yes.writable);
+        assert_eq!(yes.writable_path, None);
+
+        // Explicit opt-out stays off.
+        assert!(!agent_metadata_from_card(&serde_json::json!({"writable": false})).writable);
+
+        // A path implies writable and is carried through; snake_case is accepted too.
+        let path = agent_metadata_from_card(&serde_json::json!({"writablePath": "/data"}));
+        assert!(path.writable);
+        assert_eq!(path.writable_path.as_deref(), Some("/data"));
+        let snake = agent_metadata_from_card(&serde_json::json!({"writable_path": "/data"}));
+        assert!(snake.writable);
+        assert_eq!(snake.writable_path.as_deref(), Some("/data"));
+    }
+
+    #[test]
+    fn a_manifest_with_no_usable_card_yields_none() {
+        // Each of these must leave the import running with whatever metadata it
+        // already had, never fail it.
+        let no_annotations = serde_json::json!({"schemaVersion": 2, "layers": []});
+        assert!(agent_card_from_manifest(&no_annotations).is_none());
+
+        let other_annotations = serde_json::json!({"annotations": {"org.nasiko.type": "agent"}});
+        assert!(agent_card_from_manifest(&other_annotations).is_none());
+
+        let malformed = serde_json::json!({"annotations": {"org.nasiko.agent_card": "{not json"}});
+        assert!(agent_card_from_manifest(&malformed).is_none());
+
+        // A non-object would be mapped onto agent columns as if it were a card.
+        let not_an_object =
+            serde_json::json!({"annotations": {"org.nasiko.agent_card": "[1,2,3]"}});
+        assert!(agent_card_from_manifest(&not_an_object).is_none());
+    }
 
     #[test]
     fn registry_url_host_strips_scheme_and_path() {
         assert_eq!(
-            registry_url_host("https://registry.nasiko.dev"),
-            Some("registry.nasiko.dev".to_string())
+            registry_url_host("https://registry.nasiko.com"),
+            Some("registry.nasiko.com".to_string())
         );
         assert_eq!(
-            registry_url_host("http://registry.nasiko.dev/nasiko/foo"),
-            Some("registry.nasiko.dev".to_string())
+            registry_url_host("http://registry.nasiko.com/nasiko/foo"),
+            Some("registry.nasiko.com".to_string())
         );
         assert_eq!(
-            registry_url_host("registry.nasiko.dev:5000/foo"),
-            Some("registry.nasiko.dev:5000".to_string())
+            registry_url_host("registry.nasiko.com:5000/foo"),
+            Some("registry.nasiko.com:5000".to_string())
         );
         assert_eq!(registry_url_host("   "), None);
         assert_eq!(registry_url_host(""), None);
@@ -1076,8 +1450,8 @@ mod tests {
             .iter()
             .map(|h| (*h).to_string())
             .collect();
-        assert!(validate_registry_host("registry.nasiko.dev", &allowed).is_ok());
-        assert!(validate_registry_host("registry.nasiko.dev:443", &allowed).is_ok());
+        assert!(validate_registry_host("registry.nasiko.com", &allowed).is_ok());
+        assert!(validate_registry_host("registry.nasiko.com:443", &allowed).is_ok());
         assert!(validate_registry_host("evil.example.com", &allowed).is_err());
     }
 
@@ -1177,5 +1551,50 @@ mod tests {
         let meta = read_agent_card(&dir).unwrap();
         assert_eq!(meta.version, "2.0.0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ─── Reference parsing ──────────────────────────────────────────────────
+
+    #[test]
+    fn reference_tag_defaults_to_latest() {
+        let (repo, tag) = split_reference_tag("registry.nasiko.com/nasiko/a");
+        assert_eq!(repo, "registry.nasiko.com/nasiko/a");
+        assert_eq!(tag, "latest");
+    }
+
+    #[test]
+    fn reference_tag_is_split_after_the_last_slash() {
+        let (repo, tag) = split_reference_tag("registry.nasiko.com/nasiko/a:1.0.1");
+        assert_eq!(repo, "registry.nasiko.com/nasiko/a");
+        assert_eq!(tag, "1.0.1");
+    }
+
+    #[test]
+    fn a_ported_host_is_not_mistaken_for_a_tag() {
+        // The bug this guards: rsplit_once(':') split "localhost:5000/nasiko/a"
+        // into repo "localhost" + tag "5000/nasiko/a", so host validation then
+        // failed for entirely the wrong reason.
+        let (repo, tag) = split_reference_tag("localhost:5000/nasiko/a");
+        assert_eq!(repo, "localhost:5000/nasiko/a");
+        assert_eq!(tag, "latest");
+
+        let (repo, tag) = split_reference_tag("localhost:5000/nasiko/a:2.0.0");
+        assert_eq!(repo, "localhost:5000/nasiko/a");
+        assert_eq!(tag, "2.0.0");
+    }
+
+    // ─── Card name slugification ────────────────────────────────────────────
+    // The rule itself is `agents::image_name_slug` and is tested there; this
+    // covers only that the card's name reaches the catalog row through it.
+
+    #[test]
+    fn card_display_name_lands_in_the_catalog_slugified() {
+        let meta = agent_metadata_from_card(&serde_json::json!({
+            "name": "Infrastructure Manager",
+            "version": "1.0.0",
+        }));
+        assert_eq!(meta.name, "infrastructure-manager");
+        // The human-readable original survives for the UI.
+        assert_eq!(meta.display_name.as_deref(), Some("Infrastructure Manager"));
     }
 }

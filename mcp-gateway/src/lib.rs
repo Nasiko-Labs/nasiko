@@ -19,6 +19,7 @@
 //! `redis::Client`, and pooled `reqwest::Client`, then calls into the pure
 //! functions exposed here.
 
+pub mod agent_tokens;
 pub mod aggregator;
 pub mod authorizer;
 pub mod cache;
@@ -29,8 +30,11 @@ pub mod connectors;
 pub mod credentials;
 pub mod description_backfill;
 pub mod endpoint_refresh;
+pub mod entitlements;
 pub mod error;
+pub mod identity;
 pub mod injector;
+pub mod list_changed;
 pub mod net;
 pub mod oauth;
 pub mod permissions;
@@ -38,8 +42,12 @@ pub mod protocol;
 pub mod provider;
 pub mod repo;
 pub mod router;
+mod savings;
+pub mod search;
 pub mod session;
 pub mod state;
+pub mod tool_class;
+mod tool_span;
 pub mod types;
 pub mod validation;
 pub mod webhooks;
@@ -49,6 +57,7 @@ pub use session::ResolvedSession;
 
 pub use authorizer::{ConnectorAuthorizer, OssConnectorAuthorizer};
 pub use config::McpConfig;
+pub use entitlements::{OssToolEntitlements, ToolEntitlements, ToolSet, UserEntitlement};
 pub use error::{McpError, Result};
 pub use injector::McpInjector;
 pub use provider::{Providers, ToolProvider};

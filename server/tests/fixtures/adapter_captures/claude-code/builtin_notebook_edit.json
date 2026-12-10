@@ -1,0 +1,148 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@zed-industries/claude-code-acp@0.16.2",
+    "agent_info": {
+      "name": "@zed-industries/claude-code-acp",
+      "title": "Claude Code",
+      "version": "0.16.2"
+    },
+    "image": null,
+    "image_id": null,
+    "host_install": "run on the recording machine, not in an image: `npm install --omit=optional @zed-industries/claude-code-acp@0.16.2` in a clean directory, node v24.22.1. The adapter spawns the Claude Code CLI bundled with its dependency @anthropic-ai/claude-agent-sdk (0.2.44, CLI 2.1.44), not the separately installed @anthropic-ai/claude-code of the harness image.",
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "(cd <dir> && npm install --omit=optional @zed-industries/claude-code-acp@0.16.2) && NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_ACP_DIR=<dir> cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 claude_code_edit_and_write_frames",
+    "model": "scripted"
+  },
+  "scenario": "builtin_notebook_edit",
+  "tool_call_id": "call_builtin_notebook_edit",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "NotebookEdit"
+        }
+      },
+      "toolCallId": "call_builtin_notebook_edit",
+      "sessionUpdate": "tool_call",
+      "rawInput": {},
+      "status": "pending",
+      "title": "Edit Notebook",
+      "kind": "edit",
+      "content": [],
+      "locations": []
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "NotebookEdit"
+        }
+      },
+      "toolCallId": "call_builtin_notebook_edit",
+      "sessionUpdate": "tool_call",
+      "rawInput": {
+        "notebook_path": "/tmp/capture-ws/builtin_notebook.ipynb",
+        "cell_id": "c1",
+        "new_source": "print(2)",
+        "edit_mode": "replace"
+      },
+      "status": "pending",
+      "title": "Edit Notebook /tmp/capture-ws/builtin_notebook.ipynb",
+      "kind": "edit",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "print(2)"
+          }
+        }
+      ],
+      "locations": [
+        {
+          "path": "/tmp/capture-ws/builtin_notebook.ipynb"
+        }
+      ]
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolResponse": {
+            "new_source": "print(2)",
+            "cell_type": "code",
+            "language": "python",
+            "edit_mode": "replace",
+            "cell_id": "c1",
+            "error": "",
+            "notebook_path": "/tmp/capture-ws/builtin_notebook.ipynb",
+            "original_file": "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{},\"execution_count\":null,\"outputs\":[],\"source\":[\"print(1)\"]}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}",
+            "updated_file": "{\n \"cells\": [\n  {\n   \"cell_type\": \"code\",\n   \"id\": \"c1\",\n   \"metadata\": {},\n   \"execution_count\": null,\n   \"outputs\": [],\n   \"source\": \"print(2)\"\n  }\n ],\n \"metadata\": {},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}"
+          },
+          "toolName": "NotebookEdit"
+        }
+      },
+      "toolCallId": "call_builtin_notebook_edit",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "_meta": {
+        "claudeCode": {
+          "toolName": "NotebookEdit"
+        }
+      },
+      "toolCallId": "call_builtin_notebook_edit",
+      "sessionUpdate": "tool_call_update",
+      "status": "completed",
+      "rawOutput": "Updated cell c1 with print(2)",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "Updated cell c1 with print(2)"
+          }
+        }
+      ]
+    }
+  ],
+  "permission_requests": [
+    {
+      "options": [
+        {
+          "kind": "allow_always",
+          "name": "Always Allow",
+          "optionId": "allow_always"
+        },
+        {
+          "kind": "allow_once",
+          "name": "Allow",
+          "optionId": "allow"
+        },
+        {
+          "kind": "reject_once",
+          "name": "Reject",
+          "optionId": "reject"
+        }
+      ],
+      "sessionId": "fbb73f5e-21f9-4629-aa91-1a39c802e0b9",
+      "toolCall": {
+        "toolCallId": "call_builtin_notebook_edit",
+        "rawInput": {
+          "notebook_path": "/tmp/capture-ws/builtin_notebook.ipynb",
+          "cell_id": "c1",
+          "new_source": "print(2)",
+          "edit_mode": "replace"
+        },
+        "title": "Edit Notebook /tmp/capture-ws/builtin_notebook.ipynb"
+      }
+    }
+  ]
+}

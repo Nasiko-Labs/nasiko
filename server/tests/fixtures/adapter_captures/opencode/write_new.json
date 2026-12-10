@@ -1,0 +1,121 @@
+{
+  "provenance": {
+    "adapter": "opencode",
+    "adapter_package": "opencode-ai@1.19.5",
+    "agent_info": {
+      "name": "OpenCode",
+      "version": "1.19.5"
+    },
+    "image": "nasiko/harness-opencode:0.1.0",
+    "image_id": "sha256:88ba8e462282c6df22e3cfb3cc2ee58303f43c13dd2889edfa14325818d740f1",
+    "host_install": null,
+    "recorded": "2026-11-30",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_OPENCODE_IMAGE=nasiko/harness-opencode:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 opencode_edit_and_write_frames",
+    "model": "scripted"
+  },
+  "scenario": "write_new",
+  "tool_call_id": "call_write_new",
+  "wire_order": [
+    "update",
+    "update",
+    "permission_request",
+    "update"
+  ],
+  "session_updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "call_write_new",
+      "title": "write",
+      "kind": "edit",
+      "status": "pending",
+      "locations": [],
+      "rawInput": {}
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_write_new",
+      "status": "in_progress",
+      "kind": "edit",
+      "title": "write",
+      "locations": [
+        {
+          "path": "/tmp/capture_write_new.txt"
+        }
+      ],
+      "rawInput": {
+        "filePath": "/tmp/capture_write_new.txt",
+        "content": "alpha\nbeta\n"
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "call_write_new",
+      "status": "completed",
+      "title": "tmp/capture_write_new.txt",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "Wrote file successfully."
+          }
+        }
+      ],
+      "rawOutput": {
+        "output": "Wrote file successfully.",
+        "metadata": {
+          "diagnostics": {},
+          "filepath": "/tmp/capture_write_new.txt",
+          "exists": false,
+          "truncated": false
+        }
+      }
+    }
+  ],
+  "permission_requests": [
+    {
+      "sessionId": "ses_dd380398cffea8pjTGsCdtOV75",
+      "toolCall": {
+        "toolCallId": "call_write_new",
+        "title": "/tmp/capture_write_new.txt",
+        "kind": "edit",
+        "status": "pending",
+        "locations": [
+          {
+            "path": "/tmp/capture_write_new.txt"
+          }
+        ],
+        "rawInput": {
+          "filepath": "/tmp/capture_write_new.txt",
+          "diff": "Index: /tmp/capture_write_new.txt\n===================================================================\n--- /tmp/capture_write_new.txt\n+++ /tmp/capture_write_new.txt\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n"
+        },
+        "content": [
+          {
+            "type": "diff",
+            "path": "/tmp/capture_write_new.txt",
+            "oldText": "",
+            "newText": "alpha\nbeta\n"
+          }
+        ]
+      },
+      "options": [
+        {
+          "optionId": "once",
+          "kind": "allow_once",
+          "name": "Allow once"
+        },
+        {
+          "optionId": "always",
+          "kind": "allow_always",
+          "name": "Always allow"
+        },
+        {
+          "optionId": "reject",
+          "kind": "reject_once",
+          "name": "Reject"
+        }
+      ]
+    }
+  ]
+}

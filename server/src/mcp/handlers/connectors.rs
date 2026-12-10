@@ -1,7 +1,8 @@
 //! Custom MCP connector registration + probe.
 
 use axum::extract::State;
-use serde::Deserialize;
+use nasiko_mcp_gateway::error::McpError;
+use serde::{Deserialize, Deserializer};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -28,6 +29,11 @@ pub struct CreateConnector {
     pub logo_url: Option<String>,
     pub oauth_client_id: Option<String>,
     pub oauth_client_secret: Option<String>,
+    /// Explicit OAuth scope (space-separated), replacing automatic selection.
+    pub oauth_scopes: Option<String>,
+    /// Force (`true`) or suppress (`false`) the RFC 8707 `resource` parameter;
+    /// omit to let discovery decide.
+    pub oauth_send_resource: Option<bool>,
 }
 
 fn default_transport() -> String {
@@ -73,6 +79,8 @@ pub async fn create(
             logo_url: body.logo_url,
             oauth_client_id: body.oauth_client_id,
             oauth_client_secret: body.oauth_client_secret,
+            oauth_scopes: body.oauth_scopes,
+            oauth_send_resource: body.oauth_send_resource,
         },
     )
     .await?;
@@ -92,6 +100,12 @@ pub struct UpdateConnector {
     pub display_name: Option<String>,
     pub logo_url: Option<String>,
     pub is_active: Option<bool>,
+    /// Explicit OAuth scope; an empty string returns to automatic selection.
+    pub oauth_scopes: Option<String>,
+    /// Omitted leaves it unchanged; explicit `null` returns to automatic (discovery decides).
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<bool>)]
+    pub oauth_send_resource: Option<Option<bool>>,
 }
 
 /// `PATCH /api/mcp/connectors/{id}` — update an owned connector.
@@ -126,6 +140,8 @@ pub async fn update(
         display_name: body.display_name,
         logo_url: body.logo_url,
         is_active: body.is_active,
+        oauth_scopes: body.oauth_scopes,
+        oauth_send_resource: body.oauth_send_resource,
     };
     Ok(ApiResponse::ok(
         service::connectors::update(&state, caller, claims.is_superuser, id, input).await?,
@@ -314,4 +330,105 @@ pub async fn recent(
         service::connectors::list_recent(&state, user_id).await?,
         "Recent connectors retrieved successfully",
     ))
+}
+
+/// Tells a field sent as `null` (reset it) from a field not sent at all (leave it): serde maps both
+/// to `None` on a plain `Option`.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct HintsTrust {
+    /// Whether the connector's tool hints (`readOnlyHint`, `destructiveHint`, `openWorldHint`) are
+    /// believed when its tools are classed. An untrusted server's tools are all destructive.
+    pub trusted: bool,
+}
+
+/// `PUT /api/mcp/connectors/{id}/hints-trust` — trust (or stop trusting) a server's tool hints
+/// (TECH-2026-019 §6). Superuser only: a class decides what a session's mode lets every user's
+/// agents do without asking.
+#[utoipa::path(
+    put,
+    path = "/api/mcp/connectors/{id}/hints-trust",
+    tag = "mcp",
+    params(("id" = Uuid, Path, description = "Connector id")),
+    request_body = HintsTrust,
+    responses(
+        (status = 200, description = "Trust recorded", body = McpEnvelope),
+        (status = 403, description = "Not a superuser", body = McpEnvelope),
+        (status = 404, description = "No such connector", body = McpEnvelope),
+    ),
+)]
+pub async fn set_hints_trust(
+    State(state): State<AppState>,
+    claims: Claims,
+    AppPath(id): AppPath<Uuid>,
+    AppJson(body): AppJson<HintsTrust>,
+) -> Result<ApiResponse, ApiError> {
+    require_superuser(&claims)?;
+    if !nasiko_mcp_gateway::tool_class::set_hints_trusted(&state.db, id, body.trusted).await? {
+        return Err(McpError::NotFound(format!("connector '{id}' not found")).into());
+    }
+    Ok(ApiResponse::ok(
+        serde_json::json!({ "connector_id": id, "hints_trusted": body.trusted }),
+        "Connector hint trust updated",
+    ))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ToolClassOverride {
+    /// `read`, `write` or `destructive`; `null` clears the override.
+    pub class: Option<String>,
+}
+
+/// `PUT /api/mcp/connectors/{id}/tools/{tool}/class` — an administrator's class for one tool,
+/// which wins over whatever the server says (TECH-2026-019 §6). Superuser only.
+#[utoipa::path(
+    put,
+    path = "/api/mcp/connectors/{id}/tools/{tool}/class",
+    tag = "mcp",
+    params(
+        ("id" = Uuid, Path, description = "Connector id"),
+        ("tool" = String, Path, description = "Tool name, as in the connector's catalog"),
+    ),
+    request_body = ToolClassOverride,
+    responses(
+        (status = 200, description = "Override recorded", body = McpEnvelope),
+        (status = 400, description = "Not a known class", body = McpEnvelope),
+        (status = 403, description = "Not a superuser", body = McpEnvelope),
+        (status = 404, description = "No such tool on the connector", body = McpEnvelope),
+    ),
+)]
+pub async fn set_tool_class(
+    State(state): State<AppState>,
+    claims: Claims,
+    AppPath((id, tool)): AppPath<(Uuid, String)>,
+    AppJson(body): AppJson<ToolClassOverride>,
+) -> Result<ApiResponse, ApiError> {
+    require_superuser(&claims)?;
+    let class = match body.class.as_deref() {
+        None => None,
+        Some(name) => Some(
+            name.parse::<nasiko_types::mcp_class::McpClass>()
+                .map_err(|_| McpError::BadRequest(format!("unknown tool class '{name}'")))?,
+        ),
+    };
+    if !nasiko_mcp_gateway::tool_class::set_class_override(&state.db, id, &tool, class).await? {
+        return Err(
+            McpError::NotFound(format!("tool '{tool}' not found on connector '{id}'")).into(),
+        );
+    }
+    Ok(ApiResponse::ok(
+        serde_json::json!({ "connector_id": id, "tool": tool, "class_override": body.class }),
+        "Tool class updated",
+    ))
+}
+
+fn require_superuser(claims: &Claims) -> Result<(), ApiError> {
+    if claims.is_superuser {
+        Ok(())
+    } else {
+        Err(McpError::Forbidden("superuser only".into()).into())
+    }
 }

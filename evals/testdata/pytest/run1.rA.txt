@@ -1,0 +1,25 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0
+rootdir: /p
+collected 13 items / 1 error
+
+test_top.py .                                                            [  7%]
+tests/test_core.py .FE...F.sxX.                                          [100%]
+
+------------------- generated xml file: /out/run1.junit.xml --------------------
+=========================== short test summary info ============================
+PASSED test_top.py::test_top
+PASSED tests/test_core.py::test_pass
+PASSED tests/test_core.py::test_param[a b]
+PASSED tests/test_core.py::test_param[x - y]
+PASSED tests/test_core.py::test_param[[1]]
+PASSED tests/test_core.py::TestGroup::test_method
+PASSED tests/test_core.py::test_flaky
+SKIPPED [1] tests/test_core.py:35: needs network
+XFAIL tests/test_core.py::test_xfail - known bug
+XPASS tests/test_core.py::test_xpass - fixed now
+ERROR tests/test_broken.py
+ERROR tests/test_core.py::test_error - RuntimeError: setup boom
+FAILED tests/test_core.py::test_fail - assert 42 == 41
+FAILED tests/test_core.py::test_param[3] - assert 3 != 3
+==== 2 failed, 7 passed, 1 skipped, 1 xfailed, 1 xpassed, 2 errors in 0.10s ====

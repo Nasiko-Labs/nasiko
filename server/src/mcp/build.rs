@@ -98,6 +98,7 @@ async fn queue_upload(
 ) -> Result<(Uuid, Uuid), McpError> {
     let image_tag = crate::agents::build_image_tag(
         &state.config.agent_image_registry,
+        owner_id,
         &format!("mcp-{name}"),
         &version_tag,
     );
@@ -115,15 +116,35 @@ async fn queue_upload(
     .await?;
 
     let build_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO mcp_connector_builds (connector_id, owner_id, version_tag, github_url, source_key) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO mcp_connector_builds (connector_id, owner_id, version_tag, github_url, source_key, image_tag) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(connector_id)
     .bind(owner_id)
     .bind(&version_tag)
     .bind(&github_url)
     .bind(&source_key)
+    .bind(&image_tag)
     .fetch_one(&mut *tx)
+    .await?;
+
+    // Independent of the connector/build rows above: survives
+    // `delete_mcp_connector_or_mark_failed` deleting both of them on a
+    // first-time build failure, so the CLI/UI can still learn why (mirrors
+    // agents' `upload_status`, keyed the same way: `upload_id` = this build's id).
+    // In the same transaction as the two inserts above (not best-effort): a
+    // mid-transaction error leaves `tx` aborted in Postgres, so swallowing it
+    // here would only surface as a confusing failure on the commit below.
+    sqlx::query(
+        "INSERT INTO mcp_upload_status (upload_id, connector_id, connector_name, owner_id, status, source) \
+         VALUES ($1, $2, $3, $4, 'pending', $5)",
+    )
+    .bind(build_id.to_string())
+    .bind(connector_id)
+    .bind(&name)
+    .bind(owner_id)
+    .bind(if github_url.is_some() { "github" } else { "zip" })
+    .execute(&mut *tx)
     .await?;
 
     // Encrypted at rest in build_jobs.payload — decrypted only inside the
@@ -158,14 +179,14 @@ async fn queue_upload(
 
     tx.commit().await?;
 
-    let _ = state.build_tx.send(()).await;
+    state.wake_build_worker().await;
 
     Ok((connector_id, build_id))
 }
 
 /// `GET /api/mcp/connectors/{id}/build-status` — plain polling read, no SSE in
 /// v1. Ownership-checked the same way `service::connectors::delete` already
-/// does (fetch by id, compare `owner_id`, admins bypass).
+/// does (fetch by id, compare `owner_id`, a superuser bypasses).
 ///
 /// Takes `db`/`runtime` directly (not the whole `AppState`) so it's callable
 /// from a test harness that only has a real Postgres pool + a real
@@ -176,14 +197,7 @@ pub async fn get_build_status(
     is_admin: bool,
     connector_id: Uuid,
 ) -> Result<serde_json::Value, McpError> {
-    let connector = nasiko_mcp_gateway::repo::get_connector_by_id(db, connector_id)
-        .await?
-        .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
-    if !is_admin && connector.owner_id != Some(caller) {
-        return Err(McpError::Forbidden(
-            "this connector does not belong to you".into(),
-        ));
-    }
+    let connector = load_owned_connector(db, caller, is_admin, connector_id).await?;
     let row: (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT status, error_msg FROM mcp_connector_builds WHERE connector_id = $1 ORDER BY created_at DESC LIMIT 1",
     )
@@ -195,6 +209,56 @@ pub async fn get_build_status(
         "build_status": connector.build_status,
         "error_msg": row.1,
         "image_tag": connector.container_image_tag,
+    }))
+}
+
+/// `GET /api/mcp/connectors/uploads/{upload_id}` — the durable counterpart to
+/// [`get_build_status`]: keyed by `upload_id` (the build's own id as text,
+/// same as `upload_status.upload_id` for agents), so it keeps answering after
+/// a first-time build failure deletes the connector/build rows
+/// (`delete_mcp_connector_or_mark_failed`). Ownership-checked against
+/// `mcp_upload_status.owner_id` directly, since the connector it names may no
+/// longer exist to check ownership against.
+#[derive(sqlx::FromRow)]
+struct McpUploadStatusRow {
+    connector_id: Option<Uuid>,
+    connector_name: String,
+    status: String,
+    owner_id: Uuid,
+    error_message: Option<String>,
+}
+
+pub async fn get_upload_status(
+    db: &PgPool,
+    caller: Uuid,
+    is_admin: bool,
+    upload_id: &str,
+) -> Result<serde_json::Value, McpError> {
+    let row: Option<McpUploadStatusRow> = sqlx::query_as(
+        "SELECT connector_id, connector_name, status, owner_id, error_message \
+         FROM mcp_upload_status WHERE upload_id = $1",
+    )
+    .bind(upload_id)
+    .fetch_optional(db)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(McpError::NotFound(format!(
+            "upload '{upload_id}' not found"
+        )));
+    };
+    if !is_admin && row.owner_id != caller {
+        return Err(McpError::Forbidden(
+            "this upload does not belong to you".into(),
+        ));
+    }
+
+    Ok(serde_json::json!({
+        "upload_id": upload_id,
+        "connector_id": row.connector_id,
+        "connector_name": row.connector_name,
+        "status": row.status,
+        "error_message": row.error_message,
     }))
 }
 
@@ -214,6 +278,84 @@ pub async fn destroy_uploaded_connector_container(
     }
 }
 
+/// `POST /api/mcp/connectors/{id}/stop` — the connector counterpart of stopping an agent: scales
+/// an `uploaded_build` connector's workload to zero and keeps its row, so its builds, grants and
+/// image stay and it can be moved or redeployed. The row is marked inactive, which takes it out
+/// of every tool listing, so no caller reaches the stopped server and the endpoint self-heal (run
+/// only after a failed tool call) never looks for it. Nothing restarts it: no reconciler deploys
+/// connectors; a new build or [`deploy_and_verify_uploaded_connector`] is what runs one again.
+/// Owner or superuser, as for [`get_build_status`]. A workload already gone counts as stopped,
+/// so a retry succeeds. Refused with a conflict while a build of the connector is queued or
+/// running: that build marks the connector active and deploys it when it lands, which would undo
+/// the stop, so the caller stops it again once the build is done.
+pub async fn stop_uploaded_connector(
+    db: &PgPool,
+    runtime: &Arc<dyn ContainerRuntime>,
+    caller: Uuid,
+    is_admin: bool,
+    connector_id: Uuid,
+) -> Result<(), McpError> {
+    let connector = load_owned_connector(db, caller, is_admin, connector_id).await?;
+    if !connector.is_uploaded_build() {
+        return Err(McpError::BadRequest(
+            "only an uploaded MCP server runs on the platform and can be stopped".into(),
+        ));
+    }
+    if has_build_in_flight(db, connector_id).await? {
+        return Err(McpError::Conflict(format!(
+            "{BUILD_IN_PROGRESS}: a build of this connector is queued or running; stop it once the build is done"
+        )));
+    }
+    match runtime
+        .scale(&ContainerId::from_uuid(connector_id), 0)
+        .await
+    {
+        Ok(()) | Err(nasiko_runtime::RuntimeError::ContainerNotFound(_)) => {}
+        Err(e) => return Err(McpError::Internal(e.to_string())),
+    }
+    sqlx::query("UPDATE mcp_connectors SET is_active = false, updated_at = now() WHERE id = $1")
+        .bind(connector_id)
+        .execute(db)
+        .await?;
+    tracing::info!(%connector_id, "stopped uploaded mcp connector");
+    Ok(())
+}
+
+/// Leads the conflict message [`stop_uploaded_connector`] answers while a build is in flight.
+const BUILD_IN_PROGRESS: &str = "build_in_progress";
+
+/// Whether a build job for `connector_id` is still queued or running.
+async fn has_build_in_flight(db: &PgPool, connector_id: Uuid) -> Result<bool, McpError> {
+    let in_flight = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM build_jobs \
+         WHERE connector_id = $1 AND status IN ('pending', 'in_progress'))",
+    )
+    .bind(connector_id)
+    .fetch_one(db)
+    .await?;
+    Ok(in_flight)
+}
+
+/// The connector `connector_id`, for its owner or a superuser (`is_admin`): `NotFound` when there
+/// is no such connector, `Forbidden` when it belongs to someone else. The check every
+/// uploaded-connector route makes before it reads or changes the connector.
+async fn load_owned_connector(
+    db: &PgPool,
+    caller: Uuid,
+    is_admin: bool,
+    connector_id: Uuid,
+) -> Result<nasiko_mcp_gateway::repo::McpConnector, McpError> {
+    let connector = nasiko_mcp_gateway::repo::get_connector_by_id(db, connector_id)
+        .await?
+        .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
+    if !is_admin && connector.owner_id != Some(caller) {
+        return Err(McpError::Forbidden(
+            "this connector does not belong to you".into(),
+        ));
+    }
+    Ok(connector)
+}
+
 /// `GET /api/mcp/connectors/{id}/build-logs` — same ownership check as
 /// `get_build_status`, then the exact same `ContainerRuntime::logs` call the
 /// existing agent logs route (`admin/routes.rs::logs`) already exposes.
@@ -225,14 +367,7 @@ pub async fn get_build_logs(
     connector_id: Uuid,
     tail: u32,
 ) -> Result<Vec<String>, McpError> {
-    let connector = nasiko_mcp_gateway::repo::get_connector_by_id(db, connector_id)
-        .await?
-        .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
-    if !is_admin && connector.owner_id != Some(caller) {
-        return Err(McpError::Forbidden(
-            "this connector does not belong to you".into(),
-        ));
-    }
+    load_owned_connector(db, caller, is_admin, connector_id).await?;
     runtime
         .logs(&ContainerId::from_uuid(connector_id), tail)
         .await
@@ -306,6 +441,21 @@ const READINESS_RETRIES: u32 = 30;
 const READINESS_BACKOFF: Duration = Duration::from_secs(3);
 const READINESS_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What [`deploy_and_verify_uploaded_connector`] needs from the app state. The build
+/// worker and the EE carry's startup pass each build one.
+pub struct UploadedConnectorDeploySettings {
+    pub runtime: Arc<dyn ContainerRuntime>,
+    pub db: PgPool,
+    pub http_client: reqwest::Client,
+    pub mcp_servers_network: String,
+    pub upload_default_port: u16,
+    pub agent_runtime: String,
+    pub agent_image_registry: String,
+    pub max_replicas: u32,
+    pub llm: nasiko_orchestrator::providers::LLMProvider,
+    pub description_model: String,
+}
+
 /// Executes one MCP-server build+deploy job end to end. Mirrors
 /// `agents::upload::execute_upload_and_deploy` structurally — read that
 /// function first if anything here is ambiguous, this is its sibling.
@@ -351,7 +501,7 @@ pub async fn execute_mcp_server_build(
     build_secrets_env.insert("NASIKO_INTERNAL_TOKEN".to_string(), internal_token.clone());
     persist_internal_token(&db, connector_id, &internal_token).await;
 
-    let build_and_deploy: Result<String, String> = async {
+    let build_and_deploy: Result<(), String> = async {
         // 2. Acquire source into tmp_dir.
         match &source {
             BuildSource::Zip(zip_path) => {
@@ -379,12 +529,23 @@ pub async fn execute_mcp_server_build(
         }
 
         // 3. Validate — pattern-based, fail-open (see validation.rs's doc comment).
-        let detected = validate_mcp_server_zip(&tmp_dir).map_err(|e| e.to_string())?;
+        // Walks the extracted tree synchronously, so it goes on the blocking
+        // pool for the same reason as the tar below.
+        let to_validate = tmp_dir.clone();
+        let detected = tokio::task::spawn_blocking(move || validate_mcp_server_zip(&to_validate))
+            .await
+            .map_err(|e| format!("spawn_blocking validate: {e}"))?
+            .map_err(|e| e.to_string())?;
         set_detected_runtime(&db, build_id, detected.as_str()).await;
 
-        // 4. Tar the directory.
-        let tar_bytes =
-            crate::build::tar_directory(&tmp_dir).map_err(|e| format!("tar source: {e}"))?;
+        // 4. Tar the directory. Synchronous CPU + IO over the whole source tree,
+        // so it goes on the blocking pool — with build_concurrency > 1, running
+        // it inline would block one runtime thread per in-flight build.
+        let src = tmp_dir.clone();
+        let tar_bytes = tokio::task::spawn_blocking(move || crate::build::tar_directory(&src))
+            .await
+            .map_err(|e| format!("spawn_blocking tar: {e}"))?
+            .map_err(|e| format!("tar source: {e}"))?;
 
         // 5. Build the image.
         runtime
@@ -392,39 +553,7 @@ pub async fn execute_mcp_server_build(
             .await
             .map_err(|e| format!("docker build: {e}"))?;
 
-        // 6-7. Deploy.
-        let mut spec = build_mcp_server_spec(
-            connector_id,
-            image_tag.clone(),
-            build_secrets_env.clone(),
-            upload_default_port,
-            mcp_servers_network.clone(),
-            max_replicas,
-        );
-        // Mint the K8s image-pull Secret exactly as the agent upload path does
-        // (upload.rs:596). No-ops under Docker (short-circuits when
-        // agent_runtime != "kubernetes").
-        crate::agents::attach_pull_credential(
-            &db,
-            &agent_runtime,
-            &agent_image_registry,
-            &mut spec,
-            connector_id,
-        )
-        .await;
-        runtime
-            .deploy(&spec)
-            .await
-            .map_err(|e| format!("deploy: {e}"))?;
-
-        // 8. Resolve the internal endpoint. The platform's own path convention
-        // for uploaded servers: the Streamable HTTP endpoint must be at `/mcp`
-        // (documented to users at upload time).
-        let endpoint = runtime
-            .endpoint(&ContainerId::from_uuid(connector_id))
-            .await
-            .map_err(|e| format!("resolve endpoint: {e}"))?;
-        Ok(format!("{endpoint}/mcp"))
+        Ok(())
     }
     .await;
 
@@ -437,14 +566,109 @@ pub async fn execute_mcp_server_build(
         let _ = tokio::fs::remove_dir_all(zip_dir).await;
     }
 
-    let mcp_url = match build_and_deploy {
-        Ok(url) => url,
+    if let Err(e) = build_and_deploy {
+        tracing::error!(build_id = %build_id, connector_id = %connector_id, %e, "mcp server build failed");
+        fail_mcp_connector(&db, build_id, connector_id, &e).await;
+        return;
+    }
+
+    // 6-10. Deploy, wait for readiness, sync tools on success, or clean up and
+    // mark failed on readiness failure. Extracted so the carry can redeploy
+    // without re-running the build.
+    let settings = UploadedConnectorDeploySettings {
+        runtime,
+        db,
+        http_client,
+        mcp_servers_network,
+        upload_default_port,
+        agent_runtime,
+        agent_image_registry,
+        max_replicas,
+        llm,
+        description_model,
+    };
+
+    deploy_and_verify_uploaded_connector(
+        &settings,
+        connector_id,
+        name,
+        image_tag,
+        build_secrets_env,
+        build_id,
+    )
+    .await;
+}
+
+/// Deploys an already-built MCP server image, waits for readiness, syncs tools
+/// on success, or destroys the container and marks the build failed on
+/// readiness failure. Returns true if the deployment succeeded and the server
+/// is ready, false otherwise.
+///
+/// Separated from [`execute_mcp_server_build`] so the carry can redeploy an
+/// uploaded connector without re-running the build (the image already exists).
+/// The build worker calls this after building the image; the carry startup pass
+/// calls it with a new build row and the carried env.
+pub async fn deploy_and_verify_uploaded_connector(
+    settings: &UploadedConnectorDeploySettings,
+    connector_id: Uuid,
+    name: String,
+    image_tag: String,
+    build_secrets_env: HashMap<String, String>,
+    build_id: Uuid,
+) -> bool {
+    // 6-7. Deploy.
+    let mut spec = build_mcp_server_spec(
+        connector_id,
+        image_tag.clone(),
+        build_secrets_env,
+        settings.upload_default_port,
+        settings.mcp_servers_network.clone(),
+        settings.max_replicas,
+    );
+    // Mint the K8s image-pull Secret exactly as the agent upload path does
+    // (upload.rs:596). No-ops under Docker (short-circuits when
+    // agent_runtime != "kubernetes").
+    crate::agents::attach_pull_credential(
+        &settings.db,
+        &settings.agent_runtime,
+        &settings.agent_image_registry,
+        &mut spec,
+        connector_id,
+    )
+    .await;
+
+    if let Err(e) = settings.runtime.deploy(&spec).await {
+        tracing::error!(build_id = %build_id, connector_id = %connector_id, %e, "mcp server build failed");
+        // A deploy the runtime declined is reported in the words of the layer that declined it.
+        let reason =
+            crate::agents::utils::declined_message(&e).unwrap_or_else(|| format!("deploy: {e}"));
+        fail_mcp_connector(&settings.db, build_id, connector_id, &reason).await;
+        return false;
+    }
+
+    // 8. Resolve the internal endpoint. The platform's own path convention
+    // for uploaded servers: the Streamable HTTP endpoint must be at `/mcp`
+    // (documented to users at upload time).
+    let endpoint = match settings
+        .runtime
+        .endpoint(&ContainerId::from_uuid(connector_id))
+        .await
+    {
+        Ok(ep) => ep,
         Err(e) => {
             tracing::error!(build_id = %build_id, connector_id = %connector_id, %e, "mcp server build failed");
-            fail_mcp_connector(&db, build_id, connector_id, &e).await;
-            return;
+            fail_mcp_connector(
+                &settings.db,
+                build_id,
+                connector_id,
+                &format!("resolve endpoint: {e}"),
+            )
+            .await;
+            return false;
         }
     };
+
+    let mcp_url = format!("{endpoint}/mcp");
 
     // 9. Live readiness check — not fetch_agent_card_with_retry (A2A-specific).
     // trusted: true is exactly the case Step 7 built: this URL was resolved by
@@ -457,10 +681,13 @@ pub async fn execute_mcp_server_build(
         headers: HashMap::new(),
         transport: "streamable_http".to_string(),
         trusted: true,
+        system: false,
+        tool_names: vec![],
+        instructions: None,
     };
     // The guarded client is never selected here (trusted is always true for
     // this one-off config), so a plain unconfigured client is fine as its slot.
-    let provider = GenericMcpProvider::new(reqwest::Client::new(), http_client);
+    let provider = GenericMcpProvider::new(reqwest::Client::new(), settings.http_client.clone());
 
     let tools =
         wait_for_readiness(&provider, &server_cfg, READINESS_RETRIES, READINESS_BACKOFF).await;
@@ -470,37 +697,43 @@ pub async fn execute_mcp_server_build(
             "SELECT description FROM mcp_connectors WHERE id = $1",
         )
         .bind(connector_id)
-        .fetch_one(&db)
+        .fetch_one(&settings.db)
         .await
         .unwrap_or(None)
         .is_none();
 
-        mark_running(&db, build_id, connector_id, &mcp_url, &image_tag).await;
+        mark_running(&settings.db, build_id, connector_id, &mcp_url, &image_tag).await;
         sync_tools(
-            &db,
+            &settings.db,
             connector_id,
             &name,
             &tools,
-            &llm,
-            &description_model,
+            &settings.llm,
+            &settings.description_model,
             need_server_description,
         )
         .await;
         tracing::info!(build_id = %build_id, connector_id = %connector_id, tool_count = tools.len(), "mcp server build succeeded");
+        true
     } else {
         // A failed build must never leave an orphaned container running —
         // mirrors the RUN-4 cleanup guarantee already established for agents.
-        if let Err(e) = runtime.destroy(&ContainerId::from_uuid(connector_id)).await {
+        if let Err(e) = settings
+            .runtime
+            .destroy(&ContainerId::from_uuid(connector_id))
+            .await
+        {
             tracing::warn!(connector_id = %connector_id, %e, "failed to destroy container after readiness check exhausted retries");
         }
         tracing::error!(build_id = %build_id, connector_id = %connector_id, "mcp server readiness check failed after {READINESS_RETRIES} retries");
         fail_mcp_connector(
-            &db,
+            &settings.db,
             build_id,
             connector_id,
             "readiness check failed after exhausting retries",
         )
         .await;
+        false
     }
 }
 
@@ -618,14 +851,24 @@ async fn sync_tools(
     if parsed.is_empty() {
         return;
     }
-    let tools_for_db: Vec<(String, Option<String>)> = parsed
-        .into_iter()
-        .map(|(name, desc, _)| (name, desc))
-        .collect();
     if let Err(e) =
-        nasiko_mcp_gateway::repo::upsert_connector_tools(db, connector_id, &tools_for_db).await
+        nasiko_mcp_gateway::repo::upsert_connector_tools(db, connector_id, &parsed).await
     {
         tracing::warn!(connector_id = %connector_id, %e, "failed to sync tools after build");
+        return;
+    }
+    // Each tool's hints, so its class can be decided (TECH-2026-019 §6).
+    let annotations: Vec<(String, Option<serde_json::Value>)> = tools
+        .iter()
+        .filter_map(|t| {
+            let name = t.get("name").and_then(|n| n.as_str())?;
+            Some((name.to_string(), t.get("annotations").cloned()))
+        })
+        .collect();
+    if let Err(e) =
+        nasiko_mcp_gateway::tool_class::store_annotations(db, connector_id, &annotations).await
+    {
+        tracing::warn!(connector_id = %connector_id, %e, "failed to keep tool annotations after build");
     }
 }
 
@@ -651,6 +894,7 @@ fn build_mcp_server_spec(
         resources: None, // DockerRuntime defaults None to ResourceLimits::default()
         min_replicas: 1,
         max_replicas,
+        replica_target: None,
         image_pull_secret_name: None,
         image_pull_credential_seed: None,
         harden: true,
@@ -662,6 +906,9 @@ fn build_mcp_server_spec(
         writable: false,
         writable_path: None,
         owner_id: Uuid::nil(),
+        force_pull: false,
+        parkable: false,
+        overrides: Default::default(),
     }
 }
 
@@ -703,6 +950,29 @@ async fn mark_building(db: &PgPool, build_id: Uuid, connector_id: Uuid) {
     .await
     {
         tracing::error!(build_id = %build_id, %e, "failed to mark build building");
+    }
+    set_mcp_upload_status(db, build_id, "building", None).await;
+}
+
+/// Updates the connector-independent `mcp_upload_status` row alongside the
+/// connector/build rows at every transition — see that table's own doc
+/// comment (0101_mcp_upload_status.sql) for why it exists.
+async fn set_mcp_upload_status(
+    db: &PgPool,
+    build_id: Uuid,
+    status: &str,
+    error_message: Option<&str>,
+) {
+    if let Err(e) = sqlx::query(
+        "UPDATE mcp_upload_status SET status = $2, error_message = $3 WHERE upload_id = $1",
+    )
+    .bind(build_id.to_string())
+    .bind(status)
+    .bind(error_message)
+    .execute(db)
+    .await
+    {
+        tracing::error!(%build_id, %e, "failed to update mcp_upload_status");
     }
 }
 
@@ -757,6 +1027,7 @@ async fn mark_running(db: &PgPool, build_id: Uuid, connector_id: Uuid, url: &str
     {
         tracing::error!(build_id = %build_id, %e, "failed to mark build success");
     }
+    set_mcp_upload_status(db, build_id, "success", None).await;
 }
 
 /// Marks the build row terminally failed, then defers to
@@ -774,6 +1045,19 @@ pub async fn fail_mcp_connector_terminal(db: &PgPool, connector_id: Uuid) {
     {
         tracing::error!(connector_id = %connector_id, %e, "failed to mark build terminally failed");
     }
+    // No `build_id` in scope here (unlike `fail_mcp_connector`) — `mcp_upload_status`
+    // also carries `connector_id`, so update by that instead of looking one up.
+    if let Err(e) = sqlx::query(
+        "UPDATE mcp_upload_status SET status = 'failed', \
+         error_message = COALESCE(error_message, 'build job did not complete') \
+         WHERE connector_id = $1 AND status IN ('pending', 'building')",
+    )
+    .bind(connector_id)
+    .execute(db)
+    .await
+    {
+        tracing::error!(connector_id = %connector_id, %e, "failed to mark mcp_upload_status terminally failed");
+    }
     delete_mcp_connector_or_mark_failed(db, connector_id).await;
 }
 
@@ -790,6 +1074,7 @@ async fn fail_mcp_connector(db: &PgPool, build_id: Uuid, connector_id: Uuid, err
     {
         tracing::error!(build_id = %build_id, %e, "failed to mark build failed");
     }
+    set_mcp_upload_status(db, build_id, "failed", Some(error_msg)).await;
     delete_mcp_connector_or_mark_failed(db, connector_id).await;
 }
 
@@ -913,6 +1198,9 @@ mod tests {
             headers: HashMap::new(),
             transport: "streamable_http".to_string(),
             trusted: true,
+            system: false,
+            tool_names: vec![],
+            instructions: None,
         }
     }
 

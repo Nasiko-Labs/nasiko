@@ -1,0 +1,1028 @@
+//! Paired mobile devices end to end over HTTP (`oss/server/src/router/devices.rs`) and the
+//! signed resolve path (`router/hitl.rs`): pairing, the device-bound token, bearer-only, signed
+//! refresh, revocation, signed decisions bound to `request_hash`, and the approval-chain reads.
+//!
+//!   cargo test -p nasiko-server --test mobile_devices -- --test-threads=1
+
+mod common;
+
+use base64::prelude::*;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::pkcs8::EncodePublicKey;
+use serde_json::{Value, json};
+use serial_test::serial;
+use uuid::Uuid;
+
+/// A phone's key pair: fixed bytes, so the test is hermetic; the public half is the SPKI DER a
+/// phone registers.
+fn phone_key(seed: u8) -> SigningKey {
+    let mut bytes = [0u8; 32];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(13).wrapping_add(seed);
+    }
+    SigningKey::from_slice(&bytes).expect("valid scalar")
+}
+
+fn spki_b64(key: &SigningKey) -> String {
+    BASE64_STANDARD.encode(key.verifying_key().to_public_key_der().unwrap().as_bytes())
+}
+
+fn sign_b64(key: &SigningKey, message: &[u8]) -> String {
+    let sig: Signature = key.sign(message);
+    BASE64_STANDARD.encode(sig.to_der())
+}
+
+/// Canonical JSON (sorted keys, compact) of a string-valued object — what the phone signs.
+fn canonical(v: &Value) -> Vec<u8> {
+    fn write(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String((*k).clone()).to_string());
+                    out.push(':');
+                    write(&m[*k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            s => out.push_str(&s.to_string()),
+        }
+    }
+    let mut s = String::new();
+    write(v, &mut s);
+    s.into_bytes()
+}
+
+/// Seconds precision with a literal `Z`: what a phone would send as `signed_at`.
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+async fn seed_user(server: &common::TestServer, username: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, username, email) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(username)
+        .bind(format!("{username}@test.local"))
+        .execute(&server.db)
+        .await
+        .unwrap();
+    id
+}
+
+async fn seed_agent(server: &common::TestServer, owner_id: Uuid, name: &str) -> Uuid {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO agents (id, name, owner_id) VALUES (gen_random_uuid(), $1, $2) RETURNING id",
+    )
+    .bind(name)
+    .bind(owner_id)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+async fn seed_pending_tool_approval(
+    server: &common::TestServer,
+    agent_id: Uuid,
+    owner_user_id: Uuid,
+    tool_name: &str,
+) -> Uuid {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO hitl_requests
+            (kind, origin, agent_id, owner_user_id, connector_id, tool_name, context_id, question)
+         VALUES ('tool_approval', 'mcp_tool', $1, $2, $3, $4, $5, $6)
+         RETURNING id",
+    )
+    .bind(agent_id)
+    .bind(owner_user_id)
+    .bind(Uuid::new_v4())
+    .bind(tool_name)
+    .bind(format!("ctx-{}", Uuid::new_v4()))
+    .bind(json!({"tool_name": tool_name, "args": {"amount": 10}}))
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+/// Runs the whole pairing handshake and returns `(device_id, device token)`.
+async fn pair(
+    server: &common::TestServer,
+    user: Uuid,
+    username: &str,
+    key: &SigningKey,
+) -> (Uuid, String) {
+    let start = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({
+            "platform": "ios",
+            "name": "Test iPhone",
+            "pubkey_spki": spki_b64(key),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 201);
+    let start = start.json::<Value>().await.unwrap();
+    let pairing_id = start["pairing_id"].as_str().unwrap().to_owned();
+    let code = start["code"].as_str().unwrap().to_owned();
+    assert_eq!(code.len(), 8);
+
+    let poll = server
+        .client
+        .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), 200);
+    assert_eq!(poll.json::<Value>().await.unwrap()["status"], "pending");
+
+    let confirm = common::as_member(
+        server.client.post(server.url("/api/devices/pair/confirm")),
+        &user.to_string(),
+        username,
+    )
+    .json(&json!({ "code": code.to_lowercase() }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(confirm.status(), 200, "{}", confirm.text().await.unwrap());
+
+    let poll = server
+        .client
+        .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), 200);
+    let body = poll.json::<Value>().await.unwrap();
+    assert_eq!(body["status"], "confirmed");
+    assert_eq!(body["user"]["sub"], user.to_string());
+    let device_id: Uuid = body["device_id"].as_str().unwrap().parse().unwrap();
+    let token = body["token"].as_str().unwrap().to_owned();
+
+    // Handed out once: the pairing row is gone.
+    let again = server
+        .client
+        .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 404);
+    (device_id, token)
+}
+
+/// The confirming session sees what a code would pair before it pairs it, and looking binds nothing.
+#[tokio::test]
+#[serial]
+async fn a_code_can_be_previewed_before_it_is_confirmed() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-user-preview").await;
+    let start = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({
+            "platform": "android",
+            "name": "Pixel 9",
+            "pubkey_spki": spki_b64(&phone_key(8)),
+            "biometrics_enrolled": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 201);
+    let start = start.json::<Value>().await.unwrap();
+    let code = start["code"].as_str().unwrap().to_owned();
+    let pairing_id = start["pairing_id"].as_str().unwrap().to_owned();
+    let preview = |code: String| {
+        common::as_member(
+            server.client.post(server.url("/api/devices/pair/preview")),
+            &user.to_string(),
+            "mobile-user-preview",
+        )
+        .json(&json!({ "code": code }))
+        .send()
+    };
+
+    // Unauthenticated: the preview is the session's half, like confirm.
+    let anonymous = server
+        .client
+        .post(server.url("/api/devices/pair/preview"))
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    let seen = preview(format!("{}-{}", code[..4].to_lowercase(), &code[4..]))
+        .await
+        .unwrap();
+    assert_eq!(seen.status(), 200, "{}", seen.text().await.unwrap());
+    let seen = seen.json::<Value>().await.unwrap();
+    assert_eq!(seen["name"], "Pixel 9");
+    assert_eq!(seen["platform"], "android");
+    assert_eq!(seen["biometrics_enrolled"], true);
+    assert!(seen["expires_in"].as_i64().unwrap() > 0);
+    // The one fact the server adds to the phone's own claims: when the code was asked for.
+    let requested =
+        chrono::DateTime::parse_from_rfc3339(seen["requested_at"].as_str().unwrap()).unwrap();
+    let age = chrono::Utc::now() - requested.with_timezone(&chrono::Utc);
+    assert!(age.num_seconds().abs() < 60);
+
+    // Looking changed nothing: the phone is still waiting, and the user has no device.
+    let poll = server
+        .client
+        .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.json::<Value>().await.unwrap()["status"], "pending");
+    let devices: i64 = sqlx::query_scalar("SELECT count(*) FROM user_devices WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(devices, 0);
+
+    assert_eq!(preview("ZZZZZZZZ".to_owned()).await.unwrap().status(), 404);
+
+    let confirm = common::as_member(
+        server.client.post(server.url("/api/devices/pair/confirm")),
+        &user.to_string(),
+        "mobile-user-preview",
+    )
+    .json(&json!({ "code": code }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(confirm.status(), 200);
+    assert_eq!(preview(code).await.unwrap().status(), 409);
+}
+
+/// Pairing needs a sign-in from the last few minutes: an old session cannot confirm, a fresh one can,
+/// and the phone keeps waiting in between.
+#[tokio::test]
+#[serial]
+async fn only_a_recent_sign_in_can_pair_a_phone() {
+    let server =
+        common::TestServer::start_with(|c| c.device_pairing_max_session_age_secs = 1).await;
+    let user = seed_user(&server, "mobile-user-stale").await;
+    let start = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({
+            "platform": "ios",
+            "name": "iPhone",
+            "pubkey_spki": spki_b64(&phone_key(41)),
+            "biometrics_enrolled": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let code = start["code"].as_str().unwrap().to_owned();
+    let pairing_id = start["pairing_id"].as_str().unwrap().to_owned();
+
+    // A session from before the window: signed now, used after the window has passed.
+    let old_session = common::sign_token(&user.to_string(), "mobile-user-stale", false, "member");
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let with = |token: &str, path: &str| {
+        server
+            .client
+            .post(server.url(path))
+            .bearer_auth(token)
+            .json(&json!({ "code": code }))
+            .send()
+    };
+
+    // The preview says so before the person decides.
+    let seen = with(&old_session, "/api/devices/pair/preview")
+        .await
+        .unwrap();
+    assert_eq!(seen.status(), 200);
+    assert_eq!(
+        seen.json::<Value>().await.unwrap()["sign_in_required"],
+        true
+    );
+
+    let refused = with(&old_session, "/api/devices/pair/confirm")
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let body = refused.json::<Value>().await.unwrap();
+    assert_eq!(body["error"], "recent_sign_in_required");
+    assert_eq!(body["max_age_secs"], 1);
+
+    // Nothing was bound: the phone is still waiting, and the code still works.
+    let poll = server
+        .client
+        .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.json::<Value>().await.unwrap()["status"], "pending");
+
+    let fresh = common::sign_token(&user.to_string(), "mobile-user-stale", false, "member");
+    let seen = with(&fresh, "/api/devices/pair/preview").await.unwrap();
+    assert_eq!(
+        seen.json::<Value>().await.unwrap()["sign_in_required"],
+        false
+    );
+    let ok = with(&fresh, "/api/devices/pair/confirm").await.unwrap();
+    assert_eq!(ok.status(), 200, "{}", ok.text().await.unwrap());
+}
+
+/// A signed-in account cannot walk the code space: ten tries a minute, then a 429, and only for that caller.
+#[tokio::test]
+#[serial]
+async fn guessing_codes_is_stopped_per_caller() {
+    let server = common::TestServer::start().await;
+    let guesser = seed_user(&server, "mobile-user-guesser").await;
+    let other = seed_user(&server, "mobile-user-bystander").await;
+    let guess = |user: Uuid, name: &'static str, path: &'static str| {
+        common::as_member(
+            server.client.post(server.url(path)),
+            &user.to_string(),
+            name,
+        )
+        .json(&json!({ "code": "ZZZZZZZZ" }))
+        .send()
+    };
+
+    // Preview and confirm draw on one budget: ten wrong codes, whichever route.
+    for n in 0..10 {
+        let path = if n % 2 == 0 {
+            "/api/devices/pair/preview"
+        } else {
+            "/api/devices/pair/confirm"
+        };
+        let res = guess(guesser, "mobile-user-guesser", path).await.unwrap();
+        assert_eq!(res.status(), 404, "guess {n}");
+    }
+    let refused = guess(guesser, "mobile-user-guesser", "/api/devices/pair/preview")
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 429);
+    assert!(refused.headers().contains_key("retry-after"));
+
+    // Somebody else pairing their own phone is not affected.
+    let bystander = guess(other, "mobile-user-bystander", "/api/devices/pair/preview")
+        .await
+        .unwrap();
+    assert_eq!(bystander.status(), 404);
+}
+
+/// A phone waits for a person to confirm on another device, polling as it waits. A minute of polls
+/// at more than the app's rate (one every 3 s) must not be refused: polls once shared the 30-a-minute
+/// window that guards `pair/start`, so a waiting phone locked itself, and every other phone, out.
+#[tokio::test]
+#[serial]
+async fn a_waiting_phone_can_keep_polling() {
+    let server = common::TestServer::start().await;
+    let start = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({
+            "platform": "ios",
+            "name": "Waiting iPhone",
+            "pubkey_spki": spki_b64(&phone_key(7)),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 201);
+    let pairing_id = start.json::<Value>().await.unwrap()["pairing_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for poll in 1..=40 {
+        let res = server
+            .client
+            .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "poll {poll} was refused");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn pairing_issues_a_device_bound_session_that_is_bearer_only() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-user-1").await;
+    let key = phone_key(1);
+    let (device_id, token) = pair(&server, user, "mobile-user-1", &key).await;
+
+    let me = server
+        .client
+        .get(server.url("/api/me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), 200);
+
+    let devices = server
+        .client
+        .get(server.url("/api/devices"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(devices["this_device"], device_id.to_string());
+    assert_eq!(devices["data"].as_array().unwrap().len(), 1);
+    assert_eq!(devices["data"][0]["platform"], "ios");
+
+    // The same token as a cookie is refused: it must never ride on a cross-site request.
+    let as_cookie = server
+        .client
+        .get(server.url("/api/me"))
+        .header("Cookie", format!("access_token={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(as_cookie.status(), 401);
+
+    // A phone cannot pair further phones.
+    let confirm = server
+        .client
+        .post(server.url("/api/devices/pair/confirm"))
+        .bearer_auth(&token)
+        .json(&json!({ "code": "ABCDEFGH" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm.status(), 403);
+
+    // The same key cannot start a second pairing while paired.
+    let dup = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({ "platform": "ios", "name": "Again", "pubkey_spki": spki_b64(&key) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), 409);
+
+    // An unknown or malformed code confirms nothing.
+    let bad = common::as_member(
+        server.client.post(server.url("/api/devices/pair/confirm")),
+        &user.to_string(),
+        "mobile-user-1",
+    )
+    .json(&json!({ "code": "ZZZZZZZZ" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(bad.status(), 404);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn signed_refresh_rotates_the_token_and_revocation_ends_the_session() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-user-2").await;
+    let key = phone_key(2);
+    let (device_id, token) = pair(&server, user, "mobile-user-2", &key).await;
+
+    // A proof signed by another key is refused.
+    let payload = json!({
+        "v": "1", "purpose": "device.refresh", "device_id": device_id, "signed_at": now_rfc3339(),
+    });
+    let forged = server
+        .client
+        .post(server.url("/api/devices/token/refresh"))
+        .bearer_auth(&token)
+        .json(&json!({ "payload": payload, "signature": sign_b64(&phone_key(9), &canonical(&payload)) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 401);
+
+    // A stale proof is refused.
+    let stale = json!({
+        "v": "1", "purpose": "device.refresh", "device_id": device_id, "signed_at": "2020-01-01T00:00:00Z",
+    });
+    let stale_res = server
+        .client
+        .post(server.url("/api/devices/token/refresh"))
+        .bearer_auth(&token)
+        .json(&json!({ "payload": stale, "signature": sign_b64(&key, &canonical(&stale)) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_res.status(), 401);
+
+    // The device's own fresh proof rotates the token …
+    let ok = server
+        .client
+        .post(server.url("/api/devices/token/refresh"))
+        .bearer_auth(&token)
+        .json(&json!({ "payload": payload, "signature": sign_b64(&key, &canonical(&payload)) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200, "{}", ok.text().await.unwrap());
+    let new_token = ok.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_token, token);
+
+    // … the old one is dead, the new one works.
+    let old = server
+        .client
+        .get(server.url("/api/me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 401);
+    let fresh = server
+        .client
+        .get(server.url("/api/me"))
+        .bearer_auth(&new_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), 200);
+
+    // A browser session cannot refresh.
+    let web = common::as_member(
+        server.client.post(server.url("/api/devices/token/refresh")),
+        &user.to_string(),
+        "mobile-user-2",
+    )
+    .json(&json!({ "payload": payload, "signature": "x" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(web.status(), 403);
+
+    // Another user cannot revoke this device; the owner can, and the session ends at once.
+    let other = seed_user(&server, "mobile-user-2b").await;
+    let forbidden = common::as_member(
+        server
+            .client
+            .delete(server.url(&format!("/api/devices/{device_id}"))),
+        &other.to_string(),
+        "mobile-user-2b",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(forbidden.status(), 403);
+    let revoked = common::as_member(
+        server
+            .client
+            .delete(server.url(&format!("/api/devices/{device_id}"))),
+        &user.to_string(),
+        "mobile-user-2",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(revoked.status(), 204);
+    let after = server
+        .client
+        .get(server.url("/api/me"))
+        .bearer_auth(&new_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), 401);
+    assert_eq!(
+        after.json::<Value>().await.unwrap()["message"],
+        "device revoked"
+    );
+
+    server.cleanup().await;
+}
+
+fn decision_payload(
+    request: &Value,
+    decision: &str,
+    scope: Option<&str>,
+    user: Uuid,
+    device_id: Uuid,
+) -> Value {
+    let mut p = json!({
+        "v": "1",
+        "purpose": "hitl.resolve",
+        "request_id": request["id"],
+        "request_hash": request["request_hash"],
+        "decision": decision,
+        "user_id": user,
+        "device_id": device_id,
+        "signed_at": now_rfc3339(),
+    });
+    if let Some(scope) = scope {
+        p["scope"] = json!(scope);
+    }
+    p
+}
+
+#[tokio::test]
+#[serial]
+async fn a_signed_decision_resolves_once_and_is_recorded_in_the_chain() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-user-3").await;
+    let agent_id = seed_agent(&server, user, "mobile-agent-3").await;
+    let key = phone_key(3);
+    let (device_id, token) = pair(&server, user, "mobile-user-3", &key).await;
+    let request_id =
+        seed_pending_tool_approval(&server, agent_id, user, "send_wire_transfer").await;
+
+    let pending = server
+        .client
+        .get(server.url("/api/hitl/pending"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let request = pending["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == request_id.to_string())
+        .cloned()
+        .unwrap();
+    let request_hash = request["request_hash"].as_str().unwrap().to_owned();
+    assert!(!request_hash.is_empty());
+
+    // A signature from a browser session is refused: nothing to bind it to.
+    let payload = decision_payload(&request, "approve", Some("once"), user, device_id);
+    let signed = json!({ "payload": payload, "signature": sign_b64(&key, &canonical(&payload)) });
+    let web = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &user.to_string(),
+        "mobile-user-3",
+    )
+    .json(&json!({ "decision": "approve", "scope": "once", "signature": signed }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(web.status(), 400);
+
+    // A payload over a different request hash (the request changed, or another request) is refused.
+    let mut wrong = payload.clone();
+    wrong["request_hash"] = json!("not-the-hash");
+    let wrong_signed = json!({ "payload": wrong, "signature": sign_b64(&key, &canonical(&wrong)) });
+    let res = server
+        .client
+        .post(server.url(&format!("/api/hitl/{request_id}/resolve")))
+        .bearer_auth(&token)
+        .json(&json!({ "decision": "approve", "scope": "once", "signature": wrong_signed }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["error"],
+        "signature_rejected"
+    );
+
+    // A body that disagrees with what was signed is refused before anything resolves.
+    let res = server
+        .client
+        .post(server.url(&format!("/api/hitl/{request_id}/resolve")))
+        .bearer_auth(&token)
+        .json(&json!({ "decision": "reject", "signature": signed }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    let still_pending: String =
+        sqlx::query_scalar("SELECT status FROM hitl_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(still_pending, "pending");
+
+    // The genuine one resolves.
+    let res = server
+        .client
+        .post(server.url(&format!("/api/hitl/{request_id}/resolve")))
+        .bearer_auth(&token)
+        .json(&json!({ "decision": "approve", "scope": "once", "signature": signed }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+    let body = res.json::<Value>().await.unwrap();
+    assert_eq!(body["status"], "resolved");
+    assert_eq!(body["already_resolved"], false);
+
+    // A second decision — from the browser — finds it already resolved and records nothing new.
+    let again = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &user.to_string(),
+        "mobile-user-3",
+    )
+    .json(&json!({ "decision": "reject" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(again.status(), 200);
+    assert_eq!(
+        again.json::<Value>().await.unwrap()["already_resolved"],
+        true
+    );
+
+    let decision = server
+        .client
+        .get(server.url(&format!("/api/hitl/{request_id}/decision")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decision.status(), 200);
+    let decision = decision.json::<Value>().await.unwrap();
+    assert_eq!(decision["surface"], "mobile");
+    assert_eq!(decision["decision"], "approve");
+    assert_eq!(decision["scope"], "once");
+    assert_eq!(decision["device_id"], device_id.to_string());
+    assert_eq!(decision["request_hash"], request_hash);
+    assert_eq!(decision["signed_payload"], payload);
+    assert!(decision["signature"].as_str().unwrap().len() > 40);
+    assert_eq!(decision["seq"], 1);
+
+    let approvals = server
+        .client
+        .get(server.url(&format!("/api/hitl/agents/{agent_id}/approvals")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(approvals["data"].as_array().unwrap().len(), 1);
+
+    let report = server
+        .client
+        .get(server.url(&format!("/api/hitl/agents/{agent_id}/approvals/verify")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(report["intact"], true);
+    assert_eq!(report["rows"], 1);
+
+    // Someone who cannot see the agent cannot read its chain.
+    let stranger = seed_user(&server, "mobile-user-3b").await;
+    let denied = common::as_member(
+        server
+            .client
+            .get(server.url(&format!("/api/hitl/agents/{agent_id}/approvals"))),
+        &stranger.to_string(),
+        "mobile-user-3b",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn an_unsigned_web_decision_still_resolves_and_is_recorded_as_web() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-user-4").await;
+    let agent_id = seed_agent(&server, user, "mobile-agent-4").await;
+    let request_id =
+        seed_pending_tool_approval(&server, agent_id, user, "GITHUB_DELETE_REPO").await;
+
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &user.to_string(),
+        "mobile-user-4",
+    )
+    .json(&json!({ "decision": "reject" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let decision = common::as_member(
+        server
+            .client
+            .get(server.url(&format!("/api/hitl/{request_id}/decision"))),
+        &user.to_string(),
+        "mobile-user-4",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(decision["surface"], "web");
+    assert_eq!(decision["decision"], "reject");
+    assert!(decision["signature"].is_null());
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_signing_rule_refuses_every_unsigned_decision_until_removed() {
+    let server = common::TestServer::start().await;
+    let admin = seed_user(&server, "mobile-admin-5").await;
+    let user = seed_user(&server, "mobile-user-5").await;
+    let agent_id = seed_agent(&server, user, "mobile-agent-5").await;
+    let key = phone_key(5);
+    let (device_id, token) = pair(&server, user, "mobile-user-5", &key).await;
+
+    // Members cannot set policy; a superuser can, idempotently.
+    let denied = common::as_member(
+        server.client.put(server.url("/api/hitl/signing-rules")),
+        &user.to_string(),
+        "mobile-user-5",
+    )
+    .json(&json!({ "target_kind": "agent", "target_key": agent_id }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), 403);
+    let bad = common::as_superuser(
+        server.client.put(server.url("/api/hitl/signing-rules")),
+        &admin.to_string(),
+        "mobile-admin-5",
+    )
+    .json(&json!({ "target_kind": "agent", "target_key": "not-a-uuid" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(bad.status(), 400);
+    let mut rule_id = String::new();
+    for _ in 0..2 {
+        let put = common::as_superuser(
+            server.client.put(server.url("/api/hitl/signing-rules")),
+            &admin.to_string(),
+            "mobile-admin-5",
+        )
+        .json(&json!({ "target_kind": "agent", "target_key": agent_id }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(put.status(), 200);
+        rule_id = put.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    let listed = common::as_superuser(
+        server.client.get(server.url("/api/hitl/signing-rules")),
+        &admin.to_string(),
+        "mobile-admin-5",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+
+    let request_id =
+        seed_pending_tool_approval(&server, agent_id, user, "send_wire_transfer").await;
+    let pending = server
+        .client
+        .get(server.url("/api/hitl/pending"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let request = pending["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == request_id.to_string())
+        .cloned()
+        .unwrap();
+    assert_eq!(request["signature_required"], true);
+
+    // Neither a browser click nor a bare device token decides it.
+    for (label, rb) in [
+        (
+            "web",
+            common::as_member(
+                server
+                    .client
+                    .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+                &user.to_string(),
+                "mobile-user-5",
+            ),
+        ),
+        (
+            "device, unsigned",
+            server
+                .client
+                .post(server.url(&format!("/api/hitl/{request_id}/resolve")))
+                .bearer_auth(&token),
+        ),
+    ] {
+        let res = rb
+            .json(&json!({ "decision": "approve" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "{label}");
+        assert_eq!(
+            res.json::<Value>().await.unwrap()["error"],
+            "signature_required",
+            "{label}"
+        );
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM hitl_requests WHERE id = $1")
+        .bind(request_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+
+    // A signed decision does.
+    let payload = decision_payload(&request, "approve", Some("once"), user, device_id);
+    let signed = json!({ "payload": payload, "signature": sign_b64(&key, &canonical(&payload)) });
+    let res = server
+        .client
+        .post(server.url(&format!("/api/hitl/{request_id}/resolve")))
+        .bearer_auth(&token)
+        .json(&json!({ "decision": "approve", "scope": "once", "signature": signed }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+
+    // Removing the rule lifts the requirement for the next request.
+    let removed = common::as_superuser(
+        server
+            .client
+            .delete(server.url(&format!("/api/hitl/signing-rules/{rule_id}"))),
+        &admin.to_string(),
+        "mobile-admin-5",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(removed.status(), 204);
+    let next = seed_pending_tool_approval(&server, agent_id, user, "send_wire_transfer").await;
+    let shown = common::as_member(
+        server.client.get(server.url(&format!("/api/hitl/{next}"))),
+        &user.to_string(),
+        "mobile-user-5",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(shown["signature_required"], false);
+
+    server.cleanup().await;
+}
