@@ -3,6 +3,7 @@ pub mod delegate_tool;
 pub mod devices;
 pub(crate) mod durable_recovery;
 pub mod hitl;
+pub(crate) mod routed_recovery;
 pub mod usage_meta;
 
 pub use a2a_dispatch::{a2a_dispatch_handler, a2a_upload_handler, router_stats_handler};

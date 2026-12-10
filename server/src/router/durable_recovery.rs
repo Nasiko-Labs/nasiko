@@ -36,9 +36,9 @@ pub(crate) const RECOVERY_MAX_WAIT: Duration = Duration::from_secs(180);
 /// lost with many agent pods on it) do not poll in lockstep.
 const POLL_JITTER: f64 = 0.2;
 
-/// Shown while a relay waits for a restarted durable agent to finish its turn.
-pub(crate) const RECOVERY_NOTICE: &str =
-    "The agent restarted while answering; collecting its reply.";
+/// Shown while a relay waits for a restarted durable agent to finish its turn; the routed path
+/// shows the same words.
+pub(crate) const RECOVERY_NOTICE: &str = nasiko_react_agent::RECOVERY_NOTICE;
 
 /// Task states in which the agent is still running, so polling continues.
 const IN_PROGRESS_STATES: [&str; 2] = ["submitted", "working"];
@@ -142,15 +142,21 @@ impl CutReplyRecovery {
     /// Waits for the task to settle ([`await_task`]) and returns the frames that replay it, or
     /// `None` when it could not be recovered.
     pub(crate) async fn settled_frames(&self, agent_task_id: &str) -> Option<Vec<Bytes>> {
+        let task = self.settled_task(agent_task_id).await?;
+        Some(task_frames(&task))
+    }
+
+    /// Waits for the task to settle ([`await_task`]) and returns it, or `None` when it could not
+    /// be recovered.
+    pub(crate) async fn settled_task(&self, agent_task_id: &str) -> Option<Value> {
         let next_hop = || current_hop(&self.state, self.agent_id, &self.flow_id, &self.traceparent);
-        let task = await_task(
+        await_task(
             &self.state.agent_client,
             next_hop,
             agent_task_id,
             self.deadline,
         )
-        .await?;
-        Some(task_frames(&task))
+        .await
     }
 }
 

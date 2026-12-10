@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::recovery::{RECOVERY_NOTICE, RecoverableCall};
+
 /// Budget for a unary call (`message/send`, agent card fetches). Short by
 /// design: the same client serves discovery, where a long hang is a bug, not
 /// patience. A caller that makes real agent turns sets its own with
@@ -438,6 +440,9 @@ impl A2aClient {
     /// tool result. Agents that answer with plain JSON instead of an event
     /// stream are handled transparently, so callers don't need a capability
     /// check first.
+    ///
+    /// With `recovery`, a reply that ends while the agent's task is still open is recovered
+    /// through it (see [`crate::CutReplyRecoverer`]); `None` reports the cut as it always has.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message_streaming(
         &self,
@@ -448,6 +453,7 @@ impl A2aClient {
         per_call_headers: &[(String, String)],
         extra_parts: &[serde_json::Value],
         extra_text_parts: &[String],
+        recovery: Option<RecoverableCall<'_>>,
     ) -> Result<SendOutcome, A2aClientError> {
         let ctx = context_id
             .map(|s| s.to_string())
@@ -475,6 +481,7 @@ impl A2aClient {
                 Dialect::JsonRpc,
                 extra_parts,
                 extra_text_parts,
+                recovery,
             )
             .await
         {
@@ -492,6 +499,7 @@ impl A2aClient {
                     Dialect::Proto,
                     extra_parts,
                     extra_text_parts,
+                    recovery,
                 )
                 .await
             }
@@ -510,6 +518,7 @@ impl A2aClient {
         dialect: Dialect,
         extra_parts: &[serde_json::Value],
         extra_text_parts: &[String],
+        recovery: Option<RecoverableCall<'_>>,
     ) -> Result<SendOutcome, A2aClientError> {
         use futures::StreamExt as _;
 
@@ -536,6 +545,8 @@ impl A2aClient {
             req = req.header(key, value);
         }
 
+        // A recovery may wait out what is left of this call's own budget, never more.
+        let deadline = std::time::Instant::now() + self.stream_timeout;
         let resp = req
             .send()
             .await
@@ -569,47 +580,8 @@ impl A2aClient {
             // A non-streaming reply can pause too (an agent that never opens an event stream
             // is not exempt from the A2A task-lifecycle states) — classify it the same way as a
             // streamed statusUpdate, not just the streaming branch below.
-            let value = a2a.result.clone().unwrap_or(serde_json::Value::Null);
-            for sse in nasiko_types::a2a::classify_sse_event(&value) {
-                // As the SSE branch below: a failed task is a failure, not empty text.
-                if let nasiko_types::a2a::SseEvent::Failed { reason } = &sse {
-                    return Err(A2aClientError::A2aProtocol {
-                        code: -1,
-                        message: reason.clone(),
-                    });
-                }
-                if let nasiko_types::a2a::SseEvent::AwaitingHuman {
-                    kind,
-                    message,
-                    metadata,
-                } = sse
-                {
-                    let (task_id, context_id) = Self::extract_task_and_context_id(&value, ctx);
-                    let pause = PauseInfo {
-                        kind,
-                        message,
-                        task_id,
-                        context_id,
-                        metadata,
-                    };
-                    // Mirror the SSE branch below: relay live via `progress` before returning.
-                    // Without this, a sub-agent that pauses without ever opening an event stream
-                    // (mockito's default content-type, and plausibly many real agents) produces a
-                    // pause `run_stream_inner` correctly detects via the returned value, but never
-                    // announces on the orchestrator event stream — `run_stream_inner`'s call sites
-                    // deliberately don't send it themselves, on the assumption that this relay
-                    // already did. That assumption only held for the SSE branch until now.
-                    if let Some(ref tx) = progress {
-                        let _ = tx
-                            .send(AgentStreamEvent::AwaitingHuman(pause.clone()))
-                            .await;
-                    }
-                    return Ok(SendOutcome::AwaitingHuman(pause));
-                }
-            }
-            return Ok(SendOutcome::Text(
-                Self::extract_text(&a2a).unwrap_or_default(),
-            ));
+            let value = a2a.result.unwrap_or(serde_json::Value::Null);
+            return Self::outcome_of_reply(&value, ctx, progress.as_ref()).await;
         }
 
         let mut collected = String::new();
@@ -618,8 +590,38 @@ impl A2aClient {
         let mut buffer: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
 
-        'stream: while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| A2aClientError::Network(e.to_string()))?;
+        // The agent's task while it is still open: a reply that ends here, cut or closed, ended
+        // mid-task and may be worth recovering.
+        let mut open_task: Option<String> = None;
+
+        'stream: loop {
+            let chunk = match stream.next().await {
+                Some(Ok(chunk)) => chunk,
+                ended => {
+                    // `None`: the agent closed its reply; `Some(Err)`: it broke off. A reply that
+                    // ran out this call's own time is not recovered: there is none left to wait.
+                    // Any other timeout is a cut like the rest: a killed pod's connection is
+                    // usually noticed by TCP keepalive, which reports a timeout long before the
+                    // call's deadline.
+                    let cut = ended.and_then(Result::err);
+                    if std::time::Instant::now() < deadline
+                        && let Some(outcome) = Self::recover_cut_reply(
+                            recovery,
+                            open_task.as_deref(),
+                            deadline,
+                            ctx,
+                            progress.as_ref(),
+                        )
+                        .await
+                    {
+                        return outcome;
+                    }
+                    match cut {
+                        Some(e) => return Err(A2aClientError::Network(e.to_string())),
+                        None => break 'stream,
+                    }
+                }
+            };
             buffer.extend_from_slice(&chunk);
 
             while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
@@ -642,6 +644,9 @@ impl A2aClient {
                 // Skipped, it leaves no text and the call reads as an empty success.
                 if let Some(err) = event.get("error") {
                     return Err(protocol_error(err));
+                }
+                if let Some((task_id, _)) = nasiko_types::a2a::task_status_of(&event) {
+                    open_task = is_open(&event).then_some(task_id);
                 }
 
                 for sse in nasiko_types::a2a::classify_sse_event(&event) {
@@ -706,6 +711,99 @@ impl A2aClient {
         }
 
         Ok(SendOutcome::Text(collected))
+    }
+
+    /// The outcome of one whole JSON-RPC `result` (a plain JSON reply, or a recovered task): a
+    /// failed task is an error, a pause is relayed on `progress` and returned, anything else is
+    /// its text.
+    async fn outcome_of_reply(
+        value: &serde_json::Value,
+        ctx: &str,
+        progress: Option<&tokio::sync::mpsc::Sender<AgentStreamEvent>>,
+    ) -> Result<SendOutcome, A2aClientError> {
+        for sse in nasiko_types::a2a::classify_sse_event(value) {
+            // As the SSE branch: a failed task is a failure, not empty text.
+            if let nasiko_types::a2a::SseEvent::Failed { reason } = &sse {
+                return Err(A2aClientError::A2aProtocol {
+                    code: -1,
+                    message: reason.clone(),
+                });
+            }
+            if let nasiko_types::a2a::SseEvent::AwaitingHuman {
+                kind,
+                message,
+                metadata,
+            } = sse
+            {
+                let (task_id, context_id) = Self::extract_task_and_context_id(value, ctx);
+                let pause = PauseInfo {
+                    kind,
+                    message,
+                    task_id,
+                    context_id,
+                    metadata,
+                };
+                // Mirror the SSE branch: relay live via `progress` before returning. Without
+                // this, a sub-agent that pauses without ever opening an event stream (mockito's
+                // default content-type, and plausibly many real agents) produces a pause
+                // `run_stream_inner` correctly detects via the returned value, but never
+                // announces on the orchestrator event stream — `run_stream_inner`'s call sites
+                // deliberately don't send it themselves, on the assumption that this relay
+                // already did.
+                if let Some(tx) = progress {
+                    let _ = tx
+                        .send(AgentStreamEvent::AwaitingHuman(pause.clone()))
+                        .await;
+                }
+                return Ok(SendOutcome::AwaitingHuman(pause));
+            }
+        }
+        Ok(SendOutcome::Text(
+            Self::extract_text_from_value(value).unwrap_or_default(),
+        ))
+    }
+
+    /// Recovers a reply that ended while `open_task` was still open, through `recovery`: the
+    /// settled task's outcome, or `None` when there is nothing to recover (no recoverer, no open
+    /// task, an agent that did not opt in, or a task that did not settle on a final state), so
+    /// the caller reports the cut as it would have without one. The opt-in is asked last, so
+    /// only a reply that really ended mid-task costs a lookup.
+    async fn recover_cut_reply(
+        recovery: Option<RecoverableCall<'_>>,
+        open_task: Option<&str>,
+        deadline: std::time::Instant,
+        ctx: &str,
+        progress: Option<&tokio::sync::mpsc::Sender<AgentStreamEvent>>,
+    ) -> Option<Result<SendOutcome, A2aClientError>> {
+        let RecoverableCall {
+            recoverer,
+            agent_id,
+        } = recovery?;
+        let task_id = open_task?;
+        if !recoverer.can_recover(agent_id).await {
+            return None;
+        }
+        tracing::info!(
+            agent_id,
+            agent_task_id = task_id,
+            "agent reply ended mid-task; recovering the task with GetTask"
+        );
+        if let Some(tx) = progress {
+            let _ = tx
+                .send(AgentStreamEvent::Status(RECOVERY_NOTICE.to_string()))
+                .await;
+        }
+        let task = recoverer.settled_task(agent_id, task_id, deadline).await?;
+        let reply = serde_json::json!({ "task": task });
+        if is_open(&reply) {
+            tracing::warn!(
+                agent_id,
+                agent_task_id = task_id,
+                "recovered task has no final state; reporting the cut"
+            );
+            return None;
+        }
+        Some(Self::outcome_of_reply(&reply, ctx, progress).await)
     }
 
     /// Recovers the sub-agent's own `taskId`/`contextId` from a raw SSE event payload — fields
@@ -1412,7 +1510,16 @@ mod tests {
 
         let client = A2aClient::new();
         let result = client
-            .send_message_streaming(&server.url(), "hi", Some("sent-ctx"), None, &[], &[], &[])
+            .send_message_streaming(
+                &server.url(),
+                "hi",
+                Some("sent-ctx"),
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+            )
             .await;
 
         mock.assert_async().await;
@@ -1452,7 +1559,16 @@ mod tests {
             .await;
 
         let result = A2aClient::new()
-            .send_message_streaming(&server.url(), "hi", Some("sent-ctx"), None, &[], &[], &[])
+            .send_message_streaming(
+                &server.url(),
+                "hi",
+                Some("sent-ctx"),
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+            )
             .await;
 
         assert!(
@@ -1488,7 +1604,16 @@ mod tests {
 
         let client = A2aClient::new();
         let result = client
-            .send_message_streaming(&server.url(), "hi", Some("sent-ctx"), None, &[], &[], &[])
+            .send_message_streaming(
+                &server.url(),
+                "hi",
+                Some("sent-ctx"),
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+            )
             .await;
 
         mock.assert_async().await;
@@ -1503,6 +1628,11 @@ mod tests {
             })
         );
     }
+}
+
+/// Whether `event` reports a task that has not reached a final state (nor paused for a human).
+fn is_open(event: &serde_json::Value) -> bool {
+    nasiko_types::a2a::classify_disposition(event) == nasiko_types::a2a::StreamDisposition::Continue
 }
 
 /// A JSON-RPC `error` object received mid-stream, as the client's error.

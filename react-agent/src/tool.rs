@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::a2a::{A2aClient, A2aClientError, AgentStreamEvent, PauseInfo, SendOutcome};
 use crate::events::OrchestratorEvent;
 use crate::policy::DelegationPolicy;
+use crate::recovery::{CutReplyRecoverer, RecoverableCall};
 use crate::registry::AgentInfo;
 use nasiko_types::agent_call::CallTarget;
 
@@ -52,6 +53,9 @@ pub struct A2aTool {
     /// `outbound_prefix`. See `OrchestratorConfig::clock`.
     clock: AgentClock,
     attachment_note: Option<String>,
+    /// Recovers a streamed reply cut off mid-task. `None` reports the cut as a failed call.
+    /// See `OrchestratorConfig::cut_reply_recoverer`.
+    cut_reply_recoverer: Option<Arc<dyn CutReplyRecoverer>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +107,7 @@ impl A2aTool {
             outbound_prefix: None,
             clock: AgentClock::OFF,
             attachment_note: None,
+            cut_reply_recoverer: None,
         }
     }
 
@@ -134,6 +139,16 @@ impl A2aTool {
 
     pub fn with_attachment_note(mut self, note: Option<String>) -> Self {
         self.attachment_note = note;
+        self
+    }
+
+    /// Recover this agent's streamed reply when it is cut off mid-task. Takes the `Option` the
+    /// config already holds, as [`Self::with_policy`] does.
+    pub fn with_cut_reply_recoverer(
+        mut self,
+        recoverer: Option<Arc<dyn CutReplyRecoverer>>,
+    ) -> Self {
+        self.cut_reply_recoverer = recoverer;
         self
     }
 
@@ -491,6 +506,12 @@ impl A2aTool {
                 per_call_headers,
                 extra_parts,
                 extra_text_parts,
+                self.cut_reply_recoverer
+                    .as_deref()
+                    .map(|recoverer| RecoverableCall {
+                        recoverer,
+                        agent_id: &self.agent.id,
+                    }),
             )
             .await;
 

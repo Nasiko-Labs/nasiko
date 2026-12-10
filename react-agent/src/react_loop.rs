@@ -16,6 +16,7 @@ use crate::error::OrchestratorError;
 use crate::events::{OrchestratorEvent, PolicyRejectionKind};
 use crate::guard::CallGuard;
 use crate::policy::DelegationPolicy;
+use crate::recovery::CutReplyRecoverer;
 use crate::registry::{AgentInfo, AgentRegistry, RegistrySource};
 use crate::tool::with_call_target;
 use crate::tool::{A2aTool, A2aToolError};
@@ -718,6 +719,10 @@ pub struct OrchestratorConfig {
     /// so the provider prompt cache reads prior turns instead of re-writing them.
     /// Streaming loop only. Off by default.
     pub native_history: bool,
+    /// Recovers an agent's streamed reply cut off mid-task (its pod died) by asking the agent
+    /// for the task, and hands the settled task to the loop as the call's result. `None` reports
+    /// the cut as a failed call, as an unconfigured deployment always has.
+    pub cut_reply_recoverer: Option<Arc<dyn CutReplyRecoverer>>,
 }
 
 impl Default for OrchestratorConfig {
@@ -738,6 +743,7 @@ impl Default for OrchestratorConfig {
             llm_headers: Vec::new(),
             custom_provider: None,
             native_history: false,
+            cut_reply_recoverer: None,
         }
     }
 }
@@ -1275,7 +1281,8 @@ impl Orchestrator {
                 .with_policy(self.config.policy.clone())
                 .with_outbound_prefix(self.config.outbound_prefix.clone())
                 .with_clock(self.config.clock)
-                .with_attachment_note(self.config.attachment_note.clone());
+                .with_attachment_note(self.config.attachment_note.clone())
+                .with_cut_reply_recoverer(self.config.cut_reply_recoverer.clone());
             defs.push(ToolDyn::definition(&tool, String::new()).await);
             builder = builder.static_tool(tool);
         }
@@ -1345,7 +1352,8 @@ async fn run_stream_inner(
             .with_policy(config.policy.clone())
             .with_outbound_prefix(config.outbound_prefix.clone())
             .with_clock(config.clock)
-            .with_attachment_note(config.attachment_note.clone());
+            .with_attachment_note(config.attachment_note.clone())
+            .with_cut_reply_recoverer(config.cut_reply_recoverer.clone());
         tool_defs.push(ToolDyn::definition(&tool, String::new()).await);
         builder = builder.static_tool(tool);
     }

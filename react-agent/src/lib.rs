@@ -10,6 +10,7 @@ mod guard;
 mod policy;
 mod prompt;
 mod react_loop;
+mod recovery;
 mod registry;
 mod tool;
 
@@ -23,6 +24,7 @@ pub use prompt::prefixed;
 pub use react_loop::{
     ApiKeySource, OrchestrationResult, Orchestrator, OrchestratorConfig, TurnTrace,
 };
+pub use recovery::{CutReplyRecoverer, RECOVERY_NOTICE, RecoverableCall, RecoveryFuture};
 pub use registry::{AgentInfo, AgentRegistry, AgentSkill, RegistrySource};
 /// The tool seam `Orchestrator::with_extra_tools` takes, re-exported so callers need no direct
 /// `rig-core` dependency to implement one.

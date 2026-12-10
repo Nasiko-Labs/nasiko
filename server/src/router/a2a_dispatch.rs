@@ -810,6 +810,8 @@ pub(crate) async fn orchestrator_stream(
         preamble,
         outbound_prefix: org_context,
         attachment_note: None,
+        // Set once the turn's flow exists, below.
+        cut_reply_recoverer: None,
         clock: state.agent_clock(),
         // IP-3. Read here rather than defaulted, because `ContextConfig::default()` is
         // deliberately inert — without this the compressor is compiled in but unreachable.
@@ -907,6 +909,16 @@ pub(crate) async fn orchestrator_stream(
     .await?;
     config.attachment_note =
         attachment_note(state.marker_signer.as_deref(), &attached_files, &flow_id);
+    // A durable agent whose pod dies mid-call finishes on a replacement pod; its settled task
+    // becomes the call's result. The flow stays `running` meanwhile, since the turn is still on
+    // the call, so the resumed agent's own model and gateway calls are accepted.
+    config.cut_reply_recoverer = Some(Arc::new(
+        super::routed_recovery::RoutedCutReplyRecoverer::new(
+            state.clone(),
+            flow_id.clone(),
+            traceparent.clone(),
+        ),
+    ));
     let routed_query = with_attachment_list(query, &file_parts, &attached_files);
 
     // Flow origin: this flow_id is registered in `flows` and IS the trace id inside the
