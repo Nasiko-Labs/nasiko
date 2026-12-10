@@ -347,6 +347,8 @@ its stored image.
 In the web UI a parked agent's page says what parked means and offers Start and Stop beside Try it,
 and the agent's Settings tab has an Always on switch: on sets the policy to `resident`, off to
 `auto`. Where every idle agent is parked whatever its policy, the switch is shown off and disabled.
+The agent detail's `resident_available` says which: it is asked per agent owner, so an edition that
+keeps some owners' agents awake can offer them the switch where others do not get it.
 
 `nasiko ps` reads the agent list, so a parked agent appears in it with state `parked`; only
 `GET /api/containers` lists workloads.
